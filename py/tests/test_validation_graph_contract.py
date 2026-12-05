@@ -1293,7 +1293,9 @@ def test_only_the_listed_wrkslots_steps_run_in_the_host_temp_dir() -> None:
     wrapped = {step.tag for step in config.steps if "--host-temp" in step.cmd}
     assert wrapped - allowed == set(), f"not allowed to use the host temp dir: {sorted(wrapped - allowed)}"
     assert allowed - wrapped == set(), f"listed wrkslots steps missing --host-temp: {sorted(allowed - wrapped)}"
-    assert len(wrapped) >= 27, "9 lifecycle + 16 wrkslots shards + 2 wrkslots Rust steps"
+    assert len(wrapped) >= 28, (
+        "9 lifecycle + 16 wrkslots shards + 2 wrkslots Rust steps + standalone wrkslots"
+    )
     for step in config.steps:
         for forbidden in ("/tmp/aut", private_tmp.BASE_ENV, private_tmp.HOST_BASE_ENV):
             assert forbidden not in step.cmd, f"{step.tag} names {forbidden}"

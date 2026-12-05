@@ -5,7 +5,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, OnceLock};
 use std::thread;
 
 use rusqlite::{params, Connection};
@@ -35,6 +35,169 @@ static SCRATCH_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 fn python_command() -> Command {
     let mut command = Command::new("python3");
     command.env("WRKSLOTS_INIT_REPRESENTATION", "worktree");
+    command
+}
+
+fn repository_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("repository root")
+        .to_path_buf()
+}
+
+/// The real Python interpreter for a namespaced fixture, or why this
+/// host cannot create the namespace.  Mirrors the Makefile's test
+/// target: probe unshare once, and resolve the interpreter before
+/// entering the namespace, because a launcher that forks cannot serve
+/// as the namespace init that reaps adopted children.
+fn namespaced_python() -> Result<PathBuf, String> {
+    static RESOLVED: OnceLock<Result<PathBuf, String>> = OnceLock::new();
+    RESOLVED
+        .get_or_init(|| {
+            let probe = Command::new("unshare")
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--pid",
+                    "--fork",
+                    "--kill-child",
+                    "--mount-proc",
+                    "true",
+                ])
+                .output()
+                .map_err(|error| format!("unshare probe could not start: {error}"))?;
+            if !probe.status.success() {
+                return Err(format!(
+                    "unshare probe exited {}: {}",
+                    probe.status,
+                    String::from_utf8_lossy(&probe.stderr).trim()
+                ));
+            }
+            let resolved = Command::new("python3")
+                .args([
+                    "-c",
+                    "import os, sys; print(os.path.realpath(sys.executable))",
+                ])
+                .output()
+                .map_err(|error| format!("python3 realpath probe could not start: {error}"))?;
+            if !resolved.status.success() {
+                return Err(format!(
+                    "python3 realpath probe exited {}: {}",
+                    resolved.status,
+                    String::from_utf8_lossy(&resolved.stderr).trim()
+                ));
+            }
+            let python = PathBuf::from(
+                String::from_utf8(resolved.stdout)
+                    .map_err(|_| "python3 realpath probe printed non-UTF-8 output".to_owned())?
+                    .trim()
+                    .to_owned(),
+            );
+            if python.is_file() {
+                Ok(python)
+            } else {
+                Err(format!(
+                    "resolved interpreter {} is not a file",
+                    python.display()
+                ))
+            }
+        })
+        .clone()
+}
+
+#[test]
+fn real_python_fixtures_run_in_a_pid_namespace() {
+    // #2811: without the namespace the fixtures silently return to the
+    // host-wide census whose cost cut the gate step.  Name that red
+    // instead of rediscovering it as CPU drift.
+    if let Err(reason) = namespaced_python() {
+        if std::env::var("WRKSLOTS_TEST_ALLOW_HOST_CENSUS").as_deref() == Ok("1") {
+            eprintln!("host census allowed by WRKSLOTS_TEST_ALLOW_HOST_CENSUS=1: {reason}");
+        } else {
+            panic!(
+                "real-Python fixtures would run the host-wide census \
+                 (#2811): {reason}; set WRKSLOTS_TEST_ALLOW_HOST_CENSUS=1 \
+                 on a host known to lack namespaces"
+            );
+        }
+    }
+}
+
+/// A PATH whose first entry redirects only `git` to the system git,
+/// when one exists.  Host git wrappers may detach telemetry after
+/// their foreground Git exits; such a child correctly counts as live
+/// checkout use, but makes a fixture race its own instrumentation
+/// (test_lifecycle's `_prefer_system_git`).  Only Git is redirected:
+/// every other tool keeps the inherited PATH order.
+fn system_git_path() -> Option<String> {
+    static REDIRECT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    let directory = REDIRECT
+        .get_or_init(|| {
+            let system_git = Path::new("/usr/bin/git");
+            if !system_git.is_file() {
+                return None;
+            }
+            let directory = std::env::temp_dir()
+                .join(format!("wrkslotsd-test-system-git-{}", std::process::id()));
+            fs::create_dir_all(&directory).ok()?;
+            let link = directory.join("git");
+            match std::os::unix::fs::symlink(system_git, &link) {
+                Ok(()) => Some(directory),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // A stale redirect from a reused PID still pins git
+                    // when it already points at the system git.
+                    (fs::read_link(&link).ok()?.as_path() == system_git).then_some(directory)
+                }
+                Err(_) => None,
+            }
+        })
+        .clone()?;
+    let inherited = std::env::var("PATH").unwrap_or_default();
+    if inherited.is_empty() {
+        Some(directory.to_string_lossy().into_owned())
+    } else {
+        Some(format!("{}:{inherited}", directory.display()))
+    }
+}
+
+/// A `python3` command for fixtures whose Python flows run the slot-use
+/// census.  In a PID namespace of its own, the real census (`lsof +D`
+/// plus its /proc walks) sees only the fixture's processes, so its cost
+/// no longer scales with the host's process count (#2811).  Hosts
+/// without unprivileged namespaces run the plain command instead:
+/// availability changes cost, never coverage.
+fn python_fixture_command() -> Command {
+    let mut command = match namespaced_python() {
+        Ok(python) => {
+            let mut command = Command::new("unshare");
+            command
+                .args([
+                    "--user",
+                    "--map-root-user",
+                    "--pid",
+                    "--fork",
+                    "--kill-child",
+                    "--mount-proc",
+                ])
+                .arg(&python)
+                .arg(repository_root().join("scripts/pid_namespace_init.py"))
+                .arg("--")
+                .arg(&python)
+                .env("WRKSLOTS_INIT_REPRESENTATION", "worktree");
+            command
+        }
+        Err(_) => python_command(),
+    };
+    if namespaced_python().is_ok() {
+        // Set whenever the probe succeeds, so a fixture that somehow
+        // runs host-wide fails its namespace assertion instead of
+        // quietly passing on the host census.
+        command.env("WRKSLOTS_TEST_EXPECT_PID_NAMESPACE", "1");
+    }
+    if let Some(path) = system_git_path() {
+        command.env("PATH", path);
+    }
     command
 }
 
@@ -429,10 +592,7 @@ print(row['verdict'])
 }
 
 fn python_interrupted_finish(root: &Path) -> std::process::Output {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repository root");
+    let repository = repository_root();
     let script = r#"
 import hashlib
 import json
@@ -445,6 +605,12 @@ from wrkslots import cli as w
 import test_lifecycle as t
 os.environ['WRKSLOTS_MACHINE'] = 'testhost'
 root = Path(sys.argv[3])
+from wrkslots.tests import idle_validation_host as idle
+w._validation_run_host_evidence = idle.no_validation_runs
+w._retained_unit_cgroup_members = idle.no_retained_cgroup_members
+w._assert_host_process_view = idle.whole_host_process_view
+if os.environ.get('WRKSLOTS_TEST_EXPECT_PID_NAMESPACE') == '1':
+    assert os.getppid() == 1, f'fixture not in its PID namespace: ppid={os.getppid()}'
 project, _repository, _remote = t.make_project(root)
 created = t.create(project)
 assert created.returncode == 0, created.stderr
@@ -458,7 +624,6 @@ def interrupt(point):
     if point == 'after-finish-journal':
         raise Interrupted()
 w._interrupt_for_test = interrupt
-w._assert_slot_unused = lambda *_args, **_kwargs: None
 try:
     w.main([
         '--project-root', str(project), 'remove', 'slot01',
@@ -484,7 +649,7 @@ print(json.dumps({
     'journal_sha256': hashlib.sha256(canonical.encode('utf-8')).hexdigest(),
 }, sort_keys=True, separators=(',', ':')))
 "#;
-    python_command()
+    python_fixture_command()
         .arg("-c")
         .arg(script)
         .arg(repository.join("py"))
@@ -535,10 +700,7 @@ print(json.dumps({
 }
 
 fn python_late_refusal_after_journal_completion(root: &Path, mode: &str) -> std::process::Output {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repository root");
+    let repository = repository_root();
     let script = r#"
 import contextlib
 import io
@@ -553,6 +715,12 @@ import test_lifecycle as t
 os.environ['WRKSLOTS_MACHINE'] = 'testhost'
 root = Path(sys.argv[3])
 mode = sys.argv[4]
+from wrkslots.tests import idle_validation_host as idle
+w._validation_run_host_evidence = idle.no_validation_runs
+w._retained_unit_cgroup_members = idle.no_retained_cgroup_members
+w._assert_host_process_view = idle.whole_host_process_view
+if os.environ.get('WRKSLOTS_TEST_EXPECT_PID_NAMESPACE') == '1':
+    assert os.getppid() == 1, f'fixture not in its PID namespace: ppid={os.getppid()}'
 project, _repository, _remote = t.make_project(root, cache_globs=('target',))
 created = t.create(project)
 assert created.returncode == 0, created.stderr
@@ -567,7 +735,6 @@ finished = t.finish(project)
 assert finished.returncode == 0, finished.stderr
 t.mark_owner_dead(project)
 t.set_liveness(project, 'dead')
-w._assert_slot_unused = lambda *_args, **_kwargs: None
 class Interrupted(RuntimeError):
     pass
 def interrupt(point):
@@ -583,12 +750,22 @@ def interrupt(point):
             raise Interrupted()
 w._interrupt_for_test = interrupt
 if mode == 'retirement':
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
         result = w.main([
             '--project-root', str(project), 'retire-pending', '--limit', '1',
             '--coordinator-pid', str(os.getpid()), '--format', 'json',
         ])
     assert result == 0, result
+    output = captured.getvalue()
+    # The file appeared at after-finish-journal, so the receipt recheck
+    # (status digest) refuses before any dirty-tree check names it.
+    assert 'checkout product changed after salvage' in output, output
+    assert 'preserve it and rerun remove' in output, output
+    late = t.checkout(project) / 'late-source.txt'
+    assert late.read_text(encoding='utf-8') == 'appeared after salvage\n'
+    assert 'indeterminate' not in output, output
+    assert 'uses slot' not in output, output
 else:
     try:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -602,12 +779,18 @@ else:
     else:
         raise AssertionError('remove did not stop after publishing its finish journal')
     w._interrupt_for_test = lambda _point: None
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
         recovered = w.main([
             '--project-root', str(project), 'recover', '--coordinator-pid', str(os.getpid()),
             '--coordinator-authorized',
         ])
     assert recovered == 3, recovered
+    output = captured.getvalue()
+    assert 'cache directory contains nested Git metadata' in output, output
+    assert 'target/nested' in output, output
+    assert 'indeterminate' not in output, output
+    assert 'uses slot' not in output, output
 config = w._load_config(str(project), 'testhost')
 events = w._load_events(config, 'testhost')
 kinds = [event['kind'] for event in events]
@@ -629,7 +812,7 @@ print(json.dumps({
     'event_kinds': kinds,
 }, sort_keys=True, separators=(',', ':')))
 "#;
-    python_command()
+    python_fixture_command()
         .arg("-c")
         .arg(script)
         .arg(repository.join("py"))
@@ -641,10 +824,7 @@ print(json.dumps({
 }
 
 fn python_scoped_journal_retry(root: &Path, operation: &str) -> std::process::Output {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repository root");
+    let repository = repository_root();
     let script = r#"
 import contextlib
 import io
@@ -660,6 +840,12 @@ import test_lifecycle as t
 os.environ['WRKSLOTS_MACHINE'] = 'testhost'
 root = Path(sys.argv[3])
 operation = sys.argv[4]
+from wrkslots.tests import idle_validation_host as idle
+w._validation_run_host_evidence = idle.no_validation_runs
+w._retained_unit_cgroup_members = idle.no_retained_cgroup_members
+w._assert_host_process_view = idle.whole_host_process_view
+if os.environ.get('WRKSLOTS_TEST_EXPECT_PID_NAMESPACE') == '1':
+    assert os.getppid() == 1, f'fixture not in its PID namespace: ppid={os.getppid()}'
 
 if operation == 'create':
     project, _repository, _remote = t.make_project(
@@ -667,12 +853,20 @@ if operation == 'create':
     )
     first = t.create(project)
     assert first.returncode == 3, first.stderr
+    assert 'post-provision hook 1' in first.stderr, first.stderr
+    assert 'failed with rc 9' in first.stderr, first.stderr
+    assert 'indeterminate' not in first.stderr, first.stderr
+    assert 'uses slot' not in first.stderr, first.stderr
     aborted = t.command(
         project, 'recover', '--coordinator-pid', str(os.getpid()), '--abort-create'
     )
     assert aborted.returncode == 0, aborted.stderr
     retried = t.create(project)
     assert retried.returncode == 3, retried.stderr
+    assert 'post-provision hook 1' in retried.stderr, retried.stderr
+    assert 'failed with rc 9' in retried.stderr, retried.stderr
+    assert 'indeterminate' not in retried.stderr, retried.stderr
+    assert 'uses slot' not in retried.stderr, retried.stderr
 else:
     assert operation == 'finish'
     project, _repository, _remote = t.make_project(root, cache_globs=('target',))
@@ -682,7 +876,6 @@ else:
     assert finished.returncode == 0, finished.stderr
     t.mark_owner_dead(project)
     t.set_liveness(project, 'dead')
-    w._assert_slot_unused = lambda *_args, **_kwargs: None
 
     class Interrupted(RuntimeError):
         pass
@@ -707,12 +900,18 @@ else:
     else:
         raise AssertionError('first finish did not stop after publishing its journal')
     w._interrupt_for_test = lambda _point: None
-    with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+    captured = io.StringIO()
+    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
         refused = w.main([
             '--project-root', str(project), 'recover', '--coordinator-pid', str(os.getpid()),
             '--coordinator-authorized',
         ])
     assert refused == 3, refused
+    output = captured.getvalue()
+    assert 'cache directory contains nested Git metadata' in output, output
+    assert 'target/nested' in output, output
+    assert 'indeterminate' not in output, output
+    assert 'uses slot' not in output, output
     assert not w._outstanding_journals(w._load_config(str(project), 'testhost'))
     shutil.rmtree(t.checkout(project) / 'target')
 
@@ -750,7 +949,7 @@ print(json.dumps({
     'slot': journal['slot'],
 }, sort_keys=True, separators=(',', ':')))
 "#;
-    python_command()
+    python_fixture_command()
         .arg("-c")
         .arg(script)
         .arg(repository.join("py"))
@@ -3869,7 +4068,6 @@ fn pending_only_python_create_is_blocking_in_policy_plan_and_explain(
 }
 
 #[test]
-#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn real_python_interrupted_finish_is_pending_in_rust() -> Result<(), crate::ObserverError> {
     let scratch = Scratch::new();
     let output = python_interrupted_finish(&scratch.0);
@@ -3964,7 +4162,6 @@ fn real_python_interrupted_finish_is_pending_in_rust() -> Result<(), crate::Obse
 }
 
 #[test]
-#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn real_python_late_refusal_completion_preserves_all_attempt_markers() {
     for (mode, expected) in [
         (
@@ -4018,7 +4215,6 @@ fn real_python_late_refusal_completion_preserves_all_attempt_markers() {
 }
 
 #[test]
-#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn completed_scoped_journal_paths_can_be_reused_by_real_python_retries() {
     for operation in ["create", "finish"] {
         let scratch = Scratch::new();
@@ -6780,10 +6976,7 @@ fn python_recovered_create_or_import(
     operation: &str,
     mode: &str,
 ) -> std::process::Output {
-    let repository = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("repository root");
+    let repository = repository_root();
     let script = r#"
 import contextlib
 import io
@@ -6797,6 +6990,12 @@ from wrkslots import cli as w
 import test_lifecycle as t
 os.environ['WRKSLOTS_MACHINE'] = 'testhost'
 root, operation, mode = Path(sys.argv[3]), sys.argv[4], sys.argv[5]
+from wrkslots.tests import idle_validation_host as idle
+w._validation_run_host_evidence = idle.no_validation_runs
+w._retained_unit_cgroup_members = idle.no_retained_cgroup_members
+w._assert_host_process_view = idle.whole_host_process_view
+if os.environ.get('WRKSLOTS_TEST_EXPECT_PID_NAMESPACE') == '1':
+    assert os.getppid() == 1, f'fixture not in its PID namespace: ppid={os.getppid()}'
 project, repository, _remote = t.make_project(root)
 if operation == 'create':
     point = 'after-active-write' if mode == 'durable' else 'after-create-worktree'
@@ -6832,7 +7031,7 @@ print(json.dumps({
     'active_slots': sorted(record.slot for record in active.slots),
 }, sort_keys=True, separators=(',', ':')))
 "#;
-    python_command()
+    python_fixture_command()
         .arg("-c")
         .arg(script)
         .arg(repository.join("py"))
@@ -6845,7 +7044,6 @@ print(json.dumps({
 }
 
 #[test]
-#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn real_python_create_and_import_recoveries_close_their_marker_only_with_a_row() {
     // End-to-end counterpart of the synthetic matrix: histories written by
     // Python's own interrupted create/import and `recover`, not by the test.

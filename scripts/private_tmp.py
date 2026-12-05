@@ -34,8 +34,9 @@ The one scoped exception (interim, until #2415 wrkslots-tests-temp-independent):
 test steps listed in `HOST_TEMP_STEPS` run under `with-private-tmp --host-temp`, which gives
 them a fresh root at `/tmp/aut-<uid>/<n>` instead. Their tests model wrkslots' ownerless
 validation exclusion, which needs a root-owned sticky parent on the same filesystem as the
-fenced path, and the fixtures name `/tmp` itself as that parent. They also walk Git markers up
-from `tmp_path` inside a user namespace, where an automounted home parent refuses the lookup. Neither
+fenced path, and the fixtures name `/tmp` itself as that parent. They also walk Git and config
+markers up from their temp root inside a user namespace (the standalone wrkslots scenario's
+config discovery included, #2811), where an automounted home parent refuses the lookup. Neither
 holds for a root under the home directory on every host. Such a root:
 
 - has an owner record `<n>.owner` beside it (pid, process start time, PID namespace), written
@@ -91,6 +92,7 @@ HOST_TEMP_STEPS = (
     "python.wrkslots.host-*",
     "rust.wrkslots.test",
     "repository.check.wrkslots-debug-test",
+    "packages.standalone.wrkslots",
 )
 HOST_TEMP_LIMIT_BYTES = 5_000_000_000
 """Disk bytes a host-temp root may hold before its command is stopped (#2383, liaison 1081)."""

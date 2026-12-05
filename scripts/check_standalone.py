@@ -17,8 +17,11 @@ instead of on a stranger's machine. ``ai_docs/transient/2026-10-24-suite-a-la-ca
 the subsets and the ones still to add.
 
     python3 scripts/check_standalone.py --list
-    python3 scripts/check_standalone.py --subset wrkslots
-    python3 scripts/check_standalone.py --subset wrkslots --keep
+    scripts/with-private-tmp --host-temp python3 scripts/check_standalone.py --subset wrkslots
+
+The wrkslots scenario runs in a PID namespace (#2811) and its config discovery walks up from
+the sandbox, where an automounted home parent can refuse the lookup inside a user namespace;
+the host-temp wrapper above is the gate's form (#2383).
 """
 
 from __future__ import annotations
@@ -160,6 +163,13 @@ class Subset:
     scenario: Callable[[Sandbox], None]
     #: Ordinary system commands the subset claims not to need; they are withheld from its PATH.
     withheld: tuple[str, ...] = ()
+    #: Run the scenario in a PID namespace of its own, so a scenario step
+    #: that censuses processes (wrkslots remove) sees only the scenario's
+    #: processes and its cost stops scaling with the host's process
+    #: count (#2811).  Hosts without unprivileged namespaces fail naming
+    #: the probe reason, unless WRKSLOTS_TEST_ALLOW_HOST_CENSUS=1 opts
+    #: into the host-wide census.
+    pid_namespace_scenario: bool = False
 
 
 #: Generous backstop for the standalone removal condition wait (#1765):
@@ -279,6 +289,7 @@ SUBSETS: tuple[Subset, ...] = (
             "sudo", "systemd-run", "systemctl", "busctl", "fuse2fs", "mkfs.ext4", "mount",
             "umount",
         ),
+        pid_namespace_scenario=True,
     ),
 )
 
@@ -358,10 +369,19 @@ def _copy_dependencies(subset: Subset, site: Path) -> None:
 
 
 def _system_tools(root: Path, excluded: frozenset[str]) -> Path:
-    """Link every ordinary system command except the excluded ones into one PATH directory."""
+    """Link every ordinary system command except the excluded ones into one PATH directory.
+
+    Git is pinned to /usr/bin/git when it exists: a host git wrapper may
+    detach telemetry after its foreground Git exits, and such a child
+    correctly counts as live checkout use, which would make the wrkslots
+    scenario race its own instrumentation under the real census.
+    """
 
     farm = root / "system-bin"
     farm.mkdir()
+    system_git = Path("/usr/bin/git")
+    if system_git.is_file() and "git" not in excluded:
+        os.symlink(system_git, farm / "git")
     for directory in SYSTEM_DIRECTORIES:
         try:
             with os.scandir(directory) as iterator:
@@ -375,6 +395,168 @@ def _system_tools(root: Path, excluded: frozenset[str]) -> Path:
             if os.access(entry.path, os.X_OK) and not entry.is_dir():
                 os.symlink(entry.path, farm / name)
     return farm
+
+
+def _sandbox_env(root: Path) -> dict[str, str]:
+    """The environment a subset's commands run in, rebuilt from its root."""
+
+    home = root / "home"
+    return {
+        "HOME": str(home),
+        "PATH": f"{root / 'venv' / 'bin'}:{root / 'system-bin'}",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TMPDIR": str(root / "tmp"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "NO_COLOR": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "standalone",
+        "GIT_AUTHOR_EMAIL": "standalone@example.invalid",
+        "GIT_COMMITTER_NAME": "standalone",
+        "GIT_COMMITTER_EMAIL": "standalone@example.invalid",
+        # A fixed machine shard keeps the host's name out of wrkslots state and output.
+        "WRKSLOTS_MACHINE": "standalone",
+    }
+
+
+def _namespace_probe(venv_python: Path) -> tuple[Path, Path] | str:
+    """The unshare command and real interpreter, or why namespaces are unavailable."""
+
+    unshare = shutil.which("unshare")
+    if unshare is None:
+        return "unshare is not on PATH"
+    try:
+        # A backstop only: a probe that cannot answer is unavailable,
+        # never a verdict (owner rule 346).
+        probe = subprocess.run(
+            [unshare, "--user", "--map-root-user", "--pid", "--fork", "--kill-child",
+             "--mount-proc", "true"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return "unshare probe timed out after 60s"
+    if probe.returncode != 0:
+        return f"unshare probe exited {probe.returncode}: {probe.stderr.strip()}"
+    real_python = Path(os.path.realpath(venv_python))
+    if not real_python.is_file():
+        return f"resolved interpreter {real_python} is not a file"
+    return Path(unshare), real_python
+
+
+def _run_scenario(box: Sandbox, subset: Subset) -> None:
+    """Run one subset's scenario, in a PID namespace when the subset asks for one."""
+
+    if not subset.pid_namespace_scenario:
+        subset.scenario(box)
+        return
+    venv_python = box.root / "venv" / "bin" / "python"
+    probe = _namespace_probe(venv_python)
+    if isinstance(probe, str):
+        if os.environ.get("WRKSLOTS_TEST_ALLOW_HOST_CENSUS") != "1":
+            raise CheckError(
+                f"PID namespace unavailable ({probe}); the {subset.name} "
+                "scenario would run its process census host-wide (#2811); "
+                "set WRKSLOTS_TEST_ALLOW_HOST_CENSUS=1 on a host known to "
+                "lack namespaces"
+            )
+        print(
+            f"check_standalone: PID namespace unavailable ({probe}); running "
+            f"the {subset.name} scenario host-wide under "
+            "WRKSLOTS_TEST_ALLOW_HOST_CENSUS=1, so its process census "
+            "scales with the host",
+            file=sys.stderr,
+        )
+        subset.scenario(box)
+        return
+    unshare, real_python = probe
+    argv = [
+        str(unshare),
+        "--user",
+        "--map-root-user",
+        "--pid",
+        "--fork",
+        "--kill-child",
+        "--mount-proc",
+        str(real_python),
+        str(REPO_ROOT / "scripts" / "pid_namespace_init.py"),
+        "--",
+        str(venv_python),
+        "-I",
+        str(REPO_ROOT / "scripts" / "check_standalone.py"),
+        "--run-scenario",
+        subset.name,
+        "--root",
+        str(box.root),
+    ]
+    try:
+        process = subprocess.Popen(
+            argv,
+            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+    except FileNotFoundError as exc:
+        raise CheckError(f"namespace scenario runner could not start: {exc}") from exc
+    try:
+        stdout, stderr = process.communicate(timeout=_REMOVE_BACKSTOP_SECONDS + 300)
+    except subprocess.TimeoutExpired as exc:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise NoResultError(
+            f"{subset.name} scenario produced no result within the "
+            f"{_REMOVE_BACKSTOP_SECONDS + 300}s runner backstop"
+        ) from exc
+    if process.returncode == 75:
+        raise NoResultError(stdout + stderr)
+    if process.returncode != 0:
+        raise CheckError(
+            f"{subset.name} scenario in its PID namespace: exit "
+            f"{process.returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        )
+    if stderr.strip():
+        # Surface namespace-init warnings (slow cleanup) in the step log.
+        print(
+            f"check_standalone: {subset.name} namespace stderr:\n{stderr}",
+            file=sys.stderr,
+        )
+
+
+def _scenario_main(subset_name: str, root: Path) -> int:
+    """Run one subset's scenario inside its PID namespace (runner entry point)."""
+
+    if os.getppid() != 1:
+        # The namespace init is PID 1 and this runner is its primary
+        # child; anything else means the scenario is not namespaced.
+        print(
+            "check_standalone: FAIL: scenario runner is not in its PID "
+            f"namespace (ppid={os.getppid()})",
+            file=sys.stderr,
+        )
+        return 1
+    subset = next(item for item in SUBSETS if item.name == subset_name)
+    found_site = subprocess.run(
+        [sys.executable, "-I", "-c", "import sysconfig; print(sysconfig.get_paths()['purelib'])"],
+        text=True, capture_output=True, check=True, timeout=60,
+    )
+    box = Sandbox(root, Path(found_site.stdout.strip()), _sandbox_env(root))
+    try:
+        subset.scenario(box)
+    except NoResultError as exc:
+        print(f"check_standalone: NO_RESULT: {subset.name}: {exc}", file=sys.stderr)
+        return 75
+    except (CheckError, OSError, subprocess.SubprocessError) as exc:
+        print(f"check_standalone: FAIL: {subset.name}: {exc}", file=sys.stderr)
+        return 1
+    return 0
 
 
 def _sandbox(subset: Subset, root: Path) -> Sandbox:
@@ -397,27 +579,7 @@ def _sandbox(subset: Subset, root: Path) -> Sandbox:
     home = root / "home"
     for directory in (home, root / "tmp", root / "work"):
         directory.mkdir()
-    env = {
-        "HOME": str(home),
-        "PATH": f"{environment / 'bin'}:{farm}",
-        "PYTHONNOUSERSITE": "1",
-        "PYTHONDONTWRITEBYTECODE": "1",
-        "LANG": "C.UTF-8",
-        "LC_ALL": "C.UTF-8",
-        "TMPDIR": str(root / "tmp"),
-        "XDG_CONFIG_HOME": str(home / ".config"),
-        "XDG_STATE_HOME": str(home / ".local" / "state"),
-        "XDG_DATA_HOME": str(home / ".local" / "share"),
-        "XDG_CACHE_HOME": str(home / ".cache"),
-        "NO_COLOR": "1",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_AUTHOR_NAME": "standalone",
-        "GIT_AUTHOR_EMAIL": "standalone@example.invalid",
-        "GIT_COMMITTER_NAME": "standalone",
-        "GIT_COMMITTER_EMAIL": "standalone@example.invalid",
-        # A fixed machine shard keeps the host's name out of wrkslots state and output.
-        "WRKSLOTS_MACHINE": "standalone",
-    }
+    env = _sandbox_env(root)
     box = Sandbox(root, site, env)
 
     path = env["PATH"]
@@ -462,7 +624,7 @@ def check(subset: Subset, keep: bool) -> float:
         for command in subset.commands:
             guide = box.run([command, "quickstart"])
             _require(bool(guide.strip()), f"{command} quickstart printed nothing")
-        subset.scenario(box)
+        _run_scenario(box, subset)
     finally:
         if keep:
             print(f"check_standalone: kept {root}", file=sys.stderr)
@@ -488,7 +650,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--keep", action="store_true", help="keep each subset's temporary directory for inspection"
     )
+    parser.add_argument(
+        "--run-scenario",
+        choices=[subset.name for subset in SUBSETS],
+        help="run one subset's scenario in an existing sandbox (namespace runner entry point)",
+    )
+    parser.add_argument("--root", type=Path, help="sandbox root for --run-scenario")
     arguments = parser.parse_args(argv)
+    if arguments.run_scenario:
+        if arguments.root is None:
+            parser.error("--run-scenario needs --root")
+        return _scenario_main(arguments.run_scenario, arguments.root)
     if arguments.list:
         for subset in SUBSETS:
             print(f"{subset.name}: {subset.summary}")

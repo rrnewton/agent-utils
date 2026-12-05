@@ -1027,3 +1027,180 @@ def test_wrkslots_lifecycle_partitions_are_disjoint_and_complete() -> None:
         "wrkslots/tests/test_lifecycle.py -m ordinary_environment"
     ) in makefile
     assert "wrkslots/tests/test_lifecycle.py::" not in makefile
+
+
+def _load_check_standalone() -> ModuleType:
+    return _load_script("check_standalone")
+
+
+def test_standalone_system_tools_pin_system_git(tmp_path: Path) -> None:
+    system_git = Path("/usr/bin/git")
+    if not system_git.is_file():
+        pytest.skip("no system git to pin")
+    module = _load_check_standalone()
+    farm = module._system_tools(tmp_path, frozenset())
+    assert (farm / "git").resolve() == system_git.resolve()
+
+
+def test_standalone_sandbox_env_rebuilds_from_root(tmp_path: Path) -> None:
+    module = _load_check_standalone()
+    home = tmp_path / "home"
+    assert module._sandbox_env(tmp_path) == {
+        "HOME": str(home),
+        "PATH": f"{tmp_path / 'venv' / 'bin'}:{tmp_path / 'system-bin'}",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "TMPDIR": str(tmp_path / "tmp"),
+        "XDG_CONFIG_HOME": str(home / ".config"),
+        "XDG_STATE_HOME": str(home / ".local" / "state"),
+        "XDG_DATA_HOME": str(home / ".local" / "share"),
+        "XDG_CACHE_HOME": str(home / ".cache"),
+        "NO_COLOR": "1",
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_AUTHOR_NAME": "standalone",
+        "GIT_AUTHOR_EMAIL": "standalone@example.invalid",
+        "GIT_COMMITTER_NAME": "standalone",
+        "GIT_COMMITTER_EMAIL": "standalone@example.invalid",
+        "WRKSLOTS_MACHINE": "standalone",
+    }
+
+
+def test_standalone_namespace_probe_names_its_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = _load_check_standalone()
+    monkeypatch.setattr(module.shutil, "which", lambda _name: None)
+    probe = module._namespace_probe(Path("/nonexistent/python"))
+    assert isinstance(probe, str) and "not on PATH" in probe
+
+
+def _probe_subset(module: ModuleType, ran: list[str]) -> object:
+    subset: object = module.Subset(
+        name="probe",
+        summary="",
+        projects=(),
+        dependencies=(),
+        commands=(),
+        scenario=lambda _box: ran.append("ran"),
+        pid_namespace_scenario=True,
+    )
+    return subset
+
+
+def test_standalone_scenario_fails_without_namespace_or_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_check_standalone()
+    ran: list[str] = []
+    monkeypatch.delenv("WRKSLOTS_TEST_ALLOW_HOST_CENSUS", raising=False)
+    monkeypatch.setattr(
+        module, "_namespace_probe", lambda _python: "unshare probe exited 1: denied"
+    )
+    with pytest.raises(module.CheckError, match="PID namespace unavailable"):
+        module._run_scenario(
+            module.Sandbox(tmp_path, tmp_path, {}), _probe_subset(module, ran)
+        )
+    assert ran == []
+
+
+def test_standalone_scenario_falls_back_visibly_with_opt_out(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    module = _load_check_standalone()
+    ran: list[str] = []
+    monkeypatch.setenv("WRKSLOTS_TEST_ALLOW_HOST_CENSUS", "1")
+    monkeypatch.setattr(
+        module, "_namespace_probe", lambda _python: "unshare probe exited 1: denied"
+    )
+    module._run_scenario(
+        module.Sandbox(tmp_path, tmp_path, {}), _probe_subset(module, ran)
+    )
+    assert ran == ["ran"]
+    assert "PID namespace unavailable" in capsys.readouterr().err
+
+
+class _FakeRunnerProcess:
+    def __init__(self, returncode: int, stdout: str = "", stderr: str = "") -> None:
+        self.returncode = returncode
+        self.pid = 4242
+        self._output = (stdout, stderr)
+        self.communicate_calls = 0
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, str]:
+        self.communicate_calls += 1
+        if self.returncode == -99 and self.communicate_calls == 1:
+            raise subprocess.TimeoutExpired(["unshare"], timeout or 0)
+        return self._output
+
+
+def _run_scenario_with_fake_runner(
+    module: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    process: _FakeRunnerProcess,
+) -> list[str]:
+    argv_seen: list[str] = []
+
+    def fake_popen(argv: list[str], **_kwargs: object) -> _FakeRunnerProcess:
+        argv_seen.extend(argv)
+        return process
+
+    monkeypatch.setattr(
+        module,
+        "_namespace_probe",
+        lambda _python: (Path("/usr/bin/unshare"), Path("/usr/bin/python3")),
+    )
+    monkeypatch.setattr(module.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(module.os, "killpg", lambda _pid, _signal: None)
+    module._run_scenario(
+        module.Sandbox(tmp_path, tmp_path, {}), _probe_subset(module, [])
+    )
+    return argv_seen
+
+
+def test_standalone_scenario_runner_maps_exit_codes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_check_standalone()
+    argv = _run_scenario_with_fake_runner(
+        module, monkeypatch, tmp_path, _FakeRunnerProcess(0)
+    )
+    assert argv[-4:] == ["--run-scenario", "probe", "--root", str(tmp_path)]
+    assert "--pid" in argv and "-I" in argv
+    with pytest.raises(module.NoResultError):
+        _run_scenario_with_fake_runner(
+            module, monkeypatch, tmp_path, _FakeRunnerProcess(75, "out", "err")
+        )
+    with pytest.raises(module.CheckError, match="exit 1"):
+        _run_scenario_with_fake_runner(
+            module, monkeypatch, tmp_path, _FakeRunnerProcess(1, "out", "err")
+        )
+    with pytest.raises(module.NoResultError):
+        _run_scenario_with_fake_runner(
+            module, monkeypatch, tmp_path, _FakeRunnerProcess(-99)
+        )
+
+
+def test_standalone_scenario_main_refuses_outside_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_check_standalone()
+    monkeypatch.setattr(module.os, "getppid", lambda: 999)
+    assert module._scenario_main("wrkslots", tmp_path) == 1
+
+
+def test_standalone_scenario_main_runs_inside_namespace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _load_check_standalone()
+    ran: list[str] = []
+    monkeypatch.setattr(module.os, "getppid", lambda: 1)
+    monkeypatch.setattr(
+        module, "SUBSETS", (_probe_subset(module, ran),)
+    )
+    assert module._scenario_main("probe", tmp_path) == 0
+    assert ran == ["ran"]
