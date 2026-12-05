@@ -2398,9 +2398,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     continue 'message;
                 }
                 // At the queue's own attempt bound the prompt is filed, its earlier attempts
-                // possibly submitted, and the prompts behind it go on (#2804). A caller's smaller
-                // per-call budget (a single-prompt drain's re-probe limit) only passes it over:
-                // the next ordinary drain still owns it.
+                // possibly submitted, and the prompts behind it go on (#2804). Under a caller's
+                // smaller per-call budget (a single-prompt drain's re-probe limit) it stays
+                // pending and the drain stops, as before: the next ordinary drain owns it.
                 if options.max_attempts >= DrainOptions::default().max_attempts {
                     let detail = format!(
                         "{}: message {identifier} reached the maximum delivery-attempt count \
@@ -2422,7 +2422,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 atomic_json(&path, &Value::Object(document))?;
                 blocked = Some(detail);
                 blocked_id = Some(identifier.clone());
-                continue 'message;
+                // Not passed over: the prompts behind it keep their order behind it.
+                break 'message;
             }
             // A pane that has not drawn a paste agentctl typed is not taking terminal input, and
             // that paste is still on its way: a new prompt pasted now would land behind or on top
@@ -4683,9 +4684,14 @@ fn deliver_one<A: AgentApi + ?Sized>(
     runtime: &dyn AgentRuntime,
 ) -> std::result::Result<Delivered, Undelivered> {
     // No transport is handed a text the queue's text rule would still change (#2804); the
-    // refusal's kind makes the drain file the prompt instead of holding the queue behind it.
-    if let Some(refusal) = crate::submission::text_refusal(text) {
-        return Ok(Delivered::NotStaged(refusal));
+    // refusal's kind makes the drain file the prompt instead of holding the queue behind it. A
+    // stranded prompt's flush types nothing (it only presses Enter on text an earlier pass
+    // left in the editor), so it is never refused: filing it would leave that text in the
+    // editor while saying nothing was typed.
+    if !runtime.stranded_retry() {
+        if let Some(refusal) = crate::submission::text_refusal(text) {
+            return Ok(Delivered::NotStaged(refusal));
+        }
     }
     let submission = match client.submit_with_runtime(&info.pane_id, text, runtime) {
         Ok(submission) => submission,
@@ -5866,6 +5872,66 @@ fn io_error(action: &str, path: &Path, error: io::Error) -> AgentError {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_stranded_prompts_flush_is_never_refused_for_its_text() {
+        // #2804 review S1: a prompt an older build left stranded may hold a control character
+        // it typed raw (it refused only ESC and NUL). The flush types nothing, so it must not
+        // be filed as "nothing was typed" while that text sits in the editor.
+        let directory = TestDirectory::new("stranded-bel");
+        prepare(directory.path()).unwrap();
+        fs::write(
+            directory.path().join("inbox/old.json"),
+            json!({
+                "id": "old", "text": "ring \u{7} bell", "typed_as": "ring \u{7} bell",
+                "queued_at": 100.0, "delivery_attempts": 0, "stranded_at": 150.0,
+                "stranded_passes": 1, "delivery_state": "pending",
+                "delivery_error": "stranded_prompt: pane w1:p1: prompt is still staged"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fake = FakeAgent::new(&["idle"]);
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            quick_2804(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(result.quarantined.is_empty(), "{result:?}");
+        assert!(
+            !directory.path().join("failed/old.json").exists(),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn under_a_small_attempt_budget_a_spent_head_still_holds_the_prompts_behind_it() {
+        // #2804 review S2: a drain whose per-call budget is below the queue's bound never types
+        // a later prompt ahead of a pending one that already has attempts.
+        let directory = TestDirectory::new("small-budget-order");
+        prepare(directory.path()).unwrap();
+        write_item_2804(&directory, "spent", 100.0, "tried once", 1);
+        write_item_2804(&directory, "g1", 200.0, "the prompt behind it", 0);
+        let fake = FakeAgent::new(&["idle"]);
+        let result = drain_with_runtime(
+            &fake,
+            &target(),
+            directory.path(),
+            DrainOptions {
+                max_attempts: 1,
+                ..quick_2804()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert!(result.delivered.is_empty(), "{result:?}");
+        assert!(fake.runs().is_empty(), "{:?}", fake.runs());
+        assert_eq!(result.pending, ["g1", "spent"], "{result:?}");
+        assert_eq!(result.blocked_id.as_deref(), Some("spent"), "{result:?}");
+    }
 
     #[test]
     fn the_text_rule_note_names_the_queue_message_and_is_added_once() {

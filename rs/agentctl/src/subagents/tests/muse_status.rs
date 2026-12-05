@@ -406,3 +406,28 @@ fn process_pin_is_checked_before_the_screen_is_interpreted() {
     assert!(!error.contains("trust prompt"), "{changed}");
     no_input(&fixture);
 }
+
+// #2804 review S4: the refusal inside the idle Muse editor check itself, on a non-text trigger
+// (an operator's draft), is not staged and types nothing; the drain keeps such a prompt pending
+// (the same baseline refusal on the follow-up path is driven through a drain in muse_followup.rs,
+// an_operator_draft_an_approval_form_or_a_slash_command_holds_the_prompt_untyped).
+#[test]
+fn an_idle_muse_editor_holding_an_operator_draft_refuses_before_any_input() {
+    let fixture = Fixture::new();
+    let manager = start_muse(&fixture);
+    *fixture.client.status.lock().unwrap() = Some("done".to_owned());
+    let mut editor = MuseEditor::new("Launch overrides", true, None);
+    editor.draft("an operator's draft");
+    *fixture.client.muse_editor.lock().unwrap() = Some(editor);
+    let record = manager.load("worker").unwrap();
+    let pane = record.pane_id.clone().unwrap();
+    let client = manager.workspace_client(&record);
+    let error = AgentApi::run(&client, &pane, "an ordinary prompt").unwrap_err();
+    assert_eq!(error.kind(), AdapterErrorKind::NotStaged, "{error}");
+    assert!(error.to_string().contains("nothing was typed"), "{error}");
+    assert!(
+        !agent_queue::text::is_undeliverable(&error.to_string()),
+        "{error}"
+    );
+    no_input(&fixture);
+}

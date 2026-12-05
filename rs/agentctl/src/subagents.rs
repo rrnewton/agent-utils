@@ -3038,7 +3038,9 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<MuseBaseline> {
         let baseline = || {
-            if let Some(refusal) = crate::submission::text_refusal(text) {
+            if let Some(refusal) =
+                crate::submission::text_refusal(text).filter(|_| !runtime.stranded_retry())
+            {
                 return Err(AdapterError::not_staged(refusal));
             }
             let mut info = self.pane_info_with_runtime(pane_id, runtime)?;
@@ -3123,7 +3125,9 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<MuseBaseline> {
         let baseline = || {
-            if let Some(refusal) = crate::submission::text_refusal(text) {
+            if let Some(refusal) =
+                crate::submission::text_refusal(text).filter(|_| !runtime.stranded_retry())
+            {
                 return Err(AdapterError::not_staged(refusal));
             }
             let info = self.pane_info_with_runtime(pane_id, runtime)?;

@@ -1773,7 +1773,8 @@ fn submit_verified_typed(
             "no composer model for harness {harness:?}; nothing was typed"
         ));
     }
-    if let Some(refusal) = text_refusal(text) {
+    // A stranded prompt's flush types nothing, so its text is never refused (#2804).
+    if let Some(refusal) = text_refusal(text).filter(|_| !runtime.stranded_retry()) {
         return refuse(refusal);
     }
     if runtime.cancelled() {

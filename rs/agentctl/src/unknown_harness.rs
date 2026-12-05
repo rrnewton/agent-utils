@@ -177,7 +177,10 @@ pub fn submit(
     runtime: &dyn AgentRuntime,
 ) -> Result<Submission> {
     let refuse = |reason: String| Ok(Submission::NotStaged(reason));
-    if let Some(refusal) = crate::submission::text_refusal(text) {
+    // A stranded prompt's flush types nothing, so its text is never refused (#2804).
+    if let Some(refusal) =
+        crate::submission::text_refusal(text).filter(|_| !runtime.stranded_retry())
+    {
         return refuse(refusal);
     }
     if runtime.cancelled() {

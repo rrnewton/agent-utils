@@ -5398,7 +5398,11 @@ fn report_held_queues(
             carry(&mut still);
             continue;
         };
-        let Some(kind) = held_kind(&reason) else {
+        // A drain error (a Herdr call failing, say) is reported only under a known kind; the
+        // catch-all is for refusals a drain names as its stop.
+        let Some(kind) = held_kind(&reason)
+            .filter(|kind| *kind != "refused" || drain["blocked"].as_str().is_some())
+        else {
             carry(&mut still);
             continue;
         };
@@ -6304,8 +6308,12 @@ fn report_undelivered(
             "Its exact text is kept in {} (raw_text, else text); fix it and send it again.",
             path.display()
         );
+        // The sender is told on its own unless it is the agent itself or the one the
+        // coordinator notice reaches anyway (a coordinator that sent it gets one notice).
+        let route = notice_route(agent, &BTreeSet::new(), options);
         let mut recipients: Vec<String> = Vec::new();
-        if sender != agent && registered.contains(sender.as_str()) {
+        if sender != agent && registered.contains(sender.as_str()) && route != Some(sender.as_str())
+        {
             recipients.push(sender.clone());
         }
         recipients.push("coordinator".to_owned());
@@ -7307,8 +7315,12 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 continue;
             };
             let failed = directory.join("queue").join(agent_queue::queue::FAILED);
-            let Ok(entries) = fs::read_dir(&failed) else {
-                continue;
+            let entries = match fs::read_dir(&failed) {
+                Ok(entries) => entries,
+                // No failed/ yet: nothing filed there.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                // Unreadable: this pass cannot tell what is filed, so it prunes nothing.
+                Err(_) => return None,
             };
             for entry in entries.flatten() {
                 let sidecar = entry.path();
@@ -8133,6 +8145,28 @@ mod scale_tests;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {
+        // #2804 review S3: the sender is skipped when the coordinator notice reaches it anyway,
+        // whatever the coordinator is called.
+        let options = WatchAgentsOptions {
+            coordinator: "coordb".to_owned(),
+            ..options()
+        };
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut sent_by_coordinator = filing(
+            "poison",
+            "undeliverable: the prompt text is blank (white space only); nothing was typed",
+        );
+        sent_by_coordinator.sender = "coordb".to_owned();
+        let mut probe = filing_probe(vec![sent_by_coordinator]);
+        probe.registered.insert("coordb".to_owned());
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_060.0, &options);
+        let to: Vec<&str> = notifier.sent.iter().map(|(to, _, _)| to.as_str()).collect();
+        assert_eq!(to, ["coordb"], "{:?}", notifier.sent);
+    }
 
     /// A probe reporting undelivered filings (#2804) and the agents registered beside them.
     struct FilingProbe {
