@@ -2713,7 +2713,7 @@ impl ReplyAliasRecord {
 }
 
 /// How a prompt shows a reply alias: at least `MIN_REPLY_ALIAS_DIGITS` digits, zero padded.
-fn format_reply_alias(alias: u64) -> String {
+pub(crate) fn format_reply_alias(alias: u64) -> String {
     format!("{alias:0MIN_REPLY_ALIAS_DIGITS$}")
 }
 

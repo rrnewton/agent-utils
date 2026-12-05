@@ -16,6 +16,7 @@ pub(crate) mod chat_links;
 pub mod chat_lookup;
 pub mod chat_runtime;
 pub mod chat_service;
+pub(crate) mod chat_stranded;
 pub mod chat_trace;
 mod chat_transcript;
 pub mod cli;

@@ -9629,7 +9629,7 @@ impl StallLog {
 /// `millis` rounded to the nearest tenth of a minute while that is below 120.0 minutes, else to
 /// the nearest tenth of an hour while that is below 48.0 hours, else to the nearest tenth of a
 /// day.
-fn age_text(millis: u64) -> String {
+pub(crate) fn age_text(millis: u64) -> String {
     let tenths = millis.saturating_add(3_000) / 6_000;
     if tenths < 1_200 {
         return format!("{}.{} min", tenths / 10, tenths % 10);

@@ -3669,6 +3669,76 @@ takes a duration back from now (`30m`, `2h`, `7d`) or an RFC 3339 time, and
 `agentctl-chat-latency/v1`). Only requests the bridge retains are counted;
 `chat close` retires a request with its times.
 
+### Stranded requests
+
+`chat stranded` lists the requests a bridge holds untyped past a bound, each
+with what the agent registry says about the agent it is for:
+
+```sh
+agentctl --registry ~/project/.agentctl chat stranded \
+  --bridge-state ~/.local/state/agentctl/project-chat
+```
+
+```text
+chat stranded: 1 stranded request(s) in /home/me/.local/state/agentctl/project-chat (registry /home/me/project/.agentctl; bound 30.0 min; Fri 12-04 9:12 AM ET; read without locks, so a moment may separate its parts)
+- 3f2a9c1e8b7d (reply id 014) :email:1207, submitting, admitted Thu 12-03 8:41 AM ET (24.5 h ago)
+  thread: 1764770460.123456
+  for: lane-old (generation 176450000012)
+  registry: lane-old was renamed to lane-new (the same generation, the same queue)
+  queue of lane-new (running): absent
+  last error: unknown agent "lane-old"; use list to inspect the registry
+  message: "can you rerun the failing shard and tell me which test it was"
+```
+
+A request is stranded when its prompt still waits to be typed (`pending` or
+`submitting`, and not settled), it was admitted `--older-than` ago or longer
+(default `30m`), and its last attempt does not say it waits only because its
+agent is busy, the case the owner alarm also leaves alone. A request with no
+attempt recorded at all past the bound is listed.
+
+The agent a request is for is the bound thread's agent and the generation token
+recorded when the request was admitted, or, for an ordinary request, the
+bridge's own target. The registry line classifies it:
+
+- `same`: the agent of that name is the recorded generation;
+- `renamed`: the recorded generation is registered under another name, so
+  its queue moved with it;
+- `revived`: the recorded generation was revived into a registered successor,
+  followed through `revived_from` and archived generations; the successor
+  has a new queue, and the old one is in the archive;
+- `name-reused`: the name belongs to a different generation, and both tokens
+  are shown;
+- `gone`: no registered agent answers to the recorded generation;
+- `ambiguous`: more than one does;
+- `journal-wait`: a rename or revive involving the agent is incomplete;
+- `untracked`: no generation was recorded, so the request is delivered by name,
+  and the line says whether the name is registered or a live alias of
+  another name.
+
+The queue lines give each entry for the prompt (its `chat-KEY` identifier) in
+the registered queue it resolves to and in the archived queues of its
+generation: `absent`, `pending`, `inflight`, `processed`, `failed` or
+`cancelled`. A headless or agentcloud agent keeps no queue directory, so its
+line says it was not read. `--all` also lists the waiting requests that are not
+stranded, and the uncertain ones not settled. `--json` prints one document
+(schema `agentctl-chat-stranded/v1`). The exit status is 0 when nothing is
+stranded, 3 when something is, and 1 when the requests cannot be listed or the
+listing is incomplete. A record the listing cannot judge makes it incomplete, and
+its first lines name the record: one it cannot read (or one larger than 8 MiB),
+one with a phase it does not know, or a waiting one with no admission time. A
+`--registry` that does not exist does too. Text taken from records and the
+registry is printed on one line, with control and direction characters written
+as `\u{hex}`, so a record cannot move the cursor or forge a line.
+
+It only reads, so it is safe to run on another team's bridge, while that bridge
+runs, with any agentctl build. It never opens the bridge state the way the
+bridge does, which recovers and writes. It reads request records field by
+field, so a record from an older or newer build lists. It uses no agent lock
+and no alias lookup (that lookup removes expired aliases), and takes no lock at
+all. Each file is read whole; the listing as a whole may be a moment out of
+date. Agents are looked up in `--registry`. When the state lives under another
+registry's `bridges/` directory, a note says which registry to pass.
+
 ### Stamps, the think/tool split, jams and the weekly export
 
 Each request is stamped when it is delivered with what it was delivered to

@@ -2516,6 +2516,12 @@ enum ChatCommand {
     Jam(ChatJam),
     /// Inspect one exact active retained request without writes or external access
     Inspect(ChatInspect),
+    /// List the requests a bridge holds untyped past a bound, each with what the agent registry
+    /// says about the agent it is for; read-only, so it is safe on any team's bridge state
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat stranded --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat stranded --bridge NAME --all --json\n\nA request is stranded when its prompt still waits to be typed (pending or submitting, and not\nsettled), it was admitted --older-than ago or longer (default 30m), and its last attempt does not\nsay it waits only because its agent is busy. Each one is listed with its key, reply id and message\nnumber, thread, phase and age, and the agent it is for: a bound thread's agent with its generation\ntoken, or the bridge's own target. Then come what the registry says about that agent (same;\nrenamed to NEW; revived as NEW; name-reused, by another generation; gone; ambiguous; journal-wait,\nfor an incomplete rename or revive; or untracked, when no generation was recorded), the entries for\nits prompt in the registered and archived queues that may hold it, its last delivery error, and\nthe start of the message. --all also lists the waiting requests that are not stranded, and the\nuncertain ones not settled.\n\nIt only reads. It does not open the bridge state the way the bridge does, uses no agent lock or\nalias lookup, takes no lock, and reads request records field by field. So it works on another\nteam's bridge state, written by another agentctl build, while that bridge runs; the listing is a\nsnapshot that may be a moment out of date. Agents are looked up in --registry (the nearest\n.agentctl when absent); for a state under REGISTRY/bridges/NAME given with another registry, it\nsays which registry to pass. --json prints one document (schema agentctl-chat-stranded/v1).\nA record it cannot judge makes the listing INCOMPLETE, named in its first lines: one it cannot\nread (or larger than 8 MiB), one with a phase it does not know, or a waiting one with no\nadmission time; so does a --registry that does not exist. Text taken from records and the\nregistry is printed on one line, with control and direction characters written as \\u{hex}.\nExit status: 0 when nothing is stranded, 3 when something is, 1 when the requests cannot be\nlisted or the listing is incomplete, 2 for a usage error."
+    )]
+    Stranded(ChatStranded),
     /// Settle one delivery_uncertain request as delivered or abandoned, with a durable record
     #[command(
         after_help = "Example: agentctl chat settle R7 --bridge-state DIR --as delivered --reason \"the prompt is on the agent's screen\"\n\nKEY is the request key or its reply alias (as printed in the request prompt). The bridge must be stopped. A settled request is final: health and status stop counting it as uncertain, and the settlement (who, when, why) stays on the request for `chat inspect`."
@@ -2922,6 +2928,23 @@ struct ChatInspect {
     /// Exact 64-character lowercase hexadecimal request key
     #[arg(long)]
     request: String,
+}
+
+#[derive(Args)]
+struct ChatStranded {
+    #[command(flatten)]
+    state: ChatState,
+    /// Age past which a request whose prompt still waits counts as stranded: a whole number with
+    /// s, m, h, d or w
+    #[arg(long, value_name = "DURATION", default_value = crate::chat_stranded::STRANDED_AFTER_ARGUMENT, value_parser = crate::chat_runtime::parse_grant_duration)]
+    older_than: Duration,
+    /// Also list the waiting requests that are not stranded (younger, or waiting on a busy agent)
+    /// and the uncertain ones not settled
+    #[arg(long)]
+    all: bool,
+    /// Print the listing as one JSON document (schema agentctl-chat-stranded/v1) instead of text
+    #[arg(long)]
+    json: bool,
 }
 
 /// How a settled request counts (`chat settle --as`).
@@ -8148,6 +8171,24 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             write_json(&result).map_err(Failure::Output)?;
             Ok(0)
         }
+        ChatCommand::Stranded(value) => {
+            // Read-only by construction (#2809): no bridge-state open, no agent lock, no lock.
+            let report = crate::chat_stranded::report(
+                &value.state.dir(&registry),
+                &registry,
+                &crate::chat_stranded::Options {
+                    older_than: value.older_than,
+                    all: value.all,
+                    now_millis: crate::chat_runtime::unix_millis(),
+                },
+            );
+            if value.json {
+                write_json(&report.document).map_err(Failure::Output)?;
+            } else {
+                write_text(&report.text).map_err(Failure::Output)?;
+            }
+            Ok(report.exit_code)
+        }
         ChatCommand::Settle(value) => {
             let by = value.by.clone().unwrap_or_else(|| {
                 crate::sender_header::resolve_current(None, std::env::var("AGENTCTL_AGENT").ok())
@@ -8833,6 +8874,43 @@ mod tests {
     use super::*;
     use crate::agent;
     use clap::CommandFactory;
+
+    #[test]
+    fn chat_stranded_parses_its_bound_listing_and_output_options() {
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "stranded",
+            "--bridge-state",
+            "/tmp/chat-state",
+            "--older-than",
+            "2h",
+            "--all",
+            "--json",
+        ])
+        .expect("parse chat stranded");
+        match parsed.command {
+            Some(Commands::Chat(Chat {
+                command: ChatCommand::Stranded(value),
+            })) => {
+                assert_eq!(value.older_than, Duration::from_secs(2 * 60 * 60));
+                assert!(value.all && value.json);
+            }
+            _ => panic!("expected chat stranded"),
+        }
+        let defaults = Cli::try_parse_from(["agentctl", "chat", "stranded", "--bridge", "coord"])
+            .expect("parse defaults");
+        match defaults.command {
+            Some(Commands::Chat(Chat {
+                command: ChatCommand::Stranded(value),
+            })) => {
+                assert_eq!(value.older_than, crate::chat_stranded::STRANDED_AFTER);
+                assert!(!value.all && !value.json);
+            }
+            _ => panic!("expected chat stranded"),
+        }
+        assert!(Cli::try_parse_from(["agentctl", "chat", "stranded"]).is_err());
+    }
 
     #[test]
     fn a_queue_only_send_to_a_headless_agent_returns_once_journaled() {
