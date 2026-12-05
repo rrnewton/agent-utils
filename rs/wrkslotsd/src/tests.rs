@@ -7359,17 +7359,13 @@ fn fetch_remote_really_uses_the_declared_ssh_command() {
     git(&upstream, &["commit", "-q", "-m", "one"]);
     let head = git(&upstream, &["rev-parse", "main"]);
     let url = format!("ssh://git@localhost{}", upstream.display());
+    // #2792: the shim is a script that its interpreter reads; it is never executed itself, so a
+    // fork on another test thread that still holds it open for writing cannot make its start
+    // fail with ETXTBSY. Git runs GIT_SSH_COMMAND through the shell, so the path is quoted.
     let shim = scratch.0.join("fake-ssh");
-    fs::write(
-        &shim,
-        "#!/bin/sh\nwhile [ $# -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n",
-    )
-    .expect("write shim");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&shim, fs::Permissions::from_mode(0o755)).expect("chmod shim");
-    }
+    fs::write(&shim, "while [ $# -gt 1 ]; do shift; done\nexec sh -c \"$1\"\n")
+        .expect("write shim");
+    let shim_command = format!("sh '{}'", shim.display());
     let landed = "refs/remotes/origin/main";
     assert!(crate::finish_write::fetch_remote(
         &upstream,
@@ -7379,14 +7375,29 @@ fn fetch_remote_really_uses_the_declared_ssh_command() {
         Some("/bin/false"),
     )
     .is_err());
-    crate::finish_write::fetch_remote(
+    // #2792: while the fetch runs, a child holds the shim open for writing, as a forked sibling
+    // would until its own exec: the shim as its standard output, waiting on a pipe, released
+    // when the pipe closes. No raw descriptors and no sleeps.
+    let writer = OpenOptions::new()
+        .append(true)
+        .open(&shim)
+        .expect("open shim for writing");
+    let mut holder = Command::new("/bin/sh")
+        .args(["-c", "read line"])
+        .stdin(Stdio::piped())
+        .stdout(writer)
+        .spawn()
+        .expect("start the writer");
+    let fetched = crate::finish_write::fetch_remote(
         &upstream,
         "origin",
         landed,
         &url,
-        Some(shim.to_string_lossy().as_ref()),
-    )
-    .expect("fetch through shim");
+        Some(shim_command.as_str()),
+    );
+    drop(holder.stdin.take());
+    holder.wait().expect("the writer ends");
+    fetched.expect("fetch through shim");
     assert_eq!(
         git(&upstream, &["rev-parse", "refs/remotes/origin/main"]),
         head
