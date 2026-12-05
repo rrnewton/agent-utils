@@ -5256,6 +5256,10 @@ def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
     field outside the shrunk viewport on the laptop profile.
     """
     _act_thread_card_binding(driver)
+    # The previous scene's shrink persists in this browser context: restore the
+    # profile's full height first, or this shrink starts from the shrunk viewport.
+    driver.page.set_viewport_size({"width": driver.profile.width, "height": driver.profile.height})
+    driver.settle(300)
     if bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
         driver.page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
