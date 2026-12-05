@@ -5249,9 +5249,20 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
 
 
 def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
-    """`#2812`: the header card with Discuss open and the keyboard open over its composer."""
+    """`#2812`: the header card with Discuss open and the keyboard open over its composer.
+
+    The keyboard shrinks first (as in 157, where the composer sits inside the shrunk
+    viewport), then Discuss opens over it: opening the panel first leaves the focused
+    field outside the shrunk viewport on the laptop profile.
+    """
     _act_thread_card_binding(driver)
+    if bool(driver.js("window.__visible('discuss-panel')")):
+        driver.click("discuss-open")
+        driver.page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
     shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard", focus="#channel-compose-text")
+    if not bool(driver.js("window.__visible('discuss-panel')")):
+        driver.click("discuss-open")
+    driver.page.wait_for_function("() => window.__visible('discuss-panel')", timeout=15_000)
     driver.settle(300)
 
 
