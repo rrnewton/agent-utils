@@ -5171,8 +5171,11 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
         "if (!answer || !answer.threads) return false; "
         "const served = Object.fromEntries(answer.threads.map((x) => [x.id, x.binding && x.binding.state])); "
         "window.__bindingServed = served; "
+        "const scroll = document.getElementById('side-scroll'); if (scroll) scroll.scrollTop = scroll.scrollHeight; "
         "const m = document.querySelector(`#side-cards > li[data-id='${t.newer}'] .side-card-binding`); "
-        "return served[t.older] === 'superseded' && !!m && m.getAttribute('data-binding-state') === 'pinned'; }",
+        "const olderMarker = document.querySelector(`#side-cards > li[data-id='${t.older}'] .side-card-binding`); "
+        "return served[t.older] === 'superseded' && !!m && m.getAttribute('data-binding-state') === 'pinned' "
+        "&& !!olderMarker && olderMarker.getAttribute('data-binding-state') === 'superseded'; }",
         timeout=30_000,
     )
     # Measure the side cards while they are on screen: opening a thread replaces the
