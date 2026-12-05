@@ -1,7 +1,7 @@
 // Folding what the server answers into one channel's store (`#624 voice-page-modularity`, moved from
 // the legacy script a group at a time; plan step 10). Each takes the store it works on.
 
-import type { Message, MessageThread, ThreadSummary, TimelineDelta, TimelineResponse } from "../../contract/index.ts";
+import type { Message, MessageThread, ThreadBindingState, ThreadSummary, TimelineDelta, TimelineResponse } from "../../contract/index.ts";
 import { isTranscriptMessage, isTranscriptSummary } from "../transcripts/index.ts";
 import type { ChannelCanon, ViewCover } from "./canon.ts";
 import type { CopyOrder } from "./order.ts";
@@ -201,20 +201,22 @@ export function applyNewestPins(canon: ChannelCanon, pins: readonly { agent: str
     if (Number.isFinite(held) && Number.isFinite(newest) && held !== newest) return held < newest;
     return rootId < pin.root_message_id;
   };
-  const strike = (binding: unknown, threadId: string, startedMs: number, rootId: string): Record<string, unknown> | null => {
-    const held = binding as { agent?: unknown; state?: unknown; source?: unknown } | null;
-    if (!held || held.state !== "pinned" || held.source !== "root" || typeof held.agent !== "string") return null;
-    const pin = byAgent.get(held.agent);
+  const strike = (binding: ThreadBindingState | null | undefined, threadId: string, startedMs: number, rootId: string): ThreadBindingState | null => {
+    if (!binding || binding.state !== "pinned" || binding.source !== "root") return null;
+    const pin = byAgent.get(binding.agent);
     if (!pin || String(pin.thread_id) === threadId) return null;
     if (!older(startedMs, rootId, pin)) return null;
-    return { ...held, state: "superseded", superseded_by: String(pin.thread_id) };
+    const struck: ThreadBindingState = {
+      agent: binding.agent, state: "superseded", source: "root", superseded_by: String(pin.thread_id),
+    };
+    return struck;
   };
   for (const [at, summary] of canon.threads.entries()) {
     const root = summary.root;
     const struck = strike(summary.binding, String(summary.id),
       root ? timeOf(root, "timestamp") : NaN, root ? String(root.id) : "");
     if (struck) {
-      canon.threads[at] = { ...summary, binding: struck } as ThreadSummary;
+      canon.threads[at] = { ...summary, binding: struck };
       noteThreadChanged(canon, String(summary.id));
       changed = true;
     }
@@ -224,7 +226,7 @@ export function applyNewestPins(canon: ChannelCanon, pins: readonly { agent: str
     if (!thread || thread.is_root !== true) continue;
     const struck = strike(thread.binding, String(thread.id), timeOf(message, "timestamp"), String(message.id));
     if (struck) {
-      canon.messages[at] = { ...message, thread: { ...thread, binding: struck } } as Message;
+      canon.messages[at] = { ...message, thread: { ...thread, binding: struck } };
       noteMessageChanged(canon, String(message.id));
       changed = true;
     }
