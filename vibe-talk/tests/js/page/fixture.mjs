@@ -518,6 +518,18 @@ const FIXTURE_TREE = {
     "quick-reply-discard"],
   // `#846 draft-chip-honest`: "Discard this draft?" is in the box it asks about.
   "quick-reply-discard": ["quick-reply-discard-text", "quick-reply-discard-yes", "quick-reply-discard-no"],
+  // `#2830 vibe-talk-connection-banner-jump` + `#2831 vibe-talk-summarizer-health-banner-jump`.
+  // The banners' own contents, so a visible banner has the height its words
+  // take: the room it claims at the head of the list (`headRoom`) is measured
+  // from these boxes. The health banner's full text is not counted: it sits
+  // in a closed `<details>` and overlays the list when opened, so it takes
+  // no room either way; the model counts the banner's chips, as a browser
+  // draws them. The banners themselves stay unparented, as every other box
+  // outside a scroller is: parenting the list under `#screen-main` would
+  // change every parent walk that reaches the root.
+  "connection-banner": ["connection-detail", "dismiss-banner"],
+  "summarizer-health-banner": ["summarizer-health-detail", "summarizer-health-full"],
+  "channel-freshness-anchor": ["channel-freshness", "page-update", "search-float"],
   "scroll-area": ["pane-voice", "pane-discord"],
   // `#241 voice-composer`. The call's message box is the last thing in its pane, inside the
   // scrolling element, as the channel's box is in its own; its height is part of what "the reader is
@@ -974,6 +986,16 @@ class FakeElement {
    * scrolls, and for no other".
    */
   get scrollTop() {
+    // `#2830`/`#2831`: modelled banner room re-clamps on read. A banner
+    // hiding grows this box and lowers the furthest scroll; a browser clamps
+    // the position to the new furthest as it lays out, so the foot stays
+    // bottom-aligned instead of the content rising by the banner's height.
+    // Only where a test modelled the room: everywhere else the position a
+    // test wrote is the position it reads back, as before.
+    if (this.bannerRoomPage && this.bannerRoomPage.modelBannerRoom && SCROLLERS.has(this.id)) {
+      const furthest = Math.max(0, this.scrollHeight - this.clientHeight);
+      if (this.scrollPosition > furthest) this.scrollPosition = furthest;
+    }
     return this.scrollPosition;
   }
 
@@ -991,8 +1013,12 @@ class FakeElement {
    */
   get clientHeight() {
     const fixed = inlinePx(this.style.height);
-    if (fixed === null) return this.baseClientHeight;
-    return this.baseClientHeight > 0 ? Math.min(fixed, this.baseClientHeight) : fixed;
+    // `#2830 vibe-talk-connection-banner-jump` + `#2831`: the room the banners
+    // above the list take at the head comes out of this box, whose foot the
+    // grid holds still.
+    const base = Math.max(0, this.baseClientHeight - this.headRoom());
+    if (fixed === null) return base;
+    return base > 0 ? Math.min(fixed, base) : fixed;
   }
 
   set clientHeight(value) {
@@ -1125,6 +1151,43 @@ class FakeElement {
     return null;
   }
 
+  /**
+   * The room the banners above the list take at the head of its window
+   * (`#2830 vibe-talk-connection-banner-jump` + `#2831`): `#connection-banner`
+   * and `#summarizer-health-banner` stand in `#screen-main`'s rows above
+   * `#scroll-area`, so while either is up its height pushes the scroller's
+   * box down by that height and takes the same height from the box. The
+   * freshness anchor shares the scroller's grid cell, so the line floating
+   * over the list moves with the box and keeps its distance from it. The
+   * side column spans every row and the banners take only the main column,
+   * so `#side-scroll` keeps none of this room. Zero while both banners are
+   * hidden, and outside the scroller and that anchor.
+   *
+   * The banners are reached by the direct reference `newPage` gives the
+   * scroller and the anchor (`headBanners`), never by parenting either under
+   * `#screen-main`: that ancestry would change every parent walk that
+   * reaches the root. And the room is modelled only where a test asks for
+   * it (`page.modelBannerRoom`): the connection banner stands for seconds
+   * after every call start, and geometry checks elsewhere read the list's
+   * top as zero. The model counts drawn lines only: it includes neither the
+   * health banner's fixed slot `min-height` (which absorbs a second chip in
+   * a browser) nor the connection banner's block margins, so movements here
+   * are bounds to assert against, never browser pixels.
+   */
+  headRoom() {
+    for (let node = this; node; node = node.parentNode) {
+      if (node.id === "scroll-area" || node.id === "channel-freshness-anchor") {
+        if (!node.bannerRoomPage || !node.bannerRoomPage.modelBannerRoom || !node.headBanners) return 0;
+        let room = 0;
+        for (const banner of node.headBanners) {
+          if (!banner.hidden) room += banner.height();
+        }
+        return room;
+      }
+    }
+    return 0;
+  }
+
   /** Distance from the top of the scrolling content. */
   offsetTop() {
     // A line between rows stands in the room its row keeps above its box, or below it.
@@ -1151,12 +1214,15 @@ class FakeElement {
   }
 
   /**
-   * Only the parts the page reads: `top` and `bottom`. The scrolling element itself is the origin,
-   * so its own top is zero and everything inside it is measured against that.
+   * Only the parts the page reads: `top` and `bottom`. The scrolling element's box
+   * is the origin everything inside it is measured against, and that box's own top
+   * is where the page's grid puts it: at zero, or one banner-room down while a
+   * banner above the list is up (`#2830`/`#2831`, `headRoom`).
    */
   getBoundingClientRect() {
     const box = this.scrollBox();
-    const top = box ? this.offsetTop() - box.scrollTop : 0;
+    const room = box ? box.headRoom() : this.headRoom();
+    const top = box ? room + this.offsetTop() - box.scrollTop : room;
     const height = this.height();
     const width = this.clientWidth;
     return { top, bottom: top + height, height, left: 0, right: width, width };
@@ -2137,6 +2203,13 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
   elements.get("scroll-area").clientHeight = SCROLL_VIEWPORT_PX;
   // `#229 desktop-two-column`. The right column's list is as tall as the left's.
   elements.get("side-scroll").clientHeight = SCROLL_VIEWPORT_PX;
+  // `#2830`/`#2831`: the banners whose room at the head of the list
+  // `headRoom` measures, handed to the scroller and the freshness anchor
+  // directly. The room stays unmodelled until a test asks for it
+  // (`page.modelBannerRoom = true`).
+  const headBanners = [elements.get("connection-banner"), elements.get("summarizer-health-banner")];
+  elements.get("scroll-area").headBanners = headBanners;
+  elements.get("channel-freshness-anchor").headBanners = headBanners;
   // ...and the one layout question the page asks about it: whether it has a box at all. web/voice.css
   // gives it one on a desk at least 1000px wide, while #screen-main carries `data-columns="two"`, and —
   // `#281 view-keys`, the thread list — at every width while it carries `data-columns="list"`.
@@ -5188,6 +5261,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
   page.supportFieldSizing = () => {
     context.window.CSS = { supports: (property, value) => property === "field-sizing" && value === "content" };
   };
+  /**
+   * `#2830`/`#2831`: model the banners' room at the head of the list
+   * (`headRoom`): a visible banner pushes the scroller's box down and takes
+   * its height from the box, as the grid does. Opt-in — a test sets
+   * `page.modelBannerRoom = true` — as the ResizeObserver is: the connection
+   * banner stands for seconds after every call start, and geometry checks
+   * elsewhere read the list's top as zero. The scroller and the anchor read
+   * the switch through this page reference.
+   */
+  page.modelBannerRoom = false;
+  elements.get("scroll-area").bannerRoomPage = page;
+  elements.get("channel-freshness-anchor").bannerRoomPage = page;
   page.resizeObservers = [];
   page.enableResizeObserver = () => {
     context.window.ResizeObserver = class {

@@ -5840,3 +5840,204 @@ test("a server restart clears a stale degraded banner on reattach", async () => 
     "the banner cleared by re-reading client-config, not by the pushed standing",
   );
 });
+
+test("`#2831 vibe-talk-summarizer-health-banner-jump`: THE SUMMARIZER HEALTH BANNER COMES AND GOES WITHOUT MOVING THE READER, mid-list, at the foot, and with the composer focused", async () => {
+  // The banner stands in the main screen's rows above the scrolling list:
+  // showing it moves the list's window down by its height and hiding it moves
+  // the window back up. The fixture models that room (`headRoom`, shared with
+  // `#2830`), so an unheld banner moves every row here by its full height, as
+  // it does in a browser. The model counts the banner's chips a line each and
+  // not its fixed slot, so the second-chip step below proves the hold against
+  // a resize the model can draw; the show and hide steps are the browser
+  // jumps themselves.
+  const DEGRADED = "summaries degraded for message: primary failed: gateway refused";
+  const push = (page, overall, headline) =>
+    deliver(page, page.stream(), `event: summaries_health\ndata: ${JSON.stringify({ overall, headline })}\n\n`);
+  const makeMessages = () => Array.from({ length: 30 }, (_, i) => message({
+    id: `70000000000000003${String(i).padStart(2, "0")}`,
+    content: longMessage(`m${i}`),
+  }));
+  const run = async (script) => {
+    const page = newPage(new Map(), script);
+    page.modelBannerRoom = true;
+    await signIn(page);
+    await showDiscord(page, makeMessages());
+    const area = page.el("scroll-area");
+    const banner = page.el("summarizer-health-banner");
+    const rows = () => page.el("discord-log").children.filter((li) => li.getAttribute("data-id"));
+    const areaTop = () => area.getBoundingClientRect().top;
+    const anchorRow = () => rows().find((li) => li.getBoundingClientRect().bottom > areaTop());
+    const rowById = (id) => rows().find((li) => li.getAttribute("data-id") === id);
+    const movedBy = (li, before) => Math.abs(li.getBoundingClientRect().top - before);
+    const park = async (top) => {
+      area.scrollTop = top;
+      await area.dispatch("scroll", {});
+      await page.settle();
+    };
+    const out = {};
+    assert.ok(area.scrollHeight > area.clientHeight * 2, "the fixture cannot scroll, so this proves nothing");
+    assert.equal(banner.hidden, true, "the premise: the banner starts hidden");
+
+    // Mid-list, a pushed degradation shows it.
+    await park(Math.round((area.scrollHeight - area.clientHeight) * 0.5));
+    const anchor = anchorRow();
+    assert.ok(anchor, "the premise: a row is on screen mid-list");
+    assert.ok(anchor.getBoundingClientRect().top < areaTop() + area.clientHeight,
+      "the premise: the anchor row is inside the window");
+    const anchorId = anchor.getAttribute("data-id");
+    const midBefore = anchor.getBoundingClientRect().top;
+    const frameBefore = areaTop();
+    await push(page, "degraded", DEGRADED);
+    assert.equal(banner.hidden, false, "the pushed degradation did not show the banner");
+    assert.ok(banner.height() > 0.5, `the premise: the banner takes room (${banner.height()}px)`);
+    out.midShow = movedBy(rowById(anchorId), midBefore);
+    out.midShowFrame = areaTop() - frameBefore;
+
+    // Mid-list, the same standing pushed again while the banner is visible
+    // (every stream reattach and client-config re-read does this) writes
+    // nothing and moves nothing.
+    const unchangedBefore = rowById(anchorId).getBoundingClientRect().top;
+    const unchangedScroll = area.scrollTop;
+    await push(page, "degraded", DEGRADED);
+    out.midUnchanged = movedBy(rowById(anchorId), unchangedBefore);
+    out.midUnchangedScroll = area.scrollTop - unchangedScroll;
+
+    // Mid-list, a pushed recovery hides it.
+    const hideBefore = rowById(anchorId).getBoundingClientRect().top;
+    await push(page, "ok", null);
+    assert.equal(banner.hidden, true, "the pushed recovery did not hide the banner");
+    out.midHide = movedBy(rowById(anchorId), hideBefore);
+
+    // Already hidden, a reader inside the bottom slack is not snapped to the
+    // newest line by a recovery that changes nothing.
+    await park(area.scrollHeight - area.clientHeight - Math.floor(sourceConstant("BOTTOM_SLACK_PX") / 2));
+    const slackBefore = area.scrollTop;
+    assert.ok(atBottomOf(area) && slackBefore < area.scrollHeight - area.clientHeight,
+      "the premise: the reader is inside the slack short of the newest line");
+    await push(page, "ok", null);
+    out.noHoldHidden = area.scrollTop - slackBefore;
+
+    // At the foot with the composer focused and a draft: show and hide keep
+    // the newest row and the composer still, and the focus and draft stay.
+    await park(area.scrollHeight);
+    assert.ok(atBottomOf(area), "the premise: the reader is at the foot");
+    const box = page.el("channel-compose-text");
+    box.focus();
+    await box.setValue("a draft the banner must not move");
+    await page.settle();
+    assert.equal(focused(page), box, "the premise: the composer holds the focus");
+    const composer = page.el("channel-composer");
+    const newestId = rows().at(-1).getAttribute("data-id");
+    const footBefore = rowById(newestId).getBoundingClientRect().top;
+    const composerBefore = composer.getBoundingClientRect().top;
+    await push(page, "degraded", DEGRADED);
+    assert.equal(banner.hidden, false, "the banner did not show over the composer");
+    out.footShow = movedBy(rowById(newestId), footBefore);
+    out.composerShow = movedBy(composer, composerBefore);
+    out.focusKeptShow = focused(page) === box;
+    out.draftKeptShow = box.value;
+    const footHideBefore = rowById(newestId).getBoundingClientRect().top;
+    const composerHideBefore = composer.getBoundingClientRect().top;
+    await push(page, "ok", null);
+    assert.equal(banner.hidden, true, "the banner did not hide over the composer");
+    out.footHide = movedBy(rowById(newestId), footHideBefore);
+    out.composerHide = movedBy(composer, composerHideBefore);
+    out.focusKeptHide = focused(page) === box;
+    out.draftKeptHide = box.value;
+    out.footKept = atBottomOf(area);
+
+    // At the very top the hold stands down: the banner appears, the scroll
+    // position stays at zero, and the first row moves down with the window.
+    await park(0);
+    const firstId = rows()[0].getAttribute("data-id");
+    const firstBefore = rowById(firstId).getBoundingClientRect().top;
+    const topFrameBefore = areaTop();
+    await push(page, "degraded", DEGRADED);
+    assert.equal(banner.hidden, false, "the banner did not show at the top");
+    out.topScrollTop = area.scrollTop;
+    out.topRowShift = rowById(firstId).getBoundingClientRect().top - firstBefore;
+    out.topFrameShift = areaTop() - topFrameBefore;
+    await push(page, "ok", null);
+
+    // A second standing grows the visible banner by a chip, and its recovery
+    // shrinks it back: the posting chip stands from sign-in, a pushed
+    // degradation adds the summaries chip beside it.
+    const growth = newPage(new Map(), script);
+    growth.modelBannerRoom = true;
+    growth.postingIdentity = { username: "fixture-bot", account_id: "U000FIXTURE", standing: "other" };
+    await signIn(growth);
+    await showDiscord(growth, makeMessages());
+    const gArea = growth.el("scroll-area");
+    const gBanner = growth.el("summarizer-health-banner");
+    const gRows = () => growth.el("discord-log").children.filter((li) => li.getAttribute("data-id"));
+    const gRowById = (id) => gRows().find((li) => li.getAttribute("data-id") === id);
+    const gPark = async (top) => {
+      gArea.scrollTop = top;
+      await gArea.dispatch("scroll", {});
+      await growth.settle();
+    };
+    assert.equal(gBanner.hidden, false, "the premise: the posting chip starts the banner up");
+    assert.ok(gBanner.height() > 0.5, `the premise: the one-chip banner takes room (${gBanner.height()}px)`);
+    await gPark(Math.round((gArea.scrollHeight - gArea.clientHeight) * 0.5));
+    const gAnchor = gRows().find((li) => li.getBoundingClientRect().bottom > gArea.getBoundingClientRect().top);
+    assert.ok(gAnchor, "the premise: a row is on screen mid-list on the growth page");
+    const gAnchorId = gAnchor.getAttribute("data-id");
+    const gBefore = gAnchor.getBoundingClientRect().top;
+    const gHeightBefore = gBanner.height();
+    const gFrameBefore = gArea.getBoundingClientRect().top;
+    await push(growth, "degraded", DEGRADED);
+    out.grew = gBanner.height() - gHeightBefore;
+    out.growthFrame = gArea.getBoundingClientRect().top - gFrameBefore;
+    out.midGrow = movedBy(gRowById(gAnchorId), gBefore);
+    const shrinkBefore = gRowById(gAnchorId).getBoundingClientRect().top;
+    await push(growth, "ok", null);
+    assert.equal(gBanner.hidden, false, "the posting chip left with the summaries recovery");
+    out.midShrink = movedBy(gRowById(gAnchorId), shrinkBefore);
+    // The posting standing re-applied unchanged, banner visible, reader
+    // inside the bottom slack: no hold, so no snap onto the newest line.
+    await gPark(gArea.scrollHeight - gArea.clientHeight - Math.floor(sourceConstant("BOTTOM_SLACK_PX") / 2));
+    const gSlackBefore = gArea.scrollTop;
+    assert.ok(atBottomOf(gArea) && gSlackBefore < gArea.scrollHeight - gArea.clientHeight,
+      "the premise: the growth reader is inside the slack short of the newest line");
+    await push(growth, "ok", null);
+    out.noHoldVisibleSlack = gArea.scrollTop - gSlackBefore;
+    return out;
+  };
+
+  const held = await run(SCRIPT);
+  assert.ok(held.midShowFrame > 0.5,
+    `the premise: showing the banner moved the list's window (${held.midShowFrame}px), so a still anchor proves the hold`);
+  assert.ok(held.midShow <= 0.5, `the reader's row moved ${held.midShow}px as the banner showed mid-list`);
+  assert.ok(held.midUnchanged <= 0.5, `the reader's row moved ${held.midUnchanged}px on an unchanged re-push while visible`);
+  assert.equal(held.midUnchangedScroll, 0, `an unchanged re-push while visible scrolled the reader by ${held.midUnchangedScroll}px`);
+  assert.ok(held.grew > 0.5, `the premise: the second chip grew the banner (${held.grew}px)`);
+  assert.ok(held.growthFrame > 0.5, `the premise: the growth moved the list's window (${held.growthFrame}px)`);
+  assert.ok(held.midGrow <= 0.5, `the reader's row moved ${held.midGrow}px as the visible banner grew by a chip`);
+  assert.ok(held.midShrink <= 0.5, `the reader's row moved ${held.midShrink}px as the visible banner shrank by a chip`);
+  assert.equal(held.noHoldVisibleSlack, 0, `an unchanged re-push with the banner visible snapped a slack reader by ${held.noHoldVisibleSlack}px`);
+  assert.ok(held.midHide <= 0.5, `the reader's row moved ${held.midHide}px as the banner hid mid-list`);
+  assert.equal(held.noHoldHidden, 0, `a recovery with the banner already hidden moved the reader by ${held.noHoldHidden}px`);
+  assert.ok(held.footShow <= 0.5, `the newest row moved ${held.footShow}px as the banner showed at the foot`);
+  assert.ok(held.composerShow <= 0.5, `the composer moved ${held.composerShow}px as the banner showed`);
+  assert.ok(held.focusKeptShow, "the composer lost the focus as the banner showed");
+  assert.equal(held.draftKeptShow, "a draft the banner must not move");
+  assert.ok(held.footHide <= 0.5, `the newest row moved ${held.footHide}px as the banner hid at the foot`);
+  assert.ok(held.composerHide <= 0.5, `the composer moved ${held.composerHide}px as the banner hid`);
+  assert.ok(held.focusKeptHide, "the composer lost the focus as the banner hid");
+  assert.equal(held.draftKeptHide, "a draft the banner must not move");
+  assert.ok(held.footKept, "the reader was left off the foot after the banner came and went");
+  assert.equal(held.topScrollTop, 0, "the hold scrolled a reader at the very top");
+  assert.ok(held.topFrameShift > 0.5, `the premise: the banner moved the window at the top (${held.topFrameShift}px)`);
+  assert.ok(Math.abs(held.topRowShift - held.topFrameShift) <= 0.5,
+    `at the top the first row should move with the window (${held.topRowShift}px against ${held.topFrameShift}px)`);
+
+  const unheld = await run(await brokenModule([{
+    file: "src/view/settings/clientconfig.ts",
+    find: "deps.holdingReader(render);",
+    replace: "render();",
+  }]));
+  assert.ok(unheld.midShow > 10, `the negative control did not move the reader (${unheld.midShow}px), so the checks above prove nothing`);
+  assert.ok(unheld.midHide > 10, `the negative control did not move the reader as the banner hid (${unheld.midHide}px)`);
+  assert.ok(unheld.midGrow > 10, `the negative control did not move the reader as the banner grew (${unheld.midGrow}px)`);
+  assert.ok(unheld.footShow > 10, `the negative control did not move the newest row (${unheld.footShow}px)`);
+});

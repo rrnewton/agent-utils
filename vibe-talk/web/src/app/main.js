@@ -9089,6 +9089,7 @@ const voiceProvider = createVoiceProvider();
  */
 const { apply: applyClientConfig, applySummarizerWarning } = createClientConfig({
   el: (id) => el(id),
+  holdingReader: (mutate) => holdingReader(mutate),
   setTitle: (title) => { document.title = title; },
   readAloud: () => readAloudOwner(),
   providerFacts, channelDirectory, serverFacts, whoIsWho,

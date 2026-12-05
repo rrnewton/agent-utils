@@ -459,6 +459,7 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
   const readAloud = owner("read", { storedWitVoice: () => "wit-1", storedReadAudioSource: () => "", readSpeed: 1 });
   const clientConfig = createClientConfig({
     el: (id) => ({ set textContent(v) { log.push(`el ${id}=${v}`); } }),
+    holdingReader: (mutate) => mutate(),
     setTitle: act("title"), readAloud: () => readAloud,
     providerFacts: owner("facts"), channelDirectory: owner("directory", { providerName: () => "Slack", channels: () => [] }),
     serverFacts: owner("server"), whoIsWho: owner("who"),
@@ -490,6 +491,10 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
 test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises and clears the banner", () => {
   const { createClientConfig } = VIEW_SETTINGS;
   const els = {};
+  // `#2831 vibe-talk-summarizer-health-banner-jump`: each hold records whether
+  // the banner stood hidden as the hold began, so a show, a hide, and a
+  // render that holds nothing are told apart.
+  const holds = [];
   const clientConfig = createClientConfig({
     el: (id) => (els[id] ||= {
       textContent: "", hidden: true, children: [],
@@ -501,9 +506,18 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
         this.textContent = nodes.map((n) => n.textContent).join("");
       },
     }),
+    holdingReader: (mutate) => {
+      holds.push(els["summarizer-health-banner"].hidden);
+      mutate();
+    },
   });
   clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.deepEqual(holds, [true], "showing the banner took no reader hold");
   assert.equal(els["summarizer-health-banner"].hidden, false);
+  // `#2831`: the same standing again while visible (every reattach and
+  // re-read does this) writes nothing and holds nothing.
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.deepEqual(holds, [true], "an unchanged re-push while visible took a reader hold");
   // Liaison 1706 (R5): the open banner is one short line; the full reason is behind it.
   assert.equal(els["summarizer-health-detail"].textContent, "Summaries may be incomplete");
   assert.equal(els["summarizer-health-full"].hidden, false);
@@ -512,8 +526,14 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
     "summaries degraded for message: primary failed: boom",
   );
   clientConfig.applySummarizerWarning("");
+  assert.deepEqual(holds, [true, false], "hiding the banner took no reader hold");
   assert.equal(els["summarizer-health-banner"].hidden, true, "a cleared warning left the banner up");
   assert.equal(els["summarizer-health-detail"].textContent, "");
+  // `#2831`: the same standing again writes nothing and holds nothing, and a
+  // render that leaves the hidden banner hidden holds nothing either.
+  clientConfig.applySummarizerWarning("");
+  clientConfig.applyPostingIdentity({ username: "fixture-owner", standing: "owner" });
+  assert.deepEqual(holds, [true, false], "a render that changed nothing on screen took a reader hold");
   // `#2723` posting half: not the owner names the username on banner and Settings.
   clientConfig.applyPostingIdentity({ username: "fixture-bot", standing: "other" });
   assert.equal(els["summarizer-health-banner"].hidden, false);
@@ -548,6 +568,9 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   clientConfig.applyPostingIdentity({ username: "fixture-bot", standing: "expected" });
   assert.equal(els["summarizer-health-banner"].hidden, true, "an expected bot raised a banner");
   assert.equal(els["posting-as"].textContent, "Posting as fixture-bot");
+  // `#2831`: every show, hide, and visible-to-visible resize above ran inside
+  // the hold (hidden at entry only for the two shows); nothing else held.
+  assert.deepEqual(holds, [true, false, true, false, false, false, false]);
 });
 
 test("`#624 voice-page-modularity`: sign-in shows the main screen on a network failure and sign-in on a refusal", async () => {

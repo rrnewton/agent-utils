@@ -68,6 +68,8 @@ export interface ClientConfigLike {
 
 export interface ClientConfigDependencies {
   el(id: string): HTMLElement;
+  /** Run `mutate`, the reader held where they are (`holdingReader`). */
+  holdingReader(mutate: () => void): void;
   setTitle(title: string): void;
   readAloud(): ReadAloudConfigTarget;
   providerFacts: {
@@ -148,6 +150,17 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
   let summariesWarning = "";
   let postingShort = "";
   let postingDetail = "";
+  // `#2831 vibe-talk-summarizer-health-banner-jump`: what the banner last
+  // rendered, so a standing re-applied unchanged writes nothing and takes no
+  // hold. The banner stands in flow above the list, so every render that
+  // shows, hides, or resizes it runs with the reader held (`holdingReader`),
+  // as the error panel's does; a render that leaves a hidden banner hidden
+  // moves nothing on screen and holds nothing, since holding would snap a
+  // reader inside the bottom slack onto the newest line. A visible-to-visible
+  // render that changes no height (the banner's fixed slot absorbs a second
+  // chip) can then only re-pin such a reader to the foot, which is harmless
+  // at rest-slack size and keeps any real resize held.
+  let renderedSignature = "";
   function renderHealthBanner(): void {
     const shortLines: string[] = [];
     const fullLines: string[] = [];
@@ -165,24 +178,36 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
       shortLines.push(postingShort);
       fullLines.push(postingDetail);
     }
-    const detail = deps.el("summarizer-health-detail");
-    const doc = detail.ownerDocument;
-    if (doc && typeof detail.replaceChildren === "function") {
-      detail.replaceChildren(
-        ...shortLines.map((line) => {
-          const chip = doc.createElement("span");
-          chip.className = "health-line";
-          chip.textContent = line;
-          chip.title = line;
-          return chip;
-        }),
-      );
-    } else {
-      detail.textContent = shortLines.join("\n");
-    }
-    deps.el("summarizer-health-full-text").textContent = fullLines.join("\n");
-    deps.el("summarizer-health-full").hidden = fullLines.length === 0;
-    deps.el("summarizer-health-banner").hidden = shortLines.length === 0;
+    const signature = `${shortLines.join("\n")}\n\0\n${fullLines.join("\n")}`;
+    if (signature === renderedSignature) return;
+    renderedSignature = signature;
+    const banner = deps.el("summarizer-health-banner");
+    const render = (): void => {
+      const showing = shortLines.length > 0;
+      // Hide before clearing: the banner leaves at the height it stands at,
+      // rather than shrinking in place first and leaving second.
+      if (!showing) banner.hidden = true;
+      const detail = deps.el("summarizer-health-detail");
+      const doc = detail.ownerDocument;
+      if (doc && typeof detail.replaceChildren === "function") {
+        detail.replaceChildren(
+          ...shortLines.map((line) => {
+            const chip = doc.createElement("span");
+            chip.className = "health-line";
+            chip.textContent = line;
+            chip.title = line;
+            return chip;
+          }),
+        );
+      } else {
+        detail.textContent = shortLines.join("\n");
+      }
+      deps.el("summarizer-health-full-text").textContent = fullLines.join("\n");
+      deps.el("summarizer-health-full").hidden = fullLines.length === 0;
+      if (showing) banner.hidden = false;
+    };
+    if (banner.hidden && shortLines.length === 0) render();
+    else deps.holdingReader(render);
   }
 
   function applySummarizerWarning(warning: string): void {
