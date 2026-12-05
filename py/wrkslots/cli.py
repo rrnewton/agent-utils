@@ -36307,7 +36307,7 @@ def _assert_eden_checkout_safe(
     """Eden analogue of the git safety proof: daemon, revision, clean tree."""
 
     if runner is None:
-        runner = _eden_remove_sl
+        runner = _eden_runner
 
     path = _stored_path(config, checkout.path, "checkout path")
     slot_path = _eden_slot_path(config, path, checkout)
@@ -36350,9 +36350,14 @@ def _assert_checkout_safe(
     eden_generation: int | None = None,
     eden_created_at: str | None = None,
     eden_candidates_since: str | None = None,
+    removal_eden: bool = False,
 ) -> Checkout:
     if checkout.vcs == "eden":
-        safe = _assert_eden_checkout_safe(config, checkout)
+        safe = _assert_eden_checkout_safe(
+            config,
+            checkout,
+            runner=_eden_remove_sl if removal_eden else None,
+        )
         if accounting and accounting_sink is not None:
             # Sapling draft accounting (#1702): without this the
             # finish totals rested entirely on the --validation
@@ -36364,13 +36369,16 @@ def _assert_checkout_safe(
             try:
                 if eden_slot is None:
                     acct_entry = eden.classify_drafts(
-                        _accounting_runner(_eden_runner), str(mount),
-                        safe.name, safe.head
+                        _accounting_runner(
+                            _eden_runner, offline=removal_eden
+                        ),
+                        str(mount), safe.name, safe.head
                     )
                 else:
                     own_nodes = _eden_scoped_draft_nodes(
                         config, safe, slot=eden_slot,
-                        generation=eden_generation, runner=_eden_runner,
+                        generation=eden_generation,
+                        runner=_eden_remove_sl if removal_eden else _eden_runner,
                         author=(
                             None if config.identity is None else
                             f"{config.identity.name} <{config.identity.email}>"
@@ -36379,8 +36387,10 @@ def _assert_checkout_safe(
                         candidates_since=eden_candidates_since,
                     )
                     acct_entry = eden.classify_drafts(
-                        _accounting_runner(_eden_runner), str(mount),
-                        safe.name, safe.head,
+                        _accounting_runner(
+                            _eden_runner, offline=removal_eden
+                        ),
+                        str(mount), safe.name, safe.head,
                         own_nodes=own_nodes,
                         own_author=(
                             None if config.identity is None else
@@ -46841,6 +46851,7 @@ def _handoff_preconditions(
     ignored_sink: dict[str, tuple[_IgnoredFile, ...]] | None = None,
     expected_ignored: Mapping[str, tuple[_IgnoredFile, ...]] | None = None,
     eden_candidates_since: str | None = None,
+    removal_eden: bool = False,
 ) -> tuple[Path, tuple[Checkout, ...]]:
     _assert_record_paths(config, record)
     slot_path = _assert_slot_contents(config, record)
@@ -46861,6 +46872,7 @@ def _handoff_preconditions(
             eden_generation=record.generation,
             eden_created_at=record.created_at,
             eden_candidates_since=eden_candidates_since,
+            removal_eden=removal_eden,
         )
         for item in record.checkouts
     )
@@ -46901,6 +46913,7 @@ def _remove_preconditions(
         accounting_sink=accounting_sink,
         expected_ignored=expected_ignored,
         eden_candidates_since=record.handoff.recorded_at,
+        removal_eden=True,
     )
     _landed, _opened, unaccounted = _accounting_totals(accounting_sink)
     allowed = frozenset(record.handoff.discarded_unaccounted)
@@ -47068,7 +47081,11 @@ def _reclaim_preconditions(
     final: list[Checkout] = []
     for checkout in record.checkouts:
         if checkout.vcs == "eden":
-            final.append(_assert_eden_checkout_safe(config, checkout))
+            final.append(
+                _assert_eden_checkout_safe(
+                    config, checkout, runner=_eden_remove_sl
+                )
+            )
             continue
         path = _stored_path(config, checkout.path, "checkout path")
         _relative, repository = _stored_repository_path(config, checkout.repository)
@@ -51592,7 +51609,12 @@ def _refuse_eden_salvage_before_locks(
         rc2, ident, _e = _eden_remove_sl(
             ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
         )
-        current = ident.strip() if rc2 == 0 else ""
+        if rc2 != 0:
+            raise Refusal(
+                f"checkout {checkout.name} Sapling revision read "
+                f"failed: {_e.strip()}; slot unchanged"
+            )
+        current = ident.strip()
         if eden.salvage_needed(status, current, checkout.head):
             dirty = [
                 line[2:]
@@ -51630,7 +51652,9 @@ def _eden_remove_sl(argv: Sequence[str]) -> tuple[int, str, str]:
         raise Refusal(f"Eden Sapling call failed: {exc}") from exc
 
 
-def _accounting_runner(runner: eden.Runner) -> eden.Runner:
+def _accounting_runner(
+    runner: eden.Runner, *, offline: bool = False
+) -> eden.Runner:
     """The runner for draft-accounting queries, capped (review S1).
 
     Only accounting calls get the 120 s cap, converted to a failed
@@ -51641,7 +51665,8 @@ def _accounting_runner(runner: eden.Runner) -> eden.Runner:
     accepts_timeout = eden._runner_accepts_timeout(runner)
 
     def run(argv: Sequence[str]) -> tuple[int, str, str]:
-        argv = _eden_offline_argv(argv)
+        if offline:
+            argv = _eden_offline_argv(argv)
         if not accepts_timeout:
             return runner(argv)
         try:
@@ -75336,8 +75361,32 @@ def _finish_remove_paths_in_policy(
                 rc2, ident, _e = _eden_remove_sl(
                     ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
                 )
-                current = ident.strip() if rc2 == 0 else ""
+                if rc2 != 0:
+                    raise Refusal(
+                        f"Eden salvage revision read failed for checkout "
+                        f"{checkout.name}: {_e.strip()}; slot unchanged"
+                    )
+                current = ident.strip()
                 if eden.salvage_needed(status, current, checkout.head):
+                    if finish.mode == "remove":
+                        # A fresh removal never salvages under the
+                        # locks (#2827): the pre-lock check refused
+                        # salvage-needed checkouts, so reaching here
+                        # means the checkout changed inside the
+                        # locked window. A journaled resume
+                        # (mode from the journal phase) keeps the
+                        # base salvage below, bounded per call.
+                        dirty = [
+                            line[2:]
+                            for line in status.splitlines()
+                            if len(line) > 2 and line[1] == " "
+                        ]
+                        paths = dirty or [checkout.path]
+                        raise Refusal(
+                            f"Eden salvage needed for {', '.join(paths)}; "
+                            "slot unchanged; salvage by hand or with "
+                            "the #2824 path"
+                        )
                     dest = config.control / "wrkslots-salvage" / f"{record.slot}-{checkout.name}"
                     dest.mkdir(parents=True, exist_ok=True)
                     for argv, output_file in eden.salvage_commands(

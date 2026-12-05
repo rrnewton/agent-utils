@@ -1503,7 +1503,9 @@ def _eden_agent_row(
 
 
 def test_eden_remove_clean_same_revision_skips_salvage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
 ) -> None:
     """#2827: sl id's short hash must not trigger salvage.
 
@@ -1543,6 +1545,10 @@ def test_eden_remove_salvage_needed_refuses_before_locks(
     daemon = _StubEdenSalvage(mount)
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
 
+    def forbidden_locks(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("a global lock was taken before the refusal")
+
+    monkeypatch.setattr(wrkslots_cli, "_mutation_locks", forbidden_locks)
     args = _cli_args(
         root,
         "remove",
@@ -1562,6 +1568,10 @@ def test_eden_remove_salvage_needed_refuses_before_locks(
     assert wrkslots_cli._outstanding_journals(config) == []
     assert mount.is_dir()
     assert not any("bundle" in argv for argv in daemon.calls)
+    sl_calls = [argv for argv in daemon.calls if argv and argv[0] == "sl"]
+    assert sl_calls and all(
+        "extensions.commitcloud=!" in argv for argv in sl_calls
+    )
 
 
 def test_eden_remove_dirty_refuses_naming_paths(
@@ -4599,3 +4609,18 @@ def test_eden_remove_not_mounted_refused_as_before(
         "eden-a"
     ]
     assert wrkslots_cli._outstanding_journals(config) == []
+
+
+def test_eden_remove_sl_timeout_refuses_by_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Sapling call past the bound refuses by name (#2827)."""
+
+    def timing_out(
+        argv: Sequence[str], timeout: float | None = None
+    ) -> tuple[int, str, str]:
+        raise subprocess.TimeoutExpired(list(argv), timeout or 0)
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", timing_out)
+    with pytest.raises(wrkslots_cli.Refusal, match="timed out after 120"):
+        wrkslots_cli._eden_remove_sl(["sl", "-R", "/mount", "status"])
