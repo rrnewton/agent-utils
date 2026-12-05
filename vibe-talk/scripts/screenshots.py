@@ -5181,6 +5181,11 @@ def _act_thread_card_binding(driver: Driver) -> None:
           };
         }"""
     )
+    # A kept Discuss panel (restored open from the previous scene) covers the cards:
+    # close it before pressing the opener, as a reader would.
+    if bool(driver.js("window.__visible('discuss-panel')")):
+        driver.click("discuss-open")
+        page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
     page.click(f"#side-cards > li[data-id='{threads['newer']}'] .side-card-open")
     # Discuss opens over the opened thread (its helper reloads the page, which would
     # put the thread away again): press its button and wait for the panel's scope.
