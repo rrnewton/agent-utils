@@ -64474,15 +64474,17 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     and for every ancestor (any other errno -- EACCES, EIO, a dead
     mount -- keeps the row, and the walk never climbs past an
     unreadable directory); nothing is mounted at or below the path;
-    a per-slot image record on any ancestor slot directory refuses;
-    and for a path under the managed worktrees root (slots and
-    validation slots alike) the configured image must be mounted --
-    in the direct layout its validate bind must be the image's --
-    no bind record may target the path or an ancestor without a
-    mount, and the slot's subvolume must be absent from the mounted
-    image (``_absent_beneath``). With no image configured, a path
-    under the project root is proven through its parent descriptor
-    on the control directory's mount (``_plain_absence_unproven``).
+    a per-slot image record on the path itself or any ancestor slot
+    directory refuses; and for a path under the managed worktrees
+    root (slots and validation slots alike) the configured image
+    must be mounted -- in the direct layout its validate bind must
+    be the image's -- no bind record may target the path or an
+    ancestor without a mount, and the slot's subvolume must be
+    absent from the mounted image (``_absent_beneath``). A path
+    under the project root but outside the managed tree is proven
+    through its parent descriptor on the control directory's mount
+    (``_plain_absence_unproven``) in both branches; outside the
+    root, absence rests on the lstat proof and the mount table.
     The judgement is in the caller's mount view: a jailed launcher
     view is not the services' view, so run reap where the slots'
     mounts are visible.

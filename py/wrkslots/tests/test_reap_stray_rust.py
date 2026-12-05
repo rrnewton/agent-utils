@@ -266,6 +266,27 @@ def test_reap_stray_rust_fails_closed_on_malformed_active(tmp_path: Path) -> Non
     assert stray.exists()
 
 
+def test_reap_stray_rust_refuses_event_only_machine(tmp_path: Path) -> None:
+    # S2: a machine with an event log but no ACTIVE shard refuses
+    # by name; a missing ACTIVE never means the machine owns
+    # nothing, so the present stray survives.
+    rust_root = _fixture(tmp_path / "rust")
+    stray = _stray(tmp_path / "rust")
+    control = rust_root / "worktrees"
+    (control / "EVENTS.node-a").mkdir(parents=True, exist_ok=True)
+    (control / "ARCHIVED.node-a.json").write_text(
+        json.dumps(
+            {"schema": 2, "machine": "node-a", "revision": 1, "records": []}
+        )
+    )
+    result = _rust(
+        rust_root, tmp_path / "rust" / "upstream-repo", apply=True, fmt="json"
+    )
+    assert result.returncode != 0
+    assert "missing active state for machine node-a" in result.stderr
+    assert stray.exists()
+
+
 def test_reap_stray_rust_apply_reaps(tmp_path: Path) -> None:
     rust_root = _fixture(tmp_path / "rust")
     stray = _stray(tmp_path / "rust")

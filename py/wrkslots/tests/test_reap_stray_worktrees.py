@@ -828,6 +828,46 @@ def test_reap_report_prints_when_a_later_repository_cannot_list(
     }
 
 
+def test_stray_absence_proof_image_branch_proves_under_root_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S1: with an image configured, an under-root path outside the
+    # managed tree still gets the parent-descriptor mount proof.
+    root = _fixture(tmp_path / "case")
+    config = _slots_config(root)
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_plain_absence_unproven",
+        lambda *_args: "parent reaches mount 9, not the control mount (test)",
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(
+        config, root / "agent-utils" / "gone-checkout"
+    )
+    assert unproven is not None and "control mount" in unproven
+
+
+def test_reap_apply_refuses_when_fenced_listing_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # S3: a fenced-sibling listing error other than ENOENT refuses
+    # the reap before anything acts.
+    root = _fixture(tmp_path / "case")
+    rc, _out, err = _python_create(root, fmt="json")
+    assert rc == 0, err
+    stray = _stray(tmp_path / "case")
+    real_iterdir = Path.iterdir
+
+    def denied(self: Path) -> object:
+        if self == root / "worktrees":
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", denied)
+    with pytest.raises(wrkslots_cli.Refusal, match="fenced siblings"):
+        _run(root, apply=True)
+    assert stray.exists()
+
+
 def test_no_repository_wide_worktree_prune_in_product_code() -> None:
     # #2497/S3 pin: no repository-wide `git worktree prune` call site
     # in either edition's wrkslots product code. Scope is wrkslots

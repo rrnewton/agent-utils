@@ -183,20 +183,19 @@ pub(crate) fn reap_stray_worktrees(
                 Err(error) if key == "records" && error.kind() == std::io::ErrorKind::NotFound => {
                     continue;
                 }
-                Err(error)
-                    if key == "slots"
-                        && error.kind() == std::io::ErrorKind::NotFound
-                        && !cfg.control.join(format!("EVENTS.{machine}")).is_dir() =>
-                {
-                    continue;
-                }
-                Err(error)
-                    if key == "slots" && error.kind() == std::io::ErrorKind::NotFound =>
-                {
+                Err(error) if key == "slots" && error.kind() == std::io::ErrorKind::NotFound => {
+                    // A missing ACTIVE shard never means the machine
+                    // owns nothing: refuse, as the Python edition
+                    // does ("missing active state").
+                    let hint = if cfg.control.join(format!("EVENTS.{machine}")).is_dir() {
+                        "; its event log is not folded by this edition, run reap-stray-worktrees through the Python edition"
+                    } else {
+                        ""
+                    };
                     return Err(format!(
-                        "{} is missing for machine {machine}, whose event log this edition does not fold; run reap-stray-worktrees through the Python edition",
+                        "missing active state for machine {machine} ({}){hint}",
                         doc_path.display()
-                    ))
+                    ));
                 }
                 Err(error) => return Err(format!("cannot read {}: {error}", doc_path.display())),
             };
