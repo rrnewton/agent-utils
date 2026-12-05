@@ -5096,12 +5096,29 @@ def _binding_posts(driver: Driver) -> dict[str, str]:
               { headers: { authorization: `Bearer ${token}` } });
             return threadId;
           };
+          // Reuse the set an earlier scene already posted on this server: posting a
+          // fresh set per scene-run accumulates threads until the cache residency
+          // evicts the older roots and their summaries vanish.
+          const existing = await (await fetch(`/api/v1/channels/${channel}/timeline?view=threads&limit=50`,
+            { headers: { authorization: `Bearer ${token}` } })).json().catch(() => null);
+          const byContent = {};
+          for (const summary of (existing && existing.threads) || []) {
+            if (summary.root && !(summary.root.content in byContent)) byContent[summary.root.content] = summary.id;
+          }
+          const wanted = {
+            older: '!@fake-agent first pin', plain: 'an ordinary thread',
+            reserved: '!@archive reserved name', long: '!@a-very-long-agent-name-012345678 long pin',
+            newer: '!@fake-agent second pin',
+          };
+          if (Object.values(wanted).every((text) => text in byContent)) {
+            return Object.fromEntries(Object.entries(wanted).map(([role, text]) => [role, byContent[text]]));
+          }
           return {
-            older: await thread('!@fake-agent first pin', 1),
-            plain: await thread('an ordinary thread', 1),
-            reserved: await thread('!@archive reserved name', 1),
-            long: await thread('!@a-very-long-agent-name-012345678 long pin', 1),
-            newer: await thread('!@fake-agent second pin', 130),
+            older: await thread(wanted.older, 1),
+            plain: await thread(wanted.plain, 1),
+            reserved: await thread(wanted.reserved, 1),
+            long: await thread(wanted.long, 1),
+            newer: await thread(wanted.newer, 130),
           };
         }"""
     )
