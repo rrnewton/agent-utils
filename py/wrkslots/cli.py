@@ -35969,9 +35969,12 @@ def _capture_eden_draft_ledger(
                 current_nodes if current_nodes is not None
                 else eden.draft_stack_nodes(runner, mount)
             )
-        except eden.EdenError as exc:
+        except (eden.EdenError, Refusal) as exc:
             # A failed capture never wipes recorded nodes, rebuild
             # included: replace affects only the success path (B2).
+            # A removal-path capture timeout raises Refusal from the
+            # bounded runner (#2827); it records last_error the same
+            # way, so finish keeps refusing until a capture succeeds.
             failed = eden.DraftLedger(
                 slot=slot,
                 checkout=checkout.name,
@@ -51569,11 +51572,14 @@ def _refuse_eden_salvage_before_locks(
     under the global locks froze every heartbeat on the host
     behind one Sapling network wait. Until the lock-free salvage
     path lands, a removal whose Eden checkout needs salvage
-    refuses here, by name, with the slot unchanged. A checkout
-    with an outstanding finish journal is a resume, not a fresh
-    removal: the locked sequence handles it as before. A
-    not-mounted checkout likewise falls through to the locked
-    sequence, which refuses or resumes exactly as before.
+    refuses here, by name, with the slot unchanged, and the
+    locked sequence refuses the same way if the checkout changes
+    inside the locked window. A checkout with an outstanding
+    finish journal is a resume: this check skips it, and the
+    locked sequence refuses salvage-needed resumes by name too,
+    keeping the journal. A not-mounted checkout likewise falls
+    through to the locked sequence, which refuses or resumes
+    exactly as before.
     """
 
     if record is None or record.slot_type != "agent":
@@ -75368,40 +75374,26 @@ def _finish_remove_paths_in_policy(
                     )
                 current = ident.strip()
                 if eden.salvage_needed(status, current, checkout.head):
-                    if finish.mode == "remove":
-                        # A fresh removal never salvages under the
-                        # locks (#2827): the pre-lock check refused
-                        # salvage-needed checkouts, so reaching here
-                        # means the checkout changed inside the
-                        # locked window. A journaled resume
-                        # (mode from the journal phase) keeps the
-                        # base salvage below, bounded per call.
-                        dirty = [
-                            line[2:]
-                            for line in status.splitlines()
-                            if len(line) > 2 and line[1] == " "
-                        ]
-                        paths = dirty or [checkout.path]
-                        raise Refusal(
-                            f"Eden salvage needed for {', '.join(paths)}; "
-                            "slot unchanged; salvage by hand or with "
-                            "the #2824 path"
-                        )
-                    dest = config.control / "wrkslots-salvage" / f"{record.slot}-{checkout.name}"
-                    dest.mkdir(parents=True, exist_ok=True)
-                    for argv, output_file in eden.salvage_commands(
-                        str(mount), dest
-                    ):
-                        rc3, out3, err3 = _eden_remove_sl(list(argv))
-                        if rc3 != 0:
-                            raise Refusal(f"Eden salvage failed: {err3.strip()}")
-                        if output_file is not None:
-                            Path(output_file).write_text(
-                                out3, encoding="utf-8", errors="surrogateescape"
-                            )
-                    for saved in dest.iterdir():
-                        if saved.is_file():
-                            saved.read_bytes()
+                    # No salvage runs under the locks, on any route
+                    # (#2827): a fresh removal was refused before
+                    # the locks, so reaching here means the
+                    # checkout changed inside the locked window or
+                    # this is a journaled resume whose checkout
+                    # changed after its journal. Either way the
+                    # refusal keeps the slot (and any journal)
+                    # for the operator.
+                    dirty = [
+                        line[2:]
+                        for line in status.splitlines()
+                        if len(line) > 2 and line[1] == " "
+                    ]
+                    paths = dirty or [checkout.path]
+                    raise Refusal(
+                        f"Eden salvage needed for {', '.join(paths)}; "
+                        "slot unchanged; salvage by hand or with "
+                        "the #2824 path, then rerun remove (a "
+                        "journaled resume keeps its journal)"
+                    )
             targets: tuple[str, ...]
             if not_mounted:
                 targets = ()

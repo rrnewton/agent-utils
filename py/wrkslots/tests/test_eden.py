@@ -398,7 +398,12 @@ def test_trial_record_shape_replays(tmp_path: Path) -> None:
             pid=1, start_ticks=1, boot_id="boot", host_id="host", cgroup_path="/"
         ),
         coordinator_recovery_note=None,
-        handoff=None,
+        handoff=wrkslots_cli.Handoff(
+            recorded_at="2026-11-15T00:00:00Z",
+            validation=(),
+            limitations=(),
+            continuation="done",
+        ),
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -531,7 +536,12 @@ def test_storage_consistency_skips_eden_backing(tmp_path: Path) -> None:
             pid=1, start_ticks=1, boot_id="boot", host_id="host", cgroup_path="/"
         ),
         coordinator_recovery_note=None,
-        handoff=None,
+        handoff=wrkslots_cli.Handoff(
+            recorded_at="2026-11-15T00:00:00Z",
+            validation=(),
+            limitations=(),
+            continuation="done",
+        ),
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -655,7 +665,12 @@ def _eden_validate_record(
         owner=None,
         coordinator_lease=identity,
         coordinator_recovery_note=None,
-        handoff=None,
+        handoff=wrkslots_cli.Handoff(
+            recorded_at="2026-11-15T00:00:00Z",
+            validation=(),
+            limitations=(),
+            continuation="done",
+        ),
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -1470,7 +1485,12 @@ def _eden_agent_row(
         ),
         coordinator_lease=wrkslots_cli._read_process_identity(os.getpid()),
         coordinator_recovery_note=None,
-        handoff=None,
+        handoff=wrkslots_cli.Handoff(
+            recorded_at="2026-11-15T00:00:00Z",
+            validation=(),
+            limitations=(),
+            continuation="done",
+        ),
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
@@ -1738,7 +1758,12 @@ def test_remove_resumes_when_eden_lists_the_checkout_not_mounted(
         owner=None,
         coordinator_lease=identity,
         coordinator_recovery_note=None,
-        handoff=None,
+        handoff=wrkslots_cli.Handoff(
+            recorded_at="2026-11-15T00:00:00Z",
+            validation=(),
+            limitations=(),
+            continuation="done",
+        ),
         checkouts=(
             wrkslots_cli.Checkout(
                 name="main",
