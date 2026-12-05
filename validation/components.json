@@ -692,6 +692,7 @@
         "py/wrkslots/tests/test_worktrees_image_migrate_rust.py",
         "py/wrkslots/tests/test_worktrees_image_status_rust.py",
         "py/wrkslots/tests/test_worktrees_image_writers_rust.py",
+        "py/wrkslots/tests/test_writer_lock_scope.py",
         "py/wrkslots/tests/test_yamlconfig.py",
         "py/wrkslots/tests/test_yamlconfig_rust.py"
       ]

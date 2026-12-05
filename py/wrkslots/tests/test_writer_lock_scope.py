@@ -1,0 +1,514 @@
+"""write-handoff and release warm the event memo before the locks (#2835).
+
+Both commands used to run the whole-fleet validation inside the exclusive
+mutation locks on a cold per-process event memo, so every call parsed and
+chain-verified every event file while holding the locks, and fleet-wide
+dead-mount probing started one child process per FUSE mount in the same
+hold. A herd of writers therefore drained at one full parse per writer.
+
+These tests pin where the work runs now, by counting instrumented
+operations split by whether the exclusive lock is held, never by wall
+time: the fleet validation runs once before the locks through the
+lock-free `_once` form, the locked validation still decides, and under
+the locks only the acted slot's mounts are probed. Bounds on thread
+waits below are harness backstops only; every verdict is a count, an
+event, or a refusal.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import fcntl
+import io
+import json
+import os
+import threading
+from collections.abc import Callable
+from pathlib import Path
+
+import pytest
+
+from wrkslots import cli, slotimage
+from wrkslots.tests.test_lifecycle import (
+    checkout,
+    command,
+    control_directory,
+    create,
+    make_project,
+    raw_command,
+)
+
+
+@pytest.fixture(autouse=True)
+def fixture_machine(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WRKSLOTS_MACHINE", "testhost")
+    monkeypatch.setenv("WRKSLOTS_LOCK_ORDER_CHECK", "1")
+
+
+def _flock_held(path: Path) -> bool:
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return False
+    finally:
+        os.close(fd)
+
+
+def _exclusive_held(project: Path) -> bool:
+    """Is the ACTIVE registry write lock held, by anyone?"""
+
+    registry = control_directory(project) / "ACTIVE.global.lock"
+    return registry.exists() and _flock_held(registry)
+
+
+class _Ledger:
+    """Count parses, mount probes, and lock-free validations by lock state."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+        self.project = project
+        self.parses: list[tuple[str, bool]] = []
+        self.probes: list[tuple[str, bool, str]] = []
+        self.validations: list[tuple[bool, bool]] = []
+        self.on_first_free_parse: Callable[[], None] | None = None
+        self.settled_total = 0
+        self.settled_parsed = threading.Event()
+        parse = cli._event_from_path
+
+        def counted_parse(
+            path: Path,
+            machine: str,
+            expected_sequence: int,
+            previous: str,
+            *,
+            require_filename: bool = True,
+        ) -> dict[str, object]:
+            held = _exclusive_held(self.project)
+            self.parses.append((str(path), held))
+            if not held and self.on_first_free_parse is not None:
+                hook = self.on_first_free_parse
+                self.on_first_free_parse = None
+                hook()
+            settled_seen = {name for name, _held in self.parses}
+            if self.settled_total and len(settled_seen) >= self.settled_total:
+                self.settled_parsed.set()
+            return parse(
+                path,
+                machine,
+                expected_sequence,
+                previous,
+                require_filename=require_filename,
+            )
+
+        monkeypatch.setattr(cli, "_event_from_path", counted_parse)
+        probe = getattr(cli, "_mount_point_probe", None)
+
+        def counted_probe(point: Path) -> str:
+            held = _exclusive_held(self.project)
+            result = probe(point) if probe is not None else "unproven"
+            self.probes.append((str(point), held, result))
+            return result
+
+        monkeypatch.setattr(cli, "_mount_point_probe", counted_probe, raising=False)
+        validate_once = cli._validate_global_state_once
+
+        def counted_validate_once(
+            config: cli.Config, *, require_repository: bool = True
+        ) -> tuple[list[cli.ActiveState], list[cli.ArchiveState]]:
+            self.validations.append(
+                (_exclusive_held(self.project), require_repository)
+            )
+            return validate_once(config, require_repository=require_repository)
+
+        monkeypatch.setattr(cli, "_validate_global_state_once", counted_validate_once)
+
+    def settled_under_lock(self, settled: set[str]) -> set[str]:
+        return {name for name, held in self.parses if held and name in settled}
+
+    def settled_before_lock(self, settled: set[str]) -> set[str]:
+        return {name for name, held in self.parses if not held and name in settled}
+
+    def probes_for(self, point: Path) -> list[tuple[bool, str]]:
+        return [
+            (held, result)
+            for name, held, result in self.probes
+            if name == str(point)
+        ]
+
+
+def _event_paths(project: Path) -> list[Path]:
+    return sorted((control_directory(project) / "EVENTS.testhost").glob("*.json"))
+
+
+def _settle(monkeypatch: pytest.MonkeyPatch, project: Path) -> set[str]:
+    """Move the memo clock past the stability window; return settled paths."""
+
+    paths = _event_paths(project)
+    clock = max(os.lstat(path).st_ctime_ns for path in paths)
+    clock += cli._EVENT_MEMO_STABLE_NS
+    monkeypatch.setattr(cli, "_event_memo_clock_ns", lambda: clock)
+    return {str(path) for path in paths}
+
+
+def _project_with_slots(tmp_path: Path, count: int = 3) -> Path:
+    project, _repository, _remote = make_project(tmp_path)
+    for index in range(1, count + 1):
+        made = create(
+            project,
+            slot=f"slot{index:02d}",
+            agent=f"codex-{index}",
+            branch=f"codex/task{index}",
+        )
+        assert made.returncode == 0, made.stderr
+    return project
+
+
+def _handoff_source(tmp_path: Path) -> Path:
+    source = tmp_path / "handoff-input.md"
+    source.write_text("continue from the published commit\n", encoding="utf-8")
+    return source
+
+
+def _write_handoff_argv(project: Path, source: Path) -> list[str]:
+    return [
+        "--project-root", str(project), "write-handoff", "slot01",
+        "--agent", "codex-1", "--owner-pid", str(os.getpid()),
+        "--expected-generation", "1", "--from-file", str(source),
+    ]
+
+
+def _release_argv(project: Path) -> list[str]:
+    return [
+        "--project-root", str(project), "release", "slot01",
+        "--agent", "codex-1", "--owner-pid", str(os.getpid()),
+        "--expected-generation", "1",
+    ]
+
+
+def _published_handoff(project: Path, source: Path) -> None:
+    done = raw_command(
+        project,
+        "write-handoff", "slot01", "--agent", "codex-1",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+        "--from-file", str(source),
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def _run_in_thread(argv: list[str]) -> tuple[threading.Thread, dict[str, object]]:
+    outcome: dict[str, object] = {}
+
+    def run() -> None:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                outcome["rc"] = cli.main(argv)
+        except BaseException as exc:  # noqa: BLE001 -- reported by the assert below
+            outcome["error"] = exc
+        outcome["out"] = stdout.getvalue()
+        outcome["err"] = stderr.getvalue()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    return thread, outcome
+
+
+def _fake_mounts(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    points: list[Path],
+    dead: list[Path],
+) -> None:
+    """List `points` as FUSE mounts; the probe child reports `dead` as dead."""
+
+    table = "24 1 0:22 / / rw shared:1 - ext4 /dev/root rw\n" + "".join(
+        f"{100 + index} 24 0:{276 + index} / {point} rw,nosuid,nodev "
+        f"shared:{9 + index} - fuse edenfs: rw,user_id=1000\n"
+        for index, point in enumerate(points)
+    )
+    fake = tmp_path / "fake-mountinfo"
+    fake.write_text(table)
+    monkeypatch.setattr(cli, "_SELF_MOUNTINFO", fake)
+    monkeypatch.setattr(
+        slotimage, "mount_table", lambda mountinfo=None: slotimage._parse_mount_table(table)
+    )
+    monkeypatch.setenv(
+        "WRKSLOTS_TEST_DEAD_MOUNT_PATHS",
+        os.pathsep.join(str(point) for point in dead),
+    )
+
+
+def test_write_handoff_parses_no_settled_event_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    settled = _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+    events_before = len(_event_paths(project))
+
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 0, (
+        capsys.readouterr().err
+    )
+
+    # The warming parsed every settled file before the locks; the locked
+    # section parsed none of them again.
+    assert ledger.settled_before_lock(settled) == settled
+    assert ledger.settled_under_lock(settled) == set()
+    config = cli._load_config(str(project), "testhost")
+    assert cli._handoff_sidecar_path(config, "slot01", 1).is_file()
+    kinds = [event["kind"] for event in cli._load_events(config)]
+    assert "handoff-written" in kinds
+    assert len(_event_paths(project)) > events_before
+
+
+def test_release_parses_no_settled_event_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    _published_handoff(project, _handoff_source(tmp_path))
+    settled = _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+    events_before = len(_event_paths(project))
+
+    assert cli.main(_release_argv(project)) == 0, capsys.readouterr().err
+
+    assert ledger.settled_before_lock(settled) == settled
+    assert ledger.settled_under_lock(settled) == set()
+    config = cli._load_config(str(project), "testhost")
+    kinds = [event["kind"] for event in cli._load_events(config)]
+    assert "owner-released" in kinds
+    assert len(_event_paths(project)) == events_before + 1
+
+
+def test_warming_completes_while_a_writer_holds_the_exclusive_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project_with_slots(tmp_path)
+    settled = _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+    ledger.settled_total = len(settled)
+    config = cli._load_config(str(project), "testhost")
+
+    with (
+        cli._locked(config.control / "ACTIVE", exclusive=True, wait_seconds=5.0),
+        cli._locked(cli._active_path(config), exclusive=True, wait_seconds=5.0),
+    ):
+        thread, outcome = _run_in_thread(
+            _write_handoff_argv(project, _handoff_source(tmp_path))
+        )
+        # The verdict is the parse counter's event, not the wait bound:
+        # every settled file is parsed while this test still holds the
+        # exclusive locks, so the warming took no lock of its own.
+        assert ledger.settled_parsed.wait(60)
+        parses_at_release = len(ledger.parses)
+        assert {name for name, _held in ledger.parses} >= settled
+
+    thread.join(60)
+    assert not thread.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["rc"] == 0, outcome["err"]
+    # Nothing settled was parsed again once the locked section ran.
+    later = {name for name, _held in ledger.parses[parses_at_release:]}
+    assert later & settled == set()
+
+
+def test_warming_uses_the_locked_validations_repository_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 0, (
+        capsys.readouterr().err
+    )
+    free = [flag for held, flag in ledger.validations if not held]
+    assert free == [False]
+
+    ledger.validations.clear()
+    assert cli.main(_release_argv(project)) == 0, capsys.readouterr().err
+    free = [flag for held, flag in ledger.validations if not held]
+    assert free == [True]
+
+
+def test_write_handoff_probes_other_slots_only_before_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    own = checkout(project, "slot01")
+    other = checkout(project, "slot02")
+    _fake_mounts(monkeypatch, tmp_path, [own, other], [other])
+    _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+
+    rc = cli.main(_write_handoff_argv(project, _handoff_source(tmp_path)))
+    err = capsys.readouterr().err
+    assert rc == 0, err
+
+    other_probes = ledger.probes_for(other)
+    assert other_probes
+    assert all(not held for held, _result in other_probes)
+    assert all(result == "dead" for _held, result in other_probes)
+    own_probes = ledger.probes_for(own)
+    assert any(held for held, _result in own_probes)
+    assert err.count(f"dead FUSE entry at {other}") == 1
+    assert "owning slot slot02" in err
+
+
+def test_release_probes_other_slots_only_before_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    _published_handoff(project, _handoff_source(tmp_path))
+    own = checkout(project, "slot01")
+    other = checkout(project, "slot02")
+    _fake_mounts(monkeypatch, tmp_path, [own, other], [other])
+    _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+
+    rc = cli.main(_release_argv(project))
+    err = capsys.readouterr().err
+    assert rc == 0, err
+
+    other_probes = ledger.probes_for(other)
+    assert other_probes
+    assert all(not held for held, _result in other_probes)
+    own_probes = ledger.probes_for(own)
+    assert any(held for held, _result in own_probes)
+    assert err.count(f"dead FUSE entry at {other}") == 1
+
+
+def test_wedged_other_mount_never_blocks_the_locked_section(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = _project_with_slots(tmp_path)
+    own = checkout(project, "slot01")
+    other = checkout(project, "slot02")
+    _fake_mounts(monkeypatch, tmp_path, [own, other], [other])
+    _settle(monkeypatch, project)
+    started = threading.Event()
+    release_probe = threading.Event()
+    seen: list[tuple[str, bool]] = []
+
+    def wedged_probe(point: Path) -> str:
+        seen.append((str(point), _exclusive_held(project)))
+        if point == other:
+            started.set()
+            release_probe.wait(60)
+            return "dead"
+        return "live"
+
+    monkeypatch.setattr(cli, "_mount_point_probe", wedged_probe, raising=False)
+    thread, outcome = _run_in_thread(
+        _write_handoff_argv(project, _handoff_source(tmp_path))
+    )
+
+    assert started.wait(60)
+    # The wedged probe is running with no lock held; only then may the
+    # command proceed to queue for the locks.
+    assert (str(other), False) in seen
+    release_probe.set()
+    thread.join(60)
+    assert not thread.is_alive()
+    assert "error" not in outcome, outcome.get("error")
+    assert outcome["rc"] == 0, outcome["err"]
+    assert f"dead FUSE entry at {other}" in str(outcome["err"])
+
+
+def test_acted_slot_dead_mount_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    own = checkout(project, "slot01")
+    other = checkout(project, "slot02")
+    _fake_mounts(monkeypatch, tmp_path, [own, other], [own])
+    _settle(monkeypatch, project)
+    events_before = len(_event_paths(project))
+
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 3
+
+    err = capsys.readouterr().err
+    assert f"dead FUSE entry at {own}" in err
+    assert "lies in slot slot01" in err
+    config = cli._load_config(str(project), "testhost")
+    assert not cli._handoff_sidecar_path(config, "slot01", 1).exists()
+    assert len(_event_paths(project)) == events_before
+
+
+def test_acted_mount_that_recovers_during_queueing_does_not_refuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    own = checkout(project, "slot01")
+    other = checkout(project, "slot02")
+    _fake_mounts(monkeypatch, tmp_path, [own, other], [own])
+    _settle(monkeypatch, project)
+    own_calls = 0
+
+    def recovering_probe(point: Path) -> str:
+        nonlocal own_calls
+        if point != own:
+            return "live"
+        own_calls += 1
+        return "dead" if own_calls == 1 else "live"
+
+    monkeypatch.setattr(cli, "_mount_point_probe", recovering_probe, raising=False)
+
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 0, (
+        capsys.readouterr().err
+    )
+
+    # The fleet pass recorded the point dead; the locked acted-scope
+    # re-probe found it live and cleared the finding.
+    assert own_calls >= 2
+    config = cli._load_config(str(project), "testhost")
+    assert cli._handoff_sidecar_path(config, "slot01", 1).is_file()
+
+
+def test_corrupt_registry_still_refuses_after_swallowed_warming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    paths = _event_paths(project)
+    target = paths[1]
+    document = json.loads(target.read_text(encoding="utf-8"))
+    digest = str(document["sha256"])
+    document["sha256"] = ("0" if digest[0] != "0" else "1") + digest[1:]
+    target.write_text(json.dumps(document), encoding="utf-8")
+    events_before = len(paths)
+
+    assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 3
+
+    config = cli._load_config(str(project), "testhost")
+    assert not cli._handoff_sidecar_path(config, "slot01", 1).exists()
+    assert len(_event_paths(project)) == events_before
+
+
+def test_writer_committed_during_warming_is_seen_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    project = _project_with_slots(tmp_path)
+    _published_handoff(project, _handoff_source(tmp_path))
+    _settle(monkeypatch, project)
+    ledger = _Ledger(monkeypatch, project)
+    fired: list[int] = []
+
+    def concurrent_hold() -> None:
+        done = command(project, "hold", "slot01", "--reason", "concurrent writer")
+        assert done.returncode == 0, done.stderr
+        fired.append(done.returncode)
+
+    ledger.on_first_free_parse = concurrent_hold
+
+    rc = cli.main(_release_argv(project))
+    err = capsys.readouterr().err
+
+    # The hook fired during the lock-free warming, and the locked
+    # validation judged the registry the hold left behind.
+    assert fired == [0]
+    assert rc == 3, err
+    assert "is held" in err

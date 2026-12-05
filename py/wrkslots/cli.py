@@ -3775,6 +3775,14 @@ def _record_dead_mount(point: Path) -> None:
         _DEAD_MOUNT_FINDINGS.set((*found, point))
 
 
+def _clear_dead_mount(point: Path) -> None:
+    """Drop one point from the findings: a fresh probe found it live (#2835)."""
+
+    found = _DEAD_MOUNT_FINDINGS.get()
+    if point in found:
+        _DEAD_MOUNT_FINDINGS.set(tuple(item for item in found if item != point))
+
+
 def _dead_mount_detail(point: Path, slot: str | None) -> str:
     """The finding text for one dead mount, naming its owning slot."""
 
@@ -17072,6 +17080,58 @@ def _prewarm_registry_read(read: Callable[[], object]) -> None:
         return
 
 
+def _prewarm_writer_registry(
+    config: Config, *, require_repository: bool
+) -> list[ActiveState] | None:
+    """Run a writer's fleet validation once before it takes the mutation locks (#2835).
+
+    Verifying the append-only event chains dominates a cold writer's locked
+    section, so running the same validation here first leaves the locked
+    validation only an lstat per settled event file plus whatever arrived
+    meanwhile. The locked validation decides: it repeats the work under the
+    locks and reports any failure this pass swallowed. Only the `_once`
+    form runs here. It takes no registry lock, so the warming completes
+    while another writer holds the exclusive locks. The returned states
+    carry the lock-free fleet facts the pre-lock mount discovery needs;
+    `None` means the warming failed and the locked validation will report
+    why. The `require_repository` flag must match the locked call's,
+    because the replay memo keys on it.
+    """
+
+    try:
+        states, _archives = _validate_global_state_once(
+            config, require_repository=require_repository
+        )
+    except Exception:  # noqa: BLE001 -- the locked validation repeats and reports it
+        return None
+    return states
+
+
+def _prewarm_dead_mount_discovery(
+    config: Config, states: Sequence[ActiveState], slot: str
+) -> None:
+    """Record fleet dead-mount findings before the mutation locks (#2835).
+
+    Discovery only records findings; the locked report prints the warnings
+    and refuses the acted slot's entries from the locked states. Any
+    failure here skips discovery: the locked report still runs, and a
+    slot the lock-free states cannot name refuses there as it would have
+    without the warming.
+    """
+
+    try:
+        state = next(
+            (item for item in states if item.machine == config.machine), None
+        )
+        if state is None:
+            return
+        record = _find_record(state, slot)
+        acted = _slot_directory(config, record.slot, record.slot_type)
+    except Exception:  # noqa: BLE001 -- the locked report repeats and reports it
+        return
+    _discover_dead_mounts(config, states, acted)
+
+
 def _validate_global_state_once(
     config: Config,
     *,
@@ -22109,8 +22169,15 @@ def _dead_mount_probe_program() -> str:
     return _DEAD_MOUNT_PROBE_PROGRAM
 
 
-def _mount_point_is_dead(point: Path) -> bool:
-    """Whether ``point`` cannot be stat'ed as live storage, in bounded time.
+#: One bounded mount probe's answer: proven dead, proven live (the lstat
+#: succeeded), or unproven (the probe could not run or its answer names
+#: no dead-mount errno). Only a proven-live answer clears a finding a
+#: scan or an earlier probe recorded (#2835).
+_MountPointProbe = Literal["dead", "live", "unproven"]
+
+
+def _mount_point_probe(point: Path) -> _MountPointProbe:
+    """Probe ``point`` as live storage, in bounded time.
 
     The lstat runs in a short-lived child process abandoned at the
     bound: no thread of this process ever waits on a stat that may
@@ -22128,26 +22195,42 @@ def _mount_point_is_dead(point: Path) -> bool:
             text=True,
         )
     except OSError:
-        return False
+        return "unproven"
     try:
         stdout, _stderr = process.communicate(timeout=_DEAD_MOUNT_PROBE_SECONDS)
     except subprocess.TimeoutExpired:
         # Abandon, never wait: a child stuck in an uninterruptible
         # stat ignores the kill until the kernel answers.
         process.kill()
-        return True
+        return "dead"
     if process.returncode == 0:
-        return False
+        return "live"
     if process.returncode == 3:
         try:
-            return int(stdout.strip()) in _DEAD_MOUNT_ERRNOS
+            errno_value = int(stdout.strip())
         except ValueError:
-            return False
-    return False
+            return "unproven"
+        return "dead" if errno_value in _DEAD_MOUNT_ERRNOS else "unproven"
+    return "unproven"
+
+
+def _mount_point_is_dead(point: Path) -> bool:
+    """Whether ``point`` cannot be stat'ed as live storage, in bounded time."""
+
+    return _mount_point_probe(point) == "dead"
+
+
+#: Which mount points a discovery pass probes: the whole fleet's managed
+#: storage, or only the acted slot's (#2835).
+_DeadMountProbeScope = Literal["fleet", "acted"]
 
 
 def _discover_dead_mounts(
-    config: Config, states: Sequence[ActiveState], acted: Path
+    config: Config,
+    states: Sequence[ActiveState],
+    acted: Path,
+    *,
+    probe_scope: _DeadMountProbeScope = "fleet",
 ) -> None:
     """Record dead FUSE entries inside managed storage that no scan hit.
 
@@ -22156,6 +22239,14 @@ def _discover_dead_mounts(
     point inside a slot root, a recorded checkout, or the acted-on
     slot is probed once: a live mount answers, a dead one fails with
     ENOTCONN/EIO and is recorded (#1802).
+
+    With `probe_scope="acted"` only points inside or holding the acted
+    slot are probed: those are the only points whose finding refuses
+    the command, so a locked section pays no probe for another slot's
+    storage (#2835). Acted-scope points are probed even when a finding
+    already names them, and a point that answers live leaves the
+    findings: a mount can recover while the command queues for its
+    locks, and the locked refusal must judge the mount as it stands.
     """
 
     try:
@@ -22177,16 +22268,25 @@ def _discover_dead_mounts(
         if not entry.fstype.startswith("fuse"):
             continue
         point = entry.point
+        in_acted = _path_is_within(point, acted) or _path_is_within(acted, point)
+        if probe_scope == "acted":
+            if not in_acted:
+                continue
+            probe = _mount_point_probe(point)
+            if probe == "dead":
+                _record_dead_mount(point)
+            elif probe == "live":
+                _clear_dead_mount(point)
+            continue
         if point in _DEAD_MOUNT_FINDINGS.get():
             continue
         if not (
             any(_path_is_within(point, root) for root in roots)
             or any(_path_is_within(point, checkout) for checkout in checkouts)
-            or _path_is_within(point, acted)
-            or _path_is_within(acted, point)
+            or in_acted
         ):
             continue
-        if _mount_point_is_dead(point):
+        if _mount_point_probe(point) == "dead":
             _record_dead_mount(point)
 
 
@@ -22196,17 +22296,20 @@ def _report_dead_mounts(
     *,
     slot: str,
     slot_type: str,
+    probe_scope: _DeadMountProbeScope = "fleet",
 ) -> None:
     """Report this command's dead FUSE findings; refuse its own slot's (#1802).
 
     A dead entry in another slot is a finding, printed once per command;
     the command proceeds. A dead entry inside the slot this command acts
     on (or holding it) refuses, naming the entry, before anything is
-    written.
+    written. `probe_scope` bounds what this report's discovery probes;
+    findings recorded earlier in the command are reported either way
+    (#2835).
     """
 
     acted = _slot_directory(config, slot, slot_type)
-    _discover_dead_mounts(config, states, acted)
+    _discover_dead_mounts(config, states, acted, probe_scope=probe_scope)
     reported = _DEAD_MOUNT_REPORTED.get()
     for point in _DEAD_MOUNT_FINDINGS.get():
         owner = _dead_mount_owner(config, states, point)
@@ -22230,12 +22333,20 @@ def _report_dead_mounts(
 
 
 def _report_dead_for_record(
-    config: Config, states: Sequence[ActiveState], record: ActiveRecord
+    config: Config,
+    states: Sequence[ActiveState],
+    record: ActiveRecord,
+    *,
+    probe_scope: _DeadMountProbeScope = "fleet",
 ) -> None:
     """`_report_dead_mounts` for the record a command acts on (#1802)."""
 
     _report_dead_mounts(
-        config, states, slot=record.slot, slot_type=record.slot_type
+        config,
+        states,
+        slot=record.slot,
+        slot_type=record.slot_type,
+        probe_scope=probe_scope,
     )
 
 
@@ -60582,6 +60693,12 @@ def _cmd_release(args: argparse.Namespace) -> int:
     _validate_name(args.agent, "agent")
     owner = _capture_caller_process(args.owner_pid, "owner")
     tail = "state: REFUSED -- the slot was not released and its owner still holds it."
+    # Warm the event memo and record the fleet's dead-mount findings
+    # before queueing (#2835): the locked validation below still decides,
+    # and under the locks only the acted slot's mounts are probed.
+    warmed_states = _prewarm_writer_registry(config, require_repository=True)
+    if warmed_states is not None:
+        _prewarm_dead_mount_discovery(config, warmed_states, args.slot)
     # Queues without the configuration locks (#2000): the write is an owner-released
     # event built only from the re-judged record and its handoff artifact.
     with _mutation_locks(config, args.wait_lock):
@@ -60589,7 +60706,7 @@ def _cmd_release(args: argparse.Namespace) -> int:
         states, archives = _validate_global_state(config)
         state = _load_active(config)
         record = _find_record(state, args.slot)
-        _report_dead_for_record(config, states, record)
+        _report_dead_for_record(config, states, record, probe_scope="acted")
         _assert_owner_auth(record, args.agent, owner, args.expected_generation)
         if record.slot_type != "agent":
             raise Refusal(
@@ -61888,6 +62005,13 @@ def _cmd_write_handoff(args: argparse.Namespace) -> int:
             requested_source, contents, _source_identity, "handoff input"
         )
         _assert_external_handoff_source(source)
+    # Warm the event memo and record the fleet's dead-mount findings
+    # before queueing (#2835): the locked validation below still decides,
+    # and under the locks only the acted slot's mounts are probed. After
+    # the relay if/else, so relayed handoffs warm too.
+    warmed_states = _prewarm_writer_registry(config, require_repository=False)
+    if warmed_states is not None:
+        _prewarm_dead_mount_discovery(config, warmed_states, args.slot)
     # Queues without the configuration locks (#2000): the sidecar is built only from
     # the re-judged record and the supplied contents.
     with _mutation_locks(config, args.wait_lock):
@@ -61897,7 +62021,7 @@ def _cmd_write_handoff(args: argparse.Namespace) -> int:
         record = _find_record(
             _load_active(config, require_repository=False), args.slot
         )
-        _report_dead_for_record(config, states, record)
+        _report_dead_for_record(config, states, record, probe_scope="acted")
         if record.slot_type != "agent":
             raise Refusal("validation slots cannot carry agent handoffs")
         _assert_owner_auth(record, args.agent, owner, args.expected_generation)
