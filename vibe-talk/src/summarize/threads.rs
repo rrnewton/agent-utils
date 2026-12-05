@@ -2210,6 +2210,7 @@ mod tests {
             pinned: None,
             root_done: None,
             replies_done: None,
+            binding: None,
         };
         let waiting = Waiting {
             deps: ThreadDeps::from_state(&state),
