@@ -3038,10 +3038,8 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<MuseBaseline> {
         let baseline = || {
-            if text.contains(['\0', '\u{1b}']) {
-                return Err(AdapterError::unavailable(
-                    "Muse pane prompts cannot contain NUL or terminal escape characters",
-                ));
+            if let Some(refusal) = crate::submission::text_refusal(text) {
+                return Err(AdapterError::not_staged(refusal));
             }
             let mut info = self.pane_info_with_runtime(pane_id, runtime)?;
             // This very prompt, pasted by an earlier attempt that left no record of typing
@@ -3125,10 +3123,8 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<MuseBaseline> {
         let baseline = || {
-            if text.contains(['\0', '\u{1b}']) {
-                return Err(AdapterError::unavailable(
-                    "Muse pane prompts cannot contain NUL or terminal escape characters",
-                ));
+            if let Some(refusal) = crate::submission::text_refusal(text) {
+                return Err(AdapterError::not_staged(refusal));
             }
             let info = self.pane_info_with_runtime(pane_id, runtime)?;
             if !matches!(info.status.as_str(), "idle" | "working") {
@@ -14745,6 +14741,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                                 .is_some_and(|seconds| seconds >= stale.as_secs()),
                             "drain_error": null,
                             "blocked": null,
+                            "oldest_id": pending.first().map(|(id, _)| id.clone()),
                             "headless": true,
                         }));
                     }
@@ -14772,8 +14769,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .filter_map(|(_, at)| *at)
                 .min()
                 .map(|at| now_millis.saturating_sub(at) / 1000);
-            let (typed, remaining, drain_error, blocked) = if check_only {
-                (0, pending.len(), None, None)
+            let (typed, remaining, drain_error, blocked, blocked_id) = if check_only {
+                (0, pending.len(), None, None, None)
             } else {
                 let drained = self.drain(
                     name,
@@ -14785,9 +14782,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         ..DrainOptions::default()
                     },
                 );
-                let blocked = match &drained {
-                    Ok(result) => result.blocked.clone(),
-                    Err(_) => None,
+                let (blocked, blocked_id) = match &drained {
+                    Ok(result) => (result.blocked.clone(), result.blocked_id.clone()),
+                    Err(_) => (None, None),
                 };
                 // Best-effort, at most once (#903 follow-up): a digest this
                 // pass did not confirm is taken out of circulation at once,
@@ -14842,14 +14839,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     remaining,
                     drain_error,
                     blocked,
+                    blocked_id,
                 )
             };
+            // The prompt the drain stopped at, and how long it has waited (#2804): watch names
+            // it with the reason. A prompt delivered or filed since has no age here.
+            let blocked_age_seconds = blocked_id.as_ref().and_then(|id| {
+                pending
+                    .iter()
+                    .find(|(pending_id, _)| pending_id == id)
+                    .and_then(|(_, at)| *at)
+                    .map(|at| now_millis.saturating_sub(at) / 1000)
+            });
             rows.push(json!({
                 "name": name,
                 "queued": pending.len(),
                 "typed": typed,
                 "remaining": remaining,
                 "oldest_seconds": oldest_seconds,
+                "blocked_id": blocked_id,
+                "blocked_age_seconds": blocked_age_seconds,
                 "stale": remaining > 0
                     && oldest_seconds.is_some_and(|seconds| seconds >= stale.as_secs()),
                 "drain_error": drain_error,
@@ -14954,6 +14963,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             cancelled: Vec::new(),
             superseded: Vec::new(),
             blocked: None,
+            blocked_id: None,
             outcome: agent::QueueOutcome::Delivered,
         })
     }
@@ -16328,6 +16338,7 @@ its drain would also type, so it was not queued",
                 cancelled: Vec::new(),
                 superseded: Vec::new(),
                 blocked: None,
+                blocked_id: None,
                 outcome: agent::QueueOutcome::Delivered,
             });
         }
@@ -16454,6 +16465,7 @@ its drain would also type, so it was not queued",
                 cancelled: Vec::new(),
                 superseded: Vec::new(),
                 blocked: None,
+                blocked_id: None,
                 outcome: agent::QueueOutcome::Delivered,
             });
         }

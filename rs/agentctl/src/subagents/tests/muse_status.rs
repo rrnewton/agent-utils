@@ -101,8 +101,10 @@ fn owned_muse_delivers_at_every_footer_mode_and_through_a_collapsed_paste() {
                 .iter()
                 .map(|(_, text)| text.clone())
                 .collect::<Vec<_>>(),
+            // Line breaks are typed as line feeds, a CRLF too (#2804).
             [format!(
-                "{BRACKETED_PASTE_START}{prompt}{BRACKETED_PASTE_END}"
+                "{BRACKETED_PASTE_START}{}{BRACKETED_PASTE_END}",
+                prompt.replace("\r\n", "\n")
             )],
             "{case}"
         );
@@ -155,14 +157,18 @@ fn a_muse_refusal_before_any_input_keeps_the_prompt_pending() {
     let fixture = Fixture::new();
     let manager = start_muse(&fixture);
     *fixture.client.status.lock().unwrap() = Some("done".to_owned());
-    *fixture.client.muse_editor.lock().unwrap() =
-        Some(MuseEditor::new("Launch overrides", true, None));
+    // A command approval form in the editor's place refuses before any input. (A text with
+    // control characters is no refusal: it is delivered with them shown, #2804.)
+    let mut editor = MuseEditor::new("Launch overrides", true, None);
+    editor.approval = true;
+    *fixture.client.muse_editor.lock().unwrap() = Some(editor);
     let error = manager
-        .send("worker", "colored \u{1b}[31m text", held())
+        .send("worker", "an ordinary prompt", held())
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert_eq!(error.exit_code(), 75);
-    assert!(error.to_string().contains("nothing was typed"), "{error}");
+    // The form blocks the pane, so the readiness check refuses before the editor is read.
+    assert!(error.to_string().contains("remains pending"), "{error}");
     no_input(&fixture);
     let retained = agent::read_private_json(&error.undelivered().unwrap().artifact).unwrap();
     assert_eq!(retained["delivery_state"], "pending");
@@ -174,6 +180,7 @@ fn a_muse_refusal_before_any_input_keeps_the_prompt_pending() {
     let client = manager.workspace_client(&record);
     let error = AgentApi::run(&client, &pane, "nul \0 byte").unwrap_err();
     assert_eq!(error.kind(), AdapterErrorKind::NotStaged, "{error}");
+    assert!(error.to_string().starts_with("undeliverable:"), "{error}");
     no_input(&fixture);
 }
 

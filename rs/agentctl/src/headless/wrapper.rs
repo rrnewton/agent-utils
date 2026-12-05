@@ -243,16 +243,25 @@ fn is_batchable(document: &Map<String, Value>) -> bool {
         && !text.trim_start().starts_with('/')
 }
 
-/// One item's section of a combined turn-boundary prompt: its stored text,
-/// headed by its sender header when the text does not already open with one,
-/// so every item stays individually marked (#1479, #698).
-fn batch_section(document: &Map<String, Value>) -> String {
+/// The text handed to the harness for one item: its stored text under the queue's text rule,
+/// control and direction characters shown as `\u{hex}` with a closing note (#2804), as a pane
+/// drain types it.
+fn input_text(document: &Map<String, Value>) -> String {
     let text = document
         .get("text")
         .and_then(Value::as_str)
         .unwrap_or_default();
+    let identifier = document.get("id").and_then(Value::as_str);
+    crate::agent::with_shown_note(text, identifier).into_owned()
+}
+
+/// One item's section of a combined turn-boundary prompt: its stored text,
+/// headed by its sender header when the text does not already open with one,
+/// so every item stays individually marked (#1479, #698).
+fn batch_section(document: &Map<String, Value>) -> String {
+    let text = input_text(document);
     if text.starts_with("[from ") {
-        return text.to_owned();
+        return text;
     }
     let from = document
         .get("from")
@@ -935,19 +944,32 @@ impl Wrapper {
     fn pending(&mut self) -> Result<Vec<(PathBuf, Map<String, Value>)>> {
         let mut items = Vec::new();
         for path in pending_in_queue_order(&self.directories)? {
-            match queue::load_message(&path) {
+            let loaded = queue::load_message(&path);
+            // A text that can never be handed over (blank once the text rule is applied) is
+            // filed as undeliverable, never held in front of the items behind it (#2804).
+            let undeliverable = loaded.as_ref().ok().and_then(|document| {
+                let text = document.get("text").and_then(Value::as_str)?;
+                let identifier = document.get("id").and_then(Value::as_str);
+                crate::agent::stored_undeliverable(text, identifier, None)
+            });
+            match loaded {
                 Ok(document)
-                    if document
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .is_some_and(|text| !text.is_empty()) =>
+                    if undeliverable.is_none()
+                        && document
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .is_some_and(|text| !text.is_empty()) =>
                 {
                     items.push((path, document));
                 }
                 Ok(_) | Err(_) => {
                     let _lock = lock_delivery(&self.queue_root, self.queue_identity, &Blocking)?;
                     if path.exists() {
-                        let error = "queued item is not an object with a nonempty text";
+                        let error = undeliverable.map_or_else(
+                            || "queued item is not an object with a nonempty text".to_owned(),
+                            |reason| agent_queue::text::undeliverable(&reason.to_string()),
+                        );
+                        let error = error.as_str();
                         let identifier = queue::quarantine_raw(
                             &path,
                             &self.directories.failed,
@@ -1096,11 +1118,7 @@ impl Wrapper {
         // Hold the claim lock for as long as the item is inflight (#1480).
         let claim = queue::take_claim_lock(&self.directories, filename)?;
         drop(lock);
-        let text = document
-            .get("text")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
+        let text = input_text(&document);
         let line = self.config.adapter.input_line(
             &uuid,
             &text,
@@ -1210,12 +1228,7 @@ impl Wrapper {
         if members.len() == 1 {
             // Everything else was set aside or consumed: write this one alone.
             let member = members.into_iter().next().expect("one member");
-            let text = member
-                .document
-                .get("text")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_owned();
+            let text = input_text(&member.document);
             drop(lock);
             let line = self.config.adapter.input_line(
                 &uuid,

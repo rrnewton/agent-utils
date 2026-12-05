@@ -1330,6 +1330,35 @@ pub struct QuarantinedPrompt {
 /// watcher starts, is history rather than news.
 const QUARANTINE_LOOKBACK_SECONDS: f64 = 6.0 * 3600.0;
 
+/// A prompt a drain filed in `failed/` without holding the queue behind it (#2804
+/// agentctl-queue-undeliverable-head-blocks): its text can never be typed, or its delivery
+/// attempts ran out.
+#[derive(Clone, Debug)]
+pub struct UndeliveredFiling {
+    /// The agent whose queue holds it.
+    pub agent: String,
+    /// Its queue message ID.
+    pub id: String,
+    /// When it was filed, in Unix seconds.
+    pub failed_at: f64,
+    /// Its record in the queue's `failed/`.
+    pub path: PathBuf,
+    /// The first line of its message after any sender header, shown under the queue's text rule
+    /// and cut short.
+    pub excerpt: String,
+    /// The quarantine error, which opens with its kind.
+    pub error: String,
+    /// Who sent it, as the record or its sender header says (`unknown` when neither does).
+    pub sender: String,
+    /// Whether it is one of the owner's chat requests.
+    pub owner: bool,
+}
+
+/// Key prefix, in the watcher state's quarantine map, of an undelivered-filing notice already
+/// sent to one recipient (#2804). Such a key is kept for as long as its filing stays in
+/// `failed/`, however old: a watcher that was down longer than a lookback still tells.
+const UNDELIVERED_KEY: &str = "undelivered:";
+
 /// One process in a managed session's scope whose working directory is
 /// under a masked path (#2163 interim watch guard).
 #[derive(Clone, Debug, PartialEq)]
@@ -1430,6 +1459,13 @@ pub trait Probe {
     /// default sees none.
     fn quarantined_misroutes(&mut self, _since: f64) -> Vec<QuarantinedPrompt> {
         Vec::new()
+    }
+    /// Every prompt now in a queue's `failed/` whose quarantine error says it can never be typed
+    /// or ran out of delivery attempts (#2804), however long ago it was filed; `None` when the
+    /// queues could not be read, so no notice state is pruned on a guess. The default reads
+    /// none.
+    fn undelivered_filings(&mut self) -> Option<Vec<UndeliveredFiling>> {
+        None
     }
     /// Red flags for agent-teams declarations delivering through this
     /// watch's registry (#721), in `agent-teams check` vocabulary. The
@@ -4415,6 +4451,7 @@ fn watch_agents_once(
     let held = report_held_queues(probe, notifier, state, &mut queue_drains, now, options);
     let owner_waits = report_waiting_owner_prompts(probe, notifier, state, now, options);
     let quarantines = report_quarantines(probe, notifier, state, now, options);
+    let undelivered = report_undelivered(probe, notifier, state, now, options);
     // Idle sweep (#731 agentctl-paste-tail-flush): submit a draft of ours
     // that has sat unsent in an idle agent's editor, on this pass's own
     // screens so no second read is needed.
@@ -4548,6 +4585,7 @@ fn watch_agents_once(
         "held": held,
         "owner_waits": owner_waits,
         "quarantines": quarantines,
+        "undelivered": undelivered,
         "draft_sweeps": draft_sweeps,
         "paste_backstop": paste_backstop,
         "ladder": ladder,
@@ -5235,9 +5273,29 @@ fn held_kind(reason: &str) -> Option<&'static str> {
         || reason.contains("composer already holds unsubmitted text")
     {
         Some("draft")
-    } else {
+    } else if crate::unknown_harness::is_stranded_prompt(reason)
+        && !crate::submission::is_late_paste_lost(reason)
+    {
+        // A prompt left unsent in the editor after its Enter presses holds every later
+        // prompt until it leaves (#2804): named, not left silent.
+        Some("stranded")
+    } else if drain_limit(reason) {
         None
+    } else {
+        // Any other refusal that typed nothing, such as a pane stopped in a menu or dialog
+        // (#2804): reported once per hold rather than left silent.
+        Some("refused")
     }
+}
+
+/// Whether `reason` is one of the drain's own limits rather than a fault of the pane: its
+/// deadline, its prompt limit, burst pacing between deliveries, or a lock another holder kept.
+/// None of them is reported as a hold, and none ends the report of one (#2804).
+fn drain_limit(reason: &str) -> bool {
+    reason.contains("deadline passed")
+        || reason.contains("typed its limit of")
+        || reason.contains("burst pacing")
+        || reason.contains("stayed held for the drain's")
 }
 
 /// What to do about a queue held by a refusal of `kind`, as one sentence ending in a space.
@@ -5266,6 +5324,18 @@ fn held_hint(agent: &str, kind: &str, reason: &str) -> String {
         "input-refused" => format!(
             "agentctl cannot prove that the pane still runs {agent}; the reason names the check \
              that failed and what to run. "
+        ),
+        "stranded" => format!(
+            "a prompt agentctl typed sits unsent in {agent}'s editor, and every later prompt waits \
+             behind it; agentctl presses Enter on it at each pass and never types it again. Look \
+             at the pane (`agentctl attach {agent}`): submit or clear the prompt there, and the \
+             queue moves. "
+        ),
+        "refused" => format!(
+            "every attempt stops before typing for the reason above, a state of {agent}'s pane \
+             (a menu, dialog or question in the way, for instance). Look at the pane \
+             (`agentctl attach {agent}`) and clear what is in the way; the queued messages \
+             follow in order. "
         ),
         _ => owner_wait_hint(agent, reason),
     }
@@ -5312,21 +5382,44 @@ fn report_held_queues(
         let Some(agent) = drain["name"].as_str().map(str::to_owned) else {
             continue;
         };
+        // A stale pass that names no hold (a drain limit, a busy agent, no reason at all) does
+        // not end the one already reported, so a hold whose reason alternates is reported once,
+        // not at every flip (#2804).
+        let carry = |still: &mut BTreeMap<String, String>| {
+            if let Some(previous) = state.held_reported.get(&agent) {
+                still.insert(agent.clone(), previous.clone());
+            }
+        };
         let Some(reason) = drain["blocked"]
             .as_str()
             .or_else(|| drain["drain_error"].as_str())
             .map(str::to_owned)
         else {
+            carry(&mut still);
             continue;
         };
         let Some(kind) = held_kind(&reason) else {
+            carry(&mut still);
             continue;
         };
         drain["held"] = json!(kind);
         let remaining = drain["remaining"].as_u64().unwrap_or(0);
         let minutes = drain["oldest_seconds"].as_u64().unwrap_or(0) / 60;
         let mut row = json!({"agent": agent, "kind": kind, "remaining": remaining,
-                             "oldest_minutes": minutes, "reason": reason});
+                             "oldest_minutes": minutes, "reason": reason,
+                             "blocked_id": drain["blocked_id"].clone(),
+                             "blocked_age_seconds": drain["blocked_age_seconds"].clone()});
+        // The prompt the drain stops at, named with its age (#2804).
+        let held_by = drain["blocked_id"]
+            .as_str()
+            .map(|id| {
+                let age = drain["blocked_age_seconds"]
+                    .as_u64()
+                    .map(|seconds| format!(", queued {} min ago", seconds / 60))
+                    .unwrap_or_default();
+                format!(" The drain stops at prompt {id}{age}.")
+            })
+            .unwrap_or_default();
         if state.held_reported.get(&agent).map(String::as_str) == Some(kind) {
             still.insert(agent.clone(), kind.to_owned());
             row["reported"] = json!(true);
@@ -5368,7 +5461,8 @@ fn report_held_queues(
         // The coordinator, or about its own queue a --notice-fallback; never the held agent.
         let general = format!(
             "[agentctl watch-agents] messages to {agent} are held: {remaining} waiting, the \
-             oldest for {minutes} min, and every attempt types nothing. Why: {reason}. {hint}"
+             oldest for {minutes} min, and every attempt types nothing.{held_by} Why: {reason}. \
+             {hint}"
         );
         let route = notice_route(&agent, &held_now, options).map(str::to_owned);
         if let Some(recipient) = &route {
@@ -6067,7 +6161,10 @@ fn report_quarantines(
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
     let since = now - QUARANTINE_LOOKBACK_SECONDS;
-    state.quarantines_reported.retain(|_, at| *at >= since);
+    // Undelivered-filing notices are kept while their filing exists (#2804), never aged out.
+    state
+        .quarantines_reported
+        .retain(|key, at| key.starts_with(UNDELIVERED_KEY) || *at >= since);
     let mut rows = Vec::new();
     for prompt in probe.quarantined_misroutes(since) {
         let key = format!("{}/{}", prompt.agent, prompt.id);
@@ -6139,6 +6236,135 @@ fn report_quarantines(
                 row["outcome"] = outcome;
             }
             Err(error) => row["error"] = json!(error.to_string()),
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+/// Tell, once per recipient, about every prompt a drain filed in `failed/` because its text can
+/// never be typed or its delivery attempts ran out (#2804 agentctl-queue-undeliverable-head-blocks).
+/// Such a prompt is never retried, and its sender's send may have returned before the drain met
+/// it, so without a notice nobody would know. Its sender is told when it is an agent of this
+/// registry other than the recipient, and the coordinator through [`tell_about`] (its route,
+/// fallbacks and owner alarm); the recipient itself learns of it from the failed digest (#903).
+/// Each recipient's notice is recorded only once it is queued, so a failed send is retried alone;
+/// the record lasts as long as the filing stays in `failed/`. Notices carry no expiry, and quote
+/// the message only through [`message_excerpt`], which shows its control characters. Returns one
+/// row per filing, for the pass report.
+fn report_undelivered(
+    probe: &mut dyn Probe,
+    notifier: &mut dyn Notifier,
+    state: &mut WatchState,
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> Vec<Value> {
+    let Some(filings) = probe.undelivered_filings() else {
+        return Vec::new();
+    };
+    let live: BTreeSet<String> = filings
+        .iter()
+        .map(|filing| format!("{}/{}", filing.agent, filing.id))
+        .collect();
+    state.quarantines_reported.retain(|key, _| {
+        key.strip_prefix(UNDELIVERED_KEY).is_none_or(|rest| {
+            rest.split_once("->")
+                .is_some_and(|(entry, _)| live.contains(entry))
+        })
+    });
+    let registered = probe.registered_names().unwrap_or_default();
+    let mut rows = Vec::new();
+    for filing in filings {
+        let UndeliveredFiling {
+            agent,
+            id,
+            failed_at,
+            path,
+            excerpt,
+            error,
+            sender,
+            owner,
+        } = &filing;
+        let entry = format!("{agent}/{id}");
+        let age = ((now - failed_at).max(0.0) / 60.0) as u64;
+        let what = if agent_queue::text::is_out_of_attempts(error) {
+            format!(
+                "ran out of delivery attempts and will not be retried: {id}, filed {age} min ago, \
+                 beginning \"{excerpt}\". Why: {error}. Earlier attempts may have reached \
+                 {agent}: read its pane before sending it again."
+            )
+        } else {
+            format!(
+                "was not delivered and will not be retried: {id}, filed {age} min ago, beginning \
+                 \"{excerpt}\". Why: {error}. Nothing of it was typed, and the messages behind it \
+                 were delivered in order."
+            )
+        };
+        let kept = format!(
+            "Its exact text is kept in {} (raw_text, else text); fix it and send it again.",
+            path.display()
+        );
+        let mut recipients: Vec<String> = Vec::new();
+        if sender != agent && registered.contains(sender.as_str()) {
+            recipients.push(sender.clone());
+        }
+        recipients.push("coordinator".to_owned());
+        let mut told = Vec::new();
+        let mut errors = Vec::new();
+        let mut due = Vec::new();
+        for recipient in &recipients {
+            let key = format!("{UNDELIVERED_KEY}{entry}->{recipient}");
+            if state.quarantines_reported.contains_key(&key) {
+                told.push(recipient.clone());
+                continue;
+            }
+            if options.check_only {
+                due.push(recipient.clone());
+                continue;
+            }
+            let message_id = format!(
+                "agent-watch-undelivered-{:016x}-{recipient}",
+                stable_hash(&entry)
+            );
+            let outcome = if recipient == "coordinator" {
+                let text = format!(
+                    "[agentctl watch-agents] a message from {sender} to {agent} {what} {kept}{}",
+                    if *owner {
+                        " It is one of the owner's chat requests; the chat bridge tells the owner too."
+                    } else {
+                        ""
+                    }
+                );
+                tell_about(
+                    notifier,
+                    agent,
+                    &BTreeSet::new(),
+                    &text,
+                    &message_id,
+                    options,
+                )
+                .map(|_| ())
+            } else {
+                let text = format!("[agentctl watch-agents] your message to {agent} {what} {kept}");
+                notifier
+                    .notify_urgent(recipient, &text, &message_id)
+                    .map(|_| ())
+            };
+            match outcome {
+                Ok(()) => {
+                    state.quarantines_reported.insert(key, *failed_at);
+                    told.push(recipient.clone());
+                }
+                Err(error) => errors.push(json!({"to": recipient, "error": error.to_string()})),
+            }
+        }
+        let mut row = json!({"agent": agent, "id": id, "path": path, "sender": sender,
+                             "error": error, "told": told});
+        if !due.is_empty() {
+            row["due"] = json!(due);
+        }
+        if !errors.is_empty() {
+            row["errors"] = json!(errors);
         }
         rows.push(row);
     }
@@ -6990,7 +7216,10 @@ fn record_id(path: &Path, document: &serde_json::Map<String, Value>) -> String {
 
 /// The first line of a queued message after its sender header, cut to 120 characters.
 fn message_excerpt(text: &str) -> String {
-    let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+    // Shown under the queue's text rule, so a notice never carries the control characters of
+    // the message it quotes (#2804).
+    let shown = agent_queue::text::show_controls(text);
+    let mut lines = shown.text.lines().filter(|line| !line.trim().is_empty());
     let first = lines.next().unwrap_or_default();
     let line = if crate::sender_header::parse(first).is_some() {
         lines.next().unwrap_or(first)
@@ -7068,6 +7297,60 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             }
         }
         found
+    }
+
+    fn undelivered_filings(&mut self) -> Option<Vec<UndeliveredFiling>> {
+        let names = agent_queue::registry::names(&self.registry).ok()?;
+        let mut found = Vec::new();
+        for agent in names {
+            let Ok(directory) = agent_queue::registry::directory(&self.registry, &agent) else {
+                continue;
+            };
+            let failed = directory.join("queue").join(agent_queue::queue::FAILED);
+            let Ok(entries) = fs::read_dir(&failed) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let sidecar = entry.path();
+                let Some(name) = sidecar.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                let Some(artifact) = name.strip_suffix(".error") else {
+                    continue;
+                };
+                let Ok(Value::Object(meta)) = crate::agent::read_private_json(&sidecar) else {
+                    continue;
+                };
+                let error = meta
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !agent_queue::text::is_undeliverable(error)
+                    && !agent_queue::text::is_out_of_attempts(error)
+                {
+                    continue;
+                }
+                let path = failed.join(artifact);
+                let document = match crate::agent::read_private_json(&path) {
+                    Ok(Value::Object(document)) => document,
+                    _ => serde_json::Map::new(),
+                };
+                let text = agent_queue::text::original(&document).unwrap_or_default();
+                let id = record_id(&path, &document);
+                found.push(UndeliveredFiling {
+                    agent: agent.clone(),
+                    owner: crate::agent::owner_prompt(&id, &document),
+                    id,
+                    failed_at: meta.get("failed_at").and_then(Value::as_f64).unwrap_or(0.0),
+                    excerpt: message_excerpt(text),
+                    error: error.chars().take(400).collect(),
+                    sender: crate::failed_digest::sender_of(&document, text),
+                    path,
+                });
+            }
+        }
+        found.sort_by(|left, right| left.failed_at.total_cmp(&right.failed_at));
+        Some(found)
     }
 
     fn quarantined_misroutes(&mut self, since: f64) -> Vec<QuarantinedPrompt> {
@@ -7850,6 +8133,151 @@ mod scale_tests;
 
 #[cfg(test)]
 mod tests {
+
+    /// A probe reporting undelivered filings (#2804) and the agents registered beside them.
+    struct FilingProbe {
+        filings: Vec<UndeliveredFiling>,
+        registered: BTreeSet<String>,
+    }
+
+    impl Probe for FilingProbe {
+        fn observe(&mut self) -> Result<Vec<Observation>> {
+            Ok(Vec::new())
+        }
+        fn registered_names(&mut self) -> Option<BTreeSet<String>> {
+            Some(self.registered.clone())
+        }
+        fn undelivered_filings(&mut self) -> Option<Vec<UndeliveredFiling>> {
+            Some(self.filings.clone())
+        }
+    }
+
+    fn filing(id: &str, error: &str) -> UndeliveredFiling {
+        UndeliveredFiling {
+            agent: "cl-target".to_owned(),
+            id: id.to_owned(),
+            failed_at: 1_000.0,
+            path: PathBuf::from(format!("/queue/failed/{id}.json")),
+            excerpt: r"\u{1b}[31mFAILED".to_owned(),
+            error: error.to_owned(),
+            sender: "cl-sender".to_owned(),
+            owner: false,
+        }
+    }
+
+    fn filing_probe(filings: Vec<UndeliveredFiling>) -> FilingProbe {
+        FilingProbe {
+            filings,
+            registered: ["cl-target", "cl-sender", "coordinator"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn an_undeliverable_filing_tells_its_sender_and_the_coordinator_once_each() {
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = filing_probe(vec![filing(
+            "poison",
+            "undeliverable: the prompt text is blank (white space only); nothing was typed",
+        )]);
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_060.0, &options);
+        assert_eq!(
+            report["undelivered"][0]["told"],
+            json!(["cl-sender", "coordinator"]),
+            "{report}"
+        );
+        let to: Vec<&str> = notifier.sent.iter().map(|(to, _, _)| to.as_str()).collect();
+        assert_eq!(to, ["cl-sender", "coordinator"]);
+        for (_, text, _) in &notifier.sent {
+            assert!(
+                text.contains("poison") && text.contains("was not delivered"),
+                "{text}"
+            );
+            assert!(
+                !text.chars().any(|c| c.is_control() && c != '\n'),
+                "{text:?}"
+            );
+        }
+        // Not again, even a day later: no lookback ages these out while the filing exists.
+        watch_agents_once(
+            &mut probe,
+            &mut notifier,
+            &mut state,
+            1_060.0 + 86_400.0,
+            &options,
+        );
+        assert_eq!(notifier.sent.len(), 2, "{:?}", notifier.sent);
+        // Once it leaves failed/ (acked), its record goes too.
+        probe.filings.clear();
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_200.0, &options);
+        assert!(
+            !state
+                .quarantines_reported
+                .keys()
+                .any(|key| key.starts_with(UNDELIVERED_KEY)),
+            "{:?}",
+            state.quarantines_reported
+        );
+    }
+
+    #[test]
+    fn a_failed_notice_is_retried_for_its_recipient_alone() {
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier {
+            fail_containing: vec!["a message from cl-sender".to_owned()],
+            ..RecordingNotifier::default()
+        };
+        let mut probe = filing_probe(vec![filing(
+            "poison",
+            "undeliverable: the prompt text is blank (white space only); nothing was typed",
+        )]);
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_060.0, &options);
+        assert_eq!(
+            report["undelivered"][0]["told"],
+            json!(["cl-sender"]),
+            "{report}"
+        );
+        notifier.fail_containing.clear();
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_120.0, &options);
+        assert_eq!(
+            report["undelivered"][0]["told"],
+            json!(["cl-sender", "coordinator"]),
+            "{report}"
+        );
+        let to: Vec<&str> = notifier.sent.iter().map(|(to, _, _)| to.as_str()).collect();
+        assert_eq!(
+            to,
+            ["cl-sender", "coordinator"],
+            "the sender is not told twice"
+        );
+    }
+
+    #[test]
+    fn an_out_of_attempts_filing_is_told_to_its_sender_and_the_coordinator() {
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let mut probe = filing_probe(vec![filing(
+            "spent",
+            "out_of_attempts: message spent reached the maximum delivery-attempt count (3 >= 3); \
+             it will not be retried",
+        )]);
+        watch_agents_once(&mut probe, &mut notifier, &mut state, 1_060.0, &options);
+        let to: Vec<&str> = notifier.sent.iter().map(|(to, _, _)| to.as_str()).collect();
+        assert_eq!(to, ["cl-sender", "coordinator"]);
+        for (_, text, _) in &notifier.sent {
+            assert!(text.contains("ran out of delivery attempts"), "{text}");
+            assert!(
+                text.contains("read its pane before sending it again"),
+                "{text}"
+            );
+        }
+    }
 
     #[test]
     fn a_menu_hold_and_a_stranded_prompt_are_reported_and_the_drains_own_limits_are_not() {

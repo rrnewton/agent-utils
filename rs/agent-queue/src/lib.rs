@@ -78,17 +78,27 @@
 //! `delivery_attempts` and its alias `tui_delivery_attempts`, `misroutes` (array of
 //! `{at, error}`) and `probable_misroute`; and, as the audit trail of a prompt typed into an
 //! editor that can hold it unsent, `typed_as` (the text typed, when it is not `text`: a batch,
-//! or a prompt whose opening was retimed), `paste_label` (the numbered placeholder the harness
+//! a prompt whose opening was retimed, or one whose control characters were shown), `paste_label` (the numbered placeholder the harness
 //! drew for the paste, such as `[Pastedtext#3+12lines]`, without its blanks), `draft_recovered_at`
 //! and `draft_recovered_evidence` (when and how a prompt found left unsent in the editor was
 //! submitted again), and `stranded_at` and `stranded_passes` (a pending prompt left at the bottom
 //! of a TUI's screen after its Enter presses, whose `typed_as` holds the text left there; later
 //! drains only press Enter and never type it again). A sender may add fields of its own, such as the
-//! original send time of a chat request (`sent_at`, `opening`). Readers ignore fields they do not
+//! original send time of a chat request (`sent_at`, `opening`), or the exact original of a text
+//! stored shown (`raw_text`, see the text rule below). Readers ignore fields they do not
 //! know, so a field cannot make an older reader refuse an item.
 //!
 //! **Quarantine sidecar** `failed/<id>.json.error`: `{artifact, outcome, error, failed_at}`, where
-//! `outcome` is `possibly_submitted` or `invalid_message`.
+//! `outcome` is `possibly_submitted` or `invalid_message`. An `error` that opens with
+//! `undeliverable:` ([`text::UNDELIVERABLE_KIND`], outcome `invalid_message`) names an item that
+//! can never be typed (blank, or too large once shown) and was filed without typing anything; one
+//! that opens with `out_of_attempts:` ([`text::OUT_OF_ATTEMPTS_KIND`]) names an item whose
+//! recorded delivery attempts reached the drainer's bound.
+//!
+//! **Text rule** ([`text`]). A drainer never types a control character or a direction control
+//! as it is: it types [`text::show_controls`] of the text, which writes them as `\u{hex}` and
+//! turns carriage returns and Unicode line breaks into line feeds. A writer that stores a shown
+//! text keeps the exact original in `raw_text`; [`text::original`] reads it back.
 //!
 //! **Target binding** `target.json`, written once by the first send and changed only under both
 //! locks when the terminal provably moved: `{"kind": "pane", "pane_id", "expected_agent",
@@ -140,5 +150,6 @@ pub mod pane;
 pub mod queue;
 pub mod registry;
 pub mod schema;
+pub mod text;
 
 pub use error::{Error, ErrorKind, Result};

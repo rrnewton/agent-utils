@@ -21,6 +21,25 @@ use std::time::Duration;
 use crate::agent::AgentRuntime;
 use crate::error::{AdapterError, Result};
 
+/// The refusal of a prompt text that no transport types (#2804
+/// agentctl-queue-undeliverable-head-blocks): blank, or holding a control or direction character,
+/// which the queue's text rule shows as a `\u{hex}` escape before any text is typed. The refusal
+/// opens with the undeliverable kind, so a drain that meets it files the prompt in `failed/`
+/// instead of holding the prompts behind it.
+pub(crate) fn text_refusal(text: &str) -> Option<String> {
+    if text.trim().is_empty() {
+        return Some(agent_queue::text::undeliverable(
+            &agent_queue::text::Undeliverable::Blank.to_string(),
+        ));
+    }
+    agent_queue::text::has_escapable(text).then(|| {
+        agent_queue::text::undeliverable(
+            "the prompt text holds a control or direction character, which is shown as a \
+             \\u{..} escape before any text is typed",
+        )
+    })
+}
+
 /// Whether this module can read `harness`'s composer layout.
 pub(crate) fn verified(harness: &str) -> bool {
     crate::harness::adapter(harness).is_some_and(|adapter| adapter.verified_submission())
@@ -1754,13 +1773,8 @@ fn submit_verified_typed(
             "no composer model for harness {harness:?}; nothing was typed"
         ));
     }
-    if text.trim().is_empty() {
-        return refuse("prompt text is empty; nothing was typed".to_owned());
-    }
-    if text.contains(['\u{1b}', '\0']) {
-        return refuse(
-            "prompt text contains NUL or terminal escape characters; nothing was typed".to_owned(),
-        );
+    if let Some(refusal) = text_refusal(text) {
+        return refuse(refusal);
     }
     if runtime.cancelled() {
         return refuse(format!(
@@ -3472,8 +3486,18 @@ mod tests {
     #[test]
     fn escape_characters_empty_text_and_cancellation_are_refused_before_typing() {
         let screen = FakeScreen::new("claude", false);
-        assert!(refusal(submit(&screen, "a\u{1b}[31mb")).contains("escape"));
-        assert!(refusal(submit(&screen, "  \n")).contains("empty"));
+        // Refused with the undeliverable kind, so a drain files the prompt and the prompts
+        // behind it go on (#2804); a drain shows control characters before it gets here.
+        let escaped = refusal(submit(&screen, "a\u{1b}[31mb"));
+        assert!(
+            escaped.starts_with("undeliverable:") && escaped.contains("escape"),
+            "{escaped}"
+        );
+        let blank = refusal(submit(&screen, "  \n"));
+        assert!(
+            blank.starts_with("undeliverable:") && blank.contains("blank"),
+            "{blank}"
+        );
         let clock = Clock::default();
         clock.cancel.store(true, Ordering::SeqCst);
         let outcome = submit_verified(

@@ -58,6 +58,7 @@ Every cell names its code path. Paths are relative to this repository;
 | --- | --- | --- | --- | --- | --- |
 | Send: typing + submit | supported | supported | supported | partial | supported (Claude and Muse) |
 | Second Enter after delivery (#1691) | supported | supported | supported (delayed re-check, #1732) | none | n/a (no composer) |
+| Send: prompt text with control or direction characters (#2804) | supported | supported | supported | supported | supported (Claude and Muse) |
 | Send: delivery receipts | supported | supported | supported | partial | supported (Claude and Muse) |
 | Send: relationship addressing (#1904: `--to-manager`, `--to-children`, skip-level header) | supported | supported | supported | partial | supported (Claude and Muse) |
 | Follow-up while working | partial | supported | supported | none | n/a (queued turns) |
@@ -135,6 +136,49 @@ adapter (`HarnessAdapter::verified_submission`, `composer_view`,
   (`rs/agentctl/src/headless/wrapper.rs`, adapters in
   `rs/agentctl/src/headless/claude.rs` and `rs/agentctl/src/headless/muse.rs`).
   Codex has no Rust headless adapter.
+
+### Send: prompt text with control or direction characters (#2804)
+
+A prompt holding control characters (pasted test output with colour
+escapes, a NUL) or bidirectional embeddings, overrides or isolates is
+delivered, never refused, and never holds the queue
+(#2804 agentctl-queue-undeliverable-head-blocks). One text rule,
+`agent_queue::text::show_controls` (`rs/agent-queue/src/text.rs`), keeps
+line feeds and tabs, turns carriage returns and Unicode line breaks into
+line feeds, and writes every other control character (C0, DEL, C1) and
+every direction control (U+202A-U+202E, U+2066-U+2069) as `\u{hex}`.
+Other format characters are kept, so emoji sequences survive; agent-teams
+relays bodies under a stricter rule that also escapes them
+(`escape_body_lines` in `rs/agent-teams/src/envelope.rs`). When any
+character was shown, the text ends with one line,
+`[agentctl: N control or direction character(s) shown as \u{..} escapes;
+the exact text is kept with queue message ID]`, and the record keeps the
+exact original in `raw_text` (else `text`).
+
+- **Every interactive path** (Claude Code, Codex, Muse, Unknown TUI, the
+  native `agent prompt` path for slash commands): `agentctl send` stores
+  the shown text at enqueue (`enqueued_item`/`store_shown` in
+  `rs/agentctl/src/agent.rs`), and every drain types `typed_text`, which
+  shows anything another writer left raw. `deliver_one` and the
+  transports (`text_refusal` in `rs/agentctl/src/submission.rs`, used by
+  `submit_verified`, `unknown_harness::submit` and the Muse baselines in
+  `rs/agentctl/src/subagents.rs`) refuse a raw control character with an
+  `undeliverable:` reason, which the drain files instead of holding on.
+- **Undeliverable text**: a prompt that is blank, or over the 120 KiB
+  typed-prompt limit once shown, is refused by `send` (nothing queued) and,
+  when another writer queued it, filed in `failed/` by the drain with an
+  `undeliverable:` error (outcome `invalid_message`); the prompts behind
+  it are delivered in order. A prompt whose recorded attempts reached the
+  drain's bound is filed with an `out_of_attempts:` error. Watch tells the
+  sender and the coordinator once each (`report_undelivered` in
+  `rs/agentctl/src/agent_watch.rs`), and names the prompt a drain stops at
+  by id, age and reason.
+- **Headless** (Claude and Muse): the wrapper hands the harness the shown
+  text (`input_text` in `rs/agentctl/src/headless/wrapper.rs`) and files a
+  blank one; there is no size limit (stdin).
+- **agentcloud**: `cloud_send_record` resolves a chat request's send-time
+  field, then applies the rule before the size check; the brief too
+  (`rs/agentctl/src/subagents/cloud.rs`).
 
 ### Send: delivery receipts
 
@@ -1235,6 +1279,14 @@ differential lockstep for the interactive core, but it is not identical:
   records (`terminal-shared-across-registries`, #1683) is mirrored
   here: both editions read the sibling registries named by
   `restore.json`.
+- The text rule for control and direction characters (#2804) is
+  **Rust-only**: a Python drain still refuses a prompt holding ESC or NUL
+  before typing (`py/agentctl/submission.py`, the Muse paths in
+  `py/agentctl/subagents.py`), keeps it pending, and holds the prompts
+  behind it; it neither files undeliverable prompts nor writes
+  `raw_text`. A queue shared with a Rust drain gets shown text from Rust
+  senders, which a Python drain types as it is. See the
+  control-characters row.
 - Relationship addressing (#1904: `send --to-manager`, `send
   --to-children`, and the `skip-level` sender-header field, all computed
   from `managed_by` in `rs/agentctl/src/subagents/control.rs`) is Rust-only,

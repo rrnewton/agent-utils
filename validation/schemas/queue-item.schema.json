@@ -253,6 +253,13 @@
         "null"
       ]
     },
+    "raw_text": {
+      "description": "The exact original text, kept when the stored `text` is the text rule's shown form of it\n(control and direction characters written as `\\u{hex}`, line breaks as line feeds).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "second_enter_at": {
       "description": "Unix seconds when the second Enter was pressed (#1691).",
       "format": "double",

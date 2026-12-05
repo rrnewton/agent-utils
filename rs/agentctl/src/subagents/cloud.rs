@@ -901,6 +901,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 VALID_EFFORTS.join(", ")
             )));
         }
+        // The brief is the session's first input: the queue's text rule applies to it as to every
+        // prompt, before its size is checked (#2804).
+        if let Some(brief) = options.brief.take() {
+            options.brief = Some(crate::agent::with_shown_note(&brief, None).into_owned());
+        }
         if options
             .brief
             .as_deref()
@@ -1690,6 +1695,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 self.agentctl_command(&["resume", &record.name])
             )));
         }
+        // The text as a drain would type it (#2804): a chat request's send-time field resolved
+        // now, since a journaled send is delivered at once, and the queue's text rule applied, so
+        // neither a placeholder nor a NUL or ESC reaches agentcloudctl's argument or the session.
+        let resolved = crate::prompt_time::queue_deferred(text, crate::prompt_time::now_millis())
+            .map(|queued| queued.text);
+        let shown = crate::agent::with_shown_note(resolved.as_deref().unwrap_or(text), None);
+        let text: &str = &shown;
         if text.trim().is_empty() {
             return Err(fail("instruction must not be empty"));
         }

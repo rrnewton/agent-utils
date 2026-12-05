@@ -177,13 +177,8 @@ pub fn submit(
     runtime: &dyn AgentRuntime,
 ) -> Result<Submission> {
     let refuse = |reason: String| Ok(Submission::NotStaged(reason));
-    if text.trim().is_empty() {
-        return refuse("prompt text is empty; nothing was typed".to_owned());
-    }
-    if text.contains(['\u{1b}', '\0']) {
-        return refuse(
-            "prompt text contains NUL or terminal escape characters; nothing was typed".to_owned(),
-        );
+    if let Some(refusal) = crate::submission::text_refusal(text) {
+        return refuse(refusal);
     }
     if runtime.cancelled() {
         return refuse(format!(

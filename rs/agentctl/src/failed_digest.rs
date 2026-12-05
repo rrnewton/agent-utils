@@ -113,7 +113,10 @@ fn is_header_line(line: &str) -> bool {
 }
 
 pub(crate) fn first_line_of(text: &str) -> String {
-    for line in text.lines() {
+    // Shown under the queue's text rule: every listing and digest prints this line, and a raw
+    // control character must never reach a terminal from it (#2804).
+    let shown = agent_queue::text::show_controls(text);
+    for line in shown.text.lines() {
         let line = line.trim();
         if line.is_empty() || is_header_line(line) {
             continue;

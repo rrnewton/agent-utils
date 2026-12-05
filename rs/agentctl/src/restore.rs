@@ -5458,6 +5458,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                     .unwrap_or_default();
                 let remaining = row["remaining"].as_u64().unwrap_or(0);
                 let stale = row["stale"] == true;
+                let held_by = held_by_words(&row, remaining);
                 findings.push(finding(
                     "queue",
                     &name,
@@ -5466,7 +5467,7 @@ pub fn watch_once<A: ManagedApi + ?Sized>(
                         format!("{} prompt(s) queued{age}", row["queued"])
                     } else {
                         format!(
-                            "{} prompt(s) queued{age}; typed {} this pass, {remaining} still pending{}",
+                            "{} prompt(s) queued{age}; typed {} this pass, {remaining} still pending{}{held_by}",
                             row["queued"],
                             row["typed"],
                             if stale { " (past the stale threshold)" } else { "" }
@@ -6693,8 +6694,50 @@ pub fn watch<A: ManagedApi + ?Sized>(
     }
 }
 
+/// The words a queue finding adds about the prompt its drain stopped at (#2804): `; held by ID
+/// (queued Ns ago): REASON`, the reason shown under the queue's text rule and cut to one line of
+/// at most 300 characters; empty when nothing is pending or the drain named no prompt.
+fn held_by_words(row: &Value, remaining: u64) -> String {
+    let Some(id) = row["blocked_id"].as_str().filter(|_| remaining > 0) else {
+        return String::new();
+    };
+    let age = row["blocked_age_seconds"]
+        .as_u64()
+        .map(|seconds| format!(" (queued {seconds}s ago)"))
+        .unwrap_or_default();
+    let reason = row["blocked"]
+        .as_str()
+        .map(|reason| {
+            let shown = agent_queue::text::show_controls(reason);
+            let line: String = shown.text.replace('\n', " ").chars().take(300).collect();
+            format!(": {line}")
+        })
+        .unwrap_or_default();
+    format!("; held by {id}{age}{reason}")
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_queue_finding_names_the_prompt_its_drain_stops_at() {
+        let row = json!({
+            "blocked_id": "01796433820053674137-1972834",
+            "blocked_age_seconds": 2160,
+            "blocked": "pane w1:p2 is blocked; a menu is open; nothing was typed\nsecond line \u{1b}",
+        });
+        let words = held_by_words(&row, 42);
+        assert_eq!(
+            words,
+            format!(
+                "; held by 01796433820053674137-1972834 (queued 2160s ago): pane w1:p2 is blocked; \
+                 a menu is open; nothing was typed second line {}",
+                r"\u{1b}"
+            )
+        );
+        assert_eq!(held_by_words(&row, 0), "");
+        assert_eq!(held_by_words(&json!({}), 3), "");
+    }
     use super::*;
     use std::cell::RefCell;
 

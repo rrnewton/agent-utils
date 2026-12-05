@@ -4,6 +4,7 @@
 //! submission, working-state confirmation, and at-most-once quarantine after an ambiguous pane
 //! injection. Queue and target locks use the command's stable, package-independent disk format.
 
+use std::borrow::Cow;
 use std::ffi::CString;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
@@ -106,6 +107,10 @@ pub struct QueueResult {
     pub superseded: Vec<String>,
     /// Readiness or identity failure that stopped FIFO progress.
     pub blocked: Option<String>,
+    /// The prompt `blocked` is about, when it names one: watch reports it with its age. Not part
+    /// of the command's JSON output, which stays as other drainers of the queue print it.
+    #[serde(skip)]
+    pub blocked_id: Option<String>,
     /// Machine-readable aggregate state.
     pub outcome: QueueOutcome,
 }
@@ -1936,6 +1941,10 @@ fn enqueue_internal(
     if text.is_empty() {
         return Err(AgentError::delivery("message must not be empty"));
     }
+    // What the drain would refuse every time is refused here, so the sender learns it (#2804).
+    if let Some(refusal) = enqueue_refusal(text, raw, Some(MAX_TYPED_PROMPT_BYTES)) {
+        return Err(AgentError::delivery(refusal));
+    }
     if let Some(key) = supersede_key {
         agent_queue::queue::validate_supersede_key(key)?;
     }
@@ -1968,24 +1977,30 @@ fn enqueue_internal(
 /// marked `raw`, its text exactly as given: no deferred-time opening is made of words that
 /// must reach the composer verbatim (#1136 raw-message-bridge).
 pub(crate) fn enqueued_item(identifier: &str, text: &str, raw: bool) -> Value {
-    if raw {
+    let mut item = if raw {
         let mut item = agent_queue::queue::plain_item(identifier, text);
         item["raw"] = json!(true);
-        return item;
-    }
-    // A chat request prompt names its message's create time, so the drain can open its first
-    // line with the delay as of typing; the stored text stays printable. See `prompt_time`.
-    match crate::prompt_time::queue_deferred(text, crate::prompt_time::now_millis()) {
-        Some(queued) => json!({
-            "id": identifier,
-            "text": queued.text,
-            "sent_at": queued.sent_at,
-            "opening": queued.opening,
-            "queued_at": unix_seconds(),
-            "delivery_attempts": 0,
-        }),
-        None => agent_queue::queue::plain_item(identifier, text),
-    }
+        item
+    } else {
+        // A chat request prompt names its message's create time, so the drain can open its
+        // first line with the delay as of typing; the stored text stays printable. See
+        // `prompt_time`.
+        match crate::prompt_time::queue_deferred(text, crate::prompt_time::now_millis()) {
+            Some(queued) => json!({
+                "id": identifier,
+                "text": queued.text,
+                "sent_at": queued.sent_at,
+                "opening": queued.opening,
+                "queued_at": unix_seconds(),
+                "delivery_attempts": 0,
+            }),
+            None => agent_queue::queue::plain_item(identifier, text),
+        }
+    };
+    // Stored under the text rule, after the send-time field was resolved: its placeholder
+    // characters are replaced by then, and what remains is shown (#2804).
+    store_shown(&mut item, identifier);
+    item
 }
 
 /// Serialize and drain a FIFO with production timing.
@@ -2207,6 +2222,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     });
     let mut typed = 0_usize;
     let mut blocked = None;
+    // The prompt the drain stopped at, when one did (#2804): watch names it.
+    let mut blocked_id: Option<String> = None;
     // Burst pacing (#731 agentctl-paste-tail-flush): deliveries the last
     // pace already followed, and when the last one confirmed.
     let mut burst_delivered_seen = 0usize;
@@ -2340,6 +2357,25 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 )?);
                 continue 'message;
             }
+            // A prompt whose stored text can never be typed (blank, or too large once its
+            // control characters are shown) is filed in failed/ untyped, and the prompts behind
+            // it are delivered in their order (#2804 agentctl-queue-undeliverable-head-blocks):
+            // whether it can be typed depends on its stored text alone, so asking again could
+            // never change the answer. A stranded prompt is only ever flushed, never typed.
+            if !document.contains_key("stranded_at") {
+                if let Some(reason) = message_text(&document).ok().and_then(|text| {
+                    stored_undeliverable(
+                        &text,
+                        Some(identifier.as_str()),
+                        Some(MAX_TYPED_PROMPT_BYTES),
+                    )
+                }) {
+                    let detail = agent_queue::text::undeliverable(&reason.to_string());
+                    file_undelivered(&directories, &path, document, &detail, "invalid_message")?;
+                    quarantined.push(identifier.clone());
+                    continue 'message;
+                }
+            }
             if attempts >= options.max_attempts {
                 // A retirement that landed while this item was read (a hand
                 // move writes no tombstone) wins over the blocked write-back:
@@ -2361,6 +2397,21 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     }
                     continue 'message;
                 }
+                // At the queue's own attempt bound the prompt is filed, its earlier attempts
+                // possibly submitted, and the prompts behind it go on (#2804). A caller's smaller
+                // per-call budget (a single-prompt drain's re-probe limit) only passes it over:
+                // the next ordinary drain still owns it.
+                if options.max_attempts >= DrainOptions::default().max_attempts {
+                    let detail = format!(
+                        "{}: message {identifier} reached the maximum delivery-attempt count \
+                         ({attempts} >= {}); it will not be retried",
+                        agent_queue::text::OUT_OF_ATTEMPTS_KIND,
+                        options.max_attempts
+                    );
+                    file_undelivered(&directories, &path, document, &detail, "possibly_submitted")?;
+                    quarantined.push(identifier.clone());
+                    continue 'message;
+                }
                 let detail = format!(
                 "message {identifier} reached the maximum delivery-attempt count ({attempts} >= {}); retained pending",
                 options.max_attempts
@@ -2370,7 +2421,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
                 atomic_json(&path, &Value::Object(document))?;
                 blocked = Some(detail);
-                break 'message;
+                blocked_id = Some(identifier.clone());
+                continue 'message;
             }
             // A pane that has not drawn a paste agentctl typed is not taking terminal input, and
             // that paste is still on its way: a new prompt pasted now would land behind or on top
@@ -2409,6 +2461,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
                     atomic_json(&path, &Value::Object(document))?;
                     blocked = Some(detail);
+                    blocked_id = Some(other.clone());
                     // On to the next prompt, which may be the stranded one, retried in its turn.
                     continue 'message;
                 }
@@ -2504,6 +2557,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
                     atomic_json(&path, &Value::Object(document))?;
                     blocked = Some(detail);
+                    blocked_id = Some(identifier.clone());
                     break 'message;
                 }
             };
@@ -2571,7 +2625,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             .get("id")
                             .and_then(Value::as_str)
                             .map_or(candidate_filename.clone(), str::to_owned);
+                        // A prompt the drain would file as undeliverable ends the batch, so it
+                        // is filed on its own turn and never refuses the combined prompt (#2804).
                         if candidate_attempts >= options.max_attempts
+                            || message_text(&candidate_document).is_ok_and(|text| {
+                                stored_undeliverable(
+                                    &text,
+                                    Some(candidate_id.as_str()),
+                                    Some(MAX_TYPED_PROMPT_BYTES),
+                                )
+                                .is_some()
+                            })
                             || candidate_document.contains_key("stranded_at")
                             || raw_prompt(&candidate_document)
                             || owner_prompt(&candidate_id, &candidate_document)
@@ -2851,6 +2915,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                 }
                                 revert(&active, &mut documents, &detail, &mut delivered)?;
                                 blocked = Some(detail);
+                                blocked_id = Some(identifier.clone());
                                 // As a single prompt that never reached the composer:
                                 // stop this drain instead of retrying every later
                                 // prompt against the same unready pane.
@@ -2944,6 +3009,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     }
                                 }
                                 blocked = Some(detail);
+                                blocked_id = Some(identifier.clone());
                                 break 'message;
                             }
                             Err(Undelivered {
@@ -3152,6 +3218,34 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 other => other,
             };
             match outcome {
+                // A transport refused the text itself before typing anything (#2804): the same
+                // text is refused every time, so it is filed in failed/ and the prompts behind it
+                // go on, unless a retirement landed meanwhile.
+                Ok(Delivered::NotStaged(detail))
+                    if agent_queue::text::is_undeliverable(&detail) =>
+                {
+                    if let Some((reason, aside_detail)) =
+                        set_aside_reason(&directories, &filename_id, &document, now_millis())
+                    {
+                        cancelled.push(set_aside(
+                            root,
+                            &directories,
+                            &inflight_path,
+                            document,
+                            reason,
+                            &aside_detail,
+                        )?);
+                        break 'retry;
+                    }
+                    file_undelivered(
+                        &directories,
+                        &inflight_path,
+                        document,
+                        &detail,
+                        "invalid_message",
+                    )?;
+                    quarantined.push(identifier.clone());
+                }
                 Ok(Delivered::NotStaged(detail)) => {
                     // A cancel that landed while typing wins over the
                     // write-back (#1775 (c)): nothing was typed, so the record
@@ -3258,6 +3352,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         // so later inbox items can still be delivered in this
                         // pass; this item stays pending, never retyped.
                         blocked = Some(detail);
+                        blocked_id = Some(identifier.clone());
                         break 'retry;
                     }
                     // An unreadable composer typed nothing, so probe it again
@@ -3285,6 +3380,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         }
                     }
                     blocked = Some(detail);
+                    blocked_id = Some(identifier.clone());
                     break 'message;
                 }
                 Ok(Delivered::Misrouted(detail)) => {
@@ -3424,6 +3520,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         cancelled,
         superseded: Vec::new(),
         blocked,
+        blocked_id,
         outcome,
     })
 }
@@ -3604,6 +3701,7 @@ pub(crate) fn queue_identified_managed(
         cancelled: Vec::new(),
         superseded: enqueued.superseded,
         blocked: None,
+        blocked_id: None,
         outcome: QueueOutcome::Pending,
     })
 }
@@ -3821,6 +3919,14 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
                     .map(str::to_owned)
             })
             .unwrap_or_else(|| "unknown delivery failure".to_owned());
+        // Filed because its text can never be typed: nothing was, and sending the same text
+        // again would be refused the same way (#2804).
+        if agent_queue::text::is_undeliverable(&detail) {
+            return Err(AgentError::delivery(format!(
+                "message {identifier} is undeliverable and was filed under {}/failed: {detail}",
+                root.display()
+            )));
+        }
         return Err(AgentError::PossiblySubmitted(UndeliveredMessage {
             message: format!(
                 "message {identifier} has an ambiguous outcome after one injection: {detail}; it is retained under {}/failed",
@@ -3876,6 +3982,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
         cancelled: result.cancelled,
         superseded: result.superseded,
         blocked: result.blocked,
+        blocked_id: result.blocked_id,
         outcome: QueueOutcome::Delivered,
     })
 }
@@ -4575,6 +4682,11 @@ fn deliver_one<A: AgentApi + ?Sized>(
     working_timeout: Duration,
     runtime: &dyn AgentRuntime,
 ) -> std::result::Result<Delivered, Undelivered> {
+    // No transport is handed a text the queue's text rule would still change (#2804); the
+    // refusal's kind makes the drain file the prompt instead of holding the queue behind it.
+    if let Some(refusal) = crate::submission::text_refusal(text) {
+        return Ok(Delivered::NotStaged(refusal));
+    }
     let submission = match client.submit_with_runtime(&info.pane_id, text, runtime) {
         Ok(submission) => submission,
         // A recipient check refused the first input effect: nothing reached the pane.
@@ -5370,7 +5482,9 @@ pub(crate) fn lock_resolved_target_with_runtime<A: AgentApi + ?Sized>(
 }
 
 /// The text a drain types for a queued message: its stored text, except that a chat request prompt
-/// that recorded its message's create time gets its opening decided now. See `prompt_time`.
+/// that recorded its message's create time gets its opening decided now (see `prompt_time`), and
+/// that a control or direction character still in it is shown, with the closing note
+/// [`with_shown_note`] adds (#2804).
 fn typed_text(document: &Map<String, Value>) -> AgentResult<String> {
     let text = message_text(document)?;
     let retimed = document
@@ -5379,8 +5493,135 @@ fn typed_text(document: &Map<String, Value>) -> AgentResult<String> {
         .zip(document.get("opening").and_then(Value::as_str))
         .and_then(|(sent_at, opening)| {
             crate::prompt_time::retime(&text, sent_at, opening, crate::prompt_time::now_millis())
-        });
-    Ok(retimed.unwrap_or(text))
+        })
+        // A retimed opening is a few bytes longer than the stored one; the typed-prompt limit
+        // leaves room for it under Herdr's argument limit, and should a text ever outgrow that
+        // room the stored opening is typed instead of filing the prompt.
+        .filter(|retimed| retimed.len() <= HERDR_ARGUMENT_BYTES);
+    let typed = retimed.unwrap_or(text);
+    let identifier = document.get("id").and_then(Value::as_str);
+    Ok(with_shown_note(&typed, identifier).into_owned())
+}
+
+/// Largest argument one Herdr call takes: the system refuses a larger one.
+const HERDR_ARGUMENT_BYTES: usize = 128 * 1024;
+
+/// The line [`with_shown_note`] closes a text with when it showed `escaped` characters, naming
+/// the queue message whose record keeps the exact text, when there is one.
+fn shown_note(escaped: usize, message_id: Option<&str>) -> String {
+    let what = if escaped == 1 {
+        "1 control or direction character".to_owned()
+    } else {
+        format!("{escaped} control or direction characters")
+    };
+    match message_id {
+        Some(identifier) => format!(
+            "[agentctl: {what} shown as \\u{{..}} escapes; the exact text is kept with queue \
+             message {identifier}]"
+        ),
+        None => format!("[agentctl: {what} shown as \\u{{..}} escapes]"),
+    }
+}
+
+/// `text` under the queue's text rule (#2804 agentctl-queue-undeliverable-head-blocks, the queue
+/// library's text module): control and direction characters shown as `\u{hex}`, line breaks typed
+/// as line feeds, and, when any character was shown, one closing line saying so. Unchanged text
+/// comes back borrowed; the result holds nothing the rule would change again.
+pub(crate) fn with_shown_note<'a>(text: &'a str, message_id: Option<&str>) -> Cow<'a, str> {
+    let shown = agent_queue::text::show_controls(text);
+    if shown.escaped == 0 {
+        return shown.text;
+    }
+    let mut text = shown.text.into_owned();
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&shown_note(shown.escaped, message_id));
+    Cow::Owned(text)
+}
+
+/// Why the stored `text` of queue message `message_id` can never be typed, if it can't: blank,
+/// or, under `limit`, too large once [`with_shown_note`] has applied the text rule. A pure
+/// function of the stored text, so a drain asks it once and files a prompt it refuses (#2804).
+pub(crate) fn stored_undeliverable(
+    text: &str,
+    message_id: Option<&str>,
+    limit: Option<usize>,
+) -> Option<agent_queue::text::Undeliverable> {
+    agent_queue::text::check(&with_shown_note(text, message_id), limit).err()
+}
+
+/// Why `text` cannot be queued for an interactive agent, if it can't: what the drain would refuse
+/// once the text is stored (a chat request's send-time field resolved, the text rule applied),
+/// sized with the longest message identifier so the check holds whatever identifier the queue
+/// gives it (#2804). The sender's `send` then fails and nothing is written.
+pub(crate) fn enqueue_refusal(text: &str, raw: bool, limit: Option<usize>) -> Option<String> {
+    let resolved = (!raw)
+        .then(|| crate::prompt_time::queue_deferred(text, crate::prompt_time::now_millis()))
+        .flatten()
+        .map(|queued| queued.text);
+    let stored = resolved.as_deref().unwrap_or(text);
+    let longest = "x".repeat(agent_queue::queue::MESSAGE_ID_MAX);
+    stored_undeliverable(stored, Some(longest.as_str()), limit)
+        .map(|reason| format!("{reason}; nothing was queued"))
+}
+
+/// Store `item`'s `text` under the queue's text rule (#2804): the shown text with its closing
+/// note, and the exact original in `raw_text` whenever the rule changed anything, so every
+/// drainer of the queue, whatever its version, types a text that holds no control character.
+pub(crate) fn store_shown(item: &mut Value, identifier: &str) {
+    let Some(text) = item.get("text").and_then(Value::as_str).map(str::to_owned) else {
+        return;
+    };
+    let shown = match with_shown_note(&text, Some(identifier)) {
+        Cow::Owned(shown) => shown,
+        Cow::Borrowed(_) => return,
+    };
+    item[agent_queue::text::RAW_TEXT] = json!(text);
+    item["text"] = json!(shown);
+}
+
+/// File the untyped prompt at `path` (pending, or claimed in `inflight/`) in `failed/` with
+/// `detail` as its delivery error and quarantine error, and `outcome` (`invalid_message`: nothing
+/// of it was ever typed; `possibly_submitted`: earlier attempts may have been) (#2804). The
+/// prompts behind it are not held.
+fn file_undelivered(
+    directories: &QueueDirectories,
+    path: &Path,
+    mut document: Map<String, Value>,
+    detail: &str,
+    outcome: &str,
+) -> AgentResult<()> {
+    for stamp in [
+        "possibly_submitted",
+        "inflight_at",
+        "paste_tracking",
+        "inflight_from",
+        "paste_started_at",
+        "delivery_claimed_at",
+    ] {
+        document.remove(stamp);
+    }
+    if outcome == "possibly_submitted" {
+        document.insert("possibly_submitted".to_owned(), Value::Bool(true));
+    }
+    document.insert("delivery_error".to_owned(), json!(detail));
+    document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+    atomic_json(path, &Value::Object(document))?;
+    let filename = path
+        .file_name()
+        .ok_or_else(|| {
+            AgentError::delivery(format!(
+                "queued message has no filename: {}",
+                path.display()
+            ))
+        })?
+        .to_owned();
+    let failed_path = directories.failed.join(&filename);
+    transition(path, &failed_path)?;
+    failed_metadata(&failed_path, outcome, detail)?;
+    agent_queue::queue::remove_claim_lock(directories, &filename);
+    Ok(())
 }
 
 /// Whether a queued prompt came from the owner (#698 chat-requests-unbatched): a chat-bridge
@@ -5625,6 +5866,70 @@ fn io_error(action: &str, path: &Path, error: io::Error) -> AgentError {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn the_text_rule_note_names_the_queue_message_and_is_added_once() {
+        let shown = with_shown_note("a\u{1b}b", Some("m-1"));
+        assert_eq!(
+            shown,
+            format!(
+                "{}\n[agentctl: 1 control or direction character shown as {} escapes; the exact \
+                 text is kept with queue message m-1]",
+                r"a\u{1b}b", r"\u{..}"
+            )
+        );
+        // Already shown: unchanged, no second note.
+        assert_eq!(with_shown_note(&shown, Some("m-1")), shown);
+        assert!(matches!(
+            with_shown_note("plain", Some("m-1")),
+            Cow::Borrowed("plain")
+        ));
+        assert_eq!(with_shown_note("one\r\ntwo", None), "one\ntwo");
+        assert!(enqueue_refusal("ok \u{1b}", false, Some(MAX_TYPED_PROMPT_BYTES)).is_none());
+        assert!(enqueue_refusal("\u{85}\u{2028}", false, None)
+            .is_some_and(|refusal| refusal.contains("blank")));
+    }
+
+    #[test]
+    fn the_drain_names_the_prompt_a_stranded_paste_holds_it_at() {
+        // #2804 S5: a prompt left unsent in the editor stops every pass; the drain names it so
+        // watch can report it by id and age.
+        let directory = TestDirectory::new("stranded-named");
+        let agent = GenericTuiAgent {
+            inner: FakeAgent::new(&["idle"]),
+            tui: crate::unknown_harness::fake::FakeTui::new(),
+        };
+        enqueue(
+            directory.path(),
+            "please run the gate and report back",
+            Some("first"),
+        )
+        .unwrap();
+        enqueue(
+            directory.path(),
+            "and then write the handoff",
+            Some("second"),
+        )
+        .unwrap();
+        agent.tui.state().drop_enters = 100;
+        for pass in 1..=2 {
+            let result = drain_with_runtime(
+                &agent,
+                &target(),
+                directory.path(),
+                quick_2804(),
+                &FakeRuntime::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                result.blocked_id.as_deref(),
+                Some("first"),
+                "pass {pass}: {result:?}"
+            );
+            let record = read_private_json(&directory.path().join("inbox/first.json")).unwrap();
+            assert_eq!(record["stranded_passes"], pass, "{record}");
+        }
+    }
 
     // #2804 agentctl-queue-undeliverable-head-blocks: one prompt with control characters, or one
     // that can never be typed, never holds the prompts behind it.

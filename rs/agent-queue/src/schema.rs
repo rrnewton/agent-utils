@@ -114,6 +114,10 @@ pub struct QueueItem {
     /// The text actually typed, when it is not `text`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub typed_as: Option<String>,
+    /// The exact original text, kept when the stored `text` is the text rule's shown form of it
+    /// (control and direction characters written as `\u{hex}`, line breaks as line feeds).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub raw_text: Option<String>,
     /// The numbered placeholder the harness drew for the paste, without its blanks.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub paste_label: Option<String>,
@@ -196,6 +200,7 @@ impl QueueItem {
             misroutes: None,
             probable_misroute: None,
             typed_as: None,
+            raw_text: None,
             paste_label: None,
             second_enter_at: None,
             second_enter_skipped: None,

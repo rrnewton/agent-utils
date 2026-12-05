@@ -586,6 +586,7 @@ fn queue_result(
         cancelled: settled.cancelled,
         superseded,
         blocked,
+        blocked_id: None,
         outcome,
     }
 }
@@ -1315,6 +1316,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .ok()
             .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "agentctl".to_owned());
+        // A text the wrapper could never hand over is refused here, so the sender learns it
+        // (#2804); a headless harness reads its input from a pipe, so no size limit applies.
+        if let Some(refusal) = crate::agent::enqueue_refusal(text, raw, None) {
+            return Err(fail(refusal));
+        }
         if let Some(key) = supersede_key {
             agent_queue::queue::validate_supersede_key(key)?;
         }
@@ -1361,6 +1367,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     item["sent_at"] = json!(queued.sent_at);
                     item["opening"] = json!(queued.opening);
                 }
+                // Stored under the text rule once the send-time field is resolved (#2804).
+                crate::agent::store_shown(&mut item, identifier);
                 item
             },
         )?)
