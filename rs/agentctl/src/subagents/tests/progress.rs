@@ -734,11 +734,13 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
     );
     fs::create_dir_all(queue.join("cancelled")).unwrap();
     fs::rename(file("inflight"), file("cancelled")).unwrap();
-    agent::atomic_json(
-        &file("cancelled"),
-        &json!({"cancel_reason": "expired", "cancel_detail": "ttl passed"}),
-    )
-    .unwrap();
+    // Merge the cancel fields into the original document: message_state
+    // needs its id and text, so a bare {cancel_reason} document reads as
+    // no state at all.
+    let mut cancelled_doc = agent::read_private_json(&file("cancelled")).unwrap();
+    cancelled_doc["cancel_reason"] = json!("expired");
+    cancelled_doc["cancel_detail"] = json!("ttl passed");
+    agent::atomic_json(&file("cancelled"), &cancelled_doc).unwrap();
     let cancelled = manager
         .judge_urgent_exit(&queue, "judge-p", false, "checking")
         .unwrap()
@@ -757,10 +759,10 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
 
 #[test]
 fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
-    // #2683 delta review 4: the mover lands after the first probe (the
-    // inbox file carries its failed attempt) and the pane then refuses
-    // reads: only the entry judge, running before any screen read, can
-    // still return delivered. Deleting it makes this an error.
+    // #2683 delta review 5: called directly with the prompt already in
+    // processed/ — no threads, no sleeps. Only the entry judge can return
+    // delivered here, and its own detail text proves it ran: without it the
+    // fail-closed document read reports a different reason.
     let fixture = Fixture::new();
     fixture.use_pane("urgent-entry-judge-2683");
     let manager = start(&fixture, "codex");
@@ -770,41 +772,39 @@ fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
         "$ sleep 3600\nsome shell output\nesc to interrupt\n",
     );
     let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: entry judged", Some("urgent-entry")).unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    fs::rename(
+        queue.join("inbox/urgent-entry.json"),
+        queue.join("processed/urgent-entry.json"),
+    )
+    .unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
-    std::thread::scope(|scope| {
-        let inbox = queue.join("inbox/urgent-entry.json");
-        let processed = queue.join("processed/urgent-entry.json");
-        let client = &fixture.client;
-        scope.spawn(move || {
-            let until = std::time::Instant::now() + Duration::from_secs(60);
-            loop {
-                if fs::read_to_string(&inbox).is_ok_and(|text| text.contains("delivery_error")) {
-                    let _ = fs::create_dir_all(processed.parent().expect("parent"));
-                    let _ = fs::rename(&inbox, &processed);
-                    client.fail_read.store(true, Ordering::SeqCst);
-                    return;
-                }
-                assert!(std::time::Instant::now() < until, "never pending");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        let result = manager
-            .send_urgent(
-                "worker",
-                "urgent: entry judged",
-                DrainOptions {
-                    ready_timeout: Duration::from_secs(300),
-                    working_timeout: Duration::from_millis(50),
-                    deadline: Some(Duration::from_secs(30)),
-                    ..DrainOptions::default()
-                },
-                Some("urgent-entry"),
-                Duration::ZERO,
-            )
-            .unwrap();
-        assert_eq!(result["outcome"], "delivered", "{result}");
-        assert_eq!(result["urgent"]["interrupted"], false, "{result}");
-    });
+    let pending = agent::UndeliveredMessage {
+        message: "message urgent-entry remains pending: pane did not become \
+                  idle/done within 0s; last status=working"
+            .to_owned(),
+        message_id: "urgent-entry".to_owned(),
+        artifact: queue.join("inbox/urgent-entry.json"),
+    };
+    let result = manager
+        .interrupt_then_deliver(
+            "worker",
+            &pending,
+            DrainOptions::default(),
+            std::time::Instant::now(),
+            Duration::from_secs(30),
+        )
+        .unwrap();
+    assert_eq!(result["outcome"], "delivered", "{result}");
+    assert_eq!(result["urgent"]["interrupted"], false, "{result}");
+    assert!(
+        result["urgent"]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("left the inbox before the interrupt"),
+        "{result}"
+    );
     assert!(!fixture
         .client
         .keys_sent
@@ -816,9 +816,10 @@ fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
 
 #[test]
 fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
-    // #2683 delta review 4: the urgent prompt is already queued, and its
-    // first probe can only wait for the lifecycle lock. A lock wait is not
-    // a busy pane: no interrupt, no key, prompt stays pending.
+    // #2683 delta review 5: the pending reason is a lock wait whose wait
+    // consumed the whole deadline (started a full total ago, fake time —
+    // no real waiting). Classification runs before the zero-time exit, so
+    // the refusal names the lock wait; swapping that order goes red.
     let fixture = Fixture::new();
     fixture.use_pane("urgent-lockwait-2683");
     let manager = start(&fixture, "codex");
@@ -827,29 +828,25 @@ fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
         "working",
         "$ sleep 3600\nsome shell output\nesc to interrupt\n",
     );
-    agent::enqueue(
-        &manager.queue("worker").unwrap(),
-        "urgent: lock wait",
-        Some("urgent-lockwait"),
-    )
-    .unwrap();
-    let holder = manager.lock("worker").expect("first lock is free");
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: lock wait", Some("urgent-lockwait")).unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: format!(
+            "agent \"worker\" {} 3.0s send deadline; the prompt stays pending, \
+             safe to send again",
+            agent::LOCKED_BY_ANOTHER_OPERATION
+        ),
+        message_id: "urgent-lockwait".to_owned(),
+        artifact: queue.join("inbox/urgent-lockwait.json"),
+    };
+    let total = Duration::from_secs(3);
+    let started = std::time::Instant::now()
+        .checked_sub(total)
+        .expect("instant arithmetic");
     let error = manager
-        .send_urgent(
-            "worker",
-            "urgent: lock wait",
-            DrainOptions {
-                ready_timeout: Duration::from_secs(300),
-                working_timeout: Duration::from_millis(50),
-                deadline: Some(Duration::from_secs(3)),
-                ..DrainOptions::default()
-            },
-            Some("urgent-lockwait"),
-            Duration::ZERO,
-        )
+        .interrupt_then_deliver("worker", &pending, DrainOptions::default(), started, total)
         .unwrap_err();
-    drop(holder);
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert!(
         error
@@ -864,7 +861,6 @@ fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
         .unwrap()
         .iter()
         .any(|(_, key)| key == "Escape"));
-    let queue = manager.queue("worker").unwrap();
     assert_eq!(
         agent::message_state(&queue, "urgent-lockwait").unwrap(),
         Some(agent::QueueMessageState::Pending)
@@ -899,7 +895,10 @@ fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
         )
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
-    assert!(error.to_string().contains("not interrupting"), "{error}");
+    assert!(
+        error.to_string().contains("not interrupting a blocked pane"),
+        "{error}"
+    );
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
 }
 
@@ -932,8 +931,12 @@ fn an_urgent_send_with_only_a_sliver_of_time_presses_no_escape() {
         )
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    // The outer (pre-lock) guard's own words: mutating it to a zero check
+    // falls through to the under-lock guard, whose words differ.
     assert!(
-        error.to_string().contains("not enough time left"),
+        error
+            .to_string()
+            .contains("still type before interrupting"),
         "{error}"
     );
     assert!(!fixture
@@ -972,7 +975,7 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
             DrainOptions {
                 ready_timeout: Duration::from_secs(300),
                 working_timeout: Duration::from_millis(50),
-                deadline: Some(Duration::from_secs(4)),
+                deadline: Some(Duration::from_secs(3)),
                 ..DrainOptions::default()
             },
             Some("urgent-pressed"),
@@ -980,6 +983,11 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         )
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    // The prefix must admit the press: "interrupted=true", not false.
+    assert!(
+        error.to_string().contains("urgent interrupted=true"),
+        "{error}"
+    );
     assert!(error.to_string().contains("pressed Escape"), "{error}");
     assert!(fixture
         .client
@@ -988,6 +996,110 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         .unwrap()
         .iter()
         .any(|(_, key)| key == "Escape"));
+}
+
+#[test]
+fn an_urgent_send_refuses_to_interrupt_over_a_stranded_or_stalled_paste() {
+    // #2683 delta review 5: the stranded/stalled refusals judge from the
+    // queue document. Both shapes press nothing.
+    for (id, stranded, stalled, words) in [
+        ("urgent-stranded", true, false, "stranded paste"),
+        ("urgent-stalled", false, true, "input is stalled"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.use_pane(&format!("{id}-2683"));
+        let manager = start(&fixture, "codex");
+        show(
+            &fixture,
+            "working",
+            "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+        );
+        let queue = manager.queue("worker").unwrap();
+        agent::enqueue(&queue, "urgent: behind a paste", Some(id)).unwrap();
+        let path = queue.join(format!("inbox/{id}.json"));
+        let mut document = agent::read_private_json(&path).unwrap();
+        if stranded {
+            document["stranded_at"] = json!(1.0);
+        }
+        if stalled {
+            document["delivery_error"] = json!("input_stalled: paste not drawn");
+        }
+        agent::atomic_json(&path, &document).unwrap();
+        fixture.client.keys_sent.lock().unwrap().clear();
+        let pending = agent::UndeliveredMessage {
+            message: "pane did not become idle/done within 0s; last status=working"
+                .to_owned(),
+            message_id: id.to_owned(),
+            artifact: path.clone(),
+        };
+        let error = manager
+            .interrupt_then_deliver(
+                "worker",
+                &pending,
+                DrainOptions::default(),
+                std::time::Instant::now(),
+                Duration::from_secs(30),
+            )
+            .unwrap_err();
+        assert!(matches!(error, AgentError::Pending(_)), "{id}: {error}");
+        assert!(error.to_string().contains(words), "{id}: {error}");
+        assert!(
+            fixture.client.keys_sent.lock().unwrap().is_empty(),
+            "{id}: a key was pressed"
+        );
+    }
+}
+
+#[test]
+fn a_watcher_drain_and_an_urgent_send_share_one_ready_pane() {
+    // #2683 delta review 5: the real contender pair — the watcher's drain
+    // and an urgent send racing one ready pane. Both prompts land exactly
+    // once; neither holder types over the other.
+    let fixture = Fixture::new();
+    fixture.use_pane("watcher-urgent-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "idle", "• done\n\n» Ask Codex to do anything\n");
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "watcher backdrop", Some("watch-backdrop")).unwrap();
+    std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            manager.drain(
+                "worker",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(30),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(30)),
+                    deliver_while_working: true,
+                    ..DrainOptions::default()
+                },
+            )
+        });
+        let urgent = scope.spawn(|| {
+            manager.send_urgent(
+                "worker",
+                "urgent: racing the watcher",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(30),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: Some(Duration::from_secs(30)),
+                    ..DrainOptions::default()
+                },
+                Some("urgent-race"),
+                Duration::ZERO,
+            )
+        });
+        watcher.join().unwrap().unwrap();
+        let urgent = urgent.join().unwrap().unwrap();
+        assert_eq!(urgent["outcome"], "delivered", "{urgent}");
+    });
+    let runs = fixture.client.runs.lock().unwrap().clone();
+    for text in ["watcher backdrop", "racing the watcher"] {
+        assert_eq!(
+            runs.iter().filter(|run| run.contains(text)).count(),
+            1,
+            "{runs:?}"
+        );
+    }
 }
 
 #[test]

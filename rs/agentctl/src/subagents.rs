@@ -100,6 +100,10 @@ pub(crate) fn probe_timeout_message(timeout: Duration) -> String {
 }
 /// How long an interrupted turn is given to stop, and a submitted input box to empty.
 const INTERRUPT_SETTLE: Duration = Duration::from_secs(30);
+/// Time an urgent interrupt must leave for typing the prompt after it: below
+/// this, Escape would kill the turn and type nothing (#2683). One const,
+/// honoured before the lock, under it, and by both settle waits.
+const URGENT_TYPING_BUDGET: Duration = Duration::from_secs(2);
 /// The longest [`ManagedAgents::send_once_with_runtime`] waits for a queue's delivery lock to take
 /// back a prompt its send left in the inbox, even once its caller has cancelled it. Every managed
 /// drain also holds the agent's lifecycle lock, which the send holds, so normally nothing else
@@ -16403,29 +16407,46 @@ its drain would also type, so it was not queued",
         };
         let runtime = agent::SystemRuntime::default();
         let guarded = client.guarded(&runtime)?;
-        // Both settle waits honour the caller's deadline, recomputed now
-        // that the lock is held (#2683 delta review 4): a long lock wait
-        // leaves only what is actually left, and with no typing budget left
-        // no key is pressed at all.
-        let settle = deadline.map_or(INTERRUPT_SETTLE, |deadline| {
+        // Both settle waits share one absolute deadline: the caller's own
+        // minus the typing budget, recomputed now that the lock is held
+        // (#2683 delta reviews 4-5). A long lock wait leaves only what is
+        // actually left; with no typing budget left no key is pressed, and
+        // neither wait can run past the caller's deadline.
+        let now = Instant::now();
+        let typing_deadline = deadline.map(|deadline| {
             deadline
-                .saturating_duration_since(Instant::now())
-                .min(INTERRUPT_SETTLE)
+                .checked_sub(URGENT_TYPING_BUDGET)
+                .unwrap_or(deadline)
         });
-        if deadline.is_some_and(|deadline| {
-            deadline.saturating_duration_since(Instant::now()) <= Duration::from_secs(2)
-        }) {
+        if typing_deadline.is_some_and(|typing_deadline| now >= typing_deadline) {
             return Ok(json!({
                 "interrupted": false,
                 "submitted": false,
-                "detail": "not enough time left in the send deadline to interrupt and still type; nothing was pressed",
+                "detail": "not enough time left in the send deadline to interrupt and still type under the lock; nothing was pressed",
             }));
         }
+        let settle_deadline = typing_deadline.map_or(now + INTERRUPT_SETTLE, |typing_deadline| {
+            typing_deadline.min(now + INTERRUPT_SETTLE)
+        });
+        let settle = settle_deadline.saturating_duration_since(now);
         guarded.send_keys(&pane, "Escape")?;
+        // Past Escape, a failed read or key is reported as a press that
+        // happened, never as an error that reads as no key at all.
+        let pressed_report = |detail: String| -> Result<Value> {
+            Ok(json!({
+                "interrupted": false,
+                "pressed": true,
+                "submitted": false,
+                "detail": format!("pressed Escape, but {detail}"),
+            }))
+        };
         // The turn has stopped once its running row is gone, or once its queue has emptied (a
         // harness that submits queued input itself starts the next turn at once).
-        let deadline = Instant::now() + settle;
-        let mut screen = self.turn_screen(&record)?;
+        let deadline = settle_deadline;
+        let mut screen = match self.turn_screen(&record) {
+            Ok(screen) => screen,
+            Err(error) => return pressed_report(error.to_string()),
+        };
         loop {
             let now = crate::turn_state::read_screen(&screen);
             if !now.running || (before.queued > 0 && now.queued == 0) {
@@ -16456,15 +16477,25 @@ its drain would also type, so it was not queued",
                 return Err(fail(detail));
             }
             std::thread::sleep(Duration::from_millis(250));
-            screen = self.turn_screen(&record)?;
+            screen = match self.turn_screen(&record) {
+                Ok(screen) => screen,
+                Err(error) => return pressed_report(error.to_string()),
+            };
         }
         let draft = crate::turn_state::composer_draft(&screen);
         let mut submitted = false;
         if draft.is_some() {
-            guarded.send_keys(&pane, "Enter")?;
-            let deadline = Instant::now() + settle;
+            if let Err(error) = guarded.send_keys(&pane, "Enter") {
+                return pressed_report(error.to_string());
+            }
+            // The same absolute deadline as the settle wait: the Enter wait
+            // never starts a fresh settle past the caller's deadline.
+            let deadline = settle_deadline;
             loop {
-                screen = self.turn_screen(&record)?;
+                screen = match self.turn_screen(&record) {
+                    Ok(screen) => screen,
+                    Err(error) => return pressed_report(error.to_string()),
+                };
                 if crate::turn_state::composer_draft(&screen).is_none()
                     || crate::turn_state::read_screen(&screen).running
                 {
@@ -16498,6 +16529,7 @@ its drain would also type, so it was not queued",
         };
         Ok(json!({
             "interrupted": true,
+            "pressed": true,
             "submitted": submitted,
             "turn_seconds": before.timer_seconds,
             "queued_before": before.queued,
@@ -16791,7 +16823,7 @@ its drain would also type, so it was not queued",
                 );
             }
         };
-        if document.contains_key("stranded_at") {
+        if document.get("stranded_at").is_some() {
             return still_pending(
                 false,
                 format!("not interrupting a pane with a stranded paste: {reason}"),
@@ -16807,18 +16839,40 @@ its drain would also type, so it was not queued",
                 format!("not interrupting a pane whose input is stalled: {reason}"),
             );
         }
-        // No time left to interrupt AND type within the caller's deadline:
-        // pressing Escape would kill the turn and type nothing.
-        let remaining = total.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            return still_pending(
-                false,
-                format!(
-                    "no time left in the send deadline to interrupt and type; \
-                     nothing was pressed; the prompt was not typed ({reason})"
-                ),
-            );
+        // A running turn must be visible before Escape is even considered;
+        // the interrupt re-reads the screen under its own lock and refuses
+        // again there if none is running then. A failed load or read is
+        // judged like every other exit, never a bare delivery error.
+        let record = match self.load(agent_name) {
+            Ok(record) => record,
+            Err(error) => {
+                return still_pending(
+                    false,
+                    format!("the agent record could not be loaded ({error})"),
+                );
+            }
+        };
+        let screen = match self.turn_screen(&record) {
+            Ok(screen) => screen,
+            Err(error) => {
+                return still_pending(
+                    false,
+                    format!("the pane screen could not be read ({error})"),
+                );
+            }
+        };
+        if let Some(adapter) = crate::harness_tui::harness_tui(Some(&record.harness)) {
+            if matches!(
+                adapter.classify(&screen).state,
+                crate::harness_tui::State::BlockingQuestion
+                    | crate::harness_tui::State::MenuOrPicker
+            ) {
+                return still_pending(false, format!("not interrupting a blocked pane: {reason}"));
+            }
         }
+        // The reason classifies before any time check: a first probe whose
+        // lock wait consumed the whole deadline still reports as a lock
+        // wait, not as "no time left" (#2683 delta review 5).
         match agent::classify_pending(reason) {
             agent::PendingReason::NotReady => {}
             agent::PendingReason::LockWait => {
@@ -16840,28 +16894,30 @@ its drain would also type, so it was not queued",
                 );
             }
         }
-        // The interrupt also needs a minimum typing budget after it: with
-        // only enough time to press Escape, the turn would die and nothing
-        // would be typed.
-        if remaining <= Duration::from_secs(2) {
+        // No time left to interrupt AND type within the caller's deadline:
+        // pressing Escape would kill the turn and type nothing.
+        let remaining = total.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            return still_pending(
+                false,
+                format!(
+                    "no time left in the send deadline to interrupt and type; \
+                     nothing was pressed; the prompt was not typed ({reason})"
+                ),
+            );
+        }
+        // The interrupt also needs the typing budget after it: with only
+        // enough time to press Escape, the turn would die and nothing would
+        // be typed. The same budget is re-checked under the interrupt's lock.
+        if remaining <= URGENT_TYPING_BUDGET {
             return still_pending(
                 false,
                 format!(
                     "not enough time left in the send deadline to interrupt \
-                     and still type; nothing was pressed; the prompt was not \
-                     typed ({reason})"
+                     and still type before interrupting; nothing was pressed; \
+                     the prompt was not typed ({reason})"
                 ),
             );
-        }
-        // A running turn must be visible before Escape is even considered;
-        // the interrupt re-reads the screen under its own lock and refuses
-        // again there if none is running then.
-        let record = self.load(agent_name)?;
-        let screen = self.turn_screen(&record)?;
-        if let Some(adapter) = crate::harness_tui::harness_tui(Some(&record.harness)) {
-            if adapter.classify(&screen).state == crate::harness_tui::State::BlockingQuestion {
-                return still_pending(false, format!("not interrupting a blocked pane: {reason}"));
-            }
         }
         if !crate::turn_state::read_screen(&screen).running {
             return still_pending(
@@ -16876,7 +16932,9 @@ its drain would also type, so it was not queued",
         let report = match self.interrupt_turn(
             agent_name,
             bound,
-            started + total,
+            started
+                .checked_add(total)
+                .unwrap_or_else(|| started + Duration::from_secs(86_400)),
             Some((&identifier, &queue)),
         ) {
             Ok(report) => report,
@@ -16891,18 +16949,16 @@ its drain would also type, so it was not queued",
             }
         };
         let interrupted = report["interrupted"] == json!(true);
+        // A key was pressed even when the turn kept running: say so in the
+        // prefix, never "interrupted=false" after an Escape.
+        let pressed = interrupted || report["pressed"] == json!(true);
         let detail = report["detail"]
             .as_str()
             .unwrap_or("interrupted the turn")
             .to_owned();
         if !interrupted {
-            // The prompt may have left the inbox while the interrupt waited
-            // (a watcher delivered it in the gap): the one judge decides.
-            if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, false, &detail) {
-                return judged;
-            }
             return still_pending(
-                false,
+                pressed,
                 format!("the prompt was not typed ({reason}); {detail}"),
             );
         }
@@ -16929,13 +16985,10 @@ its drain would also type, so it was not queued",
         let retried = self.drain_one(agent_name, &identifier, retry);
         // Judge the retry by the queue's own state, as a redrain for a send
         // does (#2683 delta MUST A): whatever may have typed must never be
-        // reported "safe to send again", or a resend types it twice.
-        let state = agent::message_state(&queue, &identifier).ok().flatten();
+        // reported "safe to send again", or a resend types it twice. Every
+        // non-delivered arm goes through still_pending, which judges first.
         match retried {
-            Ok(result)
-                if result.outcome == agent::QueueOutcome::Delivered
-                    || state == Some(agent::QueueMessageState::Processed) =>
-            {
+            Ok(result) if result.outcome == agent::QueueOutcome::Delivered => {
                 let mut value = json!(result);
                 value["urgent"] = json!({
                     "interrupted": true,
@@ -16943,35 +16996,34 @@ its drain would also type, so it was not queued",
                 });
                 Ok(value)
             }
-            Ok(result) => {
-                if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, true, &detail) {
+            Ok(result) => still_pending(
+                true,
+                format!(
+                    "{detail}; the urgent prompt still was not delivered: {}",
+                    result
+                        .blocked
+                        .as_deref()
+                        .unwrap_or("the pane did not take it")
+                ),
+            ),
+            Err(AgentError::PossiblySubmitted(error)) => {
+                Err(AgentError::PossiblySubmitted(error))
+            }
+            Err(AgentError::Pending(next)) => still_pending(
+                true,
+                format!(
+                    "{detail}; the urgent prompt still was not delivered: {}",
+                    next.message
+                ),
+            ),
+            Err(error) => {
+                if let Some(judged) =
+                    self.judge_urgent_exit(&queue, &identifier, true, &detail)
+                {
                     return judged;
                 }
-                still_pending(
-                    true,
-                    format!(
-                        "{detail}; the urgent prompt still was not delivered: {}",
-                        result
-                            .blocked
-                            .as_deref()
-                            .unwrap_or("the pane did not take it")
-                    ),
-                )
+                Err(error)
             }
-            Err(AgentError::PossiblySubmitted(error)) => Err(AgentError::PossiblySubmitted(error)),
-            Err(AgentError::Pending(next)) => {
-                if let Some(judged) = self.judge_urgent_exit(&queue, &identifier, true, &detail) {
-                    return judged;
-                }
-                still_pending(
-                    true,
-                    format!(
-                        "{detail}; the urgent prompt still was not delivered: {}",
-                        next.message
-                    ),
-                )
-            }
-            Err(error) => Err(error),
         }
     }
 
