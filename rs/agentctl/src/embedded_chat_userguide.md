@@ -3739,6 +3739,71 @@ all. Each file is read whole; the listing as a whole may be a moment out of
 date. Agents are looked up in `--registry`. When the state lives under another
 registry's `bridges/` directory, a note says which registry to pass.
 
+### Retiring a waiting request
+
+`chat retire` writes off one request whose prompt still waits (`pending` or
+`submitting`), with a durable note, and tells the owner, never typing it. It is
+the way out for a request `chat stranded` lists that will not be delivered, for
+example one admitted for an agent that has since been renamed or revived:
+
+```sh
+agentctl --registry ~/project/.agentctl chat retire KEY \
+  --bridge-state ~/.local/state/agentctl/project-chat \
+  --reason "the owner asked again in a new message"
+```
+
+The bridge must be stopped. The command takes the bridge's runner lease and
+holds it throughout, so no delivery pass runs between its checks and its write,
+and it refuses while a `chat run` holds the lease. The bridge's owner stops it,
+retires, and starts it again; messages that arrive meanwhile are admitted when
+it starts. KEY is the request key or its reply ID.
+
+It looks at every registered queue that could still type the prompt: the
+agent the request resolves to by its generation token (through a rename or a
+revive, or every candidate when that is ambiguous), and the agent the bridge
+would deliver to today by the recorded name or a live alias of it, since a
+bridge delivers by the recorded name. The archived queues of that generation
+and its revive chain are read too. It reads them all before it writes anything,
+and each of these refusals changes nothing:
+
+- a prompt already typed refuses;
+- a prompt only a queue tombstone could keep from being typed refuses unless
+  `--force`: a copy in flight, an archived copy a revive may still carry, a
+  queue it cannot read, or an agent that is headless or an agentcloud session,
+  whose input the command does not read (`--force` writes no tombstone there);
+- with no queue to read, a `--registry` the state does not live under refuses
+  the same way, since it is not known to be the registry the bridge delivers
+  into;
+- an incomplete rename or revive, a `--registry` that does not exist, a state
+  under another registry's `bridges/`, or an owner notice that could not be
+  stored (the request's replies are closed, or `--reason` fails the reply
+  checks) refuses too.
+
+Only then does it write a queue tombstone in each readable queue, setting a
+waiting copy aside untyped; every drain at agentctl 53bcc1a5e or newer checks a
+tombstone before it types. A drain that takes a queue between the read and the
+tombstone makes the retirement go ahead as "may have been delivered", since the
+copy may be typed before that drain checks the tombstone. If the registry or the
+request changes meanwhile, the command refuses after that point and says so,
+listing what it changed: what it wrote to the queues stays, and the request is
+marked `delivery_uncertain` at once with the bridge's report to the owner
+stored, so the owner is told when the bridge starts instead of after the
+uncertain bound. Decide it later with `chat settle`.
+
+The request becomes `delivery_uncertain` with an `abandoned` settlement (who,
+when, why), the evidence in its delivery error, and its uncertain report time
+set: a record every bridge release accepts and none types again. The owner is
+told once, in the request's thread, by a bridge reply that opens
+`[agentctl] Not delivered: ...`, or `[agentctl] May have been delivered: ...`
+when `--force` was needed or a queue shows the prompt possibly submitted; the
+bridge sends it when it starts. Running the command again on a retired request
+only completes that reply.
+
+Exit status: 0 when the request is retired and the owner told (or outbound chat
+is off for the bridge, so there is no one to tell); 75 when it is retired but
+the owner's notice could not be stored, so run the same command again; 1 when it
+is refused or fails; 2 for a usage error.
+
 ### Stamps, the think/tool split, jams and the weekly export
 
 Each request is stamped when it is delivered with what it was delivered to

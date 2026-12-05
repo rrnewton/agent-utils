@@ -2527,6 +2527,12 @@ enum ChatCommand {
         after_help = "Example: agentctl chat settle R7 --bridge-state DIR --as delivered --reason \"the prompt is on the agent's screen\"\n\nKEY is the request key or its reply alias (as printed in the request prompt). The bridge must be stopped. A settled request is final: health and status stop counting it as uncertain, and the settlement (who, when, why) stays on the request for `chat inspect`."
     )]
     Settle(ChatSettle),
+    /// Write off one waiting request (pending or submitting) with a durable note and tell the
+    /// owner, never typing it; the bridge must be stopped
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat retire KEY --bridge-state DIR --reason \"the owner asked again in a new message\"\n  agentctl chat retire R7 --bridge NAME --reason \"stale after the rename\" --by ops\n\nKEY is the request key (64 lowercase hex) or its reply ID as the request prompt printed it;\n`agentctl chat stranded` lists the candidates. The bridge must be stopped: the command takes\nthe bridge's runner lease and holds it throughout, so no delivery pass runs between its checks\nand its write, and it refuses while a `chat run` holds the lease. The bridge's owner stops it,\nretires, and starts it again; messages that arrive meanwhile are admitted when it starts.\n\nIt looks at every registered queue that could still type the prompt: the agent the request\nresolves to in --registry by its generation token (through a rename or a revive, or every\ncandidate when that is ambiguous), and the agent the bridge would deliver to today by the\nrecorded name or a live alias of it; the archived queues of that generation and its revive\nchain are read too. It reads them all before it writes anything. A prompt already typed refuses.\nA prompt that only a queue tombstone could keep from being typed refuses unless --force: a copy\nin flight, an archived copy a revive may still carry, a queue it cannot read, or an agent that is\nheadless or an agentcloud session, whose input this command does not read (and where --force\nwrites no tombstone). With no queue to read, a --registry the state does not live under refuses\nthe same way. An incomplete rename or revive, a --registry that does not exist, a state under\nanother registry's bridges/, or an owner notice that could not be stored (replies closed, or a\n--reason the reply checks refuse) refuses too. Each of these refusals changes nothing.\n\nOnly then does it write a queue tombstone, which every drain at agentctl 53bcc1a5e or newer\nchecks before it types, in each readable queue, setting a waiting copy aside untyped. A drain\nthat takes a queue between the read and the tombstone makes the retirement go ahead as \"may have\nbeen delivered\". If the registry or the request changes meanwhile, it refuses after that point\nand says so: what it wrote to the queues stays, and the request is marked delivery_uncertain at\nonce with the bridge's report to the owner stored, sent when the bridge starts; decide it later\nwith `agentctl chat settle`.\n\nThe request becomes delivery_uncertain with an abandoned settlement (who, when, why), the\nevidence in its delivery error, and its uncertain report time set, a record every bridge\nrelease accepts and none types again. The owner is told once, in the request's thread, by a\nbridge reply opening \"[agentctl] Not delivered: ...\", or \"[agentctl] May have been\ndelivered: ...\" when --force was needed or a queue shows it possibly submitted; the bridge\nsends it when it starts. Running the command again on a retired request only completes that\nreply. Prints one JSON object: retired, the evidence per queue, what changed in the queues, the\nsettlement and how the owner was told, or refused with the reason and what changed. Exit\nstatus: 0 retired (with the owner told, or outbound chat off for the bridge), 75 retired but the\nowner's notice could not be stored (run the same command again), 1 refused or failed, 2 for a\nusage error."
+    )]
+    Retire(ChatRetire),
     /// Explain how to answer a chat request: the reply markers, and the commands for when they
     /// cannot do the job; with a chat subcommand's name, print that subcommand's help
     #[command(
@@ -2972,6 +2978,25 @@ struct ChatSettle {
     /// Who is settling it, recorded durably (default: the current agent identity, else `operator`)
     #[arg(long, value_name = "NAME")]
     by: Option<String>,
+}
+
+#[derive(Args)]
+struct ChatRetire {
+    #[command(flatten)]
+    state: ChatState,
+    /// Request key (64 lowercase hex) or its reply ID from the request prompt
+    #[arg(value_name = "KEY")]
+    key: String,
+    /// Why the request is retired, kept on it and told to the owner (up to 2000 characters)
+    #[arg(long, value_name = "TEXT", required = true)]
+    reason: String,
+    /// Who retires it, recorded durably (default: the current agent identity, else `operator`)
+    #[arg(long, value_name = "NAME")]
+    by: Option<String>,
+    /// Retire even where only a queue tombstone keeps the prompt from being typed; the owner is
+    /// then told it may have been delivered
+    #[arg(long)]
+    force: bool,
 }
 
 #[derive(Args)]
@@ -8227,6 +8252,33 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
             write_json(&result).map_err(Failure::Output)?;
             Ok(0)
         }
+        ChatCommand::Retire(value) => {
+            let by = value.by.clone().unwrap_or_else(|| {
+                crate::sender_header::resolve_current(None, std::env::var("AGENTCTL_AGENT").ok())
+                    .label()
+                    .to_owned()
+            });
+            let outcome = crate::chat_service::retire_request(
+                &value.state.dir(&registry),
+                &crate::chat_runtime::RetireRequest {
+                    identifier: &value.key,
+                    reason: &value.reason,
+                    by: &by,
+                    force: value.force,
+                    registry: &registry,
+                    now_millis: crate::chat_runtime::unix_millis(),
+                },
+            )
+            .map_err(Failure::Chat)?;
+            write_json(&outcome.document).map_err(Failure::Output)?;
+            Ok(if !outcome.retired {
+                1
+            } else if outcome.owner_not_told {
+                75
+            } else {
+                0
+            })
+        }
         ChatCommand::MigrateState(value) => {
             let (report, code) = crate::chat_lookup::migrate_state(
                 &value.bridge_state,
@@ -8892,6 +8944,39 @@ mod tests {
     use super::*;
     use crate::agent;
     use clap::CommandFactory;
+
+    #[test]
+    fn chat_retire_needs_a_reason_and_takes_force_and_by() {
+        let parsed = Cli::try_parse_from([
+            "agentctl",
+            "chat",
+            "retire",
+            "R7",
+            "--bridge",
+            "coord",
+            "--reason",
+            "asked again",
+            "--by",
+            "ops",
+            "--force",
+        ])
+        .expect("parse chat retire");
+        match parsed.command {
+            Some(Commands::Chat(Chat {
+                command: ChatCommand::Retire(value),
+            })) => {
+                assert_eq!(value.key, "R7");
+                assert_eq!(value.reason, "asked again");
+                assert_eq!(value.by.as_deref(), Some("ops"));
+                assert!(value.force);
+            }
+            _ => panic!("expected chat retire"),
+        }
+        assert!(
+            Cli::try_parse_from(["agentctl", "chat", "retire", "R7", "--bridge", "coord"]).is_err(),
+            "--reason is required"
+        );
+    }
 
     #[test]
     fn chat_stranded_parses_its_bound_listing_and_output_options() {

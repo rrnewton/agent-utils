@@ -46,6 +46,7 @@ mod reply_reminders;
 pub(crate) mod reply_windows;
 pub use reply_windows::{ReplyWindowSettings, RequestCapacityHold};
 mod repoint;
+mod retire;
 pub(crate) mod screen_layout;
 
 pub use held_replies::{parse_held_handle, HeldReply, HoldReason, DEFAULT_HOLD_REPLIES_OLDER_THAN};
@@ -54,6 +55,7 @@ pub use grants::{parse_grant_duration, SenderGrant, DEFAULT_MAX_GRANT_SECONDS};
 pub use observe::{parse_rfc3339_millis, RequestTimes, UnsentReply};
 pub use rejections::RejectionSaves;
 pub use repoint::{RepointOutcome, RepointRequest, UncertainRequest};
+pub use retire::{RetireOutcome, RetireRequest, OLDEST_TOMBSTONE_DRAINER};
 
 pub(crate) use reply_notices::{compose_notice, PendingNotice};
 #[cfg(test)]
@@ -14365,17 +14367,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 "chat request key must be 64 lowercase hexadecimal characters",
             ));
         }
-        let body = body.trim_end_matches(['\r', '\n']);
-        validate_submitted_reply_body(body)?;
-        // Such a line would end or start a block wherever the text is shown in the pane.
-        if body
-            .lines()
-            .any(|line| parse_marker(&undecorate(line).0).is_some())
-        {
-            return Err(ChatRuntimeError::invalid(
-                "a line of the reply is a reply marker line",
-            ));
-        }
+        let body = check_submitted_reply_text(body)?;
         let state_lock =
             agent::open_private_lock(&self.root.join(".state.lock"), "chat state lock")?;
         state_lock.lock_exclusive().map_err(ChatRuntimeError::Io)?;
@@ -18521,6 +18513,17 @@ pub(crate) fn deliver_request_with(
         }
         Err(error) => return Err(error),
     };
+    // A settled request is final (#2809): an operator decided it with `chat settle` or `chat
+    // retire`, so no pass types its prompt, resolves it again, or rewrites its phase.
+    if let Some(settlement) = &record.settlement {
+        return Ok(match settlement.kind {
+            SettlementKind::Delivered => CoordinatorDeliveryResult::AlreadyDelivered,
+            SettlementKind::Abandoned => CoordinatorDeliveryResult::Uncertain(format!(
+                "settled as abandoned by {}; never typed again",
+                settlement.by
+            )),
+        });
+    }
     // The request as this pass found it, so a pass that the loop's stop cuts short can put it
     // back (#2768): the stop is not a delivery outcome, and never replaces the error recorded.
     let found = (record.phase.clone(), record.delivery_error.clone());
@@ -19419,6 +19422,24 @@ fn split_reply_body(body: &str) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// The checks [`BridgeState::submit_reply`] makes of a reply's text before it takes any lock: the
+/// text without its trailing line ends, nonempty, bounded, free of terminal control characters,
+/// and with no line that is a reply marker. Gives the text as it would be stored.
+fn check_submitted_reply_text(body: &str) -> Result<&str> {
+    let body = body.trim_end_matches(['\r', '\n']);
+    validate_submitted_reply_body(body)?;
+    // Such a line would end or start a block wherever the text is shown in the pane.
+    if body
+        .lines()
+        .any(|line| parse_marker(&undecorate(line).0).is_some())
+    {
+        return Err(ChatRuntimeError::invalid(
+            "a line of the reply is a reply marker line",
+        ));
+    }
+    Ok(body)
 }
 
 /// A reply text as `chat reply` takes it: nonempty, at most [`MAX_SUBMITTED_REPLY_BYTES`], no
@@ -48597,4 +48618,5 @@ them.\n❯\u{a0}\n"
 
     mod gap_reconcile_tests;
     mod reply_window_tests;
+    mod retire_tests;
 }

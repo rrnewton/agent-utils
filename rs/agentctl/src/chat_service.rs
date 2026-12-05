@@ -520,6 +520,38 @@ pub fn settle_request(
     )?)
 }
 
+/// Retire one waiting request by operator decision (#2809): the bridge must be stopped. The
+/// runner lease is taken for the whole retirement, so no delivery pass runs meanwhile; a running
+/// bridge holds it, and the command refuses with the steps to follow.
+pub fn retire_request(
+    state_root: &Path,
+    request: &crate::chat_runtime::RetireRequest<'_>,
+) -> Result<crate::chat_runtime::RetireOutcome, ChatServiceError> {
+    let inspected = BridgeState::inspect(state_root)?;
+    let lease = match inspected.acquire_runner_lease() {
+        Ok(lease) => lease,
+        // Only a lease another runtime holds means the bridge runs; any other error is a failure.
+        Err(error) if inspected.runner_lease_held() => {
+            return Ok(crate::chat_runtime::RetireOutcome {
+                retired: false,
+                owner_not_told: false,
+                document: serde_json::json!({
+                    "retired": false,
+                    "refused": format!(
+                        "the bridge is running ({error}): its owner stops it, runs `agentctl chat \
+                         retire`, and starts it again; messages that arrive meanwhile are admitted \
+                         when it starts"
+                    ),
+                }),
+            })
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let outcome = BridgeState::open(state_root)?.retire_request(request)?;
+    drop(lease);
+    Ok(outcome)
+}
+
 /// Render one thread's retained messages without writes or external service access.
 pub fn thread_history(
     state_root: &Path,

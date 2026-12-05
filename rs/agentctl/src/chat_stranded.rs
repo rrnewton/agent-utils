@@ -313,12 +313,12 @@ impl Generation {
 
     /// Whether its queue directory holds its prompts: not a headless agent (whose wrapper keeps
     /// its own journal) or an agentcloud session (journaled by its orchestrator).
-    fn queue_backed(&self) -> bool {
+    pub(crate) fn queue_backed(&self) -> bool {
         self.adapter != crate::headless::ADAPTER && self.adapter != "agentcloud"
     }
 
     /// Where it is, for text: `NAME (LIFECYCLE)` or `NAME (archived as ENTRY)`.
-    fn place(&self) -> String {
+    pub(crate) fn place(&self) -> String {
         match &self.archive_entry {
             Some(entry) => format!("{} (archived as {entry})", self.name),
             None => format!("{} ({})", self.name, self.lifecycle),
@@ -502,14 +502,14 @@ impl Registry {
         registry
     }
 
-    fn live_named(&self, name: &str) -> Option<&Generation> {
+    pub(crate) fn live_named(&self, name: &str) -> Option<&Generation> {
         self.live.iter().find(|generation| generation.name == name)
     }
 
     /// The live alias of `name` at `now_seconds`: the name it reaches. As agentctl itself
     /// resolves one, an alias counts only while its token still names the agent registered at
     /// the name it reaches.
-    fn alias_of(&self, name: &str, now_seconds: f64) -> Option<&Alias> {
+    pub(crate) fn alias_of(&self, name: &str, now_seconds: f64) -> Option<&Alias> {
         self.aliases.iter().find(|alias| {
             alias.old == name
                 && alias.expires > now_seconds
@@ -578,7 +578,7 @@ impl Resolution {
 
     /// The registered agent whose queue may hold the request's prompt, when there is exactly
     /// one.
-    fn live_target(&self) -> Option<&str> {
+    pub(crate) fn live_target(&self) -> Option<&str> {
         match self {
             Self::Untracked {
                 name,
@@ -1012,12 +1012,12 @@ fn reply_ids(state_root: &Path) -> std::collections::BTreeMap<String, String> {
 }
 
 /// The registry the bridge state lives in, when it lives under `REGISTRY/bridges/NAME`.
-fn registry_of_state(state_root: &Path) -> Option<PathBuf> {
+pub(crate) fn registry_of_state(state_root: &Path) -> Option<PathBuf> {
     let parent = state_root.parent()?;
     (parent.file_name()? == "bridges").then(|| parent.parent().map(Path::to_path_buf))?
 }
 
-fn same_directory(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_directory(left: &Path, right: &Path) -> bool {
     match (std::fs::canonicalize(left), std::fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ => left == right,
