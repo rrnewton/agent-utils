@@ -7,7 +7,7 @@ labels:
 - wrkslots
 - eden
 created_at: 2026-12-05T13:58:17+00:00
-updated_at: 2026-12-05T16:30:00+00:00
+updated_at: 2026-12-05T17:00:00+00:00
 ---
 
 # Description
@@ -21,7 +21,7 @@ The cause is structural, in two parts. First, the salvage precheck compared the 
 This is the smallest fix that stops the freeze (the liaison, 2026-12-05). Together, items 1 and 2 mean a remove can never hold the global locks during a Sapling fetch on the salvage path, which is the defect:
 
 1. Compare full hashes. The salvage precheck reads the current node with `sl log -r . -T {node}` instead of `sl id`, so a clean checkout at its recorded revision needs no salvage and runs none. This alone removes the needless salvage behind the hang.
-2. When salvage is needed on an Eden slot, remove refuses by name before taking any global lock: "Eden salvage needed for <paths>; slot unchanged; salvage by hand or with the #2824 path". No salvage runs under the locks, and no new lock-free salvage machinery is added here; preserving that work is the Eden dead-owner salvage issue's job. A checkout with an outstanding finish journal is a resume, not a fresh removal, and keeps the locked sequence's existing behaviour; a not-mounted checkout likewise falls through and refuses or resumes exactly as before.
+2. When salvage is needed on an Eden slot, remove refuses by name before taking any global lock: "Eden salvage needed for <paths>; slot unchanged; salvage by hand or with the #2824 path". The locked sequence refuses the same way when the checkout changes inside the locked window, and a failed revision read refuses by name instead of reading as salvage needed, so no fresh removal salvages under the locks. No new lock-free salvage machinery is added here; preserving that work is the Eden dead-owner salvage issue's job. A checkout with an outstanding finish journal is a resume, not a fresh removal: resumes keep the locked sequence's existing salvage, bounded per call as in item 3. A not-mounted checkout likewise falls through and refuses or resumes exactly as before.
 3. Every Sapling call that remains on that path (the pre-lock check, the safety proof, draft accounting, and the resume sequence's salvage calls) carries commit cloud off and prefetch off, with the service timeout aligned to a 120-second call bound, and a timeout refuses by name. The configuration keys were each verified to exist in this Sapling (help text, `sl config` readback, and the extension-disable probe), because a misspelled key is silently ignored.
 
 Nothing else changes in this commit. Lock-free verified salvage, staging with hashes, aggregate lock-hold caps, peer-unmount ordering, and the not-mounted checks from the review rounds move to the Eden dead-owner salvage issue as design inputs.
@@ -37,5 +37,9 @@ Nothing else changes in this commit. Lock-free verified salvage, staging with ha
 # Notes
 
 P1. Until this lands and is verified in the running wrkslots, no Eden slot is removed or retired on the host: any such remove can freeze every slot mutation behind one stuck Sapling child. The interim rule lifts only when this fix is live and verified.
+
+The guarantee in this issue covers Sapling calls: the `eden` daemon and unit calls under the locks (`eden list`, `redirect list`, `du`, `eden remove` and its stop sequence) stay unbounded exactly as on the base, and a daemon blocked on a fetch can still hold the locks through them. Bounding those belongs to the Eden dead-owner salvage issue.
+
+Named follow-up, carried over from the earlier draft: the create path holds the same locks across unbounded Eden calls (redirection unmount and fixup during Eden create); it is outside this bug's remove scope and gets the same bounded treatment in its own change.
 
 The Eden dead-owner salvage issue builds the lock-free verified salvage this fix deliberately does not attempt: its design takes the review findings from this issue's rounds (staging with hashes and publish by rename, aggregate lock-hold caps, peer-unmount ordering, not-mounted checks, and the bounded-runner kill conditions) as inputs.
