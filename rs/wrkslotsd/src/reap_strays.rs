@@ -89,10 +89,6 @@ fn path_forms(path: &Path) -> BTreeSet<PathBuf> {
     forms
 }
 
-fn lexists(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_ok()
-}
-
 fn listed_worktrees(repository: &Path) -> Result<Vec<PathBuf>> {
     let listed = git(repository, &["worktree", "list", "--porcelain", "-z"])?;
     let mut paths = Vec::new();

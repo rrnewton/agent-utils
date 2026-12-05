@@ -64695,8 +64695,18 @@ def _stray_submodule_inventory(admin: Path) -> _AdminInventory:
     """
 
     modules_root = admin / "modules"
-    if not os.path.lexists(modules_root):
+    try:
+        modules_metadata = os.lstat(modules_root)
+    except (FileNotFoundError, NotADirectoryError):
         return _AdminInventory(True, (), ())
+    except OSError as exc:
+        return _AdminInventory(
+            False, (), (f"cannot inspect {modules_root} ({exc})",)
+        )
+    if not stat.S_ISDIR(modules_metadata.st_mode):
+        return _AdminInventory(
+            False, (), (f"{modules_root} is not a plain directory",)
+        )
     modules: list[tuple[str, Path]] = []
     reasons: list[str] = []
     seen = 0

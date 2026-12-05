@@ -460,6 +460,296 @@ def test_stray_absence_proof_refuses_an_unreadable_mount_table(
     assert unproven is not None and "mount table cannot be read" in unproven
 
 
+def _slots_config(root: Path) -> wrkslots_cli.Config:
+    """The devbig014 layout: slots under worktrees/slots, validate beside it."""
+
+    (root / ".wrkslots.yml").write_text(
+        "schema: 2\n"
+        "machine: node-a\n"
+        "worktrees_dir: worktrees/slots\n"
+        "default_remote: origin\n"
+        "default_landed_ref: refs/remotes/origin/main\n"
+        "heartbeat_ttl_seconds: 60\n"
+        "liveness_command: live.py\n"
+    )
+    (root / "worktrees" / "slots").mkdir(parents=True, exist_ok=True)
+    (root / "worktrees" / "validate").mkdir(parents=True, exist_ok=True)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    return dataclasses.replace(
+        config,
+        worktrees_image=wrkslots_cli.worktreesimage.WorktreesImageSettings(
+            relative_path="worktrees.img", size_bytes=1 << 30
+        ),
+    )
+
+
+def test_stray_absence_proof_refuses_image_not_mounted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M2/M4: a validate stray with the image configured and not
+    # mounted refuses. Red on ef9e27cb4, whose gate only covered
+    # paths inside config.worktrees (the slots directory).
+    root = _fixture(tmp_path / "case")
+    config = _slots_config(root)
+    assert config.worktrees == root / "worktrees" / "slots"
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_configured_image_mount",
+        lambda _config, _settings: (None, "the worktrees image is not mounted at X"),
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(
+        config, root / "worktrees" / "validate" / "gone-slot" / "repo"
+    )
+    assert unproven is not None and "cannot be seen" in unproven
+
+
+def test_stray_absence_proof_refuses_unmounted_validate_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M2/M4: a bind record targeting a validate slot without a
+    # mount refuses. Red on ef9e27cb4 for the same gate reason.
+    root = _fixture(tmp_path / "case")
+    config = _slots_config(root)
+    target = root / "worktrees" / "validate" / "gone-slot"
+    record = wrkslots_cli.worktreesimage.BindRecord(
+        subvolume="gone-slot", mount_id=None, target=str(target)
+    )
+    entry = wrkslots_cli.slotimage.MountEntry(
+        mount_point=root / "worktrees" / ".slots-image",
+        fstype="btrfs",
+        source="/dev/loop0",
+        device="7:0",
+        root="/",
+        mount_id=42,
+    )
+    monkeypatch.setattr(
+        wrkslots_cli.worktreesimage,
+        "load_bind_records",
+        lambda _control: {"gone-slot": record},
+    )
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_configured_image_mount",
+        lambda _config, _settings: (entry, ""),
+    )
+    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", lambda: [entry])
+    unproven = wrkslots_cli._stray_absence_unproven(config, target / "repo")
+    assert unproven is not None and "bind record" in unproven
+
+
+@pytest.mark.parametrize("image_present", [True, False])
+def test_stray_absence_proof_refuses_per_slot_image_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, image_present: bool
+) -> None:
+    # M2: a per-slot image record on the ancestor slot directory
+    # refuses whether its image file is present or gone.
+    root = _fixture(tmp_path / "case")
+    config = _slots_config(root)
+    slot_dir = root / "worktrees" / "slots" / "gone-slot"
+    image_file = root / "worktrees" / "slot-images" / "gone-slot.img"
+    if image_present:
+        image_file.parent.mkdir(parents=True, exist_ok=True)
+        image_file.write_bytes(b"image")
+    stub = type("Stub", (), {"slot_image": image_file})()
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_slot_image_at",
+        lambda _config, path: stub if path == slot_dir else None,
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(config, slot_dir / "repo")
+    assert unproven is not None and "per-slot image" in unproven
+
+
+def test_stray_absence_proof_ancestor_unreadable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The ancestor walk refuses on a non-ENOENT error instead of
+    # climbing past the unreadable directory.
+    root = _fixture(tmp_path / "case")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    target = tmp_path / "case" / "locked-parent" / "gone-checkout"
+    real_lstat = wrkslots_cli.os.lstat
+
+    def denied(path: object, *args: object, **kwargs: object) -> object:
+        if str(path) == str(target.parent):
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_lstat(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli.os, "lstat", denied)
+    unproven = wrkslots_cli._stray_absence_unproven(config, target)
+    assert unproven is not None and "cannot be inspected" in unproven
+
+
+def test_reap_absent_stray_inside_project_root(tmp_path: Path) -> None:
+    # The plain-layout proof through the parent descriptor on the
+    # control mount (_plain_absence_unproven) for a stray inside
+    # the project root.
+    root = _fixture(tmp_path / "case")
+    upstream = tmp_path / "case" / "upstream-repo"
+    inside = root / "worktrees" / "gone-stray"
+    _git(upstream, "worktree", "add", "-q", "-b", "inside-work", str(inside), "HEAD")
+    shutil.rmtree(inside)
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 0
+    payload = json.loads(out)
+    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
+        str(inside): "reaped"
+    }
+
+
+def test_absent_stray_post_move_reproof_keeps_registration(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # MUST-1: the full absence proof re-runs after the admin
+    # directory is moved aside; a refusal there puts it back. Red
+    # on 339cbb190, where recheck was plumbed but never called.
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    upstream = tmp_path / "case" / "upstream-repo"
+    before = _admin_snapshot(upstream)
+    real_proof = wrkslots_cli._stray_absence_unproven
+    calls = {"count": 0}
+
+    def flaky(config: object, path: object) -> str | None:
+        calls["count"] += 1
+        if calls["count"] >= 3:
+            return "its absence cannot be seen here (test: storage unmounted)"
+        return real_proof(config, path)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_stray_absence_unproven", flaky)
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["stray"] == []
+    assert payload["retained"][0]["outcome"] == "retained-registration-kept"
+    assert "storage unmounted" in payload["retained"][0]["reason"]
+    assert _admin_snapshot(upstream) == before
+    assert str(gone) in _git(upstream, "worktree", "list", "--porcelain")
+
+
+def test_absent_stray_with_submodule_history_is_retained(tmp_path: Path) -> None:
+    # Real inventory: a submodule whose module repository lives in
+    # the stray's admin modules/ retains the stray by name.
+    root = _fixture(tmp_path / "case")
+    upstream = tmp_path / "case" / "upstream-repo"
+    _repo(tmp_path / "case" / "sub-src")
+    stray = tmp_path / "case" / "gone-stray"
+    _git(upstream, "worktree", "add", "-q", "-b", "stray-work", str(stray), "HEAD")
+    _git(
+        stray,
+        "-c",
+        "protocol.file.allow=always",
+        "submodule",
+        "add",
+        "-q",
+        "../sub-src",
+        "sub",
+    )
+    _git(stray, "commit", "-q", "-m", "add submodule")
+    _git(stray, "push", "-q", "origin", "HEAD:refs/heads/stray-work")
+    _git(upstream, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+    shutil.rmtree(stray)
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["stray"] == []
+    assert payload["retained"][0]["outcome"] == "retained-registration-kept"
+    assert "submodule" in payload["retained"][0]["reason"]
+    assert str(stray.resolve()) in _admin_snapshot(upstream)
+
+
+def test_absent_stray_with_unknown_submodule_inventory_is_retained(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    inventory = wrkslots_cli._AdminInventory(False, (), ("walk failed",))
+    monkeypatch.setattr(
+        wrkslots_cli, "_stray_submodule_inventory", lambda _admin: inventory
+    )
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["stray"] == []
+    assert payload["retained"][0]["outcome"] == "retained-registration-kept"
+    assert "cannot be counted" in payload["retained"][0]["reason"]
+    assert str(gone.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
+
+
+def test_absent_stray_with_symlinked_modules_root_is_retained(
+    tmp_path: Path,
+) -> None:
+    # The modules root is judged errno-exact: a symlink there is
+    # not a plain directory, so the inventory is incomplete.
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    upstream = tmp_path / "case" / "upstream-repo"
+    admin = upstream / ".git" / "worktrees" / "gone-stray"
+    empty = tmp_path / "case" / "empty-modules"
+    empty.mkdir()
+    (admin / "modules").symlink_to(empty, target_is_directory=True)
+    rc, out = _run(root, apply=True, fmt="json")
+    assert rc == 1
+    payload = json.loads(out)
+    assert payload["stray"] == []
+    assert payload["retained"][0]["outcome"] == "retained-registration-kept"
+    assert "cannot be counted" in payload["retained"][0]["reason"]
+    assert str(gone.resolve()) in _admin_snapshot(upstream)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
+def test_reap_absent_stray_under_unreadable_parent_is_kept(tmp_path: Path) -> None:
+    # M1: an unreadable path counts as absent no longer. The row is
+    # kept, the other stray still reaps, and the report prints.
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    locked_parent = tmp_path / "case" / "locked-parent"
+    hidden = _absent_worktree(tmp_path / "case", "locked-parent/hidden-stray")
+    locked_parent.chmod(0o000)
+    try:
+        rc, out = _run(root, apply=True, fmt="json")
+    finally:
+        locked_parent.chmod(0o755)
+    assert rc == 1
+    payload = json.loads(out)
+    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
+        str(gone): "reaped"
+    }
+    retained = {row["path"]: row for row in payload["retained"]}
+    assert retained[str(hidden)]["outcome"] == "retained-registration-kept"
+    assert "cannot be inspected" in retained[str(hidden)]["reason"]
+    assert str(hidden.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
+
+
+def test_reap_report_prints_when_a_later_repository_cannot_list(
+    tmp_path: Path,
+) -> None:
+    # M1/S4: a mid-command failure after rows were reaped still
+    # prints the report naming them, then refuses.
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    args = argparse.Namespace(
+        project_root=str(root),
+        machine="node-a",
+        repository=[
+            str(tmp_path / "case" / "upstream-repo"),
+            str(tmp_path / "case" / "zzz-not-a-repo"),
+        ],
+        apply=True,
+        format="json",
+    )
+    (tmp_path / "case" / "zzz-not-a-repo").mkdir()
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), pytest.raises(
+        wrkslots_cli.Refusal, match="cannot list worktrees"
+    ):
+        wrkslots_cli._cmd_reap_stray_worktrees(args)
+    payload = json.loads(buffer.getvalue())
+    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
+        str(gone): "reaped"
+    }
+
+
 def test_no_repository_wide_worktree_prune_in_product_code() -> None:
     # #2497/S3 pin: no repository-wide `git worktree prune` call site
     # in either edition's wrkslots product code. Scope is wrkslots
