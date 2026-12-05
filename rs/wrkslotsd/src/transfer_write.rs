@@ -425,7 +425,12 @@ fn rebind_listed_worktrees(repository: &Path) -> Result<std::collections::HashSe
         None,
         &[0],
     )
-    .map_err(|error| format!("cannot list the worktrees of {}: {error}", repository.display()))?;
+    .map_err(|error| {
+        format!(
+            "cannot list the worktrees of {}: {error}",
+            repository.display()
+        )
+    })?;
     Ok(listing
         .split(|byte| *byte == 0)
         .filter_map(|field| field.strip_prefix(b"worktree ".as_slice()))
@@ -488,7 +493,10 @@ fn rebind_registered_worktree(
     }
     let raw = read_small_file(dir, ".git")
         .map_err(|error| {
-            format!("{} cannot be read ({error}); {REBIND_CLEAN_SUFFIX}", shown.display())
+            format!(
+                "{} cannot be read ({error}); {REBIND_CLEAN_SUFFIX}",
+                shown.display()
+            )
         })?
         .filter(|raw| raw.starts_with(b"gitdir: "))
         .ok_or_else(|| {
@@ -502,7 +510,11 @@ fn rebind_registered_worktree(
         named_bytes.pop();
     }
     let named = std::path::PathBuf::from(std::ffi::OsString::from_vec(named_bytes));
-    let named = if named.is_absolute() { named } else { directory.join(named) };
+    let named = if named.is_absolute() {
+        named
+    } else {
+        directory.join(named)
+    };
     let admin = crate::image_mounts::normalize_absolute(&named);
     let worktrees = crate::image_mounts::normalize_absolute(&common.join("worktrees"));
     if admin.parent() != Some(worktrees.as_path()) {
@@ -537,7 +549,11 @@ fn rebind_registered_worktree(
         .and_then(|bytes| {
             let text = String::from_utf8_lossy(&bytes).trim().to_string();
             let named = std::path::PathBuf::from(text);
-            let named = if named.is_absolute() { named } else { admin.join(named) };
+            let named = if named.is_absolute() {
+                named
+            } else {
+                admin.join(named)
+            };
             crate::image_mounts::normalize_absolute(&named)
                 .parent()
                 .map(Path::to_path_buf)
@@ -578,7 +594,12 @@ fn rebind_open_on_mount(
     })?;
     let dev = file
         .metadata()
-        .map_err(|error| format!("cannot inspect {}: {error}; {REBIND_CLEAN_SUFFIX}", shown.display()))?
+        .map_err(|error| {
+            format!(
+                "cannot inspect {}: {error}; {REBIND_CLEAN_SUFFIX}",
+                shown.display()
+            )
+        })?
         .dev();
     let mount = crate::audit_state::fd_mount_id(file.as_raw_fd()).ok_or_else(|| {
         format!(
@@ -614,12 +635,18 @@ fn rebind_nested_member(
         return Ok(());
     }
     let listing = rustix::fs::Dir::read_from(&dir).map_err(|error| {
-        format!("{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}", shown.display())
+        format!(
+            "{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}",
+            shown.display()
+        )
     })?;
     let mut children: Vec<(Vec<u8>, bool)> = Vec::new();
     for entry in listing {
         let entry = entry.map_err(|error| {
-            format!("{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}", shown.display())
+            format!(
+                "{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}",
+                shown.display()
+            )
         })?;
         let child = entry.file_name().to_bytes().to_vec();
         if child == b"." || child == b".." {
@@ -646,7 +673,15 @@ fn rebind_nested_member(
                 shown.join(child_os).display()
             ));
         }
-        rebind_nested_member(&dir, child_os, base, &shown.join(child_os), common, listed, found)?;
+        rebind_nested_member(
+            &dir,
+            child_os,
+            base,
+            &shown.join(child_os),
+            common,
+            listed,
+            found,
+        )?;
     }
     Ok(())
 }
@@ -682,14 +717,20 @@ fn rebind_nested_directory(
     )
     .map(std::fs::File::from)
     .map_err(|error| {
-        format!("{} cannot be opened ({error}); {REBIND_CLEAN_SUFFIX}", checkout_path.display())
+        format!(
+            "{} cannot be opened ({error}); {REBIND_CLEAN_SUFFIX}",
+            checkout_path.display()
+        )
     })?;
     let dev = root
         .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", checkout_path.display()))?
         .dev();
     let mount = crate::audit_state::fd_mount_id(root.as_raw_fd()).ok_or_else(|| {
-        format!("cannot determine mount identity for {}", checkout_path.display())
+        format!(
+            "cannot determine mount identity for {}",
+            checkout_path.display()
+        )
     })?;
     let base = (dev, mount);
     let mut here = checkout_path.to_path_buf();
@@ -701,7 +742,15 @@ fn rebind_nested_directory(
     }
     let last = std::ffi::OsStr::from_bytes(parts[parts.len() - 1]);
     let mut found = Vec::new();
-    rebind_nested_member(&current, last, base, &here.join(last), common, listed, &mut found)?;
+    rebind_nested_member(
+        &current,
+        last,
+        base,
+        &here.join(last),
+        common,
+        listed,
+        &mut found,
+    )?;
     Ok(found)
 }
 
@@ -738,13 +787,26 @@ fn assert_rebind_commits_published(
             "checkout {name}: the commits since its recorded head {recorded} cannot be listed; a slot changes agent only when they can be proven published"
         )
     })?;
-    let is_sha = |text: &str| text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let is_sha = |text: &str| {
+        text.len() == 40
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
     let listed_text = String::from_utf8_lossy(&listed).into_owned();
-    let uncontained: Vec<&str> = listed_text.split_whitespace().filter(|line| is_sha(line)).collect();
+    let uncontained: Vec<&str> = listed_text
+        .split_whitespace()
+        .filter(|line| is_sha(line))
+        .collect();
     if uncontained.is_empty() {
         return Ok(());
     }
-    git_text_scrubbed(path, &os_args(&["rev-parse", "--verify", landed_ref]), None, &[0])?;
+    git_text_scrubbed(
+        path,
+        &os_args(&["rev-parse", "--verify", landed_ref]),
+        None,
+        &[0],
+    )?;
     let cherry = git_text_scrubbed(path, &os_args(&["cherry", landed_ref, &head]), None, &[0])?;
     let cherry_text = String::from_utf8_lossy(&cherry).into_owned();
     let equivalents: std::collections::HashSet<&str> = cherry_text
@@ -832,7 +894,10 @@ fn assert_checkouts_clean_for_rebind(
         assert_rebind_commits_published(
             &path,
             &name,
-            checkout.get("head").and_then(Value::as_str).unwrap_or_default(),
+            checkout
+                .get("head")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
             checkout
                 .get("landed_ref")
                 .and_then(Value::as_str)
@@ -872,8 +937,7 @@ fn assert_checkouts_clean_for_rebind(
             // empty directories only; every other entry still refuses.
             let (directories, others): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
                 blocking.into_iter().partition(|entry| {
-                    (entry.starts_with(b"? ") || entry.starts_with(b"! "))
-                        && entry.ends_with(b"/")
+                    (entry.starts_with(b"? ") || entry.starts_with(b"! ")) && entry.ends_with(b"/")
                 });
             if let Some(first) = others.first() {
                 let shown = String::from_utf8_lossy(first);
@@ -883,7 +947,8 @@ fn assert_checkouts_clean_for_rebind(
             }
             if !directories.is_empty() {
                 let listed = rebind_listed_worktrees(&repository)?;
-                let common = crate::image_mounts::normalize_absolute(&common_directory(&repository)?);
+                let common =
+                    crate::image_mounts::normalize_absolute(&common_directory(&repository)?);
                 for entry in &directories {
                     rebind_nested_directory(&path, &entry[2..], &common, &listed)?;
                 }

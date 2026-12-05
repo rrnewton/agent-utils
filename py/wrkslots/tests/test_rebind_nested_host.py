@@ -16,13 +16,24 @@ Hermetic: plain directories, no root, no mounts. Every check is on state
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import stat
+import subprocess
 from pathlib import Path
+from typing import cast
 
 import pytest
 from wrkslots import cli as wrkslots_cli
 
+from wrkslots.tests.test_lifecycle import (
+    command,
+    create,
+    git,
+    make_project,
+    mark_recorded_owner_dead,
+)
 from wrkslots.tests.test_transfer_owner_write_rust import (
     _active,
     _dead_identity,
@@ -275,3 +286,168 @@ def test_rename_leaves_the_checkout_index_untouched(tmp_path: Path) -> None:
     before = (index.read_bytes(), index.stat().st_mtime_ns)
     assert _rename(root) == 0
     assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+
+
+# --- D2 (status/doctor rows) and D4 (hold) on a real project, plus AC3 -----
+
+
+def _slot_checkout(project: Path) -> Path:
+    config = wrkslots_cli._load_config(str(project), "testhost")
+    record = wrkslots_cli._find_record(wrkslots_cli._load_active(config), "slot01")
+    return config.root / record.checkouts[0].path
+
+
+def _live_host(tmp_path: Path) -> tuple[Path, Path, dict[str, Path]]:
+    """slot01 (live owner, liveness alive) whose checkout hosts nested worktrees."""
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project)
+    assert made.returncode == 0, made.stderr
+    checkout = _slot_checkout(project)
+    trees = {
+        "x": checkout / ".muse" / "worktrees" / "lane-x",
+        "y": checkout / ".muse" / "worktrees" / "lane-y",
+    }
+    trees["z"] = trees["y"] / ".muse" / "worktrees" / "land-check"
+    trees["gone"] = trees["y"] / ".muse" / "worktrees" / "gone"
+    trees["x"].parent.mkdir(parents=True)
+    git(repository, "worktree", "add", "-q", "-b", "lane/x", str(trees["x"]), "HEAD")
+    git(repository, "worktree", "add", "-q", "--detach", str(trees["y"]), "HEAD")
+    trees["z"].parent.mkdir(parents=True)
+    git(repository, "worktree", "add", "-q", "--detach", str(trees["z"]), "HEAD")
+    git(repository, "worktree", "add", "-q", "--detach", str(trees["gone"]), "HEAD")
+    shutil.rmtree(trees["gone"])
+    return project, repository, trees
+
+
+def _json(result: subprocess.CompletedProcess[str]) -> dict[str, object]:
+    assert result.returncode == 0, result.stderr
+    value = json.loads(result.stdout)
+    assert isinstance(value, dict)
+    return value
+
+
+def _items(document: dict[str, object], key: str) -> list[dict[str, object]]:
+    return cast(list[dict[str, object]], document[key])
+
+
+def test_status_shows_a_live_owned_slots_nested_worktrees_as_rows(tmp_path: Path) -> None:
+    project, repository, trees = _live_host(tmp_path)
+    status = _json(command(project, "status", "--format", "json"))
+    active = status["active"]
+    assert isinstance(active, list)
+    (row,) = [item for item in active if item["slot"] == "slot01"]
+    head = git(repository, "rev-parse", "HEAD").stdout.strip()
+    assert row["nested_worktrees"] == [
+        {"path": str(trees["x"]), "branch": "lane/x", "head": None, "depth": 1},
+        {"path": str(trees["y"]), "branch": None, "head": head, "depth": 1},
+        {"path": str(trees["z"]), "branch": None, "head": head, "depth": 2},
+    ]
+    kinds = [
+        (item["kind"], item["remedy"])
+        for item in _items(status, "registry_storage_inconsistencies")
+        if item["slot"] == "slot01"
+    ]
+    assert kinds == [
+        (
+            "nested-registration-absent",
+            "not proven gone outside this view: do not remove; see #2803",
+        )
+    ]
+    human = command(project, "status")
+    assert human.returncode == 0, human.stderr
+    assert f"  NESTED path={trees['x']} branch=lane/x depth=1" in human.stdout
+    assert f"  NESTED path={trees['z']} head={head} depth=2" in human.stdout
+    # Not live-owned any more: the registrations are inconsistencies again.
+    (project / "liveness-result").write_text("dead\n", encoding="utf-8")
+    dead = _json(command(project, "status", "--format", "json"))
+    (dead_row,) = [item for item in _items(dead, "active") if item["slot"] == "slot01"]
+    assert dead_row["nested_worktrees"] == []
+    assert sorted(
+        str(item["kind"])
+        for item in _items(dead, "registry_storage_inconsistencies")
+        if item["slot"] == "slot01"
+    ) == ["git-registration-without-row"] * 4
+
+
+def test_doctor_shows_a_live_owned_slots_nested_worktrees_as_rows(tmp_path: Path) -> None:
+    project, _repository, trees = _live_host(tmp_path)
+    doctor = _json(command(project, "doctor", "--format", "json"))
+    nested = doctor["nested_worktrees"]
+    assert isinstance(nested, list)
+    assert [(item["slot"], item["path"], item["depth"]) for item in nested] == [
+        ("slot01", str(trees["x"]), 1),
+        ("slot01", str(trees["y"]), 1),
+        ("slot01", str(trees["z"]), 2),
+    ]
+    findings = doctor["findings"]
+    assert isinstance(findings, list)
+    assert not [item for item in findings if item["kind"] == "git-registration-without-row"]
+    assert cast(dict[str, int], doctor["counts_by_kind"])["nested-registration-absent"] == 1
+    human = command(project, "doctor")
+    assert human.returncode == 0, human.stderr
+    assert "nested-worktrees: 3 (rows of live-owned slots, not findings)" in human.stdout
+    assert f"nested-worktree: slot01: path={trees['x']} branch=lane/x depth=1" in human.stdout
+
+
+def test_hold_tolerates_absent_nested_registrations_and_counts(tmp_path: Path) -> None:
+    project, _repository, trees = _live_host(tmp_path)
+    held = command(project, "hold", "slot01", "--reason", "shared host")
+    assert held.returncode == 0, held.stderr
+    assert "hold: 4 nested registrations (3 present, 1 absent)" in held.stderr
+    assert (
+        "has a nested registration whose directory is absent here: " in held.stderr
+        and str(trees["gone"]) in held.stderr
+        and "not proven gone outside this view: do not remove; see #2803" in held.stderr
+    )
+    status = _json(command(project, "status", "--format", "json"))
+    (row,) = [item for item in _items(status, "active") if item["slot"] == "slot01"]
+    assert row["held"] is True
+
+
+def _admin_snapshot(repository: Path) -> dict[str, tuple[bytes, int | None]]:
+    """Every file under the repository's worktree administration, with index mtimes."""
+
+    snapshot: dict[str, tuple[bytes, int | None]] = {}
+    for base in (repository / ".git" / "worktrees", repository / ".git" / "wrkslots-retired-worktrees"):
+        if not base.exists():
+            snapshot[str(base)] = (b"<absent>", None)
+            continue
+        for path in sorted(base.rglob("*")):
+            if path.is_file() and not path.is_symlink():
+                mtime = path.stat().st_mtime_ns if path.name == "index" else None
+                snapshot[str(path.relative_to(repository))] = (path.read_bytes(), mtime)
+    return snapshot
+
+
+def test_no_command_writes_an_admin_dir(tmp_path: Path) -> None:
+    """AC3: status, doctor, hold, heartbeat and the rename leave every admin dir untouched."""
+
+    project, repository, trees = _live_host(tmp_path)
+    checkout = _slot_checkout(project)
+    # A stat-dirty, content-clean entry in the slot checkout's index: any
+    # status allowed optional locks would refresh and rewrite that index.
+    tracked = checkout / "seed.txt"
+    moved = tracked.stat().st_mtime_ns + 7_000_000_000
+    os.utime(tracked, ns=(moved, moved))
+    listing = git(repository, "worktree", "list", "--porcelain").stdout
+    before = _admin_snapshot(repository)
+    assert command(project, "status", "--format", "json").returncode == 0
+    assert command(project, "doctor", "--format", "json").returncode == 0
+    held = command(project, "hold", "slot01", "--reason", "shared host")
+    assert held.returncode == 0, held.stderr
+    beat = command(
+        project, "heartbeat", "slot01", "--agent", "codex-1",
+        "--owner-pid", str(os.getpid()), "--expected-generation", "1",
+    )
+    assert beat.returncode != 0
+    assert str(trees["gone"]) in beat.stderr
+    mark_recorded_owner_dead(project, "slot01")
+    renamed = command(
+        project, "transfer-owner", "slot01", "--agent", "codex-1",
+        "--to-agent", "coord-host", "--owner-pid", str(os.getpid()),
+        "--expected-generation", "1",
+    )
+    assert renamed.returncode == 0, renamed.stderr
+    assert _admin_snapshot(repository) == before
+    assert git(repository, "worktree", "list", "--porcelain").stdout == listing

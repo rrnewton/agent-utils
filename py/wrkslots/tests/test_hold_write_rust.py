@@ -228,21 +228,50 @@ def test_hold_tolerates_present_nested_worktree_matches_python(
     assert _events(rust_root) == _events(oracle_root)
 
 
-def test_hold_refuses_stranded_nested_registration_matches_python(
-    tmp_path: Path,
+def test_hold_tolerates_and_counts_absent_nested_registration_matches_python(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """A nested registration whose path was deleted still refuses (#2122)."""
+    """#2790: an absent nested registration warns and is counted; the hold is recorded."""
     rust_root, oracle_root = _pair(tmp_path)
-    for root in (rust_root, oracle_root):
-        shutil.rmtree(_add_nested(root))
-    with pytest.raises(Exception) as caught:
-        _python(oracle_root, "slot-a", "keep it")
-    assert "no active checkout row" in str(caught.value)
+    gone = {root: _add_nested(root) for root in (rust_root, oracle_root)}
+    for path in gone.values():
+        shutil.rmtree(path)
+    assert _python(oracle_root, "slot-a", "keep it") == 0
+    python_stderr = capsys.readouterr().err
     result = _rust(rust_root, "slot-a", "keep it")
-    assert result.returncode == 1
-    assert "no active checkout row" in result.stderr
-    assert _hold_record(rust_root) is None
-    assert _hold_record(oracle_root) is None
+    assert result.returncode == 0, result.stderr
+    for stderr, root in ((python_stderr, oracle_root), (result.stderr, rust_root)):
+        assert "has a nested registration whose directory is absent here" in stderr
+        assert str(gone[root]) in stderr
+        assert "not proven gone outside this view: do not remove; see #2803" in stderr
+        assert "hold: 1 nested registrations (0 present, 1 absent)" in stderr
+    assert _hold_record(rust_root) == _hold_record(oracle_root)
+    assert _events(rust_root) == _events(oracle_root)
+
+
+def test_hold_tolerates_doubly_nested_worktree_matches_python(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """#2790: a worktree nested inside a nested worktree warns like any other."""
+    rust_root, oracle_root = _pair(tmp_path)
+    inner: dict[Path, Path] = {}
+    for root in (rust_root, oracle_root):
+        outer = _add_nested(root)
+        inner[root] = outer / ".muse" / "worktrees" / "land-check"
+        inner[root].parent.mkdir(parents=True)
+        _git(
+            root.parent / "upstream-repo", "worktree", "add", "-q", "--detach",
+            str(inner[root]), "HEAD",
+        )
+    assert _python(oracle_root, "slot-a", "keep it") == 0
+    python_stderr = capsys.readouterr().err
+    result = _rust(rust_root, "slot-a", "keep it")
+    assert result.returncode == 0, result.stderr
+    for stderr, root in ((python_stderr, oracle_root), (result.stderr, rust_root)):
+        assert str(inner[root]) in stderr
+        assert "hold: 2 nested registrations (2 present, 0 absent)" in stderr
+    assert _hold_record(rust_root) == _hold_record(oracle_root)
+    assert _events(rust_root) == _events(oracle_root)
 
 
 def test_hold_already_held_same_reason_matches_python(tmp_path: Path) -> None:

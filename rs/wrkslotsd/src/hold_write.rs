@@ -919,21 +919,32 @@ pub(crate) fn hold_slot(
     // #2122: a hold is the protective direction, so a nested worktree
     // Git registers inside this slot without a checkout row warns
     // instead of refusing, as heartbeat (#1492) and transfer-owner
-    // already do. Only a PRESENT nested worktree is tolerated; a
-    // deleted path is stale bookkeeping and still refuses.
+    // already do. #2790: a registration whose directory is absent here
+    // is tolerated too (it may be storage out of this view, exactly
+    // when a hold matters most), warned about, and counted.
     let nested_warnings = refuse_target_storage_except_nested(root, slot)?;
+    let mut present_count = 0usize;
+    let mut absent_count = 0usize;
     for detail in &nested_warnings {
-        if let Some(start) = detail.find(" registers ") {
-            let rest = &detail[start + " registers ".len()..];
-            if let Some(end) = rest.find(" inside") {
-                let registered = &rest[..end];
-                if !Path::new(registered).exists() {
-                    return Err(detail.clone());
-                }
-            }
+        let absent = crate::status_state::registered_path_of(detail)
+            .is_some_and(|registered| !registered.exists());
+        if absent {
+            absent_count += 1;
+            eprintln!(
+                "WARNING: slot {slot} has a nested registration whose directory is absent here: {detail}. state: hold recorded anyway; {}",
+                crate::status_state::NESTED_REGISTRATION_ABSENT_REMEDY
+            );
+            continue;
         }
+        present_count += 1;
         eprintln!(
             "WARNING: slot {slot} has a nested worktree Git registers without a checkout row: {detail}. state: hold recorded anyway; the nested worktree is retained and not inspected"
+        );
+    }
+    if present_count + absent_count > 0 {
+        eprintln!(
+            "hold: {} nested registrations ({present_count} present, {absent_count} absent)",
+            present_count + absent_count
         );
     }
     report_dead_findings(root, slot)?;

@@ -54670,6 +54670,141 @@ def _assert_create_target_clear(
                 )
 
 
+#: The kind a live-owned slot's nested registration takes when its directory
+#: is absent from this view (#2790). Nothing is proven about other mount
+#: namespaces, so it is never a reason to remove anything.
+NESTED_REGISTRATION_ABSENT = "nested-registration-absent"
+NESTED_REGISTRATION_ABSENT_REMEDY = (
+    "not proven gone outside this view: do not remove; see #2803"
+)
+
+
+def _registered_path_of(detail: str) -> Path | None:
+    """The path a ``git-registration-without-row`` detail names, or None."""
+
+    marker = " registers "
+    start = detail.find(marker)
+    end = detail.find(" inside", start) if start >= 0 else -1
+    if start < 0 or end <= start:
+        return None
+    return Path(detail[start + len(marker) : end])
+
+
+def _nested_worktree_head(path: Path) -> tuple[str | None, str | None]:
+    """(branch, detached HEAD) of a nested worktree, read from its links, or (None, None).
+
+    Reads ``<path>/.git`` and the administrative directory's ``HEAD`` as
+    files; no Git process runs, so a status over many nested worktrees
+    stays cheap. Any unreadable link answers (None, None).
+    """
+
+    try:
+        raw = (path / ".git").read_bytes()[: _GITDIR_FILE_LIMIT + 1]
+    except OSError:
+        return None, None
+    prefix = b"gitdir: "
+    if len(raw) > _GITDIR_FILE_LIMIT or not raw.startswith(prefix):
+        return None, None
+    admin = Path(os.fsdecode(raw[len(prefix) :].strip()))
+    if not admin.is_absolute():
+        admin = path / admin
+    try:
+        head = (admin / "HEAD").read_bytes()[:4096].decode("utf-8", errors="replace").strip()
+    except OSError:
+        return None, None
+    if head.startswith("ref: "):
+        ref = head[len("ref: ") :]
+        return ref.removeprefix("refs/heads/"), None
+    if SHA_RE.fullmatch(head):
+        return None, head
+    return None, None
+
+
+def _present_nested_registrations(
+    items: Sequence[StorageInconsistency], live: set[tuple[str | None, str | None]]
+) -> tuple[tuple[StorageInconsistency, ...], list[dict[str, object]]]:
+    """Show a live-owned slot's nested worktrees as rows, not inconsistencies (#2790).
+
+    Output only: the storage census and every command that acts on
+    ``git-registration-without-row`` are unchanged. For a slot in
+    ``live`` (its recorded owner process is live and its liveness
+    command answers alive), a registration whose directory is present
+    becomes a nested row (path, branch or detached HEAD, depth among the
+    slot's nested worktrees) and leaves the inconsistency list; one whose
+    directory is absent here is reported as ``nested-registration-absent``.
+    Every other finding, and every finding of any other slot, is unchanged.
+    """
+
+    kept: list[StorageInconsistency] = []
+    present: list[tuple[StorageInconsistency, Path]] = []
+    for item in items:
+        registered = (
+            _registered_path_of(item.detail)
+            if item.kind == "git-registration-without-row"
+            and (item.machine, item.slot) in live
+            else None
+        )
+        if registered is None:
+            kept.append(item)
+        elif registered.exists():
+            present.append((item, registered))
+        else:
+            kept.append(
+                dataclasses.replace(
+                    item,
+                    kind=NESTED_REGISTRATION_ABSENT,
+                    remedy=NESTED_REGISTRATION_ABSENT_REMEDY,
+                )
+            )
+    rows: list[dict[str, object]] = []
+    for item, registered in present:
+        ancestors = sum(
+            1
+            for other_item, other in present
+            if (other_item.machine, other_item.slot) == (item.machine, item.slot)
+            and other != registered
+            and other in registered.parents
+        )
+        branch, head = _nested_worktree_head(registered)
+        rows.append(
+            {
+                "machine": item.machine,
+                "slot": item.slot,
+                "path": str(registered),
+                "branch": branch,
+                "head": head,
+                "depth": 1 + ancestors,
+            }
+        )
+    return tuple(kept), rows
+
+
+def _live_owned_slots(
+    cache: "_PhasedReadCache", config: Config, states: Sequence[ActiveState]
+) -> set[tuple[str | None, str | None]]:
+    """Slots whose recorded owner process is live and whose liveness answers alive (#2790)."""
+
+    records = [record for state in states for record in state.slots]
+    liveness = cache.owner_liveness(config, records)
+    return {
+        (record.machine, record.slot)
+        for record in records
+        if _process_state(record.owner)[0] == "live"
+        and liveness[(record.machine, record.slot, record.generation)][0] == "alive"
+    }
+
+
+def _format_nested_row(row: Mapping[str, object]) -> str:
+    where = (
+        f"branch={row['branch']}"
+        if row.get("branch")
+        else f"head={row['head']}"
+        if row.get("head")
+        else "head=?"
+    )
+    return f"path={row['path']} {where} depth={row['depth']}"
+
+
 def _format_storage_inconsistency(item: StorageInconsistency) -> str:
     identity = "/".join(
         value
@@ -63469,29 +63604,39 @@ def _cmd_hold(args: argparse.Namespace) -> int:
         # refuse it -- refusing would leave live work unprotected over an
         # unrelated registration inconsistency. Tolerate the target's
         # git-registration-without-row findings and warn naming the path,
-        # as heartbeat (#1492) and transfer-owner already do. Only a
-        # PRESENT nested worktree is tolerated: a registration whose path
-        # was deleted is stale bookkeeping and still refuses. Every other
+        # as heartbeat (#1492) and transfer-owner already do. #2790: a
+        # registration whose directory is absent here is tolerated too
+        # (it may be storage out of this view, which is exactly when a
+        # hold matters most), warned about, and counted. Every other
         # storage refusal is unchanged.
         findings = _assert_command_registry_storage(
             config, states, args, tolerate_target_git_registrations=True
         )
+        present_count = 0
+        absent_count = 0
         for detail in findings.target_git_registrations:
-            marker = " registers "
-            start = detail.find(marker)
-            end = detail.find(" inside", start) if start >= 0 else -1
-            registered = (
-                Path(detail[start + len(marker):end])
-                if start >= 0 and end > start
-                else None
-            )
+            registered = _registered_path_of(detail)
             if registered is not None and not registered.exists():
-                raise Refusal(detail)
+                absent_count += 1
+                print(
+                    f"WARNING: slot {args.slot} has a nested registration whose "
+                    f"directory is absent here: {detail}. state: hold recorded "
+                    f"anyway; {NESTED_REGISTRATION_ABSENT_REMEDY}",
+                    file=sys.stderr,
+                )
+                continue
+            present_count += 1
             print(
                 f"WARNING: slot {args.slot} has a nested worktree Git "
                 f"registers without a checkout row: {detail}. "
                 "state: hold recorded anyway; the nested worktree is "
                 "retained and not inspected",
+                file=sys.stderr,
+            )
+        if present_count or absent_count:
+            print(
+                f"hold: {present_count + absent_count} nested registrations "
+                f"({present_count} present, {absent_count} absent)",
                 file=sys.stderr,
             )
         record = _find_record(_load_active(config), args.slot)
@@ -76695,7 +76840,12 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
             list[ActiveState],
             tuple[list[dict[str, object]], list[dict[str, object]]],
         ],
-    ) -> tuple[list[ActiveState], list[dict[str, object]], list[dict[str, object]]]:
+    ) -> tuple[
+        list[ActiveState],
+        list[dict[str, object]],
+        list[dict[str, object]],
+        list[dict[str, object]],
+    ]:
         # Outside the lock (#1172): holds and releases come from the snapshot's
         # event chain, the rest observes processes, disks and Git.
         all_states, registry_tail = taken
@@ -76706,14 +76856,20 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
         )
         hold_results = _load_record_holds(config, all_states)
         releases = _owner_release_states(config, all_states)
+        # #2790: a live-owned slot's nested worktrees are rows, not
+        # findings (output only; the census is unchanged).
+        storage_items, nested_rows = _present_nested_registrations(
+            timed(
+                "storage_census",
+                lambda: cache.storage_inconsistencies(config, all_states),
+            ),
+            _live_owned_slots(cache, config, all_states),
+        )
         all_findings = _slot_findings(
             config,
             all_states,
             hold_results,
-            storage=timed(
-                "storage_census",
-                lambda: cache.storage_inconsistencies(config, all_states),
-            ),
+            storage=storage_items,
             releases=releases,
             drift=timed(
                 "identity_drift",
@@ -76814,11 +76970,17 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
             )
             for record in doctor_records
         ]
-        return states, findings, rows
+        nested = [
+            row
+            for row in nested_rows
+            if args.all_machines or row["machine"] == config.machine
+        ]
+        return states, findings, rows, nested
 
     partial_detail: str | None = None
+    nested: list[dict[str, object]] = []
     try:
-        _taken, (states, findings, rows) = _phased_registry_read(
+        _taken, (states, findings, rows, nested) = _phased_registry_read(
             config, _reader_wait_seconds(args), snapshot, measure, deadline=deadline
         )
     except _ScanTimeout as exc:
@@ -76929,6 +77091,7 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
                         )
                         for kind in sorted({str(item["kind"]) for item in findings})
                     },
+                    "nested_worktrees": nested,
                     "timings": {
                         **{
                             name: round(seconds, 3)
@@ -76986,6 +77149,12 @@ def _cmd_doctor_scan_timed(args: argparse.Namespace, config: Config) -> int:
         for item in findings:
             where = item["slot"] or "-"
             print(f"{item['kind']}: {where}: {item['detail']}")
+        if nested:
+            print(
+                f"nested-worktrees: {len(nested)} (rows of live-owned slots, not findings)"
+            )
+        for row in nested:
+            print(f"nested-worktree: {row['slot']}: {_format_nested_row(row)}")
     # Diagnosis never authorizes anything, so it does not fail the caller for
     # finding problems; a non-zero exit here would push callers toward `|| true`
     # and lose the real refusals too. A scan that passed its wall bound is the
@@ -77403,8 +77572,14 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
         # Outside the lock (#1172): holds and releases come from the snapshot's
         # event chain, the rest observes processes, disks and Git.
         all_states, _journals, journal_inconsistencies = taken
+        # #2790: a live-owned slot's nested worktrees are rows, not
+        # inconsistencies (output only; the census is unchanged).
+        census_items, nested_rows = _present_nested_registrations(
+            cache.storage_inconsistencies(config, all_states),
+            _live_owned_slots(cache, config, all_states),
+        )
         storage_inconsistencies = (
-            *cache.storage_inconsistencies(config, all_states),
+            *census_items,
             *journal_inconsistencies,
         )
         states = (
@@ -77446,6 +77621,12 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
             )
             for record in visible_records
         ]
+        for value in records:
+            value["nested_worktrees"] = [
+                {key: row[key] for key in ("path", "branch", "head", "depth")}
+                for row in nested_rows
+                if (row["machine"], row["slot"]) == (value["machine"], value["slot"])
+            ]
         return states, storage_inconsistencies, records
 
     partial_detail: str | None = None
@@ -77487,6 +77668,8 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
             for record in state.slots
             if args.slot is None or record.slot == args.slot
         ]
+        for value in records:
+            value["nested_worktrees"] = []
     except MemoryError:
         # Memory bound hit (#1247): no snapshot survived to report from.
         partial_detail = (
@@ -77617,6 +77800,8 @@ def _cmd_status_in_context(args: argparse.Namespace) -> int:
                 f"started={process_obj['started_at']} cgroup={process_obj['cgroup']} "
                 f"argv={process_obj['argv']}"
             )
+        for row in _as_list(value.get("nested_worktrees", []), "status nested_worktrees"):
+            print(f"  NESTED {_format_nested_row(_as_mapping(row, 'status nested worktree'))}")
     harness_rows = [v for v in records if v.get("harness_checkout") is True]
     if harness_rows:
         print(f"harness-checkouts: {len(harness_rows)} slot(s) include harness repo {config.harness_repo!r}")

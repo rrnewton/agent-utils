@@ -173,3 +173,74 @@ def test_status_interrupted_journal_matches_python(tmp_path: Path) -> None:
                 and "alive=false" in candidate
                 for candidate in rust_human.stdout.splitlines()
             )
+
+
+def live_nested_host(tmp_path: Path) -> tuple[Path, dict[str, Path]]:
+    """#2790: slot01 with a live owner and liveness alive, hosting nested worktrees."""
+
+    import shutil
+
+    from wrkslots import cli as wrkslots_cli
+    from wrkslots.tests.test_lifecycle import create, git, make_project
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project)
+    assert made.returncode == 0, made.stderr
+    config = wrkslots_cli._load_config(str(project), "testhost")
+    record = wrkslots_cli._find_record(wrkslots_cli._load_active(config), "slot01")
+    base = config.root / record.checkouts[0].path / ".muse" / "worktrees"
+    trees = {"x": base / "lane-x", "y": base / "lane-y"}
+    trees["z"] = trees["y"] / ".muse" / "worktrees" / "land-check"
+    trees["gone"] = trees["y"] / ".muse" / "worktrees" / "gone"
+    base.mkdir(parents=True)
+    git(repository, "worktree", "add", "-q", "-b", "lane/x", str(trees["x"]), "HEAD")
+    git(repository, "worktree", "add", "-q", "--detach", str(trees["y"]), "HEAD")
+    trees["z"].parent.mkdir(parents=True)
+    git(repository, "worktree", "add", "-q", "--detach", str(trees["z"]), "HEAD")
+    git(repository, "worktree", "add", "-q", "--detach", str(trees["gone"]), "HEAD")
+    shutil.rmtree(trees["gone"])
+    return project, trees
+
+
+def _scrub_ages(text: str) -> list[str]:
+    lines = []
+    for line in text.splitlines():
+        if "heartbeat_age=" in line:
+            head, _, rest = line.partition("heartbeat_age=")
+            _, _, tail = rest.partition("s ")
+            line = f"{head}heartbeat_age=<age>s {tail}"
+        lines.append(line)
+    return lines
+
+
+def test_status_nested_rows_match_python(tmp_path: Path) -> None:
+    """#2790: a live-owned slot's nested worktrees are rows in both editions."""
+
+    project, trees = live_nested_host(tmp_path)
+    python_result = _python(project, "--format", "json")
+    rust_result = _rust(project, "--format", "json")
+    assert python_result.returncode == 0, python_result.stderr
+    assert rust_result.returncode == 0, rust_result.stderr
+    python_document = cast(dict[str, object], json.loads(python_result.stdout))
+    rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
+    assert _normalized(rust_document) == _normalized(python_document)
+    (row,) = [
+        item
+        for item in cast(list[dict[str, object]], rust_document["active"])
+        if item["slot"] == "slot01"
+    ]
+    assert [item["path"] for item in cast(list[dict[str, object]], row["nested_worktrees"])] == [
+        str(trees["x"]), str(trees["y"]), str(trees["z"]),
+    ]
+    kinds = [
+        item["kind"]
+        for item in cast(list[dict[str, object]], rust_document["registry_storage_inconsistencies"])
+        if item["slot"] == "slot01"
+    ]
+    assert kinds == ["nested-registration-absent"]
+    python_human = _python(project)
+    rust_human = _rust(project)
+    assert python_human.returncode == 0, python_human.stderr
+    assert rust_human.returncode == 0, rust_human.stderr
+    assert _scrub_ages(rust_human.stdout) == _scrub_ages(python_human.stdout)
+    assert f"  NESTED path={trees['x']} branch=lane/x depth=1" in rust_human.stdout

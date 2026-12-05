@@ -658,9 +658,20 @@ fn doctor_cli_once(
             .get(&(machine.to_string(), slot.to_string()))
             .cloned()
     };
-    // Findings, in the Python doctor's composition order.
-    let mut findings: Vec<Value> =
-        crate::status_state::storage_inconsistencies(root, &records_all)?;
+    // Findings, in the Python doctor's composition order. #2790: a
+    // live-owned slot's nested worktrees are rows, not findings (output
+    // only; the census is unchanged).
+    let live = crate::status_state::live_owned_slots(&records_all);
+    let (mut findings, nested_rows) = crate::status_state::present_nested_registrations(
+        crate::status_state::storage_inconsistencies(root, &records_all)?,
+        &live,
+    );
+    let nested: Vec<Value> = nested_rows
+        .into_iter()
+        .filter(|row| {
+            all_machines || row.get("machine").and_then(Value::as_str) == Some(selected.as_str())
+        })
+        .collect();
     for record in &records_all {
         let slot = record.get("slot").and_then(Value::as_str);
         let machine = record.get("machine").and_then(Value::as_str);
@@ -996,6 +1007,7 @@ fn doctor_cli_once(
             "max_active_slots": cap,
             "findings": findings,
             "counts_by_kind": counts_by_kind,
+            "nested_worktrees": nested,
             "timings": {"total": doctor_started.elapsed().as_secs_f64()},
             "subprocesses": Value::Null,
         });
@@ -1065,6 +1077,19 @@ fn doctor_cli_once(
             text("kind"),
             if slot.is_empty() { "-" } else { slot },
             text("detail"),
+        ));
+    }
+    if !nested.is_empty() {
+        out.push_str(&format!(
+            "nested-worktrees: {} (rows of live-owned slots, not findings)\n",
+            nested.len()
+        ));
+    }
+    for row in &nested {
+        out.push_str(&format!(
+            "nested-worktree: {}: {}\n",
+            row.get("slot").and_then(Value::as_str).unwrap_or_default(),
+            crate::status_state::format_nested_row(row)
         ));
     }
     Ok(out)

@@ -1013,6 +1013,180 @@ pub(crate) fn storage_inconsistencies(
     Ok(inconsistencies)
 }
 
+/// The kind a live-owned slot's nested registration takes when its
+/// directory is absent from this view (#2790, Python
+/// `NESTED_REGISTRATION_ABSENT`).
+pub(crate) const NESTED_REGISTRATION_ABSENT: &str = "nested-registration-absent";
+/// Remedy of [`NESTED_REGISTRATION_ABSENT`] (Python
+/// `NESTED_REGISTRATION_ABSENT_REMEDY`).
+pub(crate) const NESTED_REGISTRATION_ABSENT_REMEDY: &str =
+    "not proven gone outside this view: do not remove; see #2803";
+
+/// The path a `git-registration-without-row` detail names (Python
+/// `_registered_path_of`).
+pub(crate) fn registered_path_of(detail: &str) -> Option<std::path::PathBuf> {
+    let start = detail.find(" registers ")?;
+    let rest = &detail[start + " registers ".len()..];
+    let end = rest.find(" inside")?;
+    if end == 0 {
+        return None;
+    }
+    Some(std::path::PathBuf::from(&rest[..end]))
+}
+
+/// (branch, detached HEAD) of a nested worktree read from its links as
+/// files (Python `_nested_worktree_head`).
+fn nested_worktree_head(path: &Path) -> (Option<String>, Option<String>) {
+    use std::io::Read as _;
+    const LIMIT: usize = 64 * 1024;
+    let mut raw = Vec::new();
+    let Ok(file) = std::fs::File::open(path.join(".git")) else {
+        return (None, None);
+    };
+    if file.take((LIMIT + 1) as u64).read_to_end(&mut raw).is_err()
+        || raw.len() > LIMIT
+        || !raw.starts_with(b"gitdir: ")
+    {
+        return (None, None);
+    }
+    let named = String::from_utf8_lossy(&raw[b"gitdir: ".len()..])
+        .trim()
+        .to_string();
+    let mut admin = std::path::PathBuf::from(named);
+    if !admin.is_absolute() {
+        admin = path.join(admin);
+    }
+    let mut head_raw = Vec::new();
+    let Ok(head_file) = std::fs::File::open(admin.join("HEAD")) else {
+        return (None, None);
+    };
+    if head_file.take(4096).read_to_end(&mut head_raw).is_err() {
+        return (None, None);
+    }
+    let head = String::from_utf8_lossy(&head_raw).trim().to_string();
+    if let Some(reference) = head.strip_prefix("ref: ") {
+        let branch = reference.strip_prefix("refs/heads/").unwrap_or(reference);
+        return (Some(branch.to_string()), None);
+    }
+    if head.len() == 40
+        && head
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return (None, Some(head));
+    }
+    (None, None)
+}
+
+/// Slots whose recorded owner process is live and whose liveness answers
+/// alive (#2790, Python `_live_owned_slots`).
+pub(crate) fn live_owned_slots(records: &[Value]) -> std::collections::HashSet<(String, String)> {
+    records
+        .iter()
+        .filter(|record| {
+            record.get("owner_state").and_then(Value::as_str) == Some("live")
+                && record.get("liveness_state").and_then(Value::as_str) == Some("alive")
+        })
+        .filter_map(|record| {
+            Some((
+                record.get("machine")?.as_str()?.to_string(),
+                record.get("slot")?.as_str()?.to_string(),
+            ))
+        })
+        .collect()
+}
+
+/// Show a live-owned slot's nested worktrees as rows, not
+/// inconsistencies (#2790, Python `_present_nested_registrations`).
+/// Output only: the census and every command acting on
+/// `git-registration-without-row` are unchanged.
+pub(crate) fn present_nested_registrations(
+    items: Vec<Value>,
+    live: &std::collections::HashSet<(String, String)>,
+) -> (Vec<Value>, Vec<Value>) {
+    let mut kept: Vec<Value> = Vec::new();
+    let mut present: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+    for mut item in items {
+        let machine = item
+            .get("machine")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let slot = item.get("slot").and_then(Value::as_str).map(str::to_string);
+        let registered = match (&machine, &slot) {
+            (Some(machine), Some(slot))
+                if item.get("kind").and_then(Value::as_str)
+                    == Some("git-registration-without-row")
+                    && live.contains(&(machine.clone(), slot.clone())) =>
+            {
+                item.get("detail")
+                    .and_then(Value::as_str)
+                    .and_then(registered_path_of)
+            }
+            _ => None,
+        };
+        match registered {
+            None => kept.push(item),
+            Some(path) if path.exists() => {
+                present.push((machine.unwrap_or_default(), slot.unwrap_or_default(), path));
+            }
+            Some(_) => {
+                if let Some(object) = item.as_object_mut() {
+                    object.insert("kind".to_string(), json!(NESTED_REGISTRATION_ABSENT));
+                    object.insert(
+                        "remedy".to_string(),
+                        json!(NESTED_REGISTRATION_ABSENT_REMEDY),
+                    );
+                }
+                kept.push(item);
+            }
+        }
+    }
+    let mut rows: Vec<Value> = Vec::new();
+    for (machine, slot, path) in &present {
+        let ancestors = present
+            .iter()
+            .filter(|(other_machine, other_slot, other)| {
+                other_machine == machine
+                    && other_slot == slot
+                    && other != path
+                    && path.starts_with(other)
+            })
+            .count();
+        let (branch, head) = nested_worktree_head(path);
+        rows.push(json!({
+            "machine": machine,
+            "slot": slot,
+            "path": path.to_string_lossy(),
+            "branch": branch,
+            "head": head,
+            "depth": 1 + ancestors,
+        }));
+    }
+    (kept, rows)
+}
+
+/// One nested row as status and doctor print it (Python
+/// `_format_nested_row`).
+pub(crate) fn format_nested_row(row: &Value) -> String {
+    let text = |key: &str| {
+        row.get(key)
+            .and_then(Value::as_str)
+            .filter(|v| !v.is_empty())
+    };
+    let place = if let Some(branch) = text("branch") {
+        format!("branch={branch}")
+    } else if let Some(head) = text("head") {
+        format!("head={head}")
+    } else {
+        "head=?".to_string()
+    };
+    format!(
+        "path={} {place} depth={}",
+        text("path").unwrap_or_default(),
+        row.get("depth").and_then(Value::as_i64).unwrap_or(1)
+    )
+}
+
 /// The Python `status` command's output, envelope and human form.
 ///
 /// Records come from [`status_records`]; the envelope, journals list
@@ -1122,7 +1296,11 @@ fn status_cli_once(
     }
     // Storage census: filesystem then Git findings, sorted by the
     // storage sort key, exactly as the Python status merges them.
-    let inconsistencies = storage_inconsistencies(root, &records_all)?;
+    // #2790: a live-owned slot's nested worktrees are rows, not
+    // inconsistencies (output only; the census is unchanged).
+    let live = live_owned_slots(&records_all);
+    let (inconsistencies, nested_rows) =
+        present_nested_registrations(storage_inconsistencies(root, &records_all)?, &live);
     let mut records: Vec<Value> = Vec::new();
     for mut record in records_all {
         if !machines
@@ -1154,8 +1332,24 @@ fn status_cli_once(
             })
             .cloned()
             .collect();
+        let nested: Vec<Value> = nested_rows
+            .iter()
+            .filter(|row| {
+                row.get("machine").and_then(Value::as_str) == Some(machine.as_str())
+                    && row.get("slot").and_then(Value::as_str) == Some(slot.as_str())
+            })
+            .map(|row| {
+                json!({
+                    "path": row.get("path").cloned().unwrap_or(Value::Null),
+                    "branch": row.get("branch").cloned().unwrap_or(Value::Null),
+                    "head": row.get("head").cloned().unwrap_or(Value::Null),
+                    "depth": row.get("depth").cloned().unwrap_or(Value::Null),
+                })
+            })
+            .collect();
         if let Some(object) = record.as_object_mut() {
             object.insert("storage_inconsistencies".to_string(), Value::Array(mine));
+            object.insert("nested_worktrees".to_string(), Value::Array(nested));
             // #2645, output only, as Python adds it beside the shared row.
             insert_owner_binding(object);
         }
@@ -1272,6 +1466,14 @@ fn status_cli_once(
                 display_value(process.get("cgroup")),
                 display_value(process.get("argv")),
             ));
+        }
+        for row in record
+            .get("nested_worktrees")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+        {
+            out.push_str(&format!("  NESTED {}\n", format_nested_row(row)));
         }
     }
     {

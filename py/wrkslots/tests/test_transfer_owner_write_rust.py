@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 from typing import cast
@@ -1001,3 +1002,130 @@ def test_reopen_of_a_live_task_scope_refuses_in_both_editions(
     )
     assert result.returncode == 1
     assert message in result.stderr
+
+
+# --- #2790: a shared host of nested worktrees, in both editions -------------
+
+
+def _host_nested(root: Path) -> dict[str, Path]:
+    """Nested, detached and doubly nested worktrees, an empty skeleton and an absent one."""
+
+    upstream = root.parent / "upstream-repo"
+    base = root / "worktrees" / "slot-a" / "repo" / ".muse" / "worktrees"
+    exclude = upstream / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as handle:
+        handle.write("/.muse/worktrees/\n")
+    trees = {"x": base / "lane-x", "y": base / "lane-y"}
+    trees["z"] = trees["y"] / ".muse" / "worktrees" / "land-check"
+    trees["gone"] = trees["y"] / ".muse" / "worktrees" / "gone"
+    base.mkdir(parents=True)
+    _git(upstream, "worktree", "add", "-q", "-b", "lane/x", str(trees["x"]), "HEAD")
+    _git(upstream, "worktree", "add", "-q", "--detach", str(trees["y"]), "HEAD")
+    trees["z"].parent.mkdir(parents=True)
+    _git(upstream, "worktree", "add", "-q", "--detach", str(trees["z"]), "HEAD")
+    _git(upstream, "worktree", "add", "-q", "--detach", str(trees["gone"]), "HEAD")
+    shutil.rmtree(trees["gone"])
+    (base / "skeleton" / "rs" / "target").mkdir(parents=True)
+    return trees
+
+
+def test_rename_tolerates_a_hosts_nested_worktrees_matches_python(tmp_path: Path) -> None:
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    for root in (rust_root, oracle_root):
+        _host_nested(root)
+    assert _python(oracle_root, os.getpid(), to_agent="agent-host") == 0
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["agent"] == "agent-host"
+    assert _active(rust_root) == _active(oracle_root)
+
+
+def test_rename_refuses_a_file_beside_nested_worktrees_in_both_editions(
+    tmp_path: Path,
+) -> None:
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    strays: dict[Path, Path] = {}
+    for root in (rust_root, oracle_root):
+        _host_nested(root)
+        strays[root] = root / "worktrees/slot-a/repo/.muse/worktrees/skeleton/rs/notes.txt"
+        strays[root].write_text("authored\n", encoding="utf-8")
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(oracle_root, os.getpid(), to_agent="agent-host")
+    expected = "is neither a registered nested worktree nor an empty directory"
+    assert f"{strays[oracle_root]} {expected}" in str(caught.value)
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 1
+    assert f"{strays[rust_root]} {expected}" in result.stderr
+    assert _active(rust_root)["revision"] == 7
+
+
+def _local_commit(root: Path) -> str:
+    worktree = root / "worktrees" / "slot-a" / "repo"
+    _git(root.parent / "upstream-repo", "update-ref", "refs/remotes/origin/main", "HEAD")
+    (worktree / "local.txt").write_text("local\n", encoding="utf-8")
+    _git(worktree, "add", "local.txt")
+    _git(worktree, "commit", "-qm", "local work")
+    return _git(worktree, "rev-parse", "HEAD")
+
+
+def test_rename_refuses_an_unpublished_commit_in_both_editions(tmp_path: Path) -> None:
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    local = {root: _local_commit(root) for root in (rust_root, oracle_root)}
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(oracle_root, os.getpid(), to_agent="agent-host")
+    assert "carries 1 commit(s) since its recorded head" in str(caught.value)
+    assert f"(oldest: {local[oracle_root]})" in str(caught.value)
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 1
+    assert "carries 1 commit(s) since its recorded head" in result.stderr
+    assert f"(oldest: {local[rust_root]})" in result.stderr
+
+
+def test_rename_refuses_an_uncontained_merge_in_both_editions(tmp_path: Path) -> None:
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    merges: dict[Path, str] = {}
+    for root in (rust_root, oracle_root):
+        upstream = root.parent / "upstream-repo"
+        worktree = root / "worktrees" / "slot-a" / "repo"
+        recorded = _git(worktree, "rev-parse", "HEAD")
+        landed = root.parent / "landed"
+        _git(upstream, "worktree", "add", "-q", "--detach", str(landed), recorded)
+        picks = []
+        for name in ("a.txt", "b.txt"):
+            (landed / name).write_text(name, encoding="utf-8")
+            _git(landed, "add", name)
+            _git(landed, "commit", "-qm", f"add {name}")
+            picks.append(_git(landed, "rev-parse", "HEAD"))
+        _git(upstream, "update-ref", "refs/remotes/origin/main", picks[-1])
+        _git(worktree, "cherry-pick", picks[0])
+        _git(worktree, "checkout", "-q", "-b", "side", recorded)
+        _git(worktree, "cherry-pick", picks[1])
+        _git(worktree, "checkout", "-q", "suite/work")
+        _git(worktree, "merge", "-q", "--no-ff", "-m", "merge side", "side")
+        merges[root] = _git(worktree, "rev-parse", "HEAD")
+    with pytest.raises(wrkslots_cli.Refusal) as caught:
+        _python(oracle_root, os.getpid(), to_agent="agent-host")
+    assert f"(oldest: {merges[oracle_root]})" in str(caught.value)
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 1
+    assert f"(oldest: {merges[rust_root]})" in result.stderr
+
+
+def test_rename_leaves_the_checkout_index_untouched_in_both_editions(tmp_path: Path) -> None:
+    """#2790: the guard's status takes no optional locks (forced refresh condition)."""
+
+    rust_root, oracle_root = _pair(tmp_path, _dead_identity())
+    snapshots: dict[Path, tuple[Path, bytes, int]] = {}
+    for root in (rust_root, oracle_root):
+        worktree = root / "worktrees" / "slot-a" / "repo"
+        index = Path(_git(worktree, "rev-parse", "--path-format=absolute", "--git-path", "index"))
+        _git(worktree, "status", "--porcelain")
+        moved = index.stat().st_mtime_ns + 7_000_000_000
+        os.utime(worktree / "file.txt", ns=(moved, moved))
+        snapshots[root] = (index, index.read_bytes(), index.stat().st_mtime_ns)
+    assert _python(oracle_root, os.getpid(), to_agent="agent-host") == 0
+    result = _rust(rust_root, os.getpid(), to_agent="agent-host")
+    assert result.returncode == 0, result.stderr
+    for index, data, mtime in snapshots.values():
+        assert (index.read_bytes(), index.stat().st_mtime_ns) == (data, mtime)

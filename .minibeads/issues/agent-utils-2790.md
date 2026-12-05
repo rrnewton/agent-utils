@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - wrkslots
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-04T21:06:00-05:00
+updated_at: 2026-12-04T21:41:00-05:00
 ---
 
 # Description
@@ -41,12 +41,11 @@ The recommended direction is **(a'), the coordinator host in place**. Coordb tak
 
 **D2. Derived nested rows** (status and doctor output only, both editions).
 - For a slot whose recorded owner is alive and whose liveness command answers rc 1, a present nested registration is listed as a nested row (path, branch or HEAD, depth) and not counted as an inconsistency.
-- An absent one is counted under `nested-registration-absent-here`. This requires the slot root pinned by its open fd's mount identity in the caller's own namespace, the bind record matched by target and subvolume root, no mount at or under the slot, and `ENOENT` below a non-empty directory. Its remedy says not to remove it.
-- Anything unverifiable is counted under `nested-registration-out-of-view`.
+- One whose directory is absent from this view is counted under its own finding kind, `nested-registration-absent`, with the remedy "not proven gone outside this view: do not remove; see #2803". Deleted and merely out of view (another mount namespace, an unmounted image) are not told apart: the mount proof that could do it belongs to #2803's manual step.
 - The census, remove, retire, clean-caches, finish, unpushed and audit keep the existing `git-registration-without-row` handling.
 - Dead-owner slots are unchanged.
 
-**D4. Hold never refuses over registration bookkeeping** (both editions). It warns on absent and out-of-view registrations and prints a count line (present / absent here / out of view).
+**D4. Hold never refuses over registration bookkeeping** (both editions). It warns on absent registrations as it does on present ones and prints `hold: N nested registrations (P present, A absent)`.
 
 **D5. Heartbeat is unchanged.** It still refuses an absent nested registration.
 
@@ -68,7 +67,7 @@ No new persisted field or event. No code in this change writes or removes a Git 
   - The rename guard's view of the whole tree is re-checked, and liveness answers rc 1 for the new owner.
 - **M2.** `wrkslots hold singleton`.
 - **M3.** `wrkslots transfer-owner singleton --agent mu-singleton --to-agent coordb`.
-- **M4.** `wrkslots doctor` shows 200 nested rows of singleton and 4 `nested-registration-absent-here`.
+- **M4.** `wrkslots doctor` shows 200 nested rows of singleton and 4 `nested-registration-absent`.
 
 **Brief changes.** Nested worktrees go under `<host>/.muse/worktrees/<lane>[-<purpose>]`, never inside another worktree. Nobody works with cwd = the host root, and the root is read only with `GIT_OPTIONAL_LOCKS=0`. A lane whose tree's directory is gone but still registered stops and tells coordb; no prune and no `remove -f`. The host slot is held and owned by coordb.
 
@@ -76,7 +75,7 @@ No new persisted field or event. No code in this change writes or removes a Git 
 
 - The shared host has a live owner record, and `wrkslots doctor` shows its present nested trees as nested rows of it. The inconsistency count is explained to a listed remainder: the 4 absent mu-clientperf records (shown as absent nested registrations; cleared under #2803), plus other slots' findings.
 - `wrkslots hold` succeeds on the host slot with doubly nested worktrees present and with absent registrations, printing a count, under a test.
-- No command in this change writes or removes a Git worktree admin directory. A test shows status, doctor, hold, heartbeat and transfer-owner leave every admin directory byte-identical, including one whose directory is only out of view (for example an unmounted slot image). The test forces a racily-clean index entry, so it does not depend on timing.
+- No command in this change writes or removes a Git worktree admin directory. A test shows status, doctor, hold, heartbeat and transfer-owner leave every admin directory byte-identical, including one whose directory is absent from this view (deleted or only out of view, such as an unmounted slot image: the commands cannot tell these apart and write nothing for either). The test forces the index-refresh condition (a stat-changed, content-clean entry), so it does not depend on timing.
 - The migration moves or deletes no live lane's tree.
 
 # Notes
@@ -84,3 +83,5 @@ No new persisted field or event. No code in this change writes or removes a Git 
 Raised 2026-12-04 from the liaison's question. P1 on the liaison's ruling the same day, which also added the 4 prunable records and the safe-clearing requirement. Filed by cl-flaketriage at coordb's request.
 
 2026-12-04: design by cl-hostslot. Cold review d1 asked for the mount-identity fixes. Delta review d2 found that an automatic proof of absence would need every process's mount namespace, which the no-/proc-scans rule rules out, so the liaison moved removal of the 4 records to #2803. Delta review d3 asked for `GIT_OPTIONAL_LOCKS=0` in the rename guard. The liaison approved revision 4.
+
+2026-12-04 (the liaison, during implementation): D2 and D4 report one absent kind instead of "absent here" and "out of view". Telling them apart needs the removal routes' mount proof, which exists only in the Python edition, while status and doctor run the Rust edition; the distinction is display-only in this change, so the proof stays with #2803's manual step.

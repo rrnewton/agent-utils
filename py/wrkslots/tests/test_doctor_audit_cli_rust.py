@@ -434,3 +434,31 @@ def test_doctor_worktrees_image_scope_matches_python(tmp_path: Path) -> None:
             text_python.stdout,
         )
         assert "worktrees-image:" in text_rust.stdout
+
+
+def test_doctor_nested_rows_match_python(tmp_path: Path) -> None:
+    """#2790: a live-owned slot's nested worktrees are rows, not findings, in both editions."""
+
+    from wrkslots.tests.test_status_cli_rust import live_nested_host
+
+    project, trees = live_nested_host(tmp_path)
+    python_result = _python(project, "doctor", "--format", "json")
+    rust_result = _rust(project, "doctor-text", "--format", "json")
+    assert python_result.returncode == 0, python_result.stderr
+    assert rust_result.returncode == 0, rust_result.stderr
+    python_document = cast(dict[str, object], json.loads(python_result.stdout))
+    rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
+    assert _normalized(rust_document) == _normalized(python_document)
+    nested = cast(list[dict[str, object]], rust_document["nested_worktrees"])
+    assert [(item["path"], item["depth"]) for item in nested] == [
+        (str(trees["x"]), 1), (str(trees["y"]), 1), (str(trees["z"]), 2),
+    ]
+    counts = cast(dict[str, int], rust_document["counts_by_kind"])
+    assert counts.get("nested-registration-absent") == 1
+    assert "git-registration-without-row" not in counts
+    python_human = _python(project, "doctor")
+    rust_human = _rust(project, "doctor-text")
+    assert python_human.returncode == 0, python_human.stderr
+    assert rust_human.returncode == 0, rust_human.stderr
+    assert rust_human.stdout == python_human.stdout
+    assert "nested-worktrees: 3 (rows of live-owned slots, not findings)" in rust_human.stdout

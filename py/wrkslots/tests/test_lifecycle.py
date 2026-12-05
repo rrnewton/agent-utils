@@ -34015,8 +34015,25 @@ def test_status_attaches_extra_registration_inside_active_slot_to_row(
 
     status = command(project, "status", "--all-machines", "--format", "json")
 
+    # #2790: slot01's owner is live and its liveness answers alive, so the
+    # present registration is attached to the row as a nested worktree.
     assert status.returncode == 0, status.stderr
     row = json.loads(status.stdout)["active"][0]
+    assert [item["path"] for item in row["nested_worktrees"]] == [str(extra)]
+    assert not [
+        item
+        for item in row["storage_inconsistencies"]
+        if item["kind"] == "git-registration-without-row"
+    ]
+
+    # Without a live owner the same registration is attached to the row
+    # as an inconsistency.
+    (project / "liveness-result").write_text("dead\n", encoding="utf-8")
+    status = command(project, "status", "--all-machines", "--format", "json")
+
+    assert status.returncode == 0, status.stderr
+    row = json.loads(status.stdout)["active"][0]
+    assert row["nested_worktrees"] == []
     findings = row["storage_inconsistencies"]
     registration = next(
         item for item in findings if item["kind"] == "git-registration-without-row"
@@ -60591,10 +60608,16 @@ def test_hold_ignores_an_unrelated_stranded_git_registration(tmp_path: Path) -> 
     assert "RETAINED" in held.stderr
 
 
-def test_hold_still_refuses_a_stranded_git_registration_for_its_own_slot(
+def test_hold_names_and_counts_a_stranded_git_registration_for_its_own_slot(
     tmp_path: Path,
 ) -> None:
-    """The other direction. Scoping that stopped refusing everything would be worse."""
+    """The other direction: the slot's own stranded registration is never swallowed.
+
+    #2790: a hold is the protective direction, and a registration whose
+    directory is absent here may be storage out of this view, exactly
+    when a hold matters most. So the hold is recorded, and the stranded
+    registration is warned about by path and counted, never hidden.
+    """
     project, repository, _remote = make_project(tmp_path)
     assert create(project).returncode == 0
     assert (
@@ -60615,11 +60638,14 @@ def test_hold_still_refuses_a_stranded_git_registration_for_its_own_slot(
     shutil.rmtree(stranded)
     assert str(stranded) in git(repository, "worktree", "list", "--porcelain").stdout
 
-    refused = command(project, "hold", "slot02", "--reason", "own slot")
+    held = command(project, "hold", "slot02", "--reason", "own slot")
 
-    assert refused.returncode == 3, refused.stdout
-    assert "no active checkout row for that repository names it" in refused.stderr
-    assert "slot02" in refused.stderr
+    assert held.returncode == 0, held.stderr
+    assert "held slot=slot02" in held.stdout
+    assert "no active checkout row for that repository names it" in held.stderr
+    assert "has a nested registration whose directory is absent here" in held.stderr
+    assert str(stranded) in held.stderr
+    assert "hold: 1 nested registrations (0 present, 1 absent)" in held.stderr
 
 
 def test_hold_tolerates_present_nested_same_repository_worktree(
