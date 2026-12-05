@@ -892,14 +892,15 @@ def test_t7_writer_intent_cap_admits_queued_reader(
     reader_thread = threading.Thread(target=reader, daemon=True)
     try:
         writer_thread.start()
-        # Accept the cap refusal itself as the announcement proof: on
-        # a loaded host the writer may cap and exit before the first
-        # poll, and the alive assertion must not fail it falsely.
-        _wait_for_thread(
-            lambda: _intent_held(tmp_path) or bool(writer_outcome),
-            "writer never announced",
-            writer_thread,
-        )
+        # Condition-based wait (rule 346): the writer has announced
+        # when the intent lock is held, or it has already reached its
+        # outcome (capped and refused) before a poll could see the
+        # announcement. The outer timeout is a backstop only; no
+        # liveness assertion races the writer's exit.
+        announce_deadline = time.monotonic() + 120
+        while not (_intent_held(tmp_path) or writer_outcome):
+            assert time.monotonic() < announce_deadline, "writer never announced"
+            time.sleep(0.05)
         reader_thread.start()
         writer_thread.join(timeout=120)
         assert writer_outcome and "writer-intent limit was reached" in writer_outcome[0]
