@@ -362,6 +362,41 @@ test("`#624 voice-page-modularity`: a delta folded into a store, from the module
   assert.deepStrictEqual(seen.map(([what]) => what), ["read", "gaps", "unchanged"]);
 });
 
+test("`#2812 vibe-talk-thread-card-bound-agent`: a delta's newest pins strike the held card in place", () => {
+  const { emptyCanon, foldDeltaIn, createCopyOrder, createRemovals } = CHANNELS;
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  const canon = emptyCanon("c");
+  const pinned = { agent: "fake-agent", state: "pinned", source: "root" };
+  const rootA = { id: "100", timestamp: at(1), content: "!@fake-agent a",
+    thread: { id: "ta", is_root: true, reply_count: 1, reply_count_exact: true, binding: pinned } };
+  canon.messages = [rootA];
+  canon.threads = [{ id: "ta", updated_at: at(1), reply_count: 1, reply_count_exact: true, binding: pinned, root: rootA }];
+  canon.views.set("main", { floor: null, more: false, notice: "", top: null, dense: null, at: 0, live: false, cursor: null, newest: "cur" });
+  const seen = [];
+  const deps = {
+    ledger: createCopyOrder(), removals: createRemovals(),
+    numberOf: () => 7, readsSent: () => 6,
+    forgetArchived: () => {},
+    foldReadState: () => false,
+    noteReplyGaps: () => {},
+    markUnchanged: () => seen.push("unchanged"),
+    staleAsOf: () => null,
+  };
+  const newRoot = { id: "300", timestamp: at(3), content: "!@fake-agent newer",
+    thread: { id: "tc", is_root: true, reply_count: 0, reply_count_exact: true, binding: pinned } };
+  const payload = {
+    messages: [newRoot], threads: [], thread: null, next_after: "next",
+    delta: { deleted: [], removed_threads: [], complete: true },
+    newest_pins: [{ agent: "fake-agent", thread_id: "tc", root_message_id: "300", root_micros: Date.parse(at(3)) * 1000 }],
+  };
+  assert.equal(foldDeltaIn(canon, payload, "cur", "main", "main", deps), true);
+  // The held summary and root record strike in place; the delta is not "unchanged".
+  assert.equal(canon.threads.find((s) => s.id === "ta").binding.state, "superseded");
+  assert.equal(canon.threads.find((s) => s.id === "ta").binding.superseded_by, "tc");
+  assert.equal(canon.messages.find((m) => m.id === "100").thread.binding.state, "superseded");
+  assert.deepStrictEqual(seen, [], "a striking delta was marked unchanged");
+});
+
 test("`#624 voice-page-modularity`: a live arrival folded into a store, from the module alone", () => {
   const { emptyCanon, foldLiveIn, createCopyOrder, namedRecord } = CHANNELS;
   const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
@@ -421,10 +456,19 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: newest pins strike held cards, 
   assert.equal(canon.messages.find((m) => m.id === "100").thread.binding.state, "superseded");
   // Again: nothing left to strike.
   assert.equal(applyNewestPins(canon, pins), false);
-  // A NaN start is never struck; another agent's pin strikes nothing.
+  // A NaN start is never struck: td's summary holds no root to date it by, and the
+  // same-agent pin still leaves it pinned (the NaN branch itself, not an agent mismatch).
   canon.threads.push({ id: "td", updated_at: at(1), binding: pinned });
+  assert.equal(applyNewestPins(canon, pins), false);
+  assert.equal(canon.threads.at(-1).binding.state, "pinned");
+  // Another agent's pin strikes nothing either.
   assert.equal(applyNewestPins(canon, [{ agent: "other-agent", thread_id: "te", root_message_id: "400", root_micros: ms(4) * 1000 }]), false);
   assert.equal(canon.threads.at(-1).binding.state, "pinned");
+  // The strike is this canon's alone: another channel's store is untouched by it.
+  const other = emptyCanon("other");
+  other.threads = [{ id: "ta", updated_at: at(1), binding: pinned, root: rootA }];
+  applyNewestPins(canon, pins);
+  assert.equal(other.threads[0].binding.state, "pinned");
   // A live copy of a root without the binding key keeps the held (struck) binding; a
   // facts copy with explicit null clears it.
   const struck = canon.messages.find((m) => m.id === "100");
@@ -982,6 +1026,29 @@ test("`#624 voice-page-modularity`: the saved rows' envelope is scoped to its to
   assert.notEqual(other.readMessageCache().identity, envelope.identity, "another token kept this token's identity");
   cache.dropMessageCache();
   assert.equal(store.has(MESSAGE_CACHE_KEY), false, "dropping the cache left the envelope on the device");
+});
+
+test("`#2812 vibe-talk-thread-card-bound-agent`: a cached summary saved before the binding field is brought forward, not dropped", () => {
+  const { createMessageCache, MESSAGE_CACHE_KEY } = CHANNELS;
+  const store = new Map();
+  const storage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) };
+  const cache = createMessageCache({ storage, token: () => "tok-a", channels: () => [], stillToDo: () => true });
+  const summary = { id: "t1", root: null, title: "Thread", reply_count: 1, reply_count_exact: true,
+    updated_at: "2026-10-01T00:00:00Z" };
+  const envelope = cache.readMessageCache();
+  envelope.scopes.c = { mode: "timeline", usedAt: 1, messages: [], threads: [summary], dismissed: [],
+    views: {}, hasThreads: true, scope: null };
+  assert.equal(cache.writeMessageCache(envelope, "c"), true);
+  // The stored summary has no binding key (a pre-deploy save); reading brings it forward.
+  const reread = createMessageCache({ storage, token: () => "tok-a", channels: () => [], stillToDo: () => true });
+  const kept = reread.readMessageCache().scopes.c;
+  assert.ok(kept, "the pre-deploy cache entry was dropped");
+  assert.equal(kept.threads[0].binding, null);
+  // A malformed binding still drops the entry, as any damaged row does.
+  kept.threads[0].binding = { agent: 7, state: "pinned", source: "root" };
+  reread.writeMessageCache({ ...reread.readMessageCache(), scopes: { c: kept } }, "c");
+  const dropped = createMessageCache({ storage, token: () => "tok-a", channels: () => [], stillToDo: () => true });
+  assert.equal(dropped.readMessageCache().scopes.c, undefined);
 });
 
 test("channelPostsOnce: each channel answers by its own provider, else the deployment's", () => {

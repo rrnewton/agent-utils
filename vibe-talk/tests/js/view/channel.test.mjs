@@ -4823,16 +4823,16 @@ test("`#624 voice-page-modularity`: the card at the top of a thread — drawn on
     // `#2812`: unbound, the header keeps today's template: no data-binding, marker hidden.
     assert.equal(card.hasAttribute("data-binding"), false);
     assert.equal(bindingNode.hidden, true);
-    // Bound: attribute, marker and paint move together; a state change redraws once.
+    // Bound: attribute, marker and paint move together; each binding change redraws exactly once.
     owner.paintThreadCard(card, { ...choice, binding: { agent: "fake-agent", state: "pinned", source: "root", supersededBy: null } }, tally);
     assert.equal(card.hasAttribute("data-binding"), true);
     assert.equal(bindingNode.hidden, false);
-    assert.deepStrictEqual(log.at(-2), ["marker", "pinned"]);
     owner.paintThreadCard(card, { ...choice, binding: { agent: "fake-agent", state: "superseded", source: "root", supersededBy: "t9" } }, tally);
-    assert.deepStrictEqual(log.at(-2), ["marker", "superseded"]);
     owner.paintThreadCard(card, choice, tally);
     assert.equal(card.hasAttribute("data-binding"), false);
     assert.equal(bindingNode.hidden, true);
+    assert.deepStrictEqual(log, ["links", ["marker", "pinned"], "links", ["marker", "superseded"], "links", "links"],
+      "a binding change drew more or less than once");
     assert.equal(card.style.values.get("--thread-hue"), "25");
     log.length = 0;
     // The same signature draws nothing again.

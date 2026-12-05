@@ -151,8 +151,19 @@ const cachedRowsValid = (rows: unknown): boolean => Array.isArray(rows) && rows.
  * access to the origin may have left them. Each row must still match the wire contract, or its
  * entry is dropped exactly as a damaged one always was — the channel then reads fresh.
  */
-const cachedWireRowsValid = (rows: unknown, type: "Message" | "ThreadSummary"): boolean =>
-  Array.isArray(rows) && rows.every((row) => is(type, row));
+const cachedWireRowsValid = (rows: unknown, type: "Message" | "ThreadSummary"): boolean => {
+  if (!Array.isArray(rows)) return false;
+  // `#2812`: a summary saved before the binding field existed is brought forward with
+  // `binding: null` (unbound until the next read says), as the UI-state record does —
+  // dropping the whole entry would cost a cold read per channel after the deploy.
+  if (type === "ThreadSummary") {
+    for (const row of rows) {
+      const held = asRecord(row);
+      if (held !== null && !("binding" in held)) held.binding = null;
+    }
+  }
+  return rows.every((row) => is(type, row));
+};
 
 const coverageValid = (views: unknown): boolean => views !== null && typeof views === "object" && !Array.isArray(views) &&
   Object.values(views).every((cover) => cover !== null && typeof cover === "object" &&

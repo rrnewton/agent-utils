@@ -365,6 +365,312 @@ async fn a_delta_carries_newest_pins_for_the_page_to_strike_with() {
     assert_eq!(body["newest_pins"][0]["agent"], json!("fake-agent"));
 }
 
+#[tokio::test]
+async fn a_same_millisecond_tie_breaks_by_numeric_id() {
+    let mut state = FakeState::default();
+    let mut older = profiled(&ts(100, 100_000), OWNER, "Owner", "!@fake-agent older tie");
+    thread(
+        &mut state,
+        TEAM,
+        &mut older,
+        &[(ts(110, 0), "on it".into())],
+    );
+    let mut newer = profiled(&ts(100, 100_900), OWNER, "Owner", "!@fake-agent newer tie");
+    thread(
+        &mut state,
+        TEAM,
+        &mut newer,
+        &[(ts(120, 0), "on it".into())],
+    );
+    state.history.insert(TEAM.to_owned(), vec![newer, older]);
+    let d = deployment(state, "binding-tie").await;
+
+    let body = timeline(&d.state, "view=threads&limit=50").await;
+    assert_eq!(
+        summary_of(&body, &ts(100, 100_000))["binding"]["state"],
+        json!("superseded"),
+        "the lower numeric id at the same millisecond was not superseded"
+    );
+    assert_eq!(
+        summary_of(&body, &ts(100, 100_900))["binding"]["state"],
+        json!("pinned")
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_newer_root_unstrikes_the_older() {
+    let d = deployment(two_pins(), "binding-deleted").await;
+    timeline(&d.state, "view=main&limit=50").await;
+    settled(&d.state).await;
+    let struck = timeline(&d.state, "view=threads&limit=50").await;
+    assert_eq!(
+        summary_of(&struck, &ts(100, 0))["binding"]["state"],
+        json!("superseded")
+    );
+
+    // The newer root is deleted upstream; the next Main read proves its absence and the
+    // cache tombstones it, so the bounded scan no longer finds its pin.
+    d.fake.with(|state| {
+        state
+            .history
+            .get_mut(TEAM)
+            .expect("history")
+            .retain(|message| message["ts"] != json!(ts(300, 0)));
+        state.replies.remove(&(TEAM.to_owned(), ts(300, 0)));
+    });
+    timeline(&d.state, "view=main&limit=50").await;
+    settled(&d.state).await;
+
+    let body = timeline(&d.state, "view=threads&limit=50").await;
+    assert_eq!(
+        summary_of(&body, &ts(100, 0))["binding"]["state"],
+        json!("pinned"),
+        "a deleted newer root still strikes"
+    );
+}
+
+#[tokio::test]
+async fn binding_costs_no_provider_reads() {
+    // The same thread shapes with and without pins: the threads read asks the provider
+    // for exactly the same calls either way (no added conversations.replies).
+    let bound = deployment(two_pins(), "binding-calls-bound").await;
+    timeline(&bound.state, "view=threads&limit=50").await;
+    let mut plain_state = FakeState::default();
+    for (root_ts, reply_ts) in [
+        (ts(100, 0), ts(110, 0)),
+        (ts(200, 0), ts(210, 0)),
+        (ts(300, 0), ts(310, 0)),
+    ] {
+        let mut root = profiled(&root_ts, OWNER, "Owner", "an ordinary root");
+        thread(
+            &mut plain_state,
+            TEAM,
+            &mut root,
+            &[(reply_ts, "on it".into())],
+        );
+        plain_state
+            .history
+            .entry(TEAM.to_owned())
+            .or_default()
+            .insert(0, root);
+    }
+    let plain = deployment(plain_state, "binding-calls-plain").await;
+    timeline(&plain.state, "view=threads&limit=50").await;
+    for method in ["conversations.history", "conversations.replies"] {
+        assert_eq!(
+            bound.fake.calls(method),
+            plain.fake.calls(method),
+            "{method} calls differ with pins present"
+        );
+    }
+}
+
+#[tokio::test]
+async fn root_records_carry_explicit_null_and_replies_omit_the_key() {
+    let d = deployment(two_pins(), "binding-null-vs-absent").await;
+    let body = timeline(&d.state, "view=threads&limit=50").await;
+    let plain = summary_of(&body, &ts(200, 0));
+    let root_thread = plain["root"]["thread"].as_object().expect("root record");
+    assert!(
+        root_thread.contains_key("binding"),
+        "facts-path root omits binding: {plain}"
+    );
+    assert_eq!(root_thread["binding"], Value::Null);
+
+    let thread_body = timeline(
+        &d.state,
+        &format!("view=thread&thread_id={}&limit=50", ts(200, 0)),
+    )
+    .await;
+    let reply = thread_body["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|message| message["thread"]["is_root"] == json!(false))
+        .expect("a reply");
+    assert!(
+        !reply["thread"]
+            .as_object()
+            .expect("record")
+            .contains_key("binding"),
+        "a reply's record carries a binding key: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn with_no_cache_the_answer_pins_alone_supersede() {
+    // No message cache: the bounded scan cannot run, and the pins in the answer itself
+    // still resolve (the no-cache server sends in-answer pins only).
+    let fake = Fake::start(two_pins(), 20).await;
+    let (mut state, _discord, _store) =
+        vibe_talk::testing::state_with_store_from_toml(&config_text(&fake.base));
+    state.replace_providers(Arc::new(
+        ChatRouter::from_config(&state.config).expect("providers"),
+    ));
+    let body = timeline(&state, "view=threads&limit=50").await;
+    assert_eq!(
+        summary_of(&body, &ts(100, 0))["binding"]["state"],
+        json!("superseded")
+    );
+    assert_eq!(body["newest_pins"][0]["thread_id"], json!(ts(300, 0)));
+}
+
+#[tokio::test]
+async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
+    use vibe_talk::cache::{ChanKey, Incoming, Observation, Scope as CacheScope};
+    use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
+    use vibe_talk::threads::MessageThread;
+
+    let d = deployment(two_pins(), "binding-cap").await;
+    timeline(&d.state, "view=main&limit=50").await;
+    settled(&d.state).await;
+    let cache = d.state.message_cache.cache().expect("a cache");
+    let chan = ChanKey::new("slack", TEAM);
+    let root = |id: &str, at_ms: i64, text: &str, thread_id: &str| Message {
+        edited_timestamp: None,
+        mentions: Vec::new(),
+        upstream_url: None,
+        upstream_app_url: None,
+        op_key: None,
+        observed_ms: None,
+        thread: Some(MessageThread {
+            class: None,
+            id: thread_id.to_owned(),
+            root_message_id: Some(MessageId(id.to_owned())),
+            is_root: true,
+            broadcast: false,
+            reply_count: Some(1),
+            reply_count_exact: true,
+            hue: None,
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        }),
+        id: MessageId(id.to_owned()),
+        channel_id: ChannelId(TEAM.to_owned()),
+        author: "Owner".to_owned(),
+        author_id: UserId(OWNER.to_owned()),
+        author_is_bot: false,
+        timestamp: vibe_talk::clock::iso_from_ms(at_ms),
+        spoken_time: String::new(),
+        reply_to: None,
+        content: text.to_owned(),
+        spoken_content: String::new(),
+        content_html: String::new(),
+        noise: false,
+        labels: Vec::new(),
+        plain_labels: Vec::new(),
+        manual_labels: Vec::new(),
+        reactions: None,
+        heading: None,
+        sent_refs: Vec::new(),
+        sent_vestigial: false,
+    };
+    // An older pin, its superseder a minute later, then 2,005 filler roots newer than
+    // both: the newest-first scan spends its 2,000 examined rows on filler and never
+    // reaches the superseder.
+    let t0 = BASE_SECS * 1000;
+    let mut rows = vec![
+        Incoming::new(
+            root("1000", t0, "!@fake-agent older", "t-old"),
+            CacheScope::Main,
+        ),
+        Incoming::new(
+            root("2000", t0 + 60_000, "!@fake-agent newer", "t-new"),
+            CacheScope::Main,
+        ),
+    ];
+    for n in 0..2005_i64 {
+        rows.push(Incoming::new(
+            root(
+                &format!("{}", 3000 + n),
+                t0 + 120_000 + n * 60_000,
+                "filler",
+                &format!("t-f{n}"),
+            ),
+            CacheScope::Main,
+        ));
+    }
+    cache.offer(
+        chan.clone(),
+        cache.stamp(&chan),
+        Observation::Rows {
+            rows,
+            scope: None,
+            observed_ms: t0 + 200_000_000,
+        },
+    );
+    assert!(
+        cache.quiesce_blocking(std::time::Duration::from_secs(20)),
+        "the writer caught up"
+    );
+    let agents: std::collections::HashSet<String> = ["fake-agent".to_owned()].into_iter().collect();
+    let (pins, examined) = cache
+        .bang_pins(&chan, t0 - 1, &agents)
+        .served()
+        .expect("the pin scan answers");
+    assert_eq!(examined, 2000, "the scan examined past its cap");
+    assert!(
+        pins.is_empty(),
+        "a superseder past the cap was found: {pins:?}"
+    );
+    // Within the cap the same scan finds the superseder: a second channel holding the
+    // same two pins and only ten filler roots after them.
+    let chan2 = ChanKey::new("slack", "C0000OTHER");
+    let mut rows2 = vec![
+        Incoming::new(
+            root("1000", t0, "!@fake-agent older", "t-old"),
+            CacheScope::Main,
+        ),
+        Incoming::new(
+            root("2000", t0 + 60_000, "!@fake-agent newer", "t-new"),
+            CacheScope::Main,
+        ),
+    ];
+    for n in 0..10_i64 {
+        rows2.push(Incoming::new(
+            root(
+                &format!("{}", 3000 + n),
+                t0 + 120_000 + n * 60_000,
+                "filler",
+                &format!("t-f{n}"),
+            ),
+            CacheScope::Main,
+        ));
+    }
+    cache.offer(
+        chan2.clone(),
+        cache.stamp(&chan2),
+        Observation::Rows {
+            rows: rows2,
+            scope: None,
+            observed_ms: t0 + 200_000_000,
+        },
+    );
+    assert!(
+        cache.quiesce_blocking(std::time::Duration::from_secs(20)),
+        "the writer caught up"
+    );
+    let (pins, examined) = cache
+        .bang_pins(&chan2, t0 - 1, &agents)
+        .served()
+        .expect("the pin scan answers");
+    assert!(examined <= 2000);
+    assert_eq!(pins.len(), 2);
+    assert_eq!(pins[0].thread_id, "t-new", "pins are not newest first");
+}
+
 #[test]
 fn bang_names_follow_the_registry_rule() {
     use vibe_talk::threads::bang_agent_of;

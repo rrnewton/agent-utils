@@ -1973,6 +1973,19 @@ mod tests {
 
     type Replies = HashMap<String, (StatusCode, Value)>;
 
+    #[test]
+    fn a_bridge_summary_claiming_a_live_binding_is_served_without_it() {
+        // `#2812`: the summary's binding is stripped at ingest and recomputed by the
+        // facts pass; a bridge saying "live" is never served as-is.
+        let value = json!({
+            "id": "t1", "root": null, "title": "Thread", "reply_count": 1,
+            "reply_count_exact": true, "updated_at": "2026-10-01T00:00:00Z",
+            "binding": {"agent": "fake-agent", "state": "live", "source": "bridge"},
+        });
+        let summary = parse_bridge_summary(value, &ChannelId("123".to_owned())).expect("parses");
+        assert_eq!(summary.binding, None);
+    }
+
     struct Mock {
         client: HttpDiscordClient,
         seen: Arc<Mutex<Vec<String>>>,

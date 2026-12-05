@@ -5396,7 +5396,7 @@ const TUNING_BANDS = {
   // `#2812 vibe-talk-thread-card-bound-agent`. The binding marker's text budget: wide
   // enough that ordinary agent names stand whole, narrow enough that the marker never
   // crowds the replies chip off a phone card (names cap at 32 chars by the registry rule).
-  BINDING_TEXT_CHARS: [16, 33, "characters of binding marker text a card shows before middle-truncating"],
+  BINDING_TEXT_CHARS: [16, 28, "characters of binding marker text a card shows before middle-truncating"],
   // `#1840 vibe-talk-draft-sync-across-devices`. Typing idle before a draft syncs:
   // long enough that a pause to think is one write, short enough that picking
   // up another device a moment later finds the words there.
@@ -8432,10 +8432,6 @@ async function mainOnlyThreadPage() {
   return page;
 }
 
-/**
- * A `TimelineResponse` a test replaces the fixture's with, naming only the fields it cares about.
- * The rest take the values the server sends for an empty main page, so the answer still decodes.
- */
 /** A fixture summary as the real server sends it (`#2812`): `binding` always present.
  * Stamped in place, once: a fresh object per answer would churn every identity the
  * page compares cards by. */
@@ -8444,6 +8440,10 @@ function boundSummary(summary) {
   return summary;
 }
 
+/**
+ * A `TimelineResponse` a test replaces the fixture's with, naming only the fields it cares about.
+ * The rest take the values the server sends for an empty main page, so the answer still decodes.
+ */
 function timelineAnswer(fields) {
   const answer = {
     channel: CHANNEL, view: "main", limit: 50, messages: [], threads: [], thread: null,
@@ -9041,6 +9041,8 @@ function forwardTimeline(page, { complete = true, olderCursor = null } = {}) {
       (view === "main" && (!m.thread || m.thread.is_root));
     const fields = {
       view, has_threads: page.threads.length > 0,
+      // `#2812`: the newest pins the answer carries, when a test sets them on the server.
+      ...(server.newestPins ? { newest_pins: server.newestPins } : {}),
       thread: (view === "thread" && boundSummary(page.threads.find((thread) => thread.id === threadId))) || null,
       ...(server.asOf ? { as_of: server.asOf } : {}),
       // `#240 reading-bookmark`: on every read, deltas included, when a test serves it.

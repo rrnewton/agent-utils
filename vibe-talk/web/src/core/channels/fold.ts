@@ -121,16 +121,17 @@ export function mergeIntoCanon(
       if (copy && sameMessage(copy, item)) return copy;
       // `#408 copy-upstream-link`: as in `foldLiveMessage`, a copy formed without the
       // message's upstream address — a read answered before the server learned its workspace
-      // — does not take a held copy's away.
-      if (copy && copy.upstream_url && !item.upstream_url) return { ...item, upstream_url: copy.upstream_url };
-      // `#2812`: as in `foldLiveIn`, a root copy with no `binding` key (not computed) does
-      // not take a held binding away; a facts-pass copy carries the key and replaces it.
+      // — does not take a held copy's away. `#2812`: nor does a root copy with no `binding`
+      // key (not computed) take a held binding away; a facts-pass copy carries the key and
+      // replaces it. Both keeps fold into the one return below.
+      let kept = item;
+      if (copy && copy.upstream_url && !kept.upstream_url) kept = { ...kept, upstream_url: copy.upstream_url };
       if (copy && copy.thread && copy.thread.is_root === true && "binding" in copy.thread &&
-          item.thread && item.thread.is_root === true && String(item.thread.id) === String(copy.thread.id) &&
-          !("binding" in item.thread)) {
-        return { ...item, thread: { ...item.thread, binding: copy.thread.binding } };
+          kept.thread && kept.thread.is_root === true && String(kept.thread.id) === String(copy.thread.id) &&
+          !("binding" in kept.thread)) {
+        kept = { ...kept, thread: { ...kept.thread, binding: copy.thread.binding } };
       }
-      return item;
+      return kept;
     });
   }
   const incoming = new Set(arriving.map((item) => String(item.id)));
@@ -206,10 +207,9 @@ export function applyNewestPins(canon: ChannelCanon, pins: readonly { agent: str
     const pin = byAgent.get(binding.agent);
     if (!pin || String(pin.thread_id) === threadId) return null;
     if (!older(startedMs, rootId, pin)) return null;
-    const struck: ThreadBindingState = {
+    return {
       agent: binding.agent, state: "superseded", source: "root", superseded_by: String(pin.thread_id),
     };
-    return struck;
   };
   for (const [at, summary] of canon.threads.entries()) {
     const root = summary.root;

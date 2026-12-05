@@ -2104,7 +2104,7 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
   page.threadingSupported = true;
   page.threads = data.threads;
   page.messages = data.messages;
-  forwardTimeline(page);
+  const server = forwardTimeline(page);
   await signIn(page);
   await showDiscord(page, data.messages);
   await twoColumns(page);
@@ -2141,6 +2141,50 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
   await page.settle();
   assert.deepStrictEqual(litCards(page), [oldId], "a press on the marker did not light its card");
   assert.equal(page.el("thread-heading").hidden, true, "a press on the marker opened the thread");
+  // The title toggles exactly once per press (the row handler excludes it, so no double toggle).
+  await oldRow.dispatch("click", { target: cardOf(page, oldId) });
+  await page.settle();
+  assert.deepStrictEqual(litCards(page), [oldId], "the row handler answered a press inside the title button");
+  await cardOf(page, oldId).click();
+  await page.settle();
+  assert.deepStrictEqual(litCards(page), [], "a title press toggled the lit card more or less than once");
+  await cardOf(page, oldId).click();
+  await page.settle();
+  assert.deepStrictEqual(litCards(page), [oldId]);
+  // The chip opens its thread and leaves the lit state as it was.
+  await openerOf(oldRow).click();
+  await page.settle();
+  assert.equal(page.el("side-thread-card").getAttribute("data-thread"), oldId, "the chip did not open its thread");
+  await page.el("side-close").click();
+  await page.settle();
+  assert.deepStrictEqual(litCards(page), [oldId], "opening by the chip changed the lit card");
+  // Search finds bound cards by @agent, and only those.
+  await search(page, "@fake-agent");
+  await page.settle();
+  assert.equal(cardRow(page, oldId).hasClass("search-hidden"), false, "search by @agent hid a bound card");
+  assert.equal(cardRow(page, newId).hasClass("search-hidden"), false);
+  assert.equal(cardRow(page, plainId).hasClass("search-hidden"), true, "search by @agent kept an unbound card");
+  await search(page, "");
+  await page.settle();
+  // The picker's label names the agent but carries no state sentence.
+  const label = optionLabel(page, `thread:${newId}`);
+  assert.match(label, /@fake-agent/, "the picker label lost the bound agent");
+  assert.doesNotMatch(label, /Pinned to|live status|Bound to/, "the picker label carries the state sentence");
+  // A delta bringing a newer pin strikes the held card in place: same row node, marker struck.
+  const heldRow = cardRow(page, newId);
+  const newerRoot = server.post(message({
+    id: "900", content: "!@fake-agent third pin", timestamp: "2027-01-01T00:00:00Z",
+    thread: { id: "spaces/A/threads/t9", root_message_id: "900", is_root: true, reply_count: 0, reply_count_exact: true,
+      binding: { agent: "fake-agent", state: "pinned", source: "root" } },
+  }));
+  server.newestPins = [{ agent: "fake-agent", thread_id: "spaces/A/threads/t9", root_message_id: "900",
+    root_micros: Date.parse("2027-01-01T00:00:00Z") * 1000 }];
+  await pollOnce(page);
+  await page.settle();
+  assert.equal(cardRow(page, newId), heldRow, "the delta flip rebuilt the card's row");
+  assert.equal(markerOf(heldRow).getAttribute("data-binding-state"), "superseded",
+    "the delta's newest pin did not strike the held card");
+  void newerRoot;
 
   // In the one-column list the marker rides in the foot with the chip, and pressing it lights too.
   // The button, not Ctrl+3: the shortcut opens the list layout on the wide desk, and the

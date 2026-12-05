@@ -2014,6 +2014,22 @@ mod tests {
     }
 
     #[test]
+    fn a_bridge_thread_record_claiming_a_live_binding_is_stripped_at_ingest() {
+        // `#2812`: binding is this server's serve-time fact; a bridge copy's claim
+        // never reaches a card.
+        let value = serde_json::json!({
+            "id": "100", "channel_id": "123", "timestamp": "2026-10-01T00:00:00Z",
+            "content": "!@fake-agent hi",
+            "author": {"id": "7", "username": "owner"},
+            "thread": {"id": "t1", "root_message_id": "100", "is_root": true,
+                "reply_count": 1, "reply_count_exact": true,
+                "binding": {"agent": "fake-agent", "state": "live", "source": "bridge"}},
+        });
+        let message = parse_message(&value).expect("a bridge message parses");
+        assert_eq!(message.thread.expect("a root").binding, None);
+    }
+
+    #[test]
     fn each_discord_shape_says_what_its_op_key_carrier_gives() {
         // `#465 replication-c6-op-key-marker`.
         use crate::chat::{OpKeyCarrier, OpKeyDedupe};

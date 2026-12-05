@@ -370,6 +370,30 @@ test("`#624 voice-page-modularity`: the UI-state record read back, checked, brou
   assert.equal(kept.kept.has(UI_STATE_KEY), false);
 });
 
+test("`#2812 vibe-talk-thread-card-bound-agent`: a saved summary from before the binding field keeps its choice, brought forward as unbound", () => {
+  const { createUiState, UI_STATE_KEY } = NAVIGATION;
+  const store = (entries = {}) => {
+    const kept = new Map(Object.entries(entries));
+    return { kept, getItem: (key) => (kept.has(key) ? kept.get(key) : null), setItem: (key, value) => kept.set(key, value), removeItem: (key) => kept.delete(key) };
+  };
+  const summary = { id: "T1", root: null, title: "Thread", reply_count: 1, reply_count_exact: true,
+    updated_at: "2026-10-01T00:00:00Z" };
+  const record = (summaryValue) => JSON.stringify({ v: 2, identity: "me", view: "discord", todo: false,
+    channel: "C1", place: null,
+    channels: [{ channel: "C1", channelView: "thread", thread: { id: "T1", origin: "flat", summary: summaryValue } }] });
+  const owner = (device) => createUiState({
+    deviceStorage: () => device, windowStorage: () => store(), identity: () => "me",
+    viewKey: (view, thread) => (thread ? `${view}:${thread}` : view),
+  });
+  // No binding key (saved before the field existed): the choice survives, binding reads null.
+  const brought = owner(store({ [UI_STATE_KEY]: record(summary) })).saved();
+  assert.ok(brought, "the pre-field record was dropped");
+  assert.equal(brought.channels[0].thread.summary.binding, null);
+  // A malformed binding is still damage: the choice drops, as any unsound summary's does.
+  const damaged = owner(store({ [UI_STATE_KEY]: record({ ...summary, binding: { agent: 7, state: "pinned", source: "root" } }) })).saved();
+  assert.deepStrictEqual(damaged.channels, []);
+});
+
 test("`#624 voice-page-modularity`: a view entered again goes back to its offset unless it was left at the newest, and says whether it did", () => {
   const { createViewPlaces } = NAVIGATION;
   const places = createViewPlaces();
