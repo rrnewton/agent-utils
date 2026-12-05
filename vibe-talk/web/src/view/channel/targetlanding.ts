@@ -1,6 +1,7 @@
 // The one landing for a jump target (`#2617 vibe-talk-jump-target-stays-put`, owner rule 370 /
 // ui-rules R12, owner 2026-11-30 on DRY): every way the reader is taken to a named message — a
-// link, a bookmark, a back-link, a reply arrow, a reply count, a search hit — places its row
+// link, a bookmark, a back-link, a reply arrow, a reply count, a search hit, a Draft chip jump
+// (`#2815`) — places its row
 // through here, and only here is the stay-put hold armed (`jumpanchor.ts`): the row is opened
 // whole, placed by the caller's one placement (centred, at the head, at the bookmark's line),
 // and then held where the placement put it, so rows loading above or below it afterwards fill

@@ -101,9 +101,13 @@ export interface ReplySessionDependencies {
   renderOutgoingEverywhere(): void;
   renderOutgoingMessages(): void;
   outbox: { storageOkay(): boolean; values(): Iterable<{ inPlace?: unknown }> };
-  openThread(id: string, opts?: unknown): void;
   closeThread(): void;
-  jumpToMessageLink(ref: unknown): Promise<unknown>;
+  /** `#2815`: the link jump, with a link tap's side effects off; resolves whether the jump stands. */
+  jumpToMessageLink(ref: unknown): Promise<boolean>;
+  /** `#2815`: the held-message jump in the column worked on; resolves whether the jump stands. */
+  jumpToDrawnMessage(ref: unknown): Promise<boolean>;
+  /** `#2815`: the `:thread:` jump into a thread; resolves whether the jump stands. */
+  jumpToThread(channel: string, thread: string): Promise<boolean>;
   /** `#2864`: the page's one jump, staying in the view on screen where that view can show the message. */
   jumpToMessageInPlace(ref: { service: string; channel: string; message: string; thread: null }): Promise<unknown>;
   /** `#2864`: open the folded read run `row` stands in, in place. */
@@ -468,8 +472,26 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   }
 
   /**
-   * Go to `draft` and open it, focused: its box, its reply under its message, or its quick reply on its
-   * message; a message not drawn is jumped to first, as a link to it is.
+   * The link reference a draft's message is jumped to by (`#2815 vibe-talk-draft-jump-pushes-back`):
+   * its channel, its id, and its thread where a held record names one it answers in (a root names
+   * none, as `deepLinkRefOf` reads it).
+   */
+  function draftRef(id: string, channel: string): { service: string; channel: string; message: string; thread: string | null } {
+    const held = deps.channelStore.current().messages.find((message) => String(message.id) === id);
+    const record = held ? deps.heldThreadRecord(held) : null;
+    return {
+      service: "", channel, message: id,
+      thread: record && record.is_root !== true && record.id ? String(record.id) : null,
+    };
+  }
+
+  /**
+   * Go to `draft` and open it, focused (`#2815`): every move is a link jump, so Back returns to
+   * where the reader was — a drawn row by the held-message jump in its own column, a message not
+   * drawn by the message jump with its thread, a thread's box by the `:thread:` jump. A main box
+   * is reached as it always was, by leaving the thread (`#2819` owns its jump). Nothing opens or
+   * focuses unless the jump still stands and its row or box is the draft's: a Back during the jump
+   * leaves the reader on the restored spot.
    *
    * @param {import("./src/core/outbox/index.ts").DraftEntry} draft
    */
@@ -484,7 +506,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       const shows = () => [deps.columns.main, ...(deps.sideShowing() ? [deps.columns.side] : [])].find((column) => column.composer.key === draft.key) || null;
       let column = shows();
       if (!column && thread) {
-        await deps.openThread(String(thread));
+        const stands = await deps.jumpToThread(String(draft.channel || deps.selectedChannelId() || ""), String(thread));
+        if (!stands) return;
         column = shows();
       } else if (!column) {
         await deps.closeThread();
@@ -496,18 +519,19 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       return;
     }
     const id = draft.kind === "reply" ? draft.key : deps.quoteOwner().quickDraftMessage(draft.key);
-    let found = draftRow(id);
-    if (!found) {
-      await deps.jumpToMessageLink({ service: "", channel: draft.channel, message: id, thread: null });
-      found = draftRow(id);
-    }
+    const channel = String(draft.channel || deps.selectedChannelId() || "");
+    const drawn = draftRow(id);
+    const stands = drawn
+      ? await deps.inColumn(drawn.column, () => deps.jumpToDrawnMessage(draftRef(id, channel)))
+      : await deps.jumpToMessageLink(draftRef(id, channel));
+    if (!stands) return;
+    const found = draftRow(id);
     if (!found) {
       deps.setStatus("That draft's message is not in this channel's list now; it is kept until it is.");
       return;
     }
     const { row, column } = found;
     deps.inColumn(column, () => {
-      deps.intoView(row, "center");
       if (draft.kind === "reply") {
         // To the draft's own message first, where the row draws it among others: Reply answers the first.
         const messages = deps.rowMessages(row);
