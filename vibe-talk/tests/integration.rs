@@ -310,6 +310,9 @@ mod summaries;
 #[path = "thread_hues.rs"]
 mod thread_hues;
 
+#[path = "thread_binding.rs"]
+mod thread_binding;
+
 #[path = "thread_pins.rs"]
 mod thread_pins;
 

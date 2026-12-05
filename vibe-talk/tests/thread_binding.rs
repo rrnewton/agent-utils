@@ -112,13 +112,19 @@ async fn timeline(state: &AppState, query: &str) -> Value {
 }
 
 async fn settled(state: &AppState) {
-    for _ in 0..200 {
-        if state.message_cache.quiescent().await {
-            return;
-        }
-        tokio::task::yield_now().await;
+    assert!(
+        state
+            .message_cache
+            .shadow_settled(std::time::Duration::from_secs(20))
+            .await,
+        "every evaluation was counted"
+    );
+    if let Some(cache) = state.message_cache.cache() {
+        assert!(
+            cache.quiesce_blocking(std::time::Duration::from_secs(20)),
+            "the writer caught up"
+        );
     }
-    panic!("the cache writer settles");
 }
 
 /// The summary of the thread rooted at `root_ts` in a threads answer.

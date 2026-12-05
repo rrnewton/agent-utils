@@ -18,6 +18,18 @@ export interface ApiErrorBody {
 }
 
 /**
+ * What proved a [`ThreadBindingState`] (`#2812`).
+ */
+export type BindingSource = "bridge" | "root";
+
+/**
+ * A thread binding's state (`#2812`). `Pinned` is the root-evidence state: the root's
+ * `!@NAME` pinned the thread at its start and no newer pin for the agent is known — it
+ * claims nothing about a live connection. `Live` is bridge-confirmed only.
+ */
+export type BindingState = "pinned" | "live" | "ended" | "superseded" | "unconfirmed";
+
+/**
  * One channel's bookmark and the revision it is at. `#240 reading-bookmark`.
  *
  * `anchor` is `null` when no bookmark is set, which is a different answer from the field being
@@ -2158,6 +2170,14 @@ export interface MessageLabelsResponse {
  */
 export interface MessageThread {
   /**
+   * See [`ThreadSummary::binding`]. On a root, as `unread_count` is — with one difference:
+   * the double option tells "not computed" from "computed, none". Key ABSENT (outer
+   * `None`): this copy came by a path that never computed it (the live stream), and a page
+   * keeps a held value across it. Key `null` (`Some(None)`): the facts pass computed it
+   * and found no binding, clearing a held one. Key object: the state. `#2812`.
+   */
+  binding?: ThreadBindingState | null;
+  /**
    * Whether this thread reply was also sent to the channel itself — the provider's own
    * broadcast marker (Slack's `thread_broadcast` subtype). `#1165 reply-count-broadcast-only`:
    * such a reply appears in both places, in its thread and on the channel, and counts toward
@@ -2310,6 +2330,29 @@ export interface MessagesResponse {
    * Standing reminder that the content is third-party text.
    */
   untrusted_content_notice: string;
+}
+
+/**
+ * The newest root pin for one agent in a channel (`#2812`): carried on a timeline answer so
+ * a page can strike held cards the answer itself does not re-serve.
+ */
+export interface NewestPin {
+  /**
+   * The pinned agent's registered name.
+   */
+  agent: string;
+  /**
+   * The root message that pinned it.
+   */
+  root_message_id: MessageId;
+  /**
+   * The root's instant, Unix microseconds: the order pins supersede by.
+   */
+  root_micros: number;
+  /**
+   * The thread the pin opened.
+   */
+  thread_id: string;
 }
 
 /**
@@ -3174,6 +3217,37 @@ export interface SyncedSetting {
 }
 
 /**
+ * What a thread card says of the thread's binding to an agent (`#2812
+ * vibe-talk-thread-card-bound-agent`): formed by THIS server at serve time — from the root's
+ * `!@NAME` pin word and the channel's newer pins, and (once bridge stamps land) from the
+ * bridge's published state — never trusted from a provider, a bridge or an adapter, whose
+ * copies are overwritten at ingest, as [`MessageThread::hue`] is.
+ */
+export interface ThreadBindingState {
+  /**
+   * The bound agent's registered name.
+   */
+  agent: string;
+  /**
+   * Why the binding ended, when the bridge said so (`owner-end`, `agent-stopped`,
+   * `replaced`, `agent-revived`); opaque to this server. Absent unless ended/superseded.
+   */
+  ended_reason?: string | null;
+  /**
+   * What proved this state: the root's pin word, or the bridge's published stamp.
+   */
+  source: BindingSource;
+  /**
+   * The binding's state as this server can prove it.
+   */
+  state: BindingState;
+  /**
+   * The thread that took the binding over, when superseded.
+   */
+  superseded_by?: string | null;
+}
+
+/**
  * A thread classed as one agent's transcript for one ET day.
  */
 export interface ThreadClass {
@@ -3375,6 +3449,12 @@ export interface ThreadPinsResponse {
  * One thread in the thread list, independent of the underlying provider's channel model.
  */
 export interface ThreadSummary {
+  /**
+   * The thread's binding to an agent (`#2812`), resolved by this server at serve time so
+   * the card needs no second read and no walk to the root. Always serialized (`null` for
+   * none): summaries reach the page only through the facts pass, which computes it.
+   */
+  binding: ThreadBindingState | null;
   /**
    * This thread's transcript class, when it is an agent transcript
    * (`#1608 agent-transcripts-timeline`). A transcript summary carries a
@@ -3634,6 +3714,12 @@ export interface TimelineResponse {
    * Messages for main, flat, or thread views, ordered oldest first.
    */
   messages: Message[];
+  /**
+   * The newest root pin per agent pinned on this page (`#2812`): a page strikes held
+   * root-pinned cards older than these, so a superseded card strikes in the answer that
+   * brings the new root. Absent when the page pins nothing, and from an older server.
+   */
+  newest_pins?: NewestPin[];
   /**
    * Forward cursor for this view: what to pass as `after` to learn what changed since this
    * page. `#203 incremental-refresh`.

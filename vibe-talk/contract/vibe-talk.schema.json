@@ -18,6 +18,51 @@
       ],
       "type": "object"
     },
+    "BindingSource": {
+      "description": "What proved a [`ThreadBindingState`] (`#2812`).",
+      "oneOf": [
+        {
+          "const": "bridge",
+          "description": "The bridge's published stamp.",
+          "type": "string"
+        },
+        {
+          "const": "root",
+          "description": "The root's `!@NAME` pin word, read by this server.",
+          "type": "string"
+        }
+      ]
+    },
+    "BindingState": {
+      "description": "A thread binding's state (`#2812`). `Pinned` is the root-evidence state: the root's\n`!@NAME` pinned the thread at its start and no newer pin for the agent is known — it\nclaims nothing about a live connection. `Live` is bridge-confirmed only.",
+      "oneOf": [
+        {
+          "const": "pinned",
+          "description": "Pinned by the root's `!@NAME` word; no newer pin for the agent is known.",
+          "type": "string"
+        },
+        {
+          "const": "live",
+          "description": "The bridge's stamp says the binding is active.",
+          "type": "string"
+        },
+        {
+          "const": "ended",
+          "description": "The binding ended (bridge stamp).",
+          "type": "string"
+        },
+        {
+          "const": "superseded",
+          "description": "A newer thread holds this agent's binding.",
+          "type": "string"
+        },
+        {
+          "const": "unconfirmed",
+          "description": "The bridge named the agent but has not confirmed the binding (`opening` stamp).",
+          "type": "string"
+        }
+      ]
+    },
     "Bookmark": {
       "description": "One channel's bookmark and the revision it is at. `#240 reading-bookmark`.\n\n`anchor` is `null` when no bookmark is set, which is a different answer from the field being\nabsent on a read: absent means the server could not say. The revision is `0` for a channel that\nnever had one, and otherwise only grows (through [`next_pin_revision`]), so a page can send it\nback as `if_revision` and be refused when another device moved the bookmark since.",
       "properties": {
@@ -2628,6 +2673,17 @@
     "MessageThread": {
       "description": "Thread membership attached to a message without conflating it with a reply reference.",
       "properties": {
+        "binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadBindingState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "See [`ThreadSummary::binding`]. On a root, as `unread_count` is — with one difference:\nthe double option tells \"not computed\" from \"computed, none\". Key ABSENT (outer\n`None`): this copy came by a path that never computed it (the live stream), and a page\nkeeps a held value across it. Key `null` (`Some(None)`): the facts pass computed it\nand found no binding, clearing a held one. Key object: the state. `#2812`."
+        },
         "broadcast": {
           "description": "Whether this thread reply was also sent to the channel itself — the provider's own\nbroadcast marker (Slack's `thread_broadcast` subtype). `#1165 reply-count-broadcast-only`:\nsuch a reply appears in both places, in its thread and on the channel, and counts toward\nits thread on the page; a reply a backend places only on the channel carries no marker\nand does not. Absent on the wire means false, which is also what an older server meant,\nand false on a root and on every reply of a backend with no broadcast to mark.",
           "type": "boolean"
@@ -2833,6 +2889,35 @@
         "complete",
         "dismissed",
         "untrusted_content_notice"
+      ],
+      "type": "object"
+    },
+    "NewestPin": {
+      "description": "The newest root pin for one agent in a channel (`#2812`): carried on a timeline answer so\na page can strike held cards the answer itself does not re-serve.",
+      "properties": {
+        "agent": {
+          "description": "The pinned agent's registered name.",
+          "type": "string"
+        },
+        "root_message_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "The root message that pinned it."
+        },
+        "root_micros": {
+          "description": "The root's instant, Unix microseconds: the order pins supersede by.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "thread_id": {
+          "description": "The thread the pin opened.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent",
+        "thread_id",
+        "root_message_id",
+        "root_micros"
       ],
       "type": "object"
     },
@@ -4034,6 +4119,43 @@
       ],
       "type": "object"
     },
+    "ThreadBindingState": {
+      "description": "What a thread card says of the thread's binding to an agent (`#2812\nvibe-talk-thread-card-bound-agent`): formed by THIS server at serve time — from the root's\n`!@NAME` pin word and the channel's newer pins, and (once bridge stamps land) from the\nbridge's published state — never trusted from a provider, a bridge or an adapter, whose\ncopies are overwritten at ingest, as [`MessageThread::hue`] is.",
+      "properties": {
+        "agent": {
+          "description": "The bound agent's registered name.",
+          "type": "string"
+        },
+        "ended_reason": {
+          "description": "Why the binding ended, when the bridge said so (`owner-end`, `agent-stopped`,\n`replaced`, `agent-revived`); opaque to this server. Absent unless ended/superseded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/BindingSource",
+          "description": "What proved this state: the root's pin word, or the bridge's published stamp."
+        },
+        "state": {
+          "$ref": "#/$defs/BindingState",
+          "description": "The binding's state as this server can prove it."
+        },
+        "superseded_by": {
+          "description": "The thread that took the binding over, when superseded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "agent",
+        "state",
+        "source"
+      ],
+      "type": "object"
+    },
     "ThreadClass": {
       "description": "A thread classed as one agent's transcript for one ET day.",
       "properties": {
@@ -4283,6 +4405,18 @@
     "ThreadSummary": {
       "description": "One thread in the thread list, independent of the underlying provider's channel model.",
       "properties": {
+        "binding": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ThreadBindingState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The thread's binding to an agent (`#2812`), resolved by this server at serve time so\nthe card needs no second read and no walk to the root. Always serialized (`null` for\nnone): summaries reach the page only through the facts pass, which computes it."
+        },
         "class": {
           "anyOf": [
             {
@@ -4442,7 +4576,8 @@
         "title",
         "reply_count",
         "reply_count_exact",
-        "updated_at"
+        "updated_at",
+        "binding"
       ],
       "type": "object"
     },
@@ -4625,6 +4760,13 @@
           "description": "Messages for main, flat, or thread views, ordered oldest first.",
           "items": {
             "$ref": "#/$defs/Message"
+          },
+          "type": "array"
+        },
+        "newest_pins": {
+          "description": "The newest root pin per agent pinned on this page (`#2812`): a page strikes held\nroot-pinned cards older than these, so a superseded card strikes in the answer that\nbrings the new root. Absent when the page pins nothing, and from an older server.",
+          "items": {
+            "$ref": "#/$defs/NewestPin"
           },
           "type": "array"
         },
