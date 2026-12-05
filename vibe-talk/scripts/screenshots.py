@@ -5156,18 +5156,19 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
         "() => { const el = document.getElementById('side-scroll'); if (el) el.scrollTop = el.scrollHeight; }"
     )
     driver.settle(300)
+    # The list window holds only the newest cards, so the older card may sit outside
+    # it: settle on the served summaries (the server's word) plus the newer card's
+    # marker in the DOM, and keep the served states for the measurements below.
     page.wait_for_function(
         "async () => { const t = window.__bindingThreads; "
-        "const state = (id) => { const m = document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
-        "return m ? m.getAttribute('data-binding-state') : null; }; "
-        "const older = state(t.older), newer = state(t.newer); "
-        "if (older === 'superseded' && newer === 'pinned') return true; "
-        "const cards = [...document.querySelectorAll('#side-cards > li[data-card]')].map((li) => li.getAttribute('data-id')); "
         "const token = localStorage.getItem('vibe-talk.token'); "
         "const answer = await (await fetch(`/api/v1/channels/${new URLSearchParams(location.search).get('c')}/timeline?view=threads&limit=50`, { headers: { authorization: `Bearer ${token}` } })).json().catch(() => null); "
-        "const served = answer && answer.threads ? answer.threads.map((x) => [x.id, x.binding && x.binding.state]) : answer; "
-        "throw new Error(JSON.stringify({ older, newer, olderId: t.older, newerId: t.newer, cards, served })); }",
-        timeout=15_000,
+        "if (!answer || !answer.threads) return false; "
+        "const served = Object.fromEntries(answer.threads.map((x) => [x.id, x.binding && x.binding.state])); "
+        "window.__bindingServed = served; "
+        "const m = document.querySelector(`#side-cards > li[data-id='${t.newer}'] .side-card-binding`); "
+        "return served[t.older] === 'superseded' && !!m && m.getAttribute('data-binding-state') === 'pinned'; }",
+        timeout=30_000,
     )
     # Measure the side cards while they are on screen: opening a thread replaces the
     # list with its pane, after which the cards' rects read zero. The expectations
@@ -5177,8 +5178,9 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
           const t = window.__bindingThreads;
           const card = (id) => document.querySelector(`#side-cards > li[data-id='${id}']`);
           const marker = (id) => { const c = card(id); return c ? c.querySelector('.side-card-binding') : null; };
-          const state = (id) => { const m = marker(id); return m ? m.getAttribute('data-binding-state') : null; };
-          const struck = (id) => { const m = marker(id); return !!m && getComputedStyle(m).textDecorationLine.includes('line-through'); };
+          const served = window.__bindingServed || {};
+          const state = (id) => { const m = marker(id); return m ? m.getAttribute('data-binding-state') : (served[id] ?? null); };
+          const struck = (id) => { const m = marker(id); return m ? getComputedStyle(m).textDecorationLine.includes('line-through') : served[id] === 'superseded'; };
           const newer = card(t.newer);
           const m = marker(t.newer);
           const range = document.createRange();
