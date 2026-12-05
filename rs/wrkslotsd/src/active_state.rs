@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Map, Value};
 
 use crate::config_validate::{
-    ensure_no_symlink_components, load_config, normpath, refuse_symlink, validate_full_ref,
+    ensure_no_symlink_components, normpath, refuse_symlink, validate_full_ref,
     validate_layout, validate_name, validate_remote,
 };
 use crate::schema::{

@@ -369,7 +369,10 @@ fn reader_reentry_valid(lock_path: &Path) -> bool {
     ) else {
         return false;
     };
-    if rustix::process::getppid().as_raw_pid() as i64 != pid {
+    let parent_now = || {
+        rustix::process::getppid().map(|parent| parent.as_raw_pid() as i64)
+    };
+    if parent_now() != Some(pid) {
         return false;
     }
     let Some(parent_pid) = rustix::process::Pid::from_raw(pid as i32) else {
@@ -380,14 +383,18 @@ fn reader_reentry_valid(lock_path: &Path) -> bool {
     else {
         return false;
     };
-    if rustix::process::getppid().as_raw_pid() as i64 != pid {
+    if parent_now() != Some(pid) {
         return false;
     }
     let mut pollfds = [rustix::event::PollFd::new(
         &pidfd,
         rustix::event::PollFlags::IN,
     )];
-    match rustix::event::poll(&mut pollfds, Some(std::time::Duration::ZERO)) {
+    let zero = rustix::time::Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    match rustix::event::poll(&mut pollfds, Some(&zero)) {
         Ok(ready) if ready > 0 => return false,
         Ok(_) => {}
         Err(_) => return false,
