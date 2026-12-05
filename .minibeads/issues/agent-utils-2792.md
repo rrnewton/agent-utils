@@ -9,7 +9,7 @@ labels:
 - wrkslots
 - wrkviz
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-04T19:16:00-05:00
+updated_at: 2026-12-04T22:20:00-05:00
 ---
 
 # Description
@@ -242,3 +242,15 @@ Change 1 fixes the two named tests (first two rows). The rest follow by componen
 | wrkslotsd | `rs/wrkslotsd/src/tests.rs` | 2 | B | fake-ssh via fetch_remote ssh_command -> GIT_SSH_COMMAND; liveness.py site never run (NA) | b1 |
 
 Limits of change 1's evidence (from its cold review): the new race test proves the race and the interpreter route in isolation, not through `Seams::install` and `nested_git_run`. A regression that passed the bare script path to the seam again would be caught only by the flake itself; a test through the seam is an optional follow-up. The ETXTBSY assertion relies on the kernel's text-busy check on exec, which these hosts have.
+
+## Change 2: wrkslotsd (2026-12-04, cl-flaketriage)
+
+The survey's wrkslotsd row (`rs/wrkslotsd/src/tests.rs`, listed as B, plan b1) is fixed as kind A: the test chooses the GIT_SSH_COMMAND string, so `fetch_remote_really_uses_the_declared_ssh_command` now passes `sh '<shim>'` and no longer makes the shim executable. The second site in that row, the liveness `.py`, is never run and stays NA. Product code is unchanged.
+
+During the fetch, a child holds the shim open for writing, as a forked sibling would. Unlike change 1's race test, this check goes through the product path: `fetch_remote` sets GIT_SSH_COMMAND and Git runs it.
+
+Evidence, one small run with each test in its own user scope, load1 167 to 197:
+- The test passes 3 of 3 plain and 3 of 3 at CPUQuota=25%.
+- Main's form (shebang, chmod, the bare path), with the held writer kept, is RED: "fatal: cannot exec '<scratch>/fake-ssh': Text file busy". After restoring, the test passes again.
+- The wrkslotsd lib suite: 261 passed, 3 ignored, 1 failed. The failure is `validation_exclusion::tests::trusted_root_uses_configured_candidate_on_same_filesystem`, which needs a root-owned sticky parent on the same filesystem and finds none under my scratch TMPDIR. It is the same environment red as in change 1's local run; it passed in change 1's gate.
+- Clippy on wrkslotsd (all targets, warnings denied) is clean. `cargo fmt --check` wanted rustfmt's own layout for the shim write, applied as printed.
