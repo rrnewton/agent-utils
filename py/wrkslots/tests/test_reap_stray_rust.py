@@ -228,6 +228,28 @@ def test_reap_absent_stray_rust_refuses_python_serves(tmp_path: Path) -> None:
         )
 
 
+def test_reap_absent_stray_rust_unreadable_parent_refuses(tmp_path: Path) -> None:
+    # M1/M4: this edition refuses absent strays before any proof or
+    # delete, so an unreadable parent changes nothing: the row is
+    # refused by name and its admin directory survives.
+    rust_root = _fixture(tmp_path / "rust")
+    hidden = _absent_worktree(tmp_path / "rust", "locked-parent/hidden-stray")
+    locked_parent = tmp_path / "rust" / "locked-parent"
+    locked_parent.chmod(0o000)
+    try:
+        result = _rust(
+            rust_root, tmp_path / "rust" / "upstream-repo", apply=True, fmt="json"
+        )
+    finally:
+        locked_parent.chmod(0o755)
+    assert result.returncode == 1, result.stderr
+    payload = json.loads(result.stdout)
+    assert _outcomes(payload) == {"hidden-stray": "retained-absent-python-only"}
+    assert str(hidden.resolve()) in _admin_snapshot(
+        tmp_path / "rust" / "upstream-repo"
+    )
+
+
 def test_reap_stray_rust_fails_closed_on_malformed_active(tmp_path: Path) -> None:
     # #2497/S1 N2: an unreadable ACTIVE must refuse the Rust reap,
     # never silently empty the owned set and reap live checkouts.

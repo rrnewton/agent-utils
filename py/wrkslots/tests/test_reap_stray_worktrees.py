@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import ast
+import dataclasses
 import contextlib
 import io
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -477,6 +479,109 @@ def test_absent_stray_with_submodule_history_is_retained(
     assert str(gone.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
 
 
+def test_reap_absent_stray_under_unreadable_parent_is_kept(tmp_path: Path) -> None:
+    # M1: an unreadable path counts as absent no longer. The row is
+    # kept, the other stray still reaps, and the report prints.
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    locked_parent = tmp_path / "case" / "locked-parent"
+    hidden = _absent_worktree(tmp_path / "case", "locked-parent/hidden-stray")
+    locked_parent.chmod(0o000)
+    try:
+        rc, out = _run(root, apply=True, fmt="json")
+    finally:
+        locked_parent.chmod(0o755)
+    assert rc == 1
+    payload = json.loads(out)
+    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
+        str(gone): "reaped"
+    }
+    retained = {row["path"]: row for row in payload["retained"]}
+    assert retained[str(hidden)]["outcome"] == "retained-registration-kept"
+    assert "cannot be inspected" in retained[str(hidden)]["reason"]
+    assert str(hidden.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
+
+
+def test_reap_report_prints_when_a_later_repository_cannot_list(
+    tmp_path: Path,
+) -> None:
+    # M1/S4: a mid-command failure after rows were reaped still
+    # prints the report naming them, then refuses.
+    root = _fixture(tmp_path / "case")
+    gone = _absent_worktree(tmp_path / "case", "gone-stray")
+    args = argparse.Namespace(
+        project_root=str(root),
+        machine="node-a",
+        repository=[
+            str(tmp_path / "case" / "upstream-repo"),
+            str(tmp_path / "case" / "zzz-not-a-repo"),
+        ],
+        apply=True,
+        format="json",
+    )
+    (tmp_path / "case" / "zzz-not-a-repo").mkdir()
+    buffer = io.StringIO()
+    with contextlib.redirect_stdout(buffer), pytest.raises(
+        wrkslots_cli.Refusal, match="cannot list worktrees"
+    ):
+        wrkslots_cli._cmd_reap_stray_worktrees(args)
+    payload = json.loads(buffer.getvalue())
+    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
+        str(gone): "reaped"
+    }
+
+
+def test_stray_absence_proof_refuses_image_not_mounted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M2/M4: an image configured but not mounted refuses absence.
+    root = _fixture(tmp_path / "case")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    config = dataclasses.replace(
+        config,
+        worktrees_image=wrkslots_cli.worktreesimage.WorktreesImageSettings(
+            relative_path="worktrees.img", size_bytes=1 << 30
+        ),
+    )
+    monkeypatch.setattr(
+        wrkslots_cli,
+        "_configured_image_mount",
+        lambda _config, _settings: (None, "the worktrees image is not mounted at X"),
+    )
+    unproven = wrkslots_cli._stray_absence_unproven(
+        config, root / "worktrees" / "gone-slot" / "repo"
+    )
+    assert unproven is not None and "cannot be seen" in unproven
+
+
+def test_stray_absence_proof_refuses_unmounted_validate_bind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M2/M4: a bind record targeting an ancestor under
+    # worktrees/validate without a mount refuses absence.
+    root = _fixture(tmp_path / "case")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    target = root / "worktrees" / "validate" / "gone-slot"
+    record = wrkslots_cli.worktreesimage.BindRecord(
+        subvolume="gone-slot", mount_id=None, target=str(target)
+    )
+    config = dataclasses.replace(
+        config,
+        worktrees_image=wrkslots_cli.worktreesimage.WorktreesImageSettings(
+            relative_path="worktrees.img", size_bytes=1 << 30
+        ),
+    )
+    monkeypatch.setattr(
+        wrkslots_cli.worktreesimage, "load_bind_records", lambda _control: {"gone-slot": record}
+    )
+    monkeypatch.setattr(
+        wrkslots_cli, "_configured_image_mount", lambda _config, _settings: (object(), "")
+    )
+    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", lambda: [])
+    unproven = wrkslots_cli._stray_absence_unproven(config, target / "repo")
+    assert unproven is not None and "bind record" in unproven
+
+
 def test_no_repository_wide_worktree_prune_in_product_code() -> None:
     # #2497/S3 pin: no repository-wide `git worktree prune` call site
     # in either edition's wrkslots product code. Scope is wrkslots
@@ -503,9 +608,32 @@ def test_no_repository_wide_worktree_prune_in_product_code() -> None:
     # wrkslots launchers in common/bin.
     rust_pattern = '"worktree","prune"'
     for source in sorted((root / "rs" / "wrkslotsd" / "src").glob("*.rs")):
-        normalized = "".join(source.read_text(encoding="utf-8").split())
-        if rust_pattern in normalized:
+        text = source.read_text(encoding="utf-8")
+        normalized = "".join(text.split())
+        if rust_pattern in normalized or '.arg("prune")' in normalized:
             offenders.append(source.name)
+    # A shell-string call (`"git worktree prune"` as one argument)
+    # evades the adjacency pin; flag it in run-like calls only, so
+    # message text and docstrings stay legal.
+    run_like = {"run", "Popen", "call", "check_call", "check_output", "system", "_run"}
+    shell_pattern = re.compile(r"\bworktree\s+prune\b")
+    for source in sorted((root / "py" / "wrkslots").glob("*.py")):
+        tree = ast.parse(source.read_text(encoding="utf-8"), filename=str(source))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            if name not in run_like:
+                continue
+            for arg in [*node.args, *(kw.value for kw in node.keywords)]:
+                for sub in ast.walk(arg):
+                    if (
+                        isinstance(sub, ast.Constant)
+                        and isinstance(sub.value, str)
+                        and shell_pattern.search(sub.value)
+                    ):
+                        offenders.append(f"{source.name}:{node.lineno}")
     for source in sorted((root / "common" / "bin").glob("wrkslots*")):
         if not source.is_file():
             continue

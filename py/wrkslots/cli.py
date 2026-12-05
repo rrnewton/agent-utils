@@ -64468,21 +64468,28 @@ def _cmd_reclaim_orphan_state(args: argparse.Namespace) -> int:
 def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     """Why an absent stray path is not proven deleted in this mount view, or None.
 
-    A missing path proves deletion only where storage cannot be hiding
-    it. Absence is proven by ``os.lstat`` accepting only ENOENT or
-    ENOTDIR for every spelling (any other errno keeps the row); the
-    parent chain reaches a directory; nothing is mounted at or below
-    the path. Backing-store refusals name their inputs: the configured
-    worktrees image (``_configured_image_mount``) must be mounted when
-    the path sits under the worktrees root, no bind record
-    (``load_bind_records``) may target the path or an ancestor without
-    a mount, and no per-slot image record on an ancestor slot
-    directory may name storage for it. The judgement is in the
-    caller's mount view: a jailed launcher view is not the services'
-    view, so run reap where the slots' mounts are visible.
+    The proof reuses the validate routes' deletion-proof parts
+    (``_checkout_deletion_unproven``): absence is proven by
+    ``os.lstat`` accepting only ENOENT or ENOTDIR for every spelling
+    and for every ancestor (any other errno -- EACCES, EIO, a dead
+    mount -- keeps the row, and the walk never climbs past an
+    unreadable directory); nothing is mounted at or below the path;
+    a per-slot image record on any ancestor slot directory refuses;
+    and for a path under the managed worktrees root (slots and
+    validation slots alike) the configured image must be mounted --
+    in the direct layout its validate bind must be the image's --
+    no bind record may target the path or an ancestor without a
+    mount, and the slot's subvolume must be absent from the mounted
+    image (``_absent_beneath``). With no image configured, a path
+    under the project root is proven through its parent descriptor
+    on the control directory's mount (``_plain_absence_unproven``).
+    The judgement is in the caller's mount view: a jailed launcher
+    view is not the services' view, so run reap where the slots'
+    mounts are visible.
     """
 
-    for form in sorted(_path_forms(path)):
+    forms = _path_forms(path)
+    for form in sorted(forms):
         try:
             os.lstat(form)
         except (FileNotFoundError, NotADirectoryError):
@@ -64509,7 +64516,11 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     except slotimage.ImageError as exc:
         return f"the mount table cannot be read ({exc})"
     for entry in table:
-        if _path_is_within(entry.mount_point, path):
+        if any(
+            _path_is_within(mount_form, path_form)
+            for mount_form in _path_forms(entry.mount_point)
+            for path_form in forms
+        ):
             return f"a mount at {entry.mount_point} covers the absent path"
     for slot_dir in path.parents:
         image = _slot_image_at(config, slot_dir)
@@ -64521,26 +64532,78 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
             f"its per-slot image record names {image.slot_image}, which "
             "is gone; refusing rather than proving"
         )
-    if config.worktrees_image is not None and _path_is_within(path, config.worktrees):
-        image_entry, why = _configured_image_mount(config, config.worktrees_image)
-        if image_entry is None:
-            return f"its absence cannot be seen here ({why})"
-        try:
-            records = worktreesimage.load_bind_records(config.control)
-        except worktreesimage.WorktreesImageError as exc:
-            return f"the worktrees-image bind records cannot be read ({exc})"
-        mounted = {Path(os.path.abspath(entry.mount_point)) for entry in table}
-        for key, bind_record in sorted(records.items()):
-            if bind_record.target is None:
-                continue
-            target = Path(os.path.abspath(bind_record.target))
-            if _path_is_within(path, target) and target not in mounted:
-                return (
-                    f"the worktrees-image bind record {key} (subvolume "
-                    f"{bind_record.subvolume}) still targets {target}, which "
-                    "is not mounted here"
+    settings = config.worktrees_image
+    if settings is None:
+        if _path_is_within(path, config.root):
+            return _plain_absence_unproven(config, path.parent, path.parent, path.name)
+        return None
+    try:
+        records = worktreesimage.load_bind_records(config.control)
+    except (worktreesimage.WorktreesImageError, ValueError) as exc:
+        return f"the worktrees-image bind records cannot be read ({exc})"
+    mounted_forms = {
+        form for entry in table for form in _path_forms(entry.mount_point)
+    }
+    for key, bind_record in sorted(records.items()):
+        if bind_record.target is None:
+            continue
+        target = Path(os.path.abspath(bind_record.target))
+        target_forms = _path_forms(target)
+        if any(
+            _path_is_within(path_form, target_form)
+            for path_form in forms
+            for target_form in target_forms
+        ) and not (target_forms & mounted_forms):
+            return (
+                f"the worktrees-image bind record {key} (subvolume "
+                f"{bind_record.subvolume}) still targets {target}, which "
+                "is not mounted here"
+            )
+    managed = _managed_worktrees_root(config)
+    if not _path_is_within(path, managed):
+        return None
+    image_entry, why = _configured_image_mount(config, settings)
+    if image_entry is None:
+        return f"its absence cannot be seen here ({why})"
+    relative = Path(os.path.relpath(path, managed))
+    parts = relative.parts
+    if len(parts) >= 2 and parts[0] in {"slots", "validate"}:
+        slot_name, slot_dir = parts[1], managed / parts[0] / parts[1]
+    elif parts and parts[0] not in {"slots", "validate"}:
+        slot_name, slot_dir = parts[0], managed / parts[0]
+    else:
+        return f"{path} is a managed worktrees directory itself"
+    if settings.direct:
+        layer = image_entry
+        if parts[0] == "validate":
+            external = _validate_slots_directory(config)
+            if external != worktreesimage.validate_image_dir(config.worktrees):
+                bound, stacked = _topmost_mount_at(table, external)
+                if bound is None:
+                    if stacked.startswith("nothing is mounted"):
+                        return f"the image's validate directory is not bound at {external}"
+                    return stacked
+                wanted_root = posixpath.join(
+                    image_entry.root, worktreesimage.VALIDATE_SUBDIR
                 )
-    return None
+                if (
+                    bound.device != image_entry.device
+                    or posixpath.normpath(bound.root) != wanted_root
+                ):
+                    return (
+                        f"the mount at {external} is not a bind of the "
+                        f"image's validate directory (device {bound.device}, "
+                        f"root {bound.root}; expected {image_entry.device}, "
+                        f"{wanted_root})"
+                    )
+                hidden = _mount_visible_at(bound, external)
+                if hidden is not None:
+                    return hidden
+                layer = bound
+        return _absent_beneath(slot_dir.parent, [slot_name], layer)
+    return _absent_beneath(
+        worktreesimage.image_mount_dir(config.control), [slot_name], image_entry
+    )
 
 
 def _stray_admin_matches(
@@ -64732,7 +64795,10 @@ def _retire_absent_stray_registration(
         if unproven is not None:
             return False, kept, f"registration kept: {unproven}"
         rows = _retire_exact_registrations(
-            vcs, [repository], list(dict.fromkeys((path, registered)))
+            vcs,
+            [repository],
+            [path],
+            recheck=lambda: _stray_absence_unproven(config, path),
         )
         still_listed = [
             listed_path
@@ -64751,7 +64817,7 @@ def _retire_absent_stray_registration(
                 "read back still registered"
             )
         return True, "reaped", "exactly this registration retired; read back unlisted"
-    except (Refusal, OSError) as exc:
+    except (Refusal, OSError, ValueError) as exc:
         return False, kept, f"registration kept: {exc}"
 
 
@@ -64759,11 +64825,14 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
     """Report (or with --apply, reap) stray Git worktree registrations (#775).
 
     A registration is stray when it belongs to no slot checkout, no
-    slot directory, and no live process. Reaping preserves a rescue
-    ref first and refuses live or unpushed work. An absent stray's
-    registration is retired exactly (only its own admin directory,
-    proven by its gitdir, read back after); no repository-wide prune
-    runs. Dry-run by default.
+    slot directory (fenced siblings included), and no live process.
+    Reaping preserves a rescue ref first and refuses live or
+    unpushed work. An absent stray's registration is retired exactly
+    (only its own admin directory, proven by its gitdir, read back
+    after); a locked stray is never unlocked. No repository-wide
+    prune runs. ``--apply`` refuses while a mutation journal is
+    outstanding. A per-row failure keeps that row and the report is
+    printed on every exit. Dry-run by default.
     """
 
     config = _load_config(args.project_root, args.machine)
@@ -64849,12 +64918,204 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
     reaped: list[dict[str, object]] = []
     retained: list[dict[str, object]] = []
     planned: list[dict[str, object]] = []
+
+    def process_entry(repository: Path, entry: dict[str, object]) -> None:
+        raw_path = entry.get("worktree")
+        if not isinstance(raw_path, str) or entry.get("bare"):
+            return
+        path = Path(raw_path).absolute()
+        if path == repository.absolute() or path in owned:
+            return
+        if any(
+            _path_is_within(path, owned_path) or _path_is_within(owned_path, path)
+            for owned_path in owned
+        ):
+            return
+        head = str(entry.get("HEAD", ""))
+        row: dict[str, object] = {
+            "repository": str(repository),
+            "path": str(path),
+            "head": head,
+            "branch": str(entry.get("branch", "")),
+        }
+        try:
+            live = _stray_live_uses(path)
+            if live:
+                retained.append({**row, "outcome": "retained-live", "reason": live[0]})
+                return
+            contained = False
+            if re.fullmatch(r"[0-9a-f]{40}", head):
+                probe = vcs._run(
+                    repository, ["branch", "-r", "--contains", head], check=False
+                )
+                contained = probe.returncode == 0 and bool(probe.stdout.strip())
+            if not contained and not entry.get("prunable"):
+                retained.append(
+                    {
+                        **row,
+                        "outcome": "retained-unpushed",
+                        "reason": "HEAD is not contained in any remote branch",
+                    }
+                )
+                return
+            if not args.apply:
+                planned.append(
+                    {
+                        **row,
+                        "outcome": "would-reap",
+                        "reason": "no slot, live process, or unpushed work owns it",
+                    }
+                )
+                return
+            # Recheck immediately before the destructive step.
+            if _stray_live_uses(path):
+                retained.append(
+                    {
+                        **row,
+                        "outcome": "retained-live",
+                        "reason": "a live process began using it",
+                    }
+                )
+                return
+            rescue_ref = ""
+            if re.fullmatch(r"[0-9a-f]{40}", head):
+                label = re.sub(r"[^A-Za-z0-9_.-]+", "-", path.name).strip("-") or "worktree"
+                rescue_ref = f"refs/rescue/wrkslots/stray-{label}-{head[:12]}"
+                made = vcs._run(
+                    repository, ["update-ref", rescue_ref, head], check=False
+                )
+                if made.returncode != 0:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-rescue-failed",
+                            "reason": made.stderr.strip(),
+                        }
+                    )
+                    return
+                verified = vcs._run(
+                    repository, ["rev-parse", "--verify", rescue_ref], check=False
+                )
+                if verified.stdout.strip() != head:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-rescue-failed",
+                            "reason": "rescue ref did not read back",
+                        }
+                    )
+                    return
+            try:
+                path_metadata = os.lstat(path)
+                path_present = True
+            except (FileNotFoundError, NotADirectoryError):
+                path_metadata = None
+                path_present = False
+            except OSError as exc:
+                retained.append(
+                    {
+                        **row,
+                        "outcome": "retained-registration-kept",
+                        "reason": f"registration kept: path {path} cannot be inspected ({exc})",
+                    }
+                )
+                return
+            if path_present and stat.S_ISDIR(path_metadata.st_mode):
+                try:
+                    lock_state = vcs.worktree_lock_state(repository, path)
+                except (Refusal, OSError) as exc:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-registration-kept",
+                            "reason": f"registration kept: its lock state could not be read ({exc})",
+                        }
+                    )
+                    return
+                if lock_state is not None and lock_state[0]:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-locked",
+                            "reason": (
+                                f"{path} is locked in {repository} "
+                                f"({lock_state[1] or 'no reason given'}); "
+                                "a stray's lock is never dropped"
+                            ),
+                        }
+                    )
+                    return
+                removed = vcs._run(
+                    repository, ["worktree", "remove", "--force", str(path)], check=False
+                )
+                if removed.returncode != 0:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-remove-failed",
+                            "reason": removed.stderr.strip(),
+                        }
+                    )
+                    return
+                try:
+                    still_listed = any(
+                        _path_forms(listed_path) & _path_forms(path)
+                        for listed_path in vcs.listed_worktrees(repository)
+                    )
+                except (Refusal, OSError) as exc:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-registration-kept",
+                            "reason": f"registration kept: the removal could not be read back ({exc})",
+                        }
+                    )
+                    return
+                if still_listed:
+                    retained.append(
+                        {
+                            **row,
+                            "outcome": "retained-registration-kept",
+                            "reason": "registration kept: Git still lists the path after the removal; read back still registered",
+                        }
+                    )
+                    return
+            elif path_present:
+                retained.append(
+                    {
+                        **row,
+                        "outcome": "retained-registration-kept",
+                        "reason": f"registration kept: path {path} is present but is not a directory",
+                    }
+                )
+                return
+            else:
+                retired, outcome, reason = _retire_absent_stray_registration(
+                    config, vcs, repository, path
+                )
+                if not retired:
+                    retained.append({**row, "outcome": outcome, "reason": reason})
+                    return
+            reaped.append({**row, "outcome": "reaped", "rescue_ref": rescue_ref})
+        except (Refusal, OSError, ValueError) as exc:
+            retained.append(
+                {
+                    **row,
+                    "outcome": "retained-registration-kept",
+                    "reason": f"registration kept: {exc}",
+                }
+            )
+
+    fatal: Refusal | None = None
     for repository in sorted(repositories, key=str):
         listed = vcs._run(
             repository, ["worktree", "list", "--porcelain", "-z"], check=False
         )
         if listed.returncode != 0:
-            raise Refusal(f"cannot list worktrees of {repository}: {listed.stderr.strip()}")
+            fatal = Refusal(
+                f"cannot list worktrees of {repository}: {listed.stderr.strip()}"
+            )
+            break
         entries: list[dict[str, object]] = []
         current: dict[str, object] = {}
         for field in listed.stdout.split("\0"):
@@ -64868,96 +65129,7 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
         if current:
             entries.append(current)
         for entry in sorted(entries, key=lambda item: str(item.get("worktree", ""))):
-            raw_path = entry.get("worktree")
-            if not isinstance(raw_path, str) or entry.get("bare"):
-                continue
-            path = Path(raw_path).absolute()
-            if path == repository.absolute() or path in owned:
-                continue
-            if any(_path_is_within(path, owned_path) or _path_is_within(owned_path, path) for owned_path in owned):
-                continue
-            head = str(entry.get("HEAD", ""))
-            row: dict[str, object] = {
-                "repository": str(repository),
-                "path": str(path),
-                "head": head,
-                "branch": str(entry.get("branch", "")),
-            }
-            live = _stray_live_uses(path)
-            if live:
-                retained.append({**row, "outcome": "retained-live", "reason": live[0]})
-                continue
-            contained = False
-            if re.fullmatch(r"[0-9a-f]{40}", head):
-                probe = vcs._run(
-                    repository, ["branch", "-r", "--contains", head], check=False
-                )
-                contained = probe.returncode == 0 and bool(probe.stdout.strip())
-            if not contained and not entry.get("prunable"):
-                retained.append(
-                    {**row, "outcome": "retained-unpushed", "reason": "HEAD is not contained in any remote branch"}
-                )
-                continue
-            if not args.apply:
-                planned.append({**row, "outcome": "would-reap", "reason": "no slot, live process, or unpushed work owns it"})
-                continue
-            # Recheck immediately before the destructive step.
-            if _stray_live_uses(path):
-                retained.append({**row, "outcome": "retained-live", "reason": "a live process began using it"})
-                continue
-            rescue_ref = ""
-            if re.fullmatch(r"[0-9a-f]{40}", head):
-                label = re.sub(r"[^A-Za-z0-9_.-]+", "-", path.name).strip("-") or "worktree"
-                rescue_ref = f"refs/rescue/wrkslots/stray-{label}-{head[:12]}"
-                made = vcs._run(
-                    repository, ["update-ref", rescue_ref, head], check=False
-                )
-                if made.returncode != 0:
-                    retained.append({**row, "outcome": "retained-rescue-failed", "reason": made.stderr.strip()})
-                    continue
-                verified = vcs._run(
-                    repository, ["rev-parse", "--verify", rescue_ref], check=False
-                )
-                if verified.stdout.strip() != head:
-                    retained.append({**row, "outcome": "retained-rescue-failed", "reason": "rescue ref did not read back"})
-                    continue
-            if path.exists():
-                try:
-                    lock_state = vcs.worktree_lock_state(repository, path)
-                except (Refusal, OSError) as exc:
-                    retained.append({**row, "outcome": "retained-registration-kept", "reason": f"registration kept: its lock state could not be read ({exc})"})
-                    continue
-                if lock_state is not None and lock_state[0]:
-                    retained.append({**row, "outcome": "retained-locked", "reason": f"{path} is locked in {repository} ({lock_state[1] or 'no reason given'}); a stray's lock is never dropped"})
-                    continue
-                removed = vcs._run(
-                    repository, ["worktree", "remove", "--force", str(path)], check=False
-                )
-                if removed.returncode != 0:
-                    retained.append({**row, "outcome": "retained-remove-failed", "reason": removed.stderr.strip()})
-                    continue
-                try:
-                    still_listed = any(
-                        _path_forms(listed_path) & _path_forms(path)
-                        for listed_path in vcs.listed_worktrees(repository)
-                    )
-                except (Refusal, OSError) as exc:
-                    retained.append({**row, "outcome": "retained-registration-kept", "reason": f"registration kept: the removal could not be read back ({exc})"})
-                    continue
-                if still_listed:
-                    retained.append({**row, "outcome": "retained-registration-kept", "reason": "registration kept: Git still lists the path after the removal; read back still registered"})
-                    continue
-            elif os.path.lexists(path):
-                retained.append({**row, "outcome": "retained-registration-kept", "reason": f"registration kept: path {path} is present but is not a directory"})
-                continue
-            else:
-                retired, outcome, reason = _retire_absent_stray_registration(
-                    config, vcs, repository, path
-                )
-                if not retired:
-                    retained.append({**row, "outcome": outcome, "reason": reason})
-                    continue
-            reaped.append({**row, "outcome": "reaped", "rescue_ref": rescue_ref})
+            process_entry(repository, entry)
     rows = planned if not args.apply else reaped
     payload = {
         "schema": 1,
@@ -64989,6 +65161,8 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
                 f"slot={item['slot']} repository={item['repository']} "
                 f"reason={item['reason']}"
             )
+    if fatal is not None:
+        raise fatal
     return 1 if args.apply and retained else 0
 
 
@@ -79551,7 +79725,11 @@ def _path_forms(path: Path) -> set[str]:
 
 
 def _retire_exact_registrations(
-    vcs: _GitVcs, repositories: Sequence[Path], checkouts: Sequence[Path]
+    vcs: _GitVcs,
+    repositories: Sequence[Path],
+    checkouts: Sequence[Path],
+    *,
+    recheck: Callable[[], str | None] | None = None,
 ) -> list[tuple[Path, Path, str]]:
     """Retire exactly the registrations of ``checkouts`` in each repository (#2392 F2).
 
@@ -79597,7 +79775,7 @@ def _retire_exact_registrations(
             admin_root_fd = _open_dir_on_mount(common_fd, "worktrees", base, common / "worktrees")
             try:
                 _finish_retired_leftovers(common_fd, admin_root_fd, base, common, repository)
-                rows.extend(_retire_exact_in(common_fd, admin_root_fd, base, common, repository, targets))
+                rows.extend(_retire_exact_in(common_fd, admin_root_fd, base, common, repository, targets, recheck))
             finally:
                 os.close(admin_root_fd)
         except (Refusal, OSError) as exc:
@@ -79617,6 +79795,7 @@ def _retire_exact_in(
     common: Path,
     repository: Path,
     targets: set[str],
+    recheck: Callable[[], str | None] | None = None,
 ) -> list[tuple[Path, Path, str]]:
     """Retire, in one ``<common>/worktrees``, each admin directory naming a target.
 
@@ -79649,7 +79828,7 @@ def _retire_exact_in(
                 continue  # another path: never touched
             try:
                 rows.append((repository, registered, _retire_one(
-                    common_fd, admin_root_fd, admin_fd, name, base, common, registered, targets
+                    common_fd, admin_root_fd, admin_fd, name, base, common, registered, targets, recheck
                 )))
             except (Refusal, OSError) as exc:
                 rows.append((repository, registered, f"kept: {exc}"))
@@ -79675,6 +79854,7 @@ def _retire_one(
     common: Path,
     registered: Path,
     targets: set[str],
+    recheck: Callable[[], str | None] | None = None,
 ) -> str:
     """Move one inspected admin directory out and delete it; the row's outcome."""
 

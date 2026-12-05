@@ -1326,9 +1326,12 @@ stray's registration the same exact way: only the administrative directory whose
 the missing path, after the absence, lock and submodule proofs, read back afterwards. A locked
 stray is never unlocked by reap -- wrkslots' own image lock is dropped only behind a slot
 record's deletion proof, which a stray has none of -- and is reported `retained-locked`; any
-other kept entry is reported `retained-registration-kept` with the reason. Reap judges absence
-in the caller's mount view, so run it where the slots' mounts are visible, and it refuses
-`--apply` while a mutation journal is outstanding.
+other kept entry is reported `retained-registration-kept` with the reason; a registration
+already gone when rechecked is reported `reaped`. Absent-stray retirement runs in the Python
+edition: the other edition refuses absent strays by name (`retained-absent-python-only`), and
+the soak wrapper routes `--apply` to Python. Reap judges absence in the caller's mount view,
+so run it where the slots' mounts are visible, and it refuses `--apply` while a mutation
+journal is outstanding.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 
