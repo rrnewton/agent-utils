@@ -5089,6 +5089,11 @@ def _binding_posts(driver: Driver) -> dict[str, str]:
             // thread is its own id until the first reply forms the record.
             const threadId = (root.thread && root.thread.id) || root.id;
             for (let i = 0; i < replies; i += 1) await post(`reply ${i} here`, threadId);
+            // Read the thread once, as a reader opening it would: the server's cache
+            // forms its thread record from the replies it observes on that read, and
+            // only then lists the thread.
+            await fetch(`/api/v1/channels/${channel}/timeline?view=thread&thread_id=${encodeURIComponent(threadId)}&limit=50`,
+              { headers: { authorization: `Bearer ${token}` } });
             return threadId;
           };
           return {
