@@ -5176,7 +5176,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
         "const olderMarker = document.querySelector(`#side-cards > li[data-id='${t.older}'] .side-card-binding`); "
         "return served[t.older] === 'superseded' && !!m && m.getAttribute('data-binding-state') === 'pinned' "
         "&& !!olderMarker && olderMarker.getAttribute('data-binding-state') === 'superseded'; }",
-        timeout=30_000,
+        timeout=120_000,
     )
     # Measure the side cards while they are on screen: opening a thread replaces the
     # list with its pane, after which the cards' rects read zero. The expectations
