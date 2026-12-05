@@ -708,6 +708,146 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     assert_eq!(pins[0].thread_id, "t-new", "pins are not newest first");
 }
 
+#[tokio::test]
+async fn a_second_round_of_pins_supersedes_across_reads() {
+    // Two rounds of pins against one server and cache (the evidence scenes post a
+    // second set into a channel the first set already pinned): the second round's
+    // older pin is listed and struck by its newer pin, and the first round's newer
+    // pin is struck by the second round's.
+    let d = deployment(two_pins(), "binding-two-rounds").await;
+    let first = timeline(&d.state, "view=threads&limit=50").await;
+    assert_eq!(
+        summary_of(&first, &ts(100, 0))["binding"]["state"],
+        json!("superseded")
+    );
+    d.fake.with(|state| {
+        let mut older = profiled(&ts(400, 0), OWNER, "Owner", "!@fake-agent third pin");
+        thread(state, TEAM, &mut older, &[(ts(410, 0), "on it".into())]);
+        let mut newer = profiled(&ts(500, 0), OWNER, "Owner", "!@fake-agent fourth pin");
+        thread(state, TEAM, &mut newer, &[(ts(510, 0), "on it".into())]);
+        let history = state.history.get_mut(TEAM).expect("history");
+        history.insert(0, newer);
+        history.insert(1, older);
+    });
+    // The threads read may answer cache-first; read until the refresh lands.
+    let mut body = timeline(&d.state, "view=threads&limit=50").await;
+    for _ in 0..20 {
+        if body["threads"]
+            .as_array()
+            .is_some_and(|threads| threads.iter().any(|s| s["id"] == json!(ts(400, 0))))
+        {
+            break;
+        }
+        settled(&d.state).await;
+        body = timeline(&d.state, "view=threads&limit=50").await;
+    }
+    assert_eq!(
+        summary_of(&body, &ts(400, 0))["binding"]["state"],
+        json!("superseded"),
+        "the second round's older pin is not struck: {body}"
+    );
+    assert_eq!(
+        summary_of(&body, &ts(500, 0))["binding"]["state"],
+        json!("pinned")
+    );
+    assert_eq!(
+        summary_of(&body, &ts(300, 0))["binding"]["state"],
+        json!("superseded"),
+        "the first round's newer pin was not struck by the second round"
+    );
+}
+
+#[tokio::test]
+async fn discord_two_rounds_of_pins_supersede_across_reads() {
+    // The evidence scenes' shape against the Discord fake: round one pins, a threads
+    // read, round two pins again through the real post route, then threads reads
+    // until the refresh lands. The second round's older pin must be listed and struck.
+    use std::sync::Arc;
+    use vibe_talk::testing::{self, ManualClock, TempDir, WRITE_CHANNEL};
+
+    let dir = TempDir::new("binding-discord-two-rounds");
+    let (state, _fake, _voice) = testing::state_from_toml(&testing::config_toml());
+    let clock = ManualClock::at(BASE_SECS * 1000 + 3_600_000);
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    let channel = WRITE_CHANNEL;
+
+    let post = |text: &str, thread_id: Option<String>| {
+        let state = state.clone();
+        let text = text.to_owned();
+        async move {
+            let (status, body) = call(
+                &state,
+                "POST",
+                &format!("/api/v1/channels/{channel}/reply"),
+                Some(json!({"text": text, "thread_id": thread_id})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["posted"]["id"].as_str().expect("posted id").to_owned()
+        }
+    };
+    let pin_round = |older_text: &str, newer_text: &str| {
+        let post = &post;
+        let older_text = older_text.to_owned();
+        let newer_text = newer_text.to_owned();
+        async move {
+            let older = post(&older_text, None).await;
+            post("on it", Some(older.clone())).await;
+            let newer = post(&newer_text, None).await;
+            post("on it", Some(newer.clone())).await;
+            (older, newer)
+        }
+    };
+    let threads = |state: &AppState| {
+        let state = state.clone();
+        async move {
+            let (status, body) = call(
+                &state,
+                "GET",
+                &format!("/api/v1/channels/{channel}/timeline?view=threads&limit=50"),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+
+    let (older1, newer1) = pin_round("!@fake-agent first pin", "!@fake-agent second pin").await;
+    let first = threads(&state).await;
+    assert_eq!(
+        summary_of(&first, &older1)["binding"]["state"],
+        json!("superseded"),
+        "{first}"
+    );
+    let (older2, newer2) = pin_round("!@fake-agent third pin", "!@fake-agent fourth pin").await;
+    let mut body = threads(&state).await;
+    for _ in 0..20 {
+        if body["threads"]
+            .as_array()
+            .is_some_and(|threads| threads.iter().any(|s| s["id"] == json!(older2)))
+        {
+            break;
+        }
+        settled(&state).await;
+        body = threads(&state).await;
+    }
+    assert_eq!(
+        summary_of(&body, &older2)["binding"]["state"],
+        json!("superseded"),
+        "the second round's older pin is not struck: {body}"
+    );
+    assert_eq!(
+        summary_of(&body, &newer2)["binding"]["state"],
+        json!("pinned")
+    );
+    assert_eq!(
+        summary_of(&body, &newer1)["binding"]["state"],
+        json!("superseded"),
+        "the first round's newer pin was not struck by the second round"
+    );
+}
+
 #[test]
 fn bang_names_follow_the_registry_rule() {
     use vibe_talk::threads::bang_agent_of;
