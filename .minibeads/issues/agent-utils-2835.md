@@ -1,0 +1,63 @@
+---
+title: 'wrkslots-writer-holds: warm the event cache before the locks and move fleet mount probing out of write-handoff and release'
+status: open
+priority: 1
+issue_type: bug
+labels:
+- wrkslots
+- lock-scope
+created_at: 2026-12-05T17:35:00+00:00
+updated_at: 2026-12-05T17:35:00+00:00
+---
+
+# Description
+
+[rhino-preview] `write-handoff` and `release` still have the pre-#1276 adopt shape. Each command is a fresh process with an empty event memo. Inside the exclusive global and machine locks, each one runs the whole-fleet validation: `_cmd_write_handoff` calls `_validate_global_state(config, require_repository=False)` under `_mutation_locks`, and `_cmd_release` calls `_validate_global_state(config)` the same way. On a cold memo that validation reads, parses, and chain-verifies every event file of every machine while holding the locks.
+
+#1276 measured this shape on a disposable copy of a measured registry with 79,044 event files and 193 active rows: adopt held the exclusive lock for 16.6-28.8 s and read 79,051 event files under it. Converted, adopt held 1.2-3.5 s and read 2. #1276 lists `_cmd_release` and `_cmd_write_handoff` as not converted.
+
+On 2026-12-05 about 200 lanes ran `write-handoff` at once on a shared host. The serialized writer holds starved a `create`, which was refused after its full 900 s writer wait with nothing created. Each handoff pays the full cold parse under the lock, so the queue drains at one full parse per writer.
+
+The same locked sections also probe dead FUSE mounts fleet-wide. `_discover_dead_mounts` starts one bounded child process per `fuse*` mount point inside any slot root or recorded checkout. A wedged mount costs its full 5 s probe bound inside the hold, although only the acted slot's mounts can refuse the command. Other slots' findings are warnings.
+
+Related work, separate from this issue: #2833 makes reader admission writer-fair. This issue shortens the writer holds themselves. The two compose: shorter holds drain faster under fair admission, and the warming pass below takes no lock, so admission changes cannot delay it.
+
+# Design
+
+Two changes land together, for `write-handoff` and `release` only. No persisted field, file, or schema changes. The locked validation still decides every outcome, byte for byte as today.
+
+**P1: lock-free warming.** Before `_mutation_locks`, each command runs the same fleet validation once through `_validate_global_state_once`, with the same `require_repository` flag as its locked call (`False` for write-handoff, `True` for release), because the replay memo key includes that flag. Failures are swallowed: the locked validation repeats the work and reports the failure. The plain `_validate_global_state` is never used for warming, because on an active/archive overlap it takes a shared registry lock for up to 60 s. The `_once` form takes no lock at all, so warming completes while another writer holds the exclusive locks.
+
+The event memo already makes this safe. A memo entry is trusted only when the file identity (device, inode, size, mtime, ctime), sequence, and previous digest all match, and only for files stable for 2 s before they were observed. Event files are append-only, and every atomic replace brings a new inode. Readers have relied on the same warming pattern since #1172. After warming, the locked validation stats settled files instead of parsing them. Files appended by this command itself still parse under the lock, as they must.
+
+Warming moves parse cost from serial to parallel: every queued writer now parses at once, where the exclusive lock used to throttle parsing to one process at a time. The mutation memo has no byte cap, so each warmed process keeps its parsed history. Landing therefore requires the memory measurement in the acceptance criteria. If the measured product of one warmed process's peak resident size times the expected herd size could exceed the host memory floor, this change also adds a bounded, event-based wait before warming (a flock permit set, so waiters wake on release), with a named outcome: on expiry the warming is skipped with a printed note and the command proceeds cold, exactly as today. A command is never refused for memory.
+
+**P2: fleet mount probing leaves the lock.** Dead-mount discovery gains a probe scope. Fleet discovery runs lock-free, on the states the warming validation returned, and only records findings. Under the locks, only mount points inside or holding the acted slot are probed, because those are the only points that can refuse. The locked findings loop is unchanged: it re-judges ownership from the locked states, refuses the acted slot's dead entry, and prints one warning per other entry. The default scope stays fleet-wide, so every other caller keeps today's behaviour.
+
+One freshness rule: acted-scope probing re-probes acted-scope points even when the lock-free pass already recorded them. A mount that answers live under the lock is removed from the findings before the loop. A mount can recover while this command queues, and refusing on the stale lock-free finding would be a false refusal. The cost is at most one bounded probe per acted-scope point. A mount in another slot that dies after the lock-free pass may miss its warning in this command; other slots' findings are point-in-time warnings today as well.
+
+What stays under the lock in this change, deliberately: release's fleet storage scan (`_assert_command_registry_storage`), write-handoff's foreign-checkout and target-storage Git probes, the local chain walks, and the fsyncs. This issue removes the fleet parse and the fleet probing, not every locked cost.
+
+# Acceptance Criteria
+
+- Counted, never timed: during `write-handoff` and `release` on a settled registry, zero pre-existing settled event files are parsed while the exclusive lock is held. Files the command itself appends may parse. The pre-lock warming parses cover every settled file. These tests fail on the parent, where every settled parse happens under the lock (`py/wrkslots/tests/test_writer_lock_scope.py`).
+- The warming pass completes while another writer holds the exclusive global and machine locks, proven by the parse counter reaching the settled count before the test releases its locks. The test fails on the parent, where the command queues on the lock before parsing anything.
+- Dead-mount probes under the lock cover only acted-scope points for both commands. Another slot's dead entry is probed before the lock, warned about once, and does not refuse. A wedged mount in another slot never starts a probe under the lock. These tests fail on the parent, where fleet probing runs under the lock.
+- The acted slot's dead entry still refuses both commands, writing nothing. An acted-scope mount that recovers between the lock-free pass and the locked probe does not refuse.
+- A corrupt registry still refuses from the locked validation after the swallowed warming failure, with the same refusal and nothing written. A writer that commits during warming is seen by the locked validation: a hold committed by the warming hook makes `release` refuse the held slot.
+- The warming uses the locked call's `require_repository` flag: with another slot's repository path missing, `write-handoff` succeeds with zero settled parses under the lock, and `release` refuses.
+- Memory measurement before landing, on a disposable registry copy or a synthetic registry at the named event count, never on a real registry: record the event count, one warmed process's peak resident size, the cold baseline, the herd size (200 by default), and the product against the named memory floor. Ship the bounded warming wait only if the product plus reserve could exceed the floor.
+- No new persisted field, file shape, or event payload change: an older pinned reader sees exactly the files it sees today.
+- The existing dead-mount, event-memo, heartbeat and transfer lock-scope, prevalidated-mutation, lifecycle handoff and release, and Rust differential suites pass. Every new test file is classified in `validation/components.json`.
+
+# Notes
+
+Follow-up issues this change deliberately does not cover:
+
+- The nine other writers with the same validate-under-lock shape (register, import-existing, supersede-handoff, recover-unbound-owner, capture-drafts, hold, unhold, adopt-checkout, finish) get the same warming call in one follow-up. The helper makes each conversion small; they are low-frequency coordinator operations, not the measured herd.
+- The Rust edition has the same lock-then-validate shape in its handoff and release writers, and its chain loader has no identity-keyed cache. Mirroring P1 there needs a chain cache first. The Rust dead-mount report also runs its census under the locks. Both belong to a Rust follow-up.
+- Release's fleet storage scan under the lock (the reading's P2b): its warnings print after owner authorisation today, so moving it needs the capture-and-replay handling heartbeat already has.
+- The adopt commit and the heartbeat and transfer-owner locked fallbacks still probe mounts fleet-wide under the lock. Their lock-free rounds already discover fleet findings, so the acted-scope split applies there too, in the same follow-up family.
+- Extending the prevalidated tolerate classifier to other slots' handoff events, and converting write-handoff and release to fully prevalidated mutations, stay separate follow-ups. Under a handoff herd the converted shape without the classifier change takes the locks more often, not less.
+
+The memo's files cache clears at 131,072 entries. If a registry's event count exceeds that, warming is partly wasted; the measurement records the count against the limit.
