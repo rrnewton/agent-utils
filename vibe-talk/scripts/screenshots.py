@@ -5194,6 +5194,9 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
           const struck = (id) => { const m = marker(id); return m ? getComputedStyle(m).textDecorationLine.includes('line-through') : served[id] === 'superseded'; };
           const olderMarker = marker(t.older);
           const olderDecoration = olderMarker ? getComputedStyle(olderMarker).textDecorationLine : null;
+          const token2 = localStorage.getItem('vibe-talk.token');
+          const fresh = await (await fetch(`/api/v1/channels/${new URLSearchParams(location.search).get('c')}/timeline?view=threads&limit=50`, { headers: { authorization: `Bearer ${token2}` } })).json().catch(() => null);
+          const freshOlder = fresh && fresh.threads ? (fresh.threads.find((x) => x.id === t.older) || {}).binding : null;
           const newer = card(t.newer);
           const m = marker(t.newer);
           const range = document.createRange();
@@ -5215,7 +5218,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
             dist: chip.left - text.right, textWidth: text.width,
             overlapAge: overlap(box, age), topDelta: Math.abs(box.top - age.top),
             boxHeight: box.height, factsHeight: facts.getBoundingClientRect().height,
-            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null, olderDecoration, olderPresent: !!olderMarker,
+            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null, olderDecoration, olderPresent: !!olderMarker, freshOlder: freshOlder ? freshOlder.state : null,
           };
         }"""
     )
