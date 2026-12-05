@@ -5096,14 +5096,20 @@ def _binding_posts(driver: Driver) -> dict[str, str]:
             plain: await thread('an ordinary thread', 1),
             reserved: await thread('!@archive reserved name', 1),
             long: await thread('!@a-very-long-agent-name-012345678 long pin', 1),
-            newer: await thread('!@fake-agent second pin', 123),
+            newer: await thread('!@fake-agent second pin', 1234),
           };
         }"""
     )
     return {str(key): str(value) for key, value in cast(dict[str, object], posted).items()}
 
 
-def _act_thread_card_binding(driver: Driver) -> None:
+def _act_thread_card_binding_list(driver: Driver) -> None:
+    """`#2812`: the thread list itself — pinned, superseded, unbound, long-name and
+    reserved cards in one frame, before any thread is opened."""
+    _act_thread_card_binding(driver, open_thread=False)
+
+
+def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
     """`#2812`: bound cards in the thread list — pinned, superseded, none — with Discuss open,
     the newer thread opened under its header card. Roots are posted in-scene through the real
     post route on this Discuss (cache-on) run; nothing is seeded."""
@@ -5186,6 +5192,9 @@ def _act_thread_card_binding(driver: Driver) -> None:
     if bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
         page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
+    if not open_thread:
+        driver.settle(400)
+        return
     page.click(f"#side-cards > li[data-id='{threads['newer']}'] .side-card-open")
     # Discuss opens over the opened thread (its helper reloads the page, which would
     # put the thread away again): press its button and wait for the panel's scope.
@@ -5202,6 +5211,13 @@ def _act_thread_card_binding(driver: Driver) -> None:
         timeout=15_000,
     )
     driver.settle(400)
+
+
+def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
+    """`#2812`: the header card with Discuss open and the keyboard open over its composer."""
+    _act_thread_card_binding(driver)
+    shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard", focus="#discuss-followup")
+    driver.settle(300)
 
 
 def _act_thread_card_binding_keyboard(driver: Driver) -> None:
@@ -10611,6 +10627,42 @@ SCENES: tuple[Scene, ...] = (
         ),
     ),
     Scene(
+        name="154-thread-card-binding-list",
+        what="bound thread cards in the list: pinned muted, superseded struck, unbound bare, long name truncated, reserved bare",
+        act=_act_thread_card_binding_list,
+        profiles=MATRIX_PROFILES,
+        expect=(
+            (
+                "the older pin is struck, the newer pinned, the plain and reserved cards bare",
+                "(() => { const s = window.__bindingSide; return !!s && s.older === 'superseded' && s.olderStruck "
+                "&& s.newer === 'pinned' && !s.newerStruck && s.plain && s.reserved; })()",
+            ),
+            (
+                "pinned is muted and its words are really drawn",
+                "(() => { const s = window.__bindingSide; return !!s && s.muted && s.words === '@fake-agent' && s.textWidth > 0; })()",
+            ),
+            (
+                "pinned words end within the gap of the chip",
+                "(() => { const s = window.__bindingSide; return !!s && s.dist >= 0 && s.dist <= s.gap + 1; })()",
+            ),
+            (
+                "the pinned marker overlaps neither age nor title and adds no line",
+                "(() => { const s = window.__bindingSide; return !!s && !s.overlapAge && s.topDelta <= 1 && s.boxHeight <= s.factsHeight + 1; })()",
+            ),
+            (
+                "the long name middle-truncates inside its budget",
+                "(() => { const s = window.__bindingSide; return !!s && !!s.longText && s.longText.length <= 24 "
+                "&& s.longText.includes('…') && s.longText.endsWith('012345678'); })()",
+            ),
+            (
+                "every card's bottom line stays one line, counts whole",
+                "(() => [...document.querySelectorAll('#side-cards > li[data-card]')].every((card) => { "
+                "const facts = card.querySelector('.side-card-facts'); const chip = card.querySelector('.side-card-open'); "
+                "return !!facts && !!chip && facts.getBoundingClientRect().height <= chip.getBoundingClientRect().height + 1; }))()",
+            ),
+        ),
+    ),
+    Scene(
         name="156-thread-card-binding",
         what="bound thread cards: @agent left of the replies count — pinned muted, superseded struck, none — in the list and on the header card, Discuss open",
         act=_act_thread_card_binding,
@@ -10674,6 +10726,25 @@ SCENES: tuple[Scene, ...] = (
             (
                 "the marker text still ends within the gap of its chip and overlaps nothing",
                 "(() => { const s = window.__bindingSide; return !!s && s.textWidth > 0 && s.dist >= 0 && s.dist <= s.gap + 1 && !s.overlapAge "
+                "&& document.documentElement.scrollWidth <= window.innerWidth; })()",
+            ),
+        ),
+    ),
+    Scene(
+        name="158-thread-card-binding-discuss-keyboard",
+        what="the bound header card with Discuss open and the keyboard open over its composer",
+        act=_act_thread_card_binding_discuss_keyboard,
+        profiles=MATRIX_PROFILES,
+        expect=(
+            ("the Discuss panel is open", "window.__visible('discuss-panel')"),
+            (
+                "the header marker still ends within the gap of its count under the keyboard",
+                "(() => { const marker = document.getElementById('thread-card-binding'); "
+                "const count = document.getElementById('thread-card-count'); "
+                "const range = document.createRange(); range.selectNodeContents(marker.querySelector('.side-card-binding-text').firstChild); "
+                "const text = range.getBoundingClientRect(); const countBox = count.getBoundingClientRect(); "
+                "const gap = parseFloat(getComputedStyle(document.getElementById('thread-card')).columnGap) || 0; "
+                "return !marker.hidden && text.width > 0 && countBox.left - text.right >= 0 && countBox.left - text.right <= gap + 1 "
                 "&& document.documentElement.scrollWidth <= window.innerWidth; })()",
             ),
         ),
@@ -13020,7 +13091,7 @@ def run_captures(
     discuss_scenes = [s for s in scenes if s.name.startswith(("73-", "74-", "75-", "76-", "78-", "84-", "85-", "89-", "90-", "91-", "92-", "93-", "94-", "95-", "96-", "97-", "98-", "99-", "100-", "101-", "102-", "103-",
                                                                         "107-", "108-", "109-", "110-", "111-", "112-", "113-", "114-", "115-", "116-", "117-",
                                                                         "120-", "121-", "123-", "124-", "125-", "126-", "127-", "128-", "129-", "130-", "131-", "138-",
-                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "156-", "157-"))]
+                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-"))]
     discuss_only = bool(wanted) and len(wanted) == len(discuss_scenes)
     if discuss_scenes and not seed_discuss_cache(60 if discuss_only else 10):
         if discuss_only:
