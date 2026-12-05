@@ -1,6 +1,6 @@
 ---
 title: 'testrun-core-compat-cache-ttl-from-before-scan: the proccpu compatibility cache stamps its entry before the scan, so a slow first scan expires it'
-status: open
+status: closed
 priority: 2
 issue_type: bug
 assignee: cl-flaketriage
@@ -10,7 +10,8 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-04T21:15:00-05:00
-updated_at: 2026-12-04T21:31:00-05:00
+updated_at: 2026-12-04T22:10:00-05:00
+closed_at: 2026-12-04T22:10:00-05:00
 ---
 
 # Description
@@ -50,3 +51,9 @@ Found by cl-flaketriage during #2765's runs (2026-12-04): the comm test was the 
   - `py/tests/test_proccpu.py` passes 36/36 at CPUQuota=25%.
 - Clippy on testrun-core (all targets) with warnings denied is clean. Strict mypy on both Python files is clean. `cargo fmt --check` needed rustfmt's own layout on the new test, applied as is.
 - The comm test now passes the TTL on the cache's clock instead of a real 550 ms sleep (owner rule 346). No assertion is weakened.
+
+## Resolution
+
+[claude-opus-5-5, cl-flaketriage] Closed 2026-12-04. Landed on main as 622bc3440 (five commits, 8d7df31a8 to 622bc3440) with `land-main --replay-base f415eb3af`, from the gated 970e22589. The three code files and this issue file are byte-identical to the gated tree a7c2c60f8. Gate run 1796438613356802286-3f66ee1e: pass, 63 steps, nothing failed, incomplete or known-red.
+
+The fix: `subtree_cpu_seconds`, in both editions, stamps its compatibility entry when the reading completes, so a slow first scan no longer expires its own entry. The tests move the cache's clock instead of sleeping.

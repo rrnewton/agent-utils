@@ -8,7 +8,7 @@ labels:
 - flaky-test
 - hot-machine
 created_at: 2026-11-24T15:51:00-05:00
-updated_at: 2026-11-24T15:51:00-05:00
+updated_at: 2026-12-04T22:10:00-05:00
 ---
 
 # Description
@@ -44,3 +44,5 @@ checks.
 # Notes
 
 Filed from the frequent-red audit (ai_docs/reports/measurements/2026-11-24-frequent-red-gate-steps.md). The step is interim known-red under #2175 until this lands.
+
+2026-12-04 sighting (cl-flaketriage): head c9d2c4849, gate run 1796365323710358882-74fb3a71, step `vibe-talk.shots.screenshots-phones` exited 31 without reaching state 65-settings-dismissed-list: `Page.wait_for_function` timed out at 30000 ms waiting for `#outgoing-log > li[data-send-state="failed"]`. That head also changed the refused-send scene the state needs, so it is not counted as a new flake; it is one more sighting of this issue's 30 s fixed wait.
