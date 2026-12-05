@@ -5157,7 +5157,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
     )
     driver.settle(300)
     page.wait_for_function(
-        async () => { const t = window.__bindingThreads; "
+        "async () => { const t = window.__bindingThreads; "
         "const state = (id) => { const m = document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
         "return m ? m.getAttribute('data-binding-state') : null; }; "
         "const older = state(t.older), newer = state(t.newer); "
