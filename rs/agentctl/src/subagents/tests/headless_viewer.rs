@@ -73,6 +73,19 @@ fn pane_blank(fixture: &Fixture) {
         .store(true, Ordering::Relaxed);
 }
 
+/// Herdr's own report on `tab` (#2807): `panes` panes, no agent status,
+/// in `workspace`. Viewer replacement closes a tab only on this report.
+fn report(fixture: &Fixture, tab: &str, workspace: &str, panes: u64) {
+    fixture.client.tab_infos.lock().unwrap().insert(
+        tab.to_owned(),
+        crate::client::TabInfo {
+            workspace_id: Some(workspace.to_owned()),
+            pane_count: Some(panes),
+            agent_status: None,
+        },
+    );
+}
+
 fn creates(fixture: &Fixture) -> usize {
     fixture.client.environments.lock().unwrap().len()
 }
@@ -115,6 +128,7 @@ fn a_blank_shell_viewer_is_replaced_by_a_console() {
     record_viewer(&manager, "w1:t5", "console");
     push_pane(&fixture, "w1:p5", "w1:t5", "w1");
     pane_blank(&fixture);
+    report(&fixture, "w1:t5", "w1", 1);
     let tab = manager.ensure_headless_viewer("lead", "w1").unwrap();
     assert_ne!(tab, "w1:t5");
     assert_eq!(
@@ -141,6 +155,7 @@ fn a_tail_viewer_is_replaced_by_a_console() {
         .lock()
         .unwrap()
         .insert("w1:p5".to_owned());
+    report(&fixture, "w1:t5", "w1", 1);
     let tab = manager.ensure_headless_viewer("lead", "w1").unwrap();
     assert_ne!(tab, "w1:t5");
     assert_eq!(
@@ -462,4 +477,82 @@ fn herdr_down_is_an_error_the_caller_can_retry_not_a_panic() {
         manager.load("lead").unwrap().viewer_tab().as_deref(),
         Some("w1:t5")
     );
+}
+
+/// A tail viewer w1:t5 of `lead` whose pane w1:p5 runs `agentctl tail lead`.
+fn tail_viewer(fixture: &Fixture) -> ManagedAgents<'_, Fake> {
+    let manager = headless_agent(fixture);
+    record_viewer(&manager, "w1:t5", "tail");
+    push_pane(fixture, "w1:p5", "w1:t5", "w1");
+    pane_busy(fixture);
+    fixture
+        .client
+        .tail_panes
+        .lock()
+        .unwrap()
+        .insert("w1:p5".to_owned());
+    manager
+}
+
+#[test]
+fn a_viewer_tab_with_a_pane_the_listing_missed_is_never_closed() {
+    // #2807 M1': our agent-labelled tail viewer tab holds pane A, which runs
+    // `agentctl tail lead`, and a live pane B that every pane listing
+    // misses. `panes()` shows one pane; Herdr's own report counts two.
+    // The tab is not closed (B would die with it); a console is created.
+    let fixture = Fixture::new();
+    let manager = tail_viewer(&fixture);
+    report(&fixture, "w1:t5", "w1", 2);
+    let tab = manager
+        .ensure_headless_viewer_with_close("lead", "w1", true)
+        .unwrap();
+    assert_ne!(tab, "w1:t5");
+    assert!(
+        fixture.client.closed_tabs.lock().unwrap().is_empty(),
+        "{:?}",
+        fixture.client.closed_tabs.lock().unwrap()
+    );
+}
+
+#[test]
+fn a_viewer_close_needs_every_last_proof() {
+    // #2807 M1'/S13: an agent status, another workspace, an unreadable or
+    // partial report each refuse the close; one pane, no status, this
+    // workspace closes as before.
+    let one = crate::client::TabInfo {
+        workspace_id: Some("w1".to_owned()),
+        pane_count: Some(1),
+        agent_status: None,
+    };
+    let closes = |info: Option<crate::client::TabInfo>| {
+        let fixture = Fixture::new();
+        let manager = tail_viewer(&fixture);
+        if let Some(info) = info {
+            fixture
+                .client
+                .tab_infos
+                .lock()
+                .unwrap()
+                .insert("w1:t5".to_owned(), info);
+        }
+        manager
+            .ensure_headless_viewer_with_close("lead", "w1", true)
+            .unwrap();
+        let closed = !fixture.client.closed_tabs.lock().unwrap().is_empty();
+        closed
+    };
+    assert!(!closes(Some(crate::client::TabInfo {
+        agent_status: Some("working".to_owned()),
+        ..one.clone()
+    })));
+    assert!(!closes(Some(crate::client::TabInfo {
+        workspace_id: Some("w2".to_owned()),
+        ..one.clone()
+    })));
+    assert!(!closes(Some(crate::client::TabInfo {
+        pane_count: None,
+        ..one.clone()
+    })));
+    assert!(!closes(None), "no report: refused");
+    assert!(closes(Some(one)), "every proof holds: closes");
 }

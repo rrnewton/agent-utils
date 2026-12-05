@@ -1584,6 +1584,21 @@ pub trait ManagedApi: AgentApi {
             "Herdr tab listing is unavailable",
         ))
     }
+    /// Herdr's report on one tab: workspace, pane count and agent status. A backend that
+    /// cannot read it answers an error, which callers treat as unknown.
+    fn tab_info(&self, _tab: &str) -> crate::error::Result<crate::client::TabInfo> {
+        Err(AdapterError::unavailable("Herdr tab report is unavailable"))
+    }
+    /// Every pane of one workspace, from a workspace-scoped listing.
+    fn panes_in_workspace(&self, _workspace: &str) -> crate::error::Result<Vec<Pane>> {
+        Err(AdapterError::unavailable(
+            "Herdr workspace pane listing is unavailable",
+        ))
+    }
+    /// Whether read-only answers come from a pass snapshot instead of a fresh read.
+    fn snapshots_reads(&self) -> bool {
+        false
+    }
     /// Pin the pane's foreground process-group leader; `None` when it cannot be pinned.
     fn harness_identity(
         &self,
@@ -2101,6 +2116,15 @@ impl ManagedApi for HerdrClient {
     }
     fn tab_labels(&self, workspace: &str) -> crate::error::Result<BTreeMap<String, String>> {
         HerdrClient::tab_labels(self, workspace)
+    }
+    fn tab_info(&self, tab: &str) -> crate::error::Result<crate::client::TabInfo> {
+        HerdrClient::tab_info(self, tab)
+    }
+    fn panes_in_workspace(&self, workspace: &str) -> crate::error::Result<Vec<Pane>> {
+        HerdrClient::panes(self, Some(workspace))
+    }
+    fn snapshots_reads(&self) -> bool {
+        HerdrClient::snapshots_reads(self)
     }
     fn harness_identity(
         &self,
@@ -19486,6 +19510,10 @@ pub(crate) mod tests {
                     allow_close_tab: AtomicBool::new(false),
                     tail_panes: Mutex::new(BTreeSet::new()),
                     foreground_argv: Mutex::new(BTreeMap::new()),
+                    tab_infos: Mutex::new(BTreeMap::new()),
+                    extra_tabs: Mutex::new(Vec::new()),
+                    scoped_extra: Mutex::new(Vec::new()),
+                    snapshotting: AtomicBool::new(false),
                 },
                 root,
                 registry_name: "registry",
@@ -19851,6 +19879,13 @@ pub(crate) mod tests {
         pub(crate) released: bool,
     }
 
+    thread_local! {
+        /// `(pane, terminal)`: the terminal the Fake reports for that pane
+        /// from now on, set by a test hook that cannot reach the Fake (#2807).
+        pub(crate) static TERMINAL_SWAP: std::cell::RefCell<Option<(String, String)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
     pub(crate) struct Fake {
         root: PathBuf,
         panes: Mutex<Vec<Pane>>,
@@ -20091,6 +20126,16 @@ pub(crate) mod tests {
         /// Per-pane foreground argument vectors, consulted before
         /// `tail_panes` (#2214): a test plants exactly what a pane runs.
         pub(crate) foreground_argv: Mutex<BTreeMap<String, Vec<Vec<String>>>>,
+        /// Herdr's report per tab for `tab_info` (#2807); a tab with no entry
+        /// answers an error, as an unreadable report.
+        pub(crate) tab_infos: Mutex<BTreeMap<String, crate::client::TabInfo>>,
+        /// `(workspace, tab, label)` of tabs the tab listing names although
+        /// no pane listing holds a pane in them (#2807).
+        pub(crate) extra_tabs: Mutex<Vec<(String, String, String)>>,
+        /// Panes only the workspace-scoped pane listing reports (#2807).
+        pub(crate) scoped_extra: Mutex<Vec<Pane>>,
+        /// Whether the client reports that it snapshots reads (#2807).
+        pub(crate) snapshotting: AtomicBool,
     }
     /// How a read that [`Fake::hold_reads`] holds ends.
     #[derive(Clone)]
@@ -20112,6 +20157,14 @@ pub(crate) mod tests {
     }
     impl Fake {
         fn terminal(&self, pane: &str) -> String {
+            if let Some(swapped) = TERMINAL_SWAP.with(|swap| {
+                swap.borrow()
+                    .as_ref()
+                    .filter(|(swapped, _)| swapped == pane)
+                    .map(|(_, terminal)| terminal.clone())
+            }) {
+                return swapped;
+            }
             self.terminals
                 .lock()
                 .unwrap()
@@ -20710,6 +20763,11 @@ pub(crate) mod tests {
             ProcessLiveness::Unknown
         }
         fn workspace_id_for_label(&self, label: &str) -> AdapterResult<Option<String>> {
+            if label == "ambiguous" {
+                return Err(AdapterError::unavailable(
+                    "workspace label \"ambiguous\" is ambiguous: 2 matching IDs",
+                ));
+            }
             Ok(match label {
                 "subagents" => Some("workspace".to_owned()),
                 "project-agents" => Some("project-workspace".to_owned()),
@@ -20905,6 +20963,32 @@ pub(crate) mod tests {
                 .cloned()
                 .ok_or_else(|| AdapterError::unavailable(format!("missing tab {tab}")))
         }
+        fn tab_info(&self, tab: &str) -> AdapterResult<crate::client::TabInfo> {
+            self.tab_infos
+                .lock()
+                .unwrap()
+                .get(tab)
+                .cloned()
+                .ok_or_else(|| AdapterError::unavailable(format!("no tab report for {tab}")))
+        }
+        fn panes_in_workspace(&self, workspace: &str) -> AdapterResult<Vec<Pane>> {
+            if self.fail_panes.load(Ordering::Relaxed) {
+                return Err(AdapterError::unavailable("pane query failed"));
+            }
+            let mut panes: Vec<Pane> = self
+                .panes
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|pane| pane.workspace_id == workspace)
+                .cloned()
+                .collect();
+            panes.extend(self.scoped_extra.lock().unwrap().iter().cloned());
+            Ok(panes)
+        }
+        fn snapshots_reads(&self) -> bool {
+            self.snapshotting.load(Ordering::Relaxed)
+        }
         fn tab_labels(&self, workspace: &str) -> AdapterResult<BTreeMap<String, String>> {
             if self.herdr_closed.lock().unwrap().contains(workspace) {
                 return Err(AdapterError::unavailable(format!(
@@ -20912,7 +20996,7 @@ pub(crate) mod tests {
                 )));
             }
             let labels = self.labels.lock().unwrap();
-            Ok(self
+            let mut listed: BTreeMap<String, String> = self
                 .panes
                 .lock()
                 .unwrap()
@@ -20924,7 +21008,13 @@ pub(crate) mod tests {
                         labels.get(&pane.tab_id).cloned().unwrap_or_default(),
                     )
                 })
-                .collect())
+                .collect();
+            for (tab_workspace, tab, label) in self.extra_tabs.lock().unwrap().iter() {
+                if tab_workspace == workspace {
+                    listed.insert(tab.clone(), label.clone());
+                }
+            }
+            Ok(listed)
         }
         fn harness_identity(
             &self,

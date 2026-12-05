@@ -1226,6 +1226,19 @@ pub struct AgentEntry {
     pub state_change_seq: u64,
 }
 
+/// Herdr's report on one tab (`tab get`): its workspace, how many panes it holds, and the
+/// status of an agent Herdr recognises in it. A field the reply omits is `None`; callers
+/// that act on a tab treat a missing field as unknown, never as empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabInfo {
+    /// The workspace that holds the tab.
+    pub workspace_id: Option<String>,
+    /// How many panes the tab holds.
+    pub pane_count: Option<u64>,
+    /// The status of an agent Herdr recognises in the tab; any non-null value counts.
+    pub agent_status: Option<String>,
+}
+
 /// Identity and readiness fields for one interactive-agent pane.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AgentPaneInfo {
@@ -4022,6 +4035,40 @@ impl HerdrClient {
             );
         }
         Ok(labels)
+    }
+    /// Herdr's report on one exact tab: workspace, pane count and agent status.
+    ///
+    /// A non-string, non-null `agent_status` is kept as its JSON text, so a caller that
+    /// requires no agent status refuses it.
+    pub fn tab_info(&self, tab_id: &str) -> Result<TabInfo> {
+        let result = self.call(
+            &strings(&["tab", "get", tab_id]),
+            &format!("tab get {tab_id}"),
+        )?;
+        let tab = required_object(&result, "tab", "tab get")?;
+        if required_string(tab, "tab_id", "tab get")? != tab_id {
+            return Err(AdapterError::unavailable(format!(
+                "tab get: returned a different tab for {tab_id:?}"
+            )));
+        }
+        Ok(TabInfo {
+            workspace_id: tab
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            pane_count: tab.get("pane_count").and_then(Value::as_u64),
+            agent_status: match tab.get("agent_status") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(status)) => Some(status.clone()),
+                Some(other) => Some(other.to_string()),
+            },
+        })
+    }
+    /// Whether this client answers read-only queries from a pass snapshot instead of
+    /// asking Herdr each time.
+    #[must_use]
+    pub fn snapshots_reads(&self) -> bool {
+        self.snapshot.is_some()
     }
     /// Return the label of one exact tab.
     pub fn tab_label(&self, tab_id: &str) -> Result<String> {

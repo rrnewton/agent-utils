@@ -4895,6 +4895,47 @@ fn restore_resumes_a_claude_agent_whose_transcript_exists_or_cannot_be_checked()
     }
 }
 
+/// A fixture whose registry is a project `.agentctl` declaring the
+/// workspace policy `subagents` (the Fake's `workspace`): restore's tidy
+/// acts only in a registry's own workspace (#2807).
+fn policy_fixture() -> Fixture {
+    use std::os::unix::fs::PermissionsExt as _;
+    let fixture = Fixture::new().with_registry_name(".agentctl");
+    // A project profile config must be git-ignored to be read.
+    assert!(std::process::Command::new("/usr/bin/git")
+        .args(["init", "-q"])
+        .arg(&fixture.root)
+        .status()
+        .expect("run git init")
+        .success());
+    fs::write(fixture.root.join(".gitignore"), ".agentctl/\n").unwrap();
+    let registry = fixture.root.join(".agentctl");
+    fs::create_dir_all(&registry).unwrap();
+    fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+    let profiles = registry.join("profiles.json");
+    fs::write(
+        &profiles,
+        r#"{"schema":"agentctl-profiles/v1","workspace":"subagents","profiles":{}}"#,
+    )
+    .unwrap();
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o600)).unwrap();
+    fixture
+}
+
+/// [`config`] for a [`policy_fixture`], with the `tab_hygiene` duty set.
+fn policy_config(fixture: &Fixture, tab_hygiene: bool) -> RestoreConfig {
+    let document = json!({
+        "schema": "agentctl-restore/v1",
+        "units": ["bridge.service"],
+        "startup_delay_seconds": 7,
+        "report_dir": fixture.root.join("reports"),
+        "duties": {"tab_hygiene": tab_hygiene},
+    });
+    let registry = fixture.root.join(".agentctl");
+    fs::write(registry.join("restore.json"), document.to_string()).unwrap();
+    RestoreConfig::load(&registry).unwrap()
+}
+
 /// An auto-restored orphan shell whose tab names `lane`, in the lane's cwd.
 fn orphan_lane_pane(fixture: &Fixture) {
     fixture.client.panes.lock().unwrap().push(Pane {
@@ -4912,12 +4953,14 @@ fn orphan_lane_pane(fixture: &Fixture) {
 
 #[test]
 fn restore_closes_an_orphan_duplicate_of_a_revived_lane() {
-    let fixture = Fixture::new();
+    let fixture = policy_fixture();
     dead_agent(&fixture);
     orphan_lane_pane(&fixture);
+    // The tidy closes only an empty composer (#2807 M3 re-check).
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
     let host = ScriptedHost::new();
-    let config = config(&fixture, None);
-    let registry = fixture.root.join("registry");
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
     let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
     assert_eq!(
         report["agents"][0]["disposition"], "resumed-in-place",
@@ -4942,7 +4985,7 @@ fn restore_closes_an_orphan_duplicate_of_a_revived_lane() {
 
 #[test]
 fn restore_labels_an_orphan_of_a_parked_lane_instead_of_closing_it() {
-    let fixture = Fixture::new();
+    let fixture = policy_fixture();
     fixture
         .client
         .fresh_presentations
@@ -4961,8 +5004,8 @@ fn restore_labels_an_orphan_of_a_parked_lane_instead_of_closing_it() {
         .unwrap();
     orphan_lane_pane(&fixture);
     let host = ScriptedHost::new();
-    let config = config(&fixture, None);
-    let registry = fixture.root.join("registry");
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
     let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
     assert_eq!(report["agents"][0]["disposition"], "parked", "{report}");
     assert_eq!(
@@ -4979,6 +5022,1096 @@ fn restore_labels_an_orphan_of_a_parked_lane_instead_of_closing_it() {
         fixture.client.labels.lock().unwrap()["orphan-tab"],
         "parked: lane"
     );
+}
+
+#[test]
+fn restore_never_closes_a_matching_idle_shell_in_a_foreign_workspace() {
+    // #2807 M3: another team's idle shell, in another workspace, whose tab
+    // happens to carry a resumed lane's name, is never probed or closed.
+    let fixture = policy_fixture();
+    dead_agent(&fixture);
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: "foreign".to_owned(),
+        tab_id: "foreign-tab".to_owned(),
+        workspace_id: "other-workspace".to_owned(),
+    });
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert("foreign-tab".to_owned(), "lane".to_owned());
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"foreign".to_owned()),
+        "{report}"
+    );
+}
+
+#[test]
+fn restore_tidy_follows_the_tab_hygiene_duty() {
+    // #2807 M3: with the tab_hygiene duty off, restore's tidy closes and
+    // renames nothing, and says why; the report keeps `tidy` an array.
+    let fixture = policy_fixture();
+    dead_agent(&fixture);
+    orphan_lane_pane(&fixture);
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, false);
+    let registry = fixture.root.join(".agentctl");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"orphan".to_owned()),
+        "{report}"
+    );
+    assert_eq!(
+        report["tidy"],
+        json!([{"action": "skipped", "reason": "tab_hygiene duty off"}]),
+        "{report}"
+    );
+}
+
+/// Two live lanes in the policy workspace: `coord` (tab `tab`, pane `owned`)
+/// and `seat` (tab `tab-2`, pane `owned-2`); whole-tab closes are recorded
+/// instead of tripping the Fake's tripwire (#2807).
+fn two_lanes() -> Fixture {
+    let fixture = policy_fixture();
+    fixture
+        .client
+        .fresh_presentations
+        .store(true, Ordering::Relaxed);
+    for name in ["coord", "seat"] {
+        fixture
+            .manager()
+            .start(
+                name,
+                &fixture.root,
+                StartOptions {
+                    harness: "codex".to_owned(),
+                    harness_args: vec!["--yolo".to_owned()],
+                    ..StartOptions::default()
+                },
+            )
+            .unwrap();
+    }
+    fixture
+        .client
+        .allow_close_tab
+        .store(true, Ordering::Relaxed);
+    fixture
+}
+
+/// A fresh standalone hygiene state with the given grace clocks.
+fn hygiene_state(fixture: &Fixture, host: &ScriptedHost, bare: Value, tabs: Value) {
+    let state = json!({
+        "schema": "agentctl-tab-hygiene/v1", "checked_at": host.now() - 10.0,
+        "boot_id": BOOT, "bare_shell_since": bare, "orphan_tab_since": tabs,
+        "closed_bare_shells": [],
+    });
+    fs::write(
+        fixture.root.join(".agentctl").join("tab-hygiene.json"),
+        state.to_string(),
+    )
+    .unwrap();
+}
+
+/// A fake Herdr socket answering `tab.list` for `workspace` with `tabs` (and
+/// accepting `tab.move`) until a `stop` request.
+fn fake_herdr_socket(path: &Path, workspace: &str, tabs: &[&str]) -> std::thread::JoinHandle<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::os::unix::net::UnixListener::bind(path).unwrap();
+    let workspace = workspace.to_owned();
+    let tabs: Vec<String> = tabs.iter().map(|tab| (*tab).to_owned()).collect();
+    std::thread::spawn(move || loop {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let request: Value = serde_json::from_str(&line).unwrap();
+        let result = match request["method"].as_str() {
+            Some("stop") => break,
+            Some("tab.list") => json!({"tabs": tabs
+                .iter()
+                .map(|tab| json!({"tab_id": tab, "workspace_id": workspace}))
+                .collect::<Vec<_>>()}),
+            _ => json!({}),
+        };
+        let mut reply =
+            serde_json::to_vec(&json!({"id": request["id"], "result": result})).unwrap();
+        reply.push(b'\n');
+        (&stream).write_all(&reply).unwrap();
+    })
+}
+
+fn stop_socket(path: &Path, server: std::thread::JoinHandle<()>) {
+    use std::io::Write;
+    let mut stream = std::os::unix::net::UnixStream::connect(path).unwrap();
+    stream
+        .write_all(b"{\"method\":\"stop\",\"id\":0}\n")
+        .unwrap();
+    server.join().unwrap();
+}
+
+fn seams<'a>(
+    probes: usize,
+    before_act: &'a dyn Fn(&crate::tabs::TabAction),
+) -> crate::restore::HygieneSeams<'a> {
+    crate::restore::HygieneSeams {
+        limit: crate::restore::CensusLimit::Probes(probes),
+        seed: Some(0),
+        before_act,
+    }
+}
+
+fn no_hook(_action: &crate::tabs::TabAction) {}
+
+/// Two unclaimed idle shells in the own workspace, each idle past grace.
+fn idle_shells(fixture: &Fixture, host: &ScriptedHost) {
+    for (pane, tab) in [("idle-a", "t-a"), ("idle-b", "t-b")] {
+        fixture.client.panes.lock().unwrap().push(Pane {
+            pane_id: pane.to_owned(),
+            tab_id: tab.to_owned(),
+            workspace_id: "workspace".to_owned(),
+        });
+    }
+    fixture.client.custom_alive.store(false, Ordering::Relaxed);
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(true, Ordering::Relaxed);
+    // An empty composer: the screen ends in a bare prompt.
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    hygiene_state(
+        fixture,
+        host,
+        json!({"idle-a": host.now() - 1000.0, "idle-b": host.now() - 1000.0}),
+        json!({}),
+    );
+}
+
+#[test]
+fn a_truncated_census_closes_nothing() {
+    // #2807: the probe budget allows one probe; whichever pane it probes,
+    // a truncated census proposes and applies no close at all.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    idle_shells(&fixture, &host);
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
+    let applied = crate::restore::tabs_apply_with(
+        &fixture.client,
+        &registry,
+        &config,
+        &host,
+        None,
+        &seams(1, &no_hook),
+    )
+    .unwrap();
+    let closed = fixture.client.closed.lock().unwrap().clone();
+    assert!(
+        !closed.iter().any(|pane| pane.starts_with("idle-")),
+        "{closed:?} {applied}"
+    );
+}
+
+#[test]
+fn a_bare_shell_that_changed_before_its_close_is_skipped() {
+    // #2807: between plan and act a process starts in the idle
+    // shells; the close-time re-check sees it and skips them. Without the
+    // change the same pass closes them.
+    let changed = |hook: &dyn Fn(&crate::tabs::TabAction)| {
+        let fixture = two_lanes();
+        let host = ScriptedHost::new();
+        idle_shells(&fixture, &host);
+        let config = policy_config(&fixture, true);
+        let registry = fixture.root.join(".agentctl");
+        let started = std::cell::Cell::new(false);
+        let flip = |action: &crate::tabs::TabAction| {
+            if !started.replace(true) {
+                fixture.client.custom_alive.store(true, Ordering::Relaxed);
+            }
+            hook(action);
+        };
+        crate::restore::tabs_apply_with(
+            &fixture.client,
+            &registry,
+            &config,
+            &host,
+            None,
+            &seams(100, &flip),
+        )
+        .unwrap();
+        let closed = fixture.client.closed.lock().unwrap().clone();
+        closed
+    };
+    let closed = changed(&no_hook);
+    assert!(
+        !closed.iter().any(|pane| pane.starts_with("idle-")),
+        "{closed:?}"
+    );
+    // The control: the same pass with no change closes both shells.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    idle_shells(&fixture, &host);
+    let config = policy_config(&fixture, true);
+    crate::restore::tabs_apply_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &config,
+        &host,
+        None,
+        &seams(100, &no_hook),
+    )
+    .unwrap();
+    let closed = fixture.client.closed.lock().unwrap().clone();
+    assert!(closed.contains(&"idle-a".to_owned()), "{closed:?}");
+}
+
+#[test]
+fn a_live_seat_missing_from_every_pane_listing_is_never_closed() {
+    // #2807: the seat's live pane is in no pane listing, while the socket
+    // still lists its tab, aged as an orphan. The tab is never closed.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
+    let seat = fixture.manager().load("seat").unwrap();
+    let (seat_pane, seat_tab) = (seat.pane_id.clone().unwrap(), seat.tab_id.clone().unwrap());
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|pane| pane.pane_id != seat_pane);
+    let mut tabs = serde_json::Map::new();
+    tabs.insert(seat_tab.clone(), json!(host.now() - 1000.0));
+    hygiene_state(&fixture, &host, json!({}), Value::Object(tabs));
+    let socket = fixture.root.join("h.sock");
+    let server = fake_herdr_socket(&socket, "workspace", &["tab", &seat_tab]);
+    let applied = crate::restore::tabs_apply_with(
+        &fixture.client,
+        &registry,
+        &config,
+        &host,
+        Some(&socket),
+        &seams(100, &no_hook),
+    );
+    stop_socket(&socket, server);
+    let applied = applied.unwrap();
+    assert!(
+        fixture.client.closed_tabs.lock().unwrap().is_empty(),
+        "{:?} {applied}",
+        fixture.client.closed_tabs.lock().unwrap()
+    );
+}
+
+/// Rewrite the project policy's `workspace` label (`None` removes it).
+fn set_policy(fixture: &Fixture, label: Option<&str>) {
+    let mut document = json!({"schema": "agentctl-profiles/v1", "profiles": {}});
+    if let Some(label) = label {
+        document["workspace"] = json!(label);
+    }
+    fs::write(
+        fixture.root.join(".agentctl").join("profiles.json"),
+        document.to_string(),
+    )
+    .unwrap();
+}
+
+/// Set (or, with `None`, remove) every `key` anywhere in `value`.
+fn rewrite_key(value: &mut Value, key: &str, new: &Option<Value>) {
+    match value {
+        Value::Object(map) => {
+            if map.contains_key(key) {
+                match new {
+                    Some(new) => {
+                        map.insert(key.to_owned(), new.clone());
+                    }
+                    None => {
+                        map.remove(key);
+                    }
+                }
+            }
+            for child in map.values_mut() {
+                rewrite_key(child, key, new);
+            }
+        }
+        Value::Array(items) => items
+            .iter_mut()
+            .for_each(|item| rewrite_key(item, key, new)),
+        _ => {}
+    }
+}
+
+/// Rewrite fields of agent `name`'s record on disk.
+fn edit_record(fixture: &Fixture, name: &str, edits: &[(&str, Option<Value>)]) {
+    let path = fixture
+        .root
+        .join(".agentctl")
+        .join("agents")
+        .join(name)
+        .join("agent.json");
+    let mut record: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    for (key, new) in edits {
+        rewrite_key(&mut record, key, new);
+    }
+    fs::write(&path, record.to_string()).unwrap();
+}
+
+fn apply_pass(
+    fixture: &Fixture,
+    host: &ScriptedHost,
+    socket: Option<&Path>,
+    hook: &dyn Fn(&crate::tabs::TabAction),
+) -> Value {
+    let config = policy_config(fixture, true);
+    crate::restore::tabs_apply_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &config,
+        host,
+        socket,
+        &seams(100, hook),
+    )
+    .unwrap()
+}
+
+fn idle_closed(fixture: &Fixture) -> Vec<String> {
+    fixture
+        .client
+        .closed
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|pane| pane.starts_with("idle-"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn hygiene_acts_only_in_a_proven_own_workspace() {
+    // #2807 S1/S5 (T7): every way the own workspace fails to resolve closes
+    // nothing (checked first, so main's closes show), lists only and says
+    // why. The "disagree" case keeps our claims in the policy workspace
+    // and moves the coordinator's seat elsewhere, so only that check fires.
+    for (label, coordinator, reason) in [
+        (None, None, "no workspace policy"),
+        (Some("nomatch"), None, "matches no Herdr workspace"),
+        (Some("ambiguous"), None, "ambiguous"),
+        (Some("project-agents"), None, "holds no verified claim"),
+        (Some("subagents"), Some("seat"), "disagree"),
+    ] {
+        let fixture = two_lanes();
+        let host = ScriptedHost::new();
+        idle_shells(&fixture, &host);
+        set_policy(&fixture, label);
+        if coordinator.is_some() {
+            // The coordinator `seat` verifiably sits in another workspace;
+            // `coord` keeps our verified claim in the policy workspace.
+            for pane in fixture.client.panes.lock().unwrap().iter_mut() {
+                if pane.pane_id == "owned-2" {
+                    pane.workspace_id = "project-workspace".to_owned();
+                }
+            }
+            edit_record(
+                &fixture,
+                "seat",
+                &[("workspace_id", Some(json!("project-workspace")))],
+            );
+        }
+        let mut config = policy_config(&fixture, true);
+        config.coordinator = coordinator.map(str::to_owned);
+        let registry = fixture.root.join(".agentctl");
+        crate::restore::tabs_apply_with(
+            &fixture.client,
+            &registry,
+            &config,
+            &host,
+            None,
+            &seams(100, &no_hook),
+        )
+        .unwrap();
+        assert!(
+            idle_closed(&fixture).is_empty(),
+            "{label:?}: {:?}",
+            idle_closed(&fixture)
+        );
+        let listing = crate::restore::tabs_listing_with(
+            &fixture.client,
+            &registry,
+            &config,
+            &host,
+            None,
+            &seams(100, &no_hook),
+        )
+        .unwrap();
+        assert!(listing["own_workspace"].is_null(), "{label:?}: {listing}");
+        assert!(
+            listing["own_workspace_reason"]
+                .as_str()
+                .is_some_and(|text| text.contains(reason)),
+            "{label:?}: {listing}"
+        );
+    }
+    // The positive case: one workspace holding our verified claims acts.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    idle_shells(&fixture, &host);
+    apply_pass(&fixture, &host, None, &no_hook);
+    assert!(!idle_closed(&fixture).is_empty());
+}
+
+#[test]
+fn an_incomplete_census_closes_nothing_and_names_why() {
+    // #2807 (T8): each incompleteness reason, through the census, closes
+    // nothing and is named; a snapshotting client refuses every close.
+    type Perturb = Box<dyn Fn(&Fixture) -> Option<PathBuf>>;
+    let cases: Vec<(&str, Perturb)> = vec![
+        (
+            "record seat unreadable",
+            Box::new(|fixture| {
+                let path = fixture.root.join(".agentctl/agents/seat/agent.json");
+                fs::write(path, "{not json").unwrap();
+                None
+            }),
+        ),
+        (
+            "the workspace and global pane listings disagree",
+            Box::new(|fixture| {
+                fixture.client.scoped_extra.lock().unwrap().push(Pane {
+                    pane_id: "ghost".to_owned(),
+                    tab_id: "ghost-tab".to_owned(),
+                    workspace_id: "workspace".to_owned(),
+                });
+                None
+            }),
+        ),
+        (
+            "pane owned unreadable",
+            Box::new(|fixture| {
+                fixture
+                    .client
+                    .fail_pane_info_once
+                    .store(true, Ordering::SeqCst);
+                None
+            }),
+        ),
+        (
+            "no definite answer",
+            Box::new(|fixture| {
+                fixture
+                    .client
+                    .panes
+                    .lock()
+                    .unwrap()
+                    .retain(|pane| pane.pane_id != "owned-2");
+                None
+            }),
+        ),
+        (
+            "the socket and CLI tab listings disagree",
+            Box::new(|fixture| Some(fixture.root.join("h.sock"))),
+        ),
+        (
+            "snapshots reads",
+            Box::new(|fixture| {
+                fixture.client.snapshotting.store(true, Ordering::Relaxed);
+                None
+            }),
+        ),
+    ];
+    for (reason, perturb) in cases {
+        let fixture = two_lanes();
+        let host = ScriptedHost::new();
+        idle_shells(&fixture, &host);
+        let socket = perturb(&fixture);
+        let server = socket
+            .as_deref()
+            .map(|path| fake_herdr_socket(path, "workspace", &["tab", "tab-2", "ghost-tab"]));
+        let applied = apply_pass(&fixture, &host, socket.as_deref(), &no_hook);
+        if let (Some(path), Some(server)) = (socket.as_deref(), server) {
+            stop_socket(path, server);
+        }
+        assert!(idle_closed(&fixture).is_empty(), "{reason}: {applied}");
+        assert!(applied.to_string().contains(reason), "{reason}: {applied}");
+    }
+}
+
+#[test]
+fn a_seat_record_without_its_tab_still_keeps_its_tab() {
+    // #2807 (T2a): the seat record has no tab field and its live pane is in
+    // no pane listing; its tab, aged as an orphan, stays.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    edit_record(&fixture, "seat", &[("tab_id", None)]);
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|pane| pane.pane_id != "owned-2");
+    hygiene_state(
+        &fixture,
+        &host,
+        json!({}),
+        json!({"tab-2": host.now() - 1000.0}),
+    );
+    let socket = fixture.root.join("h.sock");
+    let server = fake_herdr_socket(&socket, "workspace", &["tab", "tab-2"]);
+    let applied = apply_pass(&fixture, &host, Some(&socket), &no_hook);
+    stop_socket(&socket, server);
+    assert!(
+        fixture.client.closed_tabs.lock().unwrap().is_empty(),
+        "{applied}"
+    );
+}
+
+#[test]
+fn a_legacy_record_whose_live_pane_sits_in_a_dead_seats_tab_keeps_it() {
+    // #2807 M2 (T2d): `seat` is a dead seat naming `tab-2` (its pane is
+    // positively gone, and Herdr even reports the tab empty). `legacy` is a
+    // record with no workspace or tab field whose live pane `owned-9` no
+    // listing holds: Herdr cannot place it, so the tab is kept.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    let agents = fixture.root.join(".agentctl").join("agents");
+    fs::create_dir_all(agents.join("legacy")).unwrap();
+    let mut legacy: Value =
+        serde_json::from_str(&fs::read_to_string(agents.join("seat/agent.json")).unwrap()).unwrap();
+    if let Some(top) = legacy.as_object_mut() {
+        top.insert("name".to_owned(), json!("legacy"));
+    }
+    rewrite_key(&mut legacy, "tab_id", &None);
+    rewrite_key(&mut legacy, "workspace_id", &None);
+    rewrite_key(&mut legacy, "pane_id", &Some(json!("owned-9")));
+    fs::write(agents.join("legacy/agent.json"), legacy.to_string()).unwrap();
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|pane| pane.pane_id != "owned-2");
+    fixture
+        .client
+        .herdr_closed
+        .lock()
+        .unwrap()
+        .insert("owned-2".to_owned());
+    fixture.client.extra_tabs.lock().unwrap().push((
+        "workspace".to_owned(),
+        "tab-2".to_owned(),
+        "seat".to_owned(),
+    ));
+    fixture.client.tab_infos.lock().unwrap().insert(
+        "tab-2".to_owned(),
+        crate::client::TabInfo {
+            workspace_id: Some("workspace".to_owned()),
+            pane_count: Some(0),
+            agent_status: None,
+        },
+    );
+    hygiene_state(
+        &fixture,
+        &host,
+        json!({}),
+        json!({"tab-2": host.now() - 1000.0}),
+    );
+    let socket = fixture.root.join("h.sock");
+    let server = fake_herdr_socket(&socket, "workspace", &["tab", "tab-2"]);
+    let applied = apply_pass(&fixture, &host, Some(&socket), &no_hook);
+    stop_socket(&socket, server);
+    assert!(
+        fixture.client.closed_tabs.lock().unwrap().is_empty(),
+        "{applied}"
+    );
+}
+
+/// `seat`'s pane is positively gone and its tab `tab-2` is listed, empty
+/// by Herdr's report and aged as an orphan: a provable orphan (#2807).
+fn provable_orphan(fixture: &Fixture, host: &ScriptedHost) {
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|pane| pane.pane_id != "owned-2");
+    fixture
+        .client
+        .herdr_closed
+        .lock()
+        .unwrap()
+        .insert("owned-2".to_owned());
+    fixture.client.extra_tabs.lock().unwrap().push((
+        "workspace".to_owned(),
+        "tab-2".to_owned(),
+        "seat".to_owned(),
+    ));
+    fixture.client.tab_infos.lock().unwrap().insert(
+        "tab-2".to_owned(),
+        crate::client::TabInfo {
+            workspace_id: Some("workspace".to_owned()),
+            pane_count: Some(0),
+            agent_status: None,
+        },
+    );
+    hygiene_state(
+        fixture,
+        host,
+        json!({}),
+        json!({"tab-2": host.now() - 1000.0}),
+    );
+}
+
+#[test]
+fn an_orphan_close_whose_tab_changed_before_it_is_skipped() {
+    // #2807 (T4b): a provable orphan closes; when Herdr's report
+    // shows a pane between plan and act, the close is skipped.
+    for (changed, closes) in [(false, true), (true, false)] {
+        let fixture = two_lanes();
+        let host = ScriptedHost::new();
+        provable_orphan(&fixture, &host);
+        let flip = |action: &crate::tabs::TabAction| {
+            if changed && matches!(action, crate::tabs::TabAction::CloseTab { .. }) {
+                if let Some(info) = fixture.client.tab_infos.lock().unwrap().get_mut("tab-2") {
+                    info.pane_count = Some(1);
+                }
+            }
+        };
+        let socket = fixture.root.join("h.sock");
+        let server = fake_herdr_socket(&socket, "workspace", &["tab", "tab-2"]);
+        let applied = apply_pass(&fixture, &host, Some(&socket), &flip);
+        stop_socket(&socket, server);
+        let closed = fixture.client.closed_tabs.lock().unwrap().clone();
+        assert_eq!(
+            closed == ["tab-2".to_owned()],
+            closes,
+            "changed={changed}: {closed:?} {applied}"
+        );
+    }
+}
+
+#[test]
+fn a_duplicate_in_another_workspace_is_reported_never_touched() {
+    // #2807 (T3): an idle shell in another workspace, labelled with our
+    // agent's name in a related directory, is never closed or renamed;
+    // the listing reports it.
+    let fixture = two_lanes();
+    let host = ScriptedHost::new();
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: "w2-dup".to_owned(),
+        tab_id: "w2-tab".to_owned(),
+        workspace_id: "other-workspace".to_owned(),
+    });
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert("w2-tab".to_owned(), "coord".to_owned());
+    fixture.client.custom_alive.store(false, Ordering::Relaxed);
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(true, Ordering::Relaxed);
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    hygiene_state(
+        &fixture,
+        &host,
+        json!({"w2-dup": host.now() - 1000.0}),
+        json!({}),
+    );
+    let config = policy_config(&fixture, true);
+    let listing = crate::restore::tabs_listing_with(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &config,
+        &host,
+        None,
+        &seams(100, &no_hook),
+    )
+    .unwrap();
+    let applied = apply_pass(&fixture, &host, None, &no_hook);
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"w2-dup".to_owned()),
+        "{applied}"
+    );
+    assert_eq!(fixture.client.labels.lock().unwrap()["w2-tab"], "coord");
+    assert!(
+        listing["outside_findings"]
+            .as_array()
+            .is_some_and(|rows| rows
+                .iter()
+                .any(|row| row["pane_id"] == "w2-dup" && row["duplicate_of"] == "coord")),
+        "{listing}"
+    );
+}
+
+/// A headless agent `lead` (no pane of its own) whose record names
+/// `tab` as its viewer, of `kind`.
+fn headless_lead(fixture: &Fixture, tab: &str, kind: &str) {
+    let manager = fixture.manager();
+    manager
+        .start_headless(
+            "lead",
+            &fixture.root,
+            HeadlessStart {
+                harness: "claude".to_owned(),
+                arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                launch: false,
+                ..HeadlessStart::default()
+            },
+        )
+        .unwrap();
+    manager
+        .set_viewer_tab_kind("lead", Some(tab.to_owned()), Some(kind))
+        .unwrap();
+}
+
+#[test]
+fn a_recycled_viewer_id_holding_a_live_seat_survives_a_watch_pass() {
+    // #2807 M1 (T6): `lead`'s recorded tail viewer id is now `coord`'s
+    // live seat tab; a watch pass never closes it.
+    let fixture = two_lanes();
+    headless_lead(&fixture, "tab", "tail");
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let options = WatchOptions {
+        interval: Duration::from_secs(60),
+        once: true,
+        check_only: false,
+        wrkslots: None,
+        state_dir: Some(fixture.root.join("watch")),
+        queue_stale: Duration::from_secs(600),
+    };
+    let health = crate::restore::watch(
+        &fixture.client,
+        &fixture.root.join(".agentctl"),
+        &host,
+        &config,
+        &options,
+        None,
+    )
+    .unwrap();
+    assert!(
+        !fixture
+            .client
+            .closed_tabs
+            .lock()
+            .unwrap()
+            .contains(&"tab".to_owned()),
+        "{health}"
+    );
+}
+
+#[test]
+fn a_bare_shell_in_a_viewer_tab_is_neither_renamed_nor_closed() {
+    // #2807 S1/S8 (T6c): a recorded viewer tab now holds a bare shell (a
+    // recycled id). It is not renamed to the agent's name, and the
+    // bare-shell path never closes a tab a record names as its viewer.
+    let fixture = two_lanes();
+    headless_lead(&fixture, "tab-v", "console");
+    let host = ScriptedHost::new();
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: "pv".to_owned(),
+        tab_id: "tab-v".to_owned(),
+        workspace_id: "workspace".to_owned(),
+    });
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert("tab-v".to_owned(), "drifted".to_owned());
+    fixture.client.custom_alive.store(false, Ordering::Relaxed);
+    fixture
+        .client
+        .custom_at_idle_shell
+        .store(true, Ordering::Relaxed);
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    hygiene_state(
+        &fixture,
+        &host,
+        json!({"pv": host.now() - 1000.0}),
+        json!({}),
+    );
+    let applied = apply_pass(&fixture, &host, None, &no_hook);
+    assert_eq!(
+        fixture.client.labels.lock().unwrap()["tab-v"],
+        "drifted",
+        "{applied}"
+    );
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"pv".to_owned()),
+        "{applied}"
+    );
+}
+
+#[test]
+fn restore_tidy_keeps_a_duplicate_whose_composer_holds_text() {
+    // #2807 M3 (T10(b)): the tidy's re-check reads the composer last; text
+    // in it keeps the shell.
+    let fixture = policy_fixture();
+    dead_agent(&fixture);
+    orphan_lane_pane(&fixture);
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"orphan".to_owned()),
+        "{report}"
+    );
+}
+
+#[test]
+fn restore_tidy_skips_a_duplicate_a_record_claims_after_the_plan() {
+    // #2807 M3 (T10(c)): between the tidy's plan and its close, a record
+    // starts naming the duplicate's tab; the close-time re-check reloads
+    // the records and keeps the shell.
+    let fixture = policy_fixture();
+    dead_agent(&fixture);
+    orphan_lane_pane(&fixture);
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    let record = fixture.root.join(".agentctl/agents/lane/agent.json");
+    crate::restore::TIDY_BEFORE_ACT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(move |pane: &str| {
+            if pane == "orphan" {
+                let mut value: Value =
+                    serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
+                rewrite_key(&mut value, "tab_id", &Some(json!("orphan-tab")));
+                fs::write(&record, value.to_string()).unwrap();
+            }
+        }));
+    });
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None));
+    crate::restore::TIDY_BEFORE_ACT.with(|hook| *hook.borrow_mut() = None);
+    let report = report.unwrap();
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"orphan".to_owned()),
+        "{report}"
+    );
+}
+
+#[test]
+fn restore_tidy_skips_a_duplicate_whose_terminal_changed_after_the_plan() {
+    // #2807 S-C: the tidy carries the plan-time terminal into its close-time
+    // re-check; a pane that holds another terminal by then is kept.
+    let fixture = policy_fixture();
+    dead_agent(&fixture);
+    orphan_lane_pane(&fixture);
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+    crate::restore::TIDY_BEFORE_ACT.with(|hook| {
+        *hook.borrow_mut() = Some(Box::new(|pane: &str| {
+            if pane == "orphan" {
+                super::TERMINAL_SWAP.with(|swap| {
+                    *swap.borrow_mut() = Some(("orphan".to_owned(), "term-swapped".to_owned()));
+                });
+            }
+        }));
+    });
+    let host = ScriptedHost::new();
+    let config = policy_config(&fixture, true);
+    let registry = fixture.root.join(".agentctl");
+    let report = restore(&fixture.client, &registry, &host, &config, &options(None));
+    crate::restore::TIDY_BEFORE_ACT.with(|hook| *hook.borrow_mut() = None);
+    super::TERMINAL_SWAP.with(|swap| *swap.borrow_mut() = None);
+    let report = report.unwrap();
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"orphan".to_owned()),
+        "{report}"
+    );
+    // Kept for the terminal change itself, not for some other refusal.
+    let kept = report["tidy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["pane_id"] == "orphan")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(kept["action"], "kept", "{report}");
+    assert_eq!(
+        kept["reason"], "the pane holds another terminal",
+        "{report}"
+    );
+}
+
+/// A headless agent `lead` whose recorded TAIL viewer `w1:t9` holds one pane
+/// running `agentctl tail lead` WITHOUT `--follow`, with Herdr's report of one
+/// pane in `w1`. Restore's proof calls it dead (not a follow tail), so restore
+/// recreates it; the ensure path proves it a tail of `lead`, so the old tab
+/// may be replaced (closed) when allowed. A follow tail would be live and
+/// never reach the recreate path.
+fn tail_viewer_lead(fixture: &Fixture) {
+    headless_viewer_agent(fixture, "lead", "w1:t9");
+    fixture
+        .manager()
+        .set_viewer_tab_kind("lead", Some("w1:t9".to_owned()), Some("tail"))
+        .unwrap();
+    push_viewer_pane(fixture, "w1:p9", "w1:t9", "lead");
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.foreground_argv.lock().unwrap().insert(
+        "w1:p9".to_owned(),
+        vec![vec![
+            "agentctl".to_owned(),
+            "tail".to_owned(),
+            "lead".to_owned(),
+        ]],
+    );
+    fixture.client.tab_infos.lock().unwrap().insert(
+        "w1:t9".to_owned(),
+        crate::client::TabInfo {
+            workspace_id: Some("w1".to_owned()),
+            pane_count: Some(1),
+            agent_status: None,
+        },
+    );
+}
+
+#[test]
+fn restore_viewer_recreate_closes_only_with_both_hygiene_switches() {
+    // #2807 S17 / S-B(1): restore's viewer recreate passes
+    // tab_hygiene && close_bare_shells as its close permission. With either
+    // switch off, the replaced viewer tab stays; with both on it is replaced
+    // as before. The tab_hygiene-off row comes first: it is the stopgap
+    // setting (tab hygiene off, close_bare_shells on).
+    for (tab_hygiene, close_bare_shells, closes) in [
+        (false, true, false),
+        (true, false, false),
+        (true, true, true),
+    ] {
+        let fixture = Fixture::new();
+        let registry = fixture.root.join("registry");
+        let mut config = config(&fixture, None);
+        config.duties.tab_hygiene = tab_hygiene;
+        config.close_bare_shells = close_bare_shells;
+        tail_viewer_lead(&fixture);
+        let host = ScriptedHost::new();
+        let report = restore(&fixture.client, &registry, &host, &config, &options(None)).unwrap();
+        // The recreate path really ran (a live viewer would pass vacuously).
+        assert_eq!(
+            viewer_row(&report, "lead")["state"],
+            "recreated",
+            "tab_hygiene={tab_hygiene} close_bare_shells={close_bare_shells}: {}",
+            report["headless_viewers"]
+        );
+        let closed = fixture.client.closed_tabs.lock().unwrap().clone();
+        assert_eq!(
+            closed.contains(&"w1:t9".to_owned()),
+            closes,
+            "tab_hygiene={tab_hygiene} close_bare_shells={close_bare_shells}: {closed:?} {}",
+            report["headless_viewers"]
+        );
+    }
+}
+
+/// [`policy_config`] with the coordinator `coord` and the notify duty set.
+fn notify_config(fixture: &Fixture, notify: bool) -> RestoreConfig {
+    let document = json!({
+        "schema": "agentctl-restore/v1",
+        "units": [],
+        "startup_delay_seconds": 7,
+        "report_dir": fixture.root.join("reports"),
+        "coordinator": "coord",
+        "duties": {"tab_hygiene": true, "notify": notify},
+    });
+    let registry = fixture.root.join(".agentctl");
+    fs::write(registry.join("restore.json"), document.to_string()).unwrap();
+    RestoreConfig::load(&registry).unwrap()
+}
+
+/// A shell in another workspace labelled `coord`, in coord's directory: a
+/// duplicate reported outside the own workspace.
+fn foreign_duplicate(fixture: &Fixture, pane: &str) {
+    let tab = format!("{pane}-tab");
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: pane.to_owned(),
+        tab_id: tab.clone(),
+        workspace_id: "other-workspace".to_owned(),
+    });
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert(tab, "coord".to_owned());
+}
+
+#[test]
+fn watch_sends_duplicate_notices_only_with_the_notify_duty() {
+    // #2807 S-B(2): with the notify duty off, watch sends no duplicate
+    // notice; with it on, the coordinator gets one.
+    for notify in [false, true] {
+        let fixture = two_lanes();
+        foreign_duplicate(&fixture, "w2-dup");
+        let host = ScriptedHost::new();
+        let config = notify_config(&fixture, notify);
+        let options = WatchOptions {
+            interval: Duration::from_secs(60),
+            once: true,
+            check_only: false,
+            wrkslots: None,
+            state_dir: Some(fixture.root.join("watch")),
+            queue_stale: Duration::from_secs(600),
+        };
+        let health = crate::restore::watch(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &options,
+            None,
+        )
+        .unwrap();
+        let notices = fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.contains("duplicate of coord"))
+            .count();
+        assert_eq!(notices, usize::from(notify), "notify={notify}: {health}");
+    }
 }
 
 #[test]

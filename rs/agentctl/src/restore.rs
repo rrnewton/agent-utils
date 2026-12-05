@@ -4496,6 +4496,9 @@ pub fn restore<A: ManagedApi + ?Sized>(
                             Some("resumed-in-place" | "resumed-fresh")
                         )
                 });
+                if duplicate.is_some() {
+                    tidy_before_act(&pane.pane_id);
+                }
                 if duplicate.is_some() && client.close_pane(&pane.pane_id).is_ok() {
                     tidy.push(json!({
                         "pane_id": pane.pane_id, "tab_id": info.tab_id, "cwd": info.cwd,
@@ -5769,6 +5772,66 @@ fn profile_roles(registry: &Path) -> BTreeMap<String, String> {
 /// closed on missing evidence.
 const CENSUS_BUDGET: Duration = Duration::from_secs(60);
 
+/// How far one census's expensive probes may go: the production wall-clock
+/// budget, or a fixed number of probes, which makes a truncated census
+/// deterministic in tests (#2807).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum CensusLimit {
+    /// Stop probing once this much time has passed.
+    Budget(Duration),
+    /// Stop after this many probes.
+    Probes(usize),
+}
+
+/// The hook production passes as [`HygieneSeams::before_act`]: nothing.
+fn no_hook(_action: &crate::tabs::TabAction) {}
+
+/// A test-only hook run just before restore's tidy acts on a pane.
+#[cfg(test)]
+pub(crate) type TidyHook = Option<Box<dyn Fn(&str)>>;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only hook run just before restore's tidy acts on a pane (#2807).
+    pub(crate) static TIDY_BEFORE_ACT: std::cell::RefCell<TidyHook> =
+        std::cell::RefCell::new(None);
+}
+
+/// Run the test-only tidy hook for `pane`, when a test set one; nothing in
+/// production.
+fn tidy_before_act(_pane: &str) {
+    #[cfg(test)]
+    TIDY_BEFORE_ACT.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook(_pane);
+        }
+    });
+}
+
+/// Seams for one hygiene pass or listing (#2807): the census limit, the
+/// probe-rotation seed, and a hook run just before each action, so tests
+/// change the world between plan and act without sleeping. Production
+/// uses [`HygieneSeams::production`].
+pub(crate) struct HygieneSeams<'a> {
+    /// How far the census's probes may go.
+    pub(crate) limit: CensusLimit,
+    /// The probe-rotation seed; `None` seeds from the clock.
+    pub(crate) seed: Option<u64>,
+    /// Runs just before each action of a pass.
+    pub(crate) before_act: &'a dyn Fn(&crate::tabs::TabAction),
+}
+
+impl HygieneSeams<'static> {
+    /// The production seams: the wall-clock budget, a clock seed, no hook.
+    pub(crate) fn production() -> Self {
+        Self {
+            limit: CensusLimit::Budget(CENSUS_BUDGET),
+            seed: None,
+            before_act: &no_hook,
+        }
+    }
+}
+
 /// Build the pane facts of one census; the second return is true when
 /// the census budget cut the expensive probes short. A pane counts as
 /// claimed only on a verified claim ([`crate::tabs::claim_verified`],
@@ -5778,6 +5841,8 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
     panes: &[crate::client::Pane],
     labels_by_tab: &BTreeMap<String, String>,
     agents: &[crate::tabs::AgentFacts],
+    limit: CensusLimit,
+    seed: u64,
 ) -> (Vec<crate::tabs::PaneFacts>, bool) {
     let started = Instant::now();
     let mut facts: Vec<crate::tabs::PaneFacts> = Vec::with_capacity(panes.len());
@@ -5817,15 +5882,21 @@ fn census_pane_facts<A: ManagedApi + ?Sized>(
     // short, the unprobed tail is a different tail each pass instead of
     // the same panes starving forever.
     if !probe_order.is_empty() {
-        let rotation = (unix_now() as usize) % probe_order.len();
+        let rotation = (seed as usize) % probe_order.len();
         probe_order.rotate_left(rotation);
     }
     let mut truncated = false;
+    let mut probes = 0_usize;
     for index in probe_order {
-        if started.elapsed() > CENSUS_BUDGET {
+        let exhausted = match limit {
+            CensusLimit::Budget(budget) => started.elapsed() > budget,
+            CensusLimit::Probes(most) => probes >= most,
+        };
+        if exhausted {
             truncated = true;
             break;
         }
+        probes += 1;
         let pane_id = facts[index].pane_id.clone();
         facts[index].idle_shell = client.pane_is_idle_shell(&pane_id).unwrap_or(false);
         facts[index].composer_text = match client
@@ -5906,6 +5977,25 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
     host: &dyn Host,
     socket: Option<&Path>,
 ) -> Result<Value> {
+    tabs_listing_with(
+        client,
+        registry,
+        config,
+        host,
+        socket,
+        &HygieneSeams::production(),
+    )
+}
+
+/// [`tabs_listing`] with explicit [`HygieneSeams`].
+pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
+) -> Result<Value> {
     let manager = crate::subagents::ManagedAgents::new(client, registry)
         .map_err(|error| fail(error.to_string()))?;
     let names = registered_names(registry).unwrap_or_default();
@@ -5938,7 +6028,14 @@ pub fn tabs_listing<A: ManagedApi + ?Sized>(
         })
         .collect();
     let (pane_facts, census_truncated) =
-        census_pane_facts(client, &panes, &labels_by_tab, &agent_facts);
+        census_pane_facts(
+            client,
+            &panes,
+            &labels_by_tab,
+            &agent_facts,
+            seams.limit,
+            seams.seed.unwrap_or_else(|| unix_now() as u64),
+        );
     let mut order_tabs: Vec<(String, String)> = workspaces
         .iter()
         .filter_map(|workspace| {
@@ -6108,6 +6205,25 @@ pub fn tabs_apply<A: ManagedApi + ?Sized>(
     host: &dyn Host,
     socket: Option<&Path>,
 ) -> Result<Value> {
+    tabs_apply_with(
+        client,
+        registry,
+        config,
+        host,
+        socket,
+        &HygieneSeams::production(),
+    )
+}
+
+/// [`tabs_apply`] with explicit [`HygieneSeams`].
+pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
+) -> Result<Value> {
     let Some(_lock) = take_tab_hygiene_lock(registry)? else {
         return Ok(json!({
             "applied": false,
@@ -6138,6 +6254,7 @@ pub fn tabs_apply<A: ManagedApi + ?Sized>(
         &mut closed,
         socket,
         true,
+        seams,
     );
     let state = json!({
         "schema": "agentctl-tab-hygiene/v1",
@@ -6186,6 +6303,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     closed: &mut Vec<Value>,
     socket: Option<&Path>,
     suppress_viewers: bool,
+    seams: &HygieneSeams<'_>,
 ) -> Vec<Value> {
     let findings = Vec::new();
     let manager = match crate::subagents::ManagedAgents::new(client, registry) {
@@ -6296,7 +6414,14 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         })
         .collect();
     let (pane_facts, census_truncated) =
-        census_pane_facts(client, &panes, &labels_by_tab, &agent_facts_early);
+        census_pane_facts(
+            client,
+            &panes,
+            &labels_by_tab,
+            &agent_facts_early,
+            seams.limit,
+            seams.seed.unwrap_or_else(|| unix_now() as u64),
+        );
     // Ordering claims count only verified claims (#1971 cold review):
     // a stale record naming another team's pane must not rename or
     // reorder that team's tabs.
@@ -6458,6 +6583,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         viewer_workspace.as_deref(),
     );
     for action in actions {
+        (seams.before_act)(&action);
         match action {
             crate::tabs::TabAction::ClosePane {
                 pane_id,
@@ -6614,6 +6740,7 @@ pub fn watch<A: ManagedApi + ?Sized>(
                 &mut closed_bare_shells,
                 socket,
                 false,
+                &HygieneSeams::production(),
             ));
         }
         ensure_skipped(&mut findings, &config.duties);
@@ -6982,7 +7109,14 @@ mod tests {
             terminal_id: None,
         }];
         let (facts, truncated) =
-            census_pane_facts(&fake, &fake.panes.clone(), &BTreeMap::new(), &agents);
+            census_pane_facts(
+                &fake,
+                &fake.panes.clone(),
+                &BTreeMap::new(),
+                &agents,
+                CensusLimit::Budget(CENSUS_BUDGET),
+                0,
+            );
         assert!(!truncated);
         assert_eq!(
             fake.pane_info_calls.lock().unwrap().len(),
