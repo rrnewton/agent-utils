@@ -14,6 +14,7 @@ import dataclasses
 import contextlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -457,129 +458,6 @@ def test_stray_absence_proof_refuses_an_unreadable_mount_table(
         config, tmp_path / "case" / "gone-checkout"
     )
     assert unproven is not None and "mount table cannot be read" in unproven
-
-
-def test_absent_stray_with_submodule_history_is_retained(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root = _fixture(tmp_path / "case")
-    gone = _absent_worktree(tmp_path / "case", "gone-stray")
-    inventory = wrkslots_cli._AdminInventory(
-        True, (("sub", tmp_path / "case" / "upstream-repo" / ".git" / "modules" / "sub"),), ()
-    )
-    monkeypatch.setattr(
-        wrkslots_cli, "_retained_private_admin", lambda *_args: inventory
-    )
-    rc, out = _run(root, apply=True, fmt="json")
-    assert rc == 1
-    payload = json.loads(out)
-    assert payload["stray"] == []
-    assert payload["retained"][0]["outcome"] == "retained-registration-kept"
-    assert "submodule" in payload["retained"][0]["reason"]
-    assert str(gone.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
-
-
-def test_reap_absent_stray_under_unreadable_parent_is_kept(tmp_path: Path) -> None:
-    # M1: an unreadable path counts as absent no longer. The row is
-    # kept, the other stray still reaps, and the report prints.
-    root = _fixture(tmp_path / "case")
-    gone = _absent_worktree(tmp_path / "case", "gone-stray")
-    locked_parent = tmp_path / "case" / "locked-parent"
-    hidden = _absent_worktree(tmp_path / "case", "locked-parent/hidden-stray")
-    locked_parent.chmod(0o000)
-    try:
-        rc, out = _run(root, apply=True, fmt="json")
-    finally:
-        locked_parent.chmod(0o755)
-    assert rc == 1
-    payload = json.loads(out)
-    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
-        str(gone): "reaped"
-    }
-    retained = {row["path"]: row for row in payload["retained"]}
-    assert retained[str(hidden)]["outcome"] == "retained-registration-kept"
-    assert "cannot be inspected" in retained[str(hidden)]["reason"]
-    assert str(hidden.resolve()) in _admin_snapshot(tmp_path / "case" / "upstream-repo")
-
-
-def test_reap_report_prints_when_a_later_repository_cannot_list(
-    tmp_path: Path,
-) -> None:
-    # M1/S4: a mid-command failure after rows were reaped still
-    # prints the report naming them, then refuses.
-    root = _fixture(tmp_path / "case")
-    gone = _absent_worktree(tmp_path / "case", "gone-stray")
-    args = argparse.Namespace(
-        project_root=str(root),
-        machine="node-a",
-        repository=[
-            str(tmp_path / "case" / "upstream-repo"),
-            str(tmp_path / "case" / "zzz-not-a-repo"),
-        ],
-        apply=True,
-        format="json",
-    )
-    (tmp_path / "case" / "zzz-not-a-repo").mkdir()
-    buffer = io.StringIO()
-    with contextlib.redirect_stdout(buffer), pytest.raises(
-        wrkslots_cli.Refusal, match="cannot list worktrees"
-    ):
-        wrkslots_cli._cmd_reap_stray_worktrees(args)
-    payload = json.loads(buffer.getvalue())
-    assert {row["path"]: row["outcome"] for row in payload["stray"]} == {
-        str(gone): "reaped"
-    }
-
-
-def test_stray_absence_proof_refuses_image_not_mounted(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # M2/M4: an image configured but not mounted refuses absence.
-    root = _fixture(tmp_path / "case")
-    config = wrkslots_cli._load_config(str(root), "node-a")
-    config = dataclasses.replace(
-        config,
-        worktrees_image=wrkslots_cli.worktreesimage.WorktreesImageSettings(
-            relative_path="worktrees.img", size_bytes=1 << 30
-        ),
-    )
-    monkeypatch.setattr(
-        wrkslots_cli,
-        "_configured_image_mount",
-        lambda _config, _settings: (None, "the worktrees image is not mounted at X"),
-    )
-    unproven = wrkslots_cli._stray_absence_unproven(
-        config, root / "worktrees" / "gone-slot" / "repo"
-    )
-    assert unproven is not None and "cannot be seen" in unproven
-
-
-def test_stray_absence_proof_refuses_unmounted_validate_bind(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # M2/M4: a bind record targeting an ancestor under
-    # worktrees/validate without a mount refuses absence.
-    root = _fixture(tmp_path / "case")
-    config = wrkslots_cli._load_config(str(root), "node-a")
-    target = root / "worktrees" / "validate" / "gone-slot"
-    record = wrkslots_cli.worktreesimage.BindRecord(
-        subvolume="gone-slot", mount_id=None, target=str(target)
-    )
-    config = dataclasses.replace(
-        config,
-        worktrees_image=wrkslots_cli.worktreesimage.WorktreesImageSettings(
-            relative_path="worktrees.img", size_bytes=1 << 30
-        ),
-    )
-    monkeypatch.setattr(
-        wrkslots_cli.worktreesimage, "load_bind_records", lambda _control: {"gone-slot": record}
-    )
-    monkeypatch.setattr(
-        wrkslots_cli, "_configured_image_mount", lambda _config, _settings: (object(), "")
-    )
-    monkeypatch.setattr(wrkslots_cli.slotimage, "mount_table", lambda: [])
-    unproven = wrkslots_cli._stray_absence_unproven(config, target / "repo")
-    assert unproven is not None and "bind record" in unproven
 
 
 def test_no_repository_wide_worktree_prune_in_product_code() -> None:

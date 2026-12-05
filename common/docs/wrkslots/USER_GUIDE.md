@@ -1331,7 +1331,9 @@ already gone when rechecked is reported `reaped`. Absent-stray retirement runs i
 edition: the other edition refuses absent strays by name (`retained-absent-python-only`), and
 the soak wrapper routes `--apply` to Python. Reap judges absence in the caller's mount view,
 so run it where the slots' mounts are visible, and it refuses `--apply` while a mutation
-journal is outstanding.
+journal is outstanding. One known limit remains: per-slot-image registrations carry no lock,
+so another project's unmounted per-slot-image slot sharing the source repository cannot be
+distinguished from a deleted checkout and its registration is retired, as the old prune did.
 
 ### Prompt, deterministic teardown: `--unit-proof` (#2392)
 

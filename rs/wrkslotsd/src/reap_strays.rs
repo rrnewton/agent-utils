@@ -154,20 +154,20 @@ pub(crate) fn reap_stray_worktrees(
 ) -> Result<(String, bool)> {
     let (cfg, _selected) = load_cfg(root, machine_override)?;
     if apply {
-        if let Ok(entries) = std::fs::read_dir(&cfg.control) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if (name.starts_with("ACTIVE.")
-                    || name.starts_with("CREATE.")
-                    || name.starts_with("FINISH."))
-                    && name.ends_with(".journal")
-                {
-                    return Err(format!(
-                        "an interrupted mutation is recorded in {}; run 'wrkslots recover' first; nothing was reaped",
-                        entry.path().display()
-                    ));
-                }
-            }
+        // Outstanding journals include event-log pending operations,
+        // as the Python edition counts them; a listing failure
+        // refuses rather than passing silently.
+        let journals = crate::journals_state::parse_journals(root)?;
+        if let Some(first) = journals
+            .get("journals")
+            .and_then(Value::as_array)
+            .and_then(|names| names.first())
+            .and_then(Value::as_str)
+        {
+            return Err(format!(
+                "an interrupted mutation is recorded in {}; run 'wrkslots recover' first; nothing was reaped",
+                cfg.control.join(first).display()
+            ));
         }
     }
     let mut owned: BTreeSet<PathBuf> = BTreeSet::new();
@@ -436,7 +436,30 @@ pub(crate) fn reap_stray_worktrees(
                     continue;
                 }
             }
-            if path.exists() {
+            let path_present = match std::fs::symlink_metadata(&path) {
+                Ok(metadata) => Some(metadata.is_dir()),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(error) => {
+                    retained.push(json!({
+                        "repository": row["repository"], "path": row["path"],
+                        "head": row["head"], "branch": row["branch"],
+                        "outcome": "retained-registration-kept",
+                        "reason": format!(
+                            "registration kept: path {} cannot be inspected ({error})",
+                            path.display()
+                        ),
+                    }));
+                    continue;
+                }
+            };
+            if path_present == Some(true) {
                 match worktree_lock_state(repository, &path) {
                     Ok(Some((true, reason))) => {
                         retained.push(json!({
@@ -499,7 +522,7 @@ pub(crate) fn reap_stray_worktrees(
                         "outcome": "retained-remove-failed", "reason": error,
                     })),
                 }
-            } else if lexists(&path) {
+            } else if path_present == Some(false) {
                 retained.push(json!({
                     "repository": row["repository"], "path": row["path"],
                     "head": row["head"], "branch": row["branch"],

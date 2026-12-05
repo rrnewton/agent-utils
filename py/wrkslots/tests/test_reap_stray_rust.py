@@ -146,7 +146,7 @@ def _absent_shape(
     rc, _out, err = _python_create(root, fmt="json")
     assert rc == 0, err
     slot_checkout = root / "worktrees" / "slot-b" / "repo"
-    nested = slot_checkout / ".Muse" / "worktrees" / "nested-wt"
+    nested = slot_checkout / ".muse" / "worktrees" / "nested-wt"
     nested.parent.mkdir(parents=True)
     _git(
         base / "upstream-repo",
@@ -228,6 +228,7 @@ def test_reap_absent_stray_rust_refuses_python_serves(tmp_path: Path) -> None:
         )
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="chmod 000 does not deny root")
 def test_reap_absent_stray_rust_unreadable_parent_refuses(tmp_path: Path) -> None:
     # M1/M4: this edition refuses absent strays before any proof or
     # delete, so an unreadable parent changes nothing: the row is

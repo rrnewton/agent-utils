@@ -64565,17 +64565,21 @@ def _stray_absence_unproven(config: Config, path: Path) -> str | None:
     image_entry, why = _configured_image_mount(config, settings)
     if image_entry is None:
         return f"its absence cannot be seen here ({why})"
-    relative = Path(os.path.relpath(path, managed))
-    parts = relative.parts
-    if len(parts) >= 2 and parts[0] in {"slots", "validate"}:
-        slot_name, slot_dir = parts[1], managed / parts[0] / parts[1]
-    elif parts and parts[0] not in {"slots", "validate"}:
-        slot_name, slot_dir = parts[0], managed / parts[0]
-    else:
+    validate_dir = _validate_slots_directory(config)
+    slot_dir: Path | None = None
+    for ancestor in (path, *path.parents):
+        if ancestor.parent in (managed, managed / "slots", validate_dir):
+            slot_dir = ancestor
+            break
+        if ancestor == managed:
+            break
+    if slot_dir is None or slot_dir == managed:
         return f"{path} is a managed worktrees directory itself"
+    slot_name = slot_dir.name
+    is_validate = slot_dir.parent == validate_dir
     if settings.direct:
         layer = image_entry
-        if parts[0] == "validate":
+        if is_validate:
             external = _validate_slots_directory(config)
             if external != worktreesimage.validate_image_dir(config.worktrees):
                 bound, stacked = _topmost_mount_at(table, external)
@@ -64678,6 +64682,59 @@ def _stray_admin_matches(
     return matches
 
 
+def _stray_submodule_inventory(admin: Path) -> _AdminInventory:
+    """Count one known admin directory's private submodule repositories.
+
+    The stray flow already knows the exact admin directory, so it
+    inventories that directory by name instead of searching by
+    gitdir text (which a relative gitdir defeats). The walk mirrors
+    the bounded inventory the validate routes use: module
+    directories under ``modules/``, at most 4,096 entries and 16
+    levels, never following a symlink; a symlink, an unreadable
+    entry or a bound exceeded makes the inventory incomplete.
+    """
+
+    modules_root = admin / "modules"
+    if not os.path.lexists(modules_root):
+        return _AdminInventory(True, (), ())
+    modules: list[tuple[str, Path]] = []
+    reasons: list[str] = []
+    seen = 0
+
+    def visit(directory: Path, prefix: str, depth: int) -> None:
+        nonlocal seen
+        if depth > 16:
+            reasons.append(f"the submodule walk under {directory} exceeded its depth bound")
+            return
+        try:
+            entries = sorted(os.scandir(directory), key=lambda entry: entry.name)
+        except OSError as exc:
+            reasons.append(f"cannot list {directory} ({exc})")
+            return
+        for entry in entries:
+            seen += 1
+            if seen > 4096:
+                reasons.append("the submodule walk exceeded its entry bound")
+                return
+            try:
+                metadata = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                reasons.append(f"cannot inspect {entry.path} ({exc})")
+                continue
+            if stat.S_ISLNK(metadata.st_mode):
+                reasons.append(f"{entry.path} is a symlink")
+                continue
+            if not stat.S_ISDIR(metadata.st_mode):
+                continue
+            name = f"{prefix}{entry.name}"
+            if (Path(entry.path) / "HEAD").is_file():
+                modules.append((name, Path(entry.path)))
+            visit(Path(entry.path), f"{name}/", depth + 1)
+
+    visit(modules_root, "", 0)
+    return _AdminInventory(not reasons, tuple(modules), tuple(reasons))
+
+
 def _retire_absent_stray_registration(
     config: Config, vcs: _GitVcs, repository: Path, path: Path
 ) -> tuple[bool, str, str]:
@@ -64758,7 +64815,7 @@ def _retire_absent_stray_registration(
                     "is kept"
                 )
             return False, "retained-locked", reason
-        inventory = _retained_private_admin(repository, (path, registered))
+        inventory = _stray_submodule_inventory(common / "worktrees" / admin)
         if not inventory.complete:
             return False, kept, (
                 "registration kept: the private submodule repositories "
@@ -64856,16 +64913,19 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
         validate_siblings = sorted(validate_dir.iterdir())
     except OSError:
         validate_siblings = []
+    parent_listings: dict[Path, list[Path]] = {}
     for state in states:
         for record in state.slots:
             slot_dir = _slot_directory(config, record.slot, record.slot_type)
             owned.add(slot_dir)
             # A checkout under a live removal's fenced path is mid-
             # removal, never a stray: its fenced sibling tree is owned.
-            try:
-                siblings = sorted(slot_dir.parent.iterdir())
-            except OSError:
-                siblings = []
+            if slot_dir.parent not in parent_listings:
+                try:
+                    parent_listings[slot_dir.parent] = sorted(slot_dir.parent.iterdir())
+                except OSError:
+                    parent_listings[slot_dir.parent] = []
+            siblings = parent_listings[slot_dir.parent]
             fenced_prefix = f".{record.slot}.fenced.{record.generation}."
             owned.update(
                 sibling for sibling in siblings if sibling.name.startswith(fenced_prefix)
@@ -65097,7 +65157,12 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
                     retained.append({**row, "outcome": outcome, "reason": reason})
                     return
             reaped.append({**row, "outcome": "reaped", "rescue_ref": rescue_ref})
-        except (Refusal, OSError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 -- keeping the row is fail-closed
+            print(
+                f"wrkslots: reap-stray-worktrees kept {path} after an "
+                f"unexpected error ({type(exc).__name__}: {exc})",
+                file=sys.stderr,
+            )
             retained.append(
                 {
                     **row,
@@ -65108,9 +65173,13 @@ def _cmd_reap_stray_worktrees(args: argparse.Namespace) -> int:
 
     fatal: Refusal | None = None
     for repository in sorted(repositories, key=str):
-        listed = vcs._run(
-            repository, ["worktree", "list", "--porcelain", "-z"], check=False
-        )
+        try:
+            listed = vcs._run(
+                repository, ["worktree", "list", "--porcelain", "-z"], check=False
+            )
+        except (Refusal, OSError, ValueError) as exc:
+            fatal = Refusal(f"cannot list worktrees of {repository}: {exc}")
+            break
         if listed.returncode != 0:
             fatal = Refusal(
                 f"cannot list worktrees of {repository}: {listed.stderr.strip()}"
@@ -79739,8 +79808,9 @@ def _retire_exact_registrations(
     deleted) is touched; a registration naming any other path -- another
     slot's, even one whose directory is invisible to this caller right now --
     is never read past its ``gitdir`` file. Such a directory is kept when it is
-    locked (wrkslots' own lock was dropped before the delete; any other lock is
-    not ours) or when the checkout path exists again. Otherwise it is moved
+    locked (a caller drops wrkslots' own lock before the delete only where
+    its record-based proof permits; any lock still present keeps it) or when
+    the checkout path exists again. Otherwise it is moved
     out of ``worktrees/`` in one ``renameat2(RENAME_NOREPLACE)``, the path is
     checked again (if it reappeared the directory is moved back and kept), and
     only then deleted, descriptor-relative on one mount. No Git command that
@@ -79892,6 +79962,8 @@ def _retire_one(
                     why = "kept-locked"
                 elif os.path.lexists(registered):
                     why = "kept-path-exists"
+                elif recheck is not None and (again_unproven := recheck()) is not None:
+                    why = f"kept: {again_unproven}"
             if why is None:
                 _write_retirement_proof(retired_fd, moved, identity)
         except BaseException as exc:
