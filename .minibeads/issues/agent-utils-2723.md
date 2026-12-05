@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-summaries-agent-cert-named: an agent certificate in place of the user''s is named in healthz and the summaries banner, not shown as a raw 403'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-summhealth
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - summaries
 created_at: 2026-12-03T20:13:00-05:00
-updated_at: 2026-12-03T21:04:00-05:00
+updated_at: 2026-12-05T11:05:00-05:00
 ---
 
 # Description
@@ -75,3 +75,26 @@ or certificate location. The corrected acceptance is keyed on OBSERVED outcomes:
   them — sits behind a tap or disclosure in the same banner (R5: status as a
   short line, detail one tap away). The six-line server prose the #2720 design
   review found is not shown in the open banner.
+
+Closed 2026-12-05: landed as b6a3a233952b5c038d53dccde75554723be8a52d on
+github/main (owner-priority gate ticket 1796483401250303769-89e51c49, pass,
+268 steps). Summaries health is now keyed on observed gateway outcomes: an
+agent-identity 403 is named at once on healthz and the banner ("summaries
+blocked: the AI gateway requires an agent identity for this request"), a
+success clears it, other failures get plain categorised reasons with the raw
+gateway body only in server logs, and every flip logs once. The posting
+account the provider reports is compared with the owner's accounts and the
+expected posting account: the banner and Settings name the username, healthz
+carries only the standing word, and diagnostics and client-config name the
+username and id behind authentication. The banner shows one short chip per
+standing with the full reasons behind its Details disclosure.
+
+Evidence: the split pre-gate runs (whole Rust suite green after the
+reset-stream fix; both browser checks green; 61 stills plus the
+long-posting-name still, all from the landed tree), the dynamic loopback
+evidence (degraded pushed, then cleared by push, on both streams), and the
+green gate row above. The first split run's red (the attach frame sent
+after a reset frame; a reset stream carried on) was fixed by dropping the
+attach standing on reset streams, with stream-frame tests covering it.
+
+Follow-up: #2831 (the summarizer banner), stacked on this change.
