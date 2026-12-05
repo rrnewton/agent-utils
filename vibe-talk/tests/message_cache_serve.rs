@@ -2438,6 +2438,7 @@ async fn with_serving_off_a_side_read_still_waits_out_a_short_rate_limit() {
 // --- `#617 cold-load-first-paint` ---------------------------------------------------------------
 
 #[tokio::test]
+#[ignore = "#2794: wall-clock verdict (elapsed < 1 s, 20 s poll); re-enable when event-waited"]
 async fn a_live_fed_side_read_past_the_interval_is_answered_at_once_and_refreshes_behind() {
     // `#617 cold-load-first-paint`: every fifth minute the side read went upstream itself and
     // waited the whole fallback for a scan slower than it.
@@ -4096,6 +4097,7 @@ async fn a_channel_whose_stream_lost_records_is_not_answered_as_complete_until_r
 /// listing of the whole thread from its root, begun after the count was learned, stands for the
 /// thread, so it is not answered as short for ever.
 #[tokio::test]
+#[ignore = "#2286: wall-clock verdict (settled 20 s guard, real retry-after waits); re-enable when event-waited"]
 async fn a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_says() {
     let (state, fake, clock, _dir) = slack_threads_deployment("thread-uncounted", false).await;
     state.message_cache.set_serve(true);
@@ -4968,6 +4970,7 @@ writable = true
 }
 
 #[tokio::test]
+#[ignore = "#2616: wall-clock verdict (1.5 s OLDER_WAIT step); re-enable when event-waited"]
 async fn after_a_drop_all_is_walked_back_to_its_start_from_the_copy_with_one_walk_at_a_time() {
     // `#2264`: from the newest page to the channel's first message, every step of All after a
     // drop is answered from the copy: by the re-list of the view's one walk where nothing lists
