@@ -5202,6 +5202,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
             await new Promise((resolve) => setTimeout(resolve, 500));
           }
           const freshOlder = fresh && fresh.threads ? (fresh.threads.find((x) => x.id === t.older) || {}).binding : null;
+          const freshServed = fresh && fresh.threads ? fresh.threads.map((x) => [x.id, x.binding && x.binding.state, x.root ? x.root.content.slice(0, 24) : null]) : fresh;
           const newer = card(t.newer);
           const m = marker(t.newer);
           const range = document.createRange();
@@ -5223,7 +5224,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
             dist: chip.left - text.right, textWidth: text.width,
             overlapAge: overlap(box, age), topDelta: Math.abs(box.top - age.top),
             boxHeight: box.height, factsHeight: facts.getBoundingClientRect().height,
-            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null, olderDecoration, olderPresent: !!olderMarker, freshOlder: freshOlder ? freshOlder.state : null,
+            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null, olderDecoration, olderPresent: !!olderMarker, freshOlder: freshOlder ? freshOlder.state : null, freshServed,
           };
         }"""
     )
