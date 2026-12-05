@@ -1714,15 +1714,31 @@ mod tests {
         let slow_scan = SNAPSHOT_TTL + Duration::from_millis(1);
         ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.set(slow_scan));
         let first = subtree_cpu_seconds(pid);
-        let key = registry().lock().unwrap().compatibility.get(&pid).map(|entry| entry.0.key);
+        let key = registry()
+            .lock()
+            .unwrap()
+            .compatibility
+            .get(&pid)
+            .map(|entry| entry.0.key);
         let second = subtree_cpu_seconds(pid);
-        let again = registry().lock().unwrap().compatibility.get(&pid).map(|entry| entry.0.key);
+        let again = registry()
+            .lock()
+            .unwrap()
+            .compatibility
+            .get(&pid)
+            .map(|entry| entry.0.key);
         ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.set(Duration::ZERO));
         CLOCK_OFFSET.with(|offset| offset.set(Duration::ZERO));
         let _ = child.kill();
         let _ = child.wait();
-        assert!(first.is_some() && second.is_some(), "readings {first:?} {second:?}");
-        assert!(key.is_some(), "no compatibility entry after the first reading");
+        assert!(
+            first.is_some() && second.is_some(),
+            "readings {first:?} {second:?}"
+        );
+        assert!(
+            key.is_some(),
+            "no compatibility entry after the first reading"
+        );
         assert_eq!(
             again, key,
             "the second call made a new owner: the entry expired during its own scan"
