@@ -8,7 +8,7 @@ labels:
 - agentctl
 - testing
 created_at: 2026-11-21T12:45:00-05:00
-updated_at: 2026-11-30T14:01:00-05:00
+updated_at: 2026-12-05T00:26:00-05:00
 ---
 
 # Description
@@ -158,3 +158,5 @@ The holder scan's 600 s timeouts in the two image unmount tests are the #2372 su
   - Outside #2065, noted for #2382's audit annex: `cross.herdr-run.differential`, `rust.merge-queue.test` and `vibe-talk.check.documents-browser` were red in the discovery gate.
 
 2026-11-30, cl-flaketriage for coordb (liaison decision under owner rule 346): `test_census_late_fork.py::test_naming_matches_read_argv_and_environ_from_proc` is quarantined in code by the commit "wrkslots tests: quarantine the #2065 census naming check in code (rule 346)", with `@pytest.mark.load_quarantine(issue="#2065", reason=...)`. It is excluded from the shards by default and named in the run summary. It still runs on demand with `WRKSLOTS_INCLUDE_QUARANTINED=1` or `-m load_quarantine`. Its logged reds 11-28 to 11-30: `python.wrkslots.shard-13` on 4eca6aa1b and `python.wrkslots.shard-5` on 6c8354d6c, both heads that did not touch `py/wrkslots`.
+
+2026-12-05, cl-flaketriage: `test_lifecycle.py::test_batch_census_two_selected_trees_cannot_mask_socket_holder` (dated quarantine, issue #2065) ran out on 2026-12-05 with its fix not landed. It is extended to 2026-12-12, with 'fix not landed, #2065 open' on its line. Its fix is folded into #2806's, which has the same real-census 22 s pattern; #2806 says so too. If it is still unfixed on 2026-12-12, it goes back to the liaison (no silent extension).

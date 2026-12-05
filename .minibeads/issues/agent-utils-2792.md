@@ -9,7 +9,7 @@ labels:
 - wrkslots
 - wrkviz
 created_at: 2026-12-04T14:37:00-05:00
-updated_at: 2026-12-04T22:20:00-05:00
+updated_at: 2026-12-05T00:19:00-05:00
 ---
 
 # Description
@@ -254,3 +254,9 @@ Evidence, one small run with each test in its own user scope, load1 167 to 197:
 - Main's form (shebang, chmod, the bare path), with the held writer kept, is RED: "fatal: cannot exec '<scratch>/fake-ssh': Text file busy". After restoring, the test passes again.
 - The wrkslotsd lib suite: 261 passed, 3 ignored, 1 failed. The failure is `validation_exclusion::tests::trusted_root_uses_configured_candidate_on_same_filesystem`, which needs a root-owned sticky parent on the same filesystem and finds none under my scratch TMPDIR. It is the same environment red as in change 1's local run; it passed in change 1's gate.
 - Clippy on wrkslotsd (all targets, warnings denied) is clean. `cargo fmt --check` wanted rustfmt's own layout for the shim write, applied as printed.
+
+## Change 2 gate: first result FLAKY (2026-12-05, cl-flaketriage)
+
+The first full gate on c510f825e (run 1796441675508259190-4e38eac7, 67 steps) failed one step: `python-lifecycle.host.shard-1`, 1 failed, 98 passed. The failure was `test_bounded_lsof_reports_installed_binary_file_and_alias_matches`, "privileged read-only census exceeded 21.9997s", at step load1 146 to 190. It is counted as FLAKY. The test is Python wrkslots running lsof under a real 22 s budget, and change 2 touches only Rust test code. Tracked as #2806.
+
+A one-step rerun of that step on c510f825e was planned, but it was not run. The same test failed the same way on an unrelated head, b0d212762 (#2804, which touches no wrkslots file): in its gate 1796444554703032682-091eccd2 and alone in its rerun 1796447066474548401-421dc0f5. The liaison waived the step for both heads instead (STEP-WAIVER c510f825 and b0d21276, `python-lifecycle.host.shard-1`). Change 2 landed as 6958340b3 (three commits, ec66a51d9 to 6958340b3). The test file and this issue file are byte-identical to the gated c510f825e. The case is being quarantined under #1267. This section records the first result as it was; no later green replaces it.

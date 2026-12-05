@@ -8,7 +8,7 @@ labels:
 - hot-host
 - remove
 created_at: 2026-11-28T07:53:00-05:00
-updated_at: 2026-11-28T07:53:00-05:00
+updated_at: 2026-12-05T00:26:00-05:00
 ---
 
 # Description
@@ -52,3 +52,5 @@ Related:
 - #2065: the hot-host census tests; the two quarantined cases name this issue.
 - #2418: the git helper race; a different hot-host remove refusal.
 - #954: the per-submodule growth of the item budget.
+
+2026-12-05, cl-flaketriage: the three `test_shared_submodules.py` remove cases quarantined under this issue (`test_remove_accepts_shared_placed_submodule_in_flat_layout`, `test_remove_never_loses_index_only_blob_of_private_clone`, `test_remove_keeps_every_linked_worktree_index_of_private_clone`) ran out on 2026-12-05 with this fix not landed. Each is extended to 2026-12-12, with 'fix not landed, #2459 open' on its line, and they stay with this issue. If this is still unfixed on 2026-12-12, they go back to the liaison (no silent extension).
