@@ -10598,7 +10598,7 @@ SCENES: tuple[Scene, ...] = (
                 "const range = document.createRange(); range.selectNodeContents(textNode); "
                 "const text = range.getBoundingClientRect(); "
                 "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
-                "return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= 11; })()",
+                "const gap = parseFloat(getComputedStyle(card).columnGap) || 0; return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= gap + 1; })()",
             ),
             (
                 "the pinned marker overlaps neither age nor title and adds no line",
@@ -10629,7 +10629,7 @@ SCENES: tuple[Scene, ...] = (
                 "const line = parseFloat(getComputedStyle(count).lineHeight); "
                 "const overlap = box.left < ageBox.right - 0.5 && ageBox.left < box.right - 0.5; "
                 "return !marker.hidden && marker.getAttribute('data-binding-state') === 'pinned' "
-                "&& countBox.left - text.right >= 0 && countBox.left - text.right <= 11 && !overlap "
+                "&& countBox.left - text.right >= 0 && countBox.left - text.right <= (parseFloat(getComputedStyle(document.getElementById('thread-card')).columnGap) || 0) + 1 && !overlap "
                 "&& countBox.height <= 2 * line + 1 && document.documentElement.scrollWidth <= window.innerWidth; })()",
             ),
         ),
@@ -10652,7 +10652,7 @@ SCENES: tuple[Scene, ...] = (
                 "const age = card.querySelector('.side-card-age').getBoundingClientRect(); "
                 "const box = marker.getBoundingClientRect(); "
                 "const overlap = box.left < age.right - 0.5 && age.left < box.right - 0.5 && box.top < age.bottom - 0.5 && age.top < box.bottom - 0.5; "
-                "return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= 11 && !overlap "
+                "const gap = parseFloat(getComputedStyle(card).columnGap) || 0; return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= gap + 1 && !overlap "
                 "&& document.documentElement.scrollWidth <= window.innerWidth; })()",
             ),
         ),
