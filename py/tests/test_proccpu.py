@@ -732,7 +732,9 @@ def test_native_ptrace_reparent_keeps_zombie_until_real_parent_reaps(native_help
                 child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
-def test_native_public_compatibility_and_unusual_comm(native_helper: Path) -> None:
+def test_native_public_compatibility_and_unusual_comm(native_helper: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    offset = [0.0]
+    monkeypatch.setattr(cpu, "_clock", lambda: time.monotonic() + offset[0])
     with subprocess.Popen([str(native_helper), "comm"], start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         assert child.stdin is not None
         zombie = int(_line(child))
@@ -745,7 +747,8 @@ def test_native_public_compatibility_and_unusual_comm(native_helper: Path) -> No
         assert cpu._compat[child.pid][0].key == key
         explicit = cpu.subtree_cpu_seconds(child.pid, proc_root=Path("/proc"))
         assert explicit is not None and explicit >= first
-        time.sleep(cpu._SNAPSHOT_TTL_S + .05)
+        # Past the TTL on the cache's clock, not by sleeping (#2773).
+        offset[0] += cpu._SNAPSHOT_TTL_S + .05
         later = cpu.subtree_cpu_seconds(child.pid)
         assert later is not None and later >= first
         assert cpu._compat[child.pid][0].key != key

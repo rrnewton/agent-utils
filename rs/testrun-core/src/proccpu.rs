@@ -710,6 +710,9 @@ thread_local! {
     /// Moves this thread's compatibility-cache clock forward this far during the next live
     /// procfs scan, standing in for a scan that took that long (#2773).
     static ADVANCE_DURING_NEXT_SCAN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// Freezes this thread's compatibility-cache clock at an instant, so that only
+    /// CLOCK_OFFSET moves it and no real time can pass between two calls (#2773).
+    static FROZEN_CLOCK: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
 /// The compatibility cache's clock: `Instant::now()`, which a test on this thread can move
@@ -717,7 +720,11 @@ thread_local! {
 fn compat_now() -> Instant {
     let now = Instant::now();
     #[cfg(test)]
-    let now = now + CLOCK_OFFSET.with(std::cell::Cell::get);
+    let now = {
+        let base = FROZEN_CLOCK.with(std::cell::Cell::get).unwrap_or(now);
+        let offset = CLOCK_OFFSET.with(std::cell::Cell::get);
+        base.checked_add(offset).unwrap_or(base)
+    };
     now
 }
 impl Source for KernelSource<'_> {
@@ -1704,6 +1711,12 @@ mod tests {
     /// the TTL, and the call right after it must reuse the same owner.
     #[test]
     fn a_slow_first_scan_does_not_expire_its_own_compatibility_entry() {
+        // Alone in its own process, so no other test thread uses the global registry meanwhile.
+        if run_isolated_native_case(
+            "proccpu::tests::a_slow_first_scan_does_not_expire_its_own_compatibility_entry",
+        ) {
+            return;
+        }
         use std::os::unix::process::CommandExt;
         let mut child = std::process::Command::new("/bin/sleep")
             .arg("30")
@@ -1711,6 +1724,9 @@ mod tests {
             .spawn()
             .unwrap();
         let pid = child.id();
+        // The cache's clock moves only when this test moves it: real time cannot expire the
+        // entry between the two calls, whatever the host's load.
+        FROZEN_CLOCK.with(|clock| clock.set(Some(Instant::now())));
         let slow_scan = SNAPSHOT_TTL + Duration::from_millis(1);
         ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.set(slow_scan));
         let first = subtree_cpu_seconds(pid);
@@ -1727,8 +1743,10 @@ mod tests {
             .compatibility
             .get(&pid)
             .map(|entry| entry.0.key);
+        registry().lock().unwrap().compatibility.remove(&pid);
         ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.set(Duration::ZERO));
         CLOCK_OFFSET.with(|offset| offset.set(Duration::ZERO));
+        FROZEN_CLOCK.with(|clock| clock.set(None));
         let _ = child.kill();
         let _ = child.wait();
         assert!(
