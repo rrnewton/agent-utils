@@ -864,6 +864,107 @@ impl ChatClient for FakeDiscord {
         self.lock().threading_enabled
     }
 
+    /// Post inside a thread as Discord does (`#2812`): the first reply forms the thread
+    /// on its root (the root gains its record, threading turns on), later replies join
+    /// it and raise its exact count.
+    async fn post_in_thread(
+        &self,
+        channel: &ChannelId,
+        thread_id: &str,
+        content: &str,
+        _reply_to: Option<&MessageId>,
+    ) -> Result<Message, ChatError> {
+        if let Some(unknown) = self.unknown_channel(channel) {
+            return Err(unknown);
+        }
+        let mut state = self.lock();
+        let root_at = state
+            .messages
+            .iter()
+            .position(|held| {
+                &held.channel_id == channel
+                    && (held.id.as_str() == thread_id
+                        || held
+                            .thread
+                            .as_ref()
+                            .is_some_and(|thread| thread.is_root && thread.id == thread_id))
+            })
+            .ok_or_else(|| {
+                ChatError::Refused(format!("no thread {thread_id} in this channel to post in"))
+            })?;
+        state.threading_enabled = true;
+        let root_id = state.messages[root_at].id.clone();
+        if state.messages[root_at].thread.is_none() {
+            state.messages[root_at].thread = Some(crate::threads::MessageThread {
+                class: None,
+                id: thread_id.to_owned(),
+                root_message_id: Some(root_id.clone()),
+                is_root: true,
+                broadcast: false,
+                reply_count: Some(0),
+                reply_count_exact: true,
+                hue: None,
+                display_name: None,
+                summary: None,
+                unread_count: None,
+                unread_exact: false,
+                last_reply_at: None,
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                pinned: None,
+                root_done: None,
+                replies_done: None,
+                binding: None,
+            });
+        }
+        if let Some(thread) = state.messages[root_at].thread.as_mut() {
+            thread.reply_count = Some(thread.reply_count.unwrap_or(0).saturating_add(1));
+            thread.reply_count_exact = true;
+        }
+        drop(state);
+        let id = self.seed(channel, "vibe-talk", content);
+        let mut state = self.lock();
+        let message = state
+            .messages
+            .iter_mut()
+            .find(|held| held.id == id)
+            .expect("the message just seeded is present");
+        message.thread = Some(crate::threads::MessageThread {
+            class: None,
+            id: thread_id.to_owned(),
+            root_message_id: Some(root_id),
+            is_root: false,
+            broadcast: false,
+            reply_count: None,
+            reply_count_exact: false,
+            hue: None,
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        let message = message.clone();
+        state.posted.push(PostedMessage {
+            channel: channel.clone(),
+            content: content.to_owned(),
+            reply_to: None,
+        });
+        Ok(message)
+    }
+
     fn defuses_mentions(&self, _channel: &ChannelId) -> bool {
         self.lock().defuses_mentions
     }
@@ -1508,6 +1609,58 @@ mod tests {
             Some((None, false)),
             "an uncounted root is as before"
         );
+    }
+
+    #[tokio::test]
+    async fn posting_in_a_thread_forms_it_on_its_root() {
+        // `#2812`: a reply post through the thread route forms the thread as Discord's
+        // would — the root gains its record, threading turns on, the count rises — so a
+        // scene posting roots through the real route can open the thread list.
+        let fake = FakeDiscord::new();
+        let root = fake
+            .post_message(&channel(), "!@fake-agent pin", None)
+            .await
+            .expect("root posts");
+        assert!(!fake.supports_threading());
+        let reply = fake
+            .post_in_thread(&channel(), root.id.as_str(), "on it", None)
+            .await
+            .expect("thread post forms the thread");
+        assert!(fake.supports_threading());
+        let reply_thread = reply.thread.expect("the reply carries its thread");
+        assert_eq!(reply_thread.id, root.id.as_str());
+        assert!(!reply_thread.is_root);
+        let page = fake
+            .fetch_timeline(
+                &channel(),
+                &crate::threads::TimelineRequest {
+                    view: crate::threads::TimelineView::Main,
+                    thread_id: None,
+                    before: None,
+                    after: None,
+                    limit: 50,
+                },
+            )
+            .await
+            .expect("main timeline");
+        assert!(page.has_threads, "the formed thread is not advertised");
+        let held_root = page
+            .messages
+            .iter()
+            .find(|held| held.id == root.id)
+            .expect("the root is listed");
+        let held_thread = held_root
+            .thread
+            .as_ref()
+            .expect("the root gained its record");
+        assert!(held_thread.is_root);
+        assert_eq!(held_thread.reply_count, Some(1));
+        assert!(held_thread.reply_count_exact);
+        // An unknown thread is refused, as the real client's would be.
+        assert!(fake
+            .post_in_thread(&channel(), "no-such-thread", "x", None)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
