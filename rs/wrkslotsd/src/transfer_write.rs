@@ -27,7 +27,8 @@ use crate::ensure_states::{
     utc_now,
 };
 use crate::finish_write::{
-    cache_globs_for, stored_path, stored_repository_path, verify_existing_worktree,
+    cache_globs_for, common_directory, stored_path, stored_repository_path,
+    verify_existing_worktree,
 };
 use crate::global_state::load_event_chain;
 use crate::heartbeat_write::{assert_caller, release_in_effect};
@@ -177,6 +178,9 @@ fn git_text_scrubbed(
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("HOME", "/dev/null")
         .env("XDG_CONFIG_HOME", "/dev/null")
+        // #2790: no optional locks, so a clean-tree status never
+        // rewrites the checkout's index (Python `_SCRUBBED_GIT_ENV`).
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C")
         .args(args)
         .stdout(std::process::Stdio::piped())
@@ -407,6 +411,362 @@ fn tracked_ignored_paths(repo: &Path, candidates: &[Vec<u8>]) -> Result<Vec<Vec<
         .collect())
 }
 
+/// Suffix of every rename-guard refusal (Python `_REBIND_CLEAN_SUFFIX`).
+const REBIND_CLEAN_SUFFIX: &str = "a slot changes agent only with a clean tree";
+/// Largest `.git` or `gitdir` file read (Python `_GITDIR_FILE_LIMIT`).
+const GITDIR_FILE_LIMIT: usize = 64 * 1024;
+
+/// Every path `git worktree list --porcelain -z` names, byte for byte
+/// (#2790, Python `_rebind_listed_worktrees`).
+fn rebind_listed_worktrees(repository: &Path) -> Result<std::collections::HashSet<Vec<u8>>> {
+    let listing = git_text_scrubbed(
+        repository,
+        &os_args(&["worktree", "list", "--porcelain", "-z"]),
+        None,
+        &[0],
+    )
+    .map_err(|error| format!("cannot list the worktrees of {}: {error}", repository.display()))?;
+    Ok(listing
+        .split(|byte| *byte == 0)
+        .filter_map(|field| field.strip_prefix(b"worktree ".as_slice()))
+        .map(<[u8]>::to_vec)
+        .collect())
+}
+
+/// Read one small regular file beneath `dir` without following a
+/// symlink, refusing a file larger than `GITDIR_FILE_LIMIT`.
+fn read_small_file(dir: &std::fs::File, name: &str) -> std::io::Result<Option<Vec<u8>>> {
+    use rustix::fs::{openat, OFlags};
+    use std::io::Read as _;
+    let fd = openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )?;
+    let mut file = std::fs::File::from(fd);
+    let mut raw = Vec::new();
+    (&mut file)
+        .take((GITDIR_FILE_LIMIT + 1) as u64)
+        .read_to_end(&mut raw)?;
+    if raw.len() > GITDIR_FILE_LIMIT {
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
+/// Whether `directory` is a linked worktree registered in `common`
+/// (#2790, Python `_rebind_registered_worktree`): `Ok(false)` when it
+/// has no `.git` entry, `Ok(true)` only when `.git` is a regular file
+/// naming an administrative directory directly under
+/// `<common>/worktrees`, that directory's `gitdir` names exactly this
+/// directory, and the path is byte-equal to a listed worktree.
+fn rebind_registered_worktree(
+    dir: &std::fs::File,
+    directory: &Path,
+    common: &Path,
+    listed: &std::collections::HashSet<Vec<u8>>,
+) -> Result<bool> {
+    use rustix::fs::{statat, AtFlags, FileType};
+    use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+    let shown = directory.join(".git");
+    let marker = match statat(dir, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(error) => {
+            return Err(format!(
+                "{} cannot be checked ({error}); {REBIND_CLEAN_SUFFIX}",
+                shown.display()
+            ))
+        }
+    };
+    if FileType::from_raw_mode(marker.st_mode) != FileType::RegularFile {
+        return Err(format!(
+            "{} is not a linked worktree's .git file; {REBIND_CLEAN_SUFFIX}",
+            shown.display()
+        ));
+    }
+    let raw = read_small_file(dir, ".git")
+        .map_err(|error| {
+            format!("{} cannot be read ({error}); {REBIND_CLEAN_SUFFIX}", shown.display())
+        })?
+        .filter(|raw| raw.starts_with(b"gitdir: "))
+        .ok_or_else(|| {
+            format!(
+                "{} does not name an administrative directory; {REBIND_CLEAN_SUFFIX}",
+                shown.display()
+            )
+        })?;
+    let mut named_bytes = raw[b"gitdir: ".len()..].to_vec();
+    while named_bytes.last() == Some(&b'\n') {
+        named_bytes.pop();
+    }
+    let named = std::path::PathBuf::from(std::ffi::OsString::from_vec(named_bytes));
+    let named = if named.is_absolute() { named } else { directory.join(named) };
+    let admin = crate::image_mounts::normalize_absolute(&named);
+    let worktrees = crate::image_mounts::normalize_absolute(&common.join("worktrees"));
+    if admin.parent() != Some(worktrees.as_path()) {
+        return Err(format!(
+            "{} names {}, which is not an administrative directory of {}; {REBIND_CLEAN_SUFFIX}",
+            shown.display(),
+            admin.display(),
+            common.display()
+        ));
+    }
+    let admin_dir = rustix::fs::open(
+        &admin,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|error| {
+        format!(
+            "{} names {}, which cannot be opened ({error}); {REBIND_CLEAN_SUFFIX}",
+            shown.display(),
+            admin.display()
+        )
+    })?;
+    // `_registered_checkout`: the parent of the path the admin dir's
+    // `gitdir` names (relative to the admin dir when relative).
+    let back = read_small_file(&admin_dir, "gitdir")
+        .ok()
+        .flatten()
+        .and_then(|bytes| {
+            let text = String::from_utf8_lossy(&bytes).trim().to_string();
+            let named = std::path::PathBuf::from(text);
+            let named = if named.is_absolute() { named } else { admin.join(named) };
+            crate::image_mounts::normalize_absolute(&named)
+                .parent()
+                .map(Path::to_path_buf)
+        });
+    let directory_normal = crate::image_mounts::normalize_absolute(directory);
+    if back.as_deref() != Some(directory_normal.as_path()) {
+        return Err(format!(
+            "{} names {}, whose gitdir names {} instead; {REBIND_CLEAN_SUFFIX}",
+            shown.display(),
+            admin.display(),
+            back.map_or_else(|| "None".to_string(), |path| path.display().to_string())
+        ));
+    }
+    if !listed.contains(directory.as_os_str().as_bytes()) {
+        return Err(format!(
+            "{} is not byte-equal to any path Git lists as a worktree; {REBIND_CLEAN_SUFFIX}",
+            directory.display()
+        ));
+    }
+    Ok(true)
+}
+
+/// Open `name` beneath `parent` on the base mount, never through a
+/// symlink (Python `_open_dir_on_mount`).
+fn rebind_open_on_mount(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+    base: (u64, i64),
+    shown: &Path,
+) -> Result<std::fs::File> {
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let file = crate::audit_state::open_dir_component(parent, name).map_err(|error| {
+        format!(
+            "cannot open {} as a real directory: {error}; {REBIND_CLEAN_SUFFIX}",
+            shown.display()
+        )
+    })?;
+    let dev = file
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}; {REBIND_CLEAN_SUFFIX}", shown.display()))?
+        .dev();
+    let mount = crate::audit_state::fd_mount_id(file.as_raw_fd()).ok_or_else(|| {
+        format!(
+            "cannot determine mount identity for {}; {REBIND_CLEAN_SUFFIX}",
+            shown.display()
+        )
+    })?;
+    if (dev, mount) != base {
+        return Err(format!(
+            "refusing to act through {}: it is on another mount; {REBIND_CLEAN_SUFFIX}",
+            shown.display()
+        ));
+    }
+    Ok(file)
+}
+
+/// Allow one directory only if it is a registered worktree or holds
+/// nothing else (#2790, Python `_rebind_nested_member`).
+fn rebind_nested_member(
+    parent: &std::fs::File,
+    name: &std::ffi::OsStr,
+    base: (u64, i64),
+    shown: &Path,
+    common: &Path,
+    listed: &std::collections::HashSet<Vec<u8>>,
+    found: &mut Vec<std::path::PathBuf>,
+) -> Result<()> {
+    use rustix::fs::{statat, AtFlags, FileType};
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = rebind_open_on_mount(parent, name, base, shown)?;
+    if rebind_registered_worktree(&dir, shown, common, listed)? {
+        found.push(shown.to_path_buf());
+        return Ok(());
+    }
+    let listing = rustix::fs::Dir::read_from(&dir).map_err(|error| {
+        format!("{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}", shown.display())
+    })?;
+    let mut children: Vec<(Vec<u8>, bool)> = Vec::new();
+    for entry in listing {
+        let entry = entry.map_err(|error| {
+            format!("{} cannot be listed ({error}); {REBIND_CLEAN_SUFFIX}", shown.display())
+        })?;
+        let child = entry.file_name().to_bytes().to_vec();
+        if child == b"." || child == b".." {
+            continue;
+        }
+        let child_os = std::ffi::OsStr::from_bytes(&child);
+        let is_dir = match statat(&dir, child_os, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => FileType::from_raw_mode(stat.st_mode) == FileType::Directory,
+            Err(error) => {
+                return Err(format!(
+                    "{} cannot be checked ({error}); {REBIND_CLEAN_SUFFIX}",
+                    shown.join(child_os).display()
+                ))
+            }
+        };
+        children.push((child, is_dir));
+    }
+    children.sort();
+    for (child, is_dir) in children {
+        let child_os = std::ffi::OsStr::from_bytes(&child);
+        if !is_dir {
+            return Err(format!(
+                "{} is neither a registered nested worktree nor an empty directory; {REBIND_CLEAN_SUFFIX}",
+                shown.join(child_os).display()
+            ));
+        }
+        rebind_nested_member(&dir, child_os, base, &shown.join(child_os), common, listed, found)?;
+    }
+    Ok(())
+}
+
+/// The registered nested worktrees one untracked or ignored directory
+/// entry holds (#2790, Python `_rebind_nested_directory`).
+fn rebind_nested_directory(
+    checkout_path: &Path,
+    relative: &[u8],
+    common: &Path,
+    listed: &std::collections::HashSet<Vec<u8>>,
+) -> Result<Vec<std::path::PathBuf>> {
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::io::AsRawFd as _;
+    let parts: Vec<&[u8]> = relative
+        .split(|byte| *byte == b'/')
+        .filter(|part| !part.is_empty())
+        .collect();
+    if parts.is_empty() || parts.iter().any(|part| *part == b"." || *part == b"..") {
+        return Err(format!(
+            "status named an unexpected directory {:?}; {REBIND_CLEAN_SUFFIX}",
+            String::from_utf8_lossy(relative)
+        ));
+    }
+    let root = rustix::fs::open(
+        checkout_path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map(std::fs::File::from)
+    .map_err(|error| {
+        format!("{} cannot be opened ({error}); {REBIND_CLEAN_SUFFIX}", checkout_path.display())
+    })?;
+    let dev = root
+        .metadata()
+        .map_err(|error| format!("cannot inspect {}: {error}", checkout_path.display()))?
+        .dev();
+    let mount = crate::audit_state::fd_mount_id(root.as_raw_fd()).ok_or_else(|| {
+        format!("cannot determine mount identity for {}", checkout_path.display())
+    })?;
+    let base = (dev, mount);
+    let mut here = checkout_path.to_path_buf();
+    let mut current = root;
+    for part in &parts[..parts.len() - 1] {
+        let part_os = std::ffi::OsStr::from_bytes(part);
+        here = here.join(part_os);
+        current = rebind_open_on_mount(&current, part_os, base, &here)?;
+    }
+    let last = std::ffi::OsStr::from_bytes(parts[parts.len() - 1]);
+    let mut found = Vec::new();
+    rebind_nested_member(&current, last, base, &here.join(last), common, listed, &mut found)?;
+    Ok(found)
+}
+
+/// Refuse a rename while the branch carries a commit published nowhere
+/// (#2790, Python `_assert_rebind_commits_published`): every commit
+/// since the recorded head must be in a remote-tracking ref or a
+/// patch-equivalent (`git cherry` "-") of one on the landed ref. Merges
+/// are never in that set, so an uncontained merge refuses.
+fn assert_rebind_commits_published(
+    path: &Path,
+    name: &str,
+    recorded: &str,
+    landed_ref: &str,
+) -> Result<()> {
+    let head_text = git_text_scrubbed(
+        path,
+        &os_args(&["rev-parse", "--verify", "HEAD^{commit}"]),
+        None,
+        &[0],
+    )?;
+    let head = String::from_utf8_lossy(&head_text).trim().to_string();
+    if head == recorded {
+        return Ok(());
+    }
+    let range = format!("{recorded}..{head}");
+    let listed = git_text_scrubbed(
+        path,
+        &os_args(&["rev-list", &range, "--not", "--remotes"]),
+        None,
+        &[0],
+    )
+    .map_err(|_| {
+        format!(
+            "checkout {name}: the commits since its recorded head {recorded} cannot be listed; a slot changes agent only when they can be proven published"
+        )
+    })?;
+    let is_sha = |text: &str| text.len() == 40 && text.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    let listed_text = String::from_utf8_lossy(&listed).into_owned();
+    let uncontained: Vec<&str> = listed_text.split_whitespace().filter(|line| is_sha(line)).collect();
+    if uncontained.is_empty() {
+        return Ok(());
+    }
+    git_text_scrubbed(path, &os_args(&["rev-parse", "--verify", landed_ref]), None, &[0])?;
+    let cherry = git_text_scrubbed(path, &os_args(&["cherry", landed_ref, &head]), None, &[0])?;
+    let cherry_text = String::from_utf8_lossy(&cherry).into_owned();
+    let equivalents: std::collections::HashSet<&str> = cherry_text
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .map(str::trim)
+        .filter(|sha| is_sha(sha))
+        .collect();
+    let missing: Vec<&str> = uncontained
+        .iter()
+        .copied()
+        .filter(|sha| !equivalents.contains(sha))
+        .collect();
+    if let Some(oldest) = missing.last() {
+        return Err(format!(
+            "checkout {name} carries {} commit(s) since its recorded head {recorded} that no remote-tracking ref contains and {landed_ref} has no patch-equivalent of (oldest: {oldest}); a slot changes agent only when its commits are published: push or land them first",
+            missing.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Refuse a rename while any present checkout carries uncommitted work.
 ///
 /// Gitignored files are not authored work and carry no attribution
@@ -469,6 +829,15 @@ fn assert_checkouts_clean_for_rebind(
                 "checkout {name} branch changed: expected {expected_branch}, found {branch}"
             ));
         }
+        assert_rebind_commits_published(
+            &path,
+            &name,
+            checkout.get("head").and_then(Value::as_str).unwrap_or_default(),
+            checkout
+                .get("landed_ref")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        )?;
         let globs = cache_globs_for(&config, &name);
         let mut status_args = os_args(&[
             "status",
@@ -498,15 +867,31 @@ fn assert_checkouts_clean_for_rebind(
                     blocking.push(line);
                 }
             }
-            if let Some(first) = blocking.first() {
+            // #2790: an untracked or ignored DIRECTORY entry may hold
+            // registered nested worktrees (separate checkouts) and
+            // empty directories only; every other entry still refuses.
+            let (directories, others): (Vec<Vec<u8>>, Vec<Vec<u8>>) =
+                blocking.into_iter().partition(|entry| {
+                    (entry.starts_with(b"? ") || entry.starts_with(b"! "))
+                        && entry.ends_with(b"/")
+                });
+            if let Some(first) = others.first() {
                 let shown = String::from_utf8_lossy(first);
                 return Err(format!(
                     "checkout {name} is dirty or has untracked/ignored files ({shown}); a slot changes agent only with a clean tree: finish or discard the changes first"
                 ));
             }
+            if !directories.is_empty() {
+                let listed = rebind_listed_worktrees(&repository)?;
+                let common = crate::image_mounts::normalize_absolute(&common_directory(&repository)?);
+                for entry in &directories {
+                    rebind_nested_directory(&path, &entry[2..], &common, &listed)?;
+                }
+            }
             ignored.extend(
                 candidates
                     .into_iter()
+                    .filter(|candidate| kept.contains(candidate))
                     .map(|candidate| (name.clone(), candidate)),
             );
         }

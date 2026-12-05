@@ -60535,7 +60535,14 @@ _SCRUBBED_GIT_CONFIG = (
     ("core.fsmonitor", "false"),
     ("core.untrackedCache", "false"),
 )
-_SCRUBBED_GIT_ENV = {"HOME": "/dev/null", "XDG_CONFIG_HOME": "/dev/null"}
+#: GIT_OPTIONAL_LOCKS=0 (#2790): a clean-tree status never refreshes the
+#: checkout's index, so judging a rename writes nothing into the
+#: repository's administrative directory, however racily clean an entry is.
+_SCRUBBED_GIT_ENV = {
+    "HOME": "/dev/null",
+    "XDG_CONFIG_HOME": "/dev/null",
+    "GIT_OPTIONAL_LOCKS": "0",
+}
 
 
 def _scrubbed_git(
@@ -60550,7 +60557,8 @@ def _scrubbed_git(
 
     Every config source that could name ignore rules is neutralised:
     the user excludes file is /dev/null, no fsmonitor or untracked
-    cache can hide changes, and HOME/XDG point nowhere.
+    cache can hide changes, and HOME/XDG point nowhere. Git takes no
+    optional locks, so a status never rewrites the index (#2790).
     """
 
     result = vcs._run_bytes(
@@ -60572,6 +60580,234 @@ def _scrubbed_git(
     return result.stdout
 
 
+def _rebind_listed_worktrees(vcs: _GitVcs, repository: Path) -> set[bytes]:
+    """Every path ``git worktree list --porcelain -z`` names, byte for byte (#2790)."""
+
+    result = vcs._run_bytes(
+        repository,
+        ["worktree", "list", "--porcelain", "-z"],
+        env_overrides={"GIT_OPTIONAL_LOCKS": "0"},
+        timeout_seconds=600.0,
+        timeout_refusal="listing the repository's worktrees needs more time",
+    )
+    if result.returncode != 0:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise Refusal(
+            f"cannot list the worktrees of {repository}"
+            + (f": {detail}" if detail else "")
+        )
+    return {
+        field[len(b"worktree ") :]
+        for field in result.stdout.split(b"\0")
+        if field.startswith(b"worktree ")
+    }
+
+
+def _rebind_registered_worktree(
+    directory_fd: int, directory: Path, common: Path, listed: set[bytes]
+) -> bool:
+    """Whether ``directory`` is a linked worktree registered in ``common`` (#2790).
+
+    False when it has no ``.git`` entry at all (a plain directory, which
+    the caller classifies by its contents). True only when every link
+    agrees: ``.git`` is a regular file naming an administrative
+    directory directly under ``<common>/worktrees``, that directory's
+    ``gitdir`` names exactly this directory, and the path is byte-equal to
+    an entry of ``git worktree list --porcelain -z``. Anything in between
+    refuses, naming the path.
+    """
+
+    shown = directory / ".git"
+    try:
+        marker = os.stat(".git", dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise Refusal(f"{shown} cannot be checked ({exc}); {_REBIND_CLEAN_SUFFIX}") from exc
+    if not stat.S_ISREG(marker.st_mode):
+        raise Refusal(
+            f"{shown} is not a linked worktree's .git file; {_REBIND_CLEAN_SUFFIX}"
+        )
+    try:
+        fd = os.open(
+            ".git",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+    except OSError as exc:
+        raise Refusal(f"{shown} cannot be read ({exc}); {_REBIND_CLEAN_SUFFIX}") from exc
+    try:
+        raw = os.read(fd, _GITDIR_FILE_LIMIT + 1)
+    finally:
+        os.close(fd)
+    prefix = b"gitdir: "
+    if len(raw) > _GITDIR_FILE_LIMIT or not raw.startswith(prefix):
+        raise Refusal(
+            f"{shown} does not name an administrative directory; {_REBIND_CLEAN_SUFFIX}"
+        )
+    named = Path(os.fsdecode(raw[len(prefix) :].rstrip(b"\n")))
+    if not named.is_absolute():
+        named = directory / named
+    admin = Path(os.path.normpath(named))
+    if admin.parent != Path(os.path.normpath(common / "worktrees")):
+        raise Refusal(
+            f"{shown} names {admin}, which is not an administrative directory of "
+            f"{common}; {_REBIND_CLEAN_SUFFIX}"
+        )
+    try:
+        admin_fd = os.open(admin, _ONE_MOUNT_DIR_FLAGS)
+    except OSError as exc:
+        raise Refusal(
+            f"{shown} names {admin}, which cannot be opened ({exc}); {_REBIND_CLEAN_SUFFIX}"
+        ) from exc
+    try:
+        back = _registered_checkout(admin_fd, admin)
+    finally:
+        os.close(admin_fd)
+    if back is None or os.path.normpath(back) != os.path.normpath(directory):
+        raise Refusal(
+            f"{shown} names {admin}, whose gitdir names {back} instead; "
+            f"{_REBIND_CLEAN_SUFFIX}"
+        )
+    if os.fsencode(str(directory)) not in listed:
+        raise Refusal(
+            f"{directory} is not byte-equal to any path Git lists as a worktree; "
+            f"{_REBIND_CLEAN_SUFFIX}"
+        )
+    return True
+
+
+def _rebind_nested_member(
+    parent_fd: int,
+    name: str,
+    base: tuple[int, int],
+    shown: Path,
+    common: Path,
+    listed: set[bytes],
+    found: list[Path],
+) -> None:
+    """Allow one directory only if it is a registered worktree or holds nothing else (#2790).
+
+    Opened descriptor-relative on the checkout's mount, never through a
+    symlink. A registered nested worktree is a separate checkout with its
+    own HEAD and attribution, so it is recorded and not entered. Any other
+    directory is allowed only when every entry in it is itself allowed: a
+    file, a symlink, an unreadable directory or a mount anywhere refuses.
+    """
+
+    try:
+        fd = _open_dir_on_mount(parent_fd, name, base, shown)
+    except Refusal as exc:
+        raise Refusal(f"{exc}; {_REBIND_CLEAN_SUFFIX}") from exc
+    try:
+        if _rebind_registered_worktree(fd, shown, common, listed):
+            found.append(shown)
+            return
+        try:
+            with os.scandir(fd) as listing:
+                entries = sorted(
+                    (entry.name, entry.is_dir(follow_symlinks=False)) for entry in listing
+                )
+        except OSError as exc:
+            raise Refusal(
+                f"{shown} cannot be listed ({exc}); {_REBIND_CLEAN_SUFFIX}"
+            ) from exc
+        for child, is_dir in entries:
+            if not is_dir:
+                raise Refusal(
+                    f"{shown / child} is neither a registered nested worktree nor an "
+                    f"empty directory; {_REBIND_CLEAN_SUFFIX}"
+                )
+            _rebind_nested_member(fd, child, base, shown / child, common, listed, found)
+    finally:
+        os.close(fd)
+
+
+def _rebind_nested_directory(
+    checkout_path: Path, relative: bytes, common: Path, listed: set[bytes]
+) -> list[Path]:
+    """The registered nested worktrees one untracked or ignored directory entry holds (#2790).
+
+    ``relative`` is a status entry's directory path (``a/b/``). It is walked
+    from the checkout root on one mount; the directory must hold only
+    registered nested worktrees and empty directories, or it refuses.
+    """
+
+    parts = [part for part in os.fsdecode(relative).split("/") if part]
+    if not parts or any(part in (".", "..") for part in parts):
+        raise Refusal(
+            f"status named an unexpected directory {os.fsdecode(relative)!r}; "
+            f"{_REBIND_CLEAN_SUFFIX}"
+        )
+    try:
+        root_fd = os.open(checkout_path, _ONE_MOUNT_DIR_FLAGS)
+    except OSError as exc:
+        raise Refusal(
+            f"{checkout_path} cannot be opened ({exc}); {_REBIND_CLEAN_SUFFIX}"
+        ) from exc
+    opened = [root_fd]
+    found: list[Path] = []
+    try:
+        base = _mount_base(root_fd, checkout_path)
+        here = checkout_path
+        for part in parts[:-1]:
+            here = here / part
+            try:
+                opened.append(_open_dir_on_mount(opened[-1], part, base, here))
+            except Refusal as exc:
+                raise Refusal(f"{exc}; {_REBIND_CLEAN_SUFFIX}") from exc
+        _rebind_nested_member(
+            opened[-1], parts[-1], base, here / parts[-1], common, listed, found
+        )
+    finally:
+        for fd in reversed(opened):
+            os.close(fd)
+    return found
+
+
+def _assert_rebind_commits_published(
+    vcs: _GitVcs, checkout: Checkout, path: Path
+) -> None:
+    """Refuse a rename while the branch carries a commit published nowhere (#2790).
+
+    Each commit since the recorded head must be in a remote-tracking ref
+    or a member of ``patch_equivalents`` against the landed ref. That is a
+    positive membership test: ``git cherry`` omits merges, so a merge that
+    no remote contains is never a member and refuses.
+    """
+
+    head = vcs.head(path)
+    if head == checkout.head:
+        return
+    listed = vcs._run(
+        path,
+        ["rev-list", f"{checkout.head}..{head}", "--not", "--remotes"],
+        check=False,
+    )
+    if listed.returncode != 0:
+        raise Refusal(
+            f"checkout {checkout.name}: the commits since its recorded head "
+            f"{checkout.head} cannot be listed; a slot changes agent only when "
+            "they can be proven published"
+        )
+    uncontained = [line for line in listed.stdout.split() if SHA_RE.fullmatch(line)]
+    if not uncontained:
+        return
+    equivalents = vcs.patch_equivalents(path, checkout.landed_ref, head)
+    missing = [sha for sha in uncontained if sha not in equivalents]
+    if missing:
+        raise Refusal(
+            f"checkout {checkout.name} carries {len(missing)} commit(s) since its "
+            f"recorded head {checkout.head} that no remote-tracking ref contains "
+            f"and {checkout.landed_ref} has no patch-equivalent of (oldest: "
+            f"{missing[-1]}); a slot changes agent only when its commits are "
+            "published: push or land them first"
+        )
+
+
+_REBIND_CLEAN_SUFFIX = "a slot changes agent only with a clean tree"
+
+
 def _assert_clean_tree_for_rebind(
     config: Config, record: ActiveRecord
 ) -> tuple[tuple[str, bytes], ...]:
@@ -60588,6 +60824,14 @@ def _assert_clean_tree_for_rebind(
     destroying them. They transfer with the slot unchanged; the pairs
     are returned so the caller can record them in its output. Only a
     TRACKED .gitignore rule makes a file count as ignored here.
+
+    A registered nested worktree is not the checkout's authored work
+    either (#2790): it is a separate checkout with its own HEAD, branch
+    and attribution. An untracked or ignored directory entry is
+    therefore tolerated when it holds only registered nested worktrees
+    and empty directories (``_rebind_nested_directory``). Every commit
+    since the recorded head must also be published
+    (``_assert_rebind_commits_published``).
     """
 
     ignored: list[tuple[str, bytes]] = []
@@ -60613,6 +60857,7 @@ def _assert_clean_tree_for_rebind(
                 f"checkout {checkout.name} branch changed: "
                 f"expected {checkout.branch}, found {branch}"
             )
+        _assert_rebind_commits_published(vcs, checkout, path)
         status = _scrubbed_git(
             vcs,
             path,
@@ -60643,14 +60888,25 @@ def _assert_clean_tree_for_rebind(
             blocking = [
                 entry for entry in entries if not entry.startswith(b"! ")
             ] + [b"! " + name for name in candidates if name not in kept]
-            if blocking:
-                first = os.fsdecode(blocking[0])
+            directories = [
+                entry
+                for entry in blocking
+                if entry[:2] in (b"? ", b"! ") and entry.endswith(b"/")
+            ]
+            others = [entry for entry in blocking if entry not in directories]
+            if others:
+                first = os.fsdecode(others[0])
                 raise Refusal(
                     f"checkout {checkout.name} is dirty or has untracked/ignored "
                     f"files ({first}); a slot changes agent only with a clean "
                     "tree: finish or discard the changes first"
                 )
-            ignored.extend((checkout.name, name) for name in candidates)
+            if directories:
+                listed = _rebind_listed_worktrees(vcs, repository)
+                common = Path(os.path.normpath(vcs.common_directory(repository)))
+                for entry in directories:
+                    _rebind_nested_directory(path, entry[2:], common, listed)
+            ignored.extend((checkout.name, name) for name in candidates if name in kept)
     return tuple(ignored)
 
 

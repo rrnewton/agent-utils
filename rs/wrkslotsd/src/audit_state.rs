@@ -3198,7 +3198,7 @@ fn write_census_state(state_path: &Path, key: &[u8], payload: &Value) -> Result<
 
 /// The mount identity of an open directory descriptor, from
 /// /proc/self/fdinfo (`_fd_mount_id`).
-fn fd_mount_id(fd: std::os::unix::io::RawFd) -> Option<i64> {
+pub(crate) fn fd_mount_id(fd: std::os::unix::io::RawFd) -> Option<i64> {
     let contents = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
     for line in contents.lines() {
         let (name, raw) = line.split_once(':')?;
@@ -3211,7 +3211,7 @@ fn fd_mount_id(fd: std::os::unix::io::RawFd) -> Option<i64> {
 
 /// Open one directory component without following a symlink
 /// (`O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW`).
-fn open_dir_component(
+pub(crate) fn open_dir_component(
     parent: &std::fs::File,
     name: &std::ffi::OsStr,
 ) -> std::io::Result<std::fs::File> {
