@@ -5164,7 +5164,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
         "if (older === 'superseded' && newer === 'pinned') return true; "
         "const cards = [...document.querySelectorAll('#side-cards > li[data-card]')].map((li) => li.getAttribute('data-id')); "
         "const token = localStorage.getItem('vibe-talk.token'); "
-        "const answer = await (await fetch(`/api/v1/channels/${document.querySelector('#channel-select')?.value || ''}/timeline?view=threads&limit=50`, { headers: { authorization: `Bearer ${token}` } })).json().catch(() => null); "
+        "const answer = await (await fetch(`/api/v1/channels/${new URLSearchParams(location.search).get('c')}/timeline?view=threads&limit=50`, { headers: { authorization: `Bearer ${token}` } })).json().catch(() => null); "
         "const served = answer && answer.threads ? answer.threads.map((x) => [x.id, x.binding && x.binding.state]) : answer; "
         "throw new Error(JSON.stringify({ older, newer, olderId: t.older, newerId: t.newer, cards, served })); }",
         timeout=15_000,
