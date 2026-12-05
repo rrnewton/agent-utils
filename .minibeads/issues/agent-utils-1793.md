@@ -6,7 +6,7 @@ issue_type: feature
 labels:
 - agentctl
 created_at: 2026-11-17T18:45:00+00:00
-updated_at: 2026-11-17T18:45:00+00:00
+updated_at: 2026-12-04T23:55:00-05:00
 ---
 
 # Description
@@ -57,3 +57,5 @@ Fake-based tests prove a pass never closes: a pane with a foreground process oth
 # Notes
 
 Related: GitHub #345 tab-management (the public request this answers), #1225 workspace-goal-reconciler (viewer goal; Phase 1 landed), #979 (hygiene pass origin), #849 coordinator-tab-first, #670 agentctl-console. Hygiene and tab order are Rust-edition only (the Python edition refuses `watch`/`restore`); `agentctl tabs` is likewise Rust-only and the Python edition keeps refusing it rather than growing a second implementation. Canonical order: `rs/agentctl/src/tab_order.rs`; pass: `hygiene_pass` in `rs/agentctl/src/restore.rs`; planner: `rs/agentctl/src/tabs.rs`.
+
+[claude-opus-5-5] Narrowed by #2807 (2026-12-04). Hygiene now acts only in the registry's own workspace: its `workspace` policy label, resolved to exactly one Herdr workspace that also holds a verified claim of ours. The second-workspace cultivation in this issue's first acceptance criterion no longer runs. A duplicate of one of our agents in another workspace is now reported, never acted on: in the `tabs` output, in the watch health file, and as one notice to the coordinator. Cultivating other workspaces again needs positive evidence and stays open here; one option is an opt-in list of workspaces.
