@@ -5251,7 +5251,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
 def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
     """`#2812`: the header card with Discuss open and the keyboard open over its composer."""
     _act_thread_card_binding(driver)
-    shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard", focus="#discuss-followup")
+    shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard", focus="#channel-compose-text")
     driver.settle(300)
 
 
@@ -6950,14 +6950,14 @@ def _act_discuss_split_collapsed(driver: Driver) -> None:
 
 def _act_discuss_split_keyboard_open(driver: Driver) -> None:
     _act_discuss_split(driver)
-    shrink_keyboard(driver, "143-discuss-split-keyboard-open", focus="#discuss-followup")
+    shrink_keyboard(driver, "143-discuss-split-keyboard-open", focus="#channel-compose-text")
 
 
 def _act_discuss_split_after_blur(driver: Driver) -> None:
     """Composing with the keyboard up, then the box lets the focus go and the keyboard goes:
     the Summarize bar is back below the composer."""
     _act_discuss_split(driver)
-    shrink_keyboard(driver, "146-discuss-split-after-blur", focus="#discuss-followup")
+    shrink_keyboard(driver, "146-discuss-split-after-blur", focus="#channel-compose-text")
     driver.js("document.activeElement.blur()")
     restore_keyboard(driver)
     driver.page.wait_for_function(
@@ -8145,7 +8145,7 @@ def _act_discuss_keyboard_closed(driver: Driver) -> None:
 
 def _act_discuss_keyboard_open(driver: Driver) -> None:
     _open_discuss(driver)
-    shrink_keyboard(driver, "76-discuss-keyboard-open", focus="#discuss-followup")
+    shrink_keyboard(driver, "76-discuss-keyboard-open", focus="#channel-compose-text")
 
 
 def _after_discuss_keyboard(driver: Driver) -> None:
