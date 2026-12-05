@@ -104,15 +104,31 @@ class _Ledger:
             )
 
         monkeypatch.setattr(cli, "_event_from_path", counted_parse)
+        # Count through whichever probe seam this code has: the
+        # three-state probe, or the boolean form it replaced. Either
+        # way the counts judge where probing runs, not which name it has.
         probe = getattr(cli, "_mount_point_probe", None)
+        if probe is not None:
 
-        def counted_probe(point: Path) -> str:
-            held = _exclusive_held(self.project)
-            result = probe(point) if probe is not None else "unproven"
-            self.probes.append((str(point), held, result))
-            return result
+            def counted_probe(point: Path) -> str:
+                held = _exclusive_held(self.project)
+                result = probe(point)
+                self.probes.append((str(point), held, result))
+                return result
 
-        monkeypatch.setattr(cli, "_mount_point_probe", counted_probe, raising=False)
+            monkeypatch.setattr(cli, "_mount_point_probe", counted_probe)
+        else:
+            is_dead = cli._mount_point_is_dead
+
+            def counted_is_dead(point: Path) -> bool:
+                held = _exclusive_held(self.project)
+                result = is_dead(point)
+                self.probes.append(
+                    (str(point), held, "dead" if result else "live")
+                )
+                return result
+
+            monkeypatch.setattr(cli, "_mount_point_is_dead", counted_is_dead)
         validate_once = cli._validate_global_state_once
 
         def counted_validate_once(
@@ -395,15 +411,19 @@ def test_wedged_other_mount_never_blocks_the_locked_section(
     release_probe = threading.Event()
     seen: list[tuple[str, bool]] = []
 
-    def wedged_probe(point: Path) -> str:
+    def wedged(point: Path) -> bool:
         seen.append((str(point), _exclusive_held(project)))
         if point == other:
             started.set()
             release_probe.wait(60)
-            return "dead"
-        return "live"
+            return True
+        return False
+
+    def wedged_probe(point: Path) -> str:
+        return "dead" if wedged(point) else "live"
 
     monkeypatch.setattr(cli, "_mount_point_probe", wedged_probe, raising=False)
+    monkeypatch.setattr(cli, "_mount_point_is_dead", wedged)
     thread, outcome = _run_in_thread(
         _write_handoff_argv(project, _handoff_source(tmp_path))
     )
@@ -452,14 +472,18 @@ def test_acted_mount_that_recovers_during_queueing_does_not_refuse(
     _settle(monkeypatch, project)
     own_calls = 0
 
-    def recovering_probe(point: Path) -> str:
+    def recovering(point: Path) -> bool:
         nonlocal own_calls
         if point != own:
-            return "live"
+            return False
         own_calls += 1
-        return "dead" if own_calls == 1 else "live"
+        return own_calls == 1
+
+    def recovering_probe(point: Path) -> str:
+        return "dead" if recovering(point) else "live"
 
     monkeypatch.setattr(cli, "_mount_point_probe", recovering_probe, raising=False)
+    monkeypatch.setattr(cli, "_mount_point_is_dead", recovering)
 
     assert cli.main(_write_handoff_argv(project, _handoff_source(tmp_path))) == 0, (
         capsys.readouterr().err
