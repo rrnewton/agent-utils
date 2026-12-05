@@ -5116,6 +5116,12 @@ def _act_thread_card_binding(driver: Driver) -> None:
         timeout=15_000,
     )
     threads = _binding_posts(driver)
+    # The picker gains its Threads option when the thread directory lands; wait for it
+    # rather than racing the poll that brings it.
+    page.wait_for_function(
+        "() => [...document.querySelectorAll('#thread-select option')].some((o) => o.value === 'threads')",
+        timeout=60_000,
+    )
     page.select_option("#thread-select", "threads")
     page.wait_for_function(
         "() => document.getElementById('screen-main').getAttribute('data-columns') === 'list' "
