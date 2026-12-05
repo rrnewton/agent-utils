@@ -7,7 +7,7 @@ labels:
 - wrkslots
 - eden
 created_at: 2026-12-05T13:58:17+00:00
-updated_at: 2026-12-05T17:00:00+00:00
+updated_at: 2026-12-05T17:30:00+00:00
 ---
 
 # Description
@@ -21,7 +21,7 @@ The cause is structural, in two parts. First, the salvage precheck compared the 
 This is the smallest fix that stops the freeze (the liaison, 2026-12-05). Together, items 1 and 2 mean a remove can never hold the global locks during a Sapling fetch on the salvage path, which is the defect:
 
 1. Compare full hashes. The salvage precheck reads the current node with `sl log -r . -T {node}` instead of `sl id`, so a clean checkout at its recorded revision needs no salvage and runs none. This alone removes the needless salvage behind the hang.
-2. When salvage is needed on an Eden slot, remove refuses by name before taking any global lock: "Eden salvage needed for <paths>; slot unchanged; salvage by hand or with the #2824 path". The locked sequence refuses the same way when the checkout changes inside the locked window, and a failed revision read refuses by name instead of reading as salvage needed, so no fresh removal salvages under the locks. No new lock-free salvage machinery is added here; preserving that work is the Eden dead-owner salvage issue's job. A checkout with an outstanding finish journal is a resume, not a fresh removal: resumes keep the locked sequence's existing salvage, bounded per call as in item 3. A not-mounted checkout likewise falls through and refuses or resumes exactly as before.
+2. When salvage is needed on an Eden slot, remove refuses by name before taking any global lock: "Eden salvage needed for <paths>; slot unchanged; salvage by hand or with the #2824 path". The locked sequence refuses the same way when the checkout changes inside the locked window, and a failed revision read refuses by name instead of reading as salvage needed, so no salvage runs under the locks on any route, ever. No new lock-free salvage machinery is added here; preserving that work is the Eden dead-owner salvage issue's job. A checkout with an outstanding finish journal is a resume, not a fresh removal: the pre-lock check skips it, and the locked sequence refuses a salvage-needed resume by name too, keeping its journal; the operator salvages by hand or with the #2824 path, then reruns remove. A not-mounted checkout likewise falls through and refuses or resumes exactly as before.
 3. Every Sapling call that remains on that path (the pre-lock check, the safety proof, draft accounting, and the resume sequence's salvage calls) carries commit cloud off and prefetch off, with the service timeout aligned to a 120-second call bound, and a timeout refuses by name. The configuration keys were each verified to exist in this Sapling (help text, `sl config` readback, and the extension-disable probe), because a misspelled key is silently ignored.
 
 Nothing else changes in this commit. Lock-free verified salvage, staging with hashes, aggregate lock-hold caps, peer-unmount ordering, and the not-mounted checks from the review rounds move to the Eden dead-owner salvage issue as design inputs.
@@ -31,7 +31,7 @@ Nothing else changes in this commit. Lock-free verified salvage, staging with ha
 - A clean Eden checkout at its recorded revision removes successfully with no salvage bundle or export call, with the test stub returning `sl id`'s real 12-char hash (the stub previously returned the full hash and hid the defect).
 - An Eden checkout whose revision moved, or with dirty paths, refuses before any global lock with "Eden salvage needed for <paths>; slot unchanged; salvage by hand or with the #2824 path"; the slot record and mount are unchanged, no finish journal is created, and no bundle call runs.
 - Every Sapling call on the removal path carries the commit-cloud-off and prefetch-off configuration, and a Sapling call exceeding 120 seconds refuses by name with the slot unchanged.
-- A fresh not-mounted Eden checkout refuses exactly as before (the daemon does not answer), with no journal created; the not-mounted resume of an interrupted removal keeps working.
+- A fresh not-mounted Eden checkout refuses exactly as before (the daemon does not answer), with no journal created; the not-mounted resume of an interrupted removal keeps working. A journaled resume whose checkout changed after its journal refuses by name and keeps its journal.
 - Existing Eden removal, recovery, and salvage tests stay green.
 
 # Notes
