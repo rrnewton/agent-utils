@@ -303,12 +303,13 @@ def test_warming_completes_while_a_writer_holds_the_exclusive_lock(
         # The verdict is the parse counter's event, not the wait bound:
         # every settled file is parsed while this test still holds the
         # exclusive locks, so the warming took no lock of its own.
-        assert ledger.settled_parsed.wait(60)
+        warmed = ledger.settled_parsed.wait(60)
         parses_at_release = len(ledger.parses)
-        assert {name for name, _held in ledger.parses} >= settled
 
     thread.join(60)
     assert not thread.is_alive()
+    assert warmed
+    assert {name for name, _held in ledger.parses[:parses_at_release]} >= settled
     assert "error" not in outcome, outcome.get("error")
     assert outcome["rc"] == 0, outcome["err"]
     # Nothing settled was parsed again once the locked section ran.
@@ -407,13 +408,15 @@ def test_wedged_other_mount_never_blocks_the_locked_section(
         _write_handoff_argv(project, _handoff_source(tmp_path))
     )
 
-    assert started.wait(60)
+    started_ok = started.wait(60)
     # The wedged probe is running with no lock held; only then may the
     # command proceed to queue for the locks.
-    assert (str(other), False) in seen
+    free_at_start = (str(other), False) in seen
     release_probe.set()
     thread.join(60)
     assert not thread.is_alive()
+    assert started_ok
+    assert free_at_start
     assert "error" not in outcome, outcome.get("error")
     assert outcome["rc"] == 0, outcome["err"]
     assert f"dead FUSE entry at {other}" in str(outcome["err"])
