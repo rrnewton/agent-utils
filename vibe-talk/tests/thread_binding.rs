@@ -643,12 +643,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     ];
     for n in 0..2005_i64 {
         rows.push(Incoming::new(
-            root(
-                &format!("{}", 3000 + n),
-                t0 + 120_000 + n * 60_000,
-                "filler",
-                &format!("t-f{n}"),
-            ),
+            root(t0 + 120_000 + n * 60_000, "filler", &format!("t-f{n}")),
             CacheScope::Main,
         ));
     }
@@ -687,12 +682,7 @@ async fn the_pin_scan_examines_at_most_2000_rows_and_a_cap_hit_stays_pinned() {
     ];
     for n in 0..10_i64 {
         rows2.push(Incoming::new(
-            root(
-                &format!("{}", 3000 + n),
-                t0 + 120_000 + n * 60_000,
-                "filler",
-                &format!("t-f{n}"),
-            ),
+            root(t0 + 120_000 + n * 60_000, "filler", &format!("t-f{n}")),
             CacheScope::Main,
         ));
     }
