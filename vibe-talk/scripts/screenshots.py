@@ -5139,6 +5139,41 @@ def _act_thread_card_binding(driver: Driver) -> None:
     driver.page.evaluate(
         f"() => {{ window.__bindingThreads = {json.dumps(threads)}; }}"
     )
+    # Measure the side cards while they are on screen: opening a thread replaces the
+    # list with its pane, after which the cards' rects read zero. The expectations
+    # below read these measurements back.
+    driver.page.evaluate(
+        """() => {
+          const t = window.__bindingThreads;
+          const card = (id) => document.querySelector(`#side-cards > li[data-id='${id}']`);
+          const marker = (id) => { const c = card(id); return c ? c.querySelector('.side-card-binding') : null; };
+          const state = (id) => { const m = marker(id); return m ? m.getAttribute('data-binding-state') : null; };
+          const struck = (id) => { const m = marker(id); return !!m && getComputedStyle(m).textDecorationLine.includes('line-through'); };
+          const newer = card(t.newer);
+          const m = marker(t.newer);
+          const range = document.createRange();
+          range.selectNodeContents(m.querySelector('.side-card-binding-text').firstChild);
+          const text = range.getBoundingClientRect();
+          const chip = newer.querySelector('.side-card-open').getBoundingClientRect();
+          const box = m.getBoundingClientRect();
+          const age = newer.querySelector('.side-card-age').getBoundingClientRect();
+          const facts = newer.querySelector('.side-card-facts');
+          const overlap = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+          const longMarker = marker(t.long);
+          window.__bindingSide = {
+            older: state(t.older), olderStruck: struck(t.older),
+            newer: state(t.newer), newerStruck: struck(t.newer),
+            plain: marker(t.plain) === null, reserved: marker(t.reserved) === null,
+            muted: getComputedStyle(m).color === getComputedStyle(facts).color,
+            words: m.querySelector('.side-card-binding-text').textContent,
+            gap: parseFloat(getComputedStyle(newer).columnGap) || 0,
+            dist: chip.left - text.right, textWidth: text.width,
+            overlapAge: overlap(box, age), topDelta: Math.abs(box.top - age.top),
+            boxHeight: box.height, factsHeight: facts.getBoundingClientRect().height,
+            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null,
+          };
+        }"""
+    )
     page.click(f"#side-cards > li[data-id='{threads['newer']}'] .side-card-open")
     # Discuss opens over the opened thread (its helper reloads the page, which would
     # put the thread away again): press its button and wait for the panel's scope.
@@ -10572,51 +10607,25 @@ SCENES: tuple[Scene, ...] = (
             ("the Discuss panel is open", "window.__visible('discuss-panel')"),
             (
                 "the older pin is struck, the newer pinned, the plain and reserved cards bare",
-                "(() => { const t = window.__bindingThreads; "
-                "const marker = (id) => document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
-                "const state = (id) => { const m = marker(id); return m ? m.getAttribute('data-binding-state') : null; }; "
-                "const struck = (id) => { const m = marker(id); return !!m && getComputedStyle(m).textDecorationLine.includes('line-through'); }; "
-                "return state(t.older) === 'superseded' && struck(t.older) "
-                "&& state(t.newer) === 'pinned' && !struck(t.newer) "
-                "&& marker(t.plain) === null && marker(t.reserved) === null; })()",
+                "(() => { const s = window.__bindingSide; return !!s && s.older === 'superseded' && s.olderStruck "
+                "&& s.newer === 'pinned' && !s.newerStruck && s.plain && s.reserved; })()",
             ),
             (
                 "pinned is muted and its words are really drawn",
-                "(() => { const t = window.__bindingThreads; "
-                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
-                "const marker = card.querySelector('.side-card-binding'); "
-                "const facts = card.querySelector('.side-card-facts'); "
-                "return getComputedStyle(marker).color === getComputedStyle(facts).color "
-                "&& marker.querySelector('.side-card-binding-text').textContent === '@fake-agent'; })()",
+                "(() => { const s = window.__bindingSide; return !!s && s.muted && s.words === '@fake-agent' && s.textWidth > 0; })()",
             ),
             (
                 "pinned words end within the gap of the chip",
-                "(() => { const t = window.__bindingThreads; "
-                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
-                "const marker = card.querySelector('.side-card-binding'); "
-                "const textNode = marker.querySelector('.side-card-binding-text').firstChild; "
-                "const range = document.createRange(); range.selectNodeContents(textNode); "
-                "const text = range.getBoundingClientRect(); "
-                "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
-                "const gap = parseFloat(getComputedStyle(card).columnGap) || 0; const box = marker.getBoundingClientRect(); if (!(text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= gap + 1)) throw new Error(JSON.stringify({gap, dist: chip.left - text.right, textRight: text.right, boxRight: box.right, boxWidth: box.width, chipLeft: chip.left})); return true; })()",
+                "(() => { const s = window.__bindingSide; return !!s && s.dist >= 0 && s.dist <= s.gap + 1; })()",
             ),
             (
                 "the pinned marker overlaps neither age nor title and adds no line",
-                "(() => { const t = window.__bindingThreads; "
-                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
-                "const marker = card.querySelector('.side-card-binding'); "
-                "const box = marker.getBoundingClientRect(); "
-                "const age = card.querySelector('.side-card-age').getBoundingClientRect(); "
-                "const facts = card.querySelector('.side-card-facts'); "
-                "const overlap = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5; "
-                "return !overlap(box, age) && Math.abs(box.top - age.top) <= 1 && box.height <= facts.getBoundingClientRect().height + 1; })()",
+                "(() => { const s = window.__bindingSide; return !!s && !s.overlapAge && s.topDelta <= 1 && s.boxHeight <= s.factsHeight + 1; })()",
             ),
             (
                 "the long name middle-truncates inside its budget",
-                "(() => { const t = window.__bindingThreads; "
-                "const marker = document.querySelector(`#side-cards > li[data-id='${t.long}'] .side-card-binding-text`); "
-                "return !!marker && marker.textContent.length <= 24 && marker.textContent.includes('…') "
-                "&& marker.textContent.endsWith('012345678'); })()",
+                "(() => { const s = window.__bindingSide; return !!s && !!s.longText && s.longText.length <= 24 "
+                "&& s.longText.includes('…') && s.longText.endsWith('012345678'); })()",
             ),
             (
                 "the header card carries the marker in its own column, its count within two lines, nothing sideways",
@@ -10642,17 +10651,17 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             ("the composer holds the focus", "document.activeElement === document.getElementById('channel-compose-text')"),
             (
-                "the marker text still ends within the gap of its chip and overlaps nothing",
-                "(() => { const t = window.__bindingThreads; "
-                "const card = document.querySelector(`#side-cards > li[data-id='${t.newer}']`); "
-                "const marker = card.querySelector('.side-card-binding'); "
+                "the header marker still ends within the gap of its count under the keyboard",
+                "(() => { const marker = document.getElementById('thread-card-binding'); "
+                "const count = document.getElementById('thread-card-count'); "
                 "const range = document.createRange(); range.selectNodeContents(marker.querySelector('.side-card-binding-text').firstChild); "
-                "const text = range.getBoundingClientRect(); "
-                "const chip = card.querySelector('.side-card-open').getBoundingClientRect(); "
-                "const age = card.querySelector('.side-card-age').getBoundingClientRect(); "
-                "const box = marker.getBoundingClientRect(); "
-                "const overlap = box.left < age.right - 0.5 && age.left < box.right - 0.5 && box.top < age.bottom - 0.5 && age.top < box.bottom - 0.5; "
-                "const gap = parseFloat(getComputedStyle(card).columnGap) || 0; return text.width > 0 && chip.left - text.right >= 0 && chip.left - text.right <= gap + 1 && !overlap "
+                "const text = range.getBoundingClientRect(); const countBox = count.getBoundingClientRect(); "
+                "const gap = parseFloat(getComputedStyle(document.getElementById('thread-card')).columnGap) || 0; "
+                "return !marker.hidden && text.width > 0 && countBox.left - text.right >= 0 && countBox.left - text.right <= gap + 1; })()",
+            ),
+            (
+                "the marker text still ends within the gap of its chip and overlaps nothing",
+                "(() => { const s = window.__bindingSide; return !!s && s.textWidth > 0 && s.dist >= 0 && s.dist <= s.gap + 1 && !s.overlapAge "
                 "&& document.documentElement.scrollWidth <= window.innerWidth; })()",
             ),
         ),
