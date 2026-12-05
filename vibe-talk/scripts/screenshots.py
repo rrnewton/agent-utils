@@ -5160,7 +5160,10 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
         "() => { const t = window.__bindingThreads; "
         "const state = (id) => { const m = document.querySelector(`#side-cards > li[data-id='${id}'] .side-card-binding`); "
         "return m ? m.getAttribute('data-binding-state') : null; }; "
-        "return state(t.older) === 'superseded' && state(t.newer) === 'pinned'; }",
+        "const older = state(t.older), newer = state(t.newer); "
+        "if (older === 'superseded' && newer === 'pinned') return true; "
+        "const cards = [...document.querySelectorAll('#side-cards > li[data-card]')].map((li) => li.getAttribute('data-id')); "
+        "throw new Error(JSON.stringify({ older, newer, olderId: t.older, newerId: t.newer, cards })); }",
         timeout=15_000,
     )
     # Measure the side cards while they are on screen: opening a thread replaces the
