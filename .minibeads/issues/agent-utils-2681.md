@@ -9,7 +9,7 @@ labels:
 - tests
 - flake-triage
 created_at: 2026-12-01T09:57:00-05:00
-updated_at: 2026-12-03T17:22:00-05:00
+updated_at: 2026-12-05T04:33:00-05:00
 closed_at: 2026-12-03T17:22:00-05:00
 ---
 
@@ -42,3 +42,5 @@ Focused proof on f84c968e9, 2026-12-03, one screenshot state with a watcher that
 ## Resolution
 
 [claude-opus-5-5, cl-flaketriage] 2026-12-03: landed on main as b1dac0eb4 (the retry) and 1f29433ba (the probe's hang guard). They replay the gated tree of f84c968e9, and the change's file, `vibe-talk/scripts/run.sh`, is identical to it. That tree passed its gate: 254 steps, none failed, incomplete or known-red. Both Acceptance Criteria hold: with a squatter on the claimed port the run starts its server and completes, and no wall-clock verdict was added.
+
+2026-12-05 (cl-flaketriage, from the frequent-reds triage): one more sighting from before the fix. Head befa481a2, gate run 1796133891075410483-6e302d6d (2026-12-01), step `vibe-talk.shots.screenshots-desks`, exited 1 after 2 s: "Error: binding 127.0.0.1:43575 ... Address already in use (os error 98)", then "the throwaway server never answered". It is this issue's race, a port claimed and then bound late. The head predates b1dac0eb4 (2026-12-03), which starts the server again on a fresh port.

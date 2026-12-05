@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - flaky-test
 created_at: 2026-11-24T06:00:00-05:00
-updated_at: 2026-11-29T18:25:00-05:00
+updated_at: 2026-12-05T04:33:00-05:00
 ---
 
 # Description
@@ -64,3 +64,5 @@ The A/B ran the walk on a local fixture server, alternating 3 runs of each tree,
 The cause is `#2576` settings-sync-stale-echo. The walk turns the cloud voice off and on again within one sync pass. When a pass pushes the OFF ("device") in between and its answer is taken after the ON click, the page applies the stale "device" over the newer choice, and the read goes to the device voice with no cloud prepare. It is deterministic on main, failing 3 of 3 with two in-page levers (the pass timer at 100 ms, and the PUT answer held until the local choice moves on). Natural runs failed 0 of 15 (load1 160-182).
 
 The SIGNATURE line above is retired in `#2576`'s change. After that lands, a recurrence of this form must go red: it is then a new bug, not this race.
+
+2026-12-05 sighting (cl-flaketriage, from the frequent-reds triage): head 2641a31f7, gate run 1795890420365766648-a6ba3115 (2026-11-28), step `vibe-talk.shots.screenshots-desks`, exited 31 without reaching state 106-catchup-below-after. Its check "#2230 the row being read kept its top to the pixel" failed: the row being read moved by more than 1 px. The head touched no vibe-talk file and already had c88960418 (#2230's reading-row fix). The log also shows a Playwright TargetClosedError earlier in the walk. It is the only sighting of this state in the 7 days to 2026-12-05; it is recorded here as a single sighting, not a new flake.
