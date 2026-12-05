@@ -5084,7 +5084,10 @@ def _binding_posts(driver: Driver) -> dict[str, str]:
           };
           const thread = async (rootText, replies) => {
             const root = await post(rootText, null);
-            const threadId = root.thread.id;
+            if (!root || !root.id) throw new Error(`root post answered ${JSON.stringify(root)}`);
+            // An unanswered root's posted copy may carry no thread record yet; its
+            // thread is its own id until the first reply forms the record.
+            const threadId = (root.thread && root.thread.id) || root.id;
             for (let i = 0; i < replies; i += 1) await post(`reply ${i} here`, threadId);
             return threadId;
           };
