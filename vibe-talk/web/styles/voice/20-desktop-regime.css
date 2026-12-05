@@ -2229,6 +2229,11 @@ li.discord-message[data-root-continuation] .thread-replies {
   flex: 0 0 auto;
   font-size: 0.85rem;
   color: var(--muted);
+  /* `#2797 vibe-talk-channel-add-state` (ui-rules R12): a row keeps its height as its add goes
+     from Add to Adding… to Added, so the label takes the button's slot height. */
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
 }
 
 /* `#2797 vibe-talk-channel-add-state`. An add the server refused says so on its row, in the warning

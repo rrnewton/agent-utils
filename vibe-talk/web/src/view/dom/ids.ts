@@ -58,6 +58,7 @@ export interface ElementById {
   "channel-compose-state": HTMLParagraphElement;
   "channel-compose-text": HTMLTextAreaElement;
   "channel-composer": HTMLDivElement;
+  "channel-directory-add-state": HTMLParagraphElement;
   "channel-directory-list": HTMLUListElement;
   "channel-directory-more": HTMLButtonElement;
   "channel-directory-retry": HTMLButtonElement;

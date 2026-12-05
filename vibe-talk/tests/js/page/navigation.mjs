@@ -1832,7 +1832,7 @@ test("channel browser: Add registers the source through the ordinary add route",
   assert.deepEqual(page.addChannelCalls, [{ source: "room/1", label: "Release Train" }]);
   // `#2797 vibe-talk-channel-add-state`: added just now, in this page, so not "Already added".
   assert.equal(directoryRows(page)[1], "Release Train | Added");
-  assert.match(page.el("channel-directory-state").text(), /^Added\. "Release Train" is now in/);
+  assert.match(page.el("channel-directory-add-state").text(), /^Added\. "Release Train" is now in/);
   assert.ok(
     page.el("discord-channel").children.some((option) => option.value === page.registeredChannelId),
     "the added channel is not in the picker"
@@ -1882,7 +1882,7 @@ test("channel browser: a refused add says it was not added, offers Try again, an
 
   assert.equal(directoryRows(page)[1], "Release Train | Try again");
   assert.equal(
-    page.el("channel-directory-state").text(),
+    page.el("channel-directory-add-state").text(),
     '"Release Train" was not added. Check that the account was invited to that channel. Try again.'
   );
   assert.ok(!pickerHas(page, page.registeredChannelId), "a refused channel is in the picker");
@@ -1895,7 +1895,7 @@ test("channel browser: a refused add says it was not added, offers Try again, an
   assert.equal(directoryRows(page)[1], "Release Train | Added");
   assert.ok(pickerHas(page, page.registeredChannelId), "the added channel is not in the picker");
   assert.equal(page.channelListReads, 0, "the list was read again instead of taken from the answer");
-  assert.match(page.el("channel-directory-state").text(), /^Added\. "Release Train" is now in/);
+  assert.match(page.el("channel-directory-add-state").text(), /^Added\. "Release Train" is now in/);
 });
 
 test("channel browser: a rate-limited add retries once by itself, counting down, and lands with no click", async () => {
@@ -1904,7 +1904,7 @@ test("channel browser: a rate-limited add retries once by itself, counting down,
   await openBrowser(page);
   await directoryButton(page, "Release Train").click();
   await page.settle();
-  const said = () => page.el("channel-directory-state").text();
+  const said = () => page.el("channel-directory-add-state").text();
 
   assert.equal(said(), '"Release Train" was not added yet: Discord is busy. Retrying in 12 s.');
   assert.equal(directoryRows(page)[1], "Release Train | Cancel");
@@ -1939,7 +1939,7 @@ test("channel browser: a rate-limited add that is refused again ends at Try agai
   assert.equal(page.addChannelCalls.length, 2);
   assert.equal(directoryRows(page)[1], "Release Train | Try again");
   assert.equal(
-    page.el("channel-directory-state").text(),
+    page.el("channel-directory-add-state").text(),
     '"Release Train" was not added: Discord is busy right now, so it could not be checked. Try again in a moment.'
   );
   assert.equal(page.expireTimers(12000), 0, "a second retry was armed");
@@ -1959,7 +1959,7 @@ test("channel browser: Cancel stops a rate-limited add's retry and leaves Try ag
   await page.settle();
 
   assert.equal(directoryRows(page)[1], "Release Train | Try again");
-  assert.match(page.el("channel-directory-state").text(), /^"Release Train" was not added: Discord is busy right now/);
+  assert.match(page.el("channel-directory-add-state").text(), /^"Release Train" was not added: Discord is busy right now/);
   assert.equal(page.expireTimers(12000), 0, "the retry still went after Cancel");
   assert.equal(page.expireTimers(1000), 0, "the countdown went on after Cancel");
   assert.equal(page.addChannelCalls.length, 1);
@@ -1976,7 +1976,7 @@ test("channel browser: an answer in a code this page does not know still says th
     await openBrowser(page);
     await directoryButton(page, "Release Train").click();
     await page.settle();
-    assert.match(page.el("channel-directory-state").text(), /^"Release Train" was not added\./, failure.error);
+    assert.match(page.el("channel-directory-add-state").text(), /^"Release Train" was not added\./, failure.error);
     assert.equal(directoryRows(page)[1], "Release Train | Try again", failure.error);
     assert.equal(page.expireTimers(5000), 0, `${failure.error} was retried by itself`);
     assert.ok(!pickerHas(page, page.registeredChannelId), `${failure.error} put the channel in the picker`);
@@ -1992,7 +1992,7 @@ test("channel browser: a conflict is believed only from the server's list, never
   await unlisted.settle();
   assert.equal(directoryRows(unlisted)[0], "Room 00 | Try again", "Already added while the list lacks it");
   assert.equal(
-    unlisted.el("channel-directory-state").text(),
+    unlisted.el("channel-directory-add-state").text(),
     '"Room 00" was not added. The server refused it as a duplicate, but no channel for it is in your list.'
   );
   assert.ok(!pickerHas(unlisted, unlisted.registeredChannelId));
@@ -2008,7 +2008,7 @@ test("channel browser: a conflict is believed only from the server's list, never
   assert.equal(listed.channelListReads, 1, "the list was not read again");
   assert.ok(pickerHas(listed, listed.registeredChannelId), "Already added, and not in the picker");
   assert.equal(directoryRows(listed)[0], "Room 00 | Already added");
-  assert.equal(listed.el("channel-directory-state").text(), '"Room 00" is already in your channel list.');
+  assert.equal(listed.el("channel-directory-add-state").text(), '"Room 00" is already in your channel list.');
 });
 
 test("channel browser: an add answered after the reader switched service arms no retry and sends nothing more", async () => {
@@ -2038,7 +2038,7 @@ test("channel browser: an add answered after the reader switched service arms no
   assert.equal(page.expireTimers(1000), 0, "a countdown was armed for a list nobody is looking at");
   assert.equal(page.addChannelCalls.length, 1, "the add was sent again");
   assert.deepStrictEqual(page.addChannelCalls[0].provider, "slack");
-  assert.doesNotMatch(page.el("channel-directory-state").text(), /Retrying/, "Google Chat's line counts down Slack's add");
+  assert.doesNotMatch(page.el("channel-directory-add-state").text(), /Retrying/, "Google Chat's line counts down Slack's add");
 });
 
 test("channel browser: closing Browse stops a waiting retry; it stays not added, with Try again", async () => {
@@ -2057,7 +2057,7 @@ test("channel browser: closing Browse stops a waiting retry; it stays not added,
   await page.el("open-browse-channels").click();
   await page.settle();
   assert.equal(directoryRows(page)[1], "Release Train | Try again");
-  assert.match(page.el("channel-directory-state").text(), /^"Release Train" was not added: Discord is busy right now/);
+  assert.match(page.el("channel-directory-add-state").text(), /^"Release Train" was not added: Discord is busy right now/);
 });
 
 test("channel browser: leaving Settings stops a waiting retry at its next count", async () => {
@@ -2085,7 +2085,7 @@ test("channel browser: an add whose answer was lost reads the list again, and sa
   assert.equal(finished.channelListReads, 1, "the list was not read again");
   assert.ok(pickerHas(finished, finished.registeredChannelId), "the finished add is not in the picker");
   assert.equal(directoryRows(finished)[1], "Release Train | Added");
-  assert.match(finished.el("channel-directory-state").text(), /^Added\. "Release Train" is now in/);
+  assert.match(finished.el("channel-directory-add-state").text(), /^Added\. "Release Train" is now in/);
 
   const lost = browsingPage();
   lost.addChannelLost = "unlisted";
@@ -2095,7 +2095,7 @@ test("channel browser: an add whose answer was lost reads the list again, and sa
   assert.equal(lost.channelListReads, 1, "the list was not read again");
   assert.equal(directoryRows(lost)[1], "Release Train | Try again");
   assert.equal(
-    lost.el("channel-directory-state").text(),
+    lost.el("channel-directory-add-state").text(),
     '"Release Train" may not have been added: vibe-talk could not be reached. Check the channel list, or try again.'
   );
 });
@@ -2109,7 +2109,7 @@ test("channel browser: a conflict the list cannot be read again to confirm says 
   await directoryButton(page, "Room 00").click();
   await page.settle();
   assert.equal(
-    page.el("channel-directory-state").text(),
+    page.el("channel-directory-add-state").text(),
     '"Room 00" could not be confirmed: the server says it is already a channel here, but the list could not be read again to show it. Reload the list to check.'
   );
   assert.ok(pickerHas(page, page.registeredChannelId), "the list read again was not adopted");
@@ -2128,7 +2128,7 @@ test("channel browser: when the list read fails but the directory read succeeds,
   assert.ok(!pickerHas(page, page.registeredChannelId), "the picker was given a list it never read");
   assert.equal(directoryRows(page)[0], "Room 00 | Try again", "the row says Already added while the line cannot confirm it");
   assert.equal(page.el("channel-directory-list").children[0].children[1].textContent, "Not confirmed");
-  assert.match(page.el("channel-directory-state").text(), /^"Room 00" could not be confirmed:/);
+  assert.match(page.el("channel-directory-add-state").text(), /^"Room 00" could not be confirmed:/);
 });
 
 test("add form: an add whose answer was lost reads the list again, and says Added only for a channel it newly finds", async () => {
@@ -2159,6 +2159,23 @@ test("add form: an add whose answer was lost reads the list again, and says Adde
   // Already in the picker before Add: finding it again is not this add's success.
   const before = await addByForm(String(CHANNEL.id), "listed");
   assert.match(before.el("add-channel-state").text(), /^"late" may not have been added:/);
+});
+
+test("channel browser: what an add says goes below the list, and a row keeps its height whatever its add shows (ui-rules R12)", async () => {
+  // The design review of #2797: the sentence over the list grew from one line to three as an add
+  // changed state, and a row lost 9 px when its button became a label, so the row tapped moved.
+  assert.match(cssBlock(".channel-directory .directory-tracked"), /min-height:\s*2\.75rem/,
+    "a status label is shorter than the button it replaces");
+  const list = HTML_CODE.indexOf('id="channel-directory-list"');
+  const add = HTML_CODE.indexOf('id="channel-directory-add-state"');
+  assert.ok(list > 0 && add > list, "what an add says is not below the list");
+  const page = browsingPage();
+  page.addChannelFailures.push({ status: 502, error: "channel_unreadable", detail: "check the invite" });
+  await openBrowser(page);
+  await directoryButton(page, "Release Train").click();
+  await page.settle();
+  assert.equal(page.el("channel-directory-state").text(), "3 channels shown.", "the line over the list changed with an add");
+  assert.match(page.el("channel-directory-add-state").text(), /^"Release Train" was not added\./);
 });
 
 test("channel browser: its visible and accessible copy never says bridge", () => {

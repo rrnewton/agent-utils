@@ -20,7 +20,12 @@ size (dark) and a desk's (light):
   1 s" with Cancel, not in the picker; the page clock brought forward: the page's one retry lands with
   no click, "Added", in the picker -> Add on a channel limited four times (the owner's case): the page's
   retry is refused too, so the row reads "Not added" with Try again and the line says it was not added
-  because Slack is busy; Try again: "Added", in the picker.
+  because Slack is busy; Try again: "Added", in the picker. Through Add -> Adding… -> Added and Add ->
+  Retrying -> Not added the tapped row and its neighbour hold their place (ui-rules R12, 0.5 px).
+
+Then a short list on a tall desk window (Browse searched down to one row): the tapped row holds
+wherever the page had room to scroll back by the shift; where it had not, the shift is measured and
+printed as it is.
 
 Waits are on conditions; the page's retry countdown runs on Playwright's page clock, paused and brought
 forward. The one wait on time is a lower bound: after a 429 with `Retry-After: 0` the server's Slack
@@ -39,6 +44,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -200,7 +206,7 @@ def wait_row(page: Page, name: str, wanted: str) -> None:
 
 
 def said(page: Page) -> str:
-    return str(page.evaluate("() => document.getElementById('channel-directory-state').textContent"))
+    return str(page.evaluate("() => document.getElementById('channel-directory-add-state').textContent"))
 
 
 def picker_has(page: Page, channel: str) -> bool:
@@ -208,13 +214,33 @@ def picker_has(page: Page, channel: str) -> bool:
         "(id) => [...document.getElementById('discord-channel').options].some((o) => o.value === id)", channel))
 
 
-def press(page: Page, name: str) -> None:
-    """Press the button on the row named `name`."""
+def show_row(page: Page, name: str) -> None:
+    """Scroll the row named `name` to the middle of the screen."""
     page.evaluate(
         """(name) => { const li = [...document.querySelectorAll('#channel-directory-list > li')]
              .find((one) => one.children[0].textContent === name);
            li.querySelector('button').scrollIntoView({block: 'center'}); }""", name)
+
+
+def press(page: Page, name: str, scroll: bool = True) -> None:
+    """Press the button on the row named `name`."""
+    if scroll:
+        show_row(page, name)
     page.locator("#channel-directory-list > li", has_text=name).locator("button").click()
+
+
+def row_tops(page: Page, names: list[str]) -> list[float]:
+    """Where the rows named `names` are on screen, top edges in CSS px."""
+    tops: list[float] = page.evaluate(
+        """(names) => names.map((name) => [...document.querySelectorAll('#channel-directory-list > li')]
+             .find((one) => one.children[0].textContent === name).getBoundingClientRect().top)""", names)
+    return tops
+
+
+def held(before: list[float], after: list[float], what: str) -> None:
+    """ui-rules R12: the rows did not move (0.5 px, the page's trace threshold)."""
+    moved = max(abs(a - b) for a, b in zip(before, after))
+    check(moved <= 0.5, f"{what}: the rows moved {moved:.2f} px ({before} -> {after})")
 
 
 def shoot(page: Page, shots: Path | None, tag: str, state: str) -> None:
@@ -258,13 +284,20 @@ def walk(page: Page, base: str, fake: FakeSlack, shots: Path | None, tag: str) -
     page.on("request", lambda request: reads_after_add.append(request.method + " " + request.url)
             if request.method == "GET" and (request.url.endswith("/api/v1/channels")
                                             or "/api/v1/client-config" in request.url) else None)
-    press(page, "#ops-room")
+    show_row(page, "#ops-room")
+    watched = ["#ops-room", "#release-train"]
+    at_rest = row_tops(page, watched)
+    press(page, "#ops-room", scroll=False)
     wait_row(page, "#ops-room", " | Adding… | true")
+    held(at_rest, row_tops(page, watched), "Add -> Adding…")
     shoot(page, shots, tag, "adding")
+    show_row(page, "#ops-room")
+    adding = row_tops(page, watched)
     with fake.lock:
         fake.hold_info = False
     fake.released.set()
     wait_row(page, "#ops-room", "Added |  | false")
+    held(adding, row_tops(page, watched), "Adding… -> Added")
     check(picker_has(page, "C0WALKOPS02"), "the added channel is not in the bar's picker")
     check(said(page).startswith('Added. "#ops-room" is now in'), f"the line after an add: {said(page)!r}")
     check(reads_after_add == [], f"the list was read again instead of taken from the add's answer: {reads_after_add}")
@@ -299,11 +332,16 @@ def walk(page: Page, base: str, fake: FakeSlack, shots: Path | None, tag: str) -
     # Limited past the retry too (the owner's case): not added, Try again, then added.
     wait_quiet(page, fake)
     fake.limit("C0WALKBSY05", 4)
-    press(page, "#busy-room")
+    show_row(page, "#busy-room")
+    busy = ["#busy-room", "#new-room"]
+    at_rest = row_tops(page, busy)
+    press(page, "#busy-room", scroll=False)
     wait_row(page, "#busy-room", "Retrying in 1 s | Cancel | false")
+    held(at_rest, row_tops(page, busy), "Add -> Retrying")
     wait_quiet(page, fake)
     page.clock.fast_forward(1000)
     wait_row(page, "#busy-room", "Not added | Try again | false")
+    held(at_rest, row_tops(page, busy), "Retrying -> Not added")
     check(said(page) == '"#busy-room" was not added: Slack is busy right now, so it could not be checked. '
           "Try again in a moment.", f"the line after the retry was refused: {said(page)!r}")
     check(not picker_has(page, "C0WALKBSY05"), "a refused channel is in the picker")
@@ -313,6 +351,50 @@ def walk(page: Page, base: str, fake: FakeSlack, shots: Path | None, tag: str) -
     wait_row(page, "#busy-room", "Added |  | false")
     check(picker_has(page, "C0WALKBSY05"), "the channel added on Try again is not in the bar's picker")
     page.clock.resume()
+
+
+SCROLL_ROOM_JS = """() => {
+  const list = document.getElementById('channel-directory-list');
+  let el = list.parentElement;
+  while (el && !(el.scrollHeight > el.clientHeight && /(auto|scroll)/.test(getComputedStyle(el).overflowY))) el = el.parentElement;
+  const s = el || document.scrollingElement;
+  return s.scrollHeight - s.clientHeight - s.scrollTop;
+}"""
+
+
+def short_list(page: Page, base: str, fake: FakeSlack) -> str:
+    """ui-rules R12 on a short list with little or no room to scroll: a tall desk window, Browse
+    searched down to one row. The page keeps the tapped row still by scrolling back by however far
+    the redraw above it moved the list; with no room left to scroll, it cannot. The row must hold
+    wherever the page had the room; where it had not, the shift is measured and reported as it is."""
+    watch = browser_waits.SetupWatch(page)
+    page.add_init_script(
+        f"try {{ localStorage.setItem('vibe-talk.token', {json.dumps(WRITE_TOKEN)}); }} catch (e) {{}}")
+    page.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
+    page.goto(base + "/", wait_until="load")
+    browser_waits.enter_main(page, watch, ready="#open-settings")
+    page.click("#open-settings")
+    watch.wait_for("#close-settings", "Settings")
+    if page.get_attribute("#fold-settings-channels", "aria-expanded") != "true":
+        page.click("#fold-settings-channels")
+    watch.wait_for("#open-browse-channels", "Browse channels")
+    page.click("#open-browse-channels")
+    wait_row(page, "#ops-room", " | Add | false")
+    page.fill("#channel-directory-search", "ops")
+    page.press("#channel-directory-search", "Enter")
+    browser_waits.wait_until(page, f"() => ({ROWS_JS})().length === 1", "Browse searched down to one row")
+    show_row(page, "#ops-room")
+    room = float(page.evaluate(SCROLL_ROOM_JS))
+    before = row_tops(page, ["#ops-room"])
+    press(page, "#ops-room", scroll=False)
+    wait_row(page, "#ops-room", "Added |  | false")
+    after = row_tops(page, ["#ops-room"])
+    moved = abs(after[0] - before[0])
+    report = (f"short list (1 row, 1280x2400): scroll room before the add {room:.1f} px; "
+              f"the tapped row moved {moved:.2f} px ({before[0]:.2f} -> {after[0]:.2f})")
+    # Held wherever the page had the room to scroll back; a shift larger than the room is the limit.
+    check(moved <= 0.5 or room + 0.5 < moved, f"the row moved although the page had room: {report}")
+    return report
 
 
 def tree_commit() -> str:
@@ -366,6 +448,11 @@ def main() -> int:
                         context.close()
                         # The next walk adds the same channels to a fresh server state.
                         call_delete_added(base)
+                    context = browser.new_context(viewport={"width": 1280, "height": 2400}, color_scheme="light")
+                    browser_waits.hot_host_timeouts(context)
+                    print("channel add walk: " + short_list(context.new_page(), base, fake), flush=True)
+                    context.close()
+                    call_delete_added(base)
                     browser.close()
             finally:
                 server.terminate()
@@ -383,8 +470,13 @@ def call_delete_added(base: str) -> None:
             continue
         req = urllib.request.Request(f"{base}/api/v1/channels/{channel}", method="DELETE")
         req.add_header("Authorization", f"Bearer {WRITE_TOKEN}")
-        with urllib.request.urlopen(req, timeout=15) as res:
-            res.read()
+        try:
+            with urllib.request.urlopen(req, timeout=15) as res:
+                res.read()
+        except urllib.error.HTTPError as error:
+            # A channel that walk never added is not on the list.
+            if error.code != 404:
+                raise
 
 
 if __name__ == "__main__":

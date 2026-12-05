@@ -181,6 +181,29 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     return button;
   }
 
+  /**
+   * `#2797 vibe-talk-channel-add-state` (ui-rules R12). Run `redraw`, which may change what is drawn
+   * ABOVE the list (an add points the channel box at the channel just added, and its lines change),
+   * then scroll back by however far that moved the list, so the row the reader tapped stays where
+   * it was on screen.
+   */
+  function keepingListInPlace(redraw: () => void): void {
+    const list = deps.lookup("channel-directory-list");
+    const measurable = typeof list.getBoundingClientRect === "function";
+    const before = measurable ? list.getBoundingClientRect().top : 0;
+    redraw();
+    if (!measurable) return;
+    const moved = list.getBoundingClientRect().top - before;
+    if (!moved) return;
+    let scroller: HTMLElement | null = list.parentElement;
+    while (scroller && !(scroller.scrollHeight > scroller.clientHeight
+      && /(auto|scroll)/.test(getComputedStyle(scroller).overflowY))) {
+      scroller = scroller.parentElement;
+    }
+    if (scroller) scroller.scrollTop += moved;
+    else window.scrollBy(0, moved);
+  }
+
   /** Whole seconds until an add's retry goes. */
   const secondsLeft = (retry: AddRetry): number => Math.max(1, Math.ceil((retry.at - deps.now()) / 1000));
 
@@ -300,7 +323,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * the row offers Try again.
    */
   function scheduleRetry(entry: DirectoryEntry, failure: AddFailure, delay: number, provider: string | null): void {
-    const said = deps.lookup("channel-directory-state");
+    const said = deps.lookup("channel-directory-add-state");
     const retry: AddRetry = { entry, failure, at: deps.now() + delay, provider, timer: null, ticker: null };
     channelDirectory.retrying.set(entry.source, retry);
     const tell = (): void => {
@@ -344,7 +367,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     if (unsure) channelDirectory.unsure.add(entry.source);
     else channelDirectory.unsure.delete(entry.source);
     render();
-    deps.lookup("channel-directory-state").textContent = words ?? addFailureWords(failure, entry.name, deps.serviceName());
+    deps.lookup("channel-directory-add-state").textContent = words ?? addFailureWords(failure, entry.name, deps.serviceName());
   }
 
   /**
@@ -366,7 +389,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     await load(false);
     if (resets !== channelDirectory.resets) return;
     const fresh = channelDirectory.entries.find((one) => one.source === entry.source);
-    const said = deps.lookup("channel-directory-state");
+    const said = deps.lookup("channel-directory-add-state");
     if (fresh && fresh.channel_id && deps.known(String(fresh.channel_id))) {
       channelDirectory.refused.delete(entry.source);
       const lost = addOutcomeUnknown(failure);
@@ -401,7 +424,10 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     channelDirectory.unsure.delete(entry.source);
     const resets = channelDirectory.resets;
     const leaves = channelDirectory.leaves;
-    const said = deps.lookup("channel-directory-state");
+    // `#2797` (ui-rules R12): what an add says goes on its own line BELOW the list, so a sentence
+    // that grows from one line to three never moves the rows above it; the line over the list keeps
+    // the search's count.
+    const said = deps.lookup("channel-directory-add-state");
     const label = directoryLabel(entry.name);
     channelDirectory.adding.add(entry.source);
     render();
@@ -455,12 +481,14 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       said.textContent = `Added. "${deps.channelName(payload.channel || { label })}" is now in the channel picker.`;
       return;
     }
-    if (entry.channel_id) deps.pointSettingsAt(entry.channel_id);
-    // The box onto the channel just added, as the add form does: with one chat service `pointSettingsAt`
-    // only sets the picker, which fires nothing, and who is who names its channel (`#402
-    // who-is-who-channel-box`), so a box left drawn for the last channel says so in words.
-    deps.renderChannelBox();
-    render();
+    keepingListInPlace(() => {
+      if (entry.channel_id) deps.pointSettingsAt(entry.channel_id);
+      // The box onto the channel just added, as the add form does: with one chat service
+      // `pointSettingsAt` only sets the picker, which fires nothing, and who is who names its channel
+      // (`#402 who-is-who-channel-box`), so a box left drawn for the last channel says so in words.
+      deps.renderChannelBox();
+      render();
+    });
     // Named from the answer, for the reason the add form gives.
     const added = deps.channelName(payload.channel || { label });
     said.textContent = `Added. "${added}" is now in the channel picker.`;
@@ -520,6 +548,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       channelDirectory.failed = false;
       (deps.lookup("channel-directory-search") as HTMLInputElement).value = "";
       deps.lookup("channel-directory-state").textContent = "";
+      deps.lookup("channel-directory-add-state").textContent = "";
       render();
     },
     giveUp() {

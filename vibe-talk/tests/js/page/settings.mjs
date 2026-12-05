@@ -1187,7 +1187,7 @@ test("`#402 who-is-who-channel-box`: a channel added from Browse moves the box, 
   assert.match(page.el("identity-list").text(), /^Nobody yet in Release Train\./, "who is who is still drawn for the last channel");
   // The negative control: the add without the box redrawn leaves who is who on the channel before.
   const stale = await addFromBrowse(await brokenModule([{ file: "src/view/settings/directory.ts",
-    find: "    deps.renderChannelBox();\n    render();\n", replace: "    render();\n" }]));
+    find: "      deps.renderChannelBox();\n      render();\n", replace: "      render();\n" }]));
   assert.doesNotMatch(stale.el("identity-list").text(), /Release Train/,
     "the negative control named the new channel anyway, so the check above proves nothing");
 });
