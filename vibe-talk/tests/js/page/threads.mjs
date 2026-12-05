@@ -2143,6 +2143,8 @@ test("`#2812 vibe-talk-thread-card-bound-agent`: bound cards say @agent left of 
   assert.equal(page.el("thread-heading").hidden, true, "a press on the marker opened the thread");
 
   // In the one-column list the marker rides in the foot with the chip, and pressing it lights too.
+  // The button, not Ctrl+3: the shortcut opens the list layout on the wide desk, and the
+  // one-column #thread-list under test is the button's surface.
   const one = newPage();
   one.threadingSupported = true;
   one.threads = data.threads;
