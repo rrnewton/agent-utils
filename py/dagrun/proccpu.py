@@ -653,6 +653,8 @@ def _scan(source: _Source, groups: set[int], deadline: _Deadline) -> dict[int, i
 _lock = threading.RLock()
 _owners: weakref.WeakValueDictionary[int, ProcessGroupCpu] = weakref.WeakValueDictionary()
 _compat: dict[int, tuple[ProcessGroupCpu, float]] = {}
+# The compatibility cache's clock. A test replaces it to pass time without sleeping (#2773).
+_clock: Callable[[], float] = time.monotonic
 _next_owner = 0
 _snapshot_at = float("-inf")
 _snapshot: dict[int, int] = {}
@@ -694,7 +696,7 @@ class ProcessGroupCpu:
             raise Unavailable("invalid process group")
         try:
             with _lock:
-                _expire_compatibility(time.monotonic())
+                _expire_compatibility(_clock())
                 if len(_owners) >= _MAX_GROUPS:
                     raise Unavailable("owner bound")
                 proc = _Proc(proc_root)
@@ -820,7 +822,7 @@ def subtree_cpu_seconds(pgid: int, *, proc_root: Path | None = None) -> float | 
             finally:
                 owner.close()
         with _lock:
-            now = time.monotonic()
+            now = _clock()
             _expire_compatibility(now)
             entry = _compat.get(pgid)
             if entry is not None:

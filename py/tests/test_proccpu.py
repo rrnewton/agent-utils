@@ -478,6 +478,44 @@ def test_an_off_cpu_stall_does_not_use_up_the_scan_budget(monkeypatch: pytest.Mo
             child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
 
 
+def test_a_slow_first_scan_does_not_expire_its_own_compatibility_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2773: a compatibility entry is stamped when its reading completes.
+
+    A first scan slower than the TTL must not expire the entry before the next call. The
+    scan's length is a fake clock, not a sleep: the first reading moves the cache's clock
+    past the TTL, and the call right after it must reuse the same owner.
+    """
+    clock = [1000.0]
+    monkeypatch.setattr(cpu, "_clock", lambda: clock[0])
+    original = cpu.ProcessGroupCpu.seconds
+    slow = [True]
+
+    def first_reading_is_slow(self: cpu.ProcessGroupCpu) -> float:
+        value = original(self)
+        if slow[0]:
+            slow[0] = False
+            clock[0] += cpu._SNAPSHOT_TTL_S + 0.001
+        return value
+
+    monkeypatch.setattr(cpu.ProcessGroupCpu, "seconds", first_reading_is_slow)
+    with subprocess.Popen(["/bin/sleep", "30"], start_new_session=True) as child:
+        try:
+            first = cpu.subtree_cpu_seconds(child.pid)
+            with cpu._lock:
+                owner = cpu._compat[child.pid][0]
+            second = cpu.subtree_cpu_seconds(child.pid)
+            with cpu._lock:
+                again = cpu._compat[child.pid][0]
+            assert first is not None and second is not None, (first, second)
+            assert again is owner, "the second call made a new owner: the entry expired during its own scan"
+        finally:
+            with cpu._lock:
+                entry = cpu._compat.pop(child.pid, None)
+            if entry is not None:
+                entry[0].close()
+            child.kill(); child.wait(timeout=_NATIVE_HANG_TIMEOUT_S)
+
+
 def test_scan_work_past_the_cpu_budget_is_refused() -> None:
     """The CPU budget still bounds the work: a scan that keeps the thread busy past it is refused."""
 

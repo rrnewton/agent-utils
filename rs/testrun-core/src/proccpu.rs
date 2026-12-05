@@ -704,12 +704,32 @@ thread_local! {
     /// Makes the next live procfs scan on this thread wait off-CPU this long before it
     /// walks procfs, standing in for a scan a loaded host does not schedule.
     static STALL_NEXT_SCAN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// Moves this thread's compatibility-cache clock forward (#2773), so a test passes time
+    /// without sleeping.
+    static CLOCK_OFFSET: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// Moves this thread's compatibility-cache clock forward this far during the next live
+    /// procfs scan, standing in for a scan that took that long (#2773).
+    static ADVANCE_DURING_NEXT_SCAN: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// The compatibility cache's clock: `Instant::now()`, which a test on this thread can move
+/// forward (#2773).
+fn compat_now() -> Instant {
+    let now = Instant::now();
+    #[cfg(test)]
+    let now = now + CLOCK_OFFSET.with(std::cell::Cell::get);
+    now
 }
 impl Source for KernelSource<'_> {
     type Row = Pair;
     fn samples(&self, groups: &HashSet<u32>, deadline: Deadline) -> Result<Vec<Pair>, Unavailable> {
         #[cfg(test)]
         std::thread::sleep(STALL_NEXT_SCAN.with(|stall| stall.replace(Duration::ZERO)));
+        #[cfg(test)]
+        {
+            let advance = ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.replace(Duration::ZERO));
+            CLOCK_OFFSET.with(|offset| offset.set(offset.get() + advance));
+        }
         let pid_max = self.proc.pid_max(deadline);
         let start = self.proc.allocator(deadline);
         self.cache.borrow_mut().begin(start, pid_max);
@@ -884,8 +904,9 @@ impl Registry {
             return Err(unavailable("invalid process group"));
         }
         // Either public API can reclaim expired compatibility registrations.
+        let now = compat_now();
         self.compatibility
-            .retain(|_, (_, used)| used.elapsed() <= SNAPSHOT_TTL);
+            .retain(|_, (_, used)| now.saturating_duration_since(*used) <= SNAPSHOT_TTL);
         self.owners.retain(|_, owner| owner.strong_count() > 0);
         if self.owners.len() >= max_groups {
             return Err(unavailable("owner bound"));
@@ -1016,9 +1037,10 @@ pub fn subtree_cpu_seconds(pgid: u32) -> Option<f64> {
         return None;
     }
     let mut registry = registry().lock().ok()?;
+    let now = compat_now();
     registry
         .compatibility
-        .retain(|_, (_, used)| used.elapsed() <= SNAPSHOT_TTL);
+        .retain(|_, (_, used)| now.saturating_duration_since(*used) <= SNAPSHOT_TTL);
     let cached = registry
         .compatibility
         .get(&pgid)
@@ -1032,7 +1054,7 @@ pub fn subtree_cpu_seconds(pgid: u32) -> Option<f64> {
     };
     registry
         .compatibility
-        .insert(pgid, (Arc::clone(&owner), Instant::now()));
+        .insert(pgid, (Arc::clone(&owner), compat_now()));
     registry.seconds(&owner).ok()
 }
 
@@ -1672,6 +1694,37 @@ mod tests {
         assert!(reading.unwrap() >= 0.0);
     }
 
+    /// #2773: a compatibility entry is stamped when its reading completes, so a first scan
+    /// slower than `SNAPSHOT_TTL` does not expire it before the next call. The scan's length
+    /// is the clock seam, not a sleep: the next live scan moves this thread's cache clock past
+    /// the TTL, and the call right after it must reuse the same owner.
+    #[test]
+    fn a_slow_first_scan_does_not_expire_its_own_compatibility_entry() {
+        use std::os::unix::process::CommandExt;
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let slow_scan = SNAPSHOT_TTL + Duration::from_millis(1);
+        ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.set(slow_scan));
+        let first = subtree_cpu_seconds(pid);
+        let key = registry().lock().unwrap().compatibility.get(&pid).map(|entry| entry.0.key);
+        let second = subtree_cpu_seconds(pid);
+        let again = registry().lock().unwrap().compatibility.get(&pid).map(|entry| entry.0.key);
+        ADVANCE_DURING_NEXT_SCAN.with(|advance| advance.set(Duration::ZERO));
+        CLOCK_OFFSET.with(|offset| offset.set(Duration::ZERO));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(first.is_some() && second.is_some(), "readings {first:?} {second:?}");
+        assert!(key.is_some(), "no compatibility entry after the first reading");
+        assert_eq!(
+            again, key,
+            "the second call made a new owner: the entry expired during its own scan"
+        );
+    }
+
     /// The CPU budget still bounds the work: a scan that keeps the thread busy past it
     /// is refused, rather than allowed to run on.
     #[test]
@@ -2155,7 +2208,9 @@ mod tests {
         assert_eq!(subtree_cpu_seconds(pid), Some(first));
         assert_eq!(registry().lock().unwrap().compatibility[&pid].0.key, key);
         assert!(subtree_cpu_seconds_in(pid, Path::new("/proc")).unwrap() >= first);
-        std::thread::sleep(SNAPSHOT_TTL + Duration::from_millis(50));
+        // Past the TTL on the cache's clock, not by sleeping (#2773).
+        let past_ttl = SNAPSHOT_TTL + Duration::from_millis(50);
+        CLOCK_OFFSET.with(|offset| offset.set(offset.get() + past_ttl));
         assert!(subtree_cpu_seconds(pid).unwrap() >= first);
         assert_ne!(registry().lock().unwrap().compatibility[&pid].0.key, key);
         child.send(b'r');
