@@ -5286,11 +5286,20 @@ def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
     if bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
         driver.page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
+    # Focus by script, not by click: the thread pane keeps scrolling to its newest
+    # reply, so the composer never sits still long enough for a click's stability
+    # check on the phone profile.
     driver.page.evaluate(
-        "() => document.getElementById('channel-compose-text').scrollIntoView({block: 'center'})"
+        "() => { const el = document.getElementById('channel-compose-text');"
+        " el.scrollIntoView({block: 'center'}); el.focus(); }"
     )
     driver.settle(300)
-    shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard", focus="#channel-compose-text")
+    shrink_keyboard(driver, "158-thread-card-binding-discuss-keyboard")
+    driver.page.evaluate("() => document.getElementById('channel-compose-text').focus()")
+    driver.page.wait_for_function(
+        "() => document.activeElement === document.getElementById('channel-compose-text')",
+        timeout=10_000,
+    )
     if not bool(driver.js("window.__visible('discuss-panel')")):
         driver.click("discuss-open")
     driver.page.wait_for_function("() => window.__visible('discuss-panel')", timeout=15_000)
