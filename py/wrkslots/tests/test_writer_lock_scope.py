@@ -372,7 +372,7 @@ def test_write_handoff_probes_other_slots_only_before_the_lock(
     assert all(result == "dead" for _held, result in other_probes)
     own_probes = ledger.probes_for(own)
     assert any(held for held, _result in own_probes)
-    assert err.count(f"dead FUSE entry at {other}") == 1
+    assert err.count(f"WARNING: dead FUSE entry at {other}") == 1
     assert "owning slot slot02" in err
 
 
@@ -396,7 +396,7 @@ def test_release_probes_other_slots_only_before_the_lock(
     assert all(not held for held, _result in other_probes)
     own_probes = ledger.probes_for(own)
     assert any(held for held, _result in own_probes)
-    assert err.count(f"dead FUSE entry at {other}") == 1
+    assert err.count(f"WARNING: dead FUSE entry at {other}") == 1
 
 
 def test_wedged_other_mount_never_blocks_the_locked_section(
