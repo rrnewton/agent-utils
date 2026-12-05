@@ -5301,7 +5301,7 @@ def _act_thread_card_binding_discuss_keyboard(driver: Driver) -> None:
         timeout=10_000,
     )
     if not bool(driver.js("window.__visible('discuss-panel')")):
-        driver.click("discuss-open")
+        driver.page.evaluate("() => document.getElementById('discuss-open').click()")
     driver.page.wait_for_function("() => window.__visible('discuss-panel')", timeout=15_000)
     driver.settle(300)
 
