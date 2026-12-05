@@ -3,12 +3,12 @@ title: 'agentctl-chat-binding-follows-token-not-name: a bound thread keeps point
 status: open
 priority: 1
 issue_type: bug
-assignee: mu-bindfollow
+assignee: cl-bridgeren
 labels:
 - agentctl
 - chat
 created_at: 2026-12-03T08:18:29-05:00
-updated_at: 2026-12-04T16:53:00-05:00
+updated_at: 2026-12-05T00:12:00-05:00
 ---
 
 # Description
@@ -35,3 +35,28 @@ A chat bridge thread bound to an agent (the bound agent) was left pointing at th
 Incident sighting 2026-12-03 (morning, ET): two bound threads on a live bridge, six owner requests admitted over roughly half an hour sat un-typed against a stopped bound name while its running successor held the old token as a former token; the owner saw the first reaction and no follow-up. Agent and thread identifiers from the sighting are deliberately not recorded here; neutral labels (bound agent, successor) describe the roles. Related: the userguide's binding-lifetime promise for the chat bridge.
 
 2026-12-04 status (cl-flaketriage, from git): nothing for this issue has landed on main, where its only commit is the issue file, d090bac18. Work in progress is on the branch `mu-bindfollow/2744`: 11 commits on 2026-12-03 (08f51d3e9..60b3802eb), several marked WIP or untested. Among them: following a bound thread only by its generation token, settling bound requests against their lineage queues, and reporting gone-agent uncertain requests at once. Everything in the acceptance criteria is still left: the fixture tests, the delivery-path list and cause verdict, and the checks on the change.
+
+2026-12-05 reassignment, at coordb's request (the liaison, 2026-12-05): this issue is reassigned to cl-bridgeren as part B of the #2809 work, and mu-bindfollow winds down.
+
+How part B is built:
+- B harvests the branch `mu-bindfollow/2744` by reading and cherry-picking. Its worktree is left untouched.
+- #2809's design rules are applied to it as review fixes.
+- It is compiled and tested from scratch; it never was.
+- B gets its own cold review on the harvested code. The earlier reviews of the uncompiled branch are design input only.
+
+B's scope:
+- **Resolver.**
+  - A rename with an exact token match follows silently.
+  - A revived successor (the `revived_from` chain) is followed only with evidence from the old generation's archived queue. An archived pending copy with the successor's queue empty means wait.
+  - `name-reused`, `gone` and `ambiguous` deliver nothing.
+- **When there is no automatic follow:** for a request that an owner-alarm warning or a strand notice already counted, and for one at least 30 minutes old that either keeps failing to resolve or was inherited from an earlier bridge run.
+- **Waits** always write a reason that is not a busy-agent reason.
+- **Bindings.**
+  - A binding follows a rename: the stored name is updated and one notice is posted.
+  - When a revived agent's binding ends, the line posted names a restart, with end reason `agent-revived`.
+  - `chat unbind` stays in scope from the branch.
+- **Stranded.** A health finding and one coordinator notice per request, with `STRANDED_AFTER` = 30 min and busy waits excluded.
+- `record_processed_prompt` asks the bound agent's queue.
+- No Python edition carries this logic: nothing under `py/` reads `thread-bindings.json`.
+
+B reconciles this issue's "visible notice within one pass" criterion with #2809's 30-minute bound. The definitive classes (`gone`, `name-reused`, `ambiguous`) post a thread notice at the first pass; transient waits are noticed at the bound. The acceptance criteria above still apply.
