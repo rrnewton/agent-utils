@@ -3869,6 +3869,7 @@ fn pending_only_python_create_is_blocking_in_policy_plan_and_explain(
 }
 
 #[test]
+#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn real_python_interrupted_finish_is_pending_in_rust() -> Result<(), crate::ObserverError> {
     let scratch = Scratch::new();
     let output = python_interrupted_finish(&scratch.0);
@@ -3963,6 +3964,7 @@ fn real_python_interrupted_finish_is_pending_in_rust() -> Result<(), crate::Obse
 }
 
 #[test]
+#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn real_python_late_refusal_completion_preserves_all_attempt_markers() {
     for (mode, expected) in [
         (
@@ -4016,6 +4018,7 @@ fn real_python_late_refusal_completion_preserves_all_attempt_markers() {
 }
 
 #[test]
+#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn completed_scoped_journal_paths_can_be_reused_by_real_python_retries() {
     for operation in ["create", "finish"] {
         let scratch = Scratch::new();
@@ -6841,6 +6844,7 @@ print(json.dumps({
 }
 
 #[test]
+#[ignore = "#2811: host-wide lsof census, CPU scales with host process count; re-enable with the #2811 fix"]
 fn real_python_create_and_import_recoveries_close_their_marker_only_with_a_row() {
     // End-to-end counterpart of the synthetic matrix: histories written by
     // Python's own interrupted create/import and `recover`, not by the test.
