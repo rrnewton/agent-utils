@@ -5182,13 +5182,18 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
     # list with its pane, after which the cards' rects read zero. The expectations
     # below read these measurements back.
     driver.page.evaluate(
-        """() => {
+        """async () => {
+          const el = document.getElementById('side-scroll');
+          if (el) el.scrollTop = el.scrollHeight;
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
           const t = window.__bindingThreads;
           const card = (id) => document.querySelector(`#side-cards > li[data-id='${id}']`);
           const marker = (id) => { const c = card(id); return c ? c.querySelector('.side-card-binding') : null; };
           const served = window.__bindingServed || {};
           const state = (id) => { const m = marker(id); return m ? m.getAttribute('data-binding-state') : (served[id] ?? null); };
           const struck = (id) => { const m = marker(id); return m ? getComputedStyle(m).textDecorationLine.includes('line-through') : served[id] === 'superseded'; };
+          const olderMarker = marker(t.older);
+          const olderDecoration = olderMarker ? getComputedStyle(olderMarker).textDecorationLine : null;
           const newer = card(t.newer);
           const m = marker(t.newer);
           const range = document.createRange();
@@ -5210,7 +5215,7 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
             dist: chip.left - text.right, textWidth: text.width,
             overlapAge: overlap(box, age), topDelta: Math.abs(box.top - age.top),
             boxHeight: box.height, factsHeight: facts.getBoundingClientRect().height,
-            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null,
+            longText: longMarker ? longMarker.querySelector('.side-card-binding-text').textContent : null, olderDecoration, olderPresent: !!olderMarker,
           };
         }"""
     )
@@ -10661,8 +10666,9 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             (
                 "the older pin is struck, the newer pinned, the plain and reserved cards bare",
-                "(() => { const s = window.__bindingSide; return !!s && s.older === 'superseded' && s.olderStruck "
-                "&& s.newer === 'pinned' && !s.newerStruck && s.plain && s.reserved; })()",
+                "(() => { const s = window.__bindingSide; const ok = !!s && s.older === 'superseded' && s.olderStruck "
+                "&& s.newer === 'pinned' && !s.newerStruck && s.plain && s.reserved; "
+                "if (!ok) throw new Error(JSON.stringify(s)); return true; })()",
             ),
             (
                 "pinned is muted and its words are really drawn",
@@ -10698,8 +10704,9 @@ SCENES: tuple[Scene, ...] = (
             ("the Discuss panel is open", "window.__visible('discuss-panel')"),
             (
                 "the older pin is struck, the newer pinned, the plain and reserved cards bare",
-                "(() => { const s = window.__bindingSide; return !!s && s.older === 'superseded' && s.olderStruck "
-                "&& s.newer === 'pinned' && !s.newerStruck && s.plain && s.reserved; })()",
+                "(() => { const s = window.__bindingSide; const ok = !!s && s.older === 'superseded' && s.olderStruck "
+                "&& s.newer === 'pinned' && !s.newerStruck && s.plain && s.reserved; "
+                "if (!ok) throw new Error(JSON.stringify(s)); return true; })()",
             ),
             (
                 "pinned is muted and its words are really drawn",
