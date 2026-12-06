@@ -172,6 +172,8 @@ export interface TimelineViewDependencies {
    * (an old server, a failed read).
    */
   readChannelLayout?(view: string, before: string, limit?: number): Promise<ChannelLayoutResponse | null>;
+  /** `#2867`: measure the far search seams near the reader's band, on scroll. Optional for doubles. */
+  measureFarSeams?(): void;
   timelineDeltaPages: number;
   isCursorRefusal(error: unknown): boolean;
   abandonedReads: {
@@ -399,7 +401,13 @@ export interface TimelineView {
    */
   growAround(target: string, stillOn?: () => boolean, wanted?: () => boolean, anchored?: (yes: boolean) => void): Promise<boolean>;
   /** `#2426` R4: the seams of the current view's held history, oldest first. */
-  viewGaps(): readonly { olderMs: number; newerMs: number }[];
+  viewGaps(): readonly { olderId: string; olderMs: number; newerId: string; newerMs: number }[];
+  /**
+   * `#2867`: a stretch between two edges measured from the server's copy (its count and priced
+   * actual height at `basePx`, capped in the asking at `capPx`), or null where it cannot say.
+   */
+  measureBetween(olderId: string, newerId: string, basePx: number, capPx: number):
+    Promise<{ count: number; exact: boolean; heightPx: number | null; capped: boolean } | null>;
   /** `#2426` R4: the time of the oldest message the current view holds (its own rows), or null. */
   viewOldestMs(): number | null;
   loadCanon(channel: string): void;
@@ -2309,6 +2317,9 @@ async function growAround(target: string, stillOn: () => boolean = () => true, w
 function maybeLoadOlder() {
   // `#2426` R2: a seam the reader is reaching fills from their side (islandview.ts), at the head or not.
   if (screens.view() === "discord") guardQuietly(() => islands.onScroll())();
+  // `#2867`: a far search seam the reader is reaching is measured (its count and blank), at the head or not.
+  const measureFar = deps.measureFarSeams;
+  if (screens.view() === "discord" && measureFar) guardQuietly(() => measureFar())();
   // `#2426` R3: a link's box stands at the head while its message is read: the head reached that
   // way is the link's place, not the reader asking for older history.
   if ([...el("discord-log").children].some((row) => row.hasAttribute("data-link-box"))) return;
@@ -3285,7 +3296,7 @@ function readRunsSuspended() {
 
   return {
     placeReplyTarget,
-    jumpAround, foldHitAsIsland, canFoldAsIsland, growAround, viewGaps: () => channelStore.current().views.get(viewKey())?.gaps || [], viewOldestMs, loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
+    jumpAround, foldHitAsIsland, canFoldAsIsland, growAround, viewGaps: () => channelStore.current().views.get(viewKey())?.gaps || [], viewOldestMs, measureBetween, loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
     rowsAsDrawn, applyTimelinePage,
     renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage,
     loadOlderTimeline, foldLiveMessage, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta,

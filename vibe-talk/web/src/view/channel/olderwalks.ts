@@ -8,10 +8,11 @@
 
 import type { ScrollCause } from "./scrollkeep.ts";
 import type { Message, SearchScope } from "../../contract/index.ts";
-import { DISCORD_PAGE_LIMIT, exactReplyCount, threadOf } from "../../core/channels/index.ts";
+import { DISCORD_PAGE_LIMIT, exactReplyCount, gapActualAt, gapBlankPx, gapCountWords, pendingReplyPx, threadOf } from "../../core/channels/index.ts";
 import type { ChannelStore, ReplyTally } from "../../core/channels/index.ts";
 import { failureWords, searchMomentWords, searchWalkProgress, searchWalkWords } from "../../present/notices/index.ts";
 import { classWords, setClassWord, setTextIfChanged } from "../dom/index.ts";
+import { GAP_FILL_MARGIN_PX } from "./islandview.ts";
 import { HIT_SEAM_MARK, SERVER_HIT_AT, SERVER_HIT_MARK, insertPlacedHits, isMessageRow, rowSentMs, rowShown } from "./rows.ts";
 import type { TimelineColumn, TimelineColumnSteps, TimelineOlderPages, TimelineSelection } from "./readcore.ts";
 import type { CancelSignal } from "../../ports/index.ts";
@@ -159,7 +160,15 @@ export interface OlderWalksDependencies {
   /** `#2426` R4: whether a hit can stand as an island in the view (readcore `canFoldAsIsland`). */
   canFoldAsIsland?(hit: Message): boolean;
   /** `#2426` R4: the seams of the view's held history (readcore `viewGaps`), oldest first. */
-  viewGaps?(): readonly { olderMs: number; newerMs: number }[];
+  viewGaps?(): readonly { olderId: string; olderMs: number; newerId: string; newerMs: number }[];
+  /**
+   * `#2867`: a stretch between two edges measured from the server's copy (readcore `measureBetween`):
+   * its count and priced actual height at `basePx`, capped in the asking at `capPx`; null where it
+   * cannot say (an edge outside the view, an old server, a failed read). Absent: far seams keep their
+   * words with no number, at the chunk height.
+   */
+  measureBetween?(olderId: string, newerId: string, basePx: number, capPx: number):
+    Promise<{ count: number; exact: boolean; heightPx: number | null; capped: boolean } | null>;
   /** `#2426` R4: the oldest message the view holds, from its own rows (readcore `viewOldestMs`). */
   viewOldestMs?(): number | null;
   /** `#2426` R4: the row a clear holds as the found message (filterplace `foundRow`, `#2423`), or null. */
@@ -185,6 +194,8 @@ export interface OlderWalksDependencies {
 
 /** The older walks' commands: the legacy names, unchanged. */
 export interface OlderWalks {
+  /** `#2867`: measure the far seams near the reader's band (on scroll, beside the island seams' fill). */
+  measureFarSeams(): void;
   renderOlderControl(): void;
   olderControlPressed(): void;
   searchOlder(): void;
@@ -1545,15 +1556,145 @@ function islandable(hit: Message): boolean {
  * card giving way to the real rows on the hit. Each seam
  * is placed like a card (its time a half millisecond off its hit's), filtered with its card's bucket.
  */
+/**
+ * `#2867`: a far seam's measure, asked of the server once per view and edge pair (an answer with the
+ * base it was priced at, or null for one it could not give — an edge outside the view, as a far
+ * reply in Main is — and a pending ask holds its place), never once per frame or scroll.
+ */
+type FarMeasure = { count: number; exact: boolean; heightPx: number | null; capped: boolean; basePx: number };
+const farMeasures = new Map<string, FarMeasure | null | "asking">();
+/** `#2867`: the stretch each far seam stands for, by seam key (`id|side`, passive seams suffixed). */
+const farEdges = new Map<string, { olderId: string; newerId: string }>();
+/**
+ * `#2867`: the blank each far seam was dressed at, and the list width it was dressed for, by seam
+ * key. A blank is geometry at a width: while the width stands it does not change, whatever the
+ * median over the rows now standing does (a growth puts taller rows in that median, and every seam
+ * re-rolling its blank at once moves the rows between them). Its count words still settle as its
+ * measure lands; a width change dresses it anew.
+ */
+const farBlanks = new Map<string, { width: number; blank: number }>();
+
+/**
+ * `#2867`: one medium message's height at the width now drawn — the median height of the held
+ * message rows standing in the list (placed cards and seams are not held rows), or the named
+ * fallback while nothing stands to measure.
+ */
+function farMediumPx(): number {
+  const heights: number[] = [];
+  for (const row of [...el("discord-log").children]) {
+    const node = row as HTMLElement;
+    if (node.hasAttribute && (node.hasAttribute("data-server-hit") || node.hasAttribute("data-hit-seam") || node.hasAttribute("data-island-gap"))) continue;
+    if (!deps.idsOf(row).length) continue;
+    heights.push(node.getBoundingClientRect().height);
+  }
+  return pendingReplyPx(heights);
+}
+
+/** `#2867`: the id of the oldest held message row standing in the list, or null where none stands. */
+function oldestHeldRowId(): string | null {
+  for (const row of [...el("discord-log").children]) {
+    const node = row as HTMLElement;
+    if (node.hasAttribute && (node.hasAttribute("data-server-hit") || node.hasAttribute("data-hit-seam") || node.hasAttribute("data-island-gap"))) continue;
+    const ids = deps.idsOf(row);
+    if (ids.length) return ids[0] as string;
+  }
+  return null;
+}
+
+/**
+ * `#2867`: dress a far seam standing for the stretch between `olderId` and `newerId` — its count
+ * words where the stretch is measured, and its blank at min(actual height, one medium message): the
+ * chunk while unmeasured (or priced only to the cap), the priced actual under it where had. The
+ * passive seam keeps its own words with the count in them and stays no control; the tappable seam's
+ * whole blank is its button (the stylesheet).
+ */
+function dressFarSeam(seam: HTMLElement, olderId: string, newerId: string, medium: number): void {
+  const known = farMeasures.get(`${deps.viewKey()}|${olderId}|${newerId}`);
+  const measured = known && known !== "asking" ? known : null;
+  const key = `${seam.getAttribute(HIT_SEAM)}|${seam.getAttribute("data-hit-side") || ""}${classWords(seam).includes("island-gap-passive") ? "|passive" : ""}`;
+  const width = el("discord-log").clientWidth;
+  const dressed = farBlanks.get(key);
+  let blank: number;
+  if (dressed && dressed.width === width && seam.getAttribute("data-gap-blank") !== null) {
+    // Dressed at this width already: its blank stands. A measure that lands now settles its words
+    // and, where its priced actual stands under the blank it was born at, shrinks it to that actual
+    // priced at its own base — never re-priced by a median the standing rows have since moved.
+    const actual = measured && !measured.capped && measured.heightPx !== null ? measured.heightPx : null;
+    blank = actual === null || !measured ? dressed.blank : Math.min(dressed.blank, gapBlankPx(actual, measured.basePx));
+  } else {
+    const actual = measured && !measured.capped && measured.heightPx !== null
+      ? gapActualAt(measured.heightPx, measured.basePx, medium) : null;
+    blank = gapBlankPx(actual, medium);
+  }
+  farBlanks.set(key, { width, blank });
+  const counted = measured ? String(measured.count) : "";
+  if (seam.getAttribute("data-gap-count") !== counted) seam.setAttribute("data-gap-count", counted);
+  if (seam.getAttribute("data-gap-blank") !== String(blank)) seam.setAttribute("data-gap-blank", String(blank));
+  if (seam.style.height !== `${blank}px`) seam.style.height = `${blank}px`;
+  if (classWords(seam).includes("island-gap-passive")) {
+    wordPassiveSeam(seam, stepBackNamed(), measured);
+    return;
+  }
+  const line = seam.firstElementChild as HTMLElement | null;
+  if (!line) return;
+  const id = seam.getAttribute(HIT_SEAM) || "";
+  const words = growing.has(id)
+    ? (measured ? `Loading — ${gapCountWords(measured.count, measured.exact).replace(" not loaded", "")}` : "Loading messages…")
+    : (measured ? gapCountWords(measured.count, measured.exact) : "Messages not loaded");
+  if (line.textContent !== words) line.textContent = words;
+  seam.setAttribute("aria-busy", growing.has(id) ? "true" : "false");
+}
+
+/**
+ * `#2867`: measure the far seams standing in or near the band the reader sees (the fill margin, as
+ * the island seams are measured): a seam far off screen is not read, so its measure is not asked.
+ * Called after the seams are placed and on scroll. An answer dresses its seam inside one hold of
+ * the reader's row, so the words and the blank change without moving it.
+ */
+function measureFarSeams(): void {
+  if (!deps.measureBetween) return;
+  const list = el("discord-log");
+  const standing = [...list.children].filter((row) => (row as HTMLElement).hasAttribute
+    && (row as HTMLElement).hasAttribute(HIT_SEAM)) as HTMLElement[];
+  if (!standing.length) return;
+  const area = el("scroll-area");
+  const box = area.getBoundingClientRect();
+  const top = box.top - GAP_FILL_MARGIN_PX;
+  const bottom = box.top + (area.clientHeight || 0) + GAP_FILL_MARGIN_PX;
+  let medium: number | null = null;
+  for (const seam of standing) {
+    const key = `${seam.getAttribute(HIT_SEAM)}|${seam.getAttribute("data-hit-side") || ""}${classWords(seam).includes("island-gap-passive") ? "|passive" : ""}`;
+    const edges = farEdges.get(key);
+    if (!edges) continue;
+    const asked = `${deps.viewKey()}|${edges.olderId}|${edges.newerId}`;
+    const known = farMeasures.get(asked);
+    if (known === "asking" || known === null) continue;
+    if (known) continue;
+    const rect = seam.getBoundingClientRect();
+    if (rect.bottom < top || rect.top > bottom) continue;
+    if (medium === null) medium = farMediumPx();
+    const basePx = medium;
+    farMeasures.set(asked, "asking");
+    deps.measureBetween(edges.olderId, edges.newerId, basePx, basePx).then((answer) => {
+      const measured: FarMeasure | null = answer ? { ...answer, basePx } : null;
+      farMeasures.set(asked, measured);
+      if (!measured || !seam.isConnected) return;
+      preservingScroll(() => dressFarSeam(seam, edges.olderId, edges.newerId, farMediumPx()));
+      if (deps.seamsChanged) deps.seamsChanged();
+    }, () => farMeasures.set(asked, null));
+  }
+}
+
 function hitSeams(placed: readonly { at: number; node: HTMLElement }[]): { at: number; node: HTMLElement }[] {
   const oldest = heldOldestMs();
   // Islands are Main's and All's (readcore `growAround`): a thread view's hits stay as they were.
   if (oldest === null || !deps.growAround || threadScoped()) return [];
   const gaps = deps.viewGaps ? deps.viewGaps() : [];
   // Where a card stands outside what the view holds: under its oldest row, or inside one of its seams.
+  const gapOf = (at: number) => gaps.find((one) => at > one.olderMs && at < one.newerMs);
   const where = (at: number): string | null => {
     if (at < oldest) return "under";
-    const gap = gaps.find((one) => at > one.olderMs && at < one.newerMs);
+    const gap = gapOf(at);
     return gap ? `gap:${gap.olderMs}` : null;
   };
   // `#2503 far-card-not-islandable-no-seam`: every far card, not only those that can stand as islands here. A card
@@ -1561,6 +1702,7 @@ function hitSeams(placed: readonly { at: number; node: HTMLElement }[]): { at: n
   // without threads) takes a passive seam instead, which says the stretch is not loaded and is no control.
   const cards = placed.filter(({ node }) => node.getAttribute(SERVER_HIT_MARK) === "card" && placedHit.has(node));
   const seams: { at: number; node: HTMLElement }[] = [];
+  const medium = cards.length ? farMediumPx() : 0;
   // One seam below each far card, which grows that card: between two far cards, and between the
   // newest of them and the rows held. The oldest stands under the list's head, whose "Older messages"
   // control already says that older history is not loaded, so no seam of its own above it. A run inside
@@ -1574,10 +1716,27 @@ function hitSeams(placed: readonly { at: number; node: HTMLElement }[]): { at: n
     const bucket = node.getAttribute("data-bucket") || "";
     // A run inside a seam starts on held rows (the island below the seam): a seam above its first card.
     const previous = cards[index - 1];
+    const next = cards[index + 1];
     // (Not named `seam`: the transcript's seam builder has exactly two callers, counted by name in tests/js.)
     const seamOf = islandable(hit) ? hitSeam : passiveSeam;
-    if (run !== "under" && (!previous || where(previous.at) !== run)) seams.push({ at: at - 0.5, node: seamOf(String(hit.id), "above", bucket) });
-    seams.push({ at: at + 0.5, node: seamOf(String(hit.id), "below", bucket) });
+    const passive = seamOf === passiveSeam;
+    const place = (side: string, olderId: string, newerId: string) => {
+      const node2 = seamOf(String(hit.id), side, bucket);
+      farEdges.set(`${String(hit.id)}|${side}${passive ? "|passive" : ""}`, { olderId, newerId });
+      dressFarSeam(node2, olderId, newerId, medium);
+      seams.push({ at: side === "above" ? at - 0.5 : at + 0.5, node: node2 });
+    };
+    if (run !== "under" && (!previous || where(previous.at) !== run)) {
+      const gap = gapOf(at);
+      if (gap) place("above", gap.olderId, String(hit.id));
+    }
+    // Below: to the next card of the run, else to the rows held (the gap's newer edge, or the
+    // view's oldest held row under the head).
+    const nextHit = next && where(next.at) === run ? placedHit.get(next.node) as Message : null;
+    const gap = gapOf(at);
+    const newerId = nextHit ? String(nextHit.id)
+      : gap ? gap.newerId : oldestHeldRowId() ?? String(hit.id);
+    place("below", String(hit.id), newerId);
   });
   return seams;
 }
@@ -1610,8 +1769,9 @@ const PASSIVE_NARROW = "island-gap-passive-narrow";
  * under way, a date window above what is loaded, a chat service without threads under Hide read), it says to close
  * the search, after which a scroll up loads older messages again.
  */
-function wordPassiveSeam(seam: HTMLElement, named: string | null): void {
-  const key = named ?? "";
+function wordPassiveSeam(seam: HTMLElement, named: string | null, measured: FarMeasure | null = null): void {
+  // `#2867`: the count stands in the words where the stretch is measured, so the wording key carries it.
+  const key = `${named ?? ""}|${measured ? `${measured.count}${measured.exact ? "" : "+"}` : ""}`;
   // Children read by their class words, not by a `:scope` selector (the page's test fixtures have none).
   const held = [...seam.children].find((child) => classWords(child).includes("island-gap-passive-words"));
   if (seam.getAttribute("data-passive-named") === key && held) return;
@@ -1623,16 +1783,18 @@ function wordPassiveSeam(seam: HTMLElement, named: string | null): void {
   if (named !== null) {
     const wide = document.createElement("span");
     wide.className = PASSIVE_WIDE;
-    wide.textContent = "Older messages not loaded";
+    wide.textContent = measured ? gapCountWords(measured.count, measured.exact) : "Older messages not loaded";
     const narrow = document.createElement("span");
     narrow.className = PASSIVE_NARROW;
-    narrow.textContent = "Not loaded";
+    narrow.textContent = measured ? `${measured.count}${measured.exact ? "" : "+"} not loaded` : "Not loaded";
     // Elements only, each with its words (the page's test fixtures append no bare strings).
     const rest = document.createElement("span");
     rest.textContent = ` · “${named}” at the top loads them`;
     text.append(wide, narrow, rest);
   } else {
-    text.textContent = "Older messages not loaded · close the search to load them";
+    text.textContent = measured
+      ? `${gapCountWords(measured.count, measured.exact)} · close the search to load them`
+      : "Older messages not loaded · close the search to load them";
   }
   words.append(text);
   // Only its own words change: a search's "N unmatched messages" line it carries (seams.ts, `#2502`) stays.
@@ -1650,7 +1812,12 @@ function wordPassiveSeams(): void {
   const seams = ([...el("discord-log").children] as HTMLElement[]).filter((row) => classWords(row).includes("island-gap-passive"));
   if (seams.length === 0) return;
   const named = stepBackNamed();
-  for (const seam of seams) wordPassiveSeam(seam, named);
+  for (const seam of seams) {
+    // `#2867`: keep the count the seam's measure gave it standing in its words.
+    const edges = farEdges.get(`${seam.getAttribute(HIT_SEAM)}|${seam.getAttribute("data-hit-side") || ""}|passive`);
+    const known = edges ? farMeasures.get(`${deps.viewKey()}|${edges.olderId}|${edges.newerId}`) : null;
+    wordPassiveSeam(seam, named, known && known !== "asking" ? known : null);
+  }
 }
 
 /**
@@ -1666,6 +1833,7 @@ function passiveSeam(id: string, side: string, bucket: string): HTMLElement {
     seam = document.createElement("li");
     seam.className = "island-gap island-gap-passive";
     seam.setAttribute(HIT_SEAM, id);
+    seam.setAttribute("data-hit-side", side);
     seamNodes.set(key, seam);
   }
   wordPassiveSeam(seam, stepBackNamed());
@@ -1681,6 +1849,7 @@ function hitSeam(id: string, side: string, bucket: string): HTMLElement {
     seam = document.createElement("li");
     seam.className = "island-gap";
     seam.setAttribute(HIT_SEAM, id);
+    seam.setAttribute("data-hit-side", side);
     const line = document.createElement("button");
     line.type = "button";
     line.className = "read-run island-gap-line";
@@ -1710,6 +1879,12 @@ const growing = new Set<string>();
 async function growHit(id: string): Promise<void> {
   if (!deps.growAround || growing.has(id)) return;
   growing.add(id);
+  // `#2867`: the hit's seams say the growth is on its way (and say it again once it lands, below).
+  for (const side of ["above", "below"]) {
+    const seam = seamNodes.get(`${id}|${side}`);
+    const edges = farEdges.get(`${id}|${side}`);
+    if (seam && edges) dressFarSeam(seam, edges.olderId, edges.newerId, farMediumPx());
+  }
   // The reader at the tap (review 2c99 item 2): their input stamp and the search they tapped in. A reader
   // who scrolls, swipes or types while the read is out, or closes the search, is not moved back to the
   // card's place when it lands.
@@ -1864,6 +2039,8 @@ function placeServerHits(grouped: Map<string, Message[]>): void {
   insertPlacedHits(list, placed);
   placedNow = placed.map(({ node }) => node);
   if (deps.seamsChanged) deps.seamsChanged();
+  // `#2867`: the seams just placed are measured where the reader can reach them (their rects stand now).
+  measureFarSeams();
 }
 
 /** A bucket's chip, or null where the page has none (a bucket plugged in later brings its own). */
@@ -2423,6 +2600,7 @@ function renderOlderControl() {
 /** How many older pages one tap of "Search before …", or Enter in the search field, reads at most. */
 
   return {
+    measureFarSeams,
     renderOlderControl, olderControlPressed, searchOlder, searchOlderFromField,
     searchReplies, searchOffered, searchKey, endSearchWalks, endSearchWalk, stopSearchWalk,
     renderSearchOlderNote, historyReach, renderServerSearch, searchFurtherPressed, chooseSearchAllChannels, renderRepliesSearch, scheduleServerSearch, retireStaleBuckets, channelViewWords, oldestLoadedMs, toggleServerHits, toggleBucket, serviceWords, repliesFloor, repliesSearchOffered, allCover, allLoaded, repliesKey, endRepliesWalk, bucketOnFor, foldCounts, serverAskBelowMs, serverAnsweredWholeHistory, foldsOnClear,

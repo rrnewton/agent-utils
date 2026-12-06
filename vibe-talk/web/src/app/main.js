@@ -8142,6 +8142,10 @@ const channelReads = createChannelReads();
  */
 const replayLedger = createReplayLedger();
 
+// `#2867`: far search seams near the reader are measured on scroll (olderwalks `measureFarSeams`,
+// mounted below; this hoisted hand reaches it once it stands).
+function measureFarSeamsNow() { olderWalks.measureFarSeams(); }
+
 /**
  * The channel's timeline as the page reads and draws it (web/src/view/channel
  * `createTimelineView`, `#624 voice-page-modularity`): the refresh, the step back, the store
@@ -8162,6 +8166,7 @@ const timelineView = createTimelineView({
   readChannelLayout: (view, before, limit) => apiDecoded("ChannelLayoutResponse",
     `/api/v1/channels/${encodeURIComponent(String(selectedChannelId()))}/layout?view=${view}&before=${encodeURIComponent(before)}&limit=${limit ?? 1}`)
     .catch(() => null),
+  measureFarSeams: measureFarSeamsNow,
   abandonedReads, channelReads, queueDiscordLoad: (options) => queueDiscordLoad(options), finishDiscordLoad: (column) => finishDiscordLoad(column),
   replayLedger, columnReadsSent: /** @type {any} */ (columnReadsSent), landAbandonedTimelineRead: (payload, read) => landAbandonedTimelineRead(payload, /** @type {any} */ (read)),
   queuePlaceUnplaced, heldMessage: (id) => liveStream.heldMessage(id), removedUpstream: (id) => removedUpstream(id), prepareSpeech: () => readAloudOwner().prepareSpeech(), guardQuietly: (fn) => guardQuietly(fn),
@@ -8265,6 +8270,8 @@ const olderWalks = mountOlderWalks({
   canFoldAsIsland: (hit) => timelineView.canFoldAsIsland(/** @type {any} */ (hit)),
   viewGaps: () => timelineView.viewGaps(),
   viewOldestMs: () => timelineView.viewOldestMs(),
+  // `#2867`: a far seam's stretch measured from the server's copy (its count and priced height).
+  measureBetween: (olderId, newerId, basePx, capPx) => timelineView.measureBetween(olderId, newerId, basePx, capPx),
   foundRow: () => filterPlaceOwner.foundRow(),
   keepingCardPlace, walkCursorOwed: timelineView.walkCursorOwed, loadOlder: timelineView.loadOlder,
   guardQuietly: (fn) => guardQuietly(fn), renderJumpNewest, applySearch, refreshSearchCount: () => refreshSearchCount(), preservingScroll, inputStamp: () => scrollKeeping.inputStamp(), beginUserChange: () => scrollKeeping.beginUserChange(), toPosition: (area, top) => scrollKeeping.toPosition(area, top), intoView: (element, block) => scrollKeeping.intoView(element, block), setStatus,

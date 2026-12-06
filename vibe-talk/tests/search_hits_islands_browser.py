@@ -9,8 +9,10 @@ the id-based `around` read; islands_browser.py) plus a search route whose fifty 
 from one loopback origin, at 412x915 by touch, 1280x800, and 1920x1080 with two columns up (`#2445`:
 the channel list on the left, the thread list or a thread on the right; the fixture adds one thread so
 the layout button is offered). Every scene first checks, while the search stands: the list holds what
-the view held plus the fifty cards; a seam ("Messages not loaded") stands between each two far cards
-and below the newest of them (the oldest stands under the list's head control); no far card stands
+the view held plus the fifty cards; a seam stands between each two far cards
+and below the newest of them (the oldest stands under the list's head control), each in a blank of
+one medium message's height and, once measured, saying its seeded count ("N messages not loaded",
+`#2867`); no far card stands
 directly on a shown held row. Then:
 
   * grow (two held messages say the word too, so the newest page shows rows): a seam tap (touch on the
@@ -95,6 +97,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -153,6 +156,61 @@ CARDS_JS = "() => document.querySelectorAll('#discord-log > li[data-server-hit=\
 SEAMS_JS = """() => [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
   .filter((li) => !li.classList.contains('search-hidden')).map((li) => (li.querySelector('.island-gap-line')?.textContent
     || li.querySelector('.island-gap-passive-text')?.innerText || '').trim())"""
+# `#2867`: every far seam standing — its count, blank and height, and the stretch it stands for (the
+# nearest card or held row on each side, seams skipped) — beside one medium message's height (the
+# median measured height of the held rows standing, the page's own rule).
+FAR_SEAMS_JS = """() => {
+  const heights = [...document.querySelectorAll('#discord-log > li[data-id]')]
+    .filter((li) => !li.hasAttribute('data-server-hit'))
+    .map((li) => li.getBoundingClientRect().height).filter((h) => h > 0).sort((a, b) => a - b);
+  const median = heights.length ? Math.round(heights[Math.floor(heights.length / 2)]) : 84;
+  const idsOf = (li) => (li.getAttribute('data-ids') || li.getAttribute('data-id') || '').split(' ').filter(Boolean);
+  const isSeam = (li) => li.hasAttribute('data-hit-seam') || li.hasAttribute('data-island-gap');
+  const seams = [...document.querySelectorAll('#discord-log > li[data-hit-seam]')]
+    .filter((li) => !li.classList.contains('search-hidden') && !li.hasAttribute('data-seam-merged')).map((li) => {
+      let older = null; let newer = null;
+      for (let p = li.previousElementSibling; p; p = p.previousElementSibling) {
+        if (isSeam(p)) continue; const ids = idsOf(p); if (ids.length) { older = ids[ids.length - 1]; break; }
+      }
+      for (let p = li.nextElementSibling; p; p = p.nextElementSibling) {
+        if (isSeam(p)) continue; const ids = idsOf(p); if (ids.length) { newer = ids[0]; break; }
+      }
+      const r = li.getBoundingClientRect();
+      return { hit: li.getAttribute('data-hit-seam'), side: li.getAttribute('data-hit-side') || '',
+        passive: li.classList.contains('island-gap-passive'),
+        count: li.getAttribute('data-gap-count') || '', blank: li.getAttribute('data-gap-blank') || '',
+        height: r.height, older, newer };
+    });
+  return { median, seams };
+}"""
+
+
+def check_far_seams(page: Page, api: SearchIslandApi, label: str, where: str) -> int:
+    """`#2867`: every far seam standing draws its blank at one medium message's height (each stretch
+    here prices past the cap), names that height, and — where its measure has landed — says the
+    seeded count of messages between its edges. Answers how many seams were counted."""
+    raw = page.evaluate(FAR_SEAMS_JS)
+    median = float(raw["median"])
+    view = page.evaluate("() => { const s = document.getElementById('thread-select'); return s ? s.value : 'flat'; }")
+    rows = [str(m["id"]) for m in api.messages
+            if view != "main" or fixture.thread_of(m).get("is_root", True)]
+    index = {one: at for at, one in enumerate(rows)}
+    counted = 0
+    for seam in raw["seams"]:
+        height = float(seam["height"])
+        check(abs(height - median) <= 1.0,
+              f"{label}: {where}: far seam {seam['hit']}|{seam['side']} stands {height:.1f} px, not one medium message ({median:.0f} px)")
+        check(str(seam["blank"]) == str(round(height)) or abs(float(seam["blank"] or 0) - height) <= 1.0,
+              f"{label}: {where}: far seam {seam['hit']}|{seam['side']} names blank {seam['blank']!r} but stands {height:.1f} px")
+        if str(seam["count"]).isdigit():
+            counted += 1
+            older, newer = seam["older"], seam["newer"]
+            check(older in index and newer in index,
+                  f"{label}: {where}: counted far seam {seam['hit']}|{seam['side']} stands between unseeded edges {older!r}..{newer!r}")
+            want = index[str(newer)] - index[str(older)] - 1
+            check(int(str(seam["count"])) == want,
+                  f"{label}: {where}: far seam {seam['hit']}|{seam['side']} says {seam['count']}, not the {want} seeded between {older} and {newer}")
+    return counted
 
 
 class SearchIslandApi(IslandApi):
@@ -577,9 +635,19 @@ def tap_at(page: Page, spot: tuple[float, float], touch: bool) -> None:
         page.mouse.click(spot[0], spot[1])
 
 
-def tap_seam(page: Page, target: str, touch: bool, label: str) -> None:
-    """The reader taps a far card's seam where it stands (`#2538`: no scroll into view first)."""
-    tap_at(page, seam_spot(page, target, label), touch)
+def tap_seam(page: Page, target: str, touch: bool, label: str, api: SearchIslandApi | None = None) -> None:
+    """The reader taps a far card's seam where it stands (`#2538`: no scroll into view first). `#2867`:
+    the seam in view is measured first — its count stands in its words, checked against the seeded
+    order — and the tap lands in its blank."""
+    spot = seam_spot(page, target, label)
+    browser_waits.wait_until(
+        page,
+        f"""() => {{ const s = document.querySelector('#discord-log > li[data-hit-seam="{target}"]');
+          return !!s && /^\\d+$/.test(s.getAttribute('data-gap-count') || ''); }}""",
+        f"{label}: far card {target}'s seam never said its count")
+    if api is not None:
+        check_far_seams(page, api, label, f"the tap on {target}'s seam")
+    tap_at(page, spot, touch)
 
 
 def wait_grown(page: Page, target: str, label: str) -> None:
@@ -715,6 +783,32 @@ def passive_words(page: Page) -> set[str]:
     return {passive_named(page, "Search before"), PASSIVE_FALLBACK}
 
 
+# `#2867`: a passive seam whose stretch is measured says its count in either wording.
+PASSIVE_COUNTED = re.compile(
+    r"^(\d+\+? messages? not loaded · (“Search before” at the top loads them|close the search to load them)"
+    r"|\d+\+? not loaded · “Search before” at the top loads them)$")
+
+
+def passive_counted(text: str) -> bool:
+    return bool(PASSIVE_COUNTED.match(text))
+
+
+def passive_expected(page: Page, api: SearchIslandApi, hit: str, offering: bool) -> str:
+    """`#2867`: the words the passive seam under far card `hit` says: its seeded count where the
+    stretch is measured (the count standing in the words), else the uncounted wording. The count
+    is the seeded messages between the seam's edges as they stand now."""
+    raw = page.evaluate(FAR_SEAMS_JS)
+    seam = next((one for one in raw["seams"] if str(one["hit"]) == hit and one["passive"]), None)
+    if seam is None or not str(seam["count"]).isdigit():
+        return passive_named(page, "Search before") if offering else PASSIVE_FALLBACK
+    count = int(str(seam["count"]))
+    if not offering:
+        return f"{count} {'message' if count == 1 else 'messages'} not loaded · close the search to load them"
+    narrow = bool(page.evaluate("() => window.matchMedia('(max-width: 480px)').matches"))
+    opening = f"{count} not loaded" if narrow else f"{count} {'message' if count == 1 else 'messages'} not loaded"
+    return f"{opening} · “Search before” at the top loads them"
+
+
 # Each far card standing, with what stands next below it: [card id, kind, the seam's hit id].
 PASSIVE_CENSUS_JS = """() => { const shown = (li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0;
   const out = [];
@@ -730,8 +824,10 @@ PASSIVE_TEXTS_JS = """() => [...document.querySelectorAll('#discord-log > li.isl
   .filter((li) => !li.classList.contains('search-hidden') && li.getClientRects().length > 0)
   .map((li) => [li.getAttribute('data-hit-seam'), (li.querySelector('.island-gap-passive-text')?.innerText || '').trim()])"""
 # Why a passive seam would read as a control: a button or focusable in its words, a role or tab stop, taking focus,
-# a pointer cursor, a thumb-tall target. [hit id, reasons] for each that does. (The "N unmatched messages" line a
-# search puts on a seam, `#2502`, is that stretch's own control, not the seam's: not judged here.)
+# a pointer cursor. [hit id, reasons] for each that does. (The "N unmatched messages" line a
+# search puts on a seam, `#2502`, is that stretch's own control, not the seam's: not judged here.
+# `#2867`: the seam stands in a blank one medium message tall, but its words are plain centred text:
+# height alone is not a target; the tap leg below proves a tap on it does nothing.)
 PASSIVE_CONTROL_JS = """() => { const out = [];
   for (const li of document.querySelectorAll('#discord-log > li.island-gap-passive')) {
     if (li.getClientRects().length === 0) continue; const why = [];
@@ -741,7 +837,6 @@ PASSIVE_CONTROL_JS = """() => { const out = [];
     if (li.hasAttribute('role') || li.tabIndex >= 0) why.push(`role ${li.getAttribute('role')} tabindex ${li.getAttribute('tabindex')}`);
     li.focus(); if (document.activeElement === li) why.push('takes focus');
     if (getComputedStyle(words).cursor === 'pointer') why.push('a pointer cursor');
-    const height = words.getBoundingClientRect().height; if (height >= 40) why.push(`${height.toFixed(0)} px tall`);
     if (why.length) out.push([li.getAttribute('data-hit-seam'), why.join(', ')]); }
   return out; }"""
 # A passive seam wholly on screen, uncovered: [hit id, x, y] of its middle, or null.
@@ -789,8 +884,9 @@ def passive_seams(page: Page, api: SearchIslandApi, label: str, touch: bool, sce
     named = passive_named(page, "Search before")
     check(isinstance(step_back, str) and step_back.startswith("Search before"),
           f"{label}: the step back says {step_back!r}, not an offer to search further back")
-    check(len(texts) == len(passive) and all(text == named for _, text in texts),
-          f"{label}: the passive seams say {sorted({text for _, text in texts})}, not {named!r}")
+    check(len(texts) == len(passive) and all(text == passive_expected(page, api, str(hit), True) for hit, text in texts),
+          f"{label}: the passive seams say {sorted({text for _, text in texts})}, not {named!r} (or its counted form)")
+    counted_passive = check_far_seams(page, api, label, "passive seams")
     # A tap on one: nothing asked, nothing moved, nothing focused.
     spot = page.evaluate(PASSIVE_SPOT_JS)
     if spot is None:
@@ -825,9 +921,9 @@ def passive_seams(page: Page, api: SearchIslandApi, label: str, touch: bool, sce
     texts_walking = page.evaluate(PASSIVE_TEXTS_JS)
     check(not (isinstance(walking, str) and walking.startswith("Search before")),
           f"{label}: with a walk further back under way the step back still says {walking!r}")
-    check(texts_walking != [] and all(text == PASSIVE_FALLBACK for _, text in texts_walking),
+    check(texts_walking != [] and all(text == passive_expected(page, api, str(hit), False) for hit, text in texts_walking),
           f"{label}: with the step back saying {walking!r}, the passive seams say {sorted({t for _, t in texts_walking})}, not "
-          f"{PASSIVE_FALLBACK!r}")
+          f"{PASSIVE_FALLBACK!r} (or its counted form)")
     api.older_open.set()
     browser_waits.wait_until(page, """() => { const b = document.getElementById('load-older');
       return !b || b.hidden || !/^(Fetching|Stopping)/.test(b.textContent.trim()); }""", f"{label}: the walk further back never ended")
@@ -837,7 +933,7 @@ def passive_seams(page: Page, api: SearchIslandApi, label: str, touch: bool, sce
     after = page.evaluate(STEP_BACK_JS)
     texts_after = page.evaluate(PASSIVE_TEXTS_JS)
     offering = isinstance(after, str) and after.startswith("Search before")
-    check(all(text == (named if offering else PASSIVE_FALLBACK) for _, text in texts_after),
+    check(all(text == passive_expected(page, api, str(hit), offering) for hit, text in texts_after),
           f"{label}: after the walk the step back says {after!r} and the passive seams say {sorted({t for _, t in texts_after})}")
     # And none says "not loaded" over a stretch the walk loaded: a passive seam stands only under a card older than the
     # oldest row the list now holds.
@@ -851,7 +947,7 @@ def passive_seams(page: Page, api: SearchIslandApi, label: str, touch: bool, sce
             f"{'the far reply' if scene == 'threads-reply' else 'every card'}), none a control, none on a held row; their words "
             f"{named!r} with the step back saying {step_back!r}, {PASSIVE_FALLBACK!r} with it saying {walking!r}; a tap on "
             f"{seam_id}'s moved it {moved:.2f} px and asked nothing; after the walk ({after!r}) {len(texts_after)} passive "
-            f"seam(s) stood, worded to match")
+            f"seam(s) stood, worded to match; every far seam in a one-medium-message blank, {counted_passive} of them counted")
 
 
 def reader_scroll(page: Page, touch: bool, dy: float) -> None:
@@ -1188,7 +1284,7 @@ def late_fill(page: Page, api: SearchIslandApi, label: str, touch: bool) -> str:
     check(target is not None, f"{label}: no far card's seam stood wholly on screen to grow")
     assert target is not None
     asked = api.count("grow")
-    tap_still(page, target, touch, label)
+    tap_still(page, target, touch, label, api)
     wait_asked(page, api, "grow", asked)
     api.hold.set()
     wait_grown(page, target, label)
@@ -1496,11 +1592,21 @@ def tappable_card(page: Page, avoid: set[object] | None = None) -> str | None:
     return None
 
 
-def tap_still(page: Page, target: str, touch: bool, label: str) -> None:
+def tap_still(page: Page, target: str, touch: bool, label: str, api: SearchIslandApi | None = None) -> None:
     """Tap `target`'s seam, checking the tap scrolled nothing (no input stamp from a scroll into view)."""
     page.evaluate(WRITERS_JS)
     written = int(page.evaluate("() => window.__writersTotal || 0"))
     # `#2538`: "before" is read once the list stands still with the seam wholly in view, and the tap goes straight to it.
+    spot = seam_spot(page, target, label)
+    # `#2867`: the seam in view says its count before the tap (its blank does not change as the
+    # measure lands: the chunk and the priced cap are one height).
+    browser_waits.wait_until(
+        page,
+        f"""() => {{ const s = document.querySelector('#discord-log > li[data-hit-seam="{target}"]');
+          return !!s && /^\\d+$/.test(s.getAttribute('data-gap-count') || ''); }}""",
+        f"{label}: far card {target}'s seam never said its count")
+    if api is not None:
+        check_far_seams(page, api, label, f"the tap on {target}'s seam")
     spot = seam_spot(page, target, label)
     before = float(page.evaluate("() => document.getElementById('scroll-area').scrollTop"))
     tap_at(page, spot, touch)
@@ -1601,8 +1707,12 @@ def searched(page: Page, api: SearchIslandApi, label: str, held: int, query: str
     check(seams == expected, f"{label}: {seams} seams stand among the far cards, not {expected}")
     shown_seams = page.evaluate(SEAMS_JS)
     check(len(shown_seams) == seams, f"{label}: {seams - len(shown_seams)} of the far cards' seams are hidden by the filter")
-    # `#2503`: a card that cannot stand as an island has a passive seam, in its own words.
-    check(set(shown_seams) <= {"Messages not loaded", *passive_words(page)}, f"{label}: a far card's seam says {set(shown_seams)}")
+    # `#2503`: a card that cannot stand as an island has a passive seam, in its own words. `#2867`: a
+    # seam whose measure has landed says its count instead (checked against the seeded order below).
+    far_words = re.compile(r"^(\d+\+? messages? not loaded|Messages not loaded|Loading( messages…| — \d+\+? messages?))$")
+    check(all(far_words.match(one) or one in passive_words(page) or passive_counted(one) for one in shown_seams),
+          f"{label}: a far card's seam says {set(shown_seams)}")
+    check_far_seams(page, api, label, "the search")
     touching = page.evaluate(NEWEST_CARD_NEXT_JS)
     check(touching is None, f"{label}: the newest far card stands directly on {touching!r}")
     on_rows = page.evaluate(TOUCHING_JS)
@@ -1747,7 +1857,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     top = float(page.evaluate(TOP_JS, target))
                     asked = api.count("around")
                     page.evaluate(ARM_JS, target)
-                    tap_seam(page, target, touch, label)
+                    tap_seam(page, target, touch, label, api)
                     wait_asked(page, api, "around", asked)
                     check(api.count("around") == asked + 1, f"{label}: the seam tap asked {api.count('around') - asked} around reads, not one")
                     api.hold.set()
@@ -1800,7 +1910,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(target is not None, f"{label}: no far card stood on screen to grow")
                     assert target is not None
                     asked = api.count("around")
-                    tap_still(page, target, touch, label)
+                    tap_still(page, target, touch, label, api)
                     wait_asked(page, api, "around", asked)
                     check(api.count("around") == asked + 1, f"{label}: the seam tap asked {api.count('around') - asked} around reads")
                     # Review f1ec W2: the read is still out (the hit is still a card), and the reader's scroll moves the list.
@@ -1835,7 +1945,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(moving is not None, f"{label}: no far card stood on screen for the page-moved growth")
                     assert moving is not None
                     asked = api.count("around")
-                    tap_still(page, moving, touch, label)
+                    tap_still(page, moving, touch, label, api)
                     wait_asked(page, api, "around", asked)
                     tapped_at = float(page.evaluate(ANY_TOP_JS, moving))
                     page.evaluate(OWNER_MOVE_JS, 120)
@@ -1872,7 +1982,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     asked = api.count("grow")
                     api.grow_apart = True
                     api.grow_hold.clear()
-                    tap_still(page, second, touch, label)
+                    tap_still(page, second, touch, label, api)
                     wait_asked(page, api, "grow", asked)
                     check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
                     tapped_at = float(page.evaluate(ANY_TOP_JS, second))
@@ -1975,7 +2085,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     below = page.evaluate(BELOW_JS, target)
                     check(isinstance(below, list), f"{label}: no message row stands below far card {target}")
                     asked = api.count("grow")
-                    tap_still(page, target, touch, label)
+                    tap_still(page, target, touch, label, api)
                     wait_asked(page, api, "grow", asked)
                     check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
                     api.hold.set()
@@ -2076,7 +2186,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(target is not None and target in mine_ids, f"{label}: no owner far card stood on screen to grow ({target})")
                     assert target is not None
                     asked = api.count("grow")
-                    tap_still(page, target, touch, label)
+                    tap_still(page, target, touch, label, api)
                     wait_asked(page, api, "grow", asked)
                     check(api.count("grow") == asked + 1, f"{label}: the seam tap asked {api.count('grow') - asked} growth reads, not one")
                     api.hold.set()
@@ -2144,7 +2254,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     check(target is not None, f"{label}: no far card's seam stood wholly on screen to grow")
                     assert target is not None
                     asked = api.count("grow")
-                    tap_still(page, target, touch, label)
+                    tap_still(page, target, touch, label, api)
                     wait_asked(page, api, "grow", asked)
                     api.hold.set()
                     wait_grown(page, target, label)

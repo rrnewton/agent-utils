@@ -34,6 +34,8 @@ import tempfile
 import threading
 import json
 import re
+import urllib.parse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -77,6 +79,58 @@ class IslandApi(fixture.FakeApi):
     def count(self, kind: str) -> int:
         with self.lock:
             return sum(1 for one in self.read_log if one == kind or one.startswith(kind + ":"))
+
+    def layout(self, query: dict[str, list[str]]) -> Json | None:
+        """The R5a layout read over the fake copy (which holds the whole history): a chunk of the
+        view's messages older than `before`, newest first, as parallel arrays — what a gap's count
+        and priced height are read from (`#2426` R5b, `#2867`). None where `before` is not of the
+        view, as the real route answers 404 there."""
+        view = query.get("view", ["flat"])[0]
+        before = query.get("before", [None])[0]
+        limit = max(1, int(query.get("limit", ["2000"])[0]))
+        with self.lock:
+            rows = list(self.messages)
+            if view == "main":
+                rows = [m for m in rows if fixture.thread_of(m).get("is_root", True)]
+            total = len(rows)
+            at = total
+            if before is not None:
+                at = next((i for i, row in enumerate(rows) if str(row["id"]) == before), -1)
+                if at < 0:
+                    self.read_log.append("layout:404")
+                    return None
+            chunk = list(reversed(rows[max(0, at - limit):at]))
+            self.read_log.append(f"layout:{view}:{limit}")
+            authors: list[str] = []
+            entries: dict[str, list[object]] = {"author": [], "created_ms": [], "flags": [], "ids": [],
+                                                "length_utf16": [], "lines": []}
+            previous_ms: int | None = None
+            for row in chunk:
+                ms = int(datetime.fromisoformat(str(row["timestamp"]).replace("Z", "+00:00")).timestamp() * 1000)
+                content = str(row.get("content") or "")
+                length = len(content.encode("utf-16-le")) // 2
+                thread = fixture.thread_of(row)
+                flags = (1 if length > 280 else 0) | (4 if thread.get("is_root") and thread.get("reply_count") else 0) \
+                    | (32 if row.get("author_is_bot") else 0)
+                author = str(row.get("author_id") or "")
+                if author not in authors:
+                    authors.append(author)
+                entries["author"].append(authors.index(author))
+                entries["created_ms"].append(ms if previous_ms is None else ms - previous_ms)
+                entries["flags"].append(flags)
+                entries["ids"].append(str(row["id"]))
+                entries["length_utf16"].append(length)
+                entries["lines"].append(content.count("\n") + 1)
+                previous_ms = ms
+            newest = rows[-1] if rows else None
+            return {
+                "channel_id": fixture.CHANNEL["id"], "view": view, "total": total, "total_exact": True,
+                "newer": total - at, "more_before": at - len(chunk) > 0, "reaches_start": at - len(chunk) <= 0,
+                "as_of": ({"newest_id": str(newest["id"]),
+                           "observed_ms": int(datetime.fromisoformat(str(newest["timestamp"]).replace("Z", "+00:00")).timestamp() * 1000)}
+                          if newest else None),
+                "authors": authors, "entries": entries,
+            }
 
     def page_of(self, rows: list[Json], view: str, has_more: bool, next_before: str | None) -> Json:
         return {
@@ -205,6 +259,15 @@ def island_handler(api: IslandApi) -> type[BaseHTTPRequestHandler]:
 
     class Handler(base):  # type: ignore[valid-type,misc]
         def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler's API
+            if "/layout" in self.path:
+                answer = api.layout(urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query))
+                body = json.dumps(answer if answer is not None else {"error": "not found"}).encode()
+                self.send_response(200 if answer is not None else 404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
             if api.error_around and "/timeline" in self.path and "around=" in self.path:
                 api.record("around-error")
                 body = json.dumps({"error": "internal", "detail": "the around read failed (walk)"}).encode()
