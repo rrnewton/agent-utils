@@ -11403,6 +11403,25 @@ bearer check in the MCP transport (3 failures), removing the channel allowlist i
 (3), removing the fence-forgery neutralization in `src/untrusted.rs` (5), and removing the
 write-scope fence in the MCP dispatcher (1). All four were reverted; the suite is green.
 
+### Versions
+
+The version in `Cargo.toml` is the version of the server you are running, and
+`CHANGELOG.md` says what each version contains. Check a deployment with
+`vibe-talk --version`, the `version` field of `/healthz`, the first line of
+`vibe-talk doctor`, or Settings' Server line on the page — all four report the
+same number, and a test keeps them agreeing with the manifest
+(`#2856 visible-vibe-talk-versions`).
+
+Versions move on purpose (semver while below 1.0): MINOR for a feature or
+behaviour change an owner would notice — the interface, the sync model, a
+default, a removed setting — and PATCH for fixes. A removed setting is a
+MINOR bump, and its changelog entry carries an upgrade note. The bump rides
+in the change that earns it, or in a bump commit landed right after a batch:
+a feature is not done until the version says it exists, so "make sure it is
+at least X.Y.Z" is a statement about features. Bump `Cargo.toml` and
+`CHANGELOG.md` together; the test above goes red when only one moves.
+Release tags come later, with their own tooling.
+
 ### Looking at the page
 
 Every test above drives behaviour. **Not one of them lays anything out**, so not one of them can

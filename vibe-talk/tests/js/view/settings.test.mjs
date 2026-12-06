@@ -4,6 +4,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
@@ -598,6 +599,14 @@ test("`#2856 visible-vibe-talk-versions`: the Server line names the version clie
     assert.equal(els["settings-server-version"].textContent, "", `version ${String(none)} drew a line`);
     assert.equal(els["settings-server-version"].title, "");
   }
+});
+
+test("`#2856 visible-vibe-talk-versions`: the changelog's newest released version is the crate version", () => {
+  const cargo = readFileSync(new URL("../../../Cargo.toml", import.meta.url), "utf8");
+  const version = /^version = "([^"]+)"/m.exec(cargo)[1];
+  const changelog = readFileSync(new URL("../../../CHANGELOG.md", import.meta.url), "utf8");
+  const released = /^## (\d+\.\d+\.\d+) — /m.exec(changelog)[1];
+  assert.equal(released, version, "CHANGELOG.md and Cargo.toml name different versions; bump both together");
 });
 
 test("`#624 voice-page-modularity`: sign-in shows the main screen on a network failure and sign-in on a refusal", async () => {
