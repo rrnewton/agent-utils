@@ -4142,9 +4142,9 @@ const keyboard = createKeyboardComposition({
   rawTextOf: (message) => rawTextOf(message),
   writeClipboardText: (text) => writeClipboardText(text),
   closeSettings: () => closeSettings(),
-  // The keys' switch keeps its two-way meaning (the call's view or the channel's, never
-  // Documents between them); the button's press is the three-way `pressViewSwitch`.
-  pressViewSwitch: () => chooseMajorView(screens.view() === "voice" ? "discord" : "voice"),
+  // The keys show a major view by name (the call's, the channel's or Documents); the button's
+  // press is the three-way rotation (`pressViewSwitch`).
+  showMajorView: (view) => chooseMajorView(view),
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
   closeTranscripts: () => closeTranscripts(),

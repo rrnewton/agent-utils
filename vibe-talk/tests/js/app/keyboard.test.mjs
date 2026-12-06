@@ -60,7 +60,7 @@ function fakeDeps(log, overrides = {}) {
     copyUpstreamLink: () => {}, copyDeepLink: () => {}, readCardAloud: () => {}, readRowAloud: () => {}, stepReading: () => false,
     combinedContent: () => "text", renderedHtmlOf: () => "<p>text</p>", rawTextOf: () => "text",
     writeClipboardText: async () => true,
-    closeSettings: () => {}, pressViewSwitch: () => {}, chooseView: () => {}, cycleReadMode: () => {},
+    closeSettings: () => {}, showMajorView: () => {}, chooseView: () => {}, cycleReadMode: () => {},
     readModeSaid: () => "said", searchOpen: () => false, setSearchOpen: () => {}, setPinnedOnly: () => {},
     linksOnly: () => false, setLinksOnly: () => {}, cycleAuthorFilter: () => {},
     doneOffer: () => null, undoDismissal: () => {}, sendOffer: () => null, sendHeld: () => false,

@@ -3688,19 +3688,21 @@ test("documents selector: the address's query, its deep link, and choosing a maj
   selector.unmount();
 });
 
-test("documents selector: its document listeners choose Documents and put the cards away", () => {
+test("documents selector: its document listeners put the cards away; the Documents chords are the keymap's", () => {
   const { createViewSelector } = requireModule(SELECTOR, "src/view/documents/selector.ts");
   const fx = selectorFixture("voice");
   const selector = createViewSelector(fx.deps);
   selector.mount();
   selector.mount();
   assert.deepEqual(fx.docListeners.map((one) => [one.type, one.capture]),
-    [["keydown", false], ["keydown", true], ["pointerdown", true]],
-    "mount did not wire exactly the three document listeners once");
+    [["keydown", true], ["pointerdown", true]],
+    "mount did not wire exactly the two document listeners once");
+  // `#2107 vibe-talk-shortcut-hover-hints`: Ctrl+5 and Cmd+9 choose Documents from the keymap
+  // (`docsFromKeyboard`), so the selector's own listeners leave them alone.
   let prevented = false;
   fx.dispatchDoc("keydown", { ctrlKey: true, metaKey: false, altKey: false, shiftKey: false, key: "5", preventDefault: () => { prevented = true; } }, false);
-  assert.equal(prevented, true, "Ctrl+5 was not taken");
-  assert.deepEqual(fx.chosen, ["docs"], "Ctrl+5 did not choose Documents");
+  assert.equal(prevented, false, "the selector still takes Ctrl+5 itself");
+  assert.deepEqual(fx.chosen, [], "the selector still chooses Documents on Ctrl+5");
   selector.cycle();
   assert.equal(fx.cards.hidden, false, "the cards are not up to be put away");
   fx.dispatchDoc("keydown", {}, true);
@@ -3712,10 +3714,11 @@ test("documents selector: its document listeners choose Documents and put the ca
   assert.equal(fx.cards.hidden, false, "a tap on the cards put them away");
   fx.dispatchDoc("pointerdown", { target: { closest: () => null } }, true);
   assert.equal(fx.cards.hidden, true, "a tap away from the switch did not put the cards away");
+  const chosenBefore = fx.chosen.length;
   let prevented9 = false;
   fx.dispatchDoc("keydown", { ctrlKey: false, metaKey: true, altKey: false, shiftKey: false, key: "9", preventDefault: () => { prevented9 = true; } }, false);
-  assert.equal(prevented9, true, "Cmd+9 was not taken");
-  assert.equal(fx.chosen.at(-1), "docs", "Cmd+9 did not choose Documents");
+  assert.equal(prevented9, false, "the selector still takes Cmd+9 itself");
+  assert.equal(fx.chosen.length, chosenBefore, "the selector still chooses a view on Cmd+9");
   selector.unmount();
   assert.deepEqual(fx.docListeners, [], "unmount left document listeners behind");
 });

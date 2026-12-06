@@ -210,7 +210,8 @@ export interface KeyboardCompositionDependencies<
   writeClipboardText(text: string): Promise<boolean>;
   // Views, filters and channels.
   closeSettings(): void;
-  pressViewSwitch(): void;
+  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
+  showMajorView(view: "voice" | "discord" | "docs"): void;
   chooseView(which: "main" | "flat" | "threads" | "columns"): void;
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
@@ -360,6 +361,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly viewKeys: ViewKeys;
   readonly voiceFromKeyboard: ViewKeys["voiceFromKeyboard"];
   readonly viewFromKeyboard: ViewKeys["viewFromKeyboard"];
+  readonly docsFromKeyboard: ViewKeys["docsFromKeyboard"];
   readonly readModeFromKeyboard: ViewKeys["readModeFromKeyboard"];
   readonly filterFromKeyboard: ViewKeys["filterFromKeyboard"];
   readonly undoFromKeyboard: ViewKeys["undoFromKeyboard"];
@@ -695,7 +697,7 @@ export function createKeyboardComposition<
     mainColumn: () => deps.mainColumn(),
     inColumn: (column, act) => deps.inColumn(column, act),
     closeSettings: () => deps.closeSettings(),
-    pressViewSwitch: () => deps.pressViewSwitch(),
+    showMajorView: (view) => deps.showMajorView(view),
     selectedChannelId: () => deps.selectedChannelId(),
     channelOnScreen: () => channelOnScreen(),
     chooseView: (which) => deps.chooseView(which),
@@ -724,7 +726,7 @@ export function createKeyboardComposition<
     currentChannelId: () => deps.currentChannelId(),
     undoBookmarkRemoval: () => deps.undoBookmarkRemoval(),
   });
-  const { voiceFromKeyboard, viewFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
+  const { voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
 
   const writeKeys = createWriteKeys<KeyPane, Column>({
     byId: (id) => deps.el(id),
@@ -848,6 +850,7 @@ export function createKeyboardComposition<
     bookmarkJumpFromKeyboard: () => deps.bookmarkJumpFromKeyboard(),
     viewFromKeyboard: (view, repeat) => viewFromKeyboard(view, repeat ?? false),
     voiceFromKeyboard: (repeat) => voiceFromKeyboard(repeat ?? false),
+    docsFromKeyboard: (repeat) => docsFromKeyboard(repeat ?? false),
     readModeFromKeyboard: () => readModeFromKeyboard(),
     filterFromKeyboard: (name) => filterFromKeyboard(name),
     undoFromKeyboard: () => undoFromKeyboard(),
@@ -934,7 +937,7 @@ export function createKeyboardComposition<
     openFromKeyboard, pressRowButton, threadFromKeyboard, leaveThread, threadOutFromKeyboard, columnFromKeyboard,
     replyFromKeyboard, menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard,
     highlightCopy, COPY_REFUSED, selectedText, channelOnScreen, viewKeys,
-    voiceFromKeyboard, viewFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
+    voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
     writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
     screenKeys, searchFromKeyboard, searchFromAnywhere, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
     KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,

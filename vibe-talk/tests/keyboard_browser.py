@@ -1698,6 +1698,21 @@ def view_keys(walk: Walk, mod: str, words: str) -> None:
         escape_to("flat", None, f"chosen from All, on {where}")
     walk.shot(f"view-keys-{words.lower()}-escaped-list")
     choose("1", "back in one column")
+    # `#2107 vibe-talk-shortcut-hover-hints`: from Documents the view chords choose again. A two-way
+    # toggle landed on Voice there, chose nothing, and left Cmd+2 to the browser's tab switch.
+    def to_documents(digit: str, where: str) -> None:
+        press(walk.cdp, f"{mod}+{digit}")
+        walk.page.wait_for_function(
+            "() => document.getElementById('view-switch-label').textContent === 'Documents'", timeout=10_000)
+        walk.settled()
+        last = walk.last_key()
+        check(last["prevented"] is True, f"{words}+{digit} {where} was left to the browser: {last}")
+
+    to_documents("5", "from Main")
+    choose("2", "from Documents")
+    to_documents("9", "from All")
+    choose("1", "from Documents")
+    walk.shot(f"view-keys-{words.lower()}-from-documents")
     # The bare digits are retired: on the list they change nothing.
     for digit in ("1", "2", "3"):
         press(walk.cdp, digit)

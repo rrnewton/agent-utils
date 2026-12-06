@@ -1043,7 +1043,7 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
     mainColumn: () => "main",
     inColumn: (column, act) => { log.push(`in ${column}`); const was = state.side; state.side = column === "side"; try { return act(); } finally { state.side = was; } },
     closeSettings: () => { log.push("close settings"); state.screen = state.before; },
-    pressViewSwitch: () => { log.push("switch"); state.view = state.view === "voice" ? "discord" : "voice"; },
+    showMajorView: (view) => { log.push(`major ${view}`); state.view = view; },
     selectedChannelId: () => state.channel,
     channelOnScreen: () => state.onScreen && state.screen === "main" && state.view === "discord",
     chooseView: (which) => log.push(`view ${which}`),
@@ -1086,7 +1086,21 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.screen = "main";
   state.before = "main";
   state.view = "voice";
-  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("columns", false)), [true, "switch", "view columns", "settled"], "the call's view did not give way to the channel");
+  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("columns", false)), [true, "major discord", "view columns", "settled"], "the call's view did not give way to the channel");
+  // `#2107 vibe-talk-shortcut-hover-hints`: from Documents the channel is shown by name. A two-way
+  // toggle landed on Voice there, the channel never came on screen, and Cmd+2 chose nothing.
+  state.view = "docs";
+  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("flat", false)), [true, "major discord", "view flat", "settled"], "Cmd+2 from Documents did not choose All");
+  state.view = "docs";
+  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("main", false)), [true, "major discord", "view main", "settled"], "Cmd+1 from Documents did not choose Main");
+  state.view = "discord";
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [true, "major docs"], "Ctrl+5 did not choose Documents");
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [true], "Ctrl+5 on Documents left it");
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(true)), [true], "a held Ctrl+5's repeat switched the view");
+  state.screen = "settings";
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [true, "close settings"], "Ctrl+5 from Settings over Documents did not leave Settings");
+  state.screen = "main";
+  state.view = "discord";
   // `#1886` addendum-1: a view chord from the Transcripts overlay leaves
   // it first (Cmd-2 there appeared to do nothing before this).
   state.transcripts = true;
@@ -1094,16 +1108,17 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   assert.equal(state.transcripts, false);
   state.channel = "";
   assert.deepStrictEqual(run(() => keys.viewFromKeyboard("main", false)), [false], "a view was chosen with no channel");
-  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "switch"], "Ctrl+0 needed a channel, or did not go to the call's view");
+  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "major voice"], "Ctrl+0 needed a channel, or did not go to the call's view");
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true], "Ctrl+0 on the call's view left it");
   state.view = "discord";
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(true)), [true], "a held Ctrl+0's repeat switched the view");
   state.side = true;
   state.screen = "help";
-  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "in main", "close settings", "switch"], "Ctrl+0 from Help in the right column did not leave Help for the call's view, in the left column");
+  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "in main", "close settings", "major voice"], "Ctrl+0 from Help in the right column did not leave Help for the call's view, in the left column");
   state.side = false;
   state.screen = "signin";
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [false]);
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [false], "Ctrl+5 chose Documents from the sign-in screen");
   state.screen = "main";
   state.channel = "c1";
   state.view = "discord";

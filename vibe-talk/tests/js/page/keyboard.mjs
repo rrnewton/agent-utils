@@ -910,6 +910,21 @@ test("NO KEY FIRES while an input method composes, from a phone's keyboard, or w
   const docsEvent = await press(page, area, "5", { ctrlKey: true });
   assert.equal(docsEvent.defaulted, false, "Ctrl+5 was left to the browser");
   assert.equal(page.tab(), "docs", "Ctrl+5 did not open Documents");
+  // `#2107 vibe-talk-shortcut-hover-hints`: Cmd+2 from Documents chooses All. The channel is shown by
+  // name there; a two-way toggle landed on Voice, chose nothing, and left the chord to the browser.
+  const fromDocs = await press(page, area, "2", { metaKey: true });
+  await page.settle();
+  assert.equal(fromDocs.defaulted, false, "Cmd+2 from Documents was left to the browser");
+  assert.equal(page.tab(), "discord", "Cmd+2 from Documents did not come back to the channel");
+  assert.equal(page.el("thread-select").value, "flat", "Cmd+2 from Documents did not choose All");
+  const docsAgain = await press(page, area, "9", { metaKey: true });
+  await page.settle();
+  assert.equal(docsAgain.defaulted, false, "Cmd+9 was left to the browser");
+  assert.equal(page.tab(), "docs", "Cmd+9 did not open Documents");
+  const mainFromDocs = await press(page, area, "1", { ctrlKey: true });
+  await page.settle();
+  assert.equal(mainFromDocs.defaulted, false, "Ctrl+1 from Documents was left to the browser");
+  assert.equal(page.el("thread-select").value, "main", "Ctrl+1 from Documents did not choose Main");
   // An Escape while composing is the input method's: the search stays open.
   await press(page, area, "/");
   await press(page, page.el("search-field"), "Escape", { isComposing: true });
