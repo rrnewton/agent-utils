@@ -3819,7 +3819,8 @@ const FIELD_SIZING = Boolean(window.CSS && typeof window.CSS.supports === "funct
  */
 const enterSends = createEnterSends({
   deviceSettings: () => deviceSettings(),
-  render: () => renderEnterSends(),
+  // The keys are said again too: a Send's shortcut is its box's Enter, which this choice decides.
+  render: () => { renderEnterSends(); keyHints.render(); },
 });
 
 // What Enter does, said in Settings and on each box's return key, is web/src/view/composer's
@@ -4142,9 +4143,9 @@ const keyboard = createKeyboardComposition({
   rawTextOf: (message) => rawTextOf(message),
   writeClipboardText: (text) => writeClipboardText(text),
   closeSettings: () => closeSettings(),
-  // The keys' switch keeps its two-way meaning (the call's view or the channel's, never
-  // Documents between them); the button's press is the three-way `pressViewSwitch`.
-  pressViewSwitch: () => chooseMajorView(screens.view() === "voice" ? "discord" : "voice"),
+  // The keys show a major view by name (the call's, the channel's or Documents); the button's
+  // press is the three-way rotation (`pressViewSwitch`).
+  showMajorView: (view) => chooseMajorView(view),
   chooseView: (which) => chooseView(which),
   transcriptsOpen: () => transcriptsViewActive,
   closeTranscripts: () => closeTranscripts(),
@@ -4181,6 +4182,8 @@ const keyboard = createKeyboardComposition({
   clearLinkedMark: () => linkedMark.clearOnEscape(),
   quoteFromKeyboard: () => quoteOwner.quoteSelectionNow(),
   modKeyName: () => modKeyName(),
+  enterSends: () => enterSends.current(),
+  finePointer: () => typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches,
   manyChatServices: () => channelDirectory.providers().size > 1,
   chatServiceName: () => chatServiceName(),
   threadOrderWords: () => THREAD_ORDER_NAMES.map((name) => THREAD_ORDERS[name].name).join(", "),
@@ -4263,6 +4266,7 @@ const {
   writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
   screenKeys, searchFromKeyboard, searchFromAnywhere, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
   KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,
+  mountKeyTooltip,
 } = keyboard;
 
 // --- the canned prompts -------------------------------------------------------------------------
@@ -9585,6 +9589,7 @@ application.track(mountKeyListeners({
   onPaneFocus: (pane, event) => onPaneFocus(pane, event),
   onPointerMove: (event) => onPointerMove(event),
   onPointerDown: (event) => onPointerDown(event),
+  mountKeyTooltip: () => mountKeyTooltip(),
 }));
 // The quoted words' and the quick-reply box's listeners: words selected in one message make its Reply a Quote reply
 // (`#267 quote-reply`); the selection chip and its twin in the paused read's strip, pressed without taking the

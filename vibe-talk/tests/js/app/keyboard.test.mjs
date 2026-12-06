@@ -60,7 +60,7 @@ function fakeDeps(log, overrides = {}) {
     copyUpstreamLink: () => {}, copyDeepLink: () => {}, readCardAloud: () => {}, readRowAloud: () => {}, stepReading: () => false,
     combinedContent: () => "text", renderedHtmlOf: () => "<p>text</p>", rawTextOf: () => "text",
     writeClipboardText: async () => true,
-    closeSettings: () => {}, pressViewSwitch: () => {}, chooseView: () => {}, cycleReadMode: () => {},
+    closeSettings: () => {}, showMajorView: () => {}, chooseView: () => {}, cycleReadMode: () => {},
     readModeSaid: () => "said", searchOpen: () => false, setSearchOpen: () => {}, setPinnedOnly: () => {},
     linksOnly: () => false, setLinksOnly: () => {}, cycleAuthorFilter: () => {},
     doneOffer: () => null, undoDismissal: () => {}, sendOffer: () => null, sendHeld: () => false,
@@ -70,7 +70,7 @@ function fakeDeps(log, overrides = {}) {
     showScreen: () => {}, showHelp: () => {}, openMenus: () => [], closeOpenMenu: () => false,
     closeRowMenuOnEscape: () => false, replyKeysHere: () => false, closeReply: () => {},
     putOutLitCard: () => false, clearAllThreadFocus: () => false, clearLinkedMark: () => false,
-    modKeyName: () => "Ctrl", manyChatServices: () => false, chatServiceName: () => "chat",
+    modKeyName: () => "Ctrl", enterSends: () => true, finePointer: () => true, manyChatServices: () => false, chatServiceName: () => "chat",
     threadOrderWords: () => "newest", minCollapsedLines: () => 3, maxCollapsedLines: () => 12,
     placeFromKeyboard: () => {}, threadStripFromKeyboard: () => {}, foldStepFromKeyboard: () => {},
     collapsedLinesFromKeyboard: () => {}, packFromKeyboard: () => {}, unpackFromKeyboard: () => {},
@@ -107,6 +107,41 @@ test("`#624 voice-page-modularity`: the composition builds the panes and owners 
   assert.ok(Array.isArray(kb.KEYMAP) && kb.KEYMAP.length >= 40, "the keymap was not built");
   assert.equal(typeof kb.keyDispatch.onPageKey, "function");
   assert.equal(typeof kb.keyHints.render, "function");
+  assert.equal(typeof kb.mountKeyTooltip, "function");
+  assert.equal(kb.keyHints.viewWords("docs"), "Ctrl+5 or Ctrl+9", "the Documents chords are not in the keymap the hints read");
+  assert.equal(kb.keyHints.sendWords("channel-send"), "Enter", "Send's words do not follow Enter to send");
+  // `#2107`: every registered binding that has a button says its hint, pack triangle and Cmd+5/9 included.
+  const controlWords = new Map([
+    ["search-toggle", "Slash or Ctrl+Slash"], ["open-settings", "Comma or Ctrl+Comma"], ["close-settings", "Esc"], ["close-help", "Esc"],
+    ["thread-back", "Esc, ←"], ["side-close", "Esc"], ["help-link-keyboard", "? or Ctrl+?"], ["doc-outline-open", "g or Ctrl+G"],
+    ["read-next", "→"], ["view-switch", "Ctrl+0, Ctrl+5 or Ctrl+9"], ["thread-select", "Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4"],
+    ["column-toggle", "Ctrl+4, Ctrl+Backslash"], ["discuss-open", "Ctrl+8"], ["quick-reply-dock", "Ctrl+D"],
+    ["discuss-dock-toggle", "Ctrl+D"], ["discord-channel", "Alt+↓ or Alt+↑, Ctrl+K"], ["jump-bookmark", "b"],
+    ["undo-dismiss", "z, Ctrl+Z"], ["undo-send-dismiss", "z, Ctrl+Z"], ["undo-bookmark", "z, Ctrl+Z"],
+    ["selection-chip", "q"], ["read-steer-grip", "←, →, ↑, ↓, Shift+←, Shift+→, Shift+↑, Shift+↓, Home"],
+    ["read-steer-resize", "←, →, Shift+←, Shift+→, Home"], ["todo-filter", "h"], ["side-unpack", "u"],
+    ["side-main", "a"], ["side-order", "d"], ["labels-button", "Shift+P"], ["links-filter", "Shift+L"],
+    ["author-filter", "Shift+M"], ["collapsed-lines", "Ctrl+(, Ctrl+)"], ["collapsed-lines-smaller", "Ctrl+("],
+    ["collapsed-lines-larger", "Ctrl+)"], ["channel-compose-text", "m, Ctrl+S"],
+  ]);
+  for (const [id, words] of controlWords) {
+    assert.equal(kb.keyHints.controlWords(id), words, `#${id} does not say its shortcut`);
+  }
+  const rowWords = new Map([
+    ["fold", "Enter or o"], ["side-card", "Enter or o"], ["thread-badge", "→"], ["side-card-open", "→"],
+    ["thread-card-open", "→"], ["done-button", "e or Ctrl+E"], ["row-bookmark-button", "Shift+B"],
+    ["reply-button", "r"], ["row-pin-button", "p"], ["row-more-button", "Period"], ["thread-strip", "t"],
+    ["row-copy-button", "Ctrl+C, c, y"], ["row-copy-link-button", "l"],
+    ["row-copy-deep-link-button", "Ctrl+L or Ctrl+Shift+L"], ["row-open-link-button", "Ctrl+O"], ["unpack-pack", "Caret"],
+  ]);
+  for (const [className, words] of rowWords) {
+    assert.equal(kb.keyHints.rowWords(className), words, `.${className} does not say its shortcut`);
+  }
+  const viewWords = new Map([["voice", "Ctrl+0"], ["main", "Ctrl+1"], ["flat", "Ctrl+2"], ["threads", "Ctrl+3"],
+    ["columns", "Ctrl+4"], ["docs", "Ctrl+5 or Ctrl+9"]]);
+  for (const [choice, words] of viewWords) {
+    assert.equal(kb.keyHints.viewWords(choice), words, `the ${choice} view does not say its shortcut`);
+  }
   assert.equal(typeof kb.sayRowShortcut, "function");
   // The destructured names are the owners' own functions, not wrappers that could drift.
   assert.equal(kb.paneFor, kb.keySelection.paneFor);

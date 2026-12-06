@@ -55,6 +55,13 @@ export interface KeymapBinding<Target> {
   readonly controls?: readonly string[];
   /** Classes of the buttons of a row this key presses, the same. */
   readonly rowControls?: readonly string[];
+  /**
+   * The view this key chooses, where one button per view stands for it: the thread picker's fixed rows
+   * (`data-value`) and the view switch's cells (`data-view`). The hover hints read the view's words off the
+   * binding that carries its name, so a row's hint cannot drift from the chord that chooses it
+   * (`#2107 vibe-talk-shortcut-hover-hints`).
+   */
+  readonly viewChoice?: string;
   /** Do it; whether it did. */
   readonly run?: (event: DispatchedKey, target: Target) => unknown;
 }
@@ -120,6 +127,7 @@ export interface KeymapActs<Target> {
   bookmarkJumpFromKeyboard(): unknown;
   viewFromKeyboard(view: ViewChoice, repeat?: boolean): unknown;
   voiceFromKeyboard(repeat?: boolean): unknown;
+  docsFromKeyboard(repeat?: boolean): unknown;
   readModeFromKeyboard(): unknown;
   filterFromKeyboard(name: string): unknown;
   undoFromKeyboard(): unknown;
@@ -151,7 +159,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard, standalone,
     copyChordFromKeyboard, copyFromKeyboard, nextUnreadFromKeyboard, stepUnreadFromKeyboard, afterDone, doneFromKeyboard, readCollapseFromKeyboard, foldOneFromKeyboard,
     foldStepFromKeyboard, collapsedLinesFromKeyboard, packFromKeyboard, unpackFromKeyboard, bookmarkFromKeyboard,
-    bookmarkJumpFromKeyboard, viewFromKeyboard, voiceFromKeyboard, readModeFromKeyboard, filterFromKeyboard,
+    bookmarkJumpFromKeyboard, viewFromKeyboard, voiceFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard,
     undoFromKeyboard, orderFromKeyboard, mainRowsFromKeyboard, columnsFromKeyboard, outlineFromKeyboard, discussFromKeyboard, dockFromKeyboard, composeFromKeyboard,
     writeFromKeyboard, newestFromComposer,
   } = acts;
@@ -300,7 +308,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     {
       group: KEYS_VIEW, chords: [{ key: "0", mod: true }], repeats: true,
       does: "Voice: the call's view, as the view switch goes there. From anywhere, a message box or the search included",
-      controls: ["view-switch"],
+      controls: ["view-switch"], viewChoice: "voice",
       run: (event) => voiceFromKeyboard(event.repeat),
     },
     // `#281 view-keys`. The four views, in the picker's order. Each repeats so that a held chord's
@@ -308,13 +316,13 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
     {
       group: KEYS_VIEW, chords: [{ key: "1", mod: true }], repeats: true,
       does: "Main: what was posted to the channel itself. From anywhere, a message box or the search included",
-      controls: ["thread-select"],
+      controls: ["thread-select"], viewChoice: "main",
       run: (event) => viewFromKeyboard("main", event.repeat),
     },
     {
       group: KEYS_VIEW, chords: [{ key: "2", mod: true }], repeats: true,
       does: "All: every message, thread replies included",
-      controls: ["thread-select"],
+      controls: ["thread-select"], viewChoice: "flat",
       run: (event) => viewFromKeyboard("flat", event.repeat),
     },
     {
@@ -322,15 +330,25 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       does: "Thread list: a card for each thread, across the window. Enter or a click highlights one; its replies " +
         "button or → opens it, and Esc comes back to the list. Esc on the list takes the highlight off, then goes " +
         "back to the view it was chosen from",
-      controls: ["thread-select"],
+      controls: ["thread-select"], viewChoice: "threads",
       run: (event) => viewFromKeyboard("threads", event.repeat),
     },
     {
       group: KEYS_VIEW, chords: [{ key: "4", mod: true }], repeats: true,
       does: "Two columns: Main on the left and the thread list, or the thread chosen from it, on the right. " +
         "On a desk at least 1000px wide",
-      controls: ["thread-select", "column-toggle"],
+      controls: ["thread-select", "column-toggle"], viewChoice: "columns",
       run: (event) => viewFromKeyboard("columns", event.repeat),
+    },
+    // Documents, beside the call's view on 0: 5 for the view after the four, and 9 next to 0. They were
+    // the view selector's own listener; they are the keymap's now, so the list of keys, the hover hints
+    // and dispatch all read one binding (`#2107 vibe-talk-shortcut-hover-hints`). A repeat is taken and
+    // chooses nothing, as the other view chords' repeats are.
+    {
+      group: KEYS_VIEW, chords: [{ key: "5", mod: true }, { key: "9", mod: true }], repeats: true,
+      does: "Documents: the document list, as the view switch goes there. From anywhere, a message box or the search included",
+      controls: ["view-switch"], viewChoice: "docs",
+      run: (event) => docsFromKeyboard(event.repeat),
     },
     {
       group: KEYS_VIEW, chords: [{ key: "\\", mod: true }],
@@ -604,6 +622,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       group: KEYS_VIEW, chords: [{ key: "^" }],
       does: "In the Thread list, pack the thread of the selected card or message back into its card, the card " +
         "kept where it is, as its triangle does. Enter or o on a card goes round collapsed, whole and unpacked",
+      rowControls: ["unpack-pack"],
       run: (_event, target) => packFromKeyboard(target),
     },
     // `#419 threads-view-main-messages`. a was free; it acts only over the Threads view's cards, as its chip does.
@@ -673,14 +692,14 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
         `${maxCollapsedLines()} lines, ${minCollapsedLines()} the header alone. ${modKeyName()}+( is ` +
         `${modKeyName()}+Shift+9. Kept on the server for every device, as Collapsed message lines in Settings, and ` +
         "never taken in a text field, where it types its bracket",
-      controls: ["collapsed-lines"],
+      controls: ["collapsed-lines", "collapsed-lines-smaller"],
       run: (_event, target) => collapsedLinesFromKeyboard(-1, target),
     },
     {
       group: KEYS_VIEW, chords: [{ key: ")", mod: true }], repeats: true,
       does: () => `One line more, as ${modKeyName()}+( shows one fewer. ${modKeyName()}+) is ` +
         `${modKeyName()}+Shift+0`,
-      controls: ["collapsed-lines"],
+      controls: ["collapsed-lines", "collapsed-lines-larger"],
       run: (_event, target) => collapsedLinesFromKeyboard(1, target),
     },
     {

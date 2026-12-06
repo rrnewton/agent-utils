@@ -28,6 +28,7 @@ import {
   createRowShortcuts,
   createScreenKeys,
   createScrollKeys,
+  mountKeyTooltip,
   createSelectionKeys,
   createViewKeys,
   createWriteKeys,
@@ -43,6 +44,7 @@ import type {
   KeyDispatch,
   KeyHints,
   KeyPane,
+  KeyTooltip,
   KeySelection,
   KeySelectionModel,
   KeyTiming,
@@ -62,6 +64,7 @@ import type {
   WriteKeys,
 } from "../view/shell/index.ts";
 import { createInputKinds, createLastPane, listDrawCount } from "../view/channel/index.ts";
+import { NEWLINE_KEYS, SEND_KEYS } from "../view/composer/index.ts";
 import type { InputKinds, LastPane } from "../view/channel/index.ts";
 import { createSingleKeys } from "../core/settings/index.ts";
 import type { DeviceSettings, SingleKeys } from "../core/settings/index.ts";
@@ -210,7 +213,8 @@ export interface KeyboardCompositionDependencies<
   writeClipboardText(text: string): Promise<boolean>;
   // Views, filters and channels.
   closeSettings(): void;
-  pressViewSwitch(): void;
+  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
+  showMajorView(view: "voice" | "discord" | "docs"): void;
   chooseView(which: "main" | "flat" | "threads" | "columns"): void;
   /** Whether the Transcripts overlay is up, and leaving it (`#1886` addendum-1). */
   transcriptsOpen?(): boolean;
@@ -251,6 +255,10 @@ export interface KeyboardCompositionDependencies<
   quoteFromKeyboard(): unknown;
   // The keymap's remaining acts.
   modKeyName(): string;
+  /** Whether a bare Enter sends: the reader's "Enter to send", for the Send buttons' hints. */
+  enterSends(): boolean;
+  /** Whether the reader's pointer is a fine one (a mouse or pen): the hover hints' gate. */
+  finePointer(): boolean;
   manyChatServices(): boolean;
   chatServiceName(): string;
   threadOrderWords(): string;
@@ -360,6 +368,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly viewKeys: ViewKeys;
   readonly voiceFromKeyboard: ViewKeys["voiceFromKeyboard"];
   readonly viewFromKeyboard: ViewKeys["viewFromKeyboard"];
+  readonly docsFromKeyboard: ViewKeys["docsFromKeyboard"];
   readonly readModeFromKeyboard: ViewKeys["readModeFromKeyboard"];
   readonly filterFromKeyboard: ViewKeys["filterFromKeyboard"];
   readonly undoFromKeyboard: ViewKeys["undoFromKeyboard"];
@@ -387,6 +396,8 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly rowShortcuts: RowShortcuts;
   sayRowShortcut(button: Parameters<RowShortcuts["say"]>[0], className: string): void;
   readonly keyHints: KeyHints;
+  /** Mount the shortcut hover hint (`mountKeyTooltip`), with the keys' listeners. */
+  mountKeyTooltip(): KeyTooltip;
 }
 
 /** Build the keyboard composition in the page's order. See the file header for the laziness rule. */
@@ -695,7 +706,7 @@ export function createKeyboardComposition<
     mainColumn: () => deps.mainColumn(),
     inColumn: (column, act) => deps.inColumn(column, act),
     closeSettings: () => deps.closeSettings(),
-    pressViewSwitch: () => deps.pressViewSwitch(),
+    showMajorView: (view) => deps.showMajorView(view),
     selectedChannelId: () => deps.selectedChannelId(),
     channelOnScreen: () => channelOnScreen(),
     chooseView: (which) => deps.chooseView(which),
@@ -724,7 +735,7 @@ export function createKeyboardComposition<
     currentChannelId: () => deps.currentChannelId(),
     undoBookmarkRemoval: () => deps.undoBookmarkRemoval(),
   });
-  const { voiceFromKeyboard, viewFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
+  const { voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard } = viewKeys;
 
   const writeKeys = createWriteKeys<KeyPane, Column>({
     byId: (id) => deps.el(id),
@@ -848,6 +859,7 @@ export function createKeyboardComposition<
     bookmarkJumpFromKeyboard: () => deps.bookmarkJumpFromKeyboard(),
     viewFromKeyboard: (view, repeat) => viewFromKeyboard(view, repeat ?? false),
     voiceFromKeyboard: (repeat) => voiceFromKeyboard(repeat ?? false),
+    docsFromKeyboard: (repeat) => docsFromKeyboard(repeat ?? false),
     readModeFromKeyboard: () => readModeFromKeyboard(),
     filterFromKeyboard: (name) => filterFromKeyboard(name),
     undoFromKeyboard: () => undoFromKeyboard(),
@@ -915,11 +927,22 @@ export function createKeyboardComposition<
     keymap: () => KEYMAP,
     singleKeysOn: () => singleKeys.current(),
     modKeyName: () => deps.modKeyName(),
+    enterSends: () => deps.enterSends(),
+    sendButtonIds: SEND_KEYS.map(([id]) => id),
+    newlineButtonIds: NEWLINE_KEYS.map(([id]) => id),
     byId: (id) => deps.el(id),
     rowShortcuts,
     childByClass: (row, className) => deps.childByClass(row, className),
     groups: [KEYS_PAGE, KEYS_MOVING, KEYS_MESSAGE, KEYS_VIEW, KEYS_WRITING],
     viewGroup: KEYS_VIEW,
+  });
+
+  const mountTooltip = (): KeyTooltip => mountKeyTooltip({
+    controlWords: (id) => keyHints.controlWords(id),
+    rowWords: (className) => keyHints.rowWords(className),
+    viewWords: (viewChoice) => keyHints.viewWords(viewChoice),
+    sendWords: (id) => keyHints.sendWords(id),
+    finePointer: () => deps.finePointer(),
   });
 
   return {
@@ -934,9 +957,10 @@ export function createKeyboardComposition<
     openFromKeyboard, pressRowButton, threadFromKeyboard, leaveThread, threadOutFromKeyboard, columnFromKeyboard,
     replyFromKeyboard, menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard,
     highlightCopy, COPY_REFUSED, selectedText, channelOnScreen, viewKeys,
-    voiceFromKeyboard, viewFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
+    voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
     writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
     screenKeys, searchFromKeyboard, searchFromAnywhere, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
     KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,
+    mountKeyTooltip: mountTooltip,
   };
 }

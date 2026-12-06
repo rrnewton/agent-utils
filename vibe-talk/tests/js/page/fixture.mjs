@@ -288,6 +288,10 @@ const PAGE_ELEMENTS = new Map(
       // same reason: "the summary chip starts OFF" is a claim about the page as served, and a
       // fixture that dropped the attribute would answer null and make it untestable.
       pressed: (/\baria-pressed="([^"]+)"/.exec(m[2]) || [])[1],
+      // `#2107 vibe-talk-shortcut-hover-hints`. The title and accessible name the MARKUP gives it:
+      // the hover hint reads a button's own words from them, as a browser does.
+      title: (/\btitle="([^"]+)"/.exec(m[2]) || [])[1],
+      ariaLabel: (/\baria-label="([^"]+)"/.exec(m[2]) || [])[1],
       // `#224 keyboard-shortcuts`. An input's `type`, which is how the page tells a field the reader
       // types in from a checkbox or a slider; undefined where the markup gives none.
       type: (/(?:^|\s)type="([^"]+)"/.exec(m[2]) || [])[1],
@@ -1145,6 +1149,7 @@ class FakeElement {
    * `#575 mobile-keyboard-compose` tells a box of the new line its key wrote, as typing would, by an `input`.
    */
   dispatchEvent(event) {
+    if (event.target === undefined) event.target = this;
     this.dispatch(event.type, event);
     return true;
   }
@@ -2069,6 +2074,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     }
     if (markup.pressed !== undefined) {
       element.setAttribute("aria-pressed", markup.pressed);
+    }
+    if (markup.title !== undefined) {
+      element.setAttribute("title", markup.title);
+    }
+    if (markup.ariaLabel !== undefined) {
+      element.setAttribute("aria-label", markup.ariaLabel);
     }
     elements.set(id, element);
   }
@@ -3481,6 +3492,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       get innerHeight() {
         return page.viewport.layout;
       },
+      get innerWidth() {
+        return page.viewport.width ?? 1280;
+      },
+      // `#2107 vibe-talk-shortcut-hover-hints`: a fine pointer unless a test says otherwise
+      // (`page.finePointer = false`), and the colour scheme the page already asks after.
+      matchMedia: (query) => ({
+        matches: query === "(pointer: fine)" ? page.finePointer !== false
+          : query === "(prefers-color-scheme: dark)" ? page.darkScheme === true : false,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
       visualViewport: {
         get height() {
           return page.viewport.visual;
@@ -3540,6 +3563,19 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       revokeObjectURL: (url) => {
         page.revokedUrls.push(url);
       },
+    },
+    // The event the page makes itself (`new Event("change")` in the thread picker): type and
+    // bubbles as named, target filled by `dispatchEvent` as a browser fills it.
+    Event: class FakeEvent {
+      constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init.bubbles);
+        this.cancelable = Boolean(init.cancelable);
+        this.defaultPrevented = false;
+      }
+      preventDefault() { this.defaultPrevented = true; }
+      stopPropagation() {}
+      stopImmediatePropagation() {}
     },
     Audio: class FakeAudio {
       constructor(url) {

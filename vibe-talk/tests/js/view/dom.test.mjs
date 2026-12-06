@@ -572,6 +572,7 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
   assert.deepStrictEqual([chordShortcuts({ key: "s", mod: true }), chordShortcuts({ key: " " }), chordShortcuts({ key: "e", shift: true })],
     [["Control+S", "Meta+S"], ["Space"], ["Shift+E"]]);
   assert.match(viewKeysNote("Cmd"), /^Cmd\+0 goes to the voice view, and Cmd\+1 to Cmd\+4/);
+  assert.match(viewKeysNote("Cmd"), /Cmd\+5 and Cmd\+9 go to Documents\./, "the views note does not name the Documents chords");
   const node = (tag = "div") => ({
     tag, attributes: {}, children: [], textContent: "", className: "",
     setAttribute(name, value) { this.attributes[name] = value; },
@@ -588,12 +589,15 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
     { group: "Page", chords: [{ key: "/" }, { key: "/", mod: true }], does: "Search", controls: ["search-toggle"] },
     { group: "Page", chords: [{ key: "," }], does: () => "Settings, now", controls: ["open-settings"] },
     { group: "Message", chords: [{ key: "e" }], does: "Done", rowControls: ["done"] },
-    { group: "Views", chords: [{ key: "1", mod: true }, { key: "2", mod: true }, { key: "3", mod: true }], does: "A view" },
+    { group: "Views", chords: [{ key: "2", mod: true }], does: "All", controls: ["thread-select"], viewChoice: "flat" },
+    { group: "Views", chords: [{ key: "5", mod: true }, { key: "9", mod: true }], does: "Documents", controls: ["view-switch"], viewChoice: "docs" },
   ];
   let single = true;
+  let sends = true;
   const rowShortcuts = createRowShortcuts();
   const hints = createKeyHints({
     keymap: () => keymap, singleKeysOn: () => single, modKeyName: () => "Ctrl", byId, rowShortcuts,
+    enterSends: () => sends, sendButtonIds: ["channel-send"], newlineButtonIds: ["channel-newline"],
     childByClass: (at, className) => at[className] || null, groups: ["Page", "Message", "Views"], viewGroup: "Views",
   });
   const was = globalThis.document;
@@ -601,22 +605,162 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
   try {
     hints.render();
     assert.deepStrictEqual([nodes["single-keys"].checked, nodes["search-toggle"].attributes["aria-keyshortcuts"],
-      nodes["open-settings"].attributes["aria-keyshortcuts"], done.attributes["aria-keyshortcuts"], nodes["search-toggle"].attributes.title],
-    [true, "/ Control+/ Meta+/", ",", "E", "Search messages (/ or Ctrl+/)"]);
+      nodes["open-settings"].attributes["aria-keyshortcuts"], done.attributes["aria-keyshortcuts"], nodes["search-toggle"].attributes.title,
+      nodes["channel-send"].attributes["aria-keyshortcuts"], nodes["channel-newline"].attributes["aria-keyshortcuts"]],
+    [true, "/ Control+/ Meta+/", ",", "E", undefined, "Enter", "Shift+Enter"],
+    "the keys are not said as aria, or a title was composed where the tooltip now adds the words at show time");
+    // `#2107`: the hover words come from the same registry, in the reader's modifier words, live-filtered.
+    assert.deepStrictEqual([hints.controlWords("search-toggle"), hints.controlWords("thread-select"), hints.controlWords("view-switch"),
+      hints.rowWords("done"), hints.viewWords("flat"), hints.viewWords("docs"), hints.viewWords("discord"),
+      hints.sendWords("channel-send"), hints.sendWords("channel-newline"), hints.sendWords("search-toggle")],
+    ["Slash or Ctrl+Slash", "Ctrl+2", "Ctrl+5 or Ctrl+9", "e", "Ctrl+2", "Ctrl+5 or Ctrl+9", "", "Enter", "Shift+Enter", null],
+    "a hover word is not the registry's live chord in the reader's modifier words");
     const list = nodes["keyboard-keys"].children;
     assert.deepStrictEqual(list.map((one) => one.tag), ["h3", "ul", "h3", "ul", "h3", "ul", "p"], "the groups, or the note under the views, are not where they were");
     assert.deepStrictEqual(list[1].children.map((one) => one.children.map((part) => part.textContent)),
       [["/ or Ctrl+/", "Search"], [",", "Settings, now"]]);
-    assert.equal(list[5].children[0].children[0].textContent, "Ctrl+1, Ctrl+2, Ctrl+3");
+    assert.deepStrictEqual(list[5].children.map((one) => one.children.map((part) => part.textContent)),
+      [["Ctrl+2", "All"], ["Ctrl+5 or Ctrl+9", "Documents"]], "the Documents chords are not in the list of keys");
     single = false;
+    sends = false;
     hints.render();
     assert.deepStrictEqual([nodes["single-keys"].checked, nodes["open-settings"].attributes["aria-keyshortcuts"], done.attributes["aria-keyshortcuts"],
-      nodes["search-toggle"].attributes.title, nodes["open-settings"].attributes.title],
-    [false, undefined, undefined, "Search messages (Ctrl+/)", "Settings ()"], "a key the switch turned off was still said on its button");
+      nodes["channel-send"].attributes["aria-keyshortcuts"], nodes["channel-newline"].attributes["aria-keyshortcuts"]],
+    [false, undefined, undefined, "Control+Enter Meta+Enter", "Enter"], "a key the switch turned off was still said on its button");
+    assert.deepStrictEqual([hints.controlWords("search-toggle"), hints.controlWords("open-settings"), hints.rowWords("done"),
+      hints.sendWords("channel-send"), hints.sendWords("channel-newline")],
+    ["Ctrl+Slash", "", "", "Ctrl+Enter", "Enter"], "a hover word kept a chord the switch turned off, or lost the Send chord");
     assert.match(nodes["keyboard-keys"].children[0].textContent, /^Single-key shortcuts are off in Settings: .* the Ctrl and Alt chords act\.$/);
     assert.equal(hints.bindingWords(keymap[0]), "/ or Ctrl+/", "the full list leaves out keys the switch turned off");
+    const hintsCmd = createKeyHints({
+      keymap: () => keymap, singleKeysOn: () => true, modKeyName: () => "Cmd", byId, rowShortcuts,
+      enterSends: () => false, sendButtonIds: ["channel-send"], newlineButtonIds: ["channel-newline"],
+      childByClass: (at, className) => at[className] || null, groups: ["Page", "Message", "Views"], viewGroup: "Views",
+    });
+    assert.deepStrictEqual([hintsCmd.controlWords("thread-select"), hintsCmd.viewWords("docs"), hintsCmd.sendWords("channel-send")],
+      ["Cmd+2", "Cmd+5 or Cmd+9", "Cmd+Enter"], "an Apple keyboard's hover words do not name Cmd");
   } finally {
     globalThis.document = was;
+  }
+});
+
+test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's registry words on a fine rest and on focus, and never on a coarse pointer", () => {
+  const { mountKeyTooltip } = VIEW_SHELL;
+  const node = (tag, { id = "", className = "", attrs = {}, text = "", dataset = {}, rect = { left: 100, top: 100, right: 148, bottom: 148, width: 48, height: 48 }, ...extra } = {}) => {
+    const el = {
+      tagName: tag.toUpperCase(), id, className, dataset, textContent: text, attributes: { ...attrs }, ...extra,
+      children: [], parentNode: null, style: {}, offsetWidth: 120, offsetHeight: 40, hidden: true, removed: false,
+      setAttribute(name, value) { this.attributes[name] = value; },
+      getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; },
+      removeAttribute(name) { delete this.attributes[name]; },
+      getBoundingClientRect() { return rect; },
+      append(...kids) { for (const kid of kids) { kid.parentNode = this; this.children.push(kid); } },
+      appendChild(kid) { this.append(kid); return kid; },
+      replaceChildren(...kids) { this.children = []; this.append(...kids); },
+      remove() { this.removed = true; },
+    };
+    return el;
+  };
+  const listeners = [];
+  const target = { listeners,
+    addEventListener: (type, listener, options) => listeners.push({ type, listener, capture: Boolean(options && options.capture) }),
+    removeEventListener: (type, listener, options) => {
+      const at = listeners.findIndex((one) => one.type === type && one.listener === listener && one.capture === Boolean(options && options.capture));
+      if (at >= 0) listeners.splice(at, 1);
+    } };
+  const fire = (type, event = {}, capture = false) => {
+    for (const one of listeners.filter((each) => each.type === type && each.capture === capture)) one.listener(event);
+  };
+  const body = node("body");
+  const doc = { ...target, createElement: (tag) => node(tag), body, documentElement: node("html") };
+  const timers = [];
+  let fine = true;
+  const was = [globalThis.document, globalThis.window];
+  globalThis.document = doc;
+  globalThis.window = target;
+  try {
+    const tooltip = mountKeyTooltip({
+      controlWords: (id) => ({ "search-toggle": "Slash or Cmd+Slash", "discuss-open": "Cmd+8", "thread-select": "Cmd+1, Cmd+2, Cmd+3, Cmd+4" })[id] || "",
+      rowWords: (className) => ({ "done-button": "e or Cmd+E", "unpack-pack": "^" })[className] || "",
+      viewWords: (choice) => ({ flat: "Cmd+2", docs: "Cmd+5 or Cmd+9" })[choice] || "",
+      sendWords: (id) => (id === "channel-send" ? "Enter" : null),
+      finePointer: () => fine,
+      setTimer: (run, ms) => { const timer = { run, ms }; timers.push(timer); return timer; },
+      clearTimer: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); },
+      viewport: () => ({ width: 1280, height: 800 }),
+    });
+    const tip = doc.documentElement.children.at(-1);
+    assert.equal(tip.className, "key-tooltip");
+    assert.equal(tip.getAttribute("aria-hidden"), "true", "the hint would announce the keys a second time");
+    const shownWords = () => tip.children.map((kid) => kid.textContent);
+    const showTimers = () => { for (const timer of timers.splice(0)) timer.run(); };
+    const search = node("button", { id: "search-toggle", attrs: { title: "Search messages", "aria-label": "Search messages" } });
+    const glass = node("span");
+    search.append(glass);
+    fire("pointerover", { target: glass, pointerType: "mouse" });
+    assert.equal(tip.hidden, true, "the hint showed before its rest");
+    assert.equal(timers.length, 1, "a fine rest armed no hint");
+    showTimers();
+    assert.equal(tip.hidden, false, "a fine rest showed no hint");
+    assert.deepStrictEqual(shownWords(), ["Search messages", "Slash or Cmd+Slash"], "the hint is not the button's words over its registry keys");
+    assert.equal(search.getAttribute("title"), null, "the native title stands beside the hint");
+    assert.deepStrictEqual([tip.style.left, tip.style.top], ["100px", "156px"], "the hint is not under its button on whole pixels");
+    fire("pointerout", { target: glass, relatedTarget: search });
+    assert.equal(tip.hidden, false, "moving within the button hid its hint");
+    fire("pointerout", { target: search, relatedTarget: null });
+    assert.equal(tip.hidden, true, "leaving the button kept its hint");
+    assert.equal(search.getAttribute("title"), "Search messages", "the title was not put back");
+    const done = node("button", { className: "done-button", attrs: { title: "Mark as dealt with here." } });
+    fire("focusin", { target: done });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["Mark as dealt with here.", "e or Cmd+E"], "keyboard focus showed no hint for a row button");
+    fire("keydown", { key: "Escape" });
+    assert.equal(tip.hidden, true, "Escape kept the hint");
+    assert.equal(done.getAttribute("title"), "Mark as dealt with here.");
+    const all = node("button", { text: "All", dataset: { value: "flat" }, attrs: { "data-value": "flat" } });
+    fire("pointerover", { target: all, pointerType: "pen" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["All", "Cmd+2"], "the picker's All row does not say Cmd+2");
+    const pack = node("button", { className: "reply-ungather unpack-pack", attrs: { title: "Pack this thread's messages back into its card" } });
+    fire("pointerover", { target: pack, pointerType: "mouse" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["Pack this thread's messages back into its card", "^"], "the pack triangle does not say ^");
+    const send = node("button", { id: "channel-send", text: "Send", attrs: { title: "Send the message" } });
+    fire("pointerover", { target: send, pointerType: "mouse" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["Send the message", "Enter"], "Send does not say its Enter");
+    send.setAttribute("title", "Renamed while shown");
+    fire("pointerout", { target: send, relatedTarget: null });
+    assert.equal(send.getAttribute("title"), "Renamed while shown", "a title written while the hint stood was overwritten on hide");
+    const picker = node("select", { id: "thread-select", attrs: { "aria-label": "view", title: "Which view of the channel to read: Main, All, the thread list, two columns, or one thread." },
+      value: "main", selectedOptions: [{ textContent: "Main" }] });
+    fire("pointerover", { target: picker, pointerType: "mouse" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["View: Main", "Cmd+1, Cmd+2, Cmd+3, Cmd+4"], "a select's hint does not name what it chooses");
+    fire("pointerout", { target: picker, relatedTarget: null });
+    const discuss = node("button", { id: "discuss-open", attrs: { "aria-disabled": "true", title: "Discuss is unavailable: no summarizer is configured" } });
+    fire("pointerover", { target: discuss, pointerType: "mouse" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["Discuss is unavailable: no summarizer is configured"], "a disabled button's hint promises its shortcut");
+    fire("pointerout", { target: discuss, relatedTarget: null });
+    const low = node("button", { id: "search-toggle", rect: { left: 100, top: 740, right: 148, bottom: 788, width: 48, height: 48 } });
+    fire("pointerover", { target: low, pointerType: "mouse" });
+    showTimers();
+    assert.equal(tip.style.top, "692px", "a hint with no room below did not go above its button");
+    fire("pointerdown", { target: low });
+    assert.equal(tip.hidden, true, "a press kept the hint");
+    fine = false;
+    fire("pointerover", { target: search, pointerType: "mouse" });
+    fire("focusin", { target: search });
+    assert.equal(timers.length, 0, "a coarse pointer armed a hint");
+    fine = true;
+    fire("pointerover", { target: search, pointerType: "touch" });
+    assert.equal(timers.length, 0, "a touch armed a hint");
+    tooltip.unmount();
+    assert.equal(tip.removed, true, "unmount left the hint element");
+    assert.equal(listeners.length, 0, "unmount left hint listeners");
+  } finally {
+    [globalThis.document, globalThis.window] = was;
   }
 });
 
@@ -1043,7 +1187,7 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
     mainColumn: () => "main",
     inColumn: (column, act) => { log.push(`in ${column}`); const was = state.side; state.side = column === "side"; try { return act(); } finally { state.side = was; } },
     closeSettings: () => { log.push("close settings"); state.screen = state.before; },
-    pressViewSwitch: () => { log.push("switch"); state.view = state.view === "voice" ? "discord" : "voice"; },
+    showMajorView: (view) => { log.push(`major ${view}`); state.view = view; },
     selectedChannelId: () => state.channel,
     channelOnScreen: () => state.onScreen && state.screen === "main" && state.view === "discord",
     chooseView: (which) => log.push(`view ${which}`),
@@ -1086,7 +1230,21 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   state.screen = "main";
   state.before = "main";
   state.view = "voice";
-  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("columns", false)), [true, "switch", "view columns", "settled"], "the call's view did not give way to the channel");
+  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("columns", false)), [true, "major discord", "view columns", "settled"], "the call's view did not give way to the channel");
+  // `#2107 vibe-talk-shortcut-hover-hints`: from Documents the channel is shown by name. A two-way
+  // toggle landed on Voice there, the channel never came on screen, and Cmd+2 chose nothing.
+  state.view = "docs";
+  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("flat", false)), [true, "major discord", "view flat", "settled"], "Cmd+2 from Documents did not choose All");
+  state.view = "docs";
+  assert.deepStrictEqual(run(() => keys.viewFromKeyboard("main", false)), [true, "major discord", "view main", "settled"], "Cmd+1 from Documents did not choose Main");
+  state.view = "discord";
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [true, "major docs"], "Ctrl+5 did not choose Documents");
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [true], "Ctrl+5 on Documents left it");
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(true)), [true], "a held Ctrl+5's repeat switched the view");
+  state.screen = "settings";
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [true, "close settings"], "Ctrl+5 from Settings over Documents did not leave Settings");
+  state.screen = "main";
+  state.view = "discord";
   // `#1886` addendum-1: a view chord from the Transcripts overlay leaves
   // it first (Cmd-2 there appeared to do nothing before this).
   state.transcripts = true;
@@ -1094,16 +1252,17 @@ test("`#624 voice-page-modularity`: the view, filter and undo keys choose from t
   assert.equal(state.transcripts, false);
   state.channel = "";
   assert.deepStrictEqual(run(() => keys.viewFromKeyboard("main", false)), [false], "a view was chosen with no channel");
-  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "switch"], "Ctrl+0 needed a channel, or did not go to the call's view");
+  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "major voice"], "Ctrl+0 needed a channel, or did not go to the call's view");
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true], "Ctrl+0 on the call's view left it");
   state.view = "discord";
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(true)), [true], "a held Ctrl+0's repeat switched the view");
   state.side = true;
   state.screen = "help";
-  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "in main", "close settings", "switch"], "Ctrl+0 from Help in the right column did not leave Help for the call's view, in the left column");
+  assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [true, "in main", "close settings", "major voice"], "Ctrl+0 from Help in the right column did not leave Help for the call's view, in the left column");
   state.side = false;
   state.screen = "signin";
   assert.deepStrictEqual(run(() => keys.voiceFromKeyboard(false)), [false]);
+  assert.deepStrictEqual(run(() => keys.docsFromKeyboard(false)), [false], "Ctrl+5 chose Documents from the sign-in screen");
   state.screen = "main";
   state.channel = "c1";
   state.view = "discord";
@@ -2187,6 +2346,9 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
       [["collapsedLinesFromKeyboard", -1, "target"]], [["collapsedLinesFromKeyboard", 1, "target"]]]);
   assert.deepStrictEqual([given("["), given("]"), given("ArrowDown", {}, { alt: true }), given("0", { repeat: true }, { mod: true })],
     [[["columnFromKeyboard", false]], [["columnFromKeyboard", true]], [["stepChannel", "event"]], [["voiceFromKeyboard", true]]]);
+  // `#2107`: the Documents chords dispatch through the keymap like the other view chords.
+  assert.deepStrictEqual([given("5", {}, { mod: true }), given("9", { repeat: true }, { mod: true })],
+    [[["docsFromKeyboard", undefined]], [["docsFromKeyboard", true]]], "Ctrl+5 and Ctrl+9 do not dispatch to Documents");
   assert.deepStrictEqual(["p", "l", "m"].map((key) => given(key, {}, { shift: true })),
     [[["filterFromKeyboard", "pinned"]], [["filterFromKeyboard", "links"]], [["filterFromKeyboard", "author"]]]);
   assert.deepStrictEqual([press("Enter", { ctrlKey: true }, field, { mod: true }), press("Enter", { ctrlKey: true }, link, { mod: true }), press("Enter", { ctrlKey: true }, target, { mod: true })],
@@ -2208,7 +2370,7 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
   for (const [name] of calls.splice(0)) reached.add(name);
   const expected = ["bookmarkFromKeyboard", "bookmarkJumpFromKeyboard", "collapsedLinesFromKeyboard", "columnFromKeyboard",
     "columnsFromKeyboard", "composeFromKeyboard", "copyChordFromKeyboard", "copyFromKeyboard", "copyLinkFromKeyboard",
-    "deepLinkFromKeyboard", "detailsFromKeyboard", "discussFromKeyboard", "dockFromKeyboard", "doneFromKeyboard", "filterFromKeyboard", "foldOneFromKeyboard", "foldStepFromKeyboard", "jumpList",
+    "deepLinkFromKeyboard", "detailsFromKeyboard", "discussFromKeyboard", "dockFromKeyboard", "docsFromKeyboard", "doneFromKeyboard", "filterFromKeyboard", "foldOneFromKeyboard", "foldStepFromKeyboard", "jumpList",
     "keyContext", "keysFromKeyboard", "listEdge", "mainRowsFromKeyboard", "menuFromKeyboard", "newestFromComposer",
     "nextUnreadFromKeyboard", "onEscape", "openFromKeyboard", "orderFromKeyboard", "outlineFromKeyboard", "packFromKeyboard", "pickChannel",
     "placeFromKeyboard", "pressRowButton", "readCollapseFromKeyboard", "readFromKeyboard", "readModeFromKeyboard",
@@ -2349,10 +2511,11 @@ test("`#624 voice-page-modularity`: the keys' and the selection's listeners moun
       onPaneFocus: (pane, event) => log.push(`focus ${pane.name} ${event.target}`),
       onPointerMove: () => log.push("pointer move"),
       onPointerDown: () => log.push("pointer down"),
+      mountKeyTooltip: () => { log.push("mount tooltip"); return { unmount: () => log.push("unmount tooltip") }; },
     });
     assert.deepStrictEqual(log, ["listen document keydown", "listen window keydown capture", "listen document beforecopy", "listen document copy",
       "restore single keys", "say the keys", "listen single-keys change", "listen channel-scroll click", "listen channel-scroll focusin",
-      "listen side-scroll click", "listen side-scroll focusin", "listen document pointermove", "listen document pointerdown"],
+      "listen side-scroll click", "listen side-scroll focusin", "listen document pointermove", "listen document pointerdown", "mount tooltip"],
       "the listeners were not mounted in the page's order, or the keys were said before the switch was restored");
     log.length = 0;
     fire(doc, "keydown", { key: "j" });
@@ -2370,6 +2533,7 @@ test("`#624 voice-page-modularity`: the keys' and the selection's listeners moun
       "click channel null", "pointer move", "pointer down"]);
     mounted.unmount();
     assert.deepStrictEqual([doc, win, box, panes[0].area, panes[1].area].map((one) => one.listeners.length), [0, 0, 0, 0, 0], "a listener was left mounted");
+    assert.equal(log.at(-1), "unmount tooltip", "the tooltip was left mounted");
     mounted.unmount();
   } finally {
     [globalThis.document, globalThis.window] = was;

@@ -40,6 +40,16 @@ const PASTE_ENTER_MS = 250;
 const NEWLINE_KEYS = [["channel-newline", "channel-compose-text"], ["side-newline", "side-compose-text"],
   ["reply-newline", "reply-text"]];
 
+/**
+ * Each box's Send, by the box it posts (`#2107 vibe-talk-shortcut-hover-hints`): the buttons whose
+ * shortcut is the box's Enter, so their hover hints and `aria-keyshortcuts` are said from the same
+ * `enterSends` reading `onKey` decides a send by. The call's Send posts `compose-text`; Discuss's
+ * follow-up Send its follow-up box.
+ */
+export const SEND_KEYS = [["send-text", "compose-text"], ["channel-send", "channel-compose-text"],
+  ["reply-send", "reply-text"], ["side-send", "side-compose-text"],
+  ["quick-reply-send", "quick-reply-text"], ["discuss-send", "discuss-followup"]];
+
 /** What the keys ask of the page. */
 export interface ComposerKeysDependencies {
   /** The wall clock, in milliseconds. */

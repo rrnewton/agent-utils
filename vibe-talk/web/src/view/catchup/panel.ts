@@ -352,7 +352,7 @@ export interface DiscussPanel {
 }
 
 /** Why Discuss cannot work on a deployment with no direct LLM summarizer, said once. */
-export const DISCUSS_UNAVAILABLE_HINT = "Discuss needs a direct LLM summarizer ([summaries.llm])";
+export const DISCUSS_UNAVAILABLE_HINT = "Discuss is unavailable: no summarizer is configured";
 
 /** Why Discuss cannot work over Documents (`#1812`): its scope is the channel or thread on screen. */
 export const DISCUSS_DOCUMENTS_HINT = "Discuss is not available in Documents";

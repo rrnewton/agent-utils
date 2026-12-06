@@ -91,8 +91,9 @@ export interface ViewSelector {
   /** Hide the tab row and forget its settle (the page calls this once it has been seen). */
   hideCards(): void;
   /**
-   * Wire the document-level listeners: Ctrl/Cmd+5 or +9 chooses Documents, and any
-   * key or tap away from the switch puts the tab cards away. Idempotent.
+   * Wire the document-level listeners: any key or tap away from the switch puts the tab
+   * cards away. Ctrl/Cmd+5 and +9 choose Documents from the keymap, not from here, so the
+   * list of keys and the hover hints read the same binding dispatch does. Idempotent.
    */
   mount(): void;
   /** Take down every listener and timer the selector added. */
@@ -269,14 +270,9 @@ export function createViewSelector(deps: ViewSelectorDependencies): ViewSelector
     if (!target) return;
     mounted = true;
     const { listen } = ensureListening();
-    // Ctrl+5 (Cmd+5 on a Mac) for Documents, beside Ctrl+0 for the call's view.
-    // Ctrl+9 (Cmd+9) goes straight there too, next to Ctrl+0 (owner, thread 214).
-    listen(target, "keydown", (event: KeyboardEvent) => {
-      if ((event.ctrlKey || event.metaKey) && !event.altKey && !event.shiftKey && (event.key === "5" || event.key === "9")) {
-        event.preventDefault();
-        chooseMajorView("docs");
-      }
-    });
+    // Ctrl+5 and Ctrl+9 (Cmd on a Mac) choose Documents from the keymap (`docsFromKeyboard`),
+    // beside Ctrl+0 for the call's view: one binding source for dispatch, the list of keys
+    // and the hover hints (`#2107 vibe-talk-shortcut-hover-hints`).
     // Keys are the reader at work (reading, stepping): put the cards away at once.
     listen(target, "keydown", () => hideCards(), { capture: true });
     // A tap anywhere but the switch or its cards puts the cards away at once.
