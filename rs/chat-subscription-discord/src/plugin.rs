@@ -9,6 +9,8 @@
 //! | Same, sender not allowed (whatever its target) | `message_rejected` (`sender_not_allowed`) |
 //! | Allowed sender, but the `agent=` target is refused (unknown agent, another host, malformed) | `message_rejected` (`target_refused`): the bridge marks the post with its rejection reaction |
 //! | Configured peer bot in a relay channel, also a subscription relay sender, and a line of its text opens an `agent-teams-` fence | `message_created` with the peer's id, text unchanged (the bridge hands it to `agent-teams relay-in`, never a prompt) |
+//! | Any post in a listen channel (no mention needed; persons, bots and webhooks alike), sender allowed | `message_created`, exactly as an addressed post |
+//! | Same, sender not allowed, post not addressed to this bot | `checkpoint`, with a plugin log line (no reaction: a listen channel's chatter is not spammed) |
 //! | Everything else: unaddressed (MSG-1), own posts, other bots, webhooks, system notices, unparsable messages, a peer bot's ordinary chat | `checkpoint` (no reaction, no reply) |
 //!
 //! **Owner channels and relay channels are separate.** The bridge treats a relay channel as
@@ -81,7 +83,7 @@ use chat_subscription::{
 };
 use serde_json::Value;
 
-use crate::addressing::{AddressingPolicy, Post, Target, Verdict};
+use crate::addressing::{AddressedVia, AddressingPolicy, Post, Target, Verdict};
 use crate::admission::{Admission, DedupeSet, Origin};
 use crate::ids::{self, Snowflake};
 use crate::transport::{
@@ -111,6 +113,10 @@ pub struct DiscordConfig {
     pub curl_path: PathBuf,
     /// REST base URL.
     pub api_base: String,
+    /// Listen channels: bound to this host alone, every post in them is for it
+    /// ([`AddressingPolicy::classify_listening`]). Each must be a subscribed channel and not a
+    /// relay channel.
+    pub listen_channels: BTreeSet<Snowflake>,
 }
 
 impl DiscordConfig {
@@ -143,6 +149,7 @@ impl DiscordConfig {
             "curl_path",
             "api_base",
             "relay_channels",
+            "listen_channels",
         ];
         if let Some(unknown) = data.keys().find(|key| !known.contains(&key.as_str())) {
             return Err(format!("unknown discord setting {unknown}"));
@@ -194,6 +201,7 @@ impl DiscordConfig {
         // The bridge requires its relay channel list to be repeated here (it refuses a backend
         // configuration whose list drifts from its own). The subscription's own relay authority
         // still comes from the Start request; this copy is checked against `peer_bots`.
+        let mut relay_channel_ids = BTreeSet::new();
         if let Some(relay) = data.get("relay_channels") {
             let entries = relay
                 .as_array()
@@ -202,11 +210,12 @@ impl DiscordConfig {
                     "relay_channels must be a list of at most 32 {channel, peer_senders} entries",
                 )?;
             for entry in entries {
-                entry
+                let channel = entry
                     .get("channel")
                     .and_then(Value::as_str)
                     .and_then(Snowflake::parse)
                     .ok_or("relay_channels entries need a Discord channel id")?;
+                relay_channel_ids.insert(channel);
                 let peers = entry
                     .get("peer_senders")
                     .and_then(Value::as_array)
@@ -223,6 +232,25 @@ impl DiscordConfig {
                         ));
                     }
                 }
+            }
+        }
+        let mut listen_channels = BTreeSet::new();
+        if let Some(listen) = data.get("listen_channels") {
+            let entries = listen
+                .as_array()
+                .filter(|entries| entries.len() <= 32)
+                .ok_or("listen_channels must be a list of at most 32 Discord channel ids")?;
+            for entry in entries {
+                let channel = entry
+                    .as_str()
+                    .and_then(Snowflake::parse)
+                    .ok_or("listen_channels must hold Discord channel ids")?;
+                if relay_channel_ids.contains(&channel) {
+                    return Err(format!(
+                        "channel {channel} is both a listen channel and a relay channel"
+                    ));
+                }
+                listen_channels.insert(channel);
             }
         }
         let token = match (data.get("token_file"), data.get("token_env")) {
@@ -272,6 +300,7 @@ impl DiscordConfig {
                 .and_then(Value::as_str)
                 .unwrap_or(DEFAULT_API_BASE)
                 .to_owned(),
+            listen_channels,
         })
     }
 }
@@ -407,6 +436,27 @@ impl ChatSubscriptionBackend for DiscordBackend {
                 .ok_or_else(|| failure("cursor_invalid", "unreadable discord cursor", false))?,
             None => BTreeMap::new(),
         };
+        let relay_channels: HashSet<String> = request
+            .relay_channels()
+            .iter()
+            .map(|channel| channel.as_str().to_owned())
+            .collect();
+        for listen in &config.listen_channels {
+            if !channels.contains(listen) {
+                return Err(failure(
+                    "config_invalid",
+                    format!("listen channel {listen} is not a subscribed channel"),
+                    false,
+                ));
+            }
+            if relay_channels.contains(&listen.to_string()) {
+                return Err(failure(
+                    "config_invalid",
+                    format!("listen channel {listen} is also a relay channel"),
+                    false,
+                ));
+            }
+        }
         let rest = (self.factory)(&config)
             .map_err(|problem| failure("transport_unavailable", problem, false))?;
         let strings = |items: &[SenderId]| -> HashSet<String> {
@@ -418,14 +468,11 @@ impl ChatSubscriptionBackend for DiscordBackend {
             poll: Duration::from_secs(config.poll_seconds),
             heartbeat: Duration::from_secs(config.heartbeat_seconds),
             policy: config.policy,
+            listen_channels: config.listen_channels.into_iter().collect(),
             channels,
             allowed: strings(request.allowed_senders()),
             relay_senders: strings(request.relay_senders()),
-            relay_channels: request
-                .relay_channels()
-                .iter()
-                .map(|channel| channel.as_str().to_owned())
-                .collect(),
+            relay_channels,
             needs_boundary: request.resume_from().is_none(),
             cursor,
             pending: VecDeque::new(),
@@ -527,6 +574,7 @@ struct DiscordDriver {
     baselined: bool,
     policy: AddressingPolicy,
     channels: Vec<Snowflake>,
+    listen_channels: HashSet<Snowflake>,
     allowed: HashSet<String>,
     relay_senders: HashSet<String>,
     relay_channels: HashSet<String>,
@@ -709,12 +757,18 @@ impl DiscordDriver {
             // never requests.
             return Classified::checkpoint();
         }
-        let verdict = self.policy.classify(&Post {
+        let post = Post {
             author: message.author_id,
             // A webhook or system post is never a person, whatever its author fields say.
             author_is_bot: message.author_is_bot || message.webhook || message.author_is_system,
             content: &message.content,
-        });
+        };
+        let listening = self.listen_channels.contains(&message.channel_id);
+        let verdict = if listening {
+            self.policy.classify_listening(&post)
+        } else {
+            self.policy.classify(&post)
+        };
         let author = message.author_id.to_string();
         let channel = message.channel_id.to_string();
         let (origin, target, text) = match verdict {
@@ -751,6 +805,16 @@ impl DiscordDriver {
             }
             Verdict::Deliver(addressed) => {
                 if !self.allowed.contains(&author) {
+                    if addressed.via == AddressedVia::Listen {
+                        // Unaddressed chatter in a listen channel from a sender the bridge would
+                        // refuse: logged, not marked. A rejection reaction on every such post
+                        // would spam the channel; one that addresses this bot is still refused.
+                        eprintln!(
+                            "agentctl-discord-plugin: listen channel post {} from {author} not admitted: sender not allowed",
+                            ids::message_resource(message.channel_id, message.id)
+                        );
+                        return Classified::checkpoint();
+                    }
                     return Self::rejection(message, RejectionReason::SenderNotAllowed);
                 }
                 let text = match &addressed.target {

@@ -27,6 +27,30 @@ agent, or another host when only this bot was addressed, is refused. Posts from
 peer bots are relay posts for `agent-teams relay-in`, never prompts. This host's
 own posts are never acted on.
 
+## Listen channels (see every post)
+
+A channel named in the backend setting `listen_channels` is bound to this host
+alone, and the bridge sees **every** post in it: no mention is needed, and
+posts by bots (a voice-relay bot, for example) and webhooks are classified like
+a person's. Only this host's own posts are skipped. Admission is unchanged:
+a post reaches the agent only when its author is in the bridge's
+`allowed_senders`, so a bot is admitted only when it is listed there (and then
+holds owner authority, like any allowed sender). Unaddressed chatter from a
+sender that is not allowed is logged by the plugin and checkpointed, with no
+rejection reaction; a post that @-mentions this bot from such a sender is
+still refused with the reaction. Addressing still works inside a listen
+channel (`<@BOT> agent=NAME@HOST: …`), replies join their root's thread, and a
+peer bot's post is never a prompt. A listen channel must be one of the
+subscription's `channel_ids` and must not be a relay channel; the plugin
+refuses to start otherwise. The ACK line is posted only for posts that address
+this bot; every admitted post still gets the bridge's acknowledgement reaction.
+
+```json
+"backend_configuration": {"schema": "agentctl.discord.v1", "data": {
+  "bot_user_id": "<BOT_ID>", "host": "newton-fedora",
+  "listen_channels": ["<CHANNEL_ID>"], "token_file": "<TOKEN_FILE>"}}
+```
+
 ## Configuration
 
 `examples/bridge-newton-fedora.json` is an `agentctl chat init` configuration

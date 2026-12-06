@@ -20,6 +20,10 @@
 //! * One agent is targeted with `<@BOT> agent=NAME@HOST: request`. A target on another host
 //!   is rejected when only this bot was addressed, and ignored when the other host's bot was
 //!   addressed too (that bot owns it). An unknown local agent is rejected.
+//! * In a **listen channel** (a channel bound to this host alone, named in the backend's
+//!   `listen_channels`), every post is for this host: no mention is needed, and bot and webhook
+//!   posts are classified like a person's ([`AddressingPolicy::classify_listening`]). Admission
+//!   is still the sender check that follows. Own posts and peer-bot posts keep their rules.
 //! * Peer-bot posts are relay envelopes, never owner prompts, whatever their text says.
 //!   This host's own posts are never acted on, so two bots cannot ACK each other in a loop.
 //!
@@ -77,6 +81,8 @@ pub enum AddressedVia {
     Mention,
     /// `@alias` in the text.
     Alias(String),
+    /// Neither: the post was written in a listen channel, where every post is for this host.
+    Listen,
 }
 
 /// A request this host should deliver.
@@ -142,9 +148,24 @@ pub enum Verdict {
 }
 
 impl AddressingPolicy {
-    /// Apply the addressing rule to one post.
+    /// Apply the addressing rule to one post in an ordinary (owner or relay) channel.
     #[must_use]
     pub fn classify(&self, post: &Post<'_>) -> Verdict {
+        self.classify_in(post, false)
+    }
+
+    /// Apply the rule to one post in a **listen channel**: a channel bound to this host alone,
+    /// where every post is for it. A post that neither mentions this bot nor names an alias is
+    /// delivered to the bridge as written ([`AddressedVia::Listen`]), and a bot or webhook
+    /// author is classified like a person. This host's own posts are still ignored, and a peer
+    /// bot's post is still a relay candidate (never a prompt). Whether the author may be
+    /// admitted at all is the sender check that follows, as everywhere else.
+    #[must_use]
+    pub fn classify_listening(&self, post: &Post<'_>) -> Verdict {
+        self.classify_in(post, true)
+    }
+
+    fn classify_in(&self, post: &Post<'_>, listening: bool) -> Verdict {
         if post.author == self.own_bot {
             return Verdict::Ignore(IgnoreReason::OwnPost);
         }
@@ -153,7 +174,7 @@ impl AddressingPolicy {
                 peer_team: team.clone(),
             };
         }
-        if post.author_is_bot {
+        if post.author_is_bot && !listening {
             return Verdict::Ignore(IgnoreReason::UnknownBot);
         }
         let own_words = own_words(post.content);
@@ -165,6 +186,8 @@ impl AddressingPolicy {
             AddressedVia::Mention
         } else if let Some(alias) = alias {
             AddressedVia::Alias(alias)
+        } else if listening {
+            AddressedVia::Listen
         } else {
             return Verdict::Ignore(IgnoreReason::NotAddressed);
         };
@@ -595,6 +618,52 @@ mod tests {
             Verdict::Relay {
                 peer_team: "fleet@lead-host".to_owned()
             }
+        );
+    }
+
+    #[test]
+    fn a_listen_channel_takes_every_post_but_our_own_and_keeps_peers_as_relay() {
+        let listening = |author: u64, bot: bool, content: &str| {
+            policy().classify_listening(&Post {
+                author: Snowflake::from_u64(author),
+                author_is_bot: bot,
+                content,
+            })
+        };
+        let plain = deliver(listening(OWNER, false, "no mention at all"));
+        assert_eq!(plain.target, Target::Bridge);
+        assert_eq!(plain.request, "no mention at all");
+        assert_eq!(plain.via, AddressedVia::Listen);
+        assert_eq!(
+            deliver(listening(999, true, "a bot's post")).request,
+            "a bot's post"
+        );
+        let addressed = deliver(listening(
+            OWNER,
+            false,
+            &format!("<@{OURS}> agent=coord@newton-fedora: go"),
+        ));
+        assert_eq!(
+            addressed.target,
+            Target::Agent {
+                name: "coord".to_owned()
+            }
+        );
+        assert_eq!(addressed.via, AddressedVia::Mention);
+        assert_eq!(
+            listening(OURS, true, "our own reply"),
+            Verdict::Ignore(IgnoreReason::OwnPost)
+        );
+        assert_eq!(
+            listening(OTHER, true, "peer chatter"),
+            Verdict::Relay {
+                peer_team: "fleet@lead-host".to_owned()
+            }
+        );
+        // The same plain post outside a listen channel is not addressed.
+        assert_eq!(
+            owner("no mention at all"),
+            Verdict::Ignore(IgnoreReason::NotAddressed)
         );
     }
 

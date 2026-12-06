@@ -1086,3 +1086,205 @@ fn the_shipped_example_configures_both_the_plugin_and_the_helper() {
     assert!(helper.ack.is_some() && helper.ledger.is_some());
     assert_eq!(helper.channels.len(), 2, "owner channel and relay channel");
 }
+
+const LISTEN: u64 = 1_545_796_158_423_826_452;
+const VOICE_BOT: u64 = 1_400_000_000_000_000_001;
+const WEBHOOK: u64 = 1_400_000_000_000_000_002;
+
+fn listen_message(id: u64, author: u64, bot: bool, content: &str) -> DiscordMessage {
+    let mut message = DiscordMessage::new(
+        Snowflake::from_u64(id),
+        Snowflake::from_u64(LISTEN),
+        Snowflake::from_u64(author),
+        content,
+        None,
+    );
+    message.author_is_bot = bot;
+    message
+}
+
+/// A subscription to the listen channel alone, with the owner, a voice-relay bot and a webhook
+/// as allowed senders, and `extra` merged into the backend settings.
+fn listen_request(extra: &Value) -> SubscribeRequest {
+    let mut data = json!({
+        "bot_user_id": OURS.to_string(),
+        "host": "newton-fedora",
+        "peer_bots": {OTHER.to_string(): "fleet@lead-host"},
+        "token_file": "/nonexistent/.env",
+        "poll_seconds": 2,
+        "heartbeat_seconds": 5,
+        "listen_channels": [LISTEN.to_string()]
+    });
+    for (key, value) in extra.as_object().expect("extra settings") {
+        data[key] = value.clone();
+    }
+    SubscribeRequest::new(
+        vec![ChannelId::new(LISTEN.to_string()).expect("channel")],
+        [OWNER, VOICE_BOT, WEBHOOK]
+            .iter()
+            .map(|id| SenderId::new(id.to_string()).expect("sender"))
+            .collect(),
+        None,
+    )
+    .expect("request")
+    .with_backend_configuration(
+        BackendConfiguration::new(CONFIG_SCHEMA, data.as_object().cloned().expect("object"))
+            .expect("configuration"),
+    )
+}
+
+#[test]
+fn a_listen_channel_delivers_every_admitted_post_without_a_mention() {
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(listen_message(2_000, OWNER, false, "history")));
+    let mut backend = make_backend(&shared);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &listen_request(&json!({}))).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| {
+        // The three kinds the owner asked for: a person, a bot, and a webhook, none mentioning us.
+        fake.push(listen_message(
+            2_001,
+            OWNER,
+            false,
+            "plain words, no mention",
+        ));
+        fake.push(listen_message(
+            2_002,
+            VOICE_BOT,
+            true,
+            "relayed from the voice bot",
+        ));
+        let mut hook = listen_message(2_003, WEBHOOK, true, "posted by a webhook");
+        hook.webhook = true;
+        fake.push(hook);
+        // Never delivered: this host's own post, unaddressed chatter from senders the bridge
+        // would refuse, and a peer bot outside a relay channel.
+        fake.push(listen_message(2_004, OURS, true, "our own reply"));
+        fake.push(listen_message(
+            2_005,
+            STRANGER,
+            false,
+            "a stranger chatting",
+        ));
+        fake.push(listen_message(
+            2_006,
+            RANDOM_BOT,
+            true,
+            "an unlisted bot chatting",
+        ));
+        fake.push(listen_message(2_007, OTHER, true, "the peer bot chatting"));
+        // A stranger who addresses this bot is still visibly refused.
+        fake.push(listen_message(
+            2_008,
+            STRANGER,
+            false,
+            &format!("<@{OURS}> hi"),
+        ));
+        // Addressing still works in a listen channel, and a reply joins its root's thread.
+        let mut reply = listen_message(
+            2_009,
+            OWNER,
+            false,
+            &format!("<@{OURS}> agent=lane-a@newton-fedora: take this one"),
+        );
+        reply.reply_to = Some(Snowflake::from_u64(2_001));
+        fake.push(reply);
+    });
+
+    let mut seen = Vec::new();
+    for _ in 2_001..=2_009 {
+        let (event, cursor) = take(&mut subscription);
+        seen.push((event, cursor));
+    }
+    let expect_created = |index: usize, sender: u64, text: &str| {
+        let (event, cursor) = &seen[index];
+        let (got_sender, got_text, thread, payload) = created(event);
+        assert_eq!(got_sender, sender.to_string(), "sender of post {index}");
+        assert_eq!(got_text, text, "text of post {index}");
+        assert_eq!(
+            cursor,
+            &format!("discord.v1;{LISTEN}={}", 2_001 + index as u64)
+        );
+        (thread.to_owned(), payload)
+    };
+    let (thread, payload) = expect_created(0, OWNER, "plain words, no mention");
+    assert_eq!(thread, format!("{LISTEN}/threads/2001"));
+    assert_eq!(payload["target"]["kind"], json!("bridge"));
+    expect_created(1, VOICE_BOT, "relayed from the voice bot");
+    expect_created(2, WEBHOOK, "posted by a webhook");
+    for (index, (event, _)) in seen.iter().enumerate().take(7).skip(3) {
+        assert_eq!(
+            event,
+            &CommittableEvent::Checkpoint,
+            "post {index} is never delivered"
+        );
+    }
+    match &seen[7].0 {
+        CommittableEvent::MessageRejected(rejected) => {
+            assert_eq!(rejected.sender_id().as_str(), STRANGER.to_string());
+            assert_eq!(rejected.reason(), RejectionReason::SenderNotAllowed);
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+    let (thread, payload) = expect_created(8, OWNER, "!@lane-a take this one");
+    assert_eq!(
+        thread,
+        format!("{LISTEN}/threads/2001"),
+        "a reply joins its root"
+    );
+    assert_eq!(payload["target"]["agent"], json!("lane-a"));
+    subscription.close().expect("close");
+}
+
+#[test]
+fn the_same_posts_outside_a_listen_channel_need_a_mention() {
+    // Negative control for the test above: without `listen_channels`, unaddressed posts and
+    // bot posts are checkpoints.
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(listen_message(2_000, OWNER, false, "history")));
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &listen_request(&json!({"listen_channels": []})),
+    )
+    .expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| {
+        fake.push(listen_message(
+            2_001,
+            OWNER,
+            false,
+            "plain words, no mention",
+        ));
+        fake.push(listen_message(
+            2_002,
+            VOICE_BOT,
+            true,
+            &format!("<@{OURS}> from a bot"),
+        ));
+    });
+    for _ in 0..2 {
+        assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    }
+    subscription.close().expect("close");
+}
+
+#[test]
+fn a_listen_channel_must_be_subscribed_and_never_a_relay_channel() {
+    let shared = Shared::default();
+    let mut backend = make_backend(&shared);
+    let unsubscribed = listen_request(&json!({"listen_channels": [CHANNEL.to_string()]}));
+    assert!(ChatSubscription::open(&mut backend, &unsubscribed).is_err());
+    let mut backend = make_backend(&shared);
+    let overlapping = listen_request(&json!({
+        "relay_channels": [{"channel": LISTEN.to_string(), "peer_senders": [OTHER.to_string()]}]
+    }));
+    assert!(ChatSubscription::open(&mut backend, &overlapping).is_err());
+    let mut backend = make_backend(&shared);
+    let relay = request_with(None, &json!({"listen_channels": [CHANNEL.to_string()]}));
+    assert!(
+        ChatSubscription::open(&mut backend, &relay).is_err(),
+        "a subscribed relay channel is refused as a listen channel"
+    );
+}
