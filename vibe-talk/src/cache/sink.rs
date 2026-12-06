@@ -1213,11 +1213,11 @@ fn synthesise_flat(
                 oldest_short_root = Some(oldest_short_root.map_or(at, |old| old.min(at)));
             }
             None if !replies.is_empty() => {
-                // Replies held with no count and no listing behind them are held, not proven:
-                // a record that counts them (or a shortfall's absence by a listing) is the
-                // proof, and neither stands here.
-                let record = cache.thread(chan, thread).served().flatten();
-                if record.is_none_or(|record| record.reply_count.is_none()) {
+                // Replies held with no listing behind them are held, not proven: a count
+                // alone does not prove them (Discord's counts are never exact), and a
+                // shortfall's absence by held>=counted does not either. A listing of the
+                // thread from its root is the proof.
+                if !thread_listing_proves(cache, chan, thread, *root_ms) {
                     unproven_threads += 1;
                 }
             }
@@ -1227,10 +1227,15 @@ fn synthesise_flat(
     }
     // Threads rooted before this stretch whose replies fall inside it: an upstream All read
     // brings them (it reads every thread, then pages by time); a Main-rooted synthesis does
-    // not, and says so.
+    // not, and says so. Every record is scanned: the list is one indexed read, and a cap
+    // here would hide exactly the old threads this check exists for.
     let mut outside_roots = 0usize;
     if let Some(bottom_ms) = bottom_ms {
-        if let Read::Served(list) = cache.thread_list(chan, 512) {
+        let scan = cache
+            .thread_totals(chan)
+            .served()
+            .map_or(512, |(total, _)| usize::try_from(total).unwrap_or(usize::MAX));
+        if let Read::Served(list) = cache.thread_list(chan, scan) {
             for (record, root) in &list.threads {
                 if root.created_ms >= bottom_ms
                     || roots.iter().any(|(id, _)| id == &record.thread_id)
@@ -1298,6 +1303,31 @@ fn synthesise_flat(
         as_of_ms: oldest_short_root,
     });
     Some(FlatSynthesis { long, incomplete })
+}
+
+/// Whether a listing of `thread`'s scope proves its replies whole from its root at
+/// `root_ms`: a head whose listing began at or before the root, with coverage contiguous
+/// from the root to the head's settled top. The serve rule's gap test, for one thread.
+fn thread_listing_proves(
+    cache: &MessageCache,
+    chan: &ChanKey,
+    thread: &str,
+    root_ms: i64,
+) -> bool {
+    let query = shadow::Query::Newest {
+        scope: Scope::Thread(thread.to_owned()),
+        limit: 1,
+    };
+    let Read::Served(view) = cache.shadow_view(chan, &query) else {
+        return false;
+    };
+    let Some(head) = view.head else {
+        return false;
+    };
+    view.head_checked_from_ms
+        .is_some_and(|from| from <= root_ms)
+        && (head.settled_top() <= root_ms
+            || super::coverage::covers(&view.coverage, root_ms, head.settled_top()).is_some())
 }
 
 /// Whether a thread's root, which its scope lacks, may go ahead of the `held` replies the scope
@@ -2987,14 +3017,19 @@ impl Sink {
                 } else {
                     0
                 };
+                let dropped = view.dropped_ms.max(cache.last_drop_ms(&chan));
                 let gap = match view.head {
                     None => true,
                     Some(head) => {
                         let top = head.settled_top();
                         let checked = view.head_checked_ms.unwrap_or(head.head_listed_ms);
                         let lower = bottom.max(top);
-                        (bottom < top
-                            && super::coverage::covers(&view.coverage, bottom, top).is_none())
+                        // A dropped offer newer than the listing that vouches for the head
+                        // may have been a creation, edit or deletion in this stretch.
+                        dropped.is_some_and(|dropped| checked <= dropped)
+                            || (bottom < top
+                                && super::coverage::covers(&view.coverage, bottom, top)
+                                    .is_none())
                             || (lower <= head.head_ms
                                 && view
                                     .head_checked_from_ms
