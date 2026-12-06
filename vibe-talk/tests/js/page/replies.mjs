@@ -2588,7 +2588,7 @@ test("`#193 compose-draft-loss`: Undo puts back a send's wait to go again on its
   await sendChannel(offline, "written in a tunnel");
   await outgoingDismiss(outgoingRows(offline)[0]).click();
   await offline.el("undo-send-dismiss").click();
-  assert.match(outgoingRows(offline)[0].text(), /Sending… Will retry when online\./);
+  assert.match(outgoingRows(offline)[0].text(), /Offline\. Retrying in 3 s\./);
   offline.replyResponse = sentOk;
   await offline.setOnline(true);
   await settleSend(offline);
@@ -5173,7 +5173,7 @@ test("`#277 reply-in-column`: a reply sent from a column that the page sends by 
   await page.el("reply-text").setValue("when the wifi is back");
   await page.el("reply-send").click();
   await page.settle();
-  assert.match(page.el("status").textContent, /^Your reply is not sent yet: this device is offline\./,
+  assert.match(page.el("status").textContent, /^Your reply is not sent yet: the connection failed\./,
     "a reply held while offline was not said to be waiting");
   page.replyResponse = sentOk;
   assert.notEqual(page.el("jump-newest-label").textContent, "Reply not sent", "a reply that goes by itself was called not sent");

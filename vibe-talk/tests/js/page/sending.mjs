@@ -957,6 +957,82 @@ test("`#448 send-dedupe`: Retry of a send the server has no record of carries th
   assert.notEqual(posted(page)[2].idempotency_key, posted(page)[0].idempotency_key);
 });
 
+test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send whose confirmation is lost asks again on its own and never re-posts", async () => {
+  const page = await unkeyedChannel();
+  const part = message({ id: "9448000000000000011", content: "accepted, then silence" });
+  // Phase one answers accepted; the confirmation asks cannot reach the server twice, then it answers.
+  page.replyResponse = async () => json(202, { state: "accepted", server_ms: 3 });
+  const answers = [
+    async () => { throw new TypeError("Failed to fetch"); },
+    async () => { throw new TypeError("Failed to fetch"); },
+    async () => json(200, { posted: part, parts: [part] }),
+  ];
+  page.outcomeResponse = () => answers.shift()();
+  const asks = () => page.outcomeAsks.filter((ask) => ask.path.endsWith(`wait=${OUTGOING_OUTCOME_WAIT_S}`)).length;
+  await sendChannel(page, "accepted, then silence");
+  assert.equal(page.repliesPosted.length, 1, "the accepted send was posted again");
+  assert.equal(asks(), 1, "the page did not ask what became of the accepted send");
+  const row = outgoingRows(page)[0];
+  assert.equal(row.getAttribute("data-send-state"), "retrying", "an accepted send with no confirmation stopped for a tap");
+  assert.match(row.text(), /Offline\. Confirming in 3 s\./, "the row did not say it asks again on its own");
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  assert.equal(asks(), 2, "the confirmation was not asked again on its wait");
+  assert.equal(page.repliesPosted.length, 1, "asking again posted the send again");
+  page.expireTimers(retryWait(1));
+  await settleSend(page);
+  assert.equal(asks(), 3, "the second confirmation wait did not ask");
+  assert.equal(page.repliesPosted.length, 1, "the settled send was posted again");
+  assert.equal(outgoingRows(page).length, 0, "the settled send was left as a row");
+  assert.deepEqual(shownIds(page), [part.id], "the part the server posted is not drawn");
+});
+
+test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send the server then says failed goes again once under its key", async () => {
+  const page = await unkeyedChannel();
+  let replies = 0;
+  page.replyResponse = async (path, options) => {
+    replies += 1;
+    return replies === 1 ? json(202, { state: "accepted", server_ms: 3 }) : sentOk(path, options);
+  };
+  const answers = [
+    async () => { throw new TypeError("Failed to fetch"); },
+    async () => json(200, { state: "failed", detail: "the chat service refused it" }),
+  ];
+  page.outcomeResponse = () => answers.shift()();
+  await sendChannel(page, "accepted, then refused upstream");
+  assert.equal(page.repliesPosted.length, 1);
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  // The failed answer is a positive not-posted: the send goes again on its own, once, same key.
+  assert.equal(page.repliesPosted.length, 1, "the failed answer re-posted at once instead of on its wait");
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 2, "the send the server said failed never went again");
+  assert.deepEqual(posted(page)[1], posted(page)[0], "the re-post was not the same request under the same key");
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send the server has no record of stops asking and waits for the reader", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = async () => json(202, { state: "accepted", server_ms: 3 });
+  const answers = [
+    async () => { throw new TypeError("Failed to fetch"); },
+    async () => json(404, { error: "post_unknown", detail: "no record of that post" }),
+  ];
+  page.outcomeResponse = () => answers.shift()();
+  const asks = () => page.outcomeAsks.filter((ask) => ask.path.endsWith(`wait=${OUTGOING_OUTCOME_WAIT_S}`)).length;
+  await sendChannel(page, "accepted, then forgotten");
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  const row = outgoingRows(page)[0];
+  assert.match(row.text(), /May have posted\. Check the thread, then Retry or Dismiss\./,
+    "a send the server cannot vouch for was left asking or re-posting on its own");
+  page.expireTimers(120000);
+  await settleSend(page);
+  assert.equal(asks(), 2, "the page kept asking after the server said it has no record");
+  assert.equal(page.repliesPosted.length, 1, "the forgotten send went again on its own");
+});
+
 test("`#448 send-dedupe`: where a send goes is frozen by its first attempt, so a retry after its reply was moved into a thread asks for the same post", async () => {
   // A page that draws a reply into the thread it starts before the server's copy arrives (the
   // reply-promotes-thread work) may rewrite the entry from "reply to X" to "thread X". The key names

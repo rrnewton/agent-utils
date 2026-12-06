@@ -2013,12 +2013,13 @@ test("`#2730 offline-send`: a retry that comes due while the browser says offlin
   page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
   await sendChannel(page, "sent as the signal dropped");
   // `#2730` full fix: a real network failure is held as offline from the first attempt.
-  assert.match(outgoingRows(page)[0].text(), /Sending… Will retry when online\./);
+  // `#2869`: the hold fires on its own timer, so its words count to that firing.
+  assert.match(outgoingRows(page)[0].text(), /Offline\. Retrying in 3 s\./);
   await page.setOnline(false);
   page.expireTimers(RETRY_FIRST_MS);
   await settleSend(page);
   assert.equal(page.repliesPosted.length, 2, "the browser's word held a retry that was due");
-  assert.match(outgoingRows(page)[0].text(), /Sending… Will retry when online\./);
+  assert.match(outgoingRows(page)[0].text(), /Offline\. Retrying in 6 s\./);
   page.replyResponse = sentOk;
   await page.setOnline(true);
   await settleSend(page);
@@ -2060,7 +2061,7 @@ test("`#2730 vibe-talk-navigator-online-not-trusted`: a real failure shows Offli
   page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
   await sendChannel(page, "into a real tunnel");
   assert.equal(page.repliesPosted.length, 1, "the send was not attempted before it was held");
-  assert.match(outgoingRows(page)[0].text(), /Will retry when online\./,
+  assert.match(outgoingRows(page)[0].text(), /Offline\. Retrying in 3 s\./,
     "a real network failure did not show the offline hold");
   page.replyResponse = sentOk;
   page.expireTimers(RETRY_FIRST_MS);
@@ -2075,7 +2076,7 @@ test("`#2730 vibe-talk-navigator-online-not-trusted`: a successful read marks th
   const page = await keyedChannel();
   page.replyResponse = async () => { throw new TypeError("Failed to fetch"); };
   await sendChannel(page, "held by a real failure");
-  assert.match(outgoingRows(page)[0].text(), /Will retry when online\./);
+  assert.match(outgoingRows(page)[0].text(), /Offline\. Retrying in 3 s\./);
   page.replyResponse = sentOk;
   await reReadChannel(page);
   await settleSend(page);

@@ -969,6 +969,65 @@ test("`#2730 offline-send`: a send held for the connection is tried again on its
   assert.deepStrictEqual(calls.filter((body) => body.text === "B").length, 1);
 });
 
+test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send with no confirmation holds to ask again, and asking never re-posts", async () => {
+  const { createOutboxDispatch, createOutboxStore } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const timers = [];
+  let reachable = true;
+  let outcomeAsks = 0;
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: (fn) => { const timer = { fn }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); } },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (path, options) => {
+      calls.push({ path, body: options.body });
+      if (path.includes("/reply/outcome")) {
+        outcomeAsks += 1;
+        if (outcomeAsks === 1) {
+          reachable = false;
+          throw Object.assign(new TypeError("Failed to fetch"), { network: true });
+        }
+        reachable = true;
+        return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
+      }
+      reachable = true;
+      return { state: "accepted", server_ms: 3 };
+    },
+    token: () => "tok", identity: () => "me", online: () => reachable,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => false, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "accepted, then silence", marksRead: null });
+  const entry = [...store.values()].find((held) => held.text === "accepted, then silence");
+  assert.equal(entry.state, "unconfirmed", "the accepted send did not wait for its confirmation");
+  const hold = dispatch.retryOf(entry.id);
+  assert.ok(hold, "the accepted send was left with no wait to ask again");
+  assert.equal(hold.confirmOnly, true, "the wait would re-post instead of asking");
+  assert.equal(hold.offline, true, "the wait did not follow the ask that never reached the server");
+  assert.equal(calls.filter((call) => !call.path.includes("/reply/outcome")).length, 1, "the send was posted twice");
+  for (const timer of timers.splice(0)) timer.fn();
+  for (let turn = 0; turn < 50 && entry.state !== "sent"; turn += 1) await new Promise((done) => setImmediate(done));
+  assert.equal(entry.state, "sent", "asking again did not settle the accepted send");
+  assert.equal(outcomeAsks, 2, "the confirmation was not asked exactly once more");
+  assert.equal(calls.filter((call) => !call.path.includes("/reply/outcome")).length, 1, "asking again posted the send again");
+});
+
 test("`#624 voice-page-modularity`: the outbox composition makes the store, the dismissed sends and the Undo together, and the connection coming back resumes retries", () => {
   const { createOutboxComposition } = OUTBOX;
   const log = [];

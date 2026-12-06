@@ -101,3 +101,17 @@ test("`#624 voice-page-modularity`: what an unsent row says, from the module alo
   assert.match(outgoingStatusWords(entry, null, undefined, undefined, false, 0, true, () => false, ""), /Not sent/);
   assert.match(waitingBehindWords(entry, undefined, false, 0, true, "hello"), /goes first/);
 });
+
+test("`#2869 vibe-talk-sends-not-stuck-offline`: an offline hold and a confirmation hold say when they next fire", () => {
+  const { outgoingStatusWords, waitingBehindWords } = NOTICES;
+  const entry = { id: "a", channel: "c", state: "unconfirmed", text: "hello", parts: [], observedParts: [], detail: "the connection failed" };
+  const words = (retry) => outgoingStatusWords(entry, null, retry, undefined, false, 1000, true, true, "");
+  // The hold fires on its own timer, so its words count to that firing, never to an online event.
+  assert.equal(words({ at: 4000, offline: true, unsent: false }), "Offline. Retrying in 3 s.");
+  assert.equal(words({ at: 4000, offline: true, unsent: true }), "Offline. Will send in 3 s.");
+  assert.equal(words({ at: 4000, offline: false, unsent: false, confirmOnly: true }), "Confirming… Asking again in 3 s.");
+  assert.equal(words({ at: 4000, offline: true, unsent: false, confirmOnly: true }), "Offline. Confirming in 3 s.");
+  const behind = (retry) => waitingBehindWords(entry, retry, false, 1000, true, "hello");
+  assert.equal(behind({ at: 4000, offline: true, unsent: false }), "“hello” goes first, and goes again in 3 s.");
+  assert.equal(behind({ at: 4000, offline: false, unsent: false, confirmOnly: true }), "“hello” goes first, and asks again in 3 s.");
+});
