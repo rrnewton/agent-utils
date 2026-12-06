@@ -29,16 +29,26 @@ export const KEY_WORDS: Readonly<Record<string, string>> = {
 };
 
 /**
+ * The names the hover hint gives punctuation keys (`#2107` design review, R8): in a hint standing
+ * alone, ", or Ctrl+," reads as punctuation, not as a key. The list of keys keeps the glyphs,
+ * where each row's meaning beside them says what they are.
+ */
+export const HINT_KEY_WORDS: Readonly<Record<string, string>> = {
+  ...KEY_WORDS, ",": "Comma", "/": "Slash", ".": "Period", ";": "Semicolon", ":": "Colon",
+  "^": "Caret", "\\": "Backslash",
+};
+
+/**
  * One chord, in the words on the keyboard of the reader: "Ctrl+S" or "Cmd+S", "Option+↓", "Shift+E", "j".
  * `mod` is the name of the reader's Ctrl or Cmd key; a keyboard that says Cmd says Option for Alt.
  */
-export function chordWords(chord: KeyChord, mod: string): string {
+export function chordWords(chord: KeyChord, mod: string, words: Readonly<Record<string, string>> = KEY_WORDS): string {
   const parts: string[] = [];
   if (chord.mod) parts.push(mod);
   if (chord.alt) parts.push(appleKeyboard(mod) ? "Option" : "Alt");
   if (chord.shift) parts.push("Shift");
   const letter = /^[a-z]$/.test(chord.key);
-  parts.push(KEY_WORDS[chord.key] || (letter && (chord.shift || chord.mod) ? chord.key.toUpperCase() : chord.key));
+  parts.push(words[chord.key] || (letter && (chord.shift || chord.mod) ? chord.key.toUpperCase() : chord.key));
   return parts.join("+");
 }
 
@@ -123,9 +133,10 @@ export interface KeyHints {
 export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
   const live = (chord: KeyChord): boolean => deps.singleKeysOn() || !typesCharacter(chord);
 
-  function bindingWords(binding: SaidBinding, onlyLive = false): string {
+  function bindingWords(binding: SaidBinding, onlyLive = false, hint = false): string {
     const mod = deps.modKeyName();
-    const words = binding.chords.filter((chord) => !onlyLive || live(chord)).map((chord) => chordWords(chord, mod));
+    const words = binding.chords.filter((chord) => !onlyLive || live(chord))
+      .map((chord) => chordWords(chord, mod, hint ? HINT_KEY_WORDS : KEY_WORDS));
     return words.length === 2 ? words.join(" or ") : words.join(", ");
   }
 
@@ -143,7 +154,7 @@ export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
 
   /** The live words of every binding `pick` takes, said in the reader's modifier words and joined ", ". */
   function wordsOf(pick: (binding: SaidBinding) => boolean): string {
-    return deps.keymap().filter(pick).map((binding) => bindingWords(binding, true)).filter((words) => words !== "").join(", ");
+    return deps.keymap().filter(pick).map((binding) => bindingWords(binding, true, true)).filter((words) => words !== "").join(", ");
   }
 
   function controlWords(id: string): string {

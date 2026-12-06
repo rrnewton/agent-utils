@@ -613,7 +613,7 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
     assert.deepStrictEqual([hints.controlWords("search-toggle"), hints.controlWords("thread-select"), hints.controlWords("view-switch"),
       hints.rowWords("done"), hints.viewWords("flat"), hints.viewWords("docs"), hints.viewWords("discord"),
       hints.sendWords("channel-send"), hints.sendWords("channel-newline"), hints.sendWords("search-toggle")],
-    ["/ or Ctrl+/", "Ctrl+2", "Ctrl+5 or Ctrl+9", "e", "Ctrl+2", "Ctrl+5 or Ctrl+9", "", "Enter", "Shift+Enter", null],
+    ["Slash or Ctrl+Slash", "Ctrl+2", "Ctrl+5 or Ctrl+9", "e", "Ctrl+2", "Ctrl+5 or Ctrl+9", "", "Enter", "Shift+Enter", null],
     "a hover word is not the registry's live chord in the reader's modifier words");
     const list = nodes["keyboard-keys"].children;
     assert.deepStrictEqual(list.map((one) => one.tag), ["h3", "ul", "h3", "ul", "h3", "ul", "p"], "the groups, or the note under the views, are not where they were");
@@ -629,7 +629,7 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
     [false, undefined, undefined, "Control+Enter Meta+Enter", "Enter"], "a key the switch turned off was still said on its button");
     assert.deepStrictEqual([hints.controlWords("search-toggle"), hints.controlWords("open-settings"), hints.rowWords("done"),
       hints.sendWords("channel-send"), hints.sendWords("channel-newline")],
-    ["Ctrl+/", "", "", "Ctrl+Enter", "Enter"], "a hover word kept a chord the switch turned off, or lost the Send chord");
+    ["Ctrl+Slash", "", "", "Ctrl+Enter", "Enter"], "a hover word kept a chord the switch turned off, or lost the Send chord");
     assert.match(nodes["keyboard-keys"].children[0].textContent, /^Single-key shortcuts are off in Settings: .* the Ctrl and Alt chords act\.$/);
     assert.equal(hints.bindingWords(keymap[0]), "/ or Ctrl+/", "the full list leaves out keys the switch turned off");
     const hintsCmd = createKeyHints({
@@ -646,9 +646,9 @@ test("`#624 voice-page-modularity`: the keys are said from the keymap in the rea
 
 test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's registry words on a fine rest and on focus, and never on a coarse pointer", () => {
   const { mountKeyTooltip } = VIEW_SHELL;
-  const node = (tag, { id = "", className = "", attrs = {}, text = "", dataset = {}, rect = { left: 100, top: 100, right: 148, bottom: 148, width: 48, height: 48 } } = {}) => {
+  const node = (tag, { id = "", className = "", attrs = {}, text = "", dataset = {}, rect = { left: 100, top: 100, right: 148, bottom: 148, width: 48, height: 48 }, ...extra } = {}) => {
     const el = {
-      tagName: tag.toUpperCase(), id, className, dataset, textContent: text, attributes: { ...attrs },
+      tagName: tag.toUpperCase(), id, className, dataset, textContent: text, attributes: { ...attrs }, ...extra,
       children: [], parentNode: null, style: {}, offsetWidth: 120, offsetHeight: 40, hidden: true, removed: false,
       setAttribute(name, value) { this.attributes[name] = value; },
       getAttribute(name) { return name in this.attributes ? this.attributes[name] : null; },
@@ -680,7 +680,7 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's re
   globalThis.window = target;
   try {
     const tooltip = mountKeyTooltip({
-      controlWords: (id) => ({ "search-toggle": "/ or Cmd+/" })[id] || "",
+      controlWords: (id) => ({ "search-toggle": "Slash or Cmd+Slash", "discuss-open": "Cmd+8", "thread-select": "Cmd+1, Cmd+2, Cmd+3, Cmd+4" })[id] || "",
       rowWords: (className) => ({ "done-button": "e or Cmd+E", "unpack-pack": "^" })[className] || "",
       viewWords: (choice) => ({ flat: "Cmd+2", docs: "Cmd+5 or Cmd+9" })[choice] || "",
       sendWords: (id) => (id === "channel-send" ? "Enter" : null),
@@ -702,7 +702,7 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's re
     assert.equal(timers.length, 1, "a fine rest armed no hint");
     showTimers();
     assert.equal(tip.hidden, false, "a fine rest showed no hint");
-    assert.deepStrictEqual(shownWords(), ["Search messages", "/ or Cmd+/"], "the hint is not the button's words over its registry keys");
+    assert.deepStrictEqual(shownWords(), ["Search messages", "Slash or Cmd+Slash"], "the hint is not the button's words over its registry keys");
     assert.equal(search.getAttribute("title"), null, "the native title stands beside the hint");
     assert.deepStrictEqual([tip.style.left, tip.style.top], ["100px", "156px"], "the hint is not under its button on whole pixels");
     fire("pointerout", { target: glass, relatedTarget: search });
@@ -732,6 +732,17 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's re
     send.setAttribute("title", "Renamed while shown");
     fire("pointerout", { target: send, relatedTarget: null });
     assert.equal(send.getAttribute("title"), "Renamed while shown", "a title written while the hint stood was overwritten on hide");
+    const picker = node("select", { id: "thread-select", attrs: { "aria-label": "view", title: "Which view of the channel to read: Main, All, the thread list, two columns, or one thread." },
+      value: "main", selectedOptions: [{ textContent: "Main" }] });
+    fire("pointerover", { target: picker, pointerType: "mouse" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["View: Main", "Cmd+1, Cmd+2, Cmd+3, Cmd+4"], "a select's hint does not name what it chooses");
+    fire("pointerout", { target: picker, relatedTarget: null });
+    const discuss = node("button", { id: "discuss-open", attrs: { "aria-disabled": "true", title: "Discuss is unavailable: no summarizer is configured" } });
+    fire("pointerover", { target: discuss, pointerType: "mouse" });
+    showTimers();
+    assert.deepStrictEqual(shownWords(), ["Discuss is unavailable: no summarizer is configured"], "a disabled button's hint promises its shortcut");
+    fire("pointerout", { target: discuss, relatedTarget: null });
     const low = node("button", { id: "search-toggle", rect: { left: 100, top: 740, right: 148, bottom: 788, width: 48, height: 48 } });
     fire("pointerover", { target: low, pointerType: "mouse" });
     showTimers();

@@ -190,6 +190,9 @@ class FakeApi:
             # Shift+E's read reaches it, as a sent reply's does (`#300 reply-marks-read`).
             "channel_discovery_supported": False, "upstream_read_mark_supported": True,
             "speech_prep_enabled": False,
+            # `#2107`: Discuss stands available so its panel and dock toggle can be captured;
+            # opening asks nothing of a model, and the record read answers 404 (no summary yet).
+            "discuss_available": True,
         }
 
     def timeline(self, channel: Json, query: dict[str, list[str]]) -> Json:
@@ -1738,8 +1741,9 @@ def hover_hints(walk: Walk, words: str) -> None:
         walk.settled()
         walk.shot(f"hover-hint-{where}-{words.lower()}")
 
-    hint("#search-toggle", f"/ or {words}+/", "search")
-    hint("#open-settings", f", or {words}+,", "settings")
+    hint("#search-toggle", f"Slash or {words}+Slash", "search")
+    hint("#open-settings", f"Comma or {words}+Comma", "settings")
+    hint("#discuss-open", f"{words}+8", "discuss-open")
     hint("#thread-select", f"{words}+1, {words}+2, {words}+3, {words}+4", "view-picker")
     # The picker's All row says its own chord alone.
     walk.page.click("#thread-select")
@@ -1754,43 +1758,80 @@ def hover_hints(walk: Walk, words: str) -> None:
     walk.page.evaluate("() => document.getElementById('search-toggle').blur()")
     walk.page.wait_for_function(
         "() => { const tip = document.querySelector('.key-tooltip'); return tip && tip.hidden; }", timeout=5000)
-    # The same hint in the dark scheme, for the stills.
+    # The same hints in the dark scheme, for the stills.
     walk.cdp.send("Emulation.setEmulatedMedia",
                   {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
     walk.page.reload(wait_until="load")
     walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
-    hint("#search-toggle", f"/ or {words}+/", "search-dark")
+    hint("#search-toggle", f"Slash or {words}+Slash", "search-dark")
+    hint("#open-settings", f"Comma or {words}+Comma", "settings-dark")
+    hint("#thread-select", f"{words}+1, {words}+2, {words}+3, {words}+4", "view-picker-dark")
+    walk.page.click("#thread-select")
+    walk.page.wait_for_selector(".thread-picker-fixed[data-value='flat']", state="visible", timeout=5000)
+    hint(".thread-picker-fixed[data-value='flat']", f"{words}+2", "picker-all-dark")
+    walk.page.click(".thread-picker-fixed[data-value='main']")
+    walk.page.wait_for_function("() => document.getElementById('thread-select').value === 'main'", timeout=5000)
+    hint("#discuss-open", f"{words}+8", "discuss-open-dark")
     walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
     walk.page.reload(wait_until="load")
     walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
-    # Discuss stands aria-disabled in this scene (its fake server has no summarizer, and the
-    # button's title says so): its hint still shows, over the disabled button. The panel-open
-    # state is the discuss scenes' to capture; the dock toggle's words are asserted in the
-    # page and unit suites.
-    hint("#discuss-open", f"{words}+8", "discuss-disabled")
-    # A phone's coarse pointer never raises it: a touch tap opens the search, and no hint stands.
+    # Discuss open: the panel up, and its dock toggle saying its chord over it.
+    walk.page.click("#discuss-open")
+    walk.page.wait_for_selector("#discuss-panel", state="visible", timeout=10000)
+    walk.settled()
+    hint("#discuss-dock-toggle", f"{words}+D", "discuss-dock")
+    walk.page.click("#discuss-close")
+    walk.page.wait_for_selector("#discuss-panel", state="hidden", timeout=10000)
+    # A phone's coarse pointer never raises it: at rest, with the keyboard up, and a tap's search.
     walk.cdp.send("Emulation.setDeviceMetricsOverride",
                   {"width": 393, "height": 852, "deviceScaleFactor": 2, "mobile": True})
     walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
     walk.page.wait_for_function("() => !window.matchMedia('(pointer: fine)').matches", timeout=5000)
-    centre = walk.page.evaluate(
-        "() => { const r = document.getElementById('search-toggle').getBoundingClientRect();"
-        " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }")
-    walk.cdp.send("Input.dispatchTouchEvent",
-                  {"type": "touchStart", "touchPoints": [{"x": centre["x"], "y": centre["y"], "id": 1}]})
-    walk.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    walk.settled()
+    walk.shot(f"hover-hint-phone-rest-{words.lower()}")
+
+    def tap(selector: str) -> None:
+        centre = walk.page.evaluate(
+            f"() => {{ const r = document.querySelector({selector!r}).getBoundingClientRect();"
+            " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }")
+        walk.cdp.send("Input.dispatchTouchEvent",
+                      {"type": "touchStart", "touchPoints": [{"x": centre["x"], "y": centre["y"], "id": 1}]})
+        walk.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+    def keyboard_open(name: str) -> None:
+        tap("#channel-compose-text")
+        walk.page.wait_for_function(
+            "() => document.activeElement === document.getElementById('channel-compose-text')", timeout=5000)
+        walk.cdp.send("Emulation.setDeviceMetricsOverride",
+                      {"width": 393, "height": 516, "deviceScaleFactor": 2, "mobile": True})
+        walk.page.wait_for_function(
+            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 516",
+            timeout=5000)
+        walk.page.evaluate("() => document.activeElement.scrollIntoView({block: 'nearest'})")
+        walk.settled()
+        walk.shot(name)
+        walk.cdp.send("Emulation.setDeviceMetricsOverride",
+                      {"width": 393, "height": 852, "deviceScaleFactor": 2, "mobile": True})
+        walk.page.wait_for_function(
+            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 852",
+            timeout=5000)
+
+    keyboard_open(f"hover-hint-phone-keyboard-{words.lower()}")
+    tap("#search-toggle")
     walk.page.wait_for_function("() => !document.getElementById('search-field').hidden", timeout=5000)
     walk.settled()
     coarse = walk.page.evaluate(
         "() => { const tip = document.querySelector('.key-tooltip'); return tip ? tip.hidden : true; }")
     check(coarse is True, "a coarse pointer raised the shortcut hint on a phone")
     walk.shot(f"hover-hint-phone-{words.lower()}")
-    # The phone in the dark scheme: still no hint.
+    # The phone in the dark scheme: at rest and with the keyboard up, still no hint.
     walk.cdp.send("Emulation.setEmulatedMedia",
                   {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
     walk.page.reload(wait_until="load")
     walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    walk.settled()
     walk.shot(f"hover-hint-phone-dark-{words.lower()}")
+    keyboard_open(f"hover-hint-phone-dark-keyboard-{words.lower()}")
     walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
     walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
     walk.cdp.send("Emulation.clearDeviceMetricsOverride", {})

@@ -34,6 +34,13 @@ export interface TooltipCandidate extends TooltipNode {
   readonly dataset?: { readonly value?: string; readonly view?: string };
   readonly textContent?: string | null;
   readonly isConnected?: boolean;
+  /** A button's disabled state, either spelling: the attribute the bar uses, or the property. */
+  readonly disabled?: boolean;
+  /** A select's chosen value and options, for naming what it currently chooses. */
+  readonly value?: string;
+  readonly selectedOptions?: readonly { readonly textContent?: string | null }[];
+  readonly options?: readonly { readonly value?: string; readonly textContent?: string | null }[];
+  readonly children?: readonly TooltipNode[];
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;
@@ -199,6 +206,25 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
     tip.style.top = `${y}px`;
   }
 
+  /** Whether `candidate` stands disabled: its shortcut cannot run, so its hint promises none. */
+  function isDisabled(candidate: TooltipCandidate): boolean {
+    return candidate.disabled === true || candidate.getAttribute("aria-disabled") === "true";
+  }
+
+  /** The words for `candidate`'s label line: a select names what it chooses, any other button its title, name or text. */
+  function labelFor(candidate: TooltipCandidate, title: string | null): string {
+    const aria = candidate.getAttribute("aria-label");
+    if (String(candidate.tagName || "").toUpperCase() === "SELECT") {
+      const chosen = candidate.selectedOptions?.[0]?.textContent
+        ?? candidate.options?.find((option) => option.value === candidate.value)?.textContent
+        ?? (candidate.children || []).find((kid) => String(kid.tagName || "").toUpperCase() === "OPTION"
+          && (kid as { value?: string }).value === candidate.value)?.textContent;
+      const text = String(chosen || "").replace(/\s+/g, " ").trim();
+      if (text !== "") return aria ? `${aria.charAt(0).toUpperCase()}${aria.slice(1)}: ${text}` : text;
+    }
+    return (title || aria || String(candidate.textContent || "").replace(/\s+/g, " ").trim()).trim();
+  }
+
   function show(candidate: TooltipCandidate, words: string): void {
     hide();
     const title = candidate.getAttribute("title");
@@ -206,7 +232,7 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
       stashedTitles.set(candidate, title);
       candidate.removeAttribute("title");
     }
-    const label = (title || candidate.getAttribute("aria-label") || String(candidate.textContent || "").replace(/\s+/g, " ").trim()).trim();
+    const label = labelFor(candidate, title);
     const kids: unknown[] = [];
     if (label !== "" && label !== words) {
       const said = document.createElement("span") as unknown as { className: string; textContent: string };
@@ -214,9 +240,11 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
       said.textContent = label;
       kids.push(said);
     }
-    const keys = document.createElement("kbd");
-    keys.textContent = words;
-    kids.push(keys);
+    if (words !== "") {
+      const keys = document.createElement("kbd");
+      keys.textContent = words;
+      kids.push(keys);
+    }
     tip.replaceChildren(...kids);
     tip.hidden = false;
     if (inTopLayer && !popoverShown) {
@@ -232,10 +260,11 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
     const timer = setTimer(() => {
       pending = null;
       // The words are read again as the hint shows, from the registry as it stands then; a
-      // button drawn away meanwhile (a row redrawn under the pointer) shows nothing.
+      // button drawn away meanwhile (a row redrawn under the pointer) shows nothing. A button
+      // disabled meanwhile keeps its label line (its reason) and loses the shortcut line.
       if (candidate.isConnected === false) return;
-      const now = wordsFor(candidate);
-      if (now !== "") show(candidate, now);
+      const now = isDisabled(candidate) ? "" : wordsFor(candidate);
+      if (now !== "" || labelFor(candidate, candidate.getAttribute("title")) !== "") show(candidate, now);
     }, TOOLTIP_DELAY_MS);
     pending = { candidate, words, timer };
   }
@@ -244,8 +273,12 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
   function rest(candidate: TooltipCandidate | null): void {
     if (candidate === null || !deps.finePointer()) return;
     if (candidate === shown || candidate === pending?.candidate) return;
-    const words = wordsFor(candidate);
-    if (words === "") {
+    const words = isDisabled(candidate) ? "" : wordsFor(candidate);
+    if (words === "" && labelFor(candidate, candidate.getAttribute("title")) === "") {
+      hide();
+      return;
+    }
+    if (words === "" && wordsFor(candidate) === "") {
       hide();
       return;
     }

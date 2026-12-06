@@ -112,10 +112,10 @@ test("`#624 voice-page-modularity`: the composition builds the panes and owners 
   assert.equal(kb.keyHints.sendWords("channel-send"), "Enter", "Send's words do not follow Enter to send");
   // `#2107`: every registered binding that has a button says its hint, pack triangle and Cmd+5/9 included.
   const controlWords = new Map([
-    ["search-toggle", "/ or Ctrl+/"], ["open-settings", ", or Ctrl+,"], ["close-settings", "Esc"], ["close-help", "Esc"],
+    ["search-toggle", "Slash or Ctrl+Slash"], ["open-settings", "Comma or Ctrl+Comma"], ["close-settings", "Esc"], ["close-help", "Esc"],
     ["thread-back", "Esc, ←"], ["side-close", "Esc"], ["help-link-keyboard", "? or Ctrl+?"], ["doc-outline-open", "g or Ctrl+G"],
     ["read-next", "→"], ["view-switch", "Ctrl+0, Ctrl+5 or Ctrl+9"], ["thread-select", "Ctrl+1, Ctrl+2, Ctrl+3, Ctrl+4"],
-    ["column-toggle", "Ctrl+4, Ctrl+\\"], ["discuss-open", "Ctrl+8"], ["quick-reply-dock", "Ctrl+D"],
+    ["column-toggle", "Ctrl+4, Ctrl+Backslash"], ["discuss-open", "Ctrl+8"], ["quick-reply-dock", "Ctrl+D"],
     ["discuss-dock-toggle", "Ctrl+D"], ["discord-channel", "Alt+↓ or Alt+↑, Ctrl+K"], ["jump-bookmark", "b"],
     ["undo-dismiss", "z, Ctrl+Z"], ["undo-send-dismiss", "z, Ctrl+Z"], ["undo-bookmark", "z, Ctrl+Z"],
     ["selection-chip", "q"], ["read-steer-grip", "←, →, ↑, ↓, Shift+←, Shift+→, Shift+↑, Shift+↓, Home"],
@@ -130,9 +130,9 @@ test("`#624 voice-page-modularity`: the composition builds the panes and owners 
   const rowWords = new Map([
     ["fold", "Enter or o"], ["side-card", "Enter or o"], ["thread-badge", "→"], ["side-card-open", "→"],
     ["thread-card-open", "→"], ["done-button", "e or Ctrl+E"], ["row-bookmark-button", "Shift+B"],
-    ["reply-button", "r"], ["row-pin-button", "p"], ["row-more-button", "."], ["thread-strip", "t"],
+    ["reply-button", "r"], ["row-pin-button", "p"], ["row-more-button", "Period"], ["thread-strip", "t"],
     ["row-copy-button", "Ctrl+C, c, y"], ["row-copy-link-button", "l"],
-    ["row-copy-deep-link-button", "Ctrl+L or Ctrl+Shift+L"], ["row-open-link-button", "Ctrl+O"], ["unpack-pack", "^"],
+    ["row-copy-deep-link-button", "Ctrl+L or Ctrl+Shift+L"], ["row-open-link-button", "Ctrl+O"], ["unpack-pack", "Caret"],
   ]);
   for (const [className, words] of rowWords) {
     assert.equal(kb.keyHints.rowWords(className), words, `.${className} does not say its shortcut`);

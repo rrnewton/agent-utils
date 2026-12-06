@@ -4024,20 +4024,27 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
       assert.ok(!shown || shown.hidden, `${platform}: a hint stood over ${what}`);
       await leave(el);
     };
-    await shows(page.el("search-toggle"), `/ or ${mod}+/`, "the search glass");
-    await shows(page.el("open-settings"), `, or ${mod}+,`, "the gear");
+    await shows(page.el("search-toggle"), `Slash or ${mod}+Slash`, "the search glass");
+    await shows(page.el("open-settings"), `Comma or ${mod}+Comma`, "the gear");
     await shows(page.el("thread-select"), `${mod}+1, ${mod}+2, ${mod}+3, ${mod}+4`, "the view picker");
-    await shows(page.el("column-toggle"), `${mod}+4, ${mod}+\\`, "the columns toggle");
+    await shows(page.el("column-toggle"), `${mod}+4, ${mod}+Backslash`, "the columns toggle");
     await shows(page.el("discord-channel"), `${alt}+↓ or ${alt}+↑, ${mod}+K`, "the channel picker");
     await shows(page.el("todo-filter"), "h", "the read toggle");
-    await shows(page.el("discuss-open"), `${mod}+8`, "Discuss");
+    // Discuss stands disabled on this fixture's server (no summarizer): its hint gives the
+    // reason and promises no shortcut. The enabled chord is asserted in the browser scene.
+    const discussTip = await hover(page.el("discuss-open"));
+    assert.ok(discussTip && !discussTip.hidden, `${platform}: no hint over Discuss`);
+    assert.deepStrictEqual(discussTip.children.map((kid) => kid.textContent),
+      ["Discuss is unavailable: no summarizer is configured"],
+      `${platform}: hint over Discuss says ${JSON.stringify(discussTip.children.map((kid) => kid.textContent))}`);
+    await leave(page.el("discuss-open"));
     await shows(page.el("channel-send"), "Enter", "Send");
     await shows(page.el("channel-newline"), "Shift+Enter", "the new-line key");
     const row = findRow();
     assert.ok(row, `${platform}: fixture: no row carries a Done button`);
     await shows(doneButton(row), `e or ${mod}+E`, "a row's Done");
     await shows(replyButton(row), "r", "a row's Reply");
-    await shows(rowMoreButton(row), ".", "a row's ⋯");
+    await shows(rowMoreButton(row), "Period", "a row's ⋯");
     await rowMoreButton(row).click();
     await page.settle();
     await shows(row.querySelectorAll(".row-copy-button")[0], `${mod}+C, c, y`, "the menu's Copy");
@@ -4121,7 +4128,7 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     await page.settle();
     await showsNothing(page.el("todo-filter"), "the read toggle with single keys off");
     await shows(doneButton(findRow()), `${mod}+E`, "a row's Done with single keys off");
-    await shows(page.el("search-toggle"), `${mod}+/`, "the search glass with single keys off");
+    await shows(page.el("search-toggle"), `${mod}+Slash`, "the search glass with single keys off");
     // Keyboard focus raises the same hint; a coarse pointer never does.
     await page.documentEvent("focusin", { target: page.el("search-toggle") });
     await passTime(page, 200);
@@ -4161,8 +4168,8 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     await passTime(unpacked, 200);
     await unpacked.settle();
     const packTip = unpacked.documentElement.querySelectorAll(".key-tooltip")[0];
-    assert.ok(packTip && !packTip.hidden && packTip.children.some((kid) => kid.textContent === "^"),
-      `${platform}: hint over the pack triangle says ${JSON.stringify(packTip && packTip.children.map((kid) => kid.textContent))}, not "^"`);
+    assert.ok(packTip && !packTip.hidden && packTip.children.some((kid) => kid.textContent === "Caret"),
+      `${platform}: hint over the pack triangle says ${JSON.stringify(packTip && packTip.children.map((kid) => kid.textContent))}, not "Caret"`);
   }
 });
 

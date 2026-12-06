@@ -35,7 +35,7 @@ export { createPromptsTray } from "./promptstray.ts";
 export type { PromptsTray, PromptsTrayDependencies } from "./promptstray.ts";
 export { createKeyDispatch } from "./keydispatch.ts";
 export type { DispatchedKey, KeyBinding, KeyDispatch, KeyDispatchDependencies } from "./keydispatch.ts";
-export { KEY_WORDS, chordShortcuts, chordWords, createKeyHints, viewKeysNote } from "./keyhints.ts";
+export { HINT_KEY_WORDS, KEY_WORDS, chordShortcuts, chordWords, createKeyHints, viewKeysNote } from "./keyhints.ts";
 export type { KeyHints, KeyHintsDependencies, SaidBinding } from "./keyhints.ts";
 export { TOOLTIP_DELAY_MS, mountKeyTooltip } from "./keytooltip.ts";
 export type { KeyTooltip, KeyTooltipDependencies, TooltipCandidate } from "./keytooltip.ts";

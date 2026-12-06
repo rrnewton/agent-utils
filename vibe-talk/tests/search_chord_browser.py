@@ -339,9 +339,9 @@ def with_single_keys_off(walk: Walk) -> None:
     page.hover("#search-toggle")
     page.wait_for_function(
         "() => { const tip = document.querySelector('.key-tooltip');"
-        " return tip && !tip.hidden && tip.textContent.includes('Ctrl+/'); }", timeout=5000)
+        " return tip && !tip.hidden && tip.textContent.includes('Ctrl+Slash'); }", timeout=5000)
     hint = str(page.evaluate("() => document.querySelector('.key-tooltip').textContent"))
-    check("Search messages" in hint and "Ctrl+/" in hint and "/ or" not in hint,
+    check("Search messages" in hint and "Ctrl+Slash" in hint and "Slash or" not in hint,
           f"with single keys off the glass's hint says {hint!r}")
     chord(walk, "Control+/", "on the list with single keys off")
     page.click("#open-settings")
