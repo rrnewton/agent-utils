@@ -1999,7 +1999,11 @@ def main() -> int:
             page.wait_for_function("() => document.getElementById('view-switch').getAttribute('aria-pressed') === 'true'")
             with page.expect_response(lambda response: "/timeline" in response.url) as read:
                 page.click("#view-switch")
-            read.value.finished()
+            # The body, not finished(): finished() leaves a watcher task that raises
+            # "Target closed" when this page later closes, surfacing as an unretrieved
+            # traceback in the scene log (#2872). Reading the body waits for the same
+            # complete response and leaves nothing behind.
+            read.value.body()
             page.wait_for_selector(first_row, state="visible", timeout=10_000)
             page.wait_for_function("() => document.getElementById('channel-loading').hidden")
             switched = walk.settled()
