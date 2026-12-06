@@ -40,6 +40,8 @@ export interface OutgoingRetryHold {
   at: number;
   offline: boolean;
   unsent: boolean;
+  /** Held to ask again, never to post again (`#2869`). */
+  confirmOnly?: boolean;
 }
 
 export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: OutgoingStatusEntry | null, retry: OutgoingRetryHold | undefined, blockerRetry: OutgoingRetryHold | undefined, blockerRemoved: boolean, now: number, blockerEditable: boolean, canRetry: boolean, blockerSnippet: string, service = "The chat service"): string {
@@ -63,8 +65,17 @@ export function outgoingStatusWords(entry: OutgoingStatusEntry, blocker: Outgoin
   // `#195 send-resilience`. Waiting to go again on its own: say so, and when, so a row that is
   // about to fix itself does not read as a failure the reader has to act on.
   const waiting = retry;
+  if (waiting && waiting.confirmOnly) {
+    // `#2869`: the server accepted this send and only its confirmation is missing, so the row
+    // says it asks again, and when — never that it sends again.
+    const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
+    return waiting.offline ? `${prefix}Offline. Confirming in ${seconds} s.` : `${prefix}Confirming… Asking again in ${seconds} s.`;
+  }
   if (waiting && waiting.offline) {
-    return waiting.unsent ? `${prefix}Offline. Will send when online.` : `${prefix}Sending… Will retry when online.`;
+    // `#2869`: the hold fires on its own timer (and sooner on any server answer), so its words
+    // count to that firing rather than promising an online event that may never come.
+    const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
+    return waiting.unsent ? `${prefix}Offline. Will send in ${seconds} s.` : `${prefix}Offline. Retrying in ${seconds} s.`;
   }
   if (waiting) {
     // `#2614 vibe-talk-send-auto-retry`, liaison 1452. Lead with when it goes again and who
@@ -117,7 +128,14 @@ export function waitingBehindWords(ahead: OutgoingStatusEntry, retry: OutgoingRe
       : ahead.phase === "queued" ? `${which}, and is waiting its turn too.` : `${which}, and is still sending.`;
   }
   const waiting = retry;
-  if (waiting && waiting.offline) return `${which}, when this device is online.`;
+  if (waiting && waiting.confirmOnly) {
+    const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
+    return `${which}, and asks again in ${seconds} s.`;
+  }
+  if (waiting && waiting.offline) {
+    const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
+    return `${which}, and goes again in ${seconds} s.`;
+  }
   if (waiting) {
     const seconds = Math.max(1, Math.round((waiting.at - now) / 1000));
     return `${which}, and goes again in ${seconds} s.`;

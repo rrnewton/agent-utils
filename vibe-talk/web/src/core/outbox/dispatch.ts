@@ -7,7 +7,7 @@
 // the clock and timers, the credential, the rendering, and placing a reply's target; this
 // owner holds every attempt, wait, queued credential and automatic-retry hold.
 
-import { nextRetryAt, retriesItself as retryDecision } from "./retries.ts";
+import { OUTGOING_RETRY_FLOOR_MS, nextRetryAt, outgoingRetryWait, retriesItself as retryDecision } from "./retries.ts";
 import type { RetryProof } from "./retries.ts";
 import { createOutboxPump, createSendNumbers } from "./pump.ts";
 import { editableSend as editableDecision, waitingItsTurn as waitingDecision } from "./state.ts";
@@ -72,6 +72,10 @@ export interface DispatchEntry {
   showTimes: boolean;
   detail: string;
   retriesUsed?: number;
+  /** Confirmation asks armed for this send since its last post (`#2869`). */
+  confirmAsks?: number;
+  /** This page's own attempt was accepted by the server (`#2869`): its confirmation asks may settle it. */
+  confirmOwn?: boolean;
   /** When automatic retrying of this send began (`#2614`); cleared when it is sent or retried by hand. */
   retryingSince?: number;
   /** The outcome check could not say whether this send posted (`#2614`): it waits for a person. */
@@ -100,6 +104,8 @@ export interface OutgoingBody {
 export type DispatchFailure = Error & {
   network?: boolean;
   timedOut?: boolean;
+  /** The server accepted the post and its confirmation was then lost (`#2869`). */
+  accepted?: boolean;
   status?: number;
   code?: string;
   gatewayStatus?: number;
@@ -113,6 +119,8 @@ export interface OutgoingRetryHold {
   at: number;
   offline: boolean;
   unsent: boolean;
+  /** Held to ask what became of an accepted send, never to post it again (`#2869`). */
+  confirmOnly?: boolean;
   /** Held because the page is hidden (`#2614`): no timer runs until it is seen again. */
   hidden?: boolean;
   identity: unknown;
@@ -188,7 +196,7 @@ export interface OutboxDispatch {
   waitingItsTurn(entry: DispatchEntry): boolean;
   attempting(id: string): boolean;
   cancelRetry(id: string): void;
-  hold(entry: DispatchEntry, hold: { at: number; offline: boolean; unsent: boolean }): void;
+  hold(entry: DispatchEntry, hold: { at: number; offline: boolean; unsent: boolean; confirmOnly?: boolean }): void;
   drop(id: string): void;
   resumeRetries(): void;
   stop(): void;
@@ -615,11 +623,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         renderOutgoingEverywhere();
         const acceptedAt = now();
         askedOutcome = true;
-        const found = await askOutgoingOutcome(entry, job, body);
+        const ask = await askOutgoingOutcome(entry, job, body);
+        const found = ask.found;
         if (job.stopped) return null;
         if (!found) {
           const late = new Error("The send timed out before delivery was confirmed.") as DispatchFailure;
           late.timedOut = true;
+          // The server holds this post's claim and the ask merely could not learn its end
+          // (`#2869`): asking again posts nothing, so the attempt holds to ask, not to re-post.
+          // A no-record answer is not that: it proves nothing either way and stays the reader's.
+          if (!ask.unknown) late.accepted = true;
           throw late;
         }
         entry.upstreamMs = found.timing && Number.isFinite(Number(found.timing.upstream_ms))
@@ -645,7 +658,7 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // The owner saw a long message "fail", pressed Retry, and it arrived twice. So the server is
       // asked what became of it before anything is decided, posting nothing.
       const found = !askedOutcome && body.idempotency_key && answerLost(error as DispatchFailure)
-        ? await askOutgoingOutcome(entry, job, body) : null;
+        ? (await askOutgoingOutcome(entry, job, body)).found : null;
       if (job.stopped) return null;
       if (!found) throw error;
       return found;
@@ -673,6 +686,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     // ask found nothing, which leaves the entry, and what was said of it, as they were.
     let payloadFound: PostAnswer | null = null;
     let unchanged = false;
+    // The server accepted this post and its confirmation was lost, or a confirmation ask could not
+    // reach the server (`#2869`): hold to ask again, which posts nothing, instead of stopping.
+    let confirmAgain = false;
+    let confirmOffline = false;
     try {
       if (outgoingCannotGo(entry, job)) return;
       entry.phase = "posting";
@@ -719,15 +736,30 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // `#468 send-dedupe`. Only asking what became of an earlier attempt (`settleFromServer`):
       // nothing is posted, and with no record the entry is left as it was.
       if (entry.resolveOnly) {
-        const found = body.idempotency_key ? await askOutgoingOutcome(entry, job, body) : null;
+        const ask = body.idempotency_key ? await askOutgoingOutcome(entry, job, body) : { found: null, unknown: false };
+        const found = ask.found;
         if (job.stopped) return;
         if (!found) {
           Object.assign(entry, { state: "unconfirmed", detail: entry.resolveOnly.detail });
           unchanged = true;
+          // An ask that never reached the server proves nothing about the post (`#2869`): hold to
+          // ask again. A no-record answer still leaves the send to the reader, as before — and
+          // where this page's own accepted post is the one the server lost, it says so.
+          if (!ask.unknown && body.idempotency_key) {
+            confirmAgain = true;
+            confirmOffline = !deps.online();
+          } else if (entry.confirmOwn) {
+            entry.outcomeUnknown = true;
+            entry.retryingSince = undefined;
+          }
           return;
         }
         entry.resolveOnly = null;
         payloadFound = found;
+      } else {
+        // A fresh post of this page's: its confirmation asks start their count again (`#2869`).
+        entry.confirmAsks = 0;
+        entry.confirmOwn = false;
       }
       let payload = payloadFound;
       if (!payload) payload = await postOutgoing(entry, job, body, controller, (handle) => { timer = handle; });
@@ -743,9 +775,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           ? deps.readableCause(payload.detail, deps.serviceOf(entry.channel))
           : "The remaining delivery could not be confirmed.");
         // Only an attempt this page made retries on its own; an outcome found for an
-        // earlier attempt (`resolveOnly`) leaves the send to the reader. The server still
+        // earlier attempt (`resolveOnly`) leaves the send to the reader — unless the ask was
+        // this page's own confirmation chain for an attempt it made (`#2869`). The server still
         // holds the key and says the post was not sent: a positive not-posted answer (`#2614`).
-        transient = !payloadFound;
+        transient = !payloadFound || entry.confirmOwn === true;
         proof = "not-posted";
         return;
       }
@@ -882,6 +915,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         (failure.gatewayStatus || 0) >= 500 || failure.gatewayStatus === 408);
       retryAfterMs = failure.retryAfterMs || 0;
       networkFailure = Boolean(failure.network);
+      // Accepted, then unconfirmed (`#2869`): this page's attempt, so its confirmation asks may
+      // settle it, and the hold they take is to ask again, never to post again.
+      if (failure.accepted) {
+        confirmAgain = true;
+        confirmOffline = !deps.online();
+        entry.confirmOwn = true;
+      }
       if (transient) {
         // `#2614 vibe-talk-send-auto-retry`. Why a repeat cannot post twice: the provider
         // honours the key; the device was offline, so the request never reached the server;
@@ -903,7 +943,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.progress = null;
       entry.confirming = false;
       entry.resolveOnly = null;
-      if (transient && !job.stopped) {
+      if (confirmAgain && !job.stopped) {
+        planConfirmRetry(entry, startedAt, confirmOffline);
+        entry.retryingSince = entry.retryingSince || startedAt;
+        entry.outcomeUnknown = false;
+      } else if (transient && !job.stopped) {
         const armed = planOutgoingRetry(entry, startedAt, proof, retryAfterMs, networkFailure);
         if (armed) {
           entry.retryingSince = entry.retryingSince || startedAt;
@@ -958,10 +1002,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
 
   /**
    * Ask what became of `entry`'s post until it has an answer, for at most OUTGOING_OUTCOME_MS: the
-   * post's own answer (a 200's or a 207's body), or null where the server has no record of it, cannot
-   * be reached, or the attempt was stopped.
+   * post's own answer (a 200's or a 207's body), or no answer — with `unknown` saying the server
+   * answered that it has no record of the post, as against a server that could not be reached at
+   * all (`#2869`): the first proves nothing either way, the second only proves the ask failed.
    */
-  async function askOutgoingOutcome(entry: DispatchEntry, job: DispatchJob, body: OutgoingBody): Promise<PostAnswer | null> {
+  async function askOutgoingOutcome(entry: DispatchEntry, job: DispatchJob, body: OutgoingBody): Promise<{ found: PostAnswer | null; unknown: boolean }> {
     const until = now() + OUTGOING_OUTCOME_MS;
     entry.confirming = true;
     renderOutgoingEverywhere();
@@ -984,19 +1029,20 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           answer = await Promise.race([
             outgoingOutcome(entry, body, OUTGOING_OUTCOME_WAIT_S, controller && controller.signal), stop,
           ]);
-        } catch (_error) {
-          return null;
+        } catch (error) {
+          const failure = error as DispatchFailure;
+          return { found: null, unknown: failure.code === "post_unknown" || failure.status === 404 };
         } finally {
           if (timer !== null) deps.clock.clearTimeout(timer);
         }
-        if (job.stopped) return null;
+        if (job.stopped) return { found: null, unknown: false };
         if (answer && answer.state === "failed") {
-          return { error: "post_failed", detail: String(answer.detail || ""), timing: answer.timing || null, uncertain: true };
+          return { found: { error: "post_failed", detail: String(answer.detail || ""), timing: answer.timing || null, uncertain: true }, unknown: false };
         }
-        if (!answer || answer.state !== "posting") return answer;
+        if (!answer || answer.state !== "posting") return { found: answer, unknown: false };
         noteOutgoingProgress(entry, answer);
       }
-      return null;
+      return { found: null, unknown: false };
     } finally {
       entry.confirming = false;
     }
@@ -1080,16 +1126,30 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
   }
 
   /**
+   * Hold `entry` to ask again what became of its accepted post (`#2869`), on the same waits a
+   * re-post would take, counted from when the attempt that could not confirm it started. Asking
+   * posts nothing, so no proof is asked for; the count of asks is its own, so a later re-post's
+   * waits are not spent by asking.
+   */
+  function planConfirmRetry(entry: DispatchEntry, startedAt: number, offline: boolean): void {
+    const used = entry.confirmAsks || 0;
+    entry.confirmAsks = used + 1;
+    const at = Math.max(startedAt + outgoingRetryWait(used), now() + OUTGOING_RETRY_FLOOR_MS);
+    holdOutgoingMessage(entry, { at, offline, unsent: false, confirmOnly: true });
+  }
+
+  /**
    * Hold `entry` for an automatic send: at `at`, or sooner when the connection returns. A hold for the
    * connection keeps its own wait too (`#2730`): the browser's word on the connection can be wrong, and
    * its `online` event may never come, so a hold that waited for that alone kept the send, and every
    * send behind it, forever.
    */
-  function holdOutgoingMessage(entry: DispatchEntry, { at, offline, unsent }: { at: number; offline: boolean; unsent: boolean }): void {
+  function holdOutgoingMessage(entry: DispatchEntry, { at, offline, unsent, confirmOnly }: { at: number; offline: boolean; unsent: boolean; confirmOnly?: boolean }): void {
     cancelOutgoingRetry(entry.id);
     const delay = Math.max(0, at - now());
     const hidden = !offline && !pageVisible();
     const waiting: OutgoingRetryHold = { at, offline, unsent, identity: deps.identity(), timer: null };
+    if (confirmOnly) waiting.confirmOnly = true;
     if (hidden) waiting.hidden = true;
     waiting.timer = deps.clock.setTimeout(() => fireOutgoingRetry(entry.id), delay);
     outgoingRetries.set(entry.id, waiting);
@@ -1121,6 +1181,15 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       entry.detail = "Sign-in changed before this message was sent again.";
       persistOutgoingMessages();
       renderOutgoingEverywhere();
+      return;
+    }
+    // A confirmation hold asks again and posts nothing (`#2869`): the resolve-only attempt, whose
+    // answer settles the send or arms its next step, exactly as a settle ask from the stream does.
+    if (waiting.confirmOnly) {
+      entry.resolveOnly = { detail: entry.detail };
+      entry.state = "sending";
+      entry.phase = "queued";
+      deps.quietly(() => { void scheduleOutgoingMessage(entry); });
       return;
     }
     // A hold for a connection was never an attempt, so it spends none of the automatic ones.

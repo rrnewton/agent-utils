@@ -48,7 +48,7 @@ export interface OutboxRowsDependencies {
   removeEntry(id: string): void;
   forgetObservations(id: string): void;
   receiptRetires(entry: OutgoingRowEntry, drawn: ReadonlySet<string>): boolean;
-  retryOf(id: string): { at: number; offline: boolean; unsent: boolean } | undefined;
+  retryOf(id: string): { at: number; offline: boolean; unsent: boolean; confirmOnly?: boolean } | undefined;
   editableOf(entry: OutgoingRowEntry): boolean;
   blockerOf(entry: OutgoingRowEntry): OutgoingRowEntry | null;
   inPlaceDrawn: Map<unknown, { anchors: HTMLElement[]; groups: HTMLElement[] }>;

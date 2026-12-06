@@ -94,4 +94,4 @@ function nextRetryAt(
   return retryAfterMs > 0 ? Math.max(backoff, now + retryAfterMs) : backoff;
 }
 
-export { OUTGOING_RETRY_ATTEMPTS, nextRetryAt, outgoingRetryWait, retriesItself };
+export { OUTGOING_RETRY_ATTEMPTS, OUTGOING_RETRY_FLOOR_MS, nextRetryAt, outgoingRetryWait, retriesItself };

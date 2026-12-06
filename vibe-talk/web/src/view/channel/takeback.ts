@@ -21,6 +21,8 @@ export interface TakeBackEntry {
   postedCount?: number;
   mayHavePosted?: boolean;
   retriesUsed?: number;
+  confirmAsks?: number;
+  confirmOwn?: boolean;
   parts: readonly { readonly id: string }[];
   observedParts: readonly string[];
 }
@@ -30,6 +32,10 @@ export interface DismissalHold {
   at: number;
   offline: boolean;
   unsent: boolean;
+  /** Held to ask again, never to post again (`#2869`), with its ask count and chain. */
+  confirmOnly?: boolean;
+  confirmAsks?: number;
+  confirmOwn?: boolean;
   identity: unknown;
   retriesUsed: number;
 }
@@ -51,8 +57,8 @@ export interface SendTakeBackDependencies<Column = unknown> {
   drop(id: string): void;
   editable(entry: TakeBackEntry): boolean;
   waitingItsTurn(entry: TakeBackEntry): boolean;
-  retryOf(id: string): { at: number; offline: boolean; unsent: boolean; identity: unknown } | undefined;
-  restoreHold(entry: TakeBackEntry, hold: { at: number; offline: boolean; unsent: boolean }): void;
+  retryOf(id: string): { at: number; offline: boolean; unsent: boolean; confirmOnly?: boolean; identity: unknown } | undefined;
+  restoreHold(entry: TakeBackEntry, hold: { at: number; offline: boolean; unsent: boolean; confirmOnly?: boolean }): void;
   identity(): unknown;
   online(): boolean;
   fromSaved(saved: unknown): TakeBackEntry | null;
@@ -241,6 +247,7 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
     // itself is not: Put back after a reload, or from Settings later, leaves it to Retry.
     const waiting = deps.retryOf(id);
     const hold: DismissalHold | null = waiting ? { at: waiting.at, offline: waiting.offline, unsent: waiting.unsent,
+      confirmOnly: waiting.confirmOnly, confirmAsks: entry.confirmAsks || 0, confirmOwn: entry.confirmOwn,
       identity: waiting.identity, retriesUsed: entry.retriesUsed || 0 } : null;
     deps.drop(id);
     deps.undo.offer({ id, hold, at: deps.nextUndoAt() });
@@ -281,9 +288,11 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
       const hold = (offer && offer.id === id ? offer.hold : null) as DismissalHold | null;
       if (hold && hold.identity === deps.identity()) {
         entry.retriesUsed = hold.retriesUsed;
+        entry.confirmAsks = hold.confirmAsks;
+        entry.confirmOwn = hold.confirmOwn;
         // The hold keeps the nature it was armed with (`#2730`): its own timer fires it whatever
         // the connection is then observed to be, so no `online` event is waited for.
-        deps.restoreHold(entry, { at: hold.at, offline: hold.offline, unsent: hold.unsent });
+        deps.restoreHold(entry, { at: hold.at, offline: hold.offline, unsent: hold.unsent, confirmOnly: hold.confirmOnly });
       }
     }
     // The outbox holds it again before the copy goes.

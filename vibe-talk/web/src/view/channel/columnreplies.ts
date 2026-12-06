@@ -16,7 +16,7 @@ export interface ColumnRepliesDependencies<Column> {
   el(id: string): HTMLElement & { hidden: boolean };
   /** The column a send was opened from is remembered by the dispatch in this map. */
   outbox: { has(id: string): boolean; get(id: string): ColumnReplyEntry | undefined };
-  retryOf(id: string): { offline: boolean } | null;
+  retryOf(id: string): { offline: boolean; confirmOnly?: boolean } | null;
   retryPending(id: string): boolean;
   inPlaceDrawn(column: Column): { groups: { children: Iterable<{ outgoingEntry?: ColumnReplyEntry }> }[] } | undefined;
   layoutColumns(): boolean;
@@ -58,9 +58,11 @@ export function createColumnReplies<Column>(deps: ColumnRepliesDependencies<Colu
     }
     const waiting = deps.retryOf(entry.id);
     if (waiting) {
-      deps.setStatus(waiting.offline
-        ? "Your reply is not sent yet: this device is offline. It goes when the connection is back."
-        : "Your reply is not sent yet. The page tries again in a moment.");
+      deps.setStatus(waiting.confirmOnly
+        ? "Your reply may not be posted yet. The page asks again in a moment."
+        : waiting.offline
+          ? "Your reply is not sent yet: the connection failed. It retries on its own."
+          : "Your reply is not sent yet. The page tries again in a moment.");
       return;
     }
     // `#467 inline-send-in-place`. Drawn where it was written, under the message it answers: said so, and
