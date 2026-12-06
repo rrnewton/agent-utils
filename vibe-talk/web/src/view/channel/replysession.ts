@@ -1396,7 +1396,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * in, the scroller whose next scroll releases it, and the listeners that keep its place.
    * Null while the box stands under its row as usual.
    */
-  let footDock: { mount: HTMLElement; scroller: HTMLElement; release: () => void; place: (fromScroll?: boolean) => void; watcher?: ResizeObserver | null; onScroll?: () => void } | null = null;
+  let footDock: { mount: HTMLElement; scroller: HTMLElement; release: () => void; place: (fromScroll?: boolean) => void; watcher?: ResizeObserver | null; onScroll?: () => void; onResize?: () => void } | null = null;
 
   /**
    * `#2119 vibe-talk-quote-reply-dock-keeps-post-visible`: the writing area's least height in a
@@ -1506,22 +1506,29 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (watcher) watcher.observe(mount);
     scroller.addEventListener("scroll", onScroll, { passive: true });
     footDock.onScroll = onScroll;
-    window.addEventListener("resize", place);
-    if (window.visualViewport) window.visualViewport.addEventListener("resize", place);
+    // Stood again on a resize as an opening is stood (never as a scroll is followed,
+    // `#2119`): the listener takes no scroll mark, so it is `place` called plainly.
+    const onResize = (): void => place();
+    window.addEventListener("resize", onResize);
+    if (window.visualViewport) window.visualViewport.addEventListener("resize", onResize);
+    footDock.onResize = onResize;
     footDock.watcher = watcher;
   }
 
   /** Hand a foot-docked box back to its row: its overlay place and listeners go (`#2063`). */
   function releaseFootDock(): void {
     if (!footDock) return;
-    const { mount, scroller, place } = footDock;
+    const { mount, scroller } = footDock;
     const watcher = footDock.watcher;
     const onScroll = footDock.onScroll;
+    const onResize = footDock.onResize;
     footDock = null;
     if (watcher) watcher.disconnect();
     if (onScroll) scroller.removeEventListener("scroll", onScroll);
-    window.removeEventListener("resize", place);
-    if (window.visualViewport) window.visualViewport.removeEventListener("resize", place);
+    if (onResize) {
+      window.removeEventListener("resize", onResize);
+      if (window.visualViewport) window.visualViewport.removeEventListener("resize", onResize);
+    }
     mount.removeAttribute("data-foot-docked");
     mount.style.removeProperty("top");
     // `#2119`: a capped quote box handed back to its row stands at its natural height

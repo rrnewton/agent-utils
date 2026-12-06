@@ -96,14 +96,18 @@ PROBE_JS = """([listId, targetId]) => {
     const mr = mount.getBoundingClientRect();
     const sr = scroller.getBoundingClientRect();
     const tr = target ? target.getBoundingClientRect() : null;
-    // The quoted post's last line: the last client rect of its body's text.
+    // The quoted post's last line as drawn: the last client rect of its body's
+    // text, clipped to the body's own drawn foot (a folded body's hidden words
+    // keep their full-text geometry in a range rect, far below the drawn row).
     let lastLineBottom = null;
     const body = target ? target.querySelector('.body') : null;
     if (body) {
       const range = document.createRange();
       range.selectNodeContents(body);
       const rects = [...range.getClientRects()];
-      if (rects.length) lastLineBottom = rects[rects.length - 1].bottom;
+      if (rects.length) {
+        lastLineBottom = Math.min(rects[rects.length - 1].bottom, body.getBoundingClientRect().bottom);
+      }
     }
     // The writing area: its drawn height, the lines that fit in it, the height
     // its words would take uncapped, and the least box (the box's fixed parts
