@@ -76,9 +76,11 @@ fix it fails at the first key after the load. --screenshots DIR keeps a PNG of e
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import mimetypes
 import os
+import struct
 import tempfile
 import threading
 import time
@@ -1782,64 +1784,116 @@ def hover_hints(walk: Walk, words: str) -> None:
     hint("#discuss-dock-toggle", f"{words}+D", "discuss-dock")
     walk.page.click("#discuss-close")
     walk.page.wait_for_selector("#discuss-panel", state="hidden", timeout=10000)
-    # A phone's coarse pointer never raises it: at rest, with the keyboard up, and a tap's search.
-    walk.cdp.send("Emulation.setDeviceMetricsOverride",
-                  {"width": 393, "height": 852, "deviceScaleFactor": 2, "mobile": True})
-    walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
-    walk.page.wait_for_function("() => !window.matchMedia('(pointer: fine)').matches", timeout=5000)
-    walk.settled()
-    walk.shot(f"hover-hint-phone-rest-{words.lower()}")
+    # Phone cells on a second page under phone metrics (412x915, mobile, touch, scale 2), shot
+    # by clipped capture at those metrics, so the stills are the phone render at 824px wide:
+    # at rest, the keyboard up, Discuss open, and Discuss open with the keyboard, in both
+    # schemes. A coarse pointer raises no hint in any of them. (A nested sync Playwright
+    # cannot start inside this walk's, and the persistent context has no Browser to fork.)
+    def png_size(path: Path) -> tuple[int, int]:
+        with path.open("rb") as handle:
+            header = handle.read(24)
+        return struct.unpack(">II", header[16:24])
+
+    phone_page = walk.page.context.new_page()
+    phone_cdp = walk.page.context.new_cdp_session(phone_page)
+    phone = Walk(phone_page, phone_cdp, walk.shots)
+    phone.step = walk.step
+    phone_cdp.send("Emulation.setDeviceMetricsOverride",
+                   {"width": 412, "height": 915, "deviceScaleFactor": 2, "mobile": True})
+    phone_cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+    if words == "Cmd":
+        agent = str(walk.page.evaluate("() => navigator.userAgent"))
+        phone_cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
+    phone_page.goto(walk.page.url, wait_until="load")
+    phone_page.wait_for_selector("#view-switch", state="visible", timeout=10000)
+    if phone_page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
+        phone_page.click("#view-switch")
+    phone_page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=10000)
+    phone.settled()
+
+    def no_hint(where: str, scheme: str) -> None:
+        hidden = phone_page.evaluate(
+            "() => { const tip = document.querySelector('.key-tooltip'); return tip ? tip.hidden : true; }")
+        check(hidden is True, f"a coarse pointer raised the shortcut hint on a phone {where} ({scheme})")
+        print(f"phone {scheme} {where}: no hint on a coarse pointer")
+
+    def phone_shot(name: str, height: int) -> None:
+        phone.step += 1
+        if walk.shots is None:
+            return
+        path = walk.shots / f"{phone.step:02d}-{name}.png"
+        shot = phone_cdp.send("Page.captureScreenshot", {
+            "format": "png", "captureBeyondViewport": False,
+            "clip": {"x": 0, "y": 0, "width": 412, "height": height, "scale": 1}})
+        path.write_bytes(base64.b64decode(str(shot["data"])))
+        size = png_size(path)
+        print(f"phone still {path.name}: {size[0]}x{size[1]} px")
+        check(size[0] == 824, f"phone still {path.name} is {size[0]}px wide, not 412 CSS px at scale 2")
 
     def tap(selector: str) -> None:
-        centre = walk.page.evaluate(
+        centre = phone_page.evaluate(
             f"() => {{ const r = document.querySelector({selector!r}).getBoundingClientRect();"
             " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }")
-        walk.cdp.send("Input.dispatchTouchEvent",
-                      {"type": "touchStart", "touchPoints": [{"x": centre["x"], "y": centre["y"], "id": 1}]})
-        walk.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+        phone_cdp.send("Input.dispatchTouchEvent",
+                       {"type": "touchStart", "touchPoints": [{"x": centre["x"], "y": centre["y"], "id": 1}]})
+        phone_cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
 
-    def keyboard_open(name: str) -> None:
-        tap("#channel-compose-text")
-        walk.page.wait_for_function(
-            "() => document.activeElement === document.getElementById('channel-compose-text')", timeout=5000)
-        walk.cdp.send("Emulation.setDeviceMetricsOverride",
-                      {"width": 393, "height": 516, "deviceScaleFactor": 2, "mobile": True})
-        walk.page.wait_for_function(
-            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 516",
+    def keyboard_open(name: str, field: str, scheme: str) -> None:
+        # A click, not the raw touch: it waits for the field to be stable and hittable after a
+        # reload's re-layout, which a coordinate tap taken early can miss. The coarse-pointer
+        # gate is the metrics' matchMedia answer, not the press's kind.
+        phone_page.locator(field).click()
+        phone_page.wait_for_function(
+            f"() => document.activeElement === document.querySelector({field!r})", timeout=5000)
+        phone_cdp.send("Emulation.setDeviceMetricsOverride",
+                       {"width": 412, "height": 579, "deviceScaleFactor": 2, "mobile": True})
+        phone_page.wait_for_function(
+            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 579",
             timeout=5000)
-        walk.page.evaluate("() => document.activeElement.scrollIntoView({block: 'nearest'})")
-        walk.settled()
-        walk.shot(name)
-        walk.cdp.send("Emulation.setDeviceMetricsOverride",
-                      {"width": 393, "height": 852, "deviceScaleFactor": 2, "mobile": True})
-        walk.page.wait_for_function(
-            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 852",
+        phone_page.evaluate("() => document.activeElement.scrollIntoView({block: 'nearest'})")
+        phone.settled()
+        no_hint("with the keyboard open", scheme)
+        phone_shot(name, 579)
+        phone_cdp.send("Emulation.setDeviceMetricsOverride",
+                       {"width": 412, "height": 915, "deviceScaleFactor": 2, "mobile": True})
+        phone_page.wait_for_function(
+            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 915",
             timeout=5000)
 
-    keyboard_open(f"hover-hint-phone-keyboard-{words.lower()}")
-    tap("#search-toggle")
-    walk.page.wait_for_function("() => !document.getElementById('search-field').hidden", timeout=5000)
-    walk.settled()
-    coarse = walk.page.evaluate(
-        "() => { const tip = document.querySelector('.key-tooltip'); return tip ? tip.hidden : true; }")
-    check(coarse is True, "a coarse pointer raised the shortcut hint on a phone")
-    walk.shot(f"hover-hint-phone-{words.lower()}")
-    # The phone in the dark scheme: at rest and with the keyboard up, still no hint.
-    walk.cdp.send("Emulation.setEmulatedMedia",
-                  {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
-    walk.page.reload(wait_until="load")
-    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
-    walk.settled()
-    walk.shot(f"hover-hint-phone-dark-{words.lower()}")
-    keyboard_open(f"hover-hint-phone-dark-keyboard-{words.lower()}")
-    walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
-    walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
-    walk.cdp.send("Emulation.clearDeviceMetricsOverride", {})
-    walk.page.reload(wait_until="load")
-    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    for scheme in ("light", "dark"):
+        phone_cdp.send("Emulation.setEmulatedMedia",
+                       {"media": "", "features": [] if scheme == "light" else
+                        [{"name": "prefers-color-scheme", "value": "dark"}]})
+        phone_page.reload(wait_until="load")
+        phone_page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=10000)
+        phone.settled()
+        # The panel restores open across a reload: close it so each scheme starts at rest.
+        if not phone_page.evaluate("() => document.getElementById('discuss-panel').hidden"):
+            phone_page.locator("#discuss-close").click()
+            phone_page.wait_for_selector("#discuss-panel", state="hidden", timeout=10000)
+            phone.settled()
+        no_hint("at rest", scheme)
+        phone_shot(f"hover-hint-phone-rest-{words.lower()}-{scheme}", 915)
+        keyboard_open(f"hover-hint-phone-keyboard-{words.lower()}-{scheme}", "#channel-compose-text", scheme)
+        tap("#search-toggle")
+        phone_page.wait_for_function("() => !document.getElementById('search-field').hidden", timeout=5000)
+        phone.settled()
+        no_hint("with the search open", scheme)
+        phone_shot(f"hover-hint-phone-search-{words.lower()}-{scheme}", 915)
+        tap("#search-toggle")
+        phone_page.wait_for_function("() => document.getElementById('search-field').hidden", timeout=5000)
+        phone_page.locator("#discuss-open").click()
+        phone_page.wait_for_selector("#discuss-panel", state="visible", timeout=10000)
+        phone.settled()
+        no_hint("with Discuss open", scheme)
+        phone_shot(f"hover-hint-phone-discuss-{words.lower()}-{scheme}", 915)
+        keyboard_open(f"hover-hint-phone-discuss-keyboard-{words.lower()}-{scheme}", "#discuss-followup", scheme)
+    walk.step = phone.step
+    phone_page.close()
     walk.notes.append(f"hovering the glass, the gear, the view picker and its All row showed their {words} "
                       "shortcuts from the registry, keyboard focus raised the same hint, the dark scheme "
-                      "showed it too, and a phone's touch raised none")
+                      "showed it too, and a phone raised none at rest, with the keyboard up, or with "
+                      "Discuss open")
 
 
 def picker_and_help_keys(walk: Walk) -> None:
