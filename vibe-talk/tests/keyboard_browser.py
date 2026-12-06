@@ -76,11 +76,9 @@ fix it fails at the first key after the load. --screenshots DIR keeps a PNG of e
 from __future__ import annotations
 
 import argparse
-import base64
 import json
 import mimetypes
 import os
-import struct
 import tempfile
 import threading
 import time
@@ -192,9 +190,6 @@ class FakeApi:
             # Shift+E's read reaches it, as a sent reply's does (`#300 reply-marks-read`).
             "channel_discovery_supported": False, "upstream_read_mark_supported": True,
             "speech_prep_enabled": False,
-            # `#2107`: Discuss stands available so its panel and dock toggle can be captured;
-            # opening asks nothing of a model, and the record read answers 404 (no summary yet).
-            "discuss_available": True,
         }
 
     def timeline(self, channel: Json, query: dict[str, list[str]]) -> Json:
@@ -1703,21 +1698,6 @@ def view_keys(walk: Walk, mod: str, words: str) -> None:
         escape_to("flat", None, f"chosen from All, on {where}")
     walk.shot(f"view-keys-{words.lower()}-escaped-list")
     choose("1", "back in one column")
-    # `#2107 vibe-talk-shortcut-hover-hints`: from Documents the view chords choose again. A two-way
-    # toggle landed on Voice there, chose nothing, and left Cmd+2 to the browser's tab switch.
-    def to_documents(digit: str, where: str) -> None:
-        press(walk.cdp, f"{mod}+{digit}")
-        walk.page.wait_for_function(
-            "() => document.getElementById('view-switch-label').textContent === 'Documents'", timeout=10_000)
-        walk.settled()
-        last = walk.last_key()
-        check(last["prevented"] is True, f"{words}+{digit} {where} was left to the browser: {last}")
-
-    to_documents("5", "from Main")
-    choose("2", "from Documents")
-    to_documents("9", "from All")
-    choose("1", "from Documents")
-    walk.shot(f"view-keys-{words.lower()}-from-documents")
     # The bare digits are retired: on the list they change nothing.
     for digit in ("1", "2", "3"):
         press(walk.cdp, digit)
@@ -1729,171 +1709,6 @@ def view_keys(walk: Walk, mod: str, words: str) -> None:
                       "box, the search field and a card in the thread list, the browser's default refused; Enter "
                       "on a card highlighted it, -> opened its thread and Esc came back to the list; Esc there took the "
                       "highlight off, and then went back to two columns, and to All from a card and from its scroller")
-
-
-def hover_hints(walk: Walk, words: str) -> None:
-    """`#2107 vibe-talk-shortcut-hover-hints`: a fine rest shows a button's shortcut from the registry."""
-
-    def hint(selector: str, expected: str, where: str) -> None:
-        walk.page.hover(selector)
-        walk.page.wait_for_function(
-            "(expected) => { const tip = document.querySelector('.key-tooltip');"
-            " return tip && !tip.hidden && tip.textContent.includes(expected); }",
-            arg=expected, timeout=5000)
-        walk.settled()
-        walk.shot(f"hover-hint-{where}-{words.lower()}")
-
-    hint("#search-toggle", f"Slash or {words}+Slash", "search")
-    hint("#open-settings", f"Comma or {words}+Comma", "settings")
-    hint("#discuss-open", f"{words}+8", "discuss-open")
-    hint("#thread-select", f"{words}+1, {words}+2, {words}+3, {words}+4", "view-picker")
-    # The picker's All row says its own chord alone.
-    walk.page.click("#thread-select")
-    walk.page.wait_for_selector(".thread-picker-fixed[data-value='flat']", state="visible", timeout=5000)
-    hint(".thread-picker-fixed[data-value='flat']", f"{words}+2", "picker-all")
-    walk.page.click(".thread-picker-fixed[data-value='main']")
-    walk.page.wait_for_function("() => document.getElementById('thread-select').value === 'main'", timeout=5000)
-    # Keyboard focus raises the same hint; leaving takes it away.
-    walk.page.focus("#search-toggle")
-    walk.page.wait_for_function(
-        "() => { const tip = document.querySelector('.key-tooltip'); return tip && !tip.hidden; }", timeout=5000)
-    walk.page.evaluate("() => document.getElementById('search-toggle').blur()")
-    walk.page.wait_for_function(
-        "() => { const tip = document.querySelector('.key-tooltip'); return tip && tip.hidden; }", timeout=5000)
-    # The same hints in the dark scheme, for the stills.
-    walk.cdp.send("Emulation.setEmulatedMedia",
-                  {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
-    walk.page.reload(wait_until="load")
-    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
-    hint("#search-toggle", f"Slash or {words}+Slash", "search-dark")
-    hint("#open-settings", f"Comma or {words}+Comma", "settings-dark")
-    hint("#thread-select", f"{words}+1, {words}+2, {words}+3, {words}+4", "view-picker-dark")
-    walk.page.click("#thread-select")
-    walk.page.wait_for_selector(".thread-picker-fixed[data-value='flat']", state="visible", timeout=5000)
-    hint(".thread-picker-fixed[data-value='flat']", f"{words}+2", "picker-all-dark")
-    walk.page.click(".thread-picker-fixed[data-value='main']")
-    walk.page.wait_for_function("() => document.getElementById('thread-select').value === 'main'", timeout=5000)
-    hint("#discuss-open", f"{words}+8", "discuss-open-dark")
-    walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
-    walk.page.reload(wait_until="load")
-    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
-    # Discuss open: the panel up, and its dock toggle saying its chord over it.
-    walk.page.click("#discuss-open")
-    walk.page.wait_for_selector("#discuss-panel", state="visible", timeout=10000)
-    walk.settled()
-    hint("#discuss-dock-toggle", f"{words}+D", "discuss-dock")
-    walk.page.click("#discuss-close")
-    walk.page.wait_for_selector("#discuss-panel", state="hidden", timeout=10000)
-    # Phone cells on a second page under phone metrics (412x915, mobile, touch, scale 2), shot
-    # by clipped capture at those metrics, so the stills are the phone render at 824px wide:
-    # at rest, the keyboard up, Discuss open, and Discuss open with the keyboard, in both
-    # schemes. A coarse pointer raises no hint in any of them. (A nested sync Playwright
-    # cannot start inside this walk's, and the persistent context has no Browser to fork.)
-    def png_size(path: Path) -> tuple[int, int]:
-        with path.open("rb") as handle:
-            header = handle.read(24)
-        return struct.unpack(">II", header[16:24])
-
-    phone_page = walk.page.context.new_page()
-    phone_cdp = walk.page.context.new_cdp_session(phone_page)
-    phone = Walk(phone_page, phone_cdp, walk.shots)
-    phone.step = walk.step
-    phone_cdp.send("Emulation.setDeviceMetricsOverride",
-                   {"width": 412, "height": 915, "deviceScaleFactor": 2, "mobile": True})
-    phone_cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
-    if words == "Cmd":
-        agent = str(walk.page.evaluate("() => navigator.userAgent"))
-        phone_cdp.send("Emulation.setUserAgentOverride", {"userAgent": agent, "platform": "MacIntel"})
-    phone_page.goto(walk.page.url, wait_until="load")
-    phone_page.wait_for_selector("#view-switch", state="visible", timeout=10000)
-    if phone_page.evaluate("() => document.getElementById('view-switch').getAttribute('aria-pressed')") != "false":
-        phone_page.click("#view-switch")
-    phone_page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=10000)
-    phone.settled()
-
-    def no_hint(where: str, scheme: str) -> None:
-        hidden = phone_page.evaluate(
-            "() => { const tip = document.querySelector('.key-tooltip'); return tip ? tip.hidden : true; }")
-        check(hidden is True, f"a coarse pointer raised the shortcut hint on a phone {where} ({scheme})")
-        print(f"phone {scheme} {where}: no hint on a coarse pointer")
-
-    def phone_shot(name: str, height: int) -> None:
-        phone.step += 1
-        if walk.shots is None:
-            return
-        path = walk.shots / f"{phone.step:02d}-{name}.png"
-        shot = phone_cdp.send("Page.captureScreenshot", {
-            "format": "png", "captureBeyondViewport": False,
-            "clip": {"x": 0, "y": 0, "width": 412, "height": height, "scale": 1}})
-        path.write_bytes(base64.b64decode(str(shot["data"])))
-        size = png_size(path)
-        print(f"phone still {path.name}: {size[0]}x{size[1]} px")
-        check(size[0] == 824, f"phone still {path.name} is {size[0]}px wide, not 412 CSS px at scale 2")
-
-    def tap(selector: str) -> None:
-        centre = phone_page.evaluate(
-            f"() => {{ const r = document.querySelector({selector!r}).getBoundingClientRect();"
-            " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }")
-        phone_cdp.send("Input.dispatchTouchEvent",
-                       {"type": "touchStart", "touchPoints": [{"x": centre["x"], "y": centre["y"], "id": 1}]})
-        phone_cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
-
-    def keyboard_open(name: str, field: str, scheme: str) -> None:
-        # A click, not the raw touch: it waits for the field to be stable and hittable after a
-        # reload's re-layout, which a coordinate tap taken early can miss. The coarse-pointer
-        # gate is the metrics' matchMedia answer, not the press's kind.
-        phone_page.locator(field).click()
-        phone_page.wait_for_function(
-            f"() => document.activeElement === document.querySelector({field!r})", timeout=5000)
-        phone_cdp.send("Emulation.setDeviceMetricsOverride",
-                       {"width": 412, "height": 579, "deviceScaleFactor": 2, "mobile": True})
-        phone_page.wait_for_function(
-            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 579",
-            timeout=5000)
-        phone_page.evaluate("() => document.activeElement.scrollIntoView({block: 'nearest'})")
-        phone.settled()
-        no_hint("with the keyboard open", scheme)
-        phone_shot(name, 579)
-        phone_cdp.send("Emulation.setDeviceMetricsOverride",
-                       {"width": 412, "height": 915, "deviceScaleFactor": 2, "mobile": True})
-        phone_page.wait_for_function(
-            "() => (window.visualViewport ? window.visualViewport.height : window.innerHeight) === 915",
-            timeout=5000)
-
-    for scheme in ("light", "dark"):
-        phone_cdp.send("Emulation.setEmulatedMedia",
-                       {"media": "", "features": [] if scheme == "light" else
-                        [{"name": "prefers-color-scheme", "value": "dark"}]})
-        phone_page.reload(wait_until="load")
-        phone_page.wait_for_selector("#discord-log > li[data-id]", state="visible", timeout=10000)
-        phone.settled()
-        # The panel restores open across a reload: close it so each scheme starts at rest.
-        if not phone_page.evaluate("() => document.getElementById('discuss-panel').hidden"):
-            phone_page.locator("#discuss-close").click()
-            phone_page.wait_for_selector("#discuss-panel", state="hidden", timeout=10000)
-            phone.settled()
-        no_hint("at rest", scheme)
-        phone_shot(f"hover-hint-phone-rest-{words.lower()}-{scheme}", 915)
-        keyboard_open(f"hover-hint-phone-keyboard-{words.lower()}-{scheme}", "#channel-compose-text", scheme)
-        tap("#search-toggle")
-        phone_page.wait_for_function("() => !document.getElementById('search-field').hidden", timeout=5000)
-        phone.settled()
-        no_hint("with the search open", scheme)
-        phone_shot(f"hover-hint-phone-search-{words.lower()}-{scheme}", 915)
-        tap("#search-toggle")
-        phone_page.wait_for_function("() => document.getElementById('search-field').hidden", timeout=5000)
-        phone_page.locator("#discuss-open").click()
-        phone_page.wait_for_selector("#discuss-panel", state="visible", timeout=10000)
-        phone.settled()
-        no_hint("with Discuss open", scheme)
-        phone_shot(f"hover-hint-phone-discuss-{words.lower()}-{scheme}", 915)
-        keyboard_open(f"hover-hint-phone-discuss-keyboard-{words.lower()}-{scheme}", "#discuss-followup", scheme)
-    walk.step = phone.step
-    phone_page.close()
-    walk.notes.append(f"hovering the glass, the gear, the view picker and its All row showed their {words} "
-                      "shortcuts from the registry, keyboard focus raised the same hint, the dark scheme "
-                      "showed it too, and a phone raised none at rest, with the keyboard up, or with "
-                      "Discuss open")
 
 
 def picker_and_help_keys(walk: Walk) -> None:
@@ -2019,7 +1834,6 @@ def main() -> int:
             picker_and_help_keys(walk)
             two_columns_single(walk)
             view_keys(walk, "Control", "Ctrl")
-            hover_hints(walk, "Ctrl")
 
             # The same on a Mac, as `navigator.platform` reports it there: the page says Cmd, and Cmd
             # (Meta) is the chord. A second tab of the signed-in profile, its platform emulated.
@@ -2040,7 +1854,6 @@ def main() -> int:
             mac_walk.step = walk.step
             cmd_e_keys(mac_walk, api, "Meta", "Cmd")
             view_keys(mac_walk, "Meta", "Cmd")
-            hover_hints(mac_walk, "Cmd")
             walk.notes.extend(mac_walk.notes)
 
             check(not errors, f"the page threw: {errors}")

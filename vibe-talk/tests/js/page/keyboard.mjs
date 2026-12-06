@@ -14,7 +14,7 @@ import { CHANNEL, CSS_CODE, DISCORD_POLL_MS, DONE_FLASH_FADE_MS, DONE_FLASH_HOLD
   inlineAnchors, joiningChannel, json, keyOn, keyboardMedia, keyboardPage, keyboardPageAtTop,
   keyboardSaid, litCards, litIds, litRows, longMessage, markupHolds, message, mouseOnto, mouseTo,
   newPage, nodeIn, nodeWithinFixture, openReplyOn, openThree, openerOf, outgoingDismiss,
-  outgoingRows, parityPage, passTime, pickThread, pollOnce, press, pressCopy, pressHere, pressOn,
+  outgoingRows, parityPage, pickThread, pollOnce, press, pressCopy, pressHere, pressOn,
   questionFarAbove, reReadChannel, readRunLineOf, readThroughButton, refreshDiscord,
   reopenedChannel, replyArrowOf, replyBoxAt, replyButton, replyInStream, rowHoldingId,
   rowMoreButton, rowMoreMenu, rowStates, rowWithId, runThread, scaleOf, scopedData, selectedId,
@@ -910,25 +910,6 @@ test("NO KEY FIRES while an input method composes, from a phone's keyboard, or w
   const docsEvent = await press(page, area, "5", { ctrlKey: true });
   assert.equal(docsEvent.defaulted, false, "Ctrl+5 was left to the browser");
   assert.equal(page.tab(), "docs", "Ctrl+5 did not open Documents");
-  // `#2107 vibe-talk-shortcut-hover-hints`: Cmd+2 from Documents comes back to the channel and is
-  // taken. The channel is shown by name there; a two-way toggle landed on Voice, chose nothing, and
-  // left the chord to the browser. This channel offers no threads, so All answers on the status
-  // line and Main stays — the choosing itself is asserted on a threaded channel below.
-  const fromDocs = await press(page, area, "2", { metaKey: true });
-  await page.settle();
-  assert.equal(fromDocs.defaulted, false, "Cmd+2 from Documents was left to the browser");
-  assert.equal(page.tab(), "discord", "Cmd+2 from Documents did not come back to the channel");
-  assert.equal(page.el("thread-select").value, "main", "Cmd+2 chose All in a channel with no threads");
-  assert.ok(statusText(page).includes("No threads here"), `Cmd+2 from Documents did not say why All cannot show: ${statusText(page)}`);
-  const docsAgain = await press(page, area, "9", { metaKey: true });
-  await page.settle();
-  assert.equal(docsAgain.defaulted, false, "Cmd+9 was left to the browser");
-  assert.equal(page.tab(), "docs", "Cmd+9 did not open Documents");
-  const mainFromDocs = await press(page, area, "1", { ctrlKey: true });
-  await page.settle();
-  assert.equal(mainFromDocs.defaulted, false, "Ctrl+1 from Documents was left to the browser");
-  assert.equal(page.tab(), "discord", "Ctrl+1 from Documents did not come back to the channel");
-  assert.equal(page.el("thread-select").value, "main", "Ctrl+1 from Documents did not choose Main");
   // An Escape while composing is the input method's: the search stays open.
   await press(page, area, "/");
   await press(page, page.el("search-field"), "Escape", { isComposing: true });
@@ -3974,203 +3955,17 @@ test("THE LIST OF KEYS IS THE KEYMAP: every binding's words and meaning, in the 
     assert.ok(!list.includes(`${other}+`), `${platform}: the list of keys names ${other}`);
     // `#248 composer-key`. The chord left the search for the message box, and its tooltip with it;
     // `#344 search-shortcut` gave it ${mod}+/, and the list says where that chord went from Help.
-    // `#2107`: the title is its base again; the hover hint adds the words at show time (below).
-    assert.equal(page.el("search-toggle").getAttribute("title"), "Search messages", platform);
+    assert.equal(page.el("search-toggle").getAttribute("title"), `Search messages (/ or ${mod}+/)`, platform);
     assert.ok(list.includes(`${mod}+/ searches from anywhere`), `${platform}: the list of keys does not say ${mod}+/ searches`);
     assert.ok(list.includes(`${mod}+? is ${mod}+Shift+/; ${mod}+/, which opened this list until now, searches`),
       `${platform}: the list of keys does not say where ${mod}+/ went`);
     assert.ok(list.includes(`${mod}+S, which searched until now, goes to the message box`),
       `${platform}: the list of keys does not say where ${mod}+S went`);
-    assert.equal(page.el("open-settings").getAttribute("title"), "Settings", platform);
-    assert.equal(page.el("close-settings").getAttribute("title"), "Back");
+    assert.equal(page.el("open-settings").getAttribute("title"), `Settings (, or ${mod}+,)`, platform);
+    assert.equal(page.el("close-settings").getAttribute("title"), "Back (Esc)");
   }
   assert.ok(markupHolds("screen-help", "keyboard-keys"), "the list of keys is not on the Help screen");
   assert.match(helpEntry("keyboard"), /id="keyboard-keys"/);
-});
-
-test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows it on hover, with the reader's modifier, and the switch and a coarse pointer turn it off", async () => {
-  for (const [platform, mod] of [["Linux x86_64", "Ctrl"], ["MacIntel", "Cmd"]]) {
-    const alt = mod === "Cmd" ? "Option" : "Alt";
-    const data = threadData();
-    const page = newPage(new Map(), SCRIPT, (p) => p.setPlatform(platform));
-    page.threadingSupported = true;
-    page.threads = data.threads;
-    await signIn(page);
-    await showDiscord(page, data.messages);
-    page.wideDesk = true;
-    await page.settle();
-    const findRow = () => page.el("discord-log").children.find((li) => li.querySelectorAll(".done-button").length > 0);
-    const tip = () => page.documentElement.querySelectorAll(".key-tooltip")[0];
-    const hover = async (el) => {
-      await page.documentEvent("pointerover", { target: el, pointerType: "mouse" });
-      await passTime(page, 200);
-      await page.settle();
-      return tip();
-    };
-    const leave = async (el) => {
-      await page.documentEvent("pointerout", { target: el, relatedTarget: null });
-      await page.settle();
-    };
-    const shows = async (el, expected, what) => {
-      const shown = await hover(el);
-      assert.ok(shown && !shown.hidden, `${platform}: no hint over ${what}`);
-      assert.ok(shown.children.some((kid) => kid.textContent === expected),
-        `${platform}: hint over ${what} says ${JSON.stringify(shown.children.map((kid) => kid.textContent))}, not ${JSON.stringify(expected)}`);
-      await leave(el);
-      assert.equal(tip().hidden, true, `${platform}: hint over ${what} stayed after leaving`);
-    };
-    const showsNothing = async (el, what) => {
-      const shown = await hover(el);
-      assert.ok(!shown || shown.hidden, `${platform}: a hint stood over ${what}`);
-      await leave(el);
-    };
-    await shows(page.el("search-toggle"), `Slash or ${mod}+Slash`, "the search glass");
-    await shows(page.el("open-settings"), `Comma or ${mod}+Comma`, "the gear");
-    await shows(page.el("thread-select"), `${mod}+1, ${mod}+2, ${mod}+3, ${mod}+4`, "the view picker");
-    await shows(page.el("column-toggle"), `${mod}+4, ${mod}+Backslash`, "the columns toggle");
-    await shows(page.el("discord-channel"), `${alt}+↓ or ${alt}+↑, ${mod}+K`, "the channel picker");
-    await shows(page.el("todo-filter"), "h", "the read toggle");
-    // Discuss stands disabled on this fixture's server (no summarizer): its hint gives the
-    // reason and promises no shortcut. The enabled chord is asserted in the browser scene.
-    const discussTip = await hover(page.el("discuss-open"));
-    assert.ok(discussTip && !discussTip.hidden, `${platform}: no hint over Discuss`);
-    assert.deepStrictEqual(discussTip.children.map((kid) => kid.textContent),
-      ["Discuss is unavailable: no summarizer is configured"],
-      `${platform}: hint over Discuss says ${JSON.stringify(discussTip.children.map((kid) => kid.textContent))}`);
-    await leave(page.el("discuss-open"));
-    await shows(page.el("channel-send"), "Enter", "Send");
-    await shows(page.el("channel-newline"), "Shift+Enter", "the new-line key");
-    const row = findRow();
-    assert.ok(row, `${platform}: fixture: no row carries a Done button`);
-    await shows(doneButton(row), `e or ${mod}+E`, "a row's Done");
-    await shows(replyButton(row), "r", "a row's Reply");
-    await shows(rowMoreButton(row), "Period", "a row's ⋯");
-    await rowMoreButton(row).click();
-    await page.settle();
-    await shows(row.querySelectorAll(".row-copy-button")[0], `${mod}+C, c, y`, "the menu's Copy");
-    await press(page, rowMoreButton(row), "Escape");
-    await page.settle();
-    // The search bar's filters, while it stands open.
-    await press(page, page.el("scroll-area"), "/");
-    await page.settle();
-    await shows(page.el("labels-button"), "Shift+P", "the labels filter");
-    await shows(page.el("links-filter"), "Shift+L", "the links filter");
-    await shows(page.el("author-filter"), "Shift+M", "the author filter");
-    await press(page, page.el("search-field"), "Escape");
-    await page.settle();
-    // A bookmark's chip and a Done's Undo chip, each raised by its own key first.
-    await press(page, page.el("scroll-area"), "ArrowDown");
-    await press(page, focused(page), "B", { shiftKey: true });
-    await page.settle();
-    await shows(page.el("jump-bookmark"), "b", "the bookmark chip");
-    await press(page, page.el("scroll-area"), "ArrowDown");
-    await press(page, focused(page), "e");
-    await page.settle();
-    await shows(page.el("undo-dismiss"), `z, ${mod}+Z`, "the Undo chip");
-    // The thread list: its chips, a card unpacked to its pack triangle, and a thread's Back.
-    await press(page, page.el("scroll-area"), "3", { ctrlKey: true });
-    await page.settle();
-    await shows(page.el("side-unpack"), "u", "the Unpack chip");
-    await shows(page.el("side-main"), "a", "the Main channel chip");
-    await shows(page.el("side-order"), "d", "the order chip");
-    await press(page, page.el("side-scroll"), "ArrowDown");
-    const card = focused(page);
-    assert.ok(card && card.hasAttribute("data-card"), `${platform}: fixture: ↓ selected no card in the thread list`);
-    await press(page, cardRow(page, card.getAttribute("data-id")), "ArrowRight");
-    await page.settle();
-    await shows(page.el("thread-back"), "Esc, ←", "a thread's Back");
-    await press(page, focused(page) || page.el("scroll-area"), "Escape");
-    await page.settle();
-    await press(page, page.el("side-scroll"), "Escape");
-    await page.settle();
-    // The view picker's own rows, one button per view.
-    await page.el("thread-select").dispatch("pointerdown");
-    await page.settle();
-    const fixed = page.documentElement.querySelectorAll(".thread-picker-fixed");
-    for (const [value, digit] of [["main", "1"], ["flat", "2"], ["threads", "3"], ["columns", "4"]]) {
-      const item = fixed.find((one) => one.getAttribute("data-value") === value);
-      assert.ok(item, `${platform}: the picker holds no ${value} row`);
-      await shows(item, `${mod}+${digit}`, `the picker's ${value} row`);
-    }
-    await fixed.find((one) => one.getAttribute("data-value") === "main").click();
-    await page.settle();
-    // Cmd+2 from Documents chooses All on a threaded channel (the unthreaded answer is asserted above).
-    const modFields = { [mod === "Cmd" ? "metaKey" : "ctrlKey"]: true };
-    await press(page, page.el("scroll-area"), "5", modFields);
-    await page.settle();
-    assert.equal(page.tab(), "docs", `${platform}: ${mod}+5 did not open Documents`);
-    const choseAll = await press(page, page.el("scroll-area"), "2", modFields);
-    await page.settle();
-    assert.equal(choseAll.defaulted, false, `${platform}: ${mod}+2 from Documents was left to the browser`);
-    assert.equal(page.el("thread-select").value, "flat", `${platform}: ${mod}+2 from Documents did not choose All`);
-    await press(page, page.el("scroll-area"), "1", modFields);
-    await page.settle();
-    assert.equal(page.el("thread-select").value, "main", `${platform}: ${mod}+1 from All did not choose Main`);
-    // The view switch's cells: Voice and Documents have chords, Channel has no single one.
-    await page.el("view-switch").click();
-    await page.settle();
-    const cards = page.el("view-cards").children.filter((one) => String(one.className || "").split(/\s+/).includes("view-card"));
-    await shows(cards.find((one) => one.getAttribute("data-view") === "voice"), `${mod}+0`, "the Voice cell");
-    await shows(cards.find((one) => one.getAttribute("data-view") === "docs"), `${mod}+5 or ${mod}+9`, "the Documents cell");
-    await showsNothing(cards.find((one) => one.getAttribute("data-view") === "discord"), "the Channel cell");
-    await press(page, page.el("scroll-area"), "1", { [mod === "Cmd" ? "metaKey" : "ctrlKey"]: true });
-    await page.settle();
-    // Settings: its Back, the keys link, and the collapsed-lines steppers.
-    await page.el("open-settings").click();
-    await page.settle();
-    await shows(page.el("close-settings"), "Esc", "Settings' Back");
-    await shows(page.el("help-link-keyboard"), `? or ${mod}+?`, "the keys link");
-    await shows(page.el("collapsed-lines-smaller"), `${mod}+(`, "fewer collapsed lines");
-    await shows(page.el("collapsed-lines-larger"), `${mod}+)`, "more collapsed lines");
-    // The switch off: character hints go, chords stay.
-    await page.el("single-keys").setChecked(false);
-    await page.el("close-settings").click();
-    await page.settle();
-    await showsNothing(page.el("todo-filter"), "the read toggle with single keys off");
-    await shows(doneButton(findRow()), `${mod}+E`, "a row's Done with single keys off");
-    await shows(page.el("search-toggle"), `${mod}+Slash`, "the search glass with single keys off");
-    // Keyboard focus raises the same hint; a coarse pointer never does.
-    await page.documentEvent("focusin", { target: page.el("search-toggle") });
-    await passTime(page, 200);
-    await page.settle();
-    assert.ok(tip() && !tip().hidden, `${platform}: keyboard focus showed no hint`);
-    await page.documentEvent("focusout", { target: page.el("search-toggle") });
-    await page.settle();
-    assert.equal(tip().hidden, true, `${platform}: the hint stayed after focus left`);
-    page.finePointer = false;
-    await showsNothing(page.el("search-toggle"), "the search glass under a coarse pointer");
-    page.finePointer = true;
-    // A long message's fold, on a channel of long messages.
-    const tall = await keyboardPage(platform);
-    const foldRow = tall.el("discord-log").children.find((li) => foldButton(li));
-    assert.ok(foldRow, `${platform}: fixture: no long message carries a fold`);
-    await tall.documentEvent("pointerover", { target: foldButton(foldRow), pointerType: "mouse" });
-    await passTime(tall, 200);
-    await tall.settle();
-    const tallTip = tall.documentElement.querySelectorAll(".key-tooltip")[0];
-    assert.ok(tallTip && !tallTip.hidden && tallTip.children.some((kid) => kid.textContent === "Enter or o"),
-      `${platform}: hint over a row's fold says ${JSON.stringify(tallTip && tallTip.children.map((kid) => kid.textContent))}, not "Enter or o"`);
-    // The pack triangle, on the page built for unpacking.
-    const { page: unpacked } = await unpackPage();
-    await press(unpacked, unpacked.el("side-scroll"), "ArrowDown");
-    const unpackCard = focused(unpacked);
-    assert.ok(unpackCard && unpackCard.hasAttribute("data-card"), `${platform}: fixture: ↓ selected no card to unpack`);
-    for (let round = 0; round < 3; round += 1) {
-      await press(unpacked, cardRow(unpacked, unpackCard.getAttribute("data-id")), "Enter");
-      await unpacked.settle();
-      if (cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state") === "unpacked") break;
-    }
-    assert.equal(cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state"), "unpacked",
-      `${platform}: fixture: Enter did not unpack the card`);
-    const pack = unpacked.el("side-cards").querySelectorAll(".unpack-pack")[0];
-    assert.ok(pack, `${platform}: fixture: an unpacked card shows no pack triangle`);
-    await unpacked.documentEvent("pointerover", { target: pack, pointerType: "mouse" });
-    await passTime(unpacked, 200);
-    await unpacked.settle();
-    const packTip = unpacked.documentElement.querySelectorAll(".key-tooltip")[0];
-    assert.ok(packTip && !packTip.hidden && packTip.children.some((kid) => kid.textContent === "Caret"),
-      `${platform}: hint over the pack triangle says ${JSON.stringify(packTip && packTip.children.map((kid) => kid.textContent))}, not "Caret"`);
-  }
 });
 
 test("aria-keyshortcuts names each control's key, from the same table, and drops a key the switch turns off", async () => {
@@ -4191,10 +3986,6 @@ test("aria-keyshortcuts names each control's key, from the same table, and drops
     [replyButton(row), "R"],
     [foldButton(row), "Enter O"],
     [rowMoreButton(row), "."],
-    [page.el("channel-send"), "Enter"],
-    [page.el("channel-newline"), "Shift+Enter"],
-    [page.el("collapsed-lines-smaller"), "Control+( Meta+("],
-    [page.el("collapsed-lines-larger"), "Control+) Meta+)"],
   ]);
   for (const [control, shortcuts] of expected) {
     assert.equal(control.getAttribute("aria-keyshortcuts"), shortcuts, `#${control.id || control.className}`);
@@ -4204,7 +3995,7 @@ test("aria-keyshortcuts names each control's key, from the same table, and drops
   assert.equal(page.el("search-toggle").getAttribute("aria-keyshortcuts"), "Control+/ Meta+/",
     "a search key turned off is still announced, or the chord the switch leaves on is not");
   assert.equal(page.el("help-link-keyboard").getAttribute("aria-keyshortcuts"), "Control+? Meta+?");
-  assert.equal(page.el("search-toggle").getAttribute("title"), "Search messages");
+  assert.equal(page.el("search-toggle").getAttribute("title"), "Search messages (Ctrl+/)");
   assert.equal(page.el("channel-compose-text").getAttribute("aria-keyshortcuts"), "Control+S Meta+S");
   assert.equal(page.el("todo-filter").getAttribute("aria-keyshortcuts"), null, "a key turned off is still announced");
   assert.equal(doneButton(page.el("discord-log").children[3]).getAttribute("aria-keyshortcuts"), "Control+E Meta+E",

@@ -331,9 +331,7 @@ function packButton(id: string): HTMLElement {
   button.className = "reply-ungather unpack-pack";
   button.setAttribute("type", "button");
   button.setAttribute("aria-label", "Pack thread");
-  button.setAttribute("title", "Pack this thread's messages back into its card");
-  // Its key is the keymap's ^ (`rowControls`): the aria and the hover hint say it from there.
-  sayRowShortcut(button, "unpack-pack");
+  button.setAttribute("title", "Pack this thread's messages back into its card (^)");
   const mark = document.createElement("span");
   mark.className = "reply-ungather-mark unpack-pack-mark";
   mark.setAttribute("aria-hidden", "true");

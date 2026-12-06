@@ -13,7 +13,6 @@ export {
   COMPOSER_FIELDS,
   NEWLINE_KEYS,
   PASTE_ENTER_MS,
-  SEND_KEYS,
   createComposerKeys,
   focusAtEnd,
   insertNewline,

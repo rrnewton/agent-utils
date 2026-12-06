@@ -25,8 +25,8 @@ export interface ViewKeysDependencies<Column> {
   inColumn<T>(column: Column, act: () => T): T;
   /** Leave Settings or Help, as their Back button does. */
   closeSettings(): void;
-  /** Show the major view `view` — the call's, the channel's or Documents (`chooseMajorView`). */
-  showMajorView(view: "voice" | "discord" | "docs"): void;
+  /** Press the view switch: from the call's view to the channel's, or back. */
+  pressViewSwitch(): void;
   /** The channel chosen, or a value that is not one. */
   selectedChannelId(): unknown;
   /** Whether the list of the channel is the one on screen. */
@@ -99,9 +99,7 @@ export interface ViewKeys {
    * A chord, so it fires in a message box and in the search as it does anywhere else, and types nothing
    * there; and from Settings and Help, which are left as their Back leaves them — and a reply open in a
    * list is put down as a draft, for any view but two columns, which keep it (`chooseView`, `#277
-   * reply-in-column`) — and from the call's view and from Documents, which give way to the channel by
-   * name (`showMajorView`): a two-way toggle from Documents lands on the call's view and chooses
-   * nothing, which is how Cmd+2 read as broken there (`#2107`). Its
+   * reply-in-column`) — and from the call's view, which gives way to the channel as its switch does. Its
    * default is kept from the browser — in Chromium that is the tab switch, which it hands the page first
    * (`IDC_SELECT_TAB_*` is not among the shortcuts it reserves) — whenever it chose a view, and on a held
    * key's repeats, which choose nothing. Where no view can be chosen (the sign-in screen, no channel) it is
@@ -112,16 +110,6 @@ export interface ViewKeys {
    * one that does nothing; a reader who wants a view has one chord for it, from anywhere.
    */
   viewFromKeyboard(which: ViewChoice, repeat: boolean): boolean;
-  /**
-   * Ctrl+5 and Ctrl+9 (Cmd on an Apple keyboard): Documents, the third major view, as the view switch
-   * goes there. They were the view selector's own listener; they are the keymap's now, so the list of
-   * keys and the hover hints read the same binding dispatch does (`#2107 vibe-talk-shortcut-hover-hints`).
-   * The rules of Ctrl+0, mirrored: a chord, so it fires in a message box and in the search; from
-   * Settings and Help opened over the main screen, which it closes; a held key's repeats taken but
-   * choosing nothing; where no major view can be chosen (the sign-in screen) it is left to the browser.
-   * Already there, it is taken and stays. No channel need be chosen: Documents is not a view of one.
-   */
-  docsFromKeyboard(repeat: boolean): boolean;
   /**
    * h: the cycle of the read toggle: Show read and Fold read in turn (`#1168 read-toggle-two-way`). The button's own act
    * (`cycleReadMode`), so the key, the button's words and the list are one state; and said on the status
@@ -155,19 +143,7 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     }
     if (repeat) return true;
     if (covering) deps.closeSettings();
-    if (screens.view() !== "voice") deps.showMajorView("voice");
-    return true;
-  }
-
-  function docsFromKeyboard(repeat: boolean): boolean {
-    if (deps.inSide()) return deps.inColumn(deps.mainColumn(), () => docsFromKeyboard(repeat));
-    const covering = screens.screen() === "settings" || screens.screen() === "help";
-    if (!(screens.screen() === "main" || (covering && screens.beforeSettings() === "main"))) {
-      return false;
-    }
-    if (repeat) return true;
-    if (covering) deps.closeSettings();
-    if (screens.view() !== "docs") deps.showMajorView("docs");
+    if (screens.view() !== "voice") deps.pressViewSwitch();
     return true;
   }
 
@@ -183,9 +159,7 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
     }
     if (repeat) return true;
     if (covering) deps.closeSettings();
-    // The channel's view by name, never a two-way toggle: from Documents a toggle lands on Voice,
-    // the channel never comes on screen, and the chord chose nothing (`#2107`).
-    if (screens.view() !== "discord") deps.showMajorView("discord");
+    if (screens.view() !== "discord") deps.pressViewSwitch();
     if (!deps.channelOnScreen()) return false;
     // `#1886` addendum-1 (owner thread 214): the view keys choose a
     // channel view, so from the Transcripts overlay they must leave it
@@ -245,7 +219,6 @@ export function createViewKeys<Column>(deps: ViewKeysDependencies<Column>): View
   return {
     voiceFromKeyboard,
     viewFromKeyboard,
-    docsFromKeyboard,
     readModeFromKeyboard() {
       if (!deps.channelOnScreen() || deps.readModeHidden()) return false;
       deps.cycleReadMode();

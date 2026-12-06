@@ -5,7 +5,6 @@
 // focus and the pointer that move the one selection. Mounted once, in the page's order, and taken down again.
 
 import { createListening } from "../dom/index.ts";
-import type { KeyTooltip } from "./keytooltip.ts";
 
 /** A list the keys move through, as far as its listeners read it. */
 export interface ListenedPane {
@@ -33,8 +32,6 @@ export interface KeyListenersDependencies<Pane extends ListenedPane> {
   /** Every pointer move and press on the page. */
   onPointerMove(event: PointerEvent): void;
   onPointerDown(event: PointerEvent): void;
-  /** Mount the shortcut hover hint (`mountKeyTooltip`), with the keys' own listeners. */
-  mountKeyTooltip(): KeyTooltip;
 }
 
 /** The listeners, mounted. */
@@ -71,11 +68,5 @@ export function mountKeyListeners<Pane extends ListenedPane>(deps: KeyListenersD
   }
   listen<PointerEvent>(document, "pointermove", (event) => deps.onPointerMove(event));
   listen<PointerEvent>(document, "pointerdown", (event) => deps.onPointerDown(event));
-  const tooltip = deps.mountKeyTooltip();
-  return {
-    unmount() {
-      tooltip.unmount();
-      unmount();
-    },
-  };
+  return { unmount };
 }
