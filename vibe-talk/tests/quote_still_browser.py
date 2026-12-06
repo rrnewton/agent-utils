@@ -253,10 +253,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.add_init_script("try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); } catch (e) {}")
-            # Windowed lists on: 12 resident rows, so the 35-row thread is windowed and the
-            # quoted post stands in a resident island. Off: every row resident. The shrunk-box
-            # case also ticks Grow, so its long quote would stand taller than the room.
-            resident = "12" if windowed else "20000"
+            # Windowed lists on: 16 resident rows, so the 35-row thread is windowed (the
+            # quoted post, row 17 of 35, stands outside the newest window and is held as
+            # a resident island). Off: every row resident. The shrunk-box case also
+            # ticks Grow, so its long quote would stand taller than the room.
+            resident = "16" if windowed else "20000"
             grow = "1" if place_kind == "low-shrink" else "0"
             page.add_init_script("try { localStorage.setItem('vibe-talk.voice.resident-rows', '%s');"
                                  " localStorage.setItem('vibe-talk.voice.composer-grow', '%s'); } catch (e) {}"
@@ -285,21 +286,22 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                          f"{label}: the thread did not open on the right")
             settled(page)
             if discuss:
-                # Discuss docked open over the thread, as a reader leaves it: the panel
-                # stands in the page while the reply is worked under it.
+                # Discuss docked open over the thread, as a reader leaves it (the
+                # channel-pane overlays walk's opening): the panel stands in the page
+                # while the reply is worked under it.
                 if page.locator("#discuss-open").is_visible():
                     page.click("#discuss-open")
-                wait_for(page, "() => { const b = document.getElementById('discuss-menu-open');"
-                               " return b && b.getClientRects().length > 0; }",
-                         f"{label}: the Discuss menu did not open")
-                page.click("#discuss-menu-open")
+                else:
+                    page.click("#action-menu-open")
+                    wait_for(page, "() => { const b = document.getElementById('discuss-menu-open');"
+                                   " return b && b.getClientRects().length > 0; }",
+                             f"{label}: the Discuss menu did not open")
+                    page.click("#discuss-menu-open")
                 wait_for(page, "() => { const p = document.getElementById('discuss-panel');"
                                " return p && p.getClientRects().length > 0; }",
                          f"{label}: the Discuss panel did not open")
-                if page.locator("#discuss-dock-toggle").is_visible():
-                    page.click("#discuss-dock-toggle")
-                wait_for(page, "() => document.getElementById('discuss-panel')"
-                               ".getAttribute('data-mode') === 'docked'",
+                page.click("#discuss-dock-toggle")
+                wait_for(page, "() => document.getElementById('screen-main').dataset.discuss === 'docked'",
                          f"{label}: Discuss did not dock")
                 settled(page)
             # The quoted post placed by kind: mid-column by its top, the low cases by the
