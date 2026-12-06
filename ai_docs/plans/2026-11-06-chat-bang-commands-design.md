@@ -300,7 +300,7 @@ already the coordinator's own business — flagged as an open pick for coordb if
 they disagree). Body:
 
 ```
-[chat-bridge] The owner is talking directly to mu-bang in a bound Slack thread.
+[agentctl chat bridge] NOTICE: The owner is talking directly to mu-bang in a bound Slack thread.
 You are not in that loop. Catch up any time:
   agentctl read mu-bang
   agentctl chat thread --bridge-state <DIR> --thread <THREAD_ID>

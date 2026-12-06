@@ -107,7 +107,7 @@ impl RepointOutcome {
     pub fn summary(&self) -> String {
         if let Some(reason) = &self.refused {
             return format!(
-                "[chat-bridge] repoint to {} refused, still typing into {}: {reason} (asked by {})",
+                "[agentctl chat bridge] WARNING: repoint to {} refused, still typing into {}: {reason} (asked by {})",
                 self.agent_name, self.previous_agent, self.requested_by
             );
         }
@@ -118,12 +118,12 @@ impl RepointOutcome {
             .unwrap_or_default();
         let mut text = if self.agent_name == self.previous_agent {
             format!(
-                "[chat-bridge] repoint by {}: already typing into {}{pane}",
+                "[agentctl chat bridge] NOTICE: repoint by {}: already typing into {}{pane}",
                 self.requested_by, self.agent_name
             )
         } else {
             format!(
-                "[chat-bridge] now typing into {}{pane}, was {}; repointed by {}",
+                "[agentctl chat bridge] NOTICE: now typing into {}{pane}, was {}; repointed by {}",
                 self.agent_name, self.previous_agent, self.requested_by
             )
         };

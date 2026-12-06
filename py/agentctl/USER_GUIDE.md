@@ -4044,8 +4044,8 @@ instead, set `approval_timeout_s` (10 to 86400) on the agent's profile or at the
 of `.agentctl/profiles.json`, or pass `run-headless --approval-timeout SECONDS`,
 which wins; the wrapper then holds the call until the owner answers or the timeout
 passes, which denies it. A `chat run` bridge serving the agent follows
-the event log and, once a prompt has waited 5 s, posts `AGENT wants to run: TOOL
-(reason: ...) - reply approve ID or deny ID` with the call in a code block to its
+the event log and, once a prompt has waited 5 s, posts `[agentctl chat bridge] NOTICE: _AGENT wants to run: TOOL
+(reason: ...) - reply approve ID or deny ID_` with the call in a code block to its
 channel, then the outcome. A reason the harness made up from the model's own
 description of the call is labelled `the agent says`; Slack markup and mentions in
 it are neutralised. The owner answers in the channel with `approve ID` (`allow

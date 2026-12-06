@@ -252,9 +252,12 @@ fn post_notice(state: &BridgeState, transport: &mut dyn RootMessageTransport, su
             return;
         }
     };
+    // #2817: the channel notice carries the bridge tag in italics; the
+    // summary's log and JSON forms keep the plain tagged text.
+    let summary = chat_runtime::bridge_post_text(chat_runtime::BridgeLevel::Notice, summary);
     let submission = RootMessageSubmission {
         channel_id: channel,
-        body: summary,
+        body: &summary,
         request_id: &request_id,
     };
     if let Err(error) = chat_runtime::validate_root_message_submission(&submission) {

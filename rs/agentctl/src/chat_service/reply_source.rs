@@ -14,7 +14,7 @@
 //!    block the coordinator's transcript has held for [`CAPTURE_MISS_GRACE`] or longer, and
 //!    never-printed misses ([`find_never_printed`]): delivered requests the transcript shows
 //!    tool calls for after delivery, with no reply block ever printed for them (#2205). Each is
-//!    logged and posted to the owner as a `[chat-bridge WARNING]` once, and the coordinator is
+//!    logged and posted to the owner as an `[agentctl chat bridge] WARNING:` notice once, and the coordinator is
 //!    told once, as a reply reminder is typed (only while it is ready, never behind another
 //!    prompt), with the `chat reply` command that sends the reply; a notice it was not given is
 //!    tried again at most every [`NOTICE_RETRY`] while the miss lasts. A reply block that a
@@ -157,8 +157,8 @@ fn post_missed_block(
     };
     let minutes = now.saturating_sub(miss.block_at_millis) / 60_000;
     let body = format!(
-        "[chat-bridge warning: missed when printed, posted from the transcript {minutes} min \
-         later]\n{}",
+        "[agentctl chat bridge] WARNING: missed when printed, posted from the transcript {minutes} min \
+         later\n{}",
         block.body
     );
     match state.submit_reply(&miss.key, &miss.reply_id, &body) {
@@ -561,7 +561,7 @@ impl ReplySourceWatch {
                 chat_runtime::utc_timestamp(refusal.first_seen_millis)
             ));
             owner.push(format!(
-                "[chat-bridge WARNING] {agent} wrote a reply with a table to your message (reply \
+                "[agentctl chat bridge] WARNING: {agent} wrote a reply with a table to your message (reply \
                  ID {}), but the bridge could read it only from the screen, where tables can be \
                  drawn mangled. It was posted with a warning line; {agent} has been asked to send \
                  it again if it reads wrong.",
@@ -598,7 +598,7 @@ impl ReplySourceWatch {
                     miss.reply_id
                 ));
                 owner.push(format!(
-                    "[chat-bridge WARNING] {agent} wrote {count} late continuation(s) to your \
+                    "[agentctl chat bridge] WARNING: {agent} wrote {count} late continuation(s) to your \
                      message (reply ID {}) before the bridge restarted; they were not posted, \
                      because that thread already holds a reply. They are listed by \
                      `agentctl chat late-blocks`.",
@@ -667,7 +667,7 @@ impl ReplySourceWatch {
                 )
             } else if miss.key.is_empty() {
                 format!(
-                    "[chat-bridge WARNING] {agent} wrote a reply (reply ID {}) {} min ago, but \
+                    "[agentctl chat bridge] WARNING: {agent} wrote a reply (reply ID {}) {} min ago, but \
                      no request can be named for that ID and the bridge did not capture it, so \
                      it was not posted.",
                     miss.reply_id,
@@ -675,7 +675,7 @@ impl ReplySourceWatch {
                 )
             } else {
                 format!(
-                    "[chat-bridge WARNING] {agent} wrote a reply to your message (reply ID {}) {} min \
+                    "[agentctl chat bridge] WARNING: {agent} wrote a reply to your message (reply ID {}) {} min \
                      ago, but the bridge did not capture it, so it was not posted. {agent} has been \
                      asked to send it again.",
                     miss.reply_id,
@@ -709,7 +709,7 @@ impl ReplySourceWatch {
                 chat_runtime::utc_timestamp(miss.block_at_millis)
             ));
             owner.push(format!(
-                "[chat-bridge WARNING] {agent} was asked a question (reply ID {}) {} min \
+                "[agentctl chat bridge] WARNING: {agent} was asked a question (reply ID {}) {} min \
                  ago and its transcript shows it worked on without printing a reply, so \
                  nothing was posted. {agent} has been asked to send it.",
                 miss.reply_id,
@@ -768,14 +768,20 @@ impl ReplySourceWatch {
                          10 minutes; its replies are paced, never stopped"
                     ));
                     owner.push(format!(
-                        "[chat-bridge WARNING] {agent}'s replies in one thread look like a loop: \
+                        "[agentctl chat bridge] WARNING: {agent}'s replies in one thread look like a loop: \
                          more than 60 in 10 minutes. They keep going, paced at 8 a minute, and \
                          nothing is stopped; ask {agent} to look at it if this is not expected."
                     ));
                 }
             }
         }
-        post_owner_notices(owner, state, transport, "capture-miss warning");
+        post_owner_notices(
+            owner,
+            state,
+            transport,
+            "capture-miss warning",
+            chat_runtime::BridgeLevel::Warning,
+        );
         self.tell_coordinator(state, manager, stop, delivery, now);
         self.announce_held(state, manager, stop, delivery, now);
         self.record(state, &source, now);
@@ -1022,7 +1028,7 @@ impl ReplySourceWatch {
 /// The notice that tells the coordinator of the replies `held` back as stale at `now`.
 pub(super) fn held_notice(state: &BridgeState, held: &[HeldReply], now: u64) -> String {
     let mut lines = vec![format!(
-        "[chat-bridge] The chat bridge restarted and is holding back {} of your replies that it \
+        "[agentctl chat bridge] NOTICE: The chat bridge restarted and is holding back {} of your replies that it \
 had not sent: each was captured long ago, or its thread has moved on, so it is not sent unless \
 you say so. For each, send it as it is, or drop it (to change it, drop it and send the new text \
 with `agentctl chat reply`):",
@@ -1086,7 +1092,7 @@ delivered), and the bridge holds no reply to it",
         ),
         Kind::ScreenTable => {
             return format!(
-                "[chat-bridge WARNING] The chat bridge could read your reply to the chat request \
+                "[agentctl chat bridge] WARNING: The chat bridge could read your reply to the chat request \
 with reply ID {} only from the screen, which can draw its table mangled, and your transcript holds \
 no such block. It posted it with a warning line (#2420). If the table reads wrong, send that reply \
 again {send}. This notice is sent only once.",
@@ -1095,7 +1101,7 @@ again {send}. This notice is sent only once.",
         }
     };
     format!(
-        "[chat-bridge WARNING] The chat bridge did not send your reply to the chat request with \
+        "[agentctl chat bridge] WARNING: The chat bridge did not send your reply to the chat request with \
 reply ID {}: {what}. Send that reply again {send}. If you already sent it another way, ignore \
 this notice; it is sent only once.",
         miss.reply_id

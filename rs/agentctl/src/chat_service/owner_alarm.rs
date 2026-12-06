@@ -5,7 +5,7 @@
 //! scan logs it and lists it in `delivery-alarm.json`, but nobody reads either while it waits:
 //! on 2026-11-01 eight of the owner's messages waited up to an hour behind a draft in a Muse
 //! coordinator's editor while the agent kept looking busy. So once a request has waited
-//! undelivered for the alarm's duration, the bridge posts a `[chat-bridge WARNING]` to the
+//! undelivered for the alarm's duration, the bridge posts an `[agentctl chat bridge] WARNING:` notice to the
 //! chat saying how many wait, for how long, and the reason the last attempt gave; it says so
 //! again every as long until they are delivered, and then says once that delivery resumed. A
 //! request that waits only because its agent is busy ([`waiting_on_busy_agent`]) is no fault and
@@ -46,7 +46,7 @@
 //! thread, and one without threads posts at the top level. The resolved message is kept rather
 //! than deleted so the channel keeps the record that the episode happened and when it ended;
 //! deleting it would also race a reader who is looking at, or replying to, the warning. The
-//! other `[chat-bridge WARNING]` posters were
+//! other `[agentctl chat bridge] WARNING:` posters were
 //! checked for the same stacking: the capture-miss warnings in `reply_source` and the
 //! stale-composer notice each post once per event, and the watcher's notices already replace
 //! their unread predecessor, so this episode warning is the only repeating one.
@@ -56,7 +56,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::chat_runtime::{DeliveryEntry, RequestCapacityHold, RequestPhase};
+use crate::chat_runtime::{BridgeLevel, DeliveryEntry, RequestCapacityHold, RequestPhase};
 use crate::forward_compat::KeptKeys;
 
 /// The default `--owner-alarm-after`.
@@ -72,8 +72,9 @@ pub(crate) const SILENCE_FILE: &str = "owner-alarm-silence.json";
 pub(crate) const STATE_SCHEMA: &str = "agentctl-chat-owner-alarm/v1";
 /// Schema of `owner-alarm-silence.json`.
 pub(crate) const SILENCE_SCHEMA: &str = "agentctl-chat-owner-alarm-silence/v1";
-/// The start of every notice, so a reader can tell it from a message the agent wrote.
-const WARNING: &str = "[chat-bridge WARNING] ";
+/// The start of every warning notice (#2817): the bridge's WHO tag and the
+/// WARNING level, so a reader can tell it from a message the agent wrote.
+const WARNING: &str = "[agentctl chat bridge] WARNING: ";
 /// Characters of a delivery error a notice quotes.
 const REASON_CHARS: usize = 600;
 /// How often the warning about a full request population repeats while it stays full (#2338).
@@ -102,6 +103,9 @@ pub(crate) enum Place {
 pub(crate) struct Notice {
     pub(crate) text: String,
     pub(crate) place: Place,
+    /// The level the poster stamps after the bridge tag (#2817); a text
+    /// that already carries a tag and level keeps those.
+    pub(crate) level: BridgeLevel,
 }
 
 /// One episode of held requests, from the first warning until delivery resumes, as
@@ -322,6 +326,7 @@ pub(crate) fn gap_reconcile_notice(
     Notice {
         text: format!("{WARNING}{}", reconcile.owner_notice(agent)),
         place: Place::TopLevel,
+        level: BridgeLevel::Warning,
     }
 }
 
@@ -382,7 +387,7 @@ impl OwnerAlarm {
             }
             return vec![Notice {
                 text: format!(
-                    "[chat-bridge] Resolved {}: the bridge admits new messages to {agent} again. \
+                    "[agentctl chat bridge] NOTICE: Resolved {}: the bridge admits new messages to {agent} again. \
                      New messages were held from {} for {} min because the bridge's request \
                      store was full; the held messages are admitted and delivered now, in order.",
                     crate::chat_trace::et_clock((now_millis / 1_000) as f64),
@@ -390,6 +395,7 @@ impl OwnerAlarm {
                     minutes(now_millis.saturating_sub(episode.held_since_millis)),
                 ),
                 place: Place::TopLevel,
+                level: BridgeLevel::Notice,
             }];
         };
         let due = match &self.capacity {
@@ -430,6 +436,7 @@ impl OwnerAlarm {
                 minutes(repeat),
             ),
             place: Place::TopLevel,
+            level: BridgeLevel::Warning,
         }]
     }
 
@@ -502,6 +509,7 @@ impl OwnerAlarm {
             notices.push(Notice {
                 text,
                 place: Place::TopLevel,
+                level: BridgeLevel::Warning,
             });
         }
         self.quarantines_known
@@ -551,7 +559,7 @@ impl OwnerAlarm {
                         .first_post_millis
                         .unwrap_or(episode.started_at_millis);
                     let resolved = format!(
-                        "[chat-bridge] Resolved {}: your messages to {agent} are being \
+                        "[agentctl chat bridge] NOTICE: Resolved {}: your messages to {agent} are being \
                          delivered again. {} held for {} min (first warning {}, \
                          {} warning update(s)).",
                         crate::chat_trace::et_clock((now_millis / 1_000) as f64),
@@ -568,7 +576,11 @@ impl OwnerAlarm {
                         (true, Some(warning)) => format!("{warning}\n{resolved}"),
                         _ => resolved,
                     };
-                    notices.push(Notice { text, place });
+                    notices.push(Notice {
+                        text,
+                        place,
+                        level: BridgeLevel::Notice,
+                    });
                 }
             }
             return notices;
@@ -670,6 +682,7 @@ impl OwnerAlarm {
         notices.push(Notice {
             text: warning,
             place,
+            level: BridgeLevel::Warning,
         });
         notices
     }
@@ -756,7 +769,7 @@ mod tests {
         assert_eq!(notices[0].place, Place::EpisodeRoot);
         assert_eq!(
             notices[0].text,
-            "[chat-bridge WARNING] 1 of your messages to coord5 has not reached it, the oldest \
+            "[agentctl chat bridge] WARNING: 1 of your messages to coord5 has not reached it, the oldest \
              sent 5 min ago (20:40 ET, \"message a\"). Why: request remains pending: pane wJ:pGY: \
              the Muse editor holds a draft that agentctl did not type (41 characters on 1 \
              row(s)); a person may be typing it. Text that agentctl did not type is in coord5's \
@@ -776,7 +789,7 @@ mod tests {
             }
         );
         assert!(again[0].text.starts_with(
-            "[chat-bridge WARNING] 1 of your messages to coord5 has not reached it, the \
+            "[agentctl chat bridge] WARNING: 1 of your messages to coord5 has not reached it, the \
              oldest sent 10 min ago (20:40 ET"
         ));
         assert!(
@@ -791,7 +804,7 @@ mod tests {
         assert_eq!(resumed.len(), 1);
         assert!(
             resumed[0].text.starts_with(
-                "[chat-bridge WARNING] 1 of your messages to coord5 has not reached it, the \
+                "[agentctl chat bridge] WARNING: 1 of your messages to coord5 has not reached it, the \
                  oldest sent 10 min ago (20:40 ET"
             ),
             "{}",
@@ -799,7 +812,7 @@ mod tests {
         );
         assert!(
             resumed[0].text.ends_with(
-                "[chat-bridge] Resolved 20:51 ET: your messages to coord5 are being delivered \
+                "[agentctl chat bridge] NOTICE: Resolved 20:51 ET: your messages to coord5 are being delivered \
                  again. 1 message was held for 6 min (first warning 20:45 ET, 2 warning \
                  update(s))."
             ),
@@ -1033,7 +1046,7 @@ mod tests {
         let notices = due(&mut alarm, &entries, minute(12));
         assert_eq!(
             texts(&notices),
-            ["[chat-bridge WARNING] Your message to coord5 sent 2 min ago (\"message new\") was \
+            ["[agentctl chat bridge] WARNING: Your message to coord5 sent 2 min ago (\"message new\") was \
               quarantined as a PROBABLE MISROUTE: it may have reached another pane, or no agent \
               at all, and it will not be sent again by itself. Why: pane wJ:pGY: PROBABLE \
               MISROUTE, quarantined: target shows it. If coord5 does not act on it, send it \

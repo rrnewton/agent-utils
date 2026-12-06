@@ -476,7 +476,7 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
     let first = owner.lines().next().expect("first line");
     assert!(
         first.starts_with(&format!(
-            "[chat-bridge ALARM] The request store was full, so the chat bridge closed OWNER request {owner_key} (reply ID aaaaaa_1) while it still awaited your reply"
+            "[agentctl chat bridge] ERROR: The request store was full, so the chat bridge closed OWNER request {owner_key} (reply ID aaaaaa_1) while it still awaited your reply"
         )),
         "{first}"
     );
@@ -487,7 +487,7 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
         48 * HOUR,
         None,
     );
-    assert!(!other.contains("[chat-bridge ALARM]"), "{other}");
+    assert!(!other.contains("[agentctl chat bridge] ERROR:"), "{other}");
     assert!(
         other.contains("1 chat request(s) had no captured reply"),
         "{other}"
@@ -499,7 +499,7 @@ fn a_closed_owner_request_awaiting_a_reply_gets_an_alarm_line_naming_its_key() {
         48 * HOUR,
         None,
     );
-    assert_eq!(both.matches("[chat-bridge ALARM]").count(), 1, "{both}");
+    assert_eq!(both.matches("[agentctl chat bridge] ERROR:").count(), 1, "{both}");
     assert!(
         both.contains(&owner_key) && !both.lines().next().unwrap_or_default().contains(&other_key)
     );
@@ -551,7 +551,7 @@ fn a_full_store_puts_one_alarm_line_in_the_agents_pane_at_once() {
     assert!(
         told[0]
             .0
-            .starts_with("[chat-bridge ALARM] The chat bridge's request store is FULL ("),
+            .starts_with("[agentctl chat bridge] ERROR: The chat bridge's request store is FULL ("),
         "{}",
         told[0].0
     );
@@ -614,7 +614,7 @@ fn the_full_store_warning_repeats_hourly_and_clears_once() {
         assert_eq!(notices.len(), 1);
         let text = &notices[0].text;
         assert!(
-            text.starts_with("[chat-bridge WARNING] New messages to"),
+            text.starts_with("[agentctl chat bridge] WARNING: New messages to"),
             "{text}"
         );
         assert!(
@@ -642,7 +642,7 @@ fn the_full_store_warning_repeats_hourly_and_clears_once() {
     }
     assert_eq!(posted.len(), 3, "{posted:?}");
     assert!(
-        posted[2][0].text.starts_with("[chat-bridge] Resolved"),
+        posted[2][0].text.starts_with("[agentctl chat bridge] NOTICE: Resolved"),
         "{:?}",
         posted[2]
     );
@@ -739,7 +739,7 @@ fn the_agent_is_warned_at_the_high_water_mark_once_and_told_below_the_low_water_
     assert_eq!(told.len(), 1);
     assert!(
         told[0].0.starts_with(
-            "[chat-bridge WARNING] The chat bridge's request store is 90% full (1844 of 2048"
+            "[agentctl chat bridge] WARNING: The chat bridge's request store is 90% full (1844 of 2048"
         ),
         "{}",
         told[0].0
@@ -1288,7 +1288,7 @@ fn the_summary_names_the_bridge_the_sender_and_the_date_and_cuts_snippets() {
     };
     let body = agent_notice(&batch, &state, 48 * HOUR, None);
     assert!(
-        body.starts_with("[chat-bridge #spaces/example]"),
+        body.starts_with("[agentctl chat bridge] NOTICE: 2 chat request(s) in spaces/example"),
         "{}",
         body.lines().next().unwrap_or_default()
     );

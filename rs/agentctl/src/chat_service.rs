@@ -1300,7 +1300,7 @@ fn spawn_trace_driver(
                     &channel,
                     None,
                     &uuid,
-                    &format!("{agent} main session trace, {today} ET"),
+                    &crate::chat_trace::trace_root_text(&agent, &today),
                     metadata,
                     &mut metadata_ok,
                 ) {
@@ -6909,9 +6909,12 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
         if alive {
             continue;
         }
-        let body = format!(
-            "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
-            binding.agent_name
+        let body = chat_runtime::bridge_post_text(
+            chat_runtime::BridgeLevel::Warning,
+            &format!(
+                "Binding to {} ended: the agent stopped. Messages in this thread now go to the coordinator.",
+                binding.agent_name
+            ),
         );
         let notice = chat_runtime::BangPost {
             operation_id: chat_runtime::relay_receipt_operation_id(
@@ -7893,6 +7896,7 @@ impl ApprovalRelay {
                     relay.post(
                         state,
                         reborrow(&mut transport),
+                        chat_runtime::BridgeLevel::Notice,
                         &format!("(still waiting) {text}"),
                     );
                     if let Some(id) = approval["id"].as_str() {
@@ -7941,7 +7945,12 @@ impl ApprovalRelay {
                         || event.data["class"] == "refused" =>
                 {
                     let text = crate::headless::approval::refused_text(&label, &event.data);
-                    self.post(state, reborrow(&mut transport), &text);
+                    self.post(
+                        state,
+                        reborrow(&mut transport),
+                        chat_runtime::BridgeLevel::Warning,
+                        &text,
+                    );
                 }
                 "approval.decided" => {
                     let before = self.held.len();
@@ -7953,7 +7962,12 @@ impl ApprovalRelay {
                         if let Some(text) =
                             crate::headless::approval::decided_text(&label, &event.data)
                         {
-                            self.post(state, reborrow(&mut transport), &text);
+                            self.post(
+                                state,
+                                reborrow(&mut transport),
+                                chat_runtime::BridgeLevel::Notice,
+                                &text,
+                            );
                         }
                     }
                 }
@@ -7967,7 +7981,12 @@ impl ApprovalRelay {
         {
             let (id, data, _) = self.held.remove(index);
             let text = crate::headless::approval::request_text(&label, &data);
-            self.post(state, reborrow(&mut transport), &text);
+            self.post(
+                state,
+                reborrow(&mut transport),
+                chat_runtime::BridgeLevel::Notice,
+                &text,
+            );
             self.posted.insert(id);
         }
     }
@@ -7976,6 +7995,7 @@ impl ApprovalRelay {
         &mut self,
         state: &BridgeState,
         transport: Option<&mut dyn RootMessageTransport>,
+        level: chat_runtime::BridgeLevel,
         body: &str,
     ) {
         let configuration = state.config();
@@ -7998,9 +8018,11 @@ impl ApprovalRelay {
                 return;
             }
         };
+        // #2817: an approval post is the bridge speaking, tagged and italic.
+        let body = chat_runtime::bridge_post_text(level, body);
         let submission = RootMessageSubmission {
             channel_id: channel,
-            body,
+            body: &body,
             request_id: &request_id,
         };
         if let Err(error) = chat_runtime::validate_root_message_submission(&submission) {
@@ -8010,7 +8032,7 @@ impl ApprovalRelay {
         match transport.publish_root(submission) {
             Ok(message) => service_log(format_args!(
                 "agentctl: posted to {channel} ({message}): {}",
-                crate::headless::events::excerpt(body, 160)
+                crate::headless::events::excerpt(&body, 160)
             )),
             Err(error) => service_log(format_args!("agentctl: approval post failed: {error}")),
         }
@@ -8520,6 +8542,12 @@ fn post_alarm_notices(
         return;
     };
     for notice in notices {
+        // #2817: the wire body carries the bridge tag and level, in italics;
+        // a restored warning in the old wording renames here.
+        let notice = owner_alarm::Notice {
+            text: chat_runtime::bridge_post_text(notice.level, &notice.text),
+            ..notice
+        };
         if let owner_alarm::Place::Replace {
             message_id,
             thread_id,
@@ -8775,6 +8803,7 @@ fn post_owner_notices(
     state: &BridgeState,
     transport: Option<&mut dyn RootMessageTransport>,
     label: &str,
+    level: chat_runtime::BridgeLevel,
 ) {
     if notices.is_empty() {
         return;
@@ -8792,6 +8821,8 @@ fn post_owner_notices(
         return;
     };
     for notice in notices {
+        // #2817: the wire body carries the bridge tag and level, in italics.
+        let notice = chat_runtime::bridge_post_text(level, &notice);
         let request_id = match chat_runtime::random_operation_uuid() {
             Ok(id) => id,
             Err(error) => {
@@ -18779,7 +18810,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("held");
         assert_eq!(held.len(), 1, "{held:?}");
         let notice = reply_source::held_notice(&state, &held, now);
-        assert!(notice.starts_with("[chat-bridge]"), "{notice}");
+        assert!(notice.starts_with("[agentctl chat bridge] NOTICE:"), "{notice}");
         assert!(notice.contains("\"the deploy is done\""), "{notice}");
         assert!(notice.contains(" chat held --bridge-state "), "{notice}");
         let handle = held[0].handle();
@@ -18892,7 +18923,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert!(
-            roots.posts[0].1.contains("with a table"),
+            roots.posts[0]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING: _")
+                && roots.posts[0].1.contains("with a table"),
             "{}",
             roots.posts[0].1
         );
@@ -19302,7 +19336,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert!(
-            roots.posts[0].1.contains("2 late continuation(s)"),
+            roots.posts[0]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING: _")
+                && roots.posts[0].1.contains("2 late continuation(s)"),
             "{}",
             roots.posts[0].1
         );
@@ -19630,7 +19667,10 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         watch.step(&running, &manager, &stop, delivery, Some(&mut roots));
         assert_eq!(roots.posts.len(), 1, "{:?}", roots.posts);
         assert!(
-            roots.posts[0].1.contains("nothing was posted"),
+            roots.posts[0]
+                .1
+                .starts_with("[agentctl chat bridge] WARNING: _")
+                && roots.posts[0].1.contains("nothing was posted"),
             "{}",
             roots.posts[0].1
         );
@@ -19693,7 +19733,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             .expect("posted from the transcript");
         assert!(
             stored.starts_with(
-                "[chat-bridge warning: missed when printed, posted from the transcript "
+                "[agentctl chat bridge] WARNING: missed when printed, posted from the transcript "
             ),
             "{stored}"
         );
@@ -19984,8 +20024,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         // episode had a root message, so its restart restored Replace),
         // and the resolved line says how long the hold lasted.
         assert!(
-            resumed_text.starts_with("[chat-bridge WARNING]")
-                && resumed_text.contains("\n[chat-bridge] Resolved ")
+            resumed_text.starts_with("[agentctl chat bridge] WARNING:")
+                && resumed_text.contains("\n[agentctl chat bridge] NOTICE: Resolved ")
                 && resumed_text.contains(" ET: ")
                 && resumed_text.contains("your messages to coordinator are being delivered again.")
                 && resumed_text.contains("was held for "),
@@ -20046,7 +20086,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.updates.len(), 1, "{:?}", roots.updates);
         assert_eq!(roots.updates[0].0, "spaces/example/messages/post-1");
         assert!(
-            roots.updates[0].1.starts_with("[chat-bridge WARNING]"),
+            roots.updates[0].1.starts_with("[agentctl chat bridge] WARNING:"),
             "{}",
             roots.updates[0].1
         );
@@ -20070,8 +20110,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(roots.updates[1].0, "spaces/example/messages/post-1");
         // #1160: the warning text survives; the resolution is appended under it.
         assert!(
-            roots.updates[1].1.starts_with("[chat-bridge WARNING]")
-                && roots.updates[1].1.contains("\n[chat-bridge] Resolved ")
+            roots.updates[1].1.starts_with("[agentctl chat bridge] WARNING:")
+                && roots.updates[1].1.contains("\n[agentctl chat bridge] NOTICE: Resolved ")
                 && roots.updates[1].1.contains(" ET: "),
             "{}",
             roots.updates[1].1
@@ -20240,6 +20280,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             &state,
             Some(&mut roots),
             "capture-miss warning",
+            chat_runtime::BridgeLevel::Warning,
         );
         let warnings = &roots.posts[roots.posts.len() - 2..];
         assert_eq!(
@@ -20263,11 +20304,13 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         relay.post(
             &state,
             Some(&mut roots),
+            chat_runtime::BridgeLevel::Notice,
             &crate::headless::approval::request_text("coordinator", &data),
         );
         relay.post(
             &state,
             Some(&mut roots),
+            chat_runtime::BridgeLevel::Warning,
             &crate::headless::approval::refused_text(
                 "coordinator",
                 &json!({"id": "a1", "decision": "approve", "message": "too late"}),
@@ -20278,7 +20321,12 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
             &json!({"id": "a1", "tool": "Bash", "summary": "ls", "decision": "approved", "by": "chat:owner"}),
         )
         .expect("decided text");
-        relay.post(&state, Some(&mut roots), &decided);
+        relay.post(
+            &state,
+            Some(&mut roots),
+            chat_runtime::BridgeLevel::Notice,
+            &decided,
+        );
         let approvals = &roots.posts[roots.posts.len() - 3..];
         assert_agentctl_tagged(&approvals[0].1, "approval request post", "NOTICE");
         assert_agentctl_tagged(&approvals[1].1, "approval refused post", "WARNING");
@@ -20407,7 +20455,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert_eq!(channel, "spaces/example");
         assert!(
             body.starts_with(
-                "[chat-bridge WARNING] 1 of your messages to coordinator has not reached it, the \
+                "[agentctl chat bridge] WARNING: _1 of your messages to coordinator has not reached it, the \
                  oldest sent 0 min ago ("
             ) && body.contains(" ET, \"request\"). Why: request remains pending:"),
             "{body}"
@@ -20426,8 +20474,8 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         );
         // #1160: the reposted message carries the warning plus its resolution.
         assert!(
-            roots.posts[1].1.starts_with("[chat-bridge WARNING]")
-                && roots.posts[1].1.contains("\n[chat-bridge] Resolved ")
+            roots.posts[1].1.starts_with("[agentctl chat bridge] WARNING:")
+                && roots.posts[1].1.contains("\n[agentctl chat bridge] NOTICE: Resolved ")
                 && roots.posts[1].1.contains(" ET: "),
             "{}",
             roots.posts[1].1

@@ -166,7 +166,7 @@ impl GapReconcile {
     #[must_use]
     pub fn agent_notice(&self) -> String {
         let mut text = format!(
-            "[chat-bridge ALARM] The chat provider reported a gap in its event stream ({}). The \
+            "[agentctl chat bridge] ERROR: The chat provider reported a gap in its event stream ({}). The \
              bridge did not stop: it kept running from the gap's far side, and the messages sent \
              in the gap's window ({}) are being admitted from the channel's history (the rescan \
              reads the last {} h), so they reach you as normal requests; copies already delivered \

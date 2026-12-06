@@ -475,6 +475,17 @@ fn split_long(text: &str, max: usize) -> Vec<String> {
     out.into_iter().filter(|p| !p.is_empty()).collect()
 }
 
+/// The trace thread's root post (#2817): bridge-authored, so it carries
+/// the bridge tag in italics. Trace entries below it are the agent's own
+/// transcript text and stay untagged.
+#[must_use]
+pub fn trace_root_text(agent: &str, today: &str) -> String {
+    crate::chat_runtime::bridge_post_text(
+        crate::chat_runtime::BridgeLevel::Notice,
+        &format!("{agent} main session trace, {today} ET"),
+    )
+}
+
 /// The trace thread id for a root post: `<channel>/threads/<ts>` from the
 /// root receipt's `<channel>/messages/<ts>` message id.
 #[must_use]
@@ -908,6 +919,14 @@ mod tests {
         assert_eq!(
             note_omission("[3 trace posts omitted]\nbody", 2),
             "[5 trace posts omitted]\nbody"
+        );
+    }
+
+    #[test]
+    fn trace_root_carries_the_bridge_tag() {
+        assert_eq!(
+            trace_root_text("coord", "2026-12-05"),
+            "[agentctl chat bridge] NOTICE: _coord main session trace, 2026-12-05 ET_"
         );
     }
 

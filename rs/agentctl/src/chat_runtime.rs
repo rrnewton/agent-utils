@@ -6214,7 +6214,7 @@ pub(crate) const SCREEN_FALLBACK_AFTER: Duration = Duration::from_secs(60);
 /// The line put above a reply whose table was read only from the screen (#2420 C3): it is
 /// posted, never refused, with this warning that the table may be drawn mangled.
 pub(crate) const SCREEN_TABLE_WARNING: &str =
-    "[chat-bridge warning: table read from the screen, it may be garbled]";
+    "[agentctl chat bridge] WARNING: table read from the screen, it may be garbled";
 /// Most screen blocks remembered as held back before the memory starts over.
 const MAX_HELD_SCREEN_BLOCKS: usize = 4_096;
 /// Screen blocks held back, by `transcript_digest`: when a capture first read each, in Unix
@@ -9412,16 +9412,20 @@ impl BridgeState {
                         if !receipt_posted {
                             match self.outbound_transport() {
                                 Ok(Some(mut transport)) => {
+                                    // #2817: the bridge posts the receipt
+                                    // in its own voice, tagged; the
+                                    // operation ID names the tagged body.
+                                    let text = bridge_post_text(BridgeLevel::Notice, text);
                                     let operation_id = relay_receipt_operation_id(
                                         &message.channel_id,
                                         &message.thread_id,
                                         &message.message_id,
-                                        text,
+                                        &text,
                                     );
                                     let submission = ReplySubmission {
                                         channel_id: &message.channel_id,
                                         thread_id: &message.thread_id,
-                                        body: text,
+                                        body: &text,
                                         request_id: &operation_id,
                                         metadata: None,
                                     };
@@ -10659,7 +10663,11 @@ impl BridgeState {
             self.admission_boundary()?;
         }
         let mut bang_posts: Vec<BangPost> = Vec::new();
-        for post in &bang_candidates {
+        for candidate in &bang_candidates {
+            // #2817: the queued answer carries the bridge tag; the send
+            // applies it again for files an older build queued.
+            let mut post = candidate.clone();
+            post.body = bridge_post_text(BridgeLevel::Notice, &post.body);
             let path = self.bang_post_path(&post.operation_id);
             if fs::symlink_metadata(&path).is_err() {
                 if let Some(parent) = path.parent() {
@@ -10670,9 +10678,9 @@ impl BridgeState {
                         true,
                     )?;
                 }
-                write_document(&path, post)?;
+                write_document(&path, &post)?;
             }
-            bang_posts.push(post.clone());
+            bang_posts.push(post);
         }
         if !bang_posts.is_empty() {
             agent::sync_directory(&self.root.join("bang-posts"))?;
@@ -17839,10 +17847,13 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     continue;
                 }
             }
+            // #2817: tag at the send too, so a post an older build queued
+            // still posts in the current wording.
+            let body = bridge_post_text(BridgeLevel::Notice, &post.body);
             let submission = ReplySubmission {
                 channel_id: &post.channel_id,
                 thread_id: &post.thread_id,
-                body: &post.body,
+                body: &body,
                 request_id: &post.operation_id,
                 metadata: None,
             };
@@ -18040,7 +18051,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             if let Some(parent) = path.parent() {
                 agent::create_private_directory(parent, "chat bang post directory", true, true)?;
             }
-            write_document(&path, post)?;
+            // #2817: a queued answer carries the bridge tag (a caller that
+            // already tagged a warning keeps its level).
+            let mut post = post.clone();
+            post.body = bridge_post_text(BridgeLevel::Notice, &post.body);
+            write_document(&path, &post)?;
         }
         Ok(())
     }
@@ -24629,6 +24644,205 @@ fn late_reply_prefix(late_block: bool, captured_at_millis: u64, now: u64) -> Opt
             format_age(now, captured_at_millis)
         )
     })
+}
+
+/// The WHO tag every bridge-authored post carries first (#2817
+/// agentctl-chat-bridge-authored-prefix, owner wording 2026-12-05): the
+/// deterministic infra speaking, never an agent. Agent replies carry the
+/// agent's own `[name]` line instead (#2840), so the two never read alike:
+/// the bridge tag is multi-word inside its brackets, an agent name is one
+/// token.
+pub(crate) const BRIDGE_TAG: &str = "[agentctl chat bridge] ";
+
+/// The level a bridge-authored notice carries after [`BRIDGE_TAG`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BridgeLevel {
+    /// Information: bang answers, binding and repoint notices, receipts,
+    /// approvals and resolved lines.
+    Notice,
+    /// Something the owner should act on, or know went wrong.
+    Warning,
+    /// A failure that needs a person: store-full alarms and watcher owner
+    /// alarms.
+    Error,
+}
+
+impl BridgeLevel {
+    fn word(self) -> &'static str {
+        match self {
+            Self::Notice => "NOTICE",
+            Self::Warning => "WARNING",
+            Self::Error => "ERROR",
+        }
+    }
+}
+
+/// One bridge-authored chat post: `body` behind [`BRIDGE_TAG`] and `level`,
+/// with the body in italics so deterministic infra reads differently from an
+/// agent. The tag sits outside the italics, so searching the plain tag finds
+/// the post. Idempotent: a body already tagged keeps its level and gains no
+/// second tag and no second italics. An empty body stays empty, so tagging
+/// never makes a body the outbound validation would refuse valid.
+#[must_use]
+pub(crate) fn bridge_post_text(level: BridgeLevel, body: &str) -> String {
+    bridge_tagged(level, body, true)
+}
+
+/// One bridge-authored notice typed into an agent's pane: the same tag and
+/// level as a chat post, without italics, since a terminal shows the
+/// markers as literal text.
+#[must_use]
+pub(crate) fn bridge_pane_text(level: BridgeLevel, body: &str) -> String {
+    bridge_tagged(level, body, false)
+}
+
+fn bridge_tagged(level: BridgeLevel, body: &str, italic: bool) -> String {
+    if body.trim().is_empty() {
+        return body.to_owned();
+    }
+    let (level, rest) = strip_bridge_lead(level, body);
+    let rest = if italic {
+        italicize_lines(rest.as_ref())
+    } else {
+        rest.into_owned()
+    };
+    format!("{BRIDGE_TAG}{}: {rest}", level.word())
+}
+
+/// Split a known lead tag off `body`, giving the level it carried (or
+/// `level` when it carried none) and the remaining text. Legacy
+/// `[chat-bridge…]` leads, the interim `[agentctl]` lead, and the watcher's
+/// `[agentctl watch-agents]` lead rename here, so a restored warning or a
+/// queued post from an older build posts in the current wording.
+fn strip_bridge_lead(level: BridgeLevel, body: &str) -> (BridgeLevel, std::borrow::Cow<'_, str>) {
+    use std::borrow::Cow;
+    if let Some(rest) = body.strip_prefix(BRIDGE_TAG) {
+        for (word, carried) in [
+            ("NOTICE: ", BridgeLevel::Notice),
+            ("WARNING: ", BridgeLevel::Warning),
+            ("ERROR: ", BridgeLevel::Error),
+        ] {
+            if let Some(rest) = rest.strip_prefix(word) {
+                return (carried, Cow::Borrowed(rest));
+            }
+        }
+        return (level, Cow::Borrowed(rest));
+    }
+    for (lead, carried) in [
+        ("[chat-bridge WARNING] ", BridgeLevel::Warning),
+        ("[chat-bridge ALARM] ", BridgeLevel::Error),
+        ("[chat-bridge] ", BridgeLevel::Notice),
+    ] {
+        if let Some(rest) = body.strip_prefix(lead) {
+            return (carried, Cow::Borrowed(rest));
+        }
+    }
+    if let Some(rest) = body.strip_prefix("[chat-bridge warning: ") {
+        // The old whole-line form: "[chat-bridge warning: <text>]".
+        let rest = rest.strip_suffix(']').unwrap_or(rest);
+        return (BridgeLevel::Warning, Cow::Borrowed(rest));
+    }
+    if let Some(rest) = body.strip_prefix("[agentctl watch-agents] ") {
+        return (
+            BridgeLevel::Error,
+            Cow::Owned(format!("watch-agents: {rest}")),
+        );
+    }
+    if let Some(rest) = body.strip_prefix("[agentctl]") {
+        return (level, Cow::Borrowed(rest.trim_start_matches([' ', '\t'])));
+    }
+    (level, Cow::Borrowed(body))
+}
+
+/// Italicize the prose lines of `body`, keeping its structure readable: the
+/// tag stays outside, list and heading markers stay, and lines whose markup
+/// would not survive (code fences and their contents, table rows, quoted
+/// text, lines with an underscore outside code spans) stay plain, marked by
+/// the tag alone. `_…_` is the italic form Slack mrkdwn, Discord and
+/// Google Chat all render. Applying it twice changes nothing the second
+/// time.
+fn italicize_lines(body: &str) -> String {
+    let mut out = String::with_capacity(body.len() + 16);
+    let mut in_fence = false;
+    for (index, line) in body.split('\n').enumerate() {
+        if index > 0 {
+            out.push('\n');
+        }
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            out.push_str(line);
+        } else if in_fence {
+            out.push_str(line);
+        } else {
+            out.push_str(&italicize_line(line));
+        }
+    }
+    out
+}
+
+fn italicize_line(line: &str) -> String {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty()
+        || trimmed.starts_with(BRIDGE_TAG)
+        || trimmed.starts_with('>')
+        || trimmed.starts_with('|')
+    {
+        return line.to_owned();
+    }
+    let indent = &line[..line.len() - trimmed.len()];
+    let hashes = trimmed.len() - trimmed.trim_start_matches('#').len();
+    if (1..=6).contains(&hashes) && trimmed[hashes..].starts_with(' ') {
+        let (marker, content) = trimmed.split_at(hashes + 1);
+        return format!("{indent}{marker}{}", wrap_italic(content));
+    }
+    if let Some(marker_len) = list_marker_len(trimmed) {
+        let (marker, content) = trimmed.split_at(marker_len);
+        return format!("{indent}{marker}{}", wrap_italic(content));
+    }
+    format!("{indent}{}", wrap_italic(trimmed))
+}
+
+/// The marker length of a list item at the start of `trimmed`, marker and
+/// following space included, or `None` when it starts no list item.
+fn list_marker_len(trimmed: &str) -> Option<usize> {
+    if trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ") {
+        return Some(2);
+    }
+    let digits = trimmed.len() - trimmed.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    if digits > 0 && (trimmed[digits..].starts_with(". ") || trimmed[digits..].starts_with(") ")) {
+        return Some(digits + 2);
+    }
+    None
+}
+
+fn wrap_italic(text: &str) -> String {
+    if italic_safe(text) {
+        format!("_{text}_")
+    } else {
+        text.to_owned()
+    }
+}
+
+/// Whether wrapping `text` in `_…_` keeps its markup intact: it is not
+/// already wrapped, and it holds no underscore outside a code span that
+/// could pair with the delimiters (a link's underscored URL, a snake_case
+/// word). Code spans keep their underscores literal, so they are safe.
+fn italic_safe(text: &str) -> bool {
+    if text.len() >= 2
+        && ((text.starts_with('_') && text.ends_with('_'))
+            || (text.starts_with('*') && text.ends_with('*')))
+    {
+        return false;
+    }
+    let mut in_code = false;
+    for character in text.chars() {
+        match character {
+            '`' => in_code = !in_code,
+            '_' if !in_code => return false,
+            _ => {}
+        }
+    }
+    true
 }
 
 fn outbound_text(agent_label: &str, body: &str) -> String {
@@ -50672,6 +50886,134 @@ a fence ```sh here, ~~~~ there, and one ``\u{200b}` hidden"
                 format!("[coord] {sentence}")
             );
         }
+    }
+
+    #[test]
+    fn bridge_post_text_tags_levels_and_renames_legacy_leads() {
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "Bound to worker."),
+            "[agentctl chat bridge] NOTICE: _Bound to worker._"
+        );
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Warning, "[chat-bridge WARNING] held"),
+            "[agentctl chat bridge] WARNING: _held_"
+        );
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "[chat-bridge ALARM] full"),
+            "[agentctl chat bridge] ERROR: _full_"
+        );
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Warning, "[chat-bridge] Resolved 20:51 ET"),
+            "[agentctl chat bridge] NOTICE: _Resolved 20:51 ET_"
+        );
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Warning, "[agentctl] Not delivered: gone"),
+            "[agentctl chat bridge] WARNING: _Not delivered: gone_"
+        );
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "[agentctl watch-agents] jammed"),
+            "[agentctl chat bridge] ERROR: _watch-agents: jammed_"
+        );
+        // Idempotent, level-keeping, and empty-safe.
+        let once = bridge_post_text(BridgeLevel::Warning, "held");
+        assert_eq!(bridge_post_text(BridgeLevel::Notice, &once), once);
+        assert_eq!(bridge_post_text(BridgeLevel::Notice, "  \n"), "  \n");
+        // A pane notice carries the tag without italics markers.
+        assert_eq!(
+            bridge_pane_text(BridgeLevel::Error, "[chat-bridge ALARM] full"),
+            "[agentctl chat bridge] ERROR: full"
+        );
+    }
+
+    #[test]
+    fn bridge_italics_survive_tricky_bodies_and_round_trip() {
+        // Strip the tag and level, then the italics this helper added, and
+        // the original body comes back for bodies italics can carry.
+        fn round_trip(body: &str) -> String {
+            let tagged = bridge_post_text(BridgeLevel::Warning, body);
+            let rest = tagged
+                .strip_prefix("[agentctl chat bridge] WARNING: ")
+                .expect("tagged");
+            rest.split('\n')
+                .map(|line| {
+                    let trimmed = line.trim_start();
+                    let indent = &line[..line.len() - trimmed.len()];
+                    let marker = list_marker_len(trimmed)
+                        .or_else(|| {
+                            let hashes =
+                                trimmed.len() - trimmed.trim_start_matches('#').len();
+                            ((1..=6).contains(&hashes)
+                                && trimmed[hashes..].starts_with(' '))
+                            .then_some(hashes + 1)
+                        })
+                        .unwrap_or(0);
+                    let (marker, content) = trimmed.split_at(marker);
+                    let unwrapped = content
+                        .strip_prefix('_')
+                        .and_then(|inner| inner.strip_suffix('_'))
+                        .unwrap_or(content);
+                    format!("{indent}{marker}{unwrapped}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        for body in [
+            "one line",
+            "first line\n\nsecond line",
+            "run `chat_reply` now",
+            "see [the guide](https://example.com/guide) today",
+            "- first item\n- second `item`",
+            "# Heading\n\nbody text",
+        ] {
+            assert_eq!(round_trip(body), body, "{body:?}");
+        }
+        // Multi-line prose italicizes per line; the tag stays outside.
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "first\nsecond"),
+            "[agentctl chat bridge] NOTICE: _first_\n_second_"
+        );
+        // A list keeps its markers; the content carries the italics.
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "- one\n- two"),
+            "[agentctl chat bridge] NOTICE: - _one_\n- _two_"
+        );
+        // Code fences and their contents stay plain; prose around them does
+        // not.
+        assert_eq!(
+            bridge_post_text(
+                BridgeLevel::Notice,
+                "run this:\n```sh\nmake test_thing\n```\ndone"
+            ),
+            "[agentctl chat bridge] NOTICE: _run this:_\n```sh\nmake test_thing\n```\n_done_"
+        );
+        // Tables and quoted text stay plain.
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "| a | b |\n|---|---|\n> quoted"),
+            "[agentctl chat bridge] NOTICE: | a | b |\n|---|---|\n> quoted"
+        );
+        // An underscore outside a code span keeps its line plain: a
+        // snake_case word, and a link whose URL carries one.
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "the chat_reply command"),
+            "[agentctl chat bridge] NOTICE: the chat_reply command"
+        );
+        assert_eq!(
+            bridge_post_text(
+                BridgeLevel::Notice,
+                "see [guide](https://example.com/a_b) today"
+            ),
+            "[agentctl chat bridge] NOTICE: see [guide](https://example.com/a_b) today"
+        );
+        // Underscores inside code spans are literal and safe.
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "run `chat_reply` now"),
+            "[agentctl chat bridge] NOTICE: _run `chat_reply` now_"
+        );
+        // Already italic text gains no second wrap.
+        assert_eq!(
+            bridge_post_text(BridgeLevel::Notice, "_already italic_"),
+            "[agentctl chat bridge] NOTICE: _already italic_"
+        );
     }
 
     #[test]

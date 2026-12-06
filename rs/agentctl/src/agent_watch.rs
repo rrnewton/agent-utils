@@ -9103,7 +9103,14 @@ impl<A: ManagedApi + ?Sized> Notifier for ManagedNotifier<'_, A> {
         };
         let request_id = crate::chat_runtime::random_operation_uuid()
             .map_err(|error| fail(error.to_string()))?;
-        let receipt = crate::chat_service::publish(bridge, &channel, None, &request_id, text, None)
+        // #2817: the watcher alarm posts through the bridge in the
+        // bridge's voice: tagged, ERROR level, italic.
+        let text = crate::chat_runtime::bridge_post_text(
+            crate::chat_runtime::BridgeLevel::Error,
+            text,
+        );
+        let receipt =
+            crate::chat_service::publish(bridge, &channel, None, &request_id, &text, None)
             .map_err(|error| fail(format!("owner alarm {alarm_id} not posted: {error}")))?;
         Ok(format!(
             "posted to {channel} as {}",
@@ -12421,6 +12428,91 @@ mod tests {
             "{}",
             notifier.alarms[0].1
         );
+    }
+
+    /// #2817: the watcher owner alarm posts through the bridge in the
+    /// bridge's voice: the `[agentctl chat bridge]` tag, ERROR level, and
+    /// an italic body, keeping its watch-agents origin in the text.
+    #[test]
+    fn the_watcher_owner_alarm_posts_with_the_bridge_tag() {
+        let fixture = std::env::temp_dir().join(format!(
+            "agentctl-watch-alarm-tag-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&fixture);
+        std::fs::create_dir_all(&fixture).expect("fixture");
+        std::fs::set_permissions(&fixture, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("private fixture");
+        let helper = fixture.join("helper");
+        std::fs::copy(
+            std::fs::canonicalize("/bin/sh").expect("canonical shell"),
+            &helper,
+        )
+        .expect("copy native helper");
+        std::fs::set_permissions(&helper, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("private helper");
+        let record = fixture.join("wire.txt");
+        let script = format!(
+            "IFS= read -r request || exit 2; printf '%s' \"$request\" > {}; id=$(printf '%s' \"$request\" | sed -n 's/.*\"id\":\"\\([^\"]*\\)\".*/\\1/p'); printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,\"receipt\":{{\"message_id\":\"spaces/example/messages/alarm\"}}}}\\n' \"$id\"",
+            record.display()
+        );
+        let root = fixture.join("state");
+        crate::chat_runtime::BridgeState::initialize(
+            &root,
+            crate::chat_runtime::BridgeConfiguration {
+                slack_workspace_url: None,
+                issue_url_template: None,
+                unknown: Default::default(),
+                subscription_plugin: "fixture".to_owned(),
+                subscription_environment: Vec::new(),
+                channel_ids: vec!["spaces/example".to_owned()],
+                allowed_senders: vec!["users/owner".to_owned()],
+                max_grant_seconds: crate::chat_runtime::DEFAULT_MAX_GRANT_SECONDS,
+                agent_name: "coordinator".to_owned(),
+                agent_label: "coordinator".to_owned(),
+                outbound_enabled: true,
+                ack_reaction: crate::chat_runtime::ReactionSetting::Disabled,
+                receipt_reaction: crate::chat_runtime::ReactionSetting::Inherit,
+                delivery_latency_reaction: Some(false),
+                delivery_latency_test_override: false,
+                reject_reaction: crate::chat_runtime::ReactionSetting::Inherit,
+                backend_configuration: None,
+                outbound_command: Some(crate::chat_runtime::OutboundCommandConfiguration {
+                    unknown: Default::default(),
+                    executable: helper,
+                    arguments: vec!["-c".to_owned(), script],
+                    environment: Vec::new(),
+                    timeout_millis: 2_000,
+                    shutdown_grace_millis: 50,
+                }),
+                reply_alias_range: None,
+                slack_format: None,
+                slack_format_by_channel: std::collections::BTreeMap::new(),
+                long_markdown_route: false,
+                relay_channels: Vec::new(),
+                labels: None,
+                reply_windows: None,
+            },
+        )
+        .expect("initialize bridge state");
+        let client = crate::client::HerdrClient::with_executable(
+            "direct",
+            std::path::Path::new("/missing/herdr"),
+        )
+        .expect("construct client");
+        let mut notifier = ManagedNotifier::new(&client, &fixture.join("registry"))
+            .with_owner_alarm_bridge(Some(root));
+        let outcome = notifier
+            .owner_alarm("[agentctl watch-agents] jammed", "alarm-1")
+            .expect("owner alarm posts");
+        assert!(outcome.contains("spaces/example/messages/alarm"), "{outcome}");
+        let wire = std::fs::read_to_string(&record).expect("wire record");
+        let frame: serde_json::Value = serde_json::from_str(&wire).expect("wire frame");
+        assert_eq!(
+            frame["text"].as_str().expect("wire text"),
+            "[agentctl chat bridge] ERROR: _watch-agents: jammed_"
+        );
+        let _ = std::fs::remove_dir_all(&fixture);
     }
 
     /// #731 agentctl-paste-tail-flush sweep fixture: one agent whose editor

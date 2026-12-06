@@ -557,7 +557,10 @@ pub(crate) fn compose_reminder(
     PendingReminder {
         message_id: format!("{REMINDER_MESSAGE_PREFIX}{:x}", digest.finalize()),
         keys: requests.iter().map(|request| request.key.clone()).collect(),
-        prompt: state.reminder_prompt(requests, now_millis),
+        prompt: super::bridge_pane_text(
+            super::BridgeLevel::Notice,
+            &state.reminder_prompt(requests, now_millis),
+        ),
     }
 }
 

@@ -63,7 +63,7 @@ fn a_provider_gap_puts_one_alarm_line_in_the_pane_and_one_owner_notice() {
         &format!("chat-gap-reconciled-{}", record.observed_at_millis)
     );
     assert!(
-        body.starts_with("[chat-bridge ALARM] The chat provider reported a gap in its event stream (fixture history was truncated)."),
+        body.starts_with("[agentctl chat bridge] ERROR: The chat provider reported a gap in its event stream (fixture history was truncated)."),
         "{body}"
     );
     assert!(
@@ -78,7 +78,7 @@ fn a_provider_gap_puts_one_alarm_line_in_the_pane_and_one_owner_notice() {
     assert!(
         owner[0]
             .text
-            .starts_with("[chat-bridge WARNING] the chat provider lost events in a gap"),
+            .starts_with("[agentctl chat bridge] WARNING: the chat provider lost events in a gap"),
         "{}",
         owner[0].text
     );

@@ -100,7 +100,7 @@ pub(crate) fn high_water_step(
             return;
         }
         let body = format!(
-            "[chat-bridge WARNING] The chat bridge's request store is {percent}% full ({count} of \
+            "[agentctl chat bridge] WARNING: The chat bridge's request store is {percent}% full ({count} of \
              {limit} requests kept). At 100% new owner messages are held unacknowledged until \
              space frees. Answered requests retire {} h after their last reply and unanswered \
              ones {} h after admission; to free space now, close requests you have finished \
@@ -124,7 +124,7 @@ pub(crate) fn high_water_step(
         }
     } else if high_water.above && clear {
         let body = format!(
-            "[chat-bridge] The chat bridge's request store is back below {}% ({count} of {limit} \
+            "[agentctl chat bridge] NOTICE: The chat bridge's request store is back below {}% ({count} of {limit} \
              requests kept).",
             rules.low_water_percent
         );
@@ -167,7 +167,7 @@ pub(crate) fn capacity_hold_step(
     }
     let minutes = now_millis.saturating_sub(hold.held_since_millis) / 60_000;
     let body = format!(
-        "[chat-bridge ALARM] The chat bridge's request store is FULL ({} of {} requests kept): {} \
+        "[agentctl chat bridge] ERROR: The chat bridge's request store is FULL ({} of {} requests kept): {} \
          new owner message(s) are held unacknowledged, for {minutes} min so far. They are admitted \
          as soon as space frees: close requests you have finished with `agentctl chat close \
          --request KEY` (`agentctl chat status` lists them).",
@@ -402,19 +402,19 @@ pub(crate) fn agent_notice(
             .take(MAX_LISTED)
         {
             lines.push(format!(
-                "[chat-bridge ALARM] The request store was full, so the chat bridge closed OWNER \
+                "[agentctl chat bridge] ERROR: The request store was full, so the chat bridge closed OWNER \
                  request {} (reply ID {}) while it still awaited your reply: answer it now in its \
                  thread with `agentctl chat publish`.",
                 request.key, request.reply_id
             ));
         }
     }
-    let bridge_tag = state.config().channel_ids.first().map_or_else(
-        || "[chat-bridge]".to_owned(),
-        |channel| format!("[chat-bridge #{channel}]"),
+    let channel_note = state.config().channel_ids.first().map_or_else(
+        String::new,
+        |channel| format!(" in {channel}"),
     );
     lines.push(format!(
-        "{bridge_tag} {} chat request(s) {why}; their reply IDs take no more replies. The \
+        "[agentctl chat bridge] NOTICE: {} chat request(s){channel_note} {why}; their reply IDs take no more replies. The \
          bridge cannot show whether they were answered outside reply capture (an inline reply \
          in the thread, or one from before reply capture), so the owner was not told they went \
          unreplied:",

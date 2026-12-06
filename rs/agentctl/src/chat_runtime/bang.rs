@@ -128,7 +128,7 @@ impl ThreadBinding {
 /// The parent notice for one new bound thread (#917): sent once, by queue ID.
 pub(crate) fn parent_notice_body(binding: &ThreadBinding, bridge_state_dir: &Path) -> String {
     format!(
-        "[chat-bridge] The owner is talking directly to {} in a bound Slack thread.\n\
+        "[agentctl chat bridge] NOTICE: The owner is talking directly to {} in a bound Slack thread.\n\
          You are not in that loop. Catch up any time:\n  agentctl read {}\n  \
          agentctl chat thread --bridge-state {} --thread {}\n\
          This notice is sent once per bound thread.",

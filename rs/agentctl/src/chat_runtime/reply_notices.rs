@@ -376,7 +376,10 @@ pub(crate) fn compose_notice(
     PendingNotice {
         message_id: format!("{NOTICE_MESSAGE_PREFIX}{:x}", digest.finalize()),
         keys: requests.iter().map(|request| request.key.clone()).collect(),
-        prompt: state.notice_prompt(requests, tool_calls, now_millis),
+        prompt: super::bridge_pane_text(
+            super::BridgeLevel::Notice,
+            &state.notice_prompt(requests, tool_calls, now_millis),
+        ),
     }
 }
 

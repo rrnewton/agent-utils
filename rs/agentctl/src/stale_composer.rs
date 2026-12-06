@@ -7,7 +7,7 @@
 //! draft has stayed unchanged for the configured duration, and the agent is not working, the
 //! bridge saves it to a private file in the state directory, deletes it from the composer with
 //! editing keys, proves the composer empty, and posts it back to the chat once, through the
-//! bridge's own outbound helper, behind a `[chat-bridge WARNING]` notice. Delivery then resumes.
+//! bridge's own outbound helper, behind an `[agentctl chat bridge] WARNING:` notice. Delivery then resumes.
 //!
 //! The draft's text goes only to the backup file and to that notice: every log line describes
 //! it by its length.
@@ -29,7 +29,7 @@ use crate::submission::{self, PromptTerminal};
 
 /// The start of every notice the bridge posts about a cleared draft, so a reader can tell it
 /// from a message the agent wrote.
-pub const NOTICE_PREFIX: &str = "[chat-bridge WARNING] ";
+pub const NOTICE_PREFIX: &str = "[agentctl chat bridge] WARNING: ";
 /// The directory, under the bridge state directory, that holds one file for each cleared draft.
 pub const BACKUP_DIRECTORY: &str = "composer-backups";
 /// The shortest accepted wait: a draft is the owner's own text, so it is never cleared quickly.
@@ -90,10 +90,15 @@ pub fn duration_words(duration: Duration) -> String {
 /// quoted. A draft too long for one message is cut at a line, and the notice says so.
 #[must_use]
 pub fn notice_text(window: Duration, text: &str) -> String {
-    let mut notice = format!(
-        "{NOTICE_PREFIX}The following text was left in the input box and cleared out \
-         automatically after not changing for {}:",
-        duration_words(window)
+    // #2817: the bridge's line is tagged and italic; the quoted draft that
+    // follows stays plain, and the byte budget counts the tag.
+    let mut notice = crate::chat_runtime::bridge_post_text(
+        crate::chat_runtime::BridgeLevel::Warning,
+        &format!(
+            "The following text was left in the input box and cleared out \
+             automatically after not changing for {}:",
+            duration_words(window)
+        ),
     );
     const CUT: &str = "\n> [cut here; the whole text is in the bridge's local backup file]";
     for line in text.lines() {
@@ -907,8 +912,8 @@ mod tests {
 
     fn expected_notice(text: &str) -> String {
         format!(
-            "[chat-bridge WARNING] The following text was left in the input box and cleared out \
-             automatically after not changing for 30 minutes:\n> {text}"
+            "[agentctl chat bridge] WARNING: _The following text was left in the input box and cleared out \
+             automatically after not changing for 30 minutes:_\n> {text}"
         )
     }
 
@@ -1347,8 +1352,8 @@ mod tests {
         assert_eq!(duration_words(Duration::from_secs(90)), "90 seconds");
         assert_eq!(
             notice_text(Duration::from_secs(7_200), "two\nlines"),
-            "[chat-bridge WARNING] The following text was left in the input box and cleared out \
-             automatically after not changing for 2 hours:\n> two\n> lines"
+            "[agentctl chat bridge] WARNING: _The following text was left in the input box and cleared out \
+             automatically after not changing for 2 hours:_\n> two\n> lines"
         );
         let long = "x".repeat(200);
         let text = vec![long.as_str(); 400].join("\n");

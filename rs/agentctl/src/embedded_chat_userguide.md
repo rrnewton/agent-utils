@@ -243,7 +243,11 @@ listing. These operations read the provider and create no outbound post intent.
 
 A message that starts with `!` from a permanent owner is a command for the
 bridge itself. It is never admitted as a request and never typed into any
-pane. (A temporary grant holder who sends one gets a deterministic
+pane. Every message the bridge itself posts (these answers, binding
+notices, warnings and resolutions) starts with `[agentctl chat bridge]`
+and a level (`NOTICE:`, `WARNING:` or `ERROR:`), with the body in italics,
+so deterministic infra never reads as an agent; agent replies carry the
+agent's own `[name]` line instead and are never italicized by the bridge. (A temporary grant holder who sends one gets a deterministic
 owner-only refusal, also with nothing delivered. With outbound replies off
 there is no way to answer, so `!` text is admitted normally instead.)
 
@@ -953,7 +957,7 @@ screen block the transcript does not pair is held back for up to 60 seconds
 from when a capture first read it, for the transcript to catch up. After that a
 block without a table is stored as the screen drew it, and a block with a
 table, which a screen draws mangled, is refused once, logged as `SCREEN TABLE
-REFUSED`, posted to the channel as a `[chat-bridge WARNING]`, and told to the
+REFUSED`, posted to the channel as an `[agentctl chat bridge] WARNING:` notice in italics, and told to the
 coordinator with the `chat reply` command that sends it, as a capture miss is.
 
 A record that names no conversation, and no process that finds one (as an
@@ -976,7 +980,7 @@ delivery and no reply block for it (a reply written only in thinking is never
 printed). A held block is posted from the transcript with a warning line;
 the rest are warned about, never held, dropped or delayed. Each is logged as
 `CAPTURE MISS`, posted to the channel once
-as a `[chat-bridge WARNING]`, and, when a request can be named for it, told once to the coordinator, as a reply
+as an `[agentctl chat bridge] WARNING:` notice in italics, and, when a request can be named for it, told once to the coordinator, as a reply
 reminder is typed (only while it is ready, never behind another prompt), with
 the `chat reply` command that sends the reply; a notice it was not given is
 tried again at most every minute while the miss lasts. The bridge records where
@@ -1222,7 +1226,7 @@ busy bridge never fills up:
   oldest first, then any other unanswered request, oldest first, until the new
   messages fit: an owner message is never held while an unanswered request can
   make room (#2440). An owner's request closed that way while it still awaited
-  a reply opens the agent's closure notice with a `[chat-bridge ALARM]` line
+  a reply opens the agent's closure notice with an `[agentctl chat bridge] ERROR:` line
   naming its key, so the agent answers it at once with `agentctl chat publish`.
 
 The service sweeps every 10 minutes. The windows are set in the bridge
@@ -1239,7 +1243,7 @@ configuration (`bridge.json`), each in seconds and absent for its default:
 ```
 
 Before any refusal, once the store is 90% full (`high_water_percent`) the
-service queues one `[chat-bridge WARNING]` to its agent naming the fill and how
+service queues one `[agentctl chat bridge] WARNING:` notice to its agent naming the fill and how
 to free space, at most once an hour, and one all-clear once it falls below 80%
 (`low_water_percent`).
 
@@ -1260,9 +1264,9 @@ each reconnect until space frees. `request-capacity.json` records the hold
 `request_bytes`, `waiting_messages`, `max_requests`, `max_request_bytes`) and is
 removed at the next admission. While it exists `chat health` is DOWN, the
 bridge log has an error line, and the owner alarm posts a
-`[chat-bridge WARNING]` once an hour (saved as `capacity` in
+`[agentctl chat bridge] WARNING:` notice in italics once an hour (saved as `capacity` in
 `owner-alarm.json`) and one resolved line when it clears; the bridge's agent gets
-one `[chat-bridge ALARM]` line in its pane at once, once per hold (queue ID
+one `[agentctl chat bridge] ERROR:` line in its pane at once, once per hold (queue ID
 `chat-capacity-hold-<held_since_millis>`, #2440); `chat status` shows
 it under `request_capacity`, and `chat health` is DEGRADED from 90% full.
 
@@ -2382,7 +2386,7 @@ submits it with Enter instead, and nothing below happens. Any other draft:
    outbound helper, using no model:
 
    ```text
-   [chat-bridge WARNING] The following text was left in the input box and cleared out automatically after not changing for 30 minutes:
+   [agentctl chat bridge] WARNING: _The following text was left in the input box and cleared out automatically after not changing for 30 minutes:_
    > the draft, each line quoted
    ```
 
@@ -2707,7 +2711,7 @@ DURATION` (default `5m`; `off` turns it off; units as for
 message to the first configured channel through the outbound helper:
 
 ```text
-[chat-bridge WARNING] 2 of your messages to coord have not reached it, the oldest sent 6 min ago (09:14 ET, "are you there?"). Why: request remains pending: pane w1:p2 did not become idle/done within 0s; last status=staged. Text that agentctl did not type is in coord's input box, so it is left alone; submit or clear it there, and delivery resumes. This notice is updated in place in 5 min unless they are delivered; `agentctl chat alarm ack` silences it until the held messages or the reason change.
+[agentctl chat bridge] WARNING: _2 of your messages to coord have not reached it, the oldest sent 6 min ago (09:14 ET, "are you there?"). Why: request remains pending: pane w1:p2 did not become idle/done within 0s; last status=staged. Text that agentctl did not type is in coord's input box, so it is left alone; submit or clear it there, and delivery resumes. This notice is updated in place in 5 min unless they are delivered; `agentctl chat alarm ack` silences it until the held messages or the reason change._
 ```
 
 The reason is the one the oldest waiting request's last attempt recorded (cut
@@ -2731,7 +2735,7 @@ thread, and one without threads posts at the top level. The backoff starts
 again, on the same message, when the held requests change or the kind of
 reason does (text the agent did not type, an unsent draft, refused input, a
 status disagreement, a missing pane, anything else). When none waits any more,
-the same message is rewritten to `[chat-bridge] Resolved HH:MM ET: your
+the same message keeps its warning with `[agentctl chat bridge] NOTICE: Resolved HH:MM ET: your
 messages to coord are being delivered again.` — kept, not deleted, so the
 channel keeps a one-line record of the episode and its end. A later failure
 starts a new episode with a new top-level warning. The episode, with its
@@ -2752,7 +2756,7 @@ reached another program, and it is never typed again by itself) is reported
 at once, in the scan that first sees it so:
 
 ```text
-[chat-bridge WARNING] Your message to coord sent 1 min ago ("deploy the fix") was quarantined as a PROBABLE MISROUTE: it may have reached another pane, or no agent at all, and it will not be sent again by itself. Why: .... If coord does not act on it, send it again.
+[agentctl chat bridge] WARNING: _Your message to coord sent 1 min ago ("deploy the fix") was quarantined as a PROBABLE MISROUTE: it may have reached another pane, or no agent at all, and it will not be sent again by itself. Why: .... If coord does not act on it, send it again._
 ```
 
 An uncertain quarantine (the prompt cannot be attributed to a pane) may in
@@ -3616,7 +3620,7 @@ Requests the previous agent received and has not answered are listed as
 but the agent can still answer them with `agentctl chat reply`, and the new
 agent is never reminded of them. `agent_name` in `bridge.json` is rewritten, so
 a later restart keeps the new target, and a notice such as
-`[chat-bridge] now typing into coord2 (pane w1:p4), was coordinator; repointed
+`[agentctl chat bridge] NOTICE: now typing into coord2 (pane w1:p4), was coordinator; repointed
 by cl-ops. 2 waiting request(s) moved` is posted as a new message in the
 bridge's first channel.
 
