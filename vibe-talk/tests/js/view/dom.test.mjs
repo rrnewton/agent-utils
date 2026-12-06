@@ -2335,6 +2335,9 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
       [["collapsedLinesFromKeyboard", -1, "target"]], [["collapsedLinesFromKeyboard", 1, "target"]]]);
   assert.deepStrictEqual([given("["), given("]"), given("ArrowDown", {}, { alt: true }), given("0", { repeat: true }, { mod: true })],
     [[["columnFromKeyboard", false]], [["columnFromKeyboard", true]], [["stepChannel", "event"]], [["voiceFromKeyboard", true]]]);
+  // `#2107`: the Documents chords dispatch through the keymap like the other view chords.
+  assert.deepStrictEqual([given("5", {}, { mod: true }), given("9", { repeat: true }, { mod: true })],
+    [[["docsFromKeyboard", undefined]], [["docsFromKeyboard", true]]], "Ctrl+5 and Ctrl+9 do not dispatch to Documents");
   assert.deepStrictEqual(["p", "l", "m"].map((key) => given(key, {}, { shift: true })),
     [[["filterFromKeyboard", "pinned"]], [["filterFromKeyboard", "links"]], [["filterFromKeyboard", "author"]]]);
   assert.deepStrictEqual([press("Enter", { ctrlKey: true }, field, { mod: true }), press("Enter", { ctrlKey: true }, link, { mod: true }), press("Enter", { ctrlKey: true }, target, { mod: true })],
@@ -2356,7 +2359,7 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
   for (const [name] of calls.splice(0)) reached.add(name);
   const expected = ["bookmarkFromKeyboard", "bookmarkJumpFromKeyboard", "collapsedLinesFromKeyboard", "columnFromKeyboard",
     "columnsFromKeyboard", "composeFromKeyboard", "copyChordFromKeyboard", "copyFromKeyboard", "copyLinkFromKeyboard",
-    "deepLinkFromKeyboard", "detailsFromKeyboard", "discussFromKeyboard", "dockFromKeyboard", "doneFromKeyboard", "filterFromKeyboard", "foldOneFromKeyboard", "foldStepFromKeyboard", "jumpList",
+    "deepLinkFromKeyboard", "detailsFromKeyboard", "discussFromKeyboard", "dockFromKeyboard", "docsFromKeyboard", "doneFromKeyboard", "filterFromKeyboard", "foldOneFromKeyboard", "foldStepFromKeyboard", "jumpList",
     "keyContext", "keysFromKeyboard", "listEdge", "mainRowsFromKeyboard", "menuFromKeyboard", "newestFromComposer",
     "nextUnreadFromKeyboard", "onEscape", "openFromKeyboard", "orderFromKeyboard", "outlineFromKeyboard", "packFromKeyboard", "pickChannel",
     "placeFromKeyboard", "pressRowButton", "readCollapseFromKeyboard", "readFromKeyboard", "readModeFromKeyboard",

@@ -910,13 +910,16 @@ test("NO KEY FIRES while an input method composes, from a phone's keyboard, or w
   const docsEvent = await press(page, area, "5", { ctrlKey: true });
   assert.equal(docsEvent.defaulted, false, "Ctrl+5 was left to the browser");
   assert.equal(page.tab(), "docs", "Ctrl+5 did not open Documents");
-  // `#2107 vibe-talk-shortcut-hover-hints`: Cmd+2 from Documents chooses All. The channel is shown by
-  // name there; a two-way toggle landed on Voice, chose nothing, and left the chord to the browser.
+  // `#2107 vibe-talk-shortcut-hover-hints`: Cmd+2 from Documents comes back to the channel and is
+  // taken. The channel is shown by name there; a two-way toggle landed on Voice, chose nothing, and
+  // left the chord to the browser. This channel offers no threads, so All answers on the status
+  // line and Main stays — the choosing itself is asserted on a threaded channel below.
   const fromDocs = await press(page, area, "2", { metaKey: true });
   await page.settle();
   assert.equal(fromDocs.defaulted, false, "Cmd+2 from Documents was left to the browser");
   assert.equal(page.tab(), "discord", "Cmd+2 from Documents did not come back to the channel");
-  assert.equal(page.el("thread-select").value, "flat", "Cmd+2 from Documents did not choose All");
+  assert.equal(page.el("thread-select").value, "main", "Cmd+2 chose All in a channel with no threads");
+  assert.ok(statusText(page).includes("No threads here"), `Cmd+2 from Documents did not say why All cannot show: ${statusText(page)}`);
   const docsAgain = await press(page, area, "9", { metaKey: true });
   await page.settle();
   assert.equal(docsAgain.defaulted, false, "Cmd+9 was left to the browser");
@@ -924,6 +927,7 @@ test("NO KEY FIRES while an input method composes, from a phone's keyboard, or w
   const mainFromDocs = await press(page, area, "1", { ctrlKey: true });
   await page.settle();
   assert.equal(mainFromDocs.defaulted, false, "Ctrl+1 from Documents was left to the browser");
+  assert.equal(page.tab(), "discord", "Ctrl+1 from Documents did not come back to the channel");
   assert.equal(page.el("thread-select").value, "main", "Ctrl+1 from Documents did not choose Main");
   // An Escape while composing is the input method's: the search stays open.
   await press(page, area, "/");
@@ -4033,7 +4037,6 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     assert.ok(row, `${platform}: fixture: no row carries a Done button`);
     await shows(doneButton(row), `e or ${mod}+E`, "a row's Done");
     await shows(replyButton(row), "r", "a row's Reply");
-    await shows(foldButton(row), "Enter or o", "a row's fold");
     await shows(rowMoreButton(row), ".", "a row's ⋯");
     await rowMoreButton(row).click();
     await page.settle();
@@ -4066,13 +4069,6 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     await press(page, page.el("side-scroll"), "ArrowDown");
     const card = focused(page);
     assert.ok(card && card.hasAttribute("data-card"), `${platform}: fixture: ↓ selected no card in the thread list`);
-    await press(page, card, "Enter");
-    await page.settle();
-    await press(page, cardRow(page, card.getAttribute("data-id")), "Enter");
-    await page.settle();
-    const pack = page.documentElement.querySelectorAll(".unpack-pack")[0];
-    assert.ok(pack, `${platform}: fixture: an unpacked card shows no pack triangle`);
-    await shows(pack, "^", "the pack triangle");
     await press(page, cardRow(page, card.getAttribute("data-id")), "ArrowRight");
     await page.settle();
     await shows(page.el("thread-back"), "Esc, ←", "a thread's Back");
@@ -4091,10 +4087,22 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     }
     await fixed.find((one) => one.getAttribute("data-value") === "main").click();
     await page.settle();
+    // Cmd+2 from Documents chooses All on a threaded channel (the unthreaded answer is asserted above).
+    const modFields = { [mod === "Cmd" ? "metaKey" : "ctrlKey"]: true };
+    await press(page, page.el("scroll-area"), "5", modFields);
+    await page.settle();
+    assert.equal(page.tab(), "docs", `${platform}: ${mod}+5 did not open Documents`);
+    const choseAll = await press(page, page.el("scroll-area"), "2", modFields);
+    await page.settle();
+    assert.equal(choseAll.defaulted, false, `${platform}: ${mod}+2 from Documents was left to the browser`);
+    assert.equal(page.el("thread-select").value, "flat", `${platform}: ${mod}+2 from Documents did not choose All`);
+    await press(page, page.el("scroll-area"), "1", modFields);
+    await page.settle();
+    assert.equal(page.el("thread-select").value, "main", `${platform}: ${mod}+1 from All did not choose Main`);
     // The view switch's cells: Voice and Documents have chords, Channel has no single one.
     await page.el("view-switch").click();
     await page.settle();
-    const cards = page.documentElement.querySelectorAll(".view-card");
+    const cards = page.el("view-cards").children.filter((one) => String(one.className || "").split(/\s+/).includes("view-card"));
     await shows(cards.find((one) => one.getAttribute("data-view") === "voice"), `${mod}+0`, "the Voice cell");
     await shows(cards.find((one) => one.getAttribute("data-view") === "docs"), `${mod}+5 or ${mod}+9`, "the Documents cell");
     await showsNothing(cards.find((one) => one.getAttribute("data-view") === "discord"), "the Channel cell");
@@ -4125,6 +4133,36 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     page.finePointer = false;
     await showsNothing(page.el("search-toggle"), "the search glass under a coarse pointer");
     page.finePointer = true;
+    // A long message's fold, on a channel of long messages.
+    const tall = await keyboardPage(platform);
+    const foldRow = tall.el("discord-log").children.find((li) => foldButton(li));
+    assert.ok(foldRow, `${platform}: fixture: no long message carries a fold`);
+    await tall.documentEvent("pointerover", { target: foldButton(foldRow), pointerType: "mouse" });
+    await passTime(tall, 200);
+    await tall.settle();
+    const tallTip = tall.documentElement.querySelectorAll(".key-tooltip")[0];
+    assert.ok(tallTip && !tallTip.hidden && tallTip.children.some((kid) => kid.textContent === "Enter or o"),
+      `${platform}: hint over a row's fold says ${JSON.stringify(tallTip && tallTip.children.map((kid) => kid.textContent))}, not "Enter or o"`);
+    // The pack triangle, on the page built for unpacking.
+    const { page: unpacked } = await unpackPage();
+    await press(unpacked, unpacked.el("side-scroll"), "ArrowDown");
+    const unpackCard = focused(unpacked);
+    assert.ok(unpackCard && unpackCard.hasAttribute("data-card"), `${platform}: fixture: ↓ selected no card to unpack`);
+    for (let round = 0; round < 3; round += 1) {
+      await press(unpacked, cardRow(unpacked, unpackCard.getAttribute("data-id")), "Enter");
+      await unpacked.settle();
+      if (cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state") === "unpacked") break;
+    }
+    assert.equal(cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state"), "unpacked",
+      `${platform}: fixture: Enter did not unpack the card`);
+    const pack = unpacked.el("side-cards").querySelectorAll(".unpack-pack")[0];
+    assert.ok(pack, `${platform}: fixture: an unpacked card shows no pack triangle`);
+    await unpacked.documentEvent("pointerover", { target: pack, pointerType: "mouse" });
+    await passTime(unpacked, 200);
+    await unpacked.settle();
+    const packTip = unpacked.documentElement.querySelectorAll(".key-tooltip")[0];
+    assert.ok(packTip && !packTip.hidden && packTip.children.some((kid) => kid.textContent === "^"),
+      `${platform}: hint over the pack triangle says ${JSON.stringify(packTip && packTip.children.map((kid) => kid.textContent))}, not "^"`);
   }
 });
 

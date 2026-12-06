@@ -132,7 +132,7 @@ test("`#624 voice-page-modularity`: the composition builds the panes and owners 
     ["thread-card-open", "→"], ["done-button", "e or Ctrl+E"], ["row-bookmark-button", "Shift+B"],
     ["reply-button", "r"], ["row-pin-button", "p"], ["row-more-button", "."], ["thread-strip", "t"],
     ["row-copy-button", "Ctrl+C, c, y"], ["row-copy-link-button", "l"],
-    ["row-copy-deep-link-button", "Ctrl+L, Ctrl+Shift+L"], ["row-open-link-button", "Ctrl+O"], ["unpack-pack", "^"],
+    ["row-copy-deep-link-button", "Ctrl+L or Ctrl+Shift+L"], ["row-open-link-button", "Ctrl+O"], ["unpack-pack", "^"],
   ]);
   for (const [className, words] of rowWords) {
     assert.equal(kb.keyHints.rowWords(className), words, `.${className} does not say its shortcut`);
