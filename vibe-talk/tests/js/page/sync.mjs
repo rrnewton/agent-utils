@@ -2710,7 +2710,12 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
   // list's scroll cannot carry it. Exactly that selector.
   assert.match(cssBlock("#goto-message"), /position:\s*fixed/, "the Go to message box is not fixed over the page");
   const withoutGoto = withoutHint.replace(/#goto-message\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
-  assert.doesNotMatch(withoutGoto, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
+  // The mention popup's exception (`#2859 vibe-talk-composer-at-autocomplete`): it stands in
+  // the top layer (a popover at the body's level, outside #scroll-area), fixed as the label
+  // picker is, so it hangs off nothing in the list. Exactly that rule.
+  assert.match(cssBlock("#mention-popup"), /position:\s*fixed/, "the mention popup is not fixed in the top layer");
+  const withoutMention = withoutGoto.replace(/#mention-popup\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
+  assert.doesNotMatch(withoutMention, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
 });
 
 test("A HIDDEN PAGE POLLS NOTHING: the poll waits for it to come back, and one that came due meanwhile runs then", async () => {

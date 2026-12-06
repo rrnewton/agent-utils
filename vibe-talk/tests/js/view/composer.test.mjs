@@ -93,7 +93,7 @@ test("`#2859 vibe-talk-composer-at-autocomplete`: the popup opens on a token, pi
   });
   const box = element({ id: "channel-compose-text", value: "", selectionStart: 0,
     setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
-    ownerDocument: { defaultView: null } });
+    ownerDocument: element({ defaultView: null }) });
   const popup = element({ id: "mention-popup", hidden: true });
   globalThis.document = { createElement: () => element(), activeElement: box, execCommand: undefined };
   try {
@@ -147,6 +147,11 @@ test("`#2859 vibe-talk-composer-at-autocomplete`: the popup opens on a token, pi
     assert.equal(stopped, 1, "Escape leaked past the popup");
     assert.equal(popupOwner.open(), false);
     assert.equal(box.value, "hi @b", "Escape changed the words");
+    box.dispatchEvent({ type: "keyup" });
+    assert.equal(popupOwner.open(), false, "the Escape's own keyup reopened the popup");
+    type("hi @bo", 6);
+    assert.equal(popupOwner.open(), true, "typing on after Escape did not offer again");
+    assert.equal(popupOwner.handleKey({ key: "Escape", preventDefault() {}, stopPropagation() {} }), true);
     assert.equal(popupOwner.handleKey({ key: "Enter", preventDefault() {} }), false, "a closed popup claimed Enter");
     popupOwner.unmount();
   } finally {

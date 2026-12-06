@@ -1278,6 +1278,8 @@ class FakeElement {
    */
   async setValue(value) {
     this.value = value;
+    // A browser puts the caret at the end of a value set in code, as typing would.
+    this.selectionStart = this.selectionEnd = value.length;
     await this.dispatch("input");
   }
 
@@ -2829,6 +2831,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     dateFormatsMade: 0,
     /** Every reply the page has POSTed, exactly as it went out. */
     repliesPosted: [],
+    /** `#1840`: the synced drafts this fake server holds, by channel/thread/scope, and every PUT body. */
+    syncedDrafts: new Map(),
+    draftPuts: [],
     /** `#448 send-dedupe`: every ask of the reply outcome route, as `{path, body}`. */
     outcomeAsks: [],
     /** `#49 cached-summaries`: every summary the page has asked for, in order. */
@@ -5052,6 +5057,50 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         page.glossaryLookups.push(body);
         return json(200, page.glossaryLookup(body));
       }
+      // `#1840 vibe-talk-draft-sync-across-devices`: the synced composer drafts, as the real
+      // routes keep them — one row per channel/thread/scope, mentions riding with the words
+      // (`#2859`), an empty write clearing, the answer naming what it replaced.
+      const draftsRoute = /^\/api\/v1\/channels\/([^/]+)\/drafts(\?.*)?$/.exec(String(path));
+      if (draftsRoute) {
+        const channel = decodeURIComponent(draftsRoute[1]);
+        const method = (options && options.method) || "GET";
+        const keyOf = (thread, scope) => `${channel}\n${thread}\n${scope}`;
+        if (method === "GET") {
+          return json(200, {
+            drafts: [...page.syncedDrafts.values()]
+              .filter((draft) => draft.channel_id === channel)
+              .sort((a, b) => a.updated_ms - b.updated_ms),
+          });
+        }
+        if (method === "PUT") {
+          const body = JSON.parse(options.body);
+          page.draftPuts.push(body);
+          const key = keyOf(body.thread_id ?? "", body.scope);
+          const previous = page.syncedDrafts.get(key) ?? null;
+          if (!body.text.trim()) {
+            page.syncedDrafts.delete(key);
+            return json(200, { draft: null, replaced: previous && previous.text.trim() ? previous : null });
+          }
+          const draft = {
+            channel_id: channel,
+            thread_id: body.thread_id ?? "",
+            scope: body.scope,
+            text: body.text,
+            ...(body.mentions?.length ? { mentions: body.mentions } : {}),
+            device_id: body.device_id,
+            device_label: body.device_label,
+            updated_ms: (previous?.updated_ms ?? 1700000000000) + 1000,
+            version: (previous?.version ?? 0) + 1,
+          };
+          page.syncedDrafts.set(key, draft);
+          return json(200, { draft, replaced: previous && previous.text !== body.text ? previous : null });
+        }
+        if (method === "DELETE") {
+          const query = new URLSearchParams((draftsRoute[2] ?? "").slice(1));
+          page.syncedDrafts.delete(keyOf(query.get("thread_id") ?? "", query.get("scope") ?? "main"));
+          return json(200, { deleted: true });
+        }
+      }
       throw new Error(`the page fetched ${path}, which this fixture does not serve`);
     },
   };
@@ -5735,6 +5784,15 @@ const TRANSCRIPT_PAGE_LIMIT = sourceConstant("TRANSCRIPT_PAGE_LIMIT");
 // boundary between a judgement and a different behaviour wearing the same name.
 
 const TUNING_BANDS = {
+  // `#2859 vibe-talk-composer-at-autocomplete`. The mention popup's numbers: rows enough to
+  // choose from without covering the box's page, a query cap past any name's start, picks
+  // enough for a long message's mentions and no unbounded list, and the popup's gap and
+  // phone margin on the page's 4/8 scale (R10, R12).
+  MENTION_POPUP_ROWS: [3, 12, "people one mention popup offers at once"],
+  MENTION_QUERY_MAX: [8, 80, "characters of @ query the mention popup completes"],
+  MENTION_PICKS_MAX: [8, 256, "picks one draft keeps for its send"],
+  POPUP_GAP_PX: [4, 16, "gap between a message box and its mention popup, on the 4/8 scale"],
+  POPUP_PHONE_MARGIN_PX: [8, 32, "phone side margin the mention popup keeps (R10)"],
   // `#2812 vibe-talk-thread-card-bound-agent`. The binding marker's text budget: wide
   // enough that ordinary agent names stand whole, narrow enough that the marker never
   // crowds the replies chip off a phone card (names cap at 32 chars by the registry rule).

@@ -863,6 +863,85 @@ test("`#1135 raw-message-page`: a raw ask rides the wire once, is pinned there, 
   assert.equal(savedWire({ text: "w" }).raw, false);
 });
 
+test("`#2859 vibe-talk-composer-at-autocomplete`: a picked mention goes real on the wire, the row keeps @Name, raw keeps both", async () => {
+  const { createOutboxDispatch, createOutboxStore, outgoingFromSaved } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => {
+      calls.push(options.body);
+      return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
+    },
+    token: () => "tok", identity: () => "me", online: () => true,
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: () => null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {}, reportColumnReply: () => {},
+    columnReplies: new Map(), quietly: (run) => run(),
+  });
+  const ada = [{ id: "U1", name: "Ada Lovelace" }];
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "ask @Ada Lovelace and @Bo", marksRead: null, mentions: ada });
+  const [picked] = [...store.values()];
+  assert.deepStrictEqual(calls.map((body) => body.text), ["ask <@U1> and @Bo"], "the wire did not carry exactly the picked mention");
+  assert.equal(picked.text, "ask @Ada Lovelace and @Bo", "the entry lost the words as written");
+  assert.equal(picked.remaining, "ask <@U1> and @Bo");
+  assert.deepStrictEqual(picked.mentions, ada);
+  // A raw send goes exactly as typed, picks included in that.
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "ask @Ada Lovelace", marksRead: null, raw: true, mentions: ada });
+  assert.equal(calls.at(-1).text, "ask @Ada Lovelace", "a raw send converted its mention");
+  assert.equal(calls.at(-1).raw, true);
+  // Saved and read back, as after a reload: the picks survive; absent is none.
+  const now = () => 5000;
+  const base = { id: "x", channel: "c", text: "w", state: "failed" };
+  assert.deepStrictEqual(outgoingFromSaved({ ...base, mentions: ada }, now).mentions, ada);
+  assert.deepStrictEqual(outgoingFromSaved(base, now).mentions, [], "an entry saved before picks grew some");
+  assert.deepStrictEqual(outgoingFromSaved({ ...base, mentions: [{ id: "U1" }, "junk"] }, now).mentions, [],
+    "a malformed saved pick survived the read back");
+});
+
+test("`#2859 vibe-talk-composer-at-autocomplete`: picks are kept by draft key on the device and let go with the draft", () => {
+  const { createMentionPicks } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const picks = createMentionPicks({ storage, makeRoom: () => {} });
+  picks.load();
+  assert.deepStrictEqual(picks.get("k1"), []);
+  picks.add("k1", { id: "U1", name: "Ada Lovelace" });
+  picks.add("k1", { id: "U2", name: "Bo" });
+  picks.add("k2", { id: "U3", name: "Cy" });
+  assert.deepStrictEqual(picks.get("k1"), [{ id: "U1", name: "Ada Lovelace" }, { id: "U2", name: "Bo" }]);
+  // A reload reads them back under the same keys.
+  const again = createMentionPicks({ storage, makeRoom: () => {} });
+  again.load();
+  assert.deepStrictEqual(again.get("k1"), picks.get("k1"));
+  assert.deepStrictEqual(again.get("k2"), [{ id: "U3", name: "Cy" }]);
+  again.set("k1", [{ id: "U9", name: "Di" }]);
+  assert.deepStrictEqual(again.get("k1"), [{ id: "U9", name: "Di" }], "a replaced draft kept its old picks");
+  again.delete("k1");
+  assert.deepStrictEqual(again.get("k1"), []);
+  assert.deepStrictEqual(again.get("k2"), [{ id: "U3", name: "Cy" }], "letting one draft go took another's picks");
+  again.set("k2", []);
+  assert.deepStrictEqual(JSON.parse(saved.get("vibe-talk.mention-picks")), {}, "emptied picks stayed on the device");
+});
+
 test("`#2730 offline-send`: a browser that reports offline does not stop a send to a server that answers; a real failure still holds", async () => {
   const { createOutboxDispatch, createOutboxStore } = OUTBOX;
   const saved = new Map();

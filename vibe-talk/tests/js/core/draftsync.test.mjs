@@ -39,6 +39,7 @@ function fakeServer() {
           thread_id: body.thread_id ?? "",
           scope: body.scope,
           text: body.text,
+          ...(body.mentions?.length ? { mentions: body.mentions } : {}),
           device_id: body.device_id,
           device_label: body.device_label,
           updated_ms: (previous?.updated_ms ?? 0) + 1,
@@ -150,4 +151,31 @@ test("#1840: auto-sync off still saves by button, and a failed sync retries", as
   await quiet.sync.flushPending();
   const held = (await quiet.sync.fetchChannel("c1"))[0];
   assert.equal(held.text, "newer words while offline");
+});
+
+test("#2859: mention picks ride with the synced draft, and a refused sync keeps them", async () => {
+  const server = fakeServer();
+  const phone = fakeDevice(server, "device-a", "phone");
+  const laptop = fakeDevice(server, "device-b", "laptop");
+  const picks = [{ id: "U1", name: "Ada Lovelace" }, { id: "U2", name: "Bo" }];
+  phone.sync.noteTyped(KEY, "ask @Ada Lovelace and @Bo", picks);
+  phone.runTimers();
+  await new Promise((resolve) => setImmediate(resolve));
+  const offered = (await laptop.sync.fetchChannel("c1"))[0];
+  assert.equal(offered.text, "ask @Ada Lovelace and @Bo");
+  assert.deepStrictEqual(offered.mentions, picks, "the picks did not reach the other device");
+  // Newer words with no picks replace both.
+  await phone.sync.saveNow(KEY, "plain words now", []);
+  const plain = (await laptop.sync.fetchChannel("c1"))[0];
+  assert.equal(plain.text, "plain words now");
+  assert.deepStrictEqual(plain.mentions ?? [], [], "stale picks survived a plainer draft");
+  // A refused write keeps the picks for the retry, latest only.
+  const realPut = server.transport.putDraft;
+  server.transport.putDraft = () => Promise.reject(new Error("offline"));
+  await phone.sync.saveNow(KEY, "ask @Bo again", [{ id: "U2", name: "Bo" }]);
+  server.transport.putDraft = realPut;
+  await phone.sync.flushPending();
+  const retried = (await laptop.sync.fetchChannel("c1"))[0];
+  assert.equal(retried.text, "ask @Bo again");
+  assert.deepStrictEqual(retried.mentions, [{ id: "U2", name: "Bo" }], "the retry lost the picks");
 });

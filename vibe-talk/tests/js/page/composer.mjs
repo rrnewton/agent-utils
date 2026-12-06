@@ -9,7 +9,8 @@ import { BOTTOM_SLACK_PX, CSS_CODE, DESKTOP_QUERY, HTML, HTML_CODE, PAGE_CODE, P
   THREADS_MAIN_STORAGE, atBottomOf, cardIds, cardOf, compose, cssBlock, cssBlockIn,
   cssBlockOutside, cssRulesElsewhere, enterKey, errorResponse, focusName, focusOn, focused,
   inTwoColumns, inlineAnchors, json, keyboardMedia, keyboardSaid, litCards, mainMessagesPage,
-  markupHolds, message, newPage, nodeIn, openReplyOn, pickThread, press, reloadPage, replyBoxAt,
+  markupHolds, message, newPage, nodeIn, openReplyOn, pickThread, press, reloadPage, reloadWith,
+  reopenedChannel, replyBoxAt,
   replyButton, replyColumnsPage, replyInStream, rowWithId, sentWithoutKey, settingsGroup,
   showDiscord, sideRow, signIn, sourceConstant, startTalking, tallChannel, test, threadBadge,
   threadData, threadPage, twoColumnServer, typedFrames } from "./fixture.mjs";
@@ -1550,4 +1551,137 @@ test("`#2301` item 7: while the mark stands, Discuss's Send wears the filled dre
       `${name}'s composing dress changes its box`);
   }
   assert.doesNotMatch(CSS_CODE, /data-discuss-composing[^{]*:has\(/, "a composing rule reads the page with :has()");
+});
+
+// `#2859 vibe-talk-composer-at-autocomplete`: typing @ offers the people who may be mentioned,
+// a pick writes @Name and sends as a real mention, and the pick rides the draft.
+
+const ADA = { author: "Ada Lovelace", author_id: "111", author_is_bot: false };
+const BO = { author: "Bo", author_id: "222", author_is_bot: true };
+const mentionMessages = () => [
+  message({ id: "285901", content: "first words", ...ADA }),
+  message({ id: "285902", content: "second words", ...BO }),
+  message({ id: "285903", content: "the bridge itself", author: "vibe-talk", author_id: "1000000000000000009", author_is_bot: true }),
+];
+const mentionRows = (page) => page.el("mention-popup").children;
+const mentionNames = (page) => mentionRows(page).map((row) => row.children[0].textContent);
+
+test("`#2859`: typing @ offers the channel's people, Enter picks @Name without sending, and the send carries the real mention", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, mentionMessages());
+  const box = page.el("channel-compose-text");
+  const popup = page.el("mention-popup");
+  await box.setValue("hi @");
+  assert.equal(popup.hidden, false, "the popup did not open on @");
+  // Bo spoke last; the bridge's own account is never offered.
+  assert.deepStrictEqual(mentionNames(page), ["Bo", "Ada Lovelace"]);
+  assert.equal(mentionRows(page)[0].getAttribute("aria-label"), "Bo, bot");
+  await box.setValue("hi @a");
+  assert.deepStrictEqual(mentionNames(page), ["Ada Lovelace"], "the rows did not narrow to the match");
+  await press(page, box, "Enter");
+  assert.equal(box.value, "hi @Ada Lovelace ", "the pick did not write @Name");
+  assert.equal(page.repliesPosted.length, 0, "the pick's Enter sent the message");
+  assert.equal(popup.hidden, true, "the popup stayed open after the pick");
+  await press(page, box, "Enter");
+  assert.equal(page.repliesPosted.length, 1, "the next Enter did not send");
+  assert.equal(sentWithoutKey(page.repliesPosted[0].body).text, "hi <@111>", "the send did not carry the real mention");
+});
+
+test("`#2859`: an unpicked @Name and an address go as typed, and Escape closes only the popup", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, mentionMessages());
+  const box = page.el("channel-compose-text");
+  const popup = page.el("mention-popup");
+  await box.setValue("mail a@b");
+  assert.equal(popup.hidden, true, "an address opened the popup");
+  await box.setValue("hi @Cy");
+  assert.equal(popup.hidden, true, "a name nobody here has opened the popup");
+  await press(page, box, "Enter");
+  assert.equal(page.repliesPosted.length, 1);
+  assert.equal(sentWithoutKey(page.repliesPosted[0].body).text, "hi @Cy", "an unpicked name was rewritten");
+  await box.setValue("hi @b");
+  assert.equal(popup.hidden, false);
+  await press(page, box, "Escape");
+  assert.equal(popup.hidden, true, "Escape did not close the popup");
+  assert.equal(box.value, "hi @b", "Escape changed the words");
+  assert.equal(focused(page), box, "Escape took the reader out of the box");
+  assert.equal(page.repliesPosted.length, 1, "Escape sent something");
+  // A tap on the row picks it too, and the reader goes on writing in the box. The reader
+  // taps back into the box first: at the standing Escape dismissed, that tap asks again.
+  await box.click();
+  assert.equal(popup.hidden, false);
+  await mentionRows(page)[0].click();
+  assert.equal(box.value, "hi @Bo ", "a tap on the row did not pick it");
+  assert.equal(page.repliesPosted.length, 1, "a tap on the row sent");
+});
+
+test("`#2859`: a pick survives a reload in its draft and still converts", async () => {
+  const page = newPage();
+  await signIn(page);
+  const messages = mentionMessages();
+  await showDiscord(page, messages);
+  const box = page.el("channel-compose-text");
+  await box.setValue("ask @a");
+  await press(page, box, "Enter");
+  assert.equal(box.value, "ask @Ada Lovelace ");
+  const again = reloadWith(new Map(page.storage), messages);
+  await signIn(again);
+  await reopenedChannel(again);
+  assert.equal(again.el("channel-compose-text").value, "ask @Ada Lovelace ", "the draft did not come back");
+  await again.el("channel-send").click();
+  await again.settle();
+  assert.equal(again.repliesPosted.length, 1);
+  assert.equal(sentWithoutKey(again.repliesPosted[0].body).text, "ask <@111>", "the restored draft lost its pick");
+});
+
+test("`#2859`: the reply box picks and sends its mention in the right thread", async () => {
+  const page = newPage();
+  await signIn(page);
+  const messages = mentionMessages();
+  await showDiscord(page, messages);
+  await openReplyOn(page, messages, 0);
+  const box = page.el("reply-text");
+  await box.setValue("@b");
+  assert.deepStrictEqual(mentionNames(page), ["Bo"]);
+  await press(page, box, "Enter");
+  assert.equal(box.value, "@Bo ");
+  assert.equal(page.repliesPosted.length, 0, "the pick's Enter sent the reply");
+  await page.el("reply-send").click();
+  await page.settle();
+  assert.equal(page.repliesPosted.length, 1);
+  const sent = sentWithoutKey(page.repliesPosted[0].body);
+  assert.equal(sent.text, "<@222>", "the reply did not carry the real mention");
+  assert.equal(sent.reply_to, "285901");
+});
+
+test("`#2859`: a synced draft brings its picks to another device, which sends the real mention", async () => {
+  const sharedDrafts = new Map();
+  const arrange = (p) => { p.syncedDrafts = sharedDrafts; };
+  const messages = mentionMessages();
+  const phone = newPage(new Map(), SCRIPT, arrange);
+  await signIn(phone);
+  await showDiscord(phone, messages);
+  const box = phone.el("channel-compose-text");
+  await box.setValue("ask @a");
+  await press(phone, box, "Enter");
+  assert.equal(box.value, "ask @Ada Lovelace ");
+  // Idle typing syncs: the fixture's clock is driven past the idle wait.
+  phone.expireTimers(3000);
+  await phone.settle();
+  assert.equal(phone.draftPuts.length, 1, "the draft did not sync");
+  assert.deepStrictEqual(phone.draftPuts[0].mentions, [{ id: "111", name: "Ada Lovelace" }],
+    "the sync did not carry the pick");
+  // Another device, its own storage, the same server: the draft is adopted whole.
+  const laptop = newPage(new Map(), SCRIPT, arrange);
+  await signIn(laptop);
+  await showDiscord(laptop, messages);
+  await laptop.settle();
+  await laptop.settle();
+  assert.equal(laptop.el("channel-compose-text").value, "ask @Ada Lovelace ", "the synced draft was not adopted");
+  await laptop.el("channel-send").click();
+  await laptop.settle();
+  assert.equal(laptop.repliesPosted.length, 1);
+  assert.equal(sentWithoutKey(laptop.repliesPosted[0].body).text, "ask <@111>", "the adopted draft lost its pick");
 });
