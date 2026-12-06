@@ -43,6 +43,117 @@ test("`#624 voice-page-modularity`: what a key does in a message box, and a past
   assert.ok(prevented > 0);
 });
 
+test("`#2859 vibe-talk-composer-at-autocomplete`: the popup's Enter picks and never sends, and a pick is not a paste", () => {
+  const { createComposerKeys } = VIEW_COMPOSER;
+  let open = true;
+  const picked = [];
+  const keys = createComposerKeys({
+    now: () => 1000,
+    enterSends: () => true,
+    mentionKey: (event) => {
+      if (!open || event.key !== "Enter") return false;
+      picked.push(event.key);
+      return true;
+    },
+  });
+  const box = {};
+  let sends = 0;
+  const send = () => { sends += 1; return "sent"; };
+  assert.equal(keys.onKey({ key: "Enter", preventDefault() {} }, send, box), undefined, "the popup's Enter sent");
+  assert.deepStrictEqual(picked, ["Enter"]);
+  assert.equal(sends, 0);
+  open = false;
+  assert.equal(keys.onKey({ key: "Enter", preventDefault() {} }, send, box), "sent", "a closed popup held Enter back");
+  assert.equal(sends, 1);
+  // A pick's insertion noted as a paste-run would eat the next Enter; forgotten, it sends at once.
+  keys.noteInsertion(box, { inputType: "insertText", data: "@Ada Lovelace " });
+  assert.equal(keys.insertedJustNow(box), true);
+  keys.forgetInsertion(box);
+  assert.equal(keys.insertedJustNow(box), false);
+  assert.equal(keys.onKey({ key: "Enter", preventDefault() {} }, send, box), "sent", "Enter after a pick was eaten as a paste");
+  assert.equal(sends, 2);
+});
+
+test("`#2859 vibe-talk-composer-at-autocomplete`: the popup opens on a token, picks by key and click, and closes clean", () => {
+  const { mountMentionPopup } = VIEW_COMPOSER;
+  const wasDocument = globalThis.document;
+  const element = (extra = {}) => ({
+    style: {}, children: [], attributes: {}, listeners: {},
+    setAttribute(name, value) { this.attributes[name] = value; },
+    removeAttribute(name) { delete this.attributes[name]; },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    removeEventListener() {},
+    append(...kids) { this.children.push(...kids); },
+    replaceChildren(...kids) { this.children = kids; },
+    dispatchEvent(event) { for (const fn of this.listeners[event.type] ?? []) fn(event); return true; },
+    getBoundingClientRect: () => ({ top: 400, bottom: 448, left: 16, right: 316, width: 300, height: 48 }),
+    scrollIntoView() {},
+    focus() {},
+    ...extra,
+  });
+  const box = element({ id: "channel-compose-text", value: "", selectionStart: 0,
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+    ownerDocument: { defaultView: null } });
+  const popup = element({ id: "mention-popup", hidden: true });
+  globalThis.document = { createElement: () => element(), activeElement: box, execCommand: undefined };
+  try {
+    const picks = [];
+    let forgotten = 0;
+    const people = [
+      { id: "U1", name: "Ada Lovelace", bot: false, inThread: false, lastSpokeMs: 200, spokeCount: 2 },
+      { id: "U2", name: "Bo", bot: true, inThread: false, lastSpokeMs: 100, spokeCount: 1 },
+    ];
+    const popupOwner = mountMentionPopup({
+      box, popup,
+      candidates: () => people,
+      addPick: (pick) => picks.push(pick),
+      forgetInsertion: () => { forgotten += 1; },
+      narrow: () => false,
+      visibleViewport: () => ({ top: 0, height: 800, width: 400 }),
+    });
+    const type = (value, caret) => {
+      box.value = value;
+      box.selectionStart = caret;
+      box.dispatchEvent({ type: "input" });
+    };
+    type("hi @a", 5);
+    assert.equal(popupOwner.open(), true, "the popup did not open on @a");
+    assert.equal(popup.children.length, 1, "the popup offered more than the one match");
+    assert.equal(box.attributes["aria-expanded"], "true");
+    assert.equal(popupOwner.handleKey({ key: "Enter", preventDefault() {} }), true);
+    assert.deepStrictEqual(picks, [{ id: "U1", name: "Ada Lovelace" }]);
+    assert.equal(box.value, "hi @Ada Lovelace ", "the pick did not write @Name and a space");
+    assert.equal(box.selectionStart, 17, "the caret did not land after the pick");
+    assert.equal(forgotten, 1);
+    assert.equal(popupOwner.open(), false, "the popup stayed open after a pick");
+    // Arrows wrap, Tab picks, and the bot row says so.
+    type("@", 1);
+    assert.equal(popup.children.length, 2);
+    assert.equal(popup.children[1].attributes["aria-label"], "Bo, bot");
+    assert.equal(popupOwner.handleKey({ key: "ArrowDown", preventDefault() {} }), true);
+    assert.equal(box.attributes["aria-activedescendant"], "mention-row-1");
+    assert.equal(popupOwner.handleKey({ key: "ArrowDown", preventDefault() {} }), true);
+    assert.equal(box.attributes["aria-activedescendant"], "mention-row-0", "the choice did not wrap");
+    assert.equal(popupOwner.handleKey({ key: "Tab", preventDefault() {} }), true);
+    assert.deepStrictEqual(picks[1], { id: "U1", name: "Ada Lovelace" });
+    assert.equal(box.value, "@Ada Lovelace ");
+    // Escape closes only the popup; an address opens nothing.
+    type("mail a@b", 8);
+    assert.equal(popupOwner.open(), false, "an address opened the popup");
+    type("hi @b", 5);
+    assert.equal(popupOwner.open(), true);
+    let stopped = 0;
+    assert.equal(popupOwner.handleKey({ key: "Escape", preventDefault() {}, stopPropagation: () => { stopped += 1; } }), true);
+    assert.equal(stopped, 1, "Escape leaked past the popup");
+    assert.equal(popupOwner.open(), false);
+    assert.equal(box.value, "hi @b", "Escape changed the words");
+    assert.equal(popupOwner.handleKey({ key: "Enter", preventDefault() {} }), false, "a closed popup claimed Enter");
+    popupOwner.unmount();
+  } finally {
+    globalThis.document = wasDocument;
+  }
+});
+
 test("`#624 voice-page-modularity`: the boxes that grow, on stand-in elements, from the module alone", () => {
   const { createComposerGrow, COMPOSER_GROW_BOXES, COMPOSER_GROW_IDS } = VIEW_COMPOSER;
   const made = new Map();

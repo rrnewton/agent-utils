@@ -2620,6 +2620,7 @@ test("quoteSelectionNow opens the quick reply for held words, and does nothing w
     toStream() {},
     drafts: { get: () => undefined, set() {}, delete() {}, save: () => true },
     noteDraft() {},
+    mentionPicksFor: () => [], mentionPicksDelete() {}, mentionPicksMove() {},
     closed() {},
   });
   assert.equal(quoting.quoteSelectionNow(), false, "q with nothing held did something");
@@ -2657,6 +2658,7 @@ test("#2195 vibe-talk-wtf-chip-orphan-lifecycle: clearing the held quote hides W
     toStream() {},
     drafts: { get: () => undefined, set() {}, delete() {}, save: () => true },
     noteDraft() {},
+    mentionPicksFor: () => [], mentionPicksDelete() {}, mentionPicksMove() {},
     closed() {},
   });
   const row = el({ messages: [{ id: "m1" }], replyButton: el({ isConnected: true }) });
@@ -2717,7 +2719,8 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
     draftLedger: { has: () => false, touch() {}, drop() {}, save() {} },
     draftQueries: { draftsHere: () => [], draftsEverywhere: () => [], draftHeld: () => false, draftLive: () => null },
     draftRound: { next: () => null }, replySight: { keep() {}, crossed: () => false },
-    quoteOwner: () => ({ quickDraftMessage: () => "", quickReplyOpenKey: () => null, quickReplyOpen: () => false, openQuickDraft() {}, openSentenceReply() {}, closeQuickReply() {} }),
+    quoteOwner: () => ({ quickDraftMessage: () => "", quickReplyOpenKey: () => null, quickReplyKey: (c, id, q) => `${c}\n${id}\n${q}`, quickReplyOpen: () => false, openQuickDraft() {}, openSentenceReply() {}, closeQuickReply() {} }),
+    mentionPicksFor: () => [], mentionPicksDelete() {}, mentionPicksMove() {},
     dictation: { stop() {}, quietKeyboard() {}, start() {}, showKeyboard() {} },
     queueOutgoingMessage: (entry) => { queued.push(entry); return Promise.resolve(); },
     replyMarksRead: () => null, quoteBlock: (q) => q, fitGrowingBox() {}, scheduleBackSync: () => log.push("back"),

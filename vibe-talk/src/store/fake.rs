@@ -1200,6 +1200,7 @@ impl StateStore for FakeStore {
         thread: &str,
         scope: crate::contract::DraftScope,
         text: &str,
+        mentions: &[crate::contract::DraftMention],
         device_id: &str,
         device_label: &str,
     ) -> Result<
@@ -1229,6 +1230,7 @@ impl StateStore for FakeStore {
             thread_id: thread.to_owned(),
             scope,
             text: text.to_owned(),
+            mentions: mentions.to_vec(),
             device_id: device_id.to_owned(),
             device_label: device_label.to_owned(),
             updated_ms: stamp,

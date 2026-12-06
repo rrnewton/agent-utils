@@ -56,6 +56,11 @@ export interface ComposerKeysDependencies {
   now(): number;
   /** Whether a bare Enter sends: the reader's "Enter to send". */
   enterSends(): boolean;
+  /**
+   * The mention popup's claim on a key in `box` (`#2859`): true where the popup took it — picking
+   * on Enter or Tab, moving on the arrows, closing on Escape — so Enter there never sends.
+   */
+  mentionKey?(event: ComposerKeyEvent, box: unknown): boolean;
 }
 
 /** A keystroke, as far as deciding a send reads it. */
@@ -70,6 +75,7 @@ export interface ComposerKeyEvent {
   readonly repeat?: boolean;
   readonly target?: unknown;
   preventDefault?(): void;
+  stopPropagation?(): void;
 }
 
 /** The keys' commands. */
@@ -80,6 +86,8 @@ export interface ComposerKeys {
   noteInsertion(box: unknown, event: unknown): void;
   /** Whether `box` took a paste or a run of text so lately that an Enter now is part of it. */
   insertedJustNow(box: unknown): boolean;
+  /** A pick's insertion in `box` (`#2859`) is the reader's own act, not a paste: forget any insertion noted for it. */
+  forgetInsertion(box: unknown): void;
 }
 
 /** Nothing pasted yet. */
@@ -92,7 +100,10 @@ export function createComposerKeys(deps: ComposerKeysDependencies): ComposerKeys
   };
   return {
     onKey(event, send, box) {
-      if (!event || event.key !== "Enter") return undefined;
+      if (!event) return undefined;
+      // `#2859`: the mention popup's keys first — its Enter picks, never sends.
+      if (deps.mentionKey?.(event, box)) return undefined;
+      if (event.key !== "Enter") return undefined;
       if (event.isComposing || event.keyCode === 229) return undefined;
       if (insertedJustNow(box)) return undefined;
       const chord = Boolean(event.ctrlKey || event.metaKey);
@@ -112,6 +123,9 @@ export function createComposerKeys(deps: ComposerKeysDependencies): ComposerKeys
       if (pasted || run) boxInsertedAt.set(box as object, deps.now());
     },
     insertedJustNow,
+    forgetInsertion(box) {
+      if (box) boxInsertedAt.delete(box as object);
+    },
   };
 }
 

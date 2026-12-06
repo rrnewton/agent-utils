@@ -1206,6 +1206,11 @@ declare namespace VibeTalk {
      */
     device_label: string;
     /**
+     * The people the writer picked to mention, in the order they were picked. EMPTY for none,
+     * and absent from an older server means the same.
+     */
+    mentions?: DraftMention[];
+    /**
      * Which composer the draft belongs to.
      */
     scope: DraftScope;
@@ -1399,6 +1404,23 @@ declare namespace VibeTalk {
      * The turn's sanitized render; empty when plain is the same.
      */
     text_html: string;
+  }
+
+  /**
+   * One person a draft's writer picked to mention (`#2859
+   * vibe-talk-composer-at-autocomplete`): the account a mention of them names, and their name as
+   * the box shows it. The pick rides with the draft so the device that continues it still sends
+   * the mention its writer chose.
+   */
+  interface DraftMention {
+    /**
+     * The mentioned account's id, exactly as it appears inside `<@…>` when the draft is sent.
+     */
+    id: string;
+    /**
+     * Its display name as the box shows it, one line of plain text. UNTRUSTED: chosen by the person it names.
+     */
+    name: string;
   }
 
   /**
@@ -2889,6 +2911,10 @@ declare namespace VibeTalk {
      * The writing device's coarse label.
      */
     device_label: string;
+    /**
+     * The people the writer picked to mention (`#2859`); absent is none.
+     */
+    mentions: DraftMention[];
     /**
      * Which composer the draft belongs to.
      */

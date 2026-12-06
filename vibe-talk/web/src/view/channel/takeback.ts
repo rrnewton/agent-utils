@@ -6,6 +6,7 @@
 // core/outbox dispatch's; the draft stores, boxes and Settings list are the page's, in deps.
 
 import type { Message } from "../../contract/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 
 /** A pending send as taking it back reads it (the outbox's live entry shape, mirrored). */
 export interface TakeBackEntry {
@@ -15,6 +16,8 @@ export interface TakeBackEntry {
   replyTo?: string | null;
   text: string;
   remaining?: string;
+  /** The people this send picked to mention (`#2859`), restored with its words on Edit. */
+  mentions?: readonly MentionPick[];
   state: string;
   phase?: string;
   detail?: string;
@@ -78,6 +81,9 @@ export interface SendTakeBackDependencies<Column = unknown> {
     delete(key: string): void;
   };
   saveChannelDrafts(): boolean;
+  /** The mention picks of draft `key`, and replacing them (`#2859` Edit restores a send's picks under the draft's own). */
+  mentionPicksFor(key: string): MentionPick[];
+  mentionPicksSet(key: string, picks: readonly MentionPick[]): void;
   noteDraft(kind: string, key: string, channel: string, held: boolean): void;
   openThread(id: string): unknown;
   fitBox(box: HTMLElement): void;
@@ -170,6 +176,8 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
       deps.setStatus(EDIT_DRAFT_REFUSED);
       return;
     }
+    // `#2859`: the send's picks go back under the draft's own, as its words do.
+    deps.mentionPicksSet(key, [...deps.mentionPicksFor(key), ...(entry.mentions ?? [])]);
     deps.noteDraft("composer", key, entry.channel, true);
     deps.drop(entry.id);
     let column = showing();
@@ -207,6 +215,8 @@ export function createSendTakeBack<Column = unknown>(deps: SendTakeBackDependenc
       deps.setStatus(EDIT_DRAFT_REFUSED);
       return;
     }
+    // `#2859`: the send's picks go back under the draft's own, as its words do.
+    deps.mentionPicksSet(id, [...deps.mentionPicksFor(id), ...(entry.mentions ?? [])]);
     deps.noteDraft("reply", id, entry.channel, true);
     deps.drop(entry.id);
     deps.renderDraftMarkers();

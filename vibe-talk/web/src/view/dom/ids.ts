@@ -475,6 +475,7 @@ export interface ElementById {
   "mark-read-quoted": HTMLDivElement;
   "mark-read-quoted-label": HTMLParagraphElement;
   "mark-read-state": HTMLParagraphElement;
+  "mention-popup": HTMLDivElement;
   "message-cache-confirm": HTMLDivElement;
   "message-cache-confirm-no": HTMLButtonElement;
   "message-cache-confirm-text": HTMLParagraphElement;

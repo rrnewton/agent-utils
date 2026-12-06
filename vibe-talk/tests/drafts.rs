@@ -153,3 +153,81 @@ async fn the_purge_drops_drafts() {
     assert_eq!(status, StatusCode::OK);
     assert!(answer["drafts"].as_array().expect("drafts").is_empty());
 }
+
+#[tokio::test]
+async fn mention_picks_ride_with_the_draft_and_are_bounded() {
+    // `#2859 vibe-talk-composer-at-autocomplete`: the picks a writer made on one
+    // device are offered with the words on another, and unusable picks are refused.
+    let app = harness();
+    let (status, answer) = call(
+        &app,
+        "PUT",
+        &drafts_uri(),
+        Some(WRITE_TOKEN),
+        Some(json!({
+            "scope": "main",
+            "text": "ask @Ada Lovelace about this",
+            "mentions": [{ "id": "U111", "name": "Ada Lovelace" }],
+            "device_id": "device-a",
+            "device_label": "phone"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["draft"]["mentions"][0]["id"], "U111");
+    assert_eq!(answer["draft"]["mentions"][0]["name"], "Ada Lovelace");
+    let (status, answer) = call(&app, "GET", &drafts_uri(), Some(WRITE_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let drafts = answer["drafts"].as_array().expect("drafts");
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0]["mentions"].as_array().expect("mentions").len(), 1);
+    assert_eq!(drafts[0]["mentions"][0]["id"], "U111");
+    // A draft with no picks says none: the field is absent, as an older server's is.
+    let (status, answer) = call(
+        &app,
+        "PUT",
+        &drafts_uri(),
+        Some(WRITE_TOKEN),
+        Some(json!({
+            "scope": "main",
+            "text": "plain words now",
+            "device_id": "device-a",
+            "device_label": "phone"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert!(answer["draft"].get("mentions").is_none(), "{answer}");
+    // Refusals: too many picks, an id with a space in it, a name over two lines.
+    let many: Vec<Value> = (0..65)
+        .map(|n| json!({ "id": format!("U{n}"), "name": format!("Person {n}") }))
+        .collect();
+    for mentions in [
+        Value::Array(many),
+        json!([{ "id": "U 111", "name": "Ada Lovelace" }]),
+        json!([{ "id": "U111", "name": "Ada\nLovelace" }]),
+        json!([{ "id": "", "name": "Ada Lovelace" }]),
+    ] {
+        let (status, answer) = call(
+            &app,
+            "PUT",
+            &drafts_uri(),
+            Some(WRITE_TOKEN),
+            Some(json!({
+                "scope": "main",
+                "text": "ask @Ada Lovelace about this",
+                "mentions": mentions,
+                "device_id": "device-a",
+                "device_label": "phone"
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    }
+    // The held draft is still the plain-words one: refused writes stored nothing.
+    let (status, answer) = call(&app, "GET", &drafts_uri(), Some(WRITE_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let drafts = answer["drafts"].as_array().expect("drafts");
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0]["text"], "plain words now");
+}

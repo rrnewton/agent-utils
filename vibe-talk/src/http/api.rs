@@ -1627,6 +1627,32 @@ pub async fn put_composer_draft(
     if request.text.len() > crate::store::sqlite::MAX_DRAFT_BYTES {
         return Err(ApiError::bad_request("that draft is too long to sync"));
     }
+    // `#2859`: the picks are bounded like the words — a draft is one message being written,
+    // not a directory, and a pick's name is one line the box can show.
+    if request.mentions.len() > crate::store::sqlite::MAX_DRAFT_MENTIONS {
+        return Err(ApiError::bad_request(
+            "that draft mentions too many people to sync",
+        ));
+    }
+    for mention in &request.mentions {
+        if mention.id.is_empty()
+            || mention.id.chars().count() > crate::store::sqlite::MAX_DRAFT_MENTION_ID_CHARS
+            || mention
+                .id
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(ApiError::bad_request("a mentioned person has no usable id"));
+        }
+        if mention.name.trim().is_empty()
+            || mention.name.chars().count() > crate::store::sqlite::MAX_DRAFT_MENTION_NAME_CHARS
+            || mention.name.chars().any(|ch| ch == '\n' || ch == '\r')
+        {
+            return Err(ApiError::bad_request(
+                "a mentioned person has no usable name",
+            ));
+        }
+    }
     if request.device_id.trim().is_empty() || request.device_id.len() > 128 {
         return Err(ApiError::bad_request("a device id is required"));
     }
@@ -1642,6 +1668,7 @@ pub async fn put_composer_draft(
             &thread,
             request.scope,
             &request.text,
+            &request.mentions,
             &request.device_id,
             &request.device_label,
         )

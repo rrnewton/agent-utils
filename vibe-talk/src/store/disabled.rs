@@ -290,6 +290,7 @@ impl StateStore for DisabledStore {
         _: &str,
         _: crate::contract::DraftScope,
         _: &str,
+        _: &[crate::contract::DraftMention],
         _: &str,
         _: &str,
     ) -> Result<

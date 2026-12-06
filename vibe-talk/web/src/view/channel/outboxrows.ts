@@ -5,6 +5,8 @@
 // are core/outbox's; this owner only draws them and retires receipts through it.
 
 import type { Message } from "../../contract/index.ts";
+import { deconvertMentions } from "../../foundation/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 import { threadOf, timeOf } from "../../core/channels/index.ts";
 import { outgoingStatusWords, sendTimingTextWords } from "../../present/notices/index.ts";
 import { rawTextOf } from "../../present/rows/index.ts";
@@ -19,6 +21,8 @@ export interface OutgoingRowEntry {
   replyTo?: string | null;
   text: string;
   remaining?: string;
+  /** The people this send picked to mention (`#2859`), for drawing its remainder by name. */
+  mentions?: readonly MentionPick[];
   state: string;
   phase: string;
   detail?: string;
@@ -248,7 +252,8 @@ function renderOutgoingMessages() {
     const acknowledged = entry.state === "sent" && unseen.length > 0;
     const text = acknowledged
       ? unseen.map(rawTextOf).join("\n\n")
-      : entry.postedCount ? entry.remaining : entry.text;
+      // `#2859`: a remainder still to go holds mentions made real; draw it by the names picked.
+      : entry.postedCount ? deconvertMentions(entry.remaining ?? "", entry.mentions ?? []) : entry.text;
     // The parts the server acknowledged are drawn as it rendered them; text still on its way is
     // the reader's own draft, drawn as plain paragraphs until a read brings it back rendered.
     if (acknowledged) {

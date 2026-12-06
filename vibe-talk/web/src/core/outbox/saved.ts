@@ -3,6 +3,9 @@
 // moved from the legacy script; plan step 12): in the outbox, or among the recently dismissed, read
 // back as an entry the outbox can hold, or as nothing for anything that is not one.
 
+import { mentionPicksOf } from "../../foundation/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
+
 /** Where an entry's words went on the first attempt that sent them (`dispatchOutgoingMessage`). */
 export interface OutgoingWire {
   readonly text: string;
@@ -36,6 +39,8 @@ export interface OutgoingEntry {
   originView: "main" | "threads" | "thread" | "flat";
   text: string;
   remaining: string;
+  /** The people this send picked to mention (`#2859`); empty for an entry saved before picks were kept. */
+  mentions: MentionPick[];
   state: "sent" | "failed" | "unconfirmed";
   phase: string;
   createdAt: number;
@@ -109,6 +114,9 @@ export function outgoingFromSaved(saved: unknown, now: () => number): OutgoingEn
     originView: oneOf(ORIGIN_VIEWS, held.originView) ? held.originView : "main",
     text: held.text,
     remaining: typeof held.remaining === "string" ? held.remaining : held.text.trim(),
+    // `#2859`: the picks this send was made with; an entry saved before they were kept has none,
+    // and its remainder already carries whatever its first attempt converted.
+    mentions: mentionPicksOf(held.mentions),
     state: attempted ? "unconfirmed" : savedState === "sending" ? "failed" : savedState,
     phase: "", createdAt: Number(held.createdAt) || now(),
     postedCount: Math.max(0, Number(held.postedCount) || 0),

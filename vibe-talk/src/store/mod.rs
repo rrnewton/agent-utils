@@ -2605,6 +2605,7 @@ pub trait StateStore: Send + Sync {
         thread: &str,
         scope: crate::contract::DraftScope,
         text: &str,
+        mentions: &[crate::contract::DraftMention],
         device_id: &str,
         device_label: &str,
     ) -> Result<

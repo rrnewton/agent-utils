@@ -5,6 +5,8 @@
 // outbox's narrow enqueue capability with the destination captured here, never re-read
 // from the DOM selection downstream.
 
+import type { MentionPick } from "../../foundation/index.ts";
+
 /** What sending from the box asks of the page. */
 export interface ChannelSendDependencies {
   composerKeys: { onKey(event: KeyboardEvent, send: () => void, box: EventTarget | null): boolean };
@@ -17,7 +19,10 @@ export interface ChannelSendDependencies {
 
   knownWritable(channel: string): boolean;
   rootThisStarts(channel: string, threadId: string | null): string | null;
-  queueOutgoingMessage(request: { channel: string; threadId: string | null; replyTo: null; text: string; marksRead: string | null; raw?: boolean }): Promise<unknown>;
+  queueOutgoingMessage(request: { channel: string; threadId: string | null; replyTo: null; text: string; marksRead: string | null; raw?: boolean; mentions?: readonly MentionPick[] }): Promise<unknown>;
+  /** The people picked to mention in draft `key` (`#2859`), and letting them go with the draft. */
+  mentionPicksFor(key: string): MentionPick[];
+  mentionPicksDelete(key: string): void;
   channelDrafts: {
     get(key: string): string | undefined;
     set(key: string, text: string): void;
@@ -25,8 +30,8 @@ export interface ChannelSendDependencies {
     save(): boolean;
   };
   storageOkay(): boolean;
-  /** `#1840`: the box's words as typed, for cross-device sync; absent, no sync. */
-  onDraftTyped?(text: string): void;
+  /** `#1840`: the box's words as typed, with their mention picks (`#2859`), for cross-device sync; absent, no sync. */
+  onDraftTyped?(text: string, picks: MentionPick[]): void;
   /** `#1840`: the composer was restored for a channel/thread. */
   onComposerRestored?(): void;
   /** `#1840`: the draft went out or was discarded. */
@@ -100,12 +105,16 @@ async function sendChannelMessage() {
   const raw = el("channel-raw").checked === true;
   // `#300 reply-marks-read`. The first reply in a thread nobody has answered marks its root, as Reply
   // on the root would; a later one marks nothing, and the main channel's box never does.
+  // `#2859`: the picks ride with the send; the outbox makes each one a real mention.
+  const mentions = deps.mentionPicksFor(key);
   const completion = queueOutgoingMessage({
     channel, threadId: selection().threadId, replyTo: null, text,
     marksRead: rootThisStarts(channel, selection().threadId),
     ...(raw ? { raw: true } : {}),
+    ...(mentions.length > 0 ? { mentions } : {}),
   });
   channelDrafts.delete(key);
+  deps.mentionPicksDelete(key);
   deps.onDraftCleared?.();
   // A failed outbox write leaves the previous durable draft available as a last resort.
   if (outbox.storageOkay()) saveChannelDrafts();
@@ -157,6 +166,7 @@ function discardChannelDraft() {
   deps.setHiddenIfChanged(el("channel-discard"), true);
   el("channel-compose-text").value = "";
   channelDrafts.delete(key);
+  deps.mentionPicksDelete(key);
   deps.onDraftCleared?.();
   // As `rememberChannelDraft`: a save the browser refuses is said where the box is, on failure only —
   // without it, what the device still holds would come back on a reload as if never discarded.
@@ -185,7 +195,9 @@ function rememberChannelDraft() {
   }
   // `#819 voice-page-quoted-reply-and-draft-chip`. Found again by the Draft chip; no newer for being unchanged.
   if (text !== before) noteDraft("composer", composerState().key, String(selectedChannelId() || ""), Boolean(text.trim()));
-  deps.onDraftTyped?.(text);
+  // An emptied box is no draft, and its picks go with it.
+  if (!text.trim()) deps.mentionPicksDelete(composerState().key);
+  deps.onDraftTyped?.(text, deps.mentionPicksFor(composerState().key));
 }
 
 function restoreChannelComposer() {

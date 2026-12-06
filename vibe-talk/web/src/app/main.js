@@ -55,6 +55,7 @@ import {DISMISSED_SENDS_DAYS,
   draftDeviceLabel,
   createDraftRound,
   createInboxWriteLedger,
+  createMentionPicks,
   createOutboxComposition,
   createOwnPosts,
   createPendingThreads,
@@ -92,9 +93,11 @@ import {KEYBOARD_SEND_PARTS,
   isComposer,
   mountComposerGrowListeners,
   mountKeyboardListeners,
+  mountMentionPopup,
   mountMessageBox,
   mountQuickReplyListeners,
   wireNewlineKey,} from "../view/composer/index.ts";
+import {mentionCandidatesFrom} from "../foundation/index.ts";
 import {briefAge, fullLocalAt, stamp} from "../present/time/index.ts";
 import {doneReadWords, failureWords, localReadWords, messagesWords, reachBackWords, reachClause, readableCause, refusalSentence, refusalWords, searchMomentWords, serviceReadWords} from "../present/notices/index.ts";
 import {LINK_KINDS_KEY, READ_MODE_KEY, READ_MODE_SAID, THREADS_UNPACKED_KEY, THREADS_UNPACK_LAST_K_KEY, THREADS_UNPACK_SCOPE_KEY, THREAD_CARD_STATES_KEY, THREAD_ORDERS, THREAD_ORDER_KEY, THREAD_ORDER_NAMES, cardGapWords, combinedContent, countOf, createCardPacking, createLinkKinds, createReadMode, editedDrawn, gapWords, inThreadOrder, isNoise, mainRunsAmong, messageLook, quoteBlock, rawTextOf, reactionsDrawn, renderedHtmlOf, savedReadMode, undoLabel, undoName, upstreamUrlOf} from "../present/rows/index.ts";
@@ -817,6 +820,8 @@ function voiceCall() {
     get heardTyped() { return voiceTranscript().heardTyped; },
     set heardTyped(value) { voiceTranscript().heardTyped = value; },
     get el() { return el; },
+    get mentionPicks() { return () => mentionPicks.get("call"); },
+    get clearMentionPicks() { return () => mentionPicks.delete("call"); },
     get reportAnswerOutcome() { return voiceTranscript().reportAnswerOutcome; },
     get storedExactly() { return messageCache.storedExactly; },
     get deviceStorage() { return deviceStorage; },
@@ -1507,7 +1512,7 @@ const documentsView = createDocumentsView({
   readDocument: (doc, from) => readAloudOwner().readDocument(doc, from),
   internalLinkHosts: () => serverFacts.internalLinkHosts(),
   reactPolicy: () => deviceSettings().get(DEVICE_SETTINGS.documentsReactPolicy),
-  openDocumentReply: (quote, box, context, send) => quoteOwner.openDocumentReply(quote, box, context, send),
+  openDocumentReply: (quote, box, context, send, channel) => quoteOwner.openDocumentReply(quote, box, context, send, channel),
   // Page-side kind-and-id awareness (`#1039` stage 3): the reader names only its
   // own document's key; whether that document's is the read playing (or pending)
   // is read off the owner's surface here, so no other read is ever stopped.
@@ -1901,6 +1906,15 @@ const channelDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeR
 const quickDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: QUICK_DRAFTS_KEY });
 
 /**
+ * `#2859 vibe-talk-composer-at-autocomplete`. Which people each box has picked to mention, by
+ * the key its draft is kept under, on the device beside the drafts (web/src/core/outbox
+ * `createMentionPicks`).
+ *
+ * @type {import("../core/outbox/index.ts").MentionPicksStore}
+ */
+const mentionPicks = createMentionPicks({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache() });
+
+/**
  * `#819 voice-page-quoted-reply-and-draft-chip`. Every draft by where it is written, its channel and when it
  * was last written, kept on the device, for the Draft chip to find them newest first (web/src/core/outbox
  * `createDraftLedger`). The owner lost a dictated reply.
@@ -2006,7 +2020,7 @@ async function offerSyncedDraft(key, box, offerBar, offerText, remember, attempt
   const decision = decideDraftOffer(remote, box.value, draftSyncDeviceId());
   if (decision.kind === "adopt") {
     box.value = decision.draft.text;
-    remember(decision.draft.text);
+    remember(decision.draft.text, decision.draft.mentions);
     offerBar.hidden = true;
   } else if (decision.kind === "offer") {
     offerText.textContent = `Continue draft from ${decision.draft.device_label} (${draftAgeWords(decision.draft.updated_ms, Date.now())})?`;
@@ -3851,7 +3865,13 @@ const enterSends = createEnterSends({
  *
  * @type {import("../view/composer/index.ts").ComposerKeys}
  */
-const composerKeys = createComposerKeys({ now: () => Date.now(), enterSends: () => enterSends.current() });
+/** `#2859`: each box's mention popup, by the box it completes in, for the keys to ask first. */
+const mentionPopups = new Map();
+const composerKeys = createComposerKeys({
+  now: () => Date.now(),
+  enterSends: () => enterSends.current(),
+  mentionKey: (event, box) => mentionPopups.get(box)?.handleKey(event) ?? false,
+});
 
 /**
  * The message boxes' growth and their Enter (`createComposerBoxes`, `#624 voice-page-modularity`):
@@ -7128,6 +7148,12 @@ const replySession = createReplySession({
   // `#1967 vibe-talk-reader-pause-on-any-composer`. A docked Send from a composer-held read resumes it.
   resumeAfterSend: () => readAloudOwner().resumeComposerHeldRead(),
   queueOutgoingMessage: (entry, column) => queueOutgoingMessage(/** @type {any} */ (entry), /** @type {any} */ (column)),
+  mentionPicksFor: (id) => mentionPicks.get(id),
+  mentionPicksDelete: (id) => mentionPicks.delete(id),
+  mentionPicksMove: (fromKey, toKey) => {
+    mentionPicks.set(toKey, mentionPicks.get(fromKey));
+    mentionPicks.delete(fromKey);
+  },
   replyMarksRead: (target, text) => replyMarksRead(/** @type {any} */ (target), text),
   quoteBlock: (quote) => quoteBlock(quote),
   fitGrowingBox: (box) => fitGrowingBox(box),
@@ -7249,6 +7275,12 @@ const quoteOwner = createQuoting({
   toStream: (row, message, text, opts) => quickReplyToStream(row, message, text, opts),
   drafts: quickDrafts,
   noteDraft: (key, channel, written) => noteDraft("quick", key, channel, written),
+  mentionPicksFor: (key) => mentionPicks.get(key),
+  mentionPicksDelete: (key) => mentionPicks.delete(key),
+  mentionPicksMove: (fromKey, toKey) => {
+    mentionPicks.set(toKey, mentionPicks.get(fromKey));
+    mentionPicks.delete(fromKey);
+  },
   // `#821 voice-page-read-aloud-react`. The microphone stops whenever the box closes: Send, Cancel, Esc, a tap
   // elsewhere, another reply.
   closed: () => {
@@ -8725,6 +8757,8 @@ const sendTakeBack = createSendTakeBack({
   sideShowing, inColumn,
   channelDrafts: { get: (key) => channelDrafts.get(key), set: (key, text) => channelDrafts.set(key, text), delete: (key) => channelDrafts.delete(key) },
   saveChannelDrafts: () => saveChannelDrafts(), noteDraft, openThread,
+  mentionPicksFor: (key) => mentionPicks.get(key),
+  mentionPicksSet: (key, picks) => mentionPicks.set(key, picks),
   fitBox: (box) => fitGrowingBox(box), focusAtEnd, setStatus,
   replyDrafts: { get: (id) => replyDrafts.get(id), set: (id, text) => replyDrafts.set(id, text), delete: (id) => replyDrafts.delete(id), save: () => replyDrafts.save(), setStartsThread: (id, starts) => replyDrafts.setStartsThread(id, starts) },
   renderDraftMarkers, idsOf, rowMessages, heldMessage, heldThreadRecord, openReply,
@@ -8778,10 +8812,13 @@ const channelSend = createChannelSend({
   knownWritable: (channel) => knownChannel(channel)?.writable !== false,
   rootThisStarts: (channel, threadId) => (markReadOnReplySwitch.on() ? rootThisStarts(channel, threadId) : null), queueOutgoingMessage,
   channelDrafts: { get: (key) => channelDrafts.get(key), set: (key, text) => channelDrafts.set(key, text), delete: (key) => channelDrafts.delete(key), save: () => channelDrafts.save() },
-  onDraftTyped: (text) => clientDebug.span("draft-typed", () => draftSync.noteTyped(mainDraftKey(), text)),
+  mentionPicksFor: (key) => mentionPicks.get(key),
+  mentionPicksDelete: (key) => mentionPicks.delete(key),
+  onDraftTyped: (text, picks) => clientDebug.span("draft-typed", () => draftSync.noteTyped(mainDraftKey(), text, picks)),
   onComposerRestored: () => {
-    void offerSyncedDraft(mainDraftKey(), el("channel-compose-text"), el("draft-sync-offer"), el("draft-sync-offer-text"), (text) => {
+    void offerSyncedDraft(mainDraftKey(), el("channel-compose-text"), el("draft-sync-offer"), el("draft-sync-offer-text"), (text, mentions) => {
       channelDrafts.set(channelComposerKey(), text);
+      mentionPicks.set(channelComposerKey(), mentions ?? []);
       saveChannelDrafts();
     });
   },
@@ -8799,11 +8836,13 @@ const channelSend = createChannelSend({
 const { sendChannelMessage, cancelChannelMessage, answerChannelDiscard, rememberChannelDraft, restoreChannelComposer, saveChannelDrafts, channelComposerKey, onComposerKey } = channelSend;
 // `#1840`: the Save draft buttons, the continue offers, and the setting.
 el("channel-save-draft").addEventListener("click", () => {
-  void draftSync.saveNow(mainDraftKey(), el("channel-compose-text").value);
+  void draftSync.saveNow(mainDraftKey(), el("channel-compose-text").value, mentionPicks.get(channelComposerKey()));
 });
 el("draft-sync-use").addEventListener("click", () => {
   if (!mainDraftOffer) return;
   el("channel-compose-text").value = mainDraftOffer.text;
+  // `#2859`: the picks continue with the words, before the draft is remembered and synced.
+  mentionPicks.set(channelComposerKey(), mainDraftOffer.mentions ?? []);
   rememberChannelDraft();
   el("draft-sync-offer").hidden = true;
   mainDraftOffer = null;
@@ -10143,6 +10182,7 @@ application.track(mountKeptSends({
   forgetDismissedSends: () => forgetDismissedSends(),
 }));
 channelDrafts.load();
+mentionPicks.load();
 // `#819 voice-page-quoted-reply-and-draft-chip`. The quick replies' drafts, and where every draft is.
 quickDrafts.load();
 draftLedger.load();
@@ -10236,6 +10276,13 @@ inColumn(columns.side, () => {
     onKey: inThisColumn((event) => onComposerKey(event, guardQuietly(sendChannelMessage), sideBox)),
     watchBoxInsertions: (box) => watchBoxInsertions(box),
   });
+  // `#2859`: the right column's box completes mentions as the left's does, in its own column.
+  mountMentions(
+    sideBox,
+    () => inColumn(columns.side, () => channelComposerKey()),
+    () => inColumn(columns.side, () => String(selectedChannelId() || "")),
+    () => inColumn(columns.side, () => selection().threadId),
+  );
   // This list's own controls (web/src/view/channel/sidelistcontrols.ts), each act done in this column.
   mountSideListControls({
     lookup: (id) => el(id),
@@ -10570,6 +10617,106 @@ application.track(mountReplyBox({
   fitInlineRoom: () => fitInlineRoom(),
   pressViewSwitch: () => pressViewSwitch(),
 }));
+
+// `#2859 vibe-talk-composer-at-autocomplete`: the mention popup over each message box that
+// posts to a channel (web/src/view/composer `mountMentionPopup`). Candidates are the authors
+// of the messages held for the box's channel, widened by the census of everyone seen there,
+// less the reader's own accounts; the picks are kept by the box's draft key.
+function mentionCandidatesFor(channel, threadId) {
+  if (!channel) return [];
+  const canon = channelStore.current();
+  // The messages held for the box's channel: the store's, and — for a channel whose reads draw
+  // their rows without the store (a provider without threads) — the rows on screen, which are
+  // that channel's held messages there. Another channel's box (a quick reply across channels)
+  // is offered its census alone: the rows on screen are not its channel's.
+  const byId = new Map();
+  if (canon.channel === String(channel)) {
+    for (const message of canon.messages) byId.set(String(message.id), message);
+  }
+  if (String(channel) === String(selectedChannelId())) {
+    for (const message of timelineRows().messages) {
+      if (!byId.has(String(message.id))) byId.set(String(message.id), message);
+    }
+    // A provider without threads draws its rows without the store: the drawn rows carry
+    // their messages, and those are the held messages there.
+    for (const row of el("discord-log")?.children || []) {
+      for (const message of /** @type {any} */ (row).messages || []) {
+        if (!byId.has(String(message.id))) byId.set(String(message.id), message);
+      }
+    }
+  }
+  const held = [...byId.values()];
+  const census = Object.entries(whoIsWho.seenIn(channel)).map(([id, who]) => ({ id, name: who.name, bot: who.bot }));
+  const excluded = new Set();
+  for (const id of [...held.map((message) => String(message.author_id)), ...census.map((entry) => entry.id)]) {
+    if (whoIsWho.isOwnerId(id) || whoIsWho.isSelfId(id)) excluded.add(id);
+  }
+  return mentionCandidatesFrom(
+    held.map((message) => ({
+      authorId: String(message.author_id),
+      author: String(message.author || ""),
+      authorIsBot: message.author_is_bot === true,
+      timeMs: timeOf(message, "timestamp"),
+      inThread: threadId !== null && threadId !== undefined && threadOf(message) === String(threadId),
+    })),
+    census,
+    excluded,
+  );
+}
+function mountMentions(box, keyFor, channelFor, threadFor) {
+  const popup = mountMentionPopup({
+    box,
+    popup: el("mention-popup"),
+    candidates: () => mentionCandidatesFor(channelFor(), threadFor()),
+    addPick: (pick) => {
+      const key = keyFor();
+      if (key) mentionPicks.add(key, pick);
+    },
+    forgetInsertion: (field) => composerKeys.forgetInsertion(field),
+    narrow: () => document.documentElement.clientWidth < 700,
+    visibleViewport: () => {
+      const view = window.visualViewport;
+      return view
+        ? { top: view.offsetTop, height: view.height, width: view.width }
+        : { top: 0, height: window.innerHeight, width: document.documentElement.clientWidth };
+    },
+  });
+  mentionPopups.set(box, popup);
+  application.track(popup);
+  return popup;
+}
+mountMentions(
+  el("channel-compose-text"),
+  () => inColumn(columns.main, () => channelComposerKey()),
+  () => inColumn(columns.main, () => String(selectedChannelId() || "")),
+  () => inColumn(columns.main, () => selection().threadId),
+);
+mountMentions(
+  el("reply-text"),
+  () => (replyState.target ? String(replyState.target.id) : ""),
+  () => String(replyState.channelId || selectedChannelId() || ""),
+  () => (replyState.target ? threadOf(replyState.target) : null),
+);
+mountMentions(
+  el("quick-reply-text"),
+  () => quoteOwner.quickReplyOpenKey() ?? "",
+  () => quoteOwner.quickReplyChannel() ?? String(selectedChannelId() || ""),
+  () => {
+    const key = quoteOwner.quickReplyOpenKey();
+    const held = key ? heldMessage(quoteOwner.quickDraftMessage(key)) : null;
+    return held ? threadOf(held) : null;
+  },
+);
+mountMentions(
+  el("compose-text"),
+  () => "call",
+  () => String(selectedChannelId() || ""),
+  () => selection().threadId,
+);
+// The keyboard opening or closing moves what the popup may cover: place it again.
+window.visualViewport?.addEventListener("resize", () => {
+  for (const popup of mentionPopups.values()) if (popup.open()) popup.refresh();
+});
 
 // The view switch pressed, reading a channel just entered, and changing channel:
 // web/src/view/shell/navigation.ts (`createPageNavigation`, `#624`), destructured

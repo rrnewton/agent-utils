@@ -913,6 +913,12 @@
           "channel_id": "1111111111",
           "device_id": "device-a",
           "device_label": "phone",
+          "mentions": [
+            {
+              "id": "U111",
+              "name": "Ada Lovelace"
+            }
+          ],
           "scope": "main",
           "text": "a long half-written message",
           "thread_id": "",
@@ -1806,6 +1812,12 @@
       "base_version": null,
       "device_id": "device-a",
       "device_label": "phone",
+      "mentions": [
+        {
+          "id": "U111",
+          "name": "Ada Lovelace"
+        }
+      ],
       "scope": "main",
       "text": "a long half-written message",
       "thread_id": null
@@ -1814,6 +1826,7 @@
       "base_version": 2,
       "device_id": "device-b",
       "device_label": "laptop",
+      "mentions": [],
       "scope": "discuss",
       "text": "a follow-up in progress",
       "thread_id": "1700.0001"

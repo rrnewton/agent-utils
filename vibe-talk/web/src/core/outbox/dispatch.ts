@@ -13,6 +13,8 @@ import { createOutboxPump, createSendNumbers } from "./pump.ts";
 import { editableSend as editableDecision, waitingItsTurn as waitingDecision } from "./state.ts";
 import type { OutboxStore } from "./store.ts";
 import type { OutgoingPart, OutgoingWire } from "./saved.ts";
+import { convertMentions, mentionPicksOf } from "../../foundation/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 import type { CancelSignal, CancellationPort, ClockPort, TimerHandle } from "../../ports/index.ts";
 
 const OUTGOING_TIMEOUT_MS = 60000;
@@ -35,6 +37,8 @@ export interface OutgoingRequest {
   postToMain?: boolean;
   /** Post the words exactly as typed, marked raw for what carries them on (`#1135 raw-message-page`). */
   raw?: boolean;
+  /** The people the writer picked to mention (`#2859`): each picked `@Name` in `text` goes as its real mention. A raw send takes the words exactly as typed, picks included in that. */
+  mentions?: readonly MentionPick[];
   inPlace?: string;
   inCards?: boolean;
 }
@@ -51,7 +55,10 @@ export interface DispatchEntry {
   marksRead?: string | null;
   originView: string;
   text: string;
+  /** What is still to go, with picked mentions already made real (`#2859`); `text` keeps the words as written. */
   remaining: string;
+  /** The people this send picked to mention (`#2859`), for drawing its unsent remainder by name. */
+  mentions: MentionPick[];
   state: string;
   phase: string;
   createdAt: number;
@@ -304,7 +311,13 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     } while (outbox.has(id));
     const entry: DispatchEntry = {
       id, ...request, originView: deps.originView(), createdAt: now(),
-      remaining: request.text.trim(), state: "sending", phase: "queued",
+      // `#2859`: the words still to go carry each picked mention made real, once, here — a retry
+      // or a remainder then sends the same words every time, and `text` keeps `@Name` for the
+      // row and for Edit. A raw send goes exactly as typed, so nothing is converted for it.
+      remaining: request.raw ? request.text.trim()
+        : convertMentions(request.text.trim(), request.mentions ?? []).text,
+      mentions: mentionPicksOf([...(request.mentions ?? [])]),
+      state: "sending", phase: "queued",
       parts: [], observedParts: [], postedCount: 0, detail: "", keyedOnly: true, mayHavePosted: false,
       continueIn: null, wire: null, sentAt: 0,
       // `#621 send-double-check`: two-phase durations from the Send tap, and tick states.

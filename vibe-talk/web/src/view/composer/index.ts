@@ -30,6 +30,8 @@ export { mountKeyboardListeners } from "./keyboardlisteners.ts";
 export type { KeyboardListeners, KeyboardListenersDependencies } from "./keyboardlisteners.ts";
 export { mountQuickReplyListeners } from "./quickreply.ts";
 export type { QuickReplyListeners, QuickReplyListenersDependencies } from "./quickreply.ts";
+export { mountMentionPopup } from "./mentions.ts";
+export type { MentionPopup, MentionPopupDependencies } from "./mentions.ts";
 export { createChannelSend } from "./send.ts";
 export type { ChannelSend, ChannelSendDependencies } from "./send.ts";
 export { createKeyboardDebug } from "./keyboarddebug.ts";

@@ -10,6 +10,114 @@ import { moduleForTests } from "../../../web/build.mjs";
 /** The glyph widths the fold model counts lines by, and the other foundations (web/src/foundation/). */
 const GLYPHS = await moduleForTests("src/foundation/index.ts");
 
+test("`#2859 vibe-talk-composer-at-autocomplete`: the @ token at the caret, and every shape that is none", () => {
+  const { mentionTriggerAt } = GLYPHS;
+  const cases = [
+    // [text, caret, query or null]
+    ["@", 1, ""],
+    ["hi @ada", 7, "ada"],
+    ["hi @ada lov", 11, "ada lov"],
+    ["(@ada", 5, "ada"],
+    ["@ada\n@bo", 8, "bo"],
+    ["mail a@b", 8, null],
+    ["!@ada", 5, null],
+    ["@@ada", 5, null],
+    ["hi.@ada", 8, null],
+    ["hi @ada ", 8, null],
+    ["hi @ada lov ", 12, null],
+    ["`@ada`", 5, null],
+    ["```\n@ada", 8, null],
+    ["> @ada", 6, null],
+    ["hi @1a", 6, null],
+    ["@ada", 0, null],
+    ["no at here", 5, null],
+    [`@${"a".repeat(41)}`, 42, null],
+  ];
+  for (const [text, caret, query] of cases) {
+    const trigger = mentionTriggerAt(text, caret);
+    assert.equal(trigger?.query ?? null, query, `${JSON.stringify(text)} at ${caret}`);
+    if (query !== null) assert.equal(text[trigger.at], "@", `${JSON.stringify(text)} at ${caret} named no @`);
+  }
+  assert.deepStrictEqual(mentionTriggerAt("hi @ada", 7), { at: 3, query: "ada" });
+  assert.equal(mentionTriggerAt("hi", 9), null, "a caret past the end opened a token");
+});
+
+test("`#2859 vibe-talk-composer-at-autocomplete`: a pick converts once, in order, and only where it was picked", () => {
+  const { convertMentions, deconvertMentions } = GLYPHS;
+  const ada = { id: "U1", name: "Ada Lovelace" };
+  const bo = { id: "U2", name: "Bo" };
+  assert.deepStrictEqual(convertMentions("ask @Ada Lovelace and @Bo", [ada, bo]),
+    { text: "ask <@U1> and <@U2>", converted: 2 });
+  assert.deepStrictEqual(convertMentions("ask @Ada Lovelace", []),
+    { text: "ask @Ada Lovelace", converted: 0 }, "an unpicked name converted");
+  assert.deepStrictEqual(convertMentions("@Ada and @Ada", [{ id: "U1", name: "Ada" }]),
+    { text: "<@U1> and @Ada", converted: 1 }, "one pick converted two occurrences");
+  assert.deepStrictEqual(convertMentions("@Ada @Ada", [{ id: "U1", name: "Ada" }, { id: "U2", name: "Ada" }]),
+    { text: "<@U1> <@U2>", converted: 2 }, "same-name picks went out of order");
+  assert.deepStrictEqual(convertMentions("@Adam", [{ id: "U1", name: "Ada" }]),
+    { text: "@Adam", converted: 0 }, "a longer word converted by its prefix");
+  assert.deepStrictEqual(convertMentions("thanks @Ada.", [{ id: "U1", name: "Ada" }]),
+    { text: "thanks <@U1>.", converted: 1 });
+  assert.deepStrictEqual(convertMentions("@Ada Lovelace", [{ id: "U9", name: "Ada" }, ada]),
+    { text: "<@U1>", converted: 1 }, "the longest matching name did not win");
+  assert.deepStrictEqual(convertMentions("@Ada ", [{ id: "U9", name: "Ada" }, ada]),
+    { text: "<@U9> ", converted: 1 }, "the short name did not win its own occurrence");
+  assert.deepStrictEqual(convertMentions("> @Ada\n@Ada", [{ id: "U1", name: "Ada" }]),
+    { text: "> @Ada\n<@U1>", converted: 1 }, "a quoted name converted");
+  assert.deepStrictEqual(convertMentions("`@Ada` @Ada", [{ id: "U1", name: "Ada" }]),
+    { text: "`@Ada` <@U1>", converted: 1 }, "a code-span name converted");
+  assert.deepStrictEqual(convertMentions("```\n@Ada\n```\n@Ada", [{ id: "U1", name: "Ada" }]),
+    { text: "```\n@Ada\n```\n<@U1>", converted: 1 }, "a fenced name converted");
+  assert.deepStrictEqual(convertMentions("<@U9> @Ada", [{ id: "U1", name: "Ada" }]),
+    { text: "<@U9> <@U1>", converted: 1 }, "a real mention was rewritten");
+  assert.deepStrictEqual(convertMentions("mail a@Ada.example", [{ id: "U1", name: "Ada" }]),
+    { text: "mail a@Ada.example", converted: 0 }, "an address converted");
+  assert.equal(deconvertMentions("<@U1> and <@U9>", [ada]), "@Ada Lovelace and <@U9>");
+  assert.equal(deconvertMentions("no tokens", [ada]), "no tokens");
+});
+
+test("`#2859 vibe-talk-composer-at-autocomplete`: candidates rank thread, recency and match, capped at eight", () => {
+  const { mentionCandidatesFrom, rankMentionCandidates } = GLYPHS;
+  const people = mentionCandidatesFrom([
+    { authorId: "U1", author: "Ada Lovelace", authorIsBot: false, timeMs: 100, inThread: false },
+    { authorId: "U2", author: "Bo", authorIsBot: true, timeMs: 300, inThread: true },
+    { authorId: "U1", author: "Ada Lovelace", authorIsBot: false, timeMs: 200, inThread: true },
+    { authorId: "ME", author: "The Owner", authorIsBot: false, timeMs: 400, inThread: true },
+  ], [
+    { id: "U3", name: "Renée", bot: false },
+    { id: "ME", name: "The Owner", bot: false },
+  ], new Set(["ME"]));
+  assert.deepStrictEqual(people.map((one) => one.id).sort(), ["U1", "U2", "U3"], "the owner was offered or a person went missing");
+  const ada = people.find((one) => one.id === "U1");
+  assert.deepStrictEqual([ada.spokeCount, ada.lastSpokeMs, ada.inThread], [2, 200, true]);
+  assert.deepStrictEqual(rankMentionCandidates(people, "").map((one) => one.id), ["U2", "U1", "U3"],
+    "thread speakers and recency did not rank first");
+  assert.deepStrictEqual(rankMentionCandidates(people, "lov").map((one) => one.id), ["U1"]);
+  assert.deepStrictEqual(rankMentionCandidates(people, "ren").map((one) => one.id), ["U3"], "a folded name did not match");
+  assert.deepStrictEqual(rankMentionCandidates(people, "zz"), []);
+  const many = Array.from({ length: 10 }, (_one, n) => ({
+    id: `U${n}`, name: `Person ${n}`, bot: false, inThread: false, lastSpokeMs: n, spokeCount: 1,
+  }));
+  assert.equal(rankMentionCandidates(many, "").length, 8, "the popup offered more than eight rows");
+  assert.deepStrictEqual(rankMentionCandidates(many, "").map((one) => one.id),
+    ["U9", "U8", "U7", "U6", "U5", "U4", "U3", "U2"]);
+});
+
+test("`#2859 vibe-talk-composer-at-autocomplete`: kept picks are bounded and only picks survive a read back", () => {
+  const { mentionPicksOf, MENTION_PICKS_MAX } = GLYPHS;
+  assert.deepStrictEqual(mentionPicksOf([
+    { id: "U1", name: "Ada" },
+    { id: "", name: "No Id" },
+    { id: "U2", name: "Two\nLines" },
+    { id: "U3" },
+    "junk",
+    null,
+  ]), [{ id: "U1", name: "Ada" }]);
+  assert.deepStrictEqual(mentionPicksOf("junk"), []);
+  const many = Array.from({ length: MENTION_PICKS_MAX + 6 }, (_one, n) => ({ id: `U${n}`, name: `Person ${n}` }));
+  assert.equal(mentionPicksOf(many).length, MENTION_PICKS_MAX);
+});
+
 test("`#624 voice-page-modularity`: the reader's writes run one after another, a failure stopping none after it, from the module alone", async () => {
   const { createSerialQueue } = GLYPHS;
   const queue = createSerialQueue();

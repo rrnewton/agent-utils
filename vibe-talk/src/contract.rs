@@ -2488,6 +2488,18 @@ impl DraftScope {
     }
 }
 
+/// One person a draft's writer picked to mention (`#2859
+/// vibe-talk-composer-at-autocomplete`): the account a mention of them names, and their name as
+/// the box shows it. The pick rides with the draft so the device that continues it still sends
+/// the mention its writer chose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct DraftMention {
+    /// The mentioned account's id, exactly as it appears inside `<@…>` when the draft is sent.
+    pub id: String,
+    /// Its display name as the box shows it, one line of plain text. UNTRUSTED: chosen by the person it names.
+    pub name: String,
+}
+
 /// One synced composer draft: the owner's unsent words for one channel/thread
 /// scope, last written by one device. `#1840 vibe-talk-draft-sync-across-devices`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -2500,6 +2512,10 @@ pub struct ComposerDraft {
     pub scope: DraftScope,
     /// The unsent words, exactly as typed.
     pub text: String,
+    /// The people the writer picked to mention, in the order they were picked. EMPTY for none,
+    /// and absent from an older server means the same.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mentions: Vec<DraftMention>,
     /// The device that last wrote the draft.
     pub device_id: String,
     /// The writing device's coarse label, for the continue offer.
@@ -2527,6 +2543,9 @@ pub struct PutComposerDraftRequest {
     pub scope: DraftScope,
     /// The unsent words; empty clears the draft.
     pub text: String,
+    /// The people the writer picked to mention (`#2859`); absent is none.
+    #[serde(default)]
+    pub mentions: Vec<DraftMention>,
     /// The writing device's stable id.
     pub device_id: String,
     /// The writing device's coarse label.

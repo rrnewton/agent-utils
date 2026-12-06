@@ -4794,6 +4794,14 @@ writable = true</pre>
     </div>
 
     <!--
+      `#2859 vibe-talk-composer-at-autocomplete`. The people a message box offers while an @
+      token is being typed: one shared list standing in the top layer (popover) over the box
+      being written in, so opening it never moves the list. Drawn by
+      web/src/view/composer/mentions.ts.
+    -->
+    <div id="mention-popup" class="mention-popup" role="listbox" aria-label="People to mention" popover="manual" hidden></div>
+
+    <!--
       The dock: the third grid ROW, not a pinned or absolutely positioned overlay, which is why it
       cannot drift, overlap the transcript, or be scrolled off the bottom of the page.
 

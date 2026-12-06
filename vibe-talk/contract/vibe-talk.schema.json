@@ -1519,6 +1519,13 @@
           "description": "The writing device's coarse label, for the continue offer.",
           "type": "string"
         },
+        "mentions": {
+          "description": "The people the writer picked to mention, in the order they were picked. EMPTY for none,\nand absent from an older server means the same.",
+          "items": {
+            "$ref": "#/$defs/DraftMention"
+          },
+          "type": "array"
+        },
         "scope": {
           "$ref": "#/$defs/DraftScope",
           "description": "Which composer the draft belongs to."
@@ -1804,6 +1811,24 @@
         "text",
         "text_html",
         "at_ms"
+      ],
+      "type": "object"
+    },
+    "DraftMention": {
+      "description": "One person a draft's writer picked to mention (`#2859\nvibe-talk-composer-at-autocomplete`): the account a mention of them names, and their name as\nthe box shows it. The pick rides with the draft so the device that continues it still sends\nthe mention its writer chose.",
+      "properties": {
+        "id": {
+          "description": "The mentioned account's id, exactly as it appears inside `<@…>` when the draft is sent.",
+          "type": "string"
+        },
+        "name": {
+          "description": "Its display name as the box shows it, one line of plain text. UNTRUSTED: chosen by the person it names.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name"
       ],
       "type": "object"
     },
@@ -3626,6 +3651,14 @@
           "description": "The writing device's coarse label.",
           "type": "string"
         },
+        "mentions": {
+          "default": [],
+          "description": "The people the writer picked to mention (`#2859`); absent is none.",
+          "items": {
+            "$ref": "#/$defs/DraftMention"
+          },
+          "type": "array"
+        },
         "scope": {
           "$ref": "#/$defs/DraftScope",
           "description": "Which composer the draft belongs to."
@@ -3647,6 +3680,7 @@
         "thread_id",
         "scope",
         "text",
+        "mentions",
         "device_id",
         "device_label",
         "base_version"

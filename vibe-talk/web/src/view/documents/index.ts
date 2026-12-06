@@ -52,8 +52,8 @@ export interface DocumentsViewDependencies {
   }, from?: { part: number; block: number | null; piece?: number; offset?: number }): unknown;
   /** `#2006`: where a Documents React posts, as kept in Settings. */
   reactPolicy(): "mention" | "discussion";
-  /** `#2006`: open the quick reply for a document React, posting through `send`. */
-  openDocumentReply(quote: string, box: { top: number; bottom: number; left: number; right: number } | null, context: string, send: (text: string) => Promise<void>): unknown;
+  /** `#2006`: open the quick reply for a document React, posting through `send` into `channel`. */
+  openDocumentReply(quote: string, box: { top: number; bottom: number; left: number; right: number } | null, context: string, send: (text: string) => Promise<void>, channel?: string): unknown;
   /** Stop the reading of document `key`, where that document's is the one playing; no other. */
   stopSpeaking?(key: string): unknown;
   /**
@@ -425,7 +425,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         thread_id: mention.thread_id ?? mention.message_id,
         idempotency_key: reactKey("reply"),
       });
-    });
+    }, mention.channel_id);
     return null;
   }
 

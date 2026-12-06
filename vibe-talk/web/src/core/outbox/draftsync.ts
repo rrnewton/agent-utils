@@ -2,7 +2,12 @@
 // owner's unsent words, kept on their own server so another device can offer
 // them. Device storage stays the offline source of truth (see drafts.ts);
 // this is only the rendezvous. The clock and the timer are handed in, so a
-// test drives the idle sync with no wall-clock.
+// test drives the idle sync with no wall-clock. A draft's mention picks ride
+// with its words (`#2859`), so a draft continued on another device still
+// converts the people its writer picked there.
+
+import { mentionPicksOf } from "../../foundation/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 
 /** Which composer a synced draft belongs to. */
 export type SyncedDraftScope = "main" | "discuss";
@@ -20,6 +25,8 @@ export interface SyncedDraft {
   readonly thread_id: string;
   readonly scope: SyncedDraftScope;
   readonly text: string;
+  /** The people the draft's writer picked to mention (`#2859`); absent where none were picked, or from an older server. */
+  readonly mentions?: readonly MentionPick[];
   readonly device_id: string;
   readonly device_label: string;
   readonly updated_ms: number;
@@ -35,6 +42,7 @@ export interface DraftSyncTransport {
       thread_id?: string;
       scope: SyncedDraftScope;
       text: string;
+      mentions?: readonly MentionPick[];
       device_id: string;
       device_label: string;
       base_version?: number;
@@ -87,10 +95,10 @@ export function decideDraftOffer(
 
 /** The composer drafts' cross-device sync. */
 export interface DraftSync {
-  /** Typing happened: remember the latest words and, when allowed, idle-sync. */
-  noteTyped(key: SyncedDraftKey, text: string): void;
-  /** The Save draft button: sync these words now, whatever the setting. */
-  saveNow(key: SyncedDraftKey, text: string): Promise<void>;
+  /** Typing happened: remember the latest words and their mention picks, and, when allowed, idle-sync. */
+  noteTyped(key: SyncedDraftKey, text: string, picks?: readonly MentionPick[]): void;
+  /** The Save draft button: sync these words and their mention picks now, whatever the setting. */
+  saveNow(key: SyncedDraftKey, text: string, picks?: readonly MentionPick[]): Promise<void>;
   /** The words went out or were discarded: forget them everywhere. */
   clear(key: SyncedDraftKey): Promise<void>;
   /** Every live draft the server holds for a channel. */
@@ -101,7 +109,7 @@ export interface DraftSync {
 
 /** The sync over `deps`; one pending latest text per scope, nothing more. */
 export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
-  const pending = new Map<string, { key: SyncedDraftKey; text: string }>();
+  const pending = new Map<string, { key: SyncedDraftKey; text: string; picks: MentionPick[] }>();
   const timers = new Map<string, unknown>();
   const idOf = (key: SyncedDraftKey): string =>
     `${key.channel}\n${key.thread}\n${key.scope}`;
@@ -114,7 +122,7 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
     }
   }
 
-  async function sync(key: SyncedDraftKey, text: string): Promise<void> {
+  async function sync(key: SyncedDraftKey, text: string, picks: MentionPick[]): Promise<void> {
     const id = idOf(key);
     try {
       if (!text.trim()) {
@@ -129,6 +137,7 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
         thread_id: key.thread || undefined,
         scope: key.scope,
         text,
+        ...(picks.length > 0 ? { mentions: picks } : {}),
         device_id: deps.deviceId(),
         device_label: deps.deviceLabel(),
       });
@@ -137,12 +146,12 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
       deps.onSaved(key, answer.replaced);
     } catch {
       // Offline or refused: the device copy is the draft; retry later.
-      pending.set(id, { key, text });
+      pending.set(id, { key, text, picks });
     }
   }
 
   return {
-    noteTyped(key, text) {
+    noteTyped(key, text, picks = []) {
       const id = idOf(key);
       cancelTimer(id);
       // Blank words are no draft: nothing to sync, and no timer left armed
@@ -151,21 +160,22 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
         pending.delete(id);
         return;
       }
-      pending.set(id, { key, text });
+      pending.set(id, { key, text, picks: mentionPicksOf([...picks]) });
       if (!deps.autosync()) return;
       timers.set(
         id,
         deps.schedule(() => {
           timers.delete(id);
           const held = pending.get(id);
-          if (held) void sync(held.key, held.text);
+          if (held) void sync(held.key, held.text, held.picks);
         }, DRAFT_AUTOSYNC_IDLE_MS),
       );
     },
-    saveNow(key, text) {
+    saveNow(key, text, picks = []) {
       cancelTimer(idOf(key));
-      pending.set(idOf(key), { key, text });
-      return sync(key, text);
+      const held = mentionPicksOf([...picks]);
+      pending.set(idOf(key), { key, text, picks: held });
+      return sync(key, text, held);
     },
     async clear(key) {
       const id = idOf(key);
@@ -186,7 +196,7 @@ export function createDraftSync(deps: DraftSyncDependencies): DraftSync {
     },
     async flushPending() {
       for (const held of [...pending.values()]) {
-        await sync(held.key, held.text);
+        await sync(held.key, held.text, held.picks);
       }
     },
   };

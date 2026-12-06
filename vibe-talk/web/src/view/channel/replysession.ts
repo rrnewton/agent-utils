@@ -8,6 +8,7 @@
 // boundary the send service meets. The words, the order and the timing are the page's as they were.
 
 import type { Message } from "../../contract/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 import { createReplyState } from "./replystate.ts";
 import type { ReplyRouting, ReplyState } from "./replystate.ts";
 
@@ -78,6 +79,8 @@ export interface ReplySessionDependencies {
   quoteOwner(): {
     quickDraftMessage(key: string): string;
     quickReplyOpenKey(): string | null;
+    /** The key a quick reply's draft and picks are kept under (`#2859` transfers). */
+    quickReplyKey(channel: string, id: string, quote: string): string;
     openQuickDraft(key: string, row: HTMLElement): void;
     openSentenceReply(row: HTMLElement, id: string, text: string, box: { top: number; bottom: number; left: number; right: number } | null): void;
     /** `#1978 vibe-talk-cmd-d-dock-toggle`. Float this docked reply out as the floating quote-reply box. */
@@ -93,6 +96,10 @@ export interface ReplySessionDependencies {
   resumeAfterSend?: () => void;
   sideColumnUp(): boolean;
   queueOutgoingMessage(entry: Record<string, unknown>, column?: ReplyColumnLike | null): Promise<unknown>;
+  /** The people picked to mention in the reply to message `id` (`#2859`), and letting them go or moving them with its draft. */
+  mentionPicksFor(id: string): MentionPick[];
+  mentionPicksDelete(id: string): void;
+  mentionPicksMove(fromKey: string, toKey: string): void;
   replyMarksRead(target: ReplyMessageLike, text: string): string | null;
   quoteBlock(quote: string): string;
   fitGrowingBox(box: HTMLElement): void;
@@ -315,6 +322,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       deps.replyDrafts.set(id, text);
     } else {
       deps.replyDrafts.delete(id);
+      deps.mentionPicksDelete(id);
     }
     deps.replyDrafts.setStartsThread(id, Boolean(text.trim()) && replyBoundForThread());
     // `#819 voice-page-quoted-reply-and-draft-chip`. Found again by the Draft chip; no newer for being unchanged.
@@ -780,6 +788,10 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     renderDraftMarkers();
     const row = deps.paneRowFor(deps.channelPane, id) || deps.paneRowFor(deps.sidePane, id) || before;
     deps.quoteOwner().openFloatedReply(row as HTMLElement, target, quote, written, toMain);
+    // `#2859`: the picks move with the words into the floating box's draft.
+    if (deps.quoteOwner().quickReplyOpen()) {
+      deps.mentionPicksMove(id, deps.quoteOwner().quickReplyKey(channel, id, quote));
+    }
     return deps.quoteOwner().quickReplyOpen();
   }
 
@@ -989,8 +1001,11 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // `#1052 post-to-main`: ticked where offered, the reply lands in the main channel as a new
     // thread answering this message, so it draws there, not in place under it here.
     const toMain = !deps.el("reply-to-main-row").hidden && deps.el("reply-to-main").checked;
+    // `#2859`: the picks ride with the send; the outbox makes each one a real mention.
+    const mentions = deps.mentionPicksFor(String(target.id));
     const completion = deps.queueOutgoingMessage({
       channel, threadId: toMain ? null : branch || route.into || route.thread, replyTo: String(target.id), text,
+      ...(mentions.length > 0 ? { mentions } : {}),
       ...(toMain ? { postToMain: true } : {}),
       // `#467 inline-send-in-place`. Sent from the box in the stream: its row is drawn where that box was,
       // under the message it answers, until the reply itself is drawn (`placeOutgoingInPlace`).
@@ -1005,6 +1020,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       ...(route.unknown ? { placement: "unknown" } : {}),
     }, replyState.docked ? replyState.column : null);
     deps.replyDrafts.delete(String(target.id));
+    deps.mentionPicksDelete(String(target.id));
     deps.replyDrafts.setStartsThread(String(target.id), false);
     if (deps.outbox.storageOkay()) deps.replyDrafts.save();
     noteDraft("reply", String(target.id), String(replyState.channelId || ""), false);

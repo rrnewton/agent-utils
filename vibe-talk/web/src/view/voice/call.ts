@@ -10,6 +10,8 @@ import { childByClass } from "../../view/dom/index.ts";
 import { CUT_OFF_MARK, answerWords, classifySpokenAnswer, closeReason, mergeHypothesis, shownSpoken, spokenText } from "../../present/call/index.ts";
 import { serviceEndedSentence } from "../../present/notices/index.ts";
 import { isNoise } from "../../present/rows/index.ts";
+import { convertMentions } from "../../foundation/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 
 interface UnsettledCopy { conversation: string | null; saved_at: number; turns: {who: string; text: string; at: number}[]; }
 interface Initiation { type: string; dynamic_variables?: {vibe_talk_resume?: string}; conversation_config_override?: {conversation: {text_only: boolean}}; }
@@ -29,6 +31,9 @@ export interface VoiceCallDependencies {
   reportHeard: (key: string, text: string) => void;
   heardTyped: number;
   el: <K extends string>(id: K) => K extends keyof import("../../view/dom/index.ts").ElementById ? import("../../view/dom/index.ts").ElementById[K] : HTMLElement;
+  /** The people picked to mention in the call's box (`#2859`), and letting them go with its draft. */
+  mentionPicks: () => MentionPick[];
+  clearMentionPicks: () => void;
   reportAnswerOutcome: (kind: "affirmative" | "negative" | "hint" | "other", outcome: { kind: string; proposal?: VibeTalk.PendingPost | null; reason?: string; }) => void;
   storedExactly: (key: unknown, encoded: unknown) => boolean;
   deviceStorage: () => import("../../ports/index.ts").StoragePort;
@@ -1056,9 +1061,11 @@ function isEchoOfTyped(said: string) {
  *   where the text came from. A canned prompt that wiped a half-written message would destroy work
  *   the page explicitly promises to keep, and it is one tap away from the composer at all times.
  */
-function sendUserMessage(text: unknown, options?: { fromComposer?: boolean; }) {
+function sendUserMessage(text: unknown, options?: { fromComposer?: boolean; shownText?: string; }) {
   const fromComposer = Boolean(options && options.fromComposer);
   const said = String(text === null || text === undefined ? "" : text).trim();
+  // `#2859`: what the transcript shows keeps `@Name`; only the wire carries the real mention.
+  const shown = options?.shownText?.trim() || said;
   if (said === "") {
     return false;
   }
@@ -1071,7 +1078,7 @@ function sendUserMessage(text: unknown, options?: { fromComposer?: boolean; }) {
   }
   // A typed yes to the card never sends, but it is answered. Judged before it goes, because
   // sending it forgets what the assistant said before it. `#264 voice-send-approval`.
-  const answerToCard = deps.typedAnswerToCard(said);
+  const answerToCard = deps.typedAnswerToCard(shown);
   if (!canSendText() || !sendClientEvent({ type: "user_message", text: said })) {
     deps.setStatus("Start a call first — typed messages reach the agent in a live conversation.");
     return false;
@@ -1079,18 +1086,19 @@ function sendUserMessage(text: unknown, options?: { fromComposer?: boolean; }) {
   deps.noteUserTextForSpokenYes();
   // Rendered HERE rather than waited for: the vendor may or may not echo it (see above), and a
   // turn that only appears if the vendor chooses to reflect it is a turn that can silently vanish.
-  deps.line("you", said);
-  deps.recordTurn("you", said);
-  deps.reportHeard(`typed:${++deps.heardTyped}`, said);
-  noteTypedTurn(said);
+  deps.line("you", shown);
+  deps.recordTurn("you", shown);
+  deps.reportHeard(`typed:${++deps.heardTyped}`, shown);
+  noteTypedTurn(shown);
   if (fromComposer) {
     deps.el("compose-text").value = "";
+    deps.clearMentionPicks();
     rememberComposeDraft();
   }
   // A send that cut the answer short keeps saying so (`interruptForTyped`), rather than "Sent.".
   if (!session.cutForTyped) deps.setStatus("Sent.");
   session.cutForTyped = false;
-  if (answerToCard) deps.reportAnswerOutcome(classifySpokenAnswer(said), answerToCard);
+  if (answerToCard) deps.reportAnswerOutcome(classifySpokenAnswer(shown), answerToCard);
   return true;
 }
 
@@ -1138,6 +1146,7 @@ function rememberComposeDraft() {
       }
     } else {
       deps.deviceStorage().removeItem(COMPOSE_DRAFT_KEY);
+      deps.clearMentionPicks();
     }
   } catch (_error) {
     // Storage refused outright: the text is still in the field, which is all that can be kept.
@@ -1239,7 +1248,8 @@ function sendTyped() {
     return false;
   }
   if (canSendText()) {
-    const sent = sendUserMessage(said, { fromComposer: true });
+    // `#2859`: the agent receives each picked mention made real; the transcript keeps `@Name`.
+    const sent = sendUserMessage(convertMentions(said, deps.mentionPicks()).text, { fromComposer: true, shownText: said });
     // Back in the box for the next one: a tap on Send took the focus to the button.
     if (sent) deps.el("compose-text").focus();
     return sent;
@@ -1285,7 +1295,7 @@ function deliverHeldTurn() {
   if (heldTurn === null) return;
   const said = heldTurn;
   heldTurn = null;
-  sendUserMessage(said, { fromComposer: deps.el("compose-text").value.trim() === said });
+  sendUserMessage(convertMentions(said, deps.mentionPicks()).text, { fromComposer: deps.el("compose-text").value.trim() === said, shownText: said });
   renderControls();
 }
 

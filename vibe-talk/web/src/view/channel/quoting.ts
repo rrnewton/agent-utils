@@ -82,6 +82,8 @@
 //     Draft chip finds it again and opens the box on its message (`openQuickDraft`).
 
 import type { Message } from "../../contract/index.ts";
+import { convertMentions } from "../../foundation/index.ts";
+import type { MentionPick } from "../../foundation/index.ts";
 import { quoteBlock } from "../../present/rows/index.ts";
 import { nodeWithin, setHiddenIfChanged, setTextIfChanged } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
@@ -162,6 +164,8 @@ export interface QuickReplySend {
   readonly placement?: "unknown";
   /** Land top-level answering `replyTo` by edge only (`#1052 post-to-main`); absent is ordinary. */
   readonly postToMain?: boolean;
+  /** The people picked to mention (`#2859`); absent where none were picked. */
+  readonly mentions?: readonly MentionPick[];
 }
 
 /** Where the quick replies' drafts are kept, by key, as the page's draft stores keep theirs. */
@@ -204,6 +208,10 @@ export interface QuotingDependencies {
   readonly drafts: QuickReplyDraftStore;
   /** A quick reply's draft `key`, in channel `channel`, was written, and holds words or not now. */
   noteDraft(key: string, channel: string, written: boolean): void;
+  /** The people picked to mention in draft `key` (`#2859`), and letting them go or moving them with its words. */
+  mentionPicksFor(key: string): MentionPick[];
+  mentionPicksDelete(key: string): void;
+  mentionPicksMove(fromKey: string, toKey: string): void;
   /** `#821 voice-page-read-aloud-react`. The box has closed, however it did: whatever listens into it stops. */
   closed(): void;
   /**
@@ -246,6 +254,8 @@ export interface Quoting {
   quickReplyOpen(): boolean;
   /** `#846 draft-chip-honest`. The key the open quick reply's draft is kept under, or null with none open. */
   quickReplyOpenKey(): string | null;
+  /** The key a quick reply's draft and picks are kept under (`#2859` transfers). */
+  quickReplyKey(channel: string, id: string, quote: string): string;
   /** Place the open box under the words it quotes, inside what the window shows. */
   placeQuickReply(): void;
   /** Close the quick reply, keeping what was written for the same words. */
@@ -275,7 +285,9 @@ export interface Quoting {
    * under `box`, its context line naming where Send will post, and `send` posting the
    * quoted words plus what was written. No row, no thread route: the caller owns the post.
    */
-  openDocumentReply(quote: string, box: Box | null, context: string, send: (text: string) => Promise<void>): void;
+  openDocumentReply(quote: string, box: Box | null, context: string, send: (text: string) => Promise<void>, channel?: string): void;
+  /** The channel the open quick reply posts into (`#2859` candidates), or null with none open. */
+  quickReplyChannel(): string | null;
   /**
    * `#1978 vibe-talk-cmd-d-dock-toggle`. Float a docked quoted reply back out: the floating
    * box on `message` quoting `quote`, holding `written` (the docked box's words past its
@@ -297,7 +309,7 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
    */
   let quickReply: { row: QuotedRow; message: Message; channel: string; quote: string; key: string; box: Box | null } | null = null;
   /** `#2006`. The Documents React open in the same box, where one is: its quote, box, context and post. */
-  let documentReply: { quote: string; box: Box | null; context: string; send: (text: string) => Promise<void>; key: string } | null = null;
+  let documentReply: { quote: string; box: Box | null; context: string; send: (text: string) => Promise<void>; key: string; channel: string } | null = null;
   /** What was written in quick replies closed unsent, by message and quoted words (`quickReplyKey`). */
   const quickReplyDrafts = deps.drafts;
   /**
@@ -579,7 +591,10 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // Opened and put away again unchanged, a draft is no newer than it was.
     if ((quickReplyDrafts.get(key) || "") === (written.trim() ? written : "")) return;
     if (written.trim()) quickReplyDrafts.set(key, written);
-    else quickReplyDrafts.delete(key);
+    else {
+      quickReplyDrafts.delete(key);
+      deps.mentionPicksDelete(key);
+    }
     quickReplyDrafts.save();
     deps.noteDraft(key, channel, written.trim() !== "");
   }
@@ -649,10 +664,10 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
   }
 
   /** `#2006`. Open the box for a Documents React (see the interface). */
-  function openDocumentReply(quote: string, box: Box | null, context: string, send: (text: string) => Promise<void>): void {
+  function openDocumentReply(quote: string, box: Box | null, context: string, send: (text: string) => Promise<void>, channel = ""): void {
     if (quickReply || documentReply) closeQuickReply();
     const key = quickReplyKey("document", quote, quote);
-    documentReply = { quote, box, context, send, key };
+    documentReply = { quote, box, context, send, key, channel };
     const form = deps.byId("quick-reply");
     setTextIfChanged(deps.byId("quick-reply-quote"), quote);
     deps.byId("quick-reply-text").value = quickReplyDrafts.get(key) || "";
@@ -740,6 +755,8 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // Into the stream's draft first, and only then let go of its own (`#819`): never in neither.
     // A Post to main tick is not carried with it: the stream box opens unticked, as every open
     // does, and the destination is chosen there (`#1052 post-to-main`).
+    // `#2859`: the picks move with the words into the stream reply's draft.
+    deps.mentionPicksMove(open.key, String(open.message.id));
     deps.toStream(open.row, open.message, `${quoteBlock(open.quote)}${written}`);
     deps.byId("quick-reply-text").value = "";
     closeQuickReply();
@@ -759,6 +776,8 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     if (!open) return;
     const written = deps.byId("quick-reply-text").value;
     const toMain = !deps.byId("quick-reply-to-main-row").hidden && deps.byId("quick-reply-to-main").checked;
+    // `#2859`: the picks move with the words into the stream reply's draft.
+    deps.mentionPicksMove(open.key, String(open.message.id));
     deps.toStream(open.row, open.message, `${quoteBlock(open.quote)}${written}`, { toMain, focus: true });
     deps.byId("quick-reply-text").value = "";
     closeQuickReply();
@@ -774,7 +793,9 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
         return;
       }
       try {
-        await doc.send(`${quoteBlock(doc.quote)}${written.trim()}`);
+        // `#2859`: a document reply posts directly, so its picks are made real here.
+        await doc.send(convertMentions(`${quoteBlock(doc.quote)}${written.trim()}`, deps.mentionPicksFor(doc.key)).text);
+        deps.mentionPicksDelete(doc.key);
       } catch (error) {
         setTextIfChanged(deps.byId("quick-reply-state"),
           error instanceof Error ? error.message : "The reply could not be sent.");
@@ -809,11 +830,15 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // The list stays held from here until the reader moves it: the reply, and what answers it, land
     // without moving the words they read (see the note at the head of this file).
     if (!quickReplyHold) holdQuickReplyList(listOf(open.row));
+    // `#2859`: the picks ride with the send; the outbox makes each one a real mention.
+    const mentions = deps.mentionPicksFor(open.key);
     const completion = deps.queueOutgoingMessage({
       channel: open.channel, threadId: toMain ? null : route.branch || route.into || route.thread, replyTo: String(open.message.id), text,
       marksRead: deps.replyMarksRead(open.message, text),
       ...(toMain ? { postToMain: true as const } : route.unknown ? { placement: "unknown" as const } : {}),
+      ...(mentions.length > 0 ? { mentions } : {}),
     });
+    deps.mentionPicksDelete(open.key);
     deps.byId("quick-reply-text").value = "";
     closeQuickReply();
     // `#1967 vibe-talk-reader-pause-on-any-composer`. Sent from a composer that held the read:
@@ -878,6 +903,8 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     quoteSelectionNow,
     quickReplyHolds, quickReplyListMoved, quickReplyOpen: () => quickReply !== null || documentReply !== null,
     quickReplyOpenKey: () => (quickReply ? quickReply.key : documentReply ? documentReply.key : null), placeQuickReply,
+    quickReplyKey: (channel: string, id: string, quote: string) => quickReplyKey(channel, id, quote),
+    quickReplyChannel: () => (quickReply ? quickReply.channel : documentReply ? documentReply.channel || null : null),
     closeQuickReply, putDownQuickReply, dockQuickReply, sendQuickReply, noteQuickReplyInput, openQuickDraft, openSentenceReply, openDocumentReply, openFloatedReply,
     quickDraftLive: (key) => Boolean((quickReplyDrafts.get(key) || "").trim()),
     quickDraftMessage: (key) => keyParts(key).id,

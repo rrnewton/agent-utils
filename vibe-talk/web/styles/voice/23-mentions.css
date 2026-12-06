@@ -1,0 +1,63 @@
+/* `#2859 vibe-talk-composer-at-autocomplete`: the mention popup over a message box. Fixed in
+   the top layer (popover) like the label picker, on the same panel surface as the cards and
+   composers around it (R14, R15); placed by mentions.ts above the box on a desktop, full
+   width above the keyboard on a phone. Opening it moves nothing being read (R12). */
+#mention-popup {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  box-sizing: border-box;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  color: inherit;
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--shadow) 35%, transparent);
+  padding: 0.25rem;
+  z-index: 40;
+}
+
+#mention-popup[hidden] {
+  display: none;
+}
+
+/* One person a row (R7): the name on one line, ellipsised with the full name in its
+   accessible label (R6), a short bot mark where the account is a bot (R5). Rows are 48px
+   tall at least, so a thumb lands on the person it aims at (R9). */
+.mention-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 48px;
+  padding: 0 0.75rem;
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+
+.mention-row[aria-selected="true"] {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+.mention-row-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.mention-row[aria-selected="true"] .mention-row-name {
+  font-weight: 700;
+}
+
+.mention-row-bot {
+  flex: 0 0 auto;
+  padding: 0 0.5rem;
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+}

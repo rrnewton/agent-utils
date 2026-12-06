@@ -640,6 +640,9 @@ impl SqliteStore {
                 ) STRICT;",
             )
             .map_err(backend)?;
+        // `#2859`: a draft's mention picks ride in their own column, added the same additive
+        // way: a rolled-back binary selects its named columns and never reads this one.
+        ensure_composer_draft_mentions(&connection)?;
         // The held copy starts as the document stands, so the first read never waits
         // either (`#2066`); a file whose settings cannot be read is not opened at all.
         let held = read_client_settings(&connection)?;
@@ -696,6 +699,43 @@ const MAX_COMPOSER_DRAFTS: i64 = 200;
 /// The largest synced draft text accepted, in bytes. `#1840`.
 pub const MAX_DRAFT_BYTES: usize = 32 * 1024;
 
+/// The most mention picks one synced draft carries. `#2859`.
+pub const MAX_DRAFT_MENTIONS: usize = 64;
+
+/// The longest mention pick id accepted, in characters. `#2859`.
+pub const MAX_DRAFT_MENTION_ID_CHARS: usize = 64;
+
+/// The longest mention pick name accepted, in characters. `#2859`.
+pub const MAX_DRAFT_MENTION_NAME_CHARS: usize = 128;
+
+/// Give `composer_drafts` its mention picks column where an older database lacks it. `#2859`.
+fn ensure_composer_draft_mentions(connection: &Connection) -> Result<(), StoreError> {
+    let held: bool = connection
+        .query_row(
+            "SELECT COUNT(*) FROM pragma_table_info('composer_drafts') WHERE name = 'mentions'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(backend)?
+        > 0;
+    if !held {
+        connection
+            .execute_batch(
+                "ALTER TABLE composer_drafts ADD COLUMN mentions TEXT NOT NULL DEFAULT '[]';",
+            )
+            .map_err(backend)?;
+    }
+    Ok(())
+}
+
+/// The picks one stored `mentions` column holds. Written only by this store, so a column that
+/// does not parse is a backend fault, said as one rather than read as no picks.
+fn draft_mentions_of(stored: &str) -> Result<Vec<crate::contract::DraftMention>, StoreError> {
+    serde_json::from_str(stored).map_err(|error| {
+        StoreError::Backend(format!("a synced draft's mentions do not parse: {error}"))
+    })
+}
+
 /// One stored composer draft, when the scope holds one. `#1840`.
 fn read_composer_draft(
     connection: &Connection,
@@ -703,26 +743,40 @@ fn read_composer_draft(
     thread: &str,
     scope: crate::contract::DraftScope,
 ) -> Result<Option<crate::contract::ComposerDraft>, StoreError> {
-    connection
+    let held = connection
         .query_row(
-            "SELECT text, device_id, device_label, updated_ms, version FROM composer_drafts \
+            "SELECT text, mentions, device_id, device_label, updated_ms, version FROM composer_drafts \
              WHERE channel_id = ?1 AND thread_id = ?2 AND scope = ?3",
             rusqlite::params![channel.as_str(), thread, scope.as_str()],
             |row| {
-                Ok(crate::contract::ComposerDraft {
-                    channel_id: channel.as_str().to_owned(),
-                    thread_id: thread.to_owned(),
-                    scope,
-                    text: row.get(0)?,
-                    device_id: row.get(1)?,
-                    device_label: row.get(2)?,
-                    updated_ms: row.get(3)?,
-                    version: row.get(4)?,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                ))
             },
         )
         .optional()
-        .map_err(backend)
+        .map_err(backend)?;
+    match held {
+        None => Ok(None),
+        Some((text, mentions, device_id, device_label, updated_ms, version)) => {
+            Ok(Some(crate::contract::ComposerDraft {
+                channel_id: channel.as_str().to_owned(),
+                thread_id: thread.to_owned(),
+                scope,
+                text,
+                mentions: draft_mentions_of(&mentions)?,
+                device_id,
+                device_label,
+                updated_ms,
+                version,
+            }))
+        }
+    }
 }
 
 /// The whole synced-settings document, by key. `#457 settings-server-side`. One reader
@@ -2781,7 +2835,7 @@ impl StateStore for SqliteStore {
                 .map_err(backend)?;
             let mut statement = connection
                 .prepare(
-                    "SELECT thread_id, scope, text, device_id, device_label, updated_ms, version \
+                    "SELECT thread_id, scope, text, mentions, device_id, device_label, updated_ms, version \
                      FROM composer_drafts WHERE channel_id = ?1 ORDER BY updated_ms ASC",
                 )
                 .map_err(backend)?;
@@ -2793,14 +2847,15 @@ impl StateStore for SqliteStore {
                         row.get::<_, String>(2)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(5)?,
                         row.get::<_, i64>(6)?,
+                        row.get::<_, i64>(7)?,
                     ))
                 })
                 .map_err(backend)?;
             let mut found = Vec::new();
             for row in rows {
-                let (thread_id, scope, text, device_id, device_label, updated_ms, version) =
+                let (thread_id, scope, text, mentions, device_id, device_label, updated_ms, version) =
                     row.map_err(backend)?;
                 let Some(scope) = crate::contract::DraftScope::parse(&scope) else {
                     continue;
@@ -2810,6 +2865,7 @@ impl StateStore for SqliteStore {
                     thread_id,
                     scope,
                     text,
+                    mentions: draft_mentions_of(&mentions)?,
                     device_id,
                     device_label,
                     updated_ms,
@@ -2827,6 +2883,7 @@ impl StateStore for SqliteStore {
         thread: &str,
         scope: crate::contract::DraftScope,
         text: &str,
+        mentions: &[crate::contract::DraftMention],
         device_id: &str,
         device_label: &str,
     ) -> Result<
@@ -2836,10 +2893,11 @@ impl StateStore for SqliteStore {
         ),
         StoreError,
     > {
-        let (channel, thread, text, device_id, device_label) = (
+        let (channel, thread, text, mentions, device_id, device_label) = (
             channel.clone(),
             thread.to_owned(),
             text.to_owned(),
+            mentions.to_vec(),
             device_id.to_owned(),
             device_label.to_owned(),
         );
@@ -2860,13 +2918,17 @@ impl StateStore for SqliteStore {
                 None => now_ms(),
             };
             let version = previous.as_ref().map_or(1, |held| held.version + 1);
+            let mentions_json = serde_json::to_string(&mentions).map_err(|error| {
+                StoreError::Backend(format!("a synced draft's mentions do not encode: {error}"))
+            })?;
             connection
                 .execute(
                     "INSERT INTO composer_drafts \
-                     (channel_id, thread_id, scope, text, device_id, device_label, updated_ms, version) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+                     (channel_id, thread_id, scope, text, mentions, device_id, device_label, updated_ms, version) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
                      ON CONFLICT(channel_id, thread_id, scope) DO UPDATE SET \
-                       text = excluded.text, device_id = excluded.device_id, \
+                       text = excluded.text, mentions = excluded.mentions, \
+                       device_id = excluded.device_id, \
                        device_label = excluded.device_label, \
                        updated_ms = excluded.updated_ms, version = excluded.version",
                     rusqlite::params![
@@ -2874,6 +2936,7 @@ impl StateStore for SqliteStore {
                         thread,
                         scope.as_str(),
                         text,
+                        mentions_json,
                         device_id,
                         device_label,
                         stamp,
@@ -2901,6 +2964,7 @@ impl StateStore for SqliteStore {
                 thread_id: thread,
                 scope,
                 text,
+                mentions,
                 device_id,
                 device_label,
                 updated_ms: stamp,
@@ -6024,12 +6088,23 @@ mod tests {
         let channel = ChannelId("C1".to_owned());
         let store = SqliteStore::open(&file, Retention::default()).expect("open");
         // A draft typed on device A is stored with its device and version.
+        let picks = [
+            crate::contract::DraftMention {
+                id: "U111".to_owned(),
+                name: "Ada Lovelace".to_owned(),
+            },
+            crate::contract::DraftMention {
+                id: "U222".to_owned(),
+                name: "Bo".to_owned(),
+            },
+        ];
         let (stored, replaced) = store
             .put_composer_draft(
                 &channel,
                 "",
                 crate::contract::DraftScope::Main,
                 "half written on the phone",
+                &picks,
                 "dev-a",
                 "phone",
             )
@@ -6039,6 +6114,12 @@ mod tests {
         assert_eq!(stored.text, "half written on the phone");
         assert_eq!(stored.device_label, "phone");
         assert_eq!(stored.version, 1);
+        // `#2859`: the picks round-trip with the words, in order.
+        assert_eq!(stored.mentions, picks);
+        assert_eq!(
+            store.composer_drafts(&channel).await.expect("list")[0].mentions,
+            picks
+        );
         assert!(replaced.is_none());
         // Device B's newer words replace them, and the answer names the loss.
         let (stored, replaced) = store
@@ -6047,12 +6128,16 @@ mod tests {
                 "",
                 crate::contract::DraftScope::Main,
                 "continued on the laptop",
+                &[],
                 "dev-b",
                 "laptop",
             )
             .await
             .expect("put again");
-        assert_eq!(stored.expect("stored").version, 2);
+        let stored = stored.expect("stored");
+        assert_eq!(stored.version, 2);
+        // `#2859`: the newer words carry their own picks — none, here.
+        assert!(stored.mentions.is_empty());
         assert_eq!(
             replaced.expect("replaced").text,
             "half written on the phone"
@@ -6064,6 +6149,7 @@ mod tests {
                 "1700.0001",
                 crate::contract::DraftScope::Discuss,
                 "a follow-up question",
+                &[],
                 "dev-a",
                 "phone",
             )
@@ -6080,6 +6166,7 @@ mod tests {
                 "",
                 crate::contract::DraftScope::Main,
                 "",
+                &[],
                 "dev-b",
                 "laptop",
             )
@@ -6120,6 +6207,7 @@ mod tests {
                 "",
                 crate::contract::DraftScope::Main,
                 "purge me",
+                &[],
                 "dev-a",
                 "phone",
             )
@@ -6137,6 +6225,7 @@ mod tests {
                 "",
                 crate::contract::DraftScope::Main,
                 "channel clear",
+                &[],
                 "dev-a",
                 "phone",
             )
