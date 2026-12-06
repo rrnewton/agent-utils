@@ -496,6 +496,15 @@ impl Token {
     }
 }
 
+impl Token {
+    /// The token value, for the one place that must send it (the gateway's IDENTIFY/RESUME
+    /// payload, written straight to the TLS socket). Never log or format it.
+    #[must_use]
+    pub fn secret(&self) -> &str {
+        &self.0
+    }
+}
+
 impl fmt::Debug for Token {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("Token(<redacted>)")

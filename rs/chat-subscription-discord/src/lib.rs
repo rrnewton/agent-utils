@@ -13,6 +13,10 @@
 //!   (as Discord replies to the request's root message) and acknowledgement reactions
 //!   ([`outbound`]).
 //!
+//! With `"gateway": true` the plugin also holds one Discord Gateway connection per bot on the
+//! host as a doorbell ([`gateway`]): a new post in a subscribed channel wakes the REST poll at
+//! once. Posts still arrive only through the REST listing, so the cursor rules are unchanged.
+//!
 //! Both talk to Discord through [`transport::DiscordRest`]. [`transport::CurlTransport`] runs
 //! the system `curl` with its configuration (including the `Authorization` header) on standard
 //! input, so the bot token never appears in a process argument list or a log line;
@@ -29,6 +33,7 @@
 
 pub mod addressing;
 pub mod admission;
+pub mod gateway;
 pub mod ids;
 pub mod markdown;
 pub mod outbound;

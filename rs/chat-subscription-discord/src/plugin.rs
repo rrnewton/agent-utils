@@ -71,6 +71,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU16;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -85,6 +86,7 @@ use serde_json::Value;
 
 use crate::addressing::{AddressedVia, AddressingPolicy, Post, Target, Verdict};
 use crate::admission::{Admission, DedupeSet, Origin};
+use crate::gateway::FatalKind;
 use crate::ids::{self, Snowflake};
 use crate::transport::{
     CurlTransport, DiscordMessage, DiscordRest, RestError, TokenSource, DEFAULT_API_BASE,
@@ -117,6 +119,21 @@ pub struct DiscordConfig {
     /// ([`AddressingPolicy::classify_listening`]). Each must be a subscribed channel and not a
     /// relay channel.
     pub listen_channels: BTreeSet<Snowflake>,
+    /// The Gateway doorbell, when `"gateway": true`.
+    pub gateway: Option<GatewayOptions>,
+}
+
+/// Gateway doorbell settings ([`crate::gateway`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GatewayOptions {
+    /// Lock and session directory (absolute). Default `$HOME/.agentctl/discord-gateway`.
+    pub state_dir: PathBuf,
+    /// Gateway URL. Default [`crate::gateway::DEFAULT_GATEWAY_URL`].
+    pub url: String,
+    /// Seconds between REST sweeps while the gateway is connected (10-600, default 60).
+    pub sweep_seconds: u64,
+    /// IDENTIFYs allowed in any 24 hours (1-900, default 50; Discord's limit is 1,000).
+    pub identify_budget: u32,
 }
 
 impl DiscordConfig {
@@ -150,6 +167,11 @@ impl DiscordConfig {
             "api_base",
             "relay_channels",
             "listen_channels",
+            "gateway",
+            "gateway_state_dir",
+            "gateway_url",
+            "sweep_seconds",
+            "identify_budget",
         ];
         if let Some(unknown) = data.keys().find(|key| !known.contains(&key.as_str())) {
             return Err(format!("unknown discord setting {unknown}"));
@@ -279,6 +301,49 @@ impl DiscordConfig {
                     .ok_or_else(|| format!("{key} must be an integer {low}-{high}")),
             }
         };
+        let gateway = match data.get("gateway") {
+            None | Some(Value::Bool(false)) => None,
+            Some(Value::Bool(true)) => {
+                let state_dir = match data.get("gateway_state_dir") {
+                    Some(dir) => {
+                        PathBuf::from(dir.as_str().ok_or("gateway_state_dir must be a string")?)
+                    }
+                    None => PathBuf::from(
+                        std::env::var_os("HOME")
+                            .ok_or("gateway_state_dir is unset and HOME is not set")?,
+                    )
+                    .join(".agentctl/discord-gateway"),
+                };
+                if !state_dir.is_absolute() {
+                    return Err("gateway_state_dir must be an absolute path".to_owned());
+                }
+                Some(GatewayOptions {
+                    state_dir,
+                    url: data
+                        .get("gateway_url")
+                        .map(|url| url.as_str().ok_or("gateway_url must be a string"))
+                        .transpose()?
+                        .unwrap_or(crate::gateway::DEFAULT_GATEWAY_URL)
+                        .to_owned(),
+                    sweep_seconds: seconds("sweep_seconds", 60, 10, 600)?,
+                    identify_budget: u32::try_from(seconds("identify_budget", 50, 1, 900)?)
+                        .map_err(|_| "identify_budget out of range")?,
+                })
+            }
+            Some(_) => return Err("gateway must be true or false".to_owned()),
+        };
+        if gateway.is_none() {
+            for key in [
+                "gateway_state_dir",
+                "gateway_url",
+                "sweep_seconds",
+                "identify_budget",
+            ] {
+                if data.contains_key(key) {
+                    return Err(format!("{key} needs \"gateway\": true"));
+                }
+            }
+        }
         Ok(Self {
             policy: AddressingPolicy {
                 own_bot,
@@ -301,6 +366,7 @@ impl DiscordConfig {
                 .unwrap_or(DEFAULT_API_BASE)
                 .to_owned(),
             listen_channels,
+            gateway,
         })
     }
 }
@@ -313,6 +379,20 @@ pub type TransportFactory =
 struct CancelState {
     cancelled: Mutex<bool>,
     changed: Condvar,
+    /// Set by the gateway doorbell: poll now.
+    rung: AtomicBool,
+}
+
+impl CancelState {
+    fn ring(&self) {
+        self.rung.store(true, Ordering::SeqCst);
+        // Taking the lock orders this notify after a waiter's check of `rung`.
+        let _guard = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.changed.notify_all();
+    }
 }
 
 struct Cancel(Arc<CancelState>);
@@ -457,6 +537,29 @@ impl ChatSubscriptionBackend for DiscordBackend {
                 ));
             }
         }
+        let gateway = match &config.gateway {
+            None => None,
+            Some(options) => {
+                let token = config
+                    .token
+                    .load()
+                    .map_err(|problem| failure("transport_unavailable", problem, false))?;
+                let state = Arc::clone(&self.cancel);
+                let handle = crate::gateway::start(
+                    crate::gateway::GatewaySettings {
+                        url: options.url.clone(),
+                        token,
+                        bot: config.policy.own_bot,
+                        channels: channels.iter().copied().collect(),
+                        state_dir: options.state_dir.clone(),
+                        identify_budget: options.identify_budget,
+                    },
+                    Arc::new(move || state.ring()),
+                )
+                .map_err(|problem| failure("gateway_unavailable", problem, false))?;
+                Some((handle, Duration::from_secs(options.sweep_seconds)))
+            }
+        };
         let rest = (self.factory)(&config)
             .map_err(|problem| failure("transport_unavailable", problem, false))?;
         let strings = |items: &[SenderId]| -> HashSet<String> {
@@ -467,6 +570,10 @@ impl ChatSubscriptionBackend for DiscordBackend {
             baselined: false,
             poll: Duration::from_secs(config.poll_seconds),
             heartbeat: Duration::from_secs(config.heartbeat_seconds),
+            sweep: gateway.as_ref().map_or(Duration::MAX, |(_, sweep)| *sweep),
+            gateway: gateway.map(|(handle, _)| handle),
+            gateway_fatal_logged: false,
+            polled_at: None,
             policy: config.policy,
             listen_channels: config.listen_channels.into_iter().collect(),
             channels,
@@ -571,6 +678,13 @@ pub fn poll_backoff(error: &RestError, poll: Duration) -> Option<Duration> {
 
 struct DiscordDriver {
     rest: Box<dyn DiscordRest>,
+    /// The doorbell; dropped (closing its connection resumably) with the driver.
+    gateway: Option<crate::gateway::GatewayHandle>,
+    gateway_fatal_logged: bool,
+    /// When the last successful poll ran (a failed poll's backoff is in `next_poll`).
+    polled_at: Option<Instant>,
+    /// Sweep interval while the gateway is connected.
+    sweep: Duration,
     baselined: bool,
     policy: AddressingPolicy,
     channels: Vec<Snowflake>,
@@ -627,6 +741,15 @@ impl DiscordDriver {
         Ok(SubscriptionItem::Batch(batch))
     }
 
+    /// The poll interval: the slow sweep while the gateway doorbell is connected, otherwise
+    /// `poll_seconds`.
+    fn interval(&self) -> Duration {
+        match &self.gateway {
+            Some(gateway) if gateway.status().connected() => self.sweep,
+            _ => self.poll,
+        }
+    }
+
     fn cancelled(&self) -> bool {
         *self
             .cancel
@@ -642,7 +765,7 @@ impl DiscordDriver {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let timeout = deadline.saturating_duration_since(Instant::now());
-        if !*guard && !timeout.is_zero() {
+        if !*guard && !timeout.is_zero() && !self.cancel.rung.load(Ordering::SeqCst) {
             drop(
                 self.cancel
                     .changed
@@ -922,6 +1045,21 @@ impl ChatSubscriptionDriver for DiscordDriver {
                 self.wait_until(self.next_poll.unwrap_or(now).min(heartbeat_due));
                 continue;
             }
+            if let Some(gateway) = &self.gateway {
+                match gateway.status().fatal() {
+                    Some((FatalKind::Configuration, why)) => {
+                        return Err(failure("gateway_refused", why, false));
+                    }
+                    Some((FatalKind::Budget, why)) if !self.gateway_fatal_logged => {
+                        eprintln!("agentctl-discord-plugin: polling without the gateway: {why}");
+                        self.gateway_fatal_logged = true;
+                    }
+                    _ => {}
+                }
+            }
+            if self.cancel.rung.swap(false, Ordering::SeqCst) {
+                self.next_poll = Some(Instant::now());
+            }
             if let Some(message) = self.pending.pop_front() {
                 let mut cursor = self.cursor.clone();
                 cursor.insert(message.channel_id, message.id);
@@ -929,10 +1067,18 @@ impl ChatSubscriptionDriver for DiscordDriver {
                 return self.batch(cursor, classified).map(Some);
             }
             let now = Instant::now();
-            let next_poll = self.next_poll.unwrap_or(now);
+            let mut next_poll = self.next_poll.unwrap_or(now);
+            if let Some(at) = self.polled_at {
+                // The gateway dropping mid-sweep falls back to `poll_seconds` at once.
+                next_poll = next_poll.min(at + self.interval());
+            }
             if now >= next_poll {
+                self.polled_at = None;
                 match self.poll_channels() {
-                    Ok(()) => self.next_poll = Some(now + self.poll),
+                    Ok(()) => {
+                        self.polled_at = Some(now);
+                        self.next_poll = Some(now + self.interval());
+                    }
                     Err(error) => match poll_backoff(&error, self.poll) {
                         Some(wait) => {
                             eprintln!(

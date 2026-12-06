@@ -51,6 +51,74 @@ this bot; every admitted post still gets the bridge's acknowledgement reaction.
   "listen_channels": ["<CHANNEL_ID>"], "token_file": "<TOKEN_FILE>"}}
 ```
 
+## Gateway doorbell (`"gateway": true`)
+
+With `"gateway": true` the plugin also holds a Discord Gateway connection
+(`src/gateway.rs`), used only as a doorbell: a new or edited post in a
+subscribed channel wakes the REST poll at once, so a post is seen within one
+REST round trip instead of within `poll_seconds`. The posts themselves still
+come from the REST listing after the committed cursor, so ordering, the cursor
+and every admission rule are exactly those of polling mode. While the gateway
+is connected the plugin still sweeps each channel every `sweep_seconds`
+(default 60) to cover a missed event; while it is not connected it polls every
+`poll_seconds` as before.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `gateway` | `false` | Hold the doorbell connection. |
+| `gateway_state_dir` | `$HOME/.agentctl/discord-gateway` | Lock and session files (absolute path). |
+| `gateway_url` | `wss://gateway.discord.gg/?v=10&encoding=json` | `ws://` only for a loopback test server. |
+| `sweep_seconds` | 60 (10-600) | REST sweep interval while connected. |
+| `identify_budget` | 50 (1-900) | IDENTIFYs allowed in any 24 hours. |
+
+Guards:
+
+- **One connection per bot per host.** The plugin takes an exclusive `flock`
+  on `<state_dir>/gateway-<bot id>.lock` and refuses to start
+  (`gateway_unavailable`) while another process holds it. Every process that
+  opens a gateway on this token on this host must take the same lock; a
+  process that does not (a Claude session's Discord channel plugin, for
+  example) is not stopped by it, so stop that process first (see the cutover
+  below).
+- **Restarts RESUME.** The session id, resume URL and sequence number are kept
+  in `<state_dir>/gateway-<bot id>.json`, and the connection is closed with a
+  resumable code when the plugin stops, so a restart resumes instead of
+  identifying. Discord allows 1,000 IDENTIFYs per token per day and resets the
+  token of a bot that exceeds it.
+- **IDENTIFY budget.** Each IDENTIFY is recorded (before it is sent) in the
+  same file. When `identify_budget` of them fall within 24 hours the gateway
+  stops and the plugin keeps polling over REST.
+- **Message Content intent.** The doorbell identifies with `GUILDS`,
+  `GUILD_MESSAGES` and `MESSAGE_CONTENT`. If Discord refuses the privileged
+  intent (close code 4014), or the token (4004), the subscription fails with
+  `gateway_refused` instead of running on a misconfigured bot.
+- **Zombie connections.** An unacknowledged heartbeat ends the connection,
+  which then resumes.
+
+## Replacing a Claude session's Discord channel plugin (cutover)
+
+The bridge can take over a bot token that a Claude session's Discord channel
+plugin uses today. Polling mode opens no gateway, so it can run beside the
+plugin on the same token (they share the REST rate budget, which polling uses
+at about 0.2 calls a second per channel). The gateway doorbell must not: run
+it only after the plugin is stopped.
+
+1. **Polling first.** Configure the bridge for the channel with
+   `listen_channels` (so it sees every post) and without `gateway`, start it,
+   and check that posts reach the bound agent. The Claude plugin keeps running.
+2. **Stop the Claude plugin.** In the coordinator session, disable the Discord
+   channel plugin and restart the session without it (for example
+   `--strict-mcp-config` with no Discord server, or turn the plugin off in its
+   settings), then confirm no process still holds a gateway session on the
+   token: `pgrep -af 'discord'` shows no plugin server.
+3. **Turn on the doorbell.** Add `"gateway": true` to the bridge's backend
+   configuration and restart the bridge. Its log shows no
+   `gateway stopped` line; `ls <state_dir>` shows the lock and session files.
+4. **Roll back** by removing `"gateway": true` (the bridge keeps polling) and
+   re-enabling the Claude plugin. Never run both gateways at once for long:
+   each holds a session, and every restart of either spends IDENTIFYs from the
+   same daily allowance.
+
 ## Configuration
 
 `examples/bridge-newton-fedora.json` is an `agentctl chat init` configuration
@@ -196,7 +264,7 @@ mention the bot, which includes every relay post from the peer bot.
 
 ## Not yet done
 
-The Gateway subscription, true Discord threads (replies stay Discord reply
+True Discord threads (replies stay Discord reply
 chains rooted at the request, which the bridge's `!@NAME` binding uses as its
 thread), and a live two-host end-to-end check. Inline code spans (single
 backticks) still count as the owner's own words for addressing; fenced blocks
