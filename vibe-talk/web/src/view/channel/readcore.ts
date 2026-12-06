@@ -49,7 +49,7 @@ import { cardRunIds, threadCardId } from "./cards.ts";
 import { childByClass } from "../dom/index.ts";
 import { neighbourStayed, rowNeighbours } from "./cardplace.ts";
 import { answeredThread } from "../../core/channels/index.ts";
-import { gapCountFrom } from "../../core/channels/index.ts";
+import { gapCountFrom, gapHeightFromLayout } from "../../core/channels/index.ts";
 import { READ_RUN_PEEL_SIZE, foldedRunText, isNoise, joinsGroup } from "../../present/rows/index.ts";
 import type { CancelSignal, ClockPort } from "../../ports/index.ts";
 
@@ -167,10 +167,11 @@ export interface TimelineViewDependencies {
   viewKey(view?: string, thread?: string | null): string;
   reader: TimelineReaderLike;
   /**
-   * `#2426` R5b: the current channel's layout chunk of `view` below message `before`, one entry (the R5a
-   * route, from the server's copy), or null where it has none (an old server, a failed read).
+   * `#2426` R5b: the current channel's layout chunk of `view` below message `before` (the R5a route,
+   * from the server's copy), at most `limit` entries (one where unsaid), or null where it has none
+   * (an old server, a failed read).
    */
-  readChannelLayout?(view: string, before: string): Promise<ChannelLayoutResponse | null>;
+  readChannelLayout?(view: string, before: string, limit?: number): Promise<ChannelLayoutResponse | null>;
   timelineDeltaPages: number;
   isCursorRefusal(error: unknown): boolean;
   abandonedReads: {
@@ -552,6 +553,40 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const discordNode = deps.discordNode;
   const threadCards = deps.threadCards;
   const glom = deps.glom;
+  // `#2426` R5b + `#2867`: a stretch between two edges measured from the server's copy — its count
+  // from the edges' places in the view (`newer`, how many are at or newer than each), and its priced
+  // actual height from a layout chunk below the newer edge, priced only until the cap is reached
+  // (each entry prices at least the base, so `ceil(cap / base)` entries always settle it; the newer
+  // edge's own one-entry answer already carries the first). A measure costs at most three reads per
+  // edge pair, asked once: each read is a range count on the server (about 1.5 SQLite steps per
+  // newer message): load-invariant, never per frame.
+  const measureBetween = async (olderId: string, newerId: string, basePx: number, capPx: number):
+    Promise<{ count: number; exact: boolean; heightPx: number | null; capped: boolean } | null> => {
+    const view = selection().view;
+    if (!deps.readChannelLayout || (view !== "main" && view !== "flat")) return null;
+    const [older, newer] = await Promise.all([deps.readChannelLayout(view, olderId), deps.readChannelLayout(view, newerId)]);
+    if (!older || !newer || older.total === null || newer.total === null) return null;
+    const count = gapCountFrom(older.newer, newer.newer);
+    if (count === null) return null;
+    const exact = older.total_exact && newer.total_exact;
+    if (count === 0) return { count, exact, heightPx: 0, capped: false };
+    const needed = basePx > 0 && Number.isFinite(basePx) && capPx > 0 && Number.isFinite(capPx)
+      ? Math.max(1, Math.ceil(capPx / basePx)) : count;
+    let entries = newer.entries;
+    if (needed > 1) {
+      const chunk = await deps.readChannelLayout(view, newerId, Math.min(count, needed));
+      if (chunk && chunk.total !== null) entries = chunk.entries;
+    }
+    const priced = gapHeightFromLayout(entries, count, basePx, capPx);
+    if (!priced) return { count, exact, heightPx: null, capped: false };
+    return {
+      count,
+      exact,
+      heightPx: priced.complete ? priced.heightPx : null,
+      capped: !priced.complete && priced.heightPx >= capPx,
+    };
+  };
+
   // `#2426` R2: the islands of the channel list (islandview.ts): a far-back reader's island breaks
   // off from the newest window, the stretch between is let go of and stands as a seam, and a seam
   // fills from the side the reader comes from. Channel views of a threading provider only: a
@@ -592,17 +627,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
       islandRedraw();
       if (readRunsSuspended()) applySearch();
     },
-    // `#2426` R5b: a gap's count from the server's copy: its two edges' places in the view (`newer`, how many
-    // are at or newer than each), so a count costs two reads per edge pair, asked once. Each read is a range
-    // count on the server (about 1.5 SQLite steps per newer message): load-invariant, never per frame.
-    countBetween: async (olderId, newerId) => {
-      const view = selection().view;
-      if (!deps.readChannelLayout || (view !== "main" && view !== "flat")) return null;
-      const [older, newer] = await Promise.all([deps.readChannelLayout(view, olderId), deps.readChannelLayout(view, newerId)]);
-      if (!older || !newer || older.total === null || newer.total === null) return null;
-      const count = gapCountFrom(older.newer, newer.newer);
-      return count === null ? null : { count, exact: older.total_exact && newer.total_exact };
-    },
+    measureBetween,
     readAround: async (id, below, above) => {
       const path = `${timelineReader.timelinePath(null, null, "older")}&around=${encodeURIComponent(id)}&below=${below}&above=${above}`;
       try {

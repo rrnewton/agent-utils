@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { moduleForTests } from "../../../web/build.mjs";
 
 const CHANNELS = await moduleForTests("src/core/channels/index.ts");
-const { GAP_COUNT_FLOOR_PLUS, gapCountFrom, gapCountWords, gapForRun, gapLine, gapPlaces, gapsAboveFloor, narrowGap, placeStretch, planBreakOff, planTopTrim, seamsBelow, typicalRowPx, withGap } = CHANNELS;
+const { GAP_BLANK_MIN_PX, GAP_COUNT_FLOOR_PLUS, gapActualAt, gapBlankPx, gapCountFrom, gapCountWords, gapForRun, gapHeightFromLayout, gapLine, gapPlaces, gapsAboveFloor, narrowGap, placeStretch, planBreakOff, planTopTrim, seamsBelow, typicalRowPx, withGap } = CHANNELS;
 
 const T0 = Date.parse("2026-11-01T00:00:00Z");
 const held = (n) => Array.from({ length: n }, (_, i) => ({ id: String(1000 + i), ms: T0 + i * 60000 }));
@@ -206,4 +206,62 @@ test("`#2426` R5b: a gap's count is the older edge's place less the newer edge's
   assert.equal(gapCountFrom(600, 600), null, "edges out of order are no answer");
   assert.equal(gapCountFrom(Number.NaN, 600), null);
   assert.equal(gapCountFrom(900.5, 600), null);
+});
+
+test("`#2867`: a gap's blank is min(actual height, one medium message), born at the chunk, floored at a tap target", () => {
+  assert.equal(GAP_BLANK_MIN_PX, 48, "one tap target");
+  assert.equal(gapBlankPx(29910, 84), 84, "a huge gap draws one medium message, not its whole height");
+  assert.equal(gapBlankPx(200, 84), 84, "over the cap");
+  assert.equal(gapBlankPx(84, 84), 84, "at the cap");
+  assert.equal(gapBlankPx(60, 84), 60, "a small actual draws itself");
+  assert.equal(gapBlankPx(30, 84), 48, "under a tap target: the floor");
+  assert.equal(gapBlankPx(0, 84), 48, "no height had: the floor, never 0");
+  assert.equal(gapBlankPx(null, 84), 84, "no actual had yet: born at the chunk, never a crease");
+  assert.equal(gapBlankPx(Number.NaN, 84), 84, "an unusable actual is no actual");
+  assert.equal(gapBlankPx(-5, 84), 84);
+  assert.equal(gapBlankPx(120.6, 200), 121, "whole pixels");
+  assert.equal(gapBlankPx(500, 0), 84, "no medium measured: the named fallback");
+  assert.equal(gapBlankPx(500, Number.NaN), 84);
+  assert.equal(gapBlankPx(500, 30), 48, "a medium under the tap target still floors");
+});
+
+test("`#2867`: a priced actual re-prices by the median's ratio when the width changes", () => {
+  assert.equal(gapActualAt(100, 84, 84), 100, "same width: itself");
+  assert.equal(gapActualAt(100, 84, 126), 150, "a wider median scales the sum up");
+  assert.equal(gapActualAt(100, 126, 84), 67, "a narrower median scales it down, whole pixels");
+  assert.equal(gapActualAt(100, 0, 84), 100, "no base had: as priced");
+  assert.equal(gapActualAt(100, 84, Number.NaN), 100);
+  assert.equal(gapActualAt(-1, 84, 84), 0, "an unusable height is no height");
+  assert.equal(gapActualAt(Number.NaN, 84, 84), 0);
+});
+
+test("`#2867`: a gap's actual prices from its layout entries, stopping at the cap", () => {
+  // Entries newest first, as a chunk below the newer edge answers them. At base 100, by the
+  // estimator's rule: a short body prices 100 (up to three lines is the base), a 400-char body
+  // prices 226 (ten lines), and a long body folds to four lines and prices 118.
+  const entries = {
+    length_utf16: [10, 400, 4000, 10, 10],
+    lines: [1, 1, 20, 1, 1],
+    flags: [0, 0, 1, 0, 0],
+  };
+  const all = gapHeightFromLayout(entries, 5, 100, 100000);
+  assert.equal(all.priced, 5, "every message of the gap priced");
+  assert.equal(all.complete, true);
+  // 100 (short) + 226 (400 chars = 10 lines) + 118 (long, folded to 4 lines) + 100 + 100.
+  assert.equal(all.heightPx, 644);
+  const capped = gapHeightFromLayout(entries, 5, 100, 250);
+  assert.deepStrictEqual([capped.priced, capped.complete], [2, false], "pricing stops once the sum reaches the cap");
+  assert.equal(capped.heightPx, 326, "the floor sum: past the cap, so the blank is the cap");
+  const atCap = gapHeightFromLayout(entries, 5, 100, 100);
+  assert.deepStrictEqual([atCap.priced, atCap.complete, atCap.heightPx], [1, false, 100], "one entry settles a cap of one base");
+  const one = gapHeightFromLayout(entries, 1, 100, 100);
+  assert.deepStrictEqual([one.priced, one.complete, one.heightPx], [1, true, 100], "a one-message gap prices whole");
+  const short = gapHeightFromLayout({ length_utf16: [10], lines: [1], flags: [0] }, 3, 100, 100000);
+  assert.deepStrictEqual([short.priced, short.complete], [1, false], "the copy holds fewer entries than the count: a floor, not whole");
+  assert.deepStrictEqual(gapHeightFromLayout(entries, 0, 100, 84), { heightPx: 0, priced: 0, complete: true }, "no messages: no height");
+  assert.equal(gapHeightFromLayout(entries, -1, 100, 84), null, "a negative count is no answer");
+  assert.equal(gapHeightFromLayout(entries, 2.5, 100, 84), null);
+  assert.equal(gapHeightFromLayout(entries, Number.NaN, 100, 84), null);
+  const ragged = gapHeightFromLayout({ length_utf16: [10, 10], lines: [1], flags: [0, 0] }, 2, 100, 100000);
+  assert.deepStrictEqual([ragged.priced, ragged.complete], [1, false], "ragged arrays price only their common length");
 });

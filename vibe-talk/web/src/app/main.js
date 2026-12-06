@@ -8157,9 +8157,10 @@ const timelineView = createTimelineView({
   selectedChannelId, channelContextKey, channelStore, providerFacts, messageCache,
   restoreSavedBookmark, noteServerThreadHuesIn, knownChannel, viewKey,
   reader: timelineReader, timelineDeltaPages: TIMELINE_DELTA_PAGES, isCursorRefusal,
-  // `#2426` R5b: a gap's count reads the R5a layout route (one entry below an edge); null on any failure.
-  readChannelLayout: (view, before) => apiDecoded("ChannelLayoutResponse",
-    `/api/v1/channels/${encodeURIComponent(String(selectedChannelId()))}/layout?view=${view}&before=${encodeURIComponent(before)}&limit=1`)
+  // `#2426` R5b: a gap's measure reads the R5a layout route (one entry below an edge; a pricing chunk
+  // asks for more); null on any failure.
+  readChannelLayout: (view, before, limit) => apiDecoded("ChannelLayoutResponse",
+    `/api/v1/channels/${encodeURIComponent(String(selectedChannelId()))}/layout?view=${view}&before=${encodeURIComponent(before)}&limit=${limit ?? 1}`)
     .catch(() => null),
   abandonedReads, channelReads, queueDiscordLoad: (options) => queueDiscordLoad(options), finishDiscordLoad: (column) => finishDiscordLoad(column),
   replayLedger, columnReadsSent: /** @type {any} */ (columnReadsSent), landAbandonedTimelineRead: (payload, read) => landAbandonedTimelineRead(payload, /** @type {any} */ (read)),

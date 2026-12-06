@@ -459,12 +459,22 @@
  * fills from the reader's side when they reach it. The same seam as a folded read run (one seam
  * visual, one verb): a full-width line with a dashed hairline each side and the words saying how
  * much is not loaded. No box, no card: a place in the list, not a message.
+ *
+ * `#2867 vibe-talk-not-loaded-gap-count` (owner, 2026-11-30): the seam stands in a blank of
+ * min(actual height, one medium message), set inline in whole pixels (`data-gap-blank` names it):
+ * the words stand centred in the blank, and the whole blank is the tap target that fills the gap.
+ * The seam's own margins stay outside the blank, as its air from the rows around it.
  */
 .messages li.island-gap {
+  box-sizing: border-box;
   background: none;
   border: none;
-  padding: 0.25rem 0;
+  padding: 0;
   margin: 0.35rem 0;
+}
+
+.messages li.island-gap .island-gap-line {
+  height: 100%;
 }
 
 .messages li.island-gap[aria-busy="true"] .island-gap-line {

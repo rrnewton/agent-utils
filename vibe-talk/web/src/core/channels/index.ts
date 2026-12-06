@@ -97,10 +97,14 @@ export {
   ISLAND_NEWEST_PHONE,
   ISLAND_ROWS_DESKTOP,
   ISLAND_ROWS_PHONE,
+  GAP_BLANK_MIN_PX,
   GAP_COUNT_FLOOR_PLUS,
+  gapActualAt,
+  gapBlankPx,
   gapCountFrom,
   gapCountWords,
   gapForRun,
+  gapHeightFromLayout,
   gapLine,
   gapPlaces,
   gapsAboveFloor,
@@ -117,7 +121,7 @@ export {
   timeOfId,
   withGap,
 } from "./islands.ts";
-export type { FillSide, IslandBudget, ViewGap } from "./islands.ts";
+export type { FillSide, GapLayoutEntries, IslandBudget, ViewGap } from "./islands.ts";
 export { LAYOUT_CHARS_PER_LINE, LAYOUT_FOLDED_LINES, LAYOUT_LINE_STEP, PENDING_REPLY_BOXES_MAX, PENDING_REPLY_PX_DEFAULT, layoutReplyPx, pendingRepliesLine, pendingReplyPx, planLayoutReplies, planPendingReplies } from "./pending.ts";
 export type { LayoutReply, PendingRepliesPlan } from "./pending.ts";
 export type { RowClass } from "./heights.ts";

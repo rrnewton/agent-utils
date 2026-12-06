@@ -9,7 +9,7 @@
 
 import type { Message, TimelineResponse } from "../../contract/index.ts";
 import type { ChannelCanon, IslandBudget, ViewGap } from "../../core/channels/index.ts";
-import { gapForRun, gapLine, gapPlaces, narrowGap, planBreakOff, planTopTrim, timeOf, withGap } from "../../core/channels/index.ts";
+import { gapActualAt, gapBlankPx, gapForRun, gapLine, gapPlaces, narrowGap, pendingReplyPx, planBreakOff, planTopTrim, timeOf, withGap } from "../../core/channels/index.ts";
 
 /** Seams stand where the reader can reach them before they fill: this far beyond the band, in px. */
 export const GAP_FILL_MARGIN_PX = 600;
@@ -63,11 +63,15 @@ export interface IslandViewDependencies {
   /** One id-based read of the current view (`around`), or null when it failed. */
   readAround(id: string, below: number, above: number): Promise<TimelineResponse | null>;
   /**
-   * `#2426` R5b: how many of the current view's messages lie between a gap's edges, from the server's copy
-   * (two layout reads), and whether that is exact; null where it cannot say (an old server, serving off, a
-   * failed read), and the seam then keeps its words with no number. Absent: no gap is counted.
+   * `#2426` R5b + `#2867`: a gap measured from the server's copy — how many of the current view's
+   * messages lie between its edges and whether that is exact (two layout reads), and the stretch's
+   * priced actual height at `basePx`, capped in the asking at `capPx`: `heightPx` is the priced sum
+   * where every message was priced, else null, and `capped` says the pricing reached the cap, so the
+   * actual is at least the cap. Null where it cannot say (an old server, serving off, a failed read),
+   * and the seam then keeps its words with no number. Absent: no gap is counted or priced.
    */
-  countBetween?(olderId: string, newerId: string): Promise<{ count: number; exact: boolean } | null>;
+  measureBetween?(olderId: string, newerId: string, basePx: number, capPx: number):
+    Promise<{ count: number; exact: boolean; heightPx: number | null; capped: boolean } | null>;
   /** Fold an around answer into the store, every view, without moving any cover's floor; the view's messages it carried. */
   foldAround(payload: TimelineResponse): Message[];
   /** Let go of these messages from the store (every view). */
@@ -114,10 +118,27 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
   /** Seams whose last fill failed (an error, or no around answer): they say "· tap to load" (liaison 1126). */
   const failed = new Set<string>();
   /**
-   * `#2426` R5b: each uncounted gap's count, asked of the server once per view and edge pair (an answer, or
-   * null for one it could not give; a pending ask holds its place), never once per frame or scroll.
+   * `#2426` R5b + `#2867`: each unmeasured gap's measure, asked of the server once per view and edge
+   * pair (an answer with the base it was priced at, or null for one it could not give; a pending ask
+   * holds its place), never once per frame or scroll.
    */
-  const counts = new Map<string, { count: number; exact: boolean } | null | "asking">();
+  type Measure = { count: number; exact: boolean; heightPx: number | null; capped: boolean; basePx: number };
+  const counts = new Map<string, Measure | null | "asking">();
+  /**
+   * `#2867`: the base each standing gap's own `heightPx` was measured or priced at, by gap key, so a
+   * width change re-prices it by ratio (`gapActualAt`) instead of asking again. A gap with no entry
+   * (joined, or restored) is taken at the current medium.
+   */
+  const bases = new Map<string, number>();
+  /**
+   * `#2867`: the blank each seam was dressed at, and the list width it was dressed for, by gap key.
+   * A blank is geometry at a width: while the width stands it does not change, whatever the median
+   * over the rows now standing does (rows landing beside it move that median by a pixel or two, and
+   * a seam re-rolling its blank moves the rows under it). Its count words still settle as its
+   * measure lands, shrinking it to a priced actual under the chunk at that actual's own base; a
+   * width change dresses it anew.
+   */
+  const blanks = new Map<string, { width: number; blank: number }>();
 
   const keyOf = (gap: ViewGap): string => `${gap.olderId}|${gap.newerId}`;
 
@@ -136,7 +157,40 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
   /** A seam's node, built once per gap and kept while its gap stands. */
   const seams = new Map<string, HTMLElement>();
 
-  function seamFor(gap: ViewGap): HTMLElement {
+  /**
+   * `#2867`: one medium message's height at the width now drawn — the median height of the message
+   * rows standing in the list (seams and cards the search placed are not held rows and do not count),
+   * or the named fallback while nothing stands to measure. Measured only where a seam stands.
+   */
+  function mediumPx(): number {
+    const list = deps.list();
+    if (!list) return pendingReplyPx([]);
+    const heights: number[] = [];
+    for (const row of [...list.children]) {
+      const node = row as HTMLElement;
+      if (node.hasAttribute && (node.hasAttribute(GAP_ATTR) || node.hasAttribute("data-hit-seam") || node.hasAttribute("data-server-hit"))) continue;
+      if (!deps.idsOf(row).length) continue;
+      heights.push(node.getBoundingClientRect().height);
+    }
+    return pendingReplyPx(heights);
+  }
+
+  /**
+   * `#2867`: the gap's actual height at `medium`, or null where it is not had (unmeasured, or priced
+   * only up to the cap, so the actual is at least the cap and the blank is the chunk either way). A
+   * layout-priced height re-prices by its answer's base; a measured one by the base it was measured at.
+   */
+  function actualFor(gap: ViewGap, medium: number): number | null {
+    const known = counts.get(`${deps.viewKey()}|${keyOf(gap)}`);
+    if (known && known !== "asking") {
+      if (known.capped) return null;
+      if (known.heightPx !== null) return gapActualAt(known.heightPx, known.basePx, medium);
+    }
+    if (gap.heightPx === null) return null;
+    return gapActualAt(gap.heightPx, bases.get(keyOf(gap)) ?? medium, medium);
+  }
+
+  function seamFor(gap: ViewGap, medium: number): HTMLElement {
     const key = keyOf(gap);
     let seam = seams.get(key);
     if (!seam) {
@@ -157,6 +211,25 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     // What it stands for, for the jump to the newest's count (folding.ts): a number, or "" unknown.
     const counted = gap.count === null ? "" : String(gap.count);
     if (seam.getAttribute("data-gap-count") !== counted) seam.setAttribute("data-gap-count", counted);
+    // `#2867`: the blank the seam stands in — min(actual height, one medium message), whole pixels,
+    // the words centred in it and the whole blank the tap target (the stylesheet). The attribute
+    // names the drawn height beside the count it stands for. Dressed once at a width, it stands at
+    // that width (`blanks` above): only a priced actual under it shrinks it, at that actual's base.
+    const width = deps.list()?.clientWidth ?? 0;
+    const dressed = blanks.get(key);
+    let blank: number;
+    if (dressed && dressed.width === width && seam.getAttribute("data-gap-blank") !== null) {
+      const known = counts.get(`${deps.viewKey()}|${key}`);
+      const priced = known && known !== "asking" && !known.capped && known.heightPx !== null
+        ? { actual: known.heightPx, base: known.basePx }
+        : gap.heightPx !== null ? { actual: gap.heightPx, base: bases.get(key) ?? medium } : null;
+      blank = priced ? Math.min(dressed.blank, gapBlankPx(priced.actual, priced.base)) : dressed.blank;
+    } else {
+      blank = gapBlankPx(actualFor(gap, medium), medium);
+    }
+    blanks.set(key, { width, blank });
+    if (seam.getAttribute("data-gap-blank") !== String(blank)) seam.setAttribute("data-gap-blank", String(blank));
+    if (seam.style.height !== `${blank}px`) seam.style.height = `${blank}px`;
     const line = seam.firstElementChild as HTMLElement;
     // An uncounted seam (a link's island, `#2426` R3) says what it is doing without a count.
     const loading = gap.count === null ? "Loading messages…" : `Loading — ${gapLine(gap).replace(" not loaded", "")}`;
@@ -170,6 +243,8 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const list = deps.list();
     if (!list) return;
     const places = deps.budget() ? gapPlaces(deps.shown(), gapsNow()) : new Map<string, ViewGap>();
+    // `#2867`: the medium message's height is measured only where a seam stands to draw.
+    const medium = places.size ? mediumPx() : 0;
     const wanted = new Set<HTMLElement>();
     for (const row of [...list.children]) {
       if ((row as HTMLElement).hasAttribute && (row as HTMLElement).hasAttribute(GAP_ATTR)) continue;
@@ -177,15 +252,17 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       const last = ids[ids.length - 1];
       const gap = last !== undefined ? places.get(last) : undefined;
       if (!gap) continue;
-      const seam = seamFor(gap);
+      const seam = seamFor(gap, medium);
       wanted.add(seam);
       if (row.nextElementSibling !== seam) list.insertBefore(seam, row.nextElementSibling);
     }
     for (const node of seamsIn(list)) {
       if (!wanted.has(node)) node.remove();
     }
-    for (const [key, seam] of seams) if (!wanted.has(seam)) seams.delete(key);
-    countNear();
+    for (const [key, seam] of seams) if (!wanted.has(seam)) { seams.delete(key); blanks.delete(key); }
+    const standingKeys = new Set(gapsNow().map(keyOf));
+    for (const key of bases.keys()) if (!standingKeys.has(key)) bases.delete(key);
+    measureNear();
     if (failed.size) {
       const standing = new Set(gapsNow().map(keyOf));
       for (const key of failed) if (!standing.has(key)) failed.delete(key);
@@ -252,6 +329,13 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       gaps = gaps.filter((gap) => gap.olderMs >= first.ms);
     }
     if (!forget.length) return false;
+    // `#2867`: the rows about to go were measured at the width now drawn; their gaps' heights are
+    // priced at this medium, so a later width re-prices them by ratio.
+    const medium = mediumPx();
+    const beforeKeys = new Set(gapsNow().map(keyOf));
+    for (const gap of gaps) {
+      if (gap.heightPx !== null && !beforeKeys.has(keyOf(gap))) bases.set(keyOf(gap), medium);
+    }
     const gone = new Set(forget);
     // Another view's cover that lost a row would draw the rest without them: it is read again on
     // entry instead (a view no page has covered is read, views.ts), never shown with a silent hole.
@@ -328,6 +412,13 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       const narrowed = narrowGap(standing, side, arrived, exhausted);
       if (narrowed === standing) stalled.set(key, deps.now());
       else stalled.delete(key);
+      // `#2867`: the narrowed gap's height is the old height scaled, priced at the old base; carry
+      // the base to its new key. A capped gap's height stays unhad, and its new key is measured afresh.
+      if (narrowed && narrowed !== standing && narrowed.heightPx !== null) {
+        const known = counts.get(`${view}|${key}`);
+        const oldBase = bases.get(key) ?? (known && known !== "asking" ? known.basePx : undefined);
+        if (oldBase !== undefined) bases.set(keyOf(narrowed), oldBase);
+      }
       const rest = gapsNow().filter((one) => keyOf(one) !== key);
       setGaps(narrowed ? withGap(rest, narrowed) : rest);
       deps.redraw();
@@ -364,13 +455,14 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
    * asks its one), and nothing is measured while no seam stands, which is nearly always.
    */
   /**
-   * `#2426` R5b: count the uncounted gaps whose seams stand in or near the band the reader sees (the fill
-   * margin): a seam far off screen is not read, so its count is not asked. Each view's edge pair is asked
-   * once; the answer becomes the gap's count in one hold of the reader's row (the words change; the seam's
-   * height does not, but a longer line could wrap on a narrow screen).
+   * `#2426` R5b + `#2867`: measure the gaps whose seams stand in or near the band the reader sees (the
+   * fill margin) and that still lack a count or an actual height: a seam far off screen is not read, so
+   * its measure is not asked. Each view's edge pair is asked once; the answer becomes the gap's count
+   * and priced height in one hold of the reader's row, so the words and the blank change without
+   * moving the row being read. The pricing base and cap are both the medium message's height now.
    */
-  function countNear(): void {
-    if (!deps.countBetween || !deps.budget()) return;
+  function measureNear(): void {
+    if (!deps.measureBetween || !deps.budget()) return;
     const list = deps.list();
     const area = deps.area();
     if (!list || !area) return;
@@ -381,40 +473,56 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const top = box.top - margin;
     const bottom = box.top + (area.clientHeight || 0) + margin;
     const view = deps.viewKey();
+    let medium: number | null = null;
     for (const seam of standing) {
       const key = seam.getAttribute(GAP_ATTR);
       const gap = gapsNow().find((one) => keyOf(one) === key);
-      if (!gap || gap.count !== null) continue;
+      if (!gap || (gap.count !== null && gap.heightPx !== null)) continue;
       const asked = `${view}|${key}`;
       const known = counts.get(asked);
       if (known === "asking" || known === null) continue;
-      // Known already (the gap stood uncounted again, after a redraw): put it back after this pass, outside it.
-      if (known) { queueMicrotask(() => applyCount(view, key as string, known)); continue; }
+      // Known already (the gap stood unmeasured again, after a redraw): put back what it still lacks,
+      // after this pass, outside it. A capped answer has no height to put back: the blank is the chunk.
+      if (known) {
+        if (gap.count === null || known.heightPx !== null) queueMicrotask(() => applyMeasure(view, key as string, known));
+        continue;
+      }
       const rect = seam.getBoundingClientRect();
       if (rect.bottom < top || rect.top > bottom) continue;
+      if (medium === null) medium = mediumPx();
+      const basePx = medium;
       counts.set(asked, "asking");
-      deps.countBetween(gap.olderId, gap.newerId).then((answer) => {
-        counts.set(asked, answer);
-        if (answer) applyCount(view, key as string, answer);
+      deps.measureBetween(gap.olderId, gap.newerId, basePx, basePx).then((answer) => {
+        const measured: Measure | null = answer ? { ...answer, basePx } : null;
+        counts.set(asked, measured);
+        if (measured) applyMeasure(view, key as string, measured);
       }, () => counts.set(asked, null));
     }
   }
 
-  /** Give the gap `key` of `view`, while it stands uncounted, its count, and redraw its words. */
-  function applyCount(view: string, key: string, answer: { count: number; exact: boolean }): void {
+  /** Give the gap `key` of `view`, while it stands unmeasured, its count and priced height, and redraw its seam. */
+  function applyMeasure(view: string, key: string, answer: Measure): void {
     if (deps.viewKey() !== view) return;
     const gaps = gapsNow();
-    const at = gaps.findIndex((one) => keyOf(one) === key && one.count === null);
+    const at = gaps.findIndex((one) => keyOf(one) === key && (one.count === null || one.heightPx === null));
     if (at < 0) return;
-    const counted: ViewGap = { ...(gaps[at] as ViewGap), count: answer.count, countExact: answer.exact };
+    const standing = gaps[at] as ViewGap;
+    // Nothing to put back (a capped answer over a counted gap): the seam already draws the chunk.
+    if (standing.count !== null && (standing.heightPx !== null || answer.heightPx === null)) return;
+    const measured: ViewGap = {
+      ...standing,
+      count: standing.count ?? answer.count,
+      countExact: standing.count === null ? answer.exact : standing.countExact,
+      heightPx: standing.heightPx ?? answer.heightPx,
+    };
     deps.holding(() => {
-      setGaps(gaps.map((one, index) => (index === at ? counted : one)));
-      if (seams.has(key)) seamFor(counted);
+      setGaps(gaps.map((one, index) => (index === at ? measured : one)));
+      if (seams.has(key)) seamFor(measured, mediumPx());
     });
   }
 
   function onScroll(): void {
-    countNear();
+    measureNear();
     if (!deps.budget() || (deps.filtering && deps.filtering())) return;
     const list = deps.list();
     const area = deps.area();

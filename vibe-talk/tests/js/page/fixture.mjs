@@ -7076,6 +7076,9 @@ const TUNING_BANDS = {
   GAP_FILL_PAGE: [10, 98, "messages one seam fill asks for (the server caps a page at 98)"],
   BREAK_OFF_SLACK: [0, 200, "rows past the budgets before a break-off, so it is not taken back and forth"],
   GAP_RETRY_MS: [1000, 120000, "how long scrolling waits before refilling a seam whose fill failed, ms"],
+  // `#2867 vibe-talk-not-loaded-gap-count`: the blank a not-loaded gap draws is min(actual height,
+  // one medium message), floored at one tap target so a tiny actual still leaves a thumb-tall seam.
+  GAP_BLANK_MIN_PX: [48, 96, "least blank height of a not-loaded gap: one tap target, px"],
   // `#2426` R3: a link's first fill, messages each way around its target (owner choice O3: about ten).
   LINK_AROUND_EACH_WAY: [3, 49, "messages each way a link's around read brings with its target"],
   SAMPLES_KEPT: [4, 200, "measured heights kept per row class for its median"],

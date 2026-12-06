@@ -15,6 +15,7 @@
 import type { Message } from "../../contract/index.ts";
 import { timeOf } from "./canon.ts";
 import type { ViewGap } from "./canon.ts";
+import { PENDING_REPLY_PX_DEFAULT, layoutReplyPx } from "./pending.ts";
 import type { HeldRow } from "./residency.ts";
 
 export type { ViewGap };
@@ -419,4 +420,72 @@ export function gapCountFrom(olderEdgeNewer: number, newerEdgeNewer: number): nu
   if (!Number.isInteger(olderEdgeNewer) || !Number.isInteger(newerEdgeNewer)) return null;
   const count = olderEdgeNewer - newerEdgeNewer - 1;
   return count >= 0 ? count : null;
+}
+
+/**
+ * `#2867 vibe-talk-not-loaded-gap-count`: the least blank a not-loaded gap draws, in CSS px: one tap
+ * target, so even a gap whose actual height prices under it keeps a thumb-tall seam to tap.
+ */
+export const GAP_BLANK_MIN_PX = 48;
+
+/**
+ * `#2867` (owner, 2026-11-30): a not-loaded gap's blank height — the min of the actual height of what
+ * is not loaded, when the page has it, and one medium message's height (`mediumPx`, the median
+ * measured row height; the named fallback while nothing is measured). With no actual height had yet
+ * the blank is the medium chunk itself: a gap is born at the chunk, never as a crease, and only
+ * shrinks to a smaller actual. Whole pixels, never under `GAP_BLANK_MIN_PX`.
+ */
+export function gapBlankPx(actualPx: number | null, mediumPx: number): number {
+  const medium = Number.isFinite(mediumPx) && mediumPx > 0 ? Math.round(mediumPx) : PENDING_REPLY_PX_DEFAULT;
+  const capped = actualPx === null || !Number.isFinite(actualPx) || actualPx < 0
+    ? medium : Math.min(Math.round(actualPx), medium);
+  return Math.max(GAP_BLANK_MIN_PX, capped);
+}
+
+/**
+ * `#2867`: a gap's actual height priced at `basePx`, re-priced at `mediumPx` (the width changed, so
+ * the median row height moved): the estimator's price is linear in its base, so the sum scales by
+ * the bases' ratio. Whole pixels; an unusable base or medium keeps the height as priced.
+ */
+export function gapActualAt(heightPx: number, basePx: number, mediumPx: number): number {
+  if (!Number.isFinite(heightPx) || heightPx < 0) return 0;
+  if (!Number.isFinite(basePx) || basePx <= 0 || !Number.isFinite(mediumPx) || mediumPx <= 0) return Math.round(heightPx);
+  return Math.round(heightPx * mediumPx / basePx);
+}
+
+/** One layout chunk's pricing inputs, as the channel layout read answers them (newest first). */
+export interface GapLayoutEntries {
+  readonly length_utf16: readonly number[];
+  readonly lines: readonly number[];
+  readonly flags: readonly number[];
+}
+
+/**
+ * `#2867`: a gap's actual height from its layout entries — the first `count` entries of a chunk read
+ * below the gap's newer edge are the gap's own messages, newest first, each priced by the estimator's
+ * rule (`layoutReplyPx`: the layout flags' long bit folds the price) at `basePx`. Pricing stops as
+ * soon as the sum reaches `capPx`: past the cap the exact actual cannot change what is drawn, so a
+ * huge gap costs a bounded pricing, never a walk of its whole stretch. `complete` says every one of
+ * the `count` messages was priced (the sum is the gap's priced actual); without it the sum is a
+ * floor. Null where `count` cannot be one (not a whole number, or negative).
+ */
+export function gapHeightFromLayout(entries: GapLayoutEntries, count: number, basePx: number, capPx: number):
+  { heightPx: number; priced: number; complete: boolean } | null {
+  if (!Number.isInteger(count) || count < 0) return null;
+  const held = Math.min(entries.length_utf16.length, entries.lines.length, entries.flags.length);
+  const cap = Number.isFinite(capPx) && capPx > 0 ? capPx : Number.POSITIVE_INFINITY;
+  let heightPx = 0;
+  let priced = 0;
+  while (priced < count && priced < held) {
+    const flags = Number(entries.flags[priced]) || 0;
+    heightPx += layoutReplyPx({
+      id: "",
+      length_utf16: Number(entries.length_utf16[priced]) || 0,
+      lines: Number(entries.lines[priced]) || 1,
+      flags: { long: (flags & 1) !== 0, attachments: (flags & 2) !== 0 },
+    }, basePx);
+    priced += 1;
+    if (heightPx >= cap) break;
+  }
+  return { heightPx, priced, complete: priced >= count };
 }

@@ -20,6 +20,10 @@ The view is Main: the server's copy keeps Main's order, so an around read there 
   stepping back with the "Older messages" control breaks the reader's island off from the newest
   window: exactly one seam stands, saying "N messages not loaded", and the rows held never pass the
   newest window + the island + two pages + 30 (150/150 on a phone, 200/200 on a desk);
+  every seam stands in a blank of one medium message's height (`#2867`: min(actual height, the
+  median measured row height), named by the seam and given whole to its button, a centre tap
+  filling with the read row moving at most 0.5 px a frame and 0 px net, and an uncounted seam
+  born at the chunk;
   Newest lands on the newest message with ZERO timeline requests (counted at the page's route);
   scrolling up from the newest to the seam fills it through the real route: every one of the page's
   `around` reads (below=50, above=0) is answered 200 with `around.held` true, and the seam narrows
@@ -82,6 +86,28 @@ SEAM_GAPS_JS = """() => [...document.querySelectorAll('#discord-log > li.island-
 # Whether every island seam standing says a number (the count asked of the server has landed), with one at least.
 SEAMS_COUNTED_JS = """() => { const seams = [...document.querySelectorAll('#discord-log > li.island-gap')];
   return seams.length > 0 && seams.every((li) => /^\\d+\\+? messages? not loaded$/.test((li.textContent || '').trim())); }"""
+# `#2867`: every island seam's blank — its drawn height, the height it names, its button's height and
+# offset inside it — beside one medium message's height (the median measured height of the held rows
+# standing, the page's own rule: placed cards and seams are not held rows).
+SEAM_BLANKS_JS = """() => {
+  const heights = [...document.querySelectorAll('#discord-log > li[data-id]')]
+    .filter((li) => !li.hasAttribute('data-server-hit'))
+    .map((li) => li.getBoundingClientRect().height).filter((h) => h > 0).sort((a, b) => a - b);
+  const median = heights.length ? Math.round(heights[Math.floor(heights.length / 2)]) : 84;
+  const seams = [...document.querySelectorAll('#discord-log > li.island-gap')].map((li) => {
+    const r = li.getBoundingClientRect();
+    const button = li.querySelector('.island-gap-line');
+    const b = button ? button.getBoundingClientRect() : null;
+    return { key: li.getAttribute('data-island-gap') || '', words: (li.textContent || '').trim(),
+      count: li.getAttribute('data-gap-count') || '', blank: li.getAttribute('data-gap-blank') || '',
+      height: r.height, top: r.top, left: r.left, width: r.width,
+      buttonHeight: b ? b.height : null, buttonTop: b ? b.top - r.top : null };
+  });
+  return { median, seams };
+}"""
+# Whether the point (x, y) lands on the first island seam's button (the whole blank is the tap target).
+SEAM_TAP_JS = """([x, y]) => { const hit = document.elementFromPoint(x, y);
+  return !!hit && !!hit.closest && !!hit.closest('li.island-gap .island-gap-line'); }"""
 
 Json = dict[str, object]
 
@@ -429,6 +455,27 @@ class Walk:
             said.append(words)
         return said
 
+    def check_blanks(self, label: str, page: Page | None = None) -> float:
+        """`#2867`: every island seam standing draws its blank at one medium message's height (these
+        gaps' actual heights all pass the cap), names that height, and gives the whole blank to its
+        button. Returns the medium height the seams were judged against."""
+        raw = (page or self.page).evaluate(SEAM_BLANKS_JS)
+        median = float(raw["median"])
+        seams = list(raw["seams"])
+        check(bool(seams), f"{self.tag}: {label}: no seam stood to judge a blank by")
+        for seam in seams:
+            height = float(seam["height"])
+            check(abs(height - median) <= 1.0,
+                  f"{self.tag}: {label}: seam {seam['key']} stands {height:.1f} px, not one medium message ({median:.0f} px)")
+            check(height >= 48, f"{self.tag}: {label}: seam {seam['key']} is under one tap target: {height:.1f} px")
+            check(str(seam["blank"]) == str(round(height)) or abs(float(seam["blank"] or 0) - height) <= 1.0,
+                  f"{self.tag}: {label}: seam {seam['key']} names blank {seam['blank']!r} but stands {height:.1f} px")
+            check(seam["buttonHeight"] is not None and abs(float(seam["buttonHeight"]) - height) <= 1.0
+                  and abs(float(seam["buttonTop"] or 0)) <= 1.0,
+                  f"{self.tag}: {label}: seam {seam['key']} button is {seam['buttonHeight']} px at offset {seam['buttonTop']}, "
+                  f"not the whole {height:.1f} px blank")
+        return median
+
     def shot(self, stage: str) -> None:
         if self.shots is not None:
             self.page.screenshot(path=str(self.shots / f"{self.tag}-{stage}.png"))
@@ -475,8 +522,9 @@ class Walk:
         # `#2426` R5b: the break-off's own count (the page let those messages go) is the seeded number between its edges.
         broke_said = self.check_counts("break-off")
         check(len(broke_said) == 1, f"{tag}: the break-off's seam was not checked against the seeded order: {self.seams()}")
+        broke_median = self.check_blanks("break-off")
         notes.append(f"scroll-back: broke off at step {broke_at}, {len(census.ids)} held (most {most}, limit {limit}), "
-                     f"one seam {census.seams[0]!r}")
+                     f"one seam {census.seams[0]!r} in a {broke_median:.0f} px blank (one medium message)")
         self.shot("1-far-back")
 
         # 2. Newest from the far-back island: no timeline request, the newest message at the foot.
@@ -594,9 +642,21 @@ class Walk:
         before = len(self.layout_sent)
         served_before = len(self.layout_access())
         self.link_to(self.server.ids[TOTAL // 3])
-        browser_waits.wait_until(page, SEAMS_COUNTED_JS, f"{tag}: after the link, a seam stayed without a count: {self.seams()}")
-        settle(page)
-        said = self.check_counts("link")
+        # A Main link island's seam stands above its stretch, beyond the band the landing centred:
+        # it is counted only once the reader reaches it (the measure margin). Scroll it to the
+        # band's middle with its fill held at the page, so the count is judged on the seam the
+        # link made, before any fill narrows it.
+        self.holding = True
+        seam_box = page.evaluate(SEAM_BLANKS_JS)["seams"][0]
+        area_top = page.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
+        band = page.evaluate("() => document.getElementById('scroll-area').clientHeight")
+        page.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - float(area_top)) - float(band) / 2)
+        quiet(page)
+        browser_waits.wait_until(
+            page,
+            "() => { const seams = [...document.querySelectorAll('#discord-log > li.island-gap')];"
+            " return seams.length > 0 && seams.every((li) => /^\\d+$/.test(li.getAttribute('data-gap-count') || '')); }",
+            f"{tag}: after the link, a seam stayed without a count: {self.seams()}")
         reads = self.layout_sent[before:]
         standing = len(self.seams())
         check(len(reads) <= 2 * standing, f"{tag}: {len(reads)} layout reads for {standing} seams (at most one per edge)")
@@ -614,9 +674,54 @@ class Walk:
         check(len(served) == len(reads), f"{tag}: the server logged {len(served)} layout reads, the page sent {len(reads)}")
         check(all("status=200" in line for line in served), f"{tag}: a layout read was not answered 200: {served[:2]}")
         fields = re.findall(r'(served_from|read_reason|read_view|read_cursor)="([^"]*)"', served[0]) if served else []
+        self.release()
+        self.landed()
+        browser_waits.wait_until(page, SEAMS_COUNTED_JS, f"{tag}: after the link, a seam stayed without a count: {self.seams()}")
+        settle(page)
+        said = self.check_counts("link")
         notes.append(f"link: {standing} seams, {said}, from {len(reads)} layout reads (one entry per edge, view={','.join(sorted(views)) or 'none'}), the server's "
                      f"access log {len(served)} lines, all 200 ({', '.join(f'{k}={v}' for k, v in fields)}), none added by scrolling")
         self.shot("4-link-counted")
+        # 4b. `#2867`: the counted seams stand in their blanks, and a tap in the blank fills without
+        # moving the row being read. Scroll the first seam to the band's middle, let any fill the
+        # scroll started land, then tap the blank's centre under the per-frame probe.
+        link_median = self.check_blanks("link")
+        seam_box = page.evaluate(SEAM_BLANKS_JS)["seams"][0]
+        area_top = page.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
+        band = page.evaluate("() => document.getElementById('scroll-area').clientHeight")
+        page.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - float(area_top)) - float(band) / 2)
+        quiet(page)
+        self.landed()
+        seam_box = page.evaluate(SEAM_BLANKS_JS)["seams"][0]
+        before_count = str(seam_box["count"])
+        seam_key = str(seam_box["key"])
+        cx = float(seam_box["left"]) + float(seam_box["width"]) / 2
+        cy = float(seam_box["top"]) + float(seam_box["height"]) / 2
+        check(page.evaluate(SEAM_TAP_JS, [cx, float(seam_box["top"]) + 3]),
+              f"{tag}: link: a tap 3 px into the blank does not land on the seam's button")
+        check(page.evaluate(SEAM_TAP_JS, [cx, cy]), f"{tag}: link: a tap at the blank's centre does not land on the seam's button")
+        reading = page.evaluate(READING_JS)
+        check(reading is not None, f"{tag}: link: no row on screen to hold through the tap fill")
+        page.evaluate(ARM_JS, reading["id"])
+        page.mouse.click(cx, cy)
+        browser_waits.wait_until(
+            page,
+            f"""() => {{ const s = document.querySelector('#discord-log > li[data-island-gap="{seam_key}"]');
+              return !s || (s.getAttribute('data-gap-count') || '') !== '{before_count}'; }}""",
+            f"{tag}: link: the tap fill never landed (seam {seam_key} still says {before_count})")
+        self.landed()
+        frames(page, 2)
+        tops = [t for t in page.evaluate(DISARM_JS) if t is not None]
+        check(bool(tops), f"{tag}: link: the probe saw no frames of the tap fill")
+        worst_tap = worst_move(tops, float(reading["top"]))
+        net_tap = float(tops[-1]) - float(reading["top"])
+        check(worst_tap <= 0.5, f"{tag}: link: the tap fill moved the row being read {worst_tap:.2f} px on a frame")
+        check(round(net_tap) == 0, f"{tag}: link: the tap fill left the row being read {net_tap:.2f} px from where it stood (net move is not 0)")
+        self.check_blanks("link tap fill")
+        notes.append(f"link blank: seams at one medium message ({link_median:.0f} px), the whole blank its button; "
+                     f"a centre tap filled seam {seam_key} from {before_count} with the read row moving at most "
+                     f"{worst_tap:.2f} px a frame and {net_tap:.2f} px net")
+        self.shot("4b-link-tap")
         # 5. No count to give: a refused layout read (an old server) and a null total (serving off) keep the words.
         # Each in a fresh profile of this corner, so its link is a first landing (`#2620`: a second link in one
         # profile can take the reply-jump walk and never land, which is not what this leg is about).
@@ -641,6 +746,13 @@ class Walk:
                 self.link_to(self.server.ids[TOTAL // 6 if leg == "404" else TOTAL // 8], other)
                 browser_waits.wait_until(other, "() => document.querySelectorAll('#discord-log > li.island-gap').length > 0",
                                          f"{tag}: {leg}: no seam stood after the link")
+                # As in leg 4, a Main link island's seam is counted only once reached: scroll it to
+                # the band's middle so its (refused) layout read is asked.
+                seam_box = other.evaluate(SEAM_BLANKS_JS)["seams"][0]
+                area_top = other.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
+                band = other.evaluate("() => document.getElementById('scroll-area').clientHeight")
+                other.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - float(area_top)) - float(band) / 2)
+                quiet(other)
                 pump(other, lambda: len(hits) > 0, f"{tag}: {leg}: no layout read was asked")
                 settle(other)
                 frames(other, 12)
@@ -651,6 +763,8 @@ class Walk:
                       f"{tag}: {leg}: a seam with no count says {[seam['words'] for seam in uncounted]}")
                 check(not any(re.search(r"\b0 messages|NaN|undefined", str(seam["words"])) for seam in seams),
                       f"{tag}: {leg}: a seam says 0, NaN or undefined: {seams}")
+                # `#2867`: with no count to give, the seam is still born at the chunk, never a crease.
+                self.check_blanks(leg, other)
                 if self.shots is not None:
                     other.screenshot(path=str(self.shots / f"{self.tag}-5-uncounted-{leg.replace(' ', '-')}.png"))
             finally:
@@ -664,6 +778,18 @@ class Walk:
         self.landed()
         frames(page, 20)
         after = self.seams()
+        if after:
+            # A restored seam is counted once the reader reaches it (the measure margin), as in
+            # leg 4: scroll it to the band's middle and let its count land before judging it.
+            seam_box = page.evaluate(SEAM_BLANKS_JS)["seams"][0]
+            area_top = page.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top")
+            band = page.evaluate("() => document.getElementById('scroll-area').clientHeight")
+            page.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - float(area_top)) - float(band) / 2)
+            quiet(page)
+            self.landed()
+            browser_waits.wait_until(page, SEAMS_COUNTED_JS, f"{tag}: reload: a seam stayed without a count: {self.seams()}")
+            settle(page)
+            after = self.seams()
         self.check_counts("reload")
         notes.append(f"reload: the channel reopened at its newest with {len(after)} seam(s) standing"
                      f"{' (' + ', '.join(str(seam['words']) for seam in after) + ')' if after else ''}")
