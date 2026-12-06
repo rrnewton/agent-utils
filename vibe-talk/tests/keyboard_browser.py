@@ -1763,6 +1763,11 @@ def hover_hints(walk: Walk, words: str) -> None:
     walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
     walk.page.reload(wait_until="load")
     walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    # Discuss stands aria-disabled in this scene (its fake server has no summarizer, and the
+    # button's title says so): its hint still shows, over the disabled button. The panel-open
+    # state is the discuss scenes' to capture; the dock toggle's words are asserted in the
+    # page and unit suites.
+    hint("#discuss-open", f"{words}+8", "discuss-disabled")
     # A phone's coarse pointer never raises it: a touch tap opens the search, and no hint stands.
     walk.cdp.send("Emulation.setDeviceMetricsOverride",
                   {"width": 393, "height": 852, "deviceScaleFactor": 2, "mobile": True})
@@ -1780,6 +1785,13 @@ def hover_hints(walk: Walk, words: str) -> None:
         "() => { const tip = document.querySelector('.key-tooltip'); return tip ? tip.hidden : true; }")
     check(coarse is True, "a coarse pointer raised the shortcut hint on a phone")
     walk.shot(f"hover-hint-phone-{words.lower()}")
+    # The phone in the dark scheme: still no hint.
+    walk.cdp.send("Emulation.setEmulatedMedia",
+                  {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
+    walk.page.reload(wait_until="load")
+    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    walk.shot(f"hover-hint-phone-dark-{words.lower()}")
+    walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
     walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
     walk.cdp.send("Emulation.clearDeviceMetricsOverride", {})
     walk.page.reload(wait_until="load")
