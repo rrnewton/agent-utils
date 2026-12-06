@@ -321,8 +321,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (text.trim()) {
       deps.replyDrafts.set(id, text);
     } else {
+      // The picks stay while the box is emptied by hand: an undo brings the words back.
       deps.replyDrafts.delete(id);
-      deps.mentionPicksDelete(id);
     }
     deps.replyDrafts.setStartsThread(id, Boolean(text.trim()) && replyBoundForThread());
     // `#819 voice-page-quoted-reply-and-draft-chip`. Found again by the Draft chip; no newer for being unchanged.

@@ -1145,8 +1145,8 @@ function rememberComposeDraft() {
         deps.setStatus("This browser could not save what you typed. Keep this page open until you send it.");
       }
     } else {
+      // The picks stay while the box is emptied by hand: an undo brings the words back.
       deps.deviceStorage().removeItem(COMPOSE_DRAFT_KEY);
-      deps.clearMentionPicks();
     }
   } catch (_error) {
     // Storage refused outright: the text is still in the field, which is all that can be kept.

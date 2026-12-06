@@ -591,10 +591,8 @@ export function createQuoting(deps: QuotingDependencies): Quoting {
     // Opened and put away again unchanged, a draft is no newer than it was.
     if ((quickReplyDrafts.get(key) || "") === (written.trim() ? written : "")) return;
     if (written.trim()) quickReplyDrafts.set(key, written);
-    else {
-      quickReplyDrafts.delete(key);
-      deps.mentionPicksDelete(key);
-    }
+    // The picks stay while the box is emptied by hand: an undo brings the words back.
+    else quickReplyDrafts.delete(key);
     quickReplyDrafts.save();
     deps.noteDraft(key, channel, written.trim() !== "");
   }

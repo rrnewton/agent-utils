@@ -195,8 +195,8 @@ function rememberChannelDraft() {
   }
   // `#819 voice-page-quoted-reply-and-draft-chip`. Found again by the Draft chip; no newer for being unchanged.
   if (text !== before) noteDraft("composer", composerState().key, String(selectedChannelId() || ""), Boolean(text.trim()));
-  // An emptied box is no draft, and its picks go with it.
-  if (!text.trim()) deps.mentionPicksDelete(composerState().key);
+  // The picks stay while the box is emptied by hand: an undo brings the words back, and
+  // they are the draft's again. Sending and discarding let the picks go.
   deps.onDraftTyped?.(text, deps.mentionPicksFor(composerState().key));
 }
 

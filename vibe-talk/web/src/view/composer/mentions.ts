@@ -274,6 +274,10 @@ export function mountMentionPopup(deps: MentionPopupDependencies): MentionPopup 
   if (view) listen<Event>(view, "resize", () => {
     if (trigger !== null) place();
   });
+  // The list under the box moves as rows arrive; the popup stands over the box, so it follows.
+  if (box.ownerDocument) listen<Event>(box.ownerDocument, "scroll", () => {
+    if (trigger !== null) place();
+  }, { capture: true });
 
   return {
     handleKey,
