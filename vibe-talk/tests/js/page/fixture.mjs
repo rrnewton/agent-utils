@@ -5468,6 +5468,11 @@ const TUNING_BANDS = {
   // action: wide enough to settle a boundary resize, narrow enough that a real
   // overflow still demotes within a drag.
   PROMOTION_HYSTERESIS_PX: [1, 200, "the slack between promoting and demoting a toolbar action"],
+  // `#2107 vibe-talk-shortcut-hover-hints`. The hover hint's rest and its gap from its button:
+  // long enough that crossing a button shows nothing, short enough to feel prompt beside the
+  // browser's title delay; clear of the button, close enough to read as its hint.
+  TOOLTIP_DELAY_MS: [50, 500, "rest before a button's shortcut hint shows"],
+  TOOLTIP_GAP_PX: [4, 16, "gap between a button and its shortcut hint"],
   // `#1503 react-dictation-keeps-listening`. Empty recognition sessions in a row before dictation
   // stops restarting: one would give up at the first silent pause it exists to ride out, and a
   // far larger count lets a recognition that ends at once spin restarts against the server.

@@ -2697,7 +2697,12 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
   // hangs off nothing in the list. Exactly that selector.
   assert.match(cssBlock("#label-picker"), /position:\s*fixed/, "the label picker is not fixed in the top layer");
   const withoutPicker = withoutSplit.replace(/#label-picker\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
-  assert.doesNotMatch(withoutPicker, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
+  // The shortcut hint's exception (`#2107 vibe-talk-shortcut-hover-hints`): it stands on the
+  // document element, in the top layer where the browser offers it, fixed as the open row menu
+  // is, so it hangs off nothing in the list. Exactly that selector.
+  assert.match(cssBlock(".key-tooltip"), /position:\s*fixed/, "the shortcut hint is not fixed in the top layer");
+  const withoutHint = withoutPicker.replace(/\.key-tooltip\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
+  assert.doesNotMatch(withoutHint, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
 });
 
 test("A HIDDEN PAGE POLLS NOTHING: the poll waits for it to come back, and one that came due meanwhile runs then", async () => {

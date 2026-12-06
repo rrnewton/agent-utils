@@ -257,8 +257,6 @@ export interface KeyboardCompositionDependencies<
   modKeyName(): string;
   /** Whether a bare Enter sends: the reader's "Enter to send", for the Send buttons' hints. */
   enterSends(): boolean;
-  /** Whether the reader's pointer is a fine one (a mouse or pen): the hover hints' gate. */
-  finePointer(): boolean;
   manyChatServices(): boolean;
   chatServiceName(): string;
   threadOrderWords(): string;
@@ -942,7 +940,7 @@ export function createKeyboardComposition<
     rowWords: (className) => keyHints.rowWords(className),
     viewWords: (viewChoice) => keyHints.viewWords(viewChoice),
     sendWords: (id) => keyHints.sendWords(id),
-    finePointer: () => deps.finePointer(),
+    keyboardFocus: () => inputKinds.kind() === "keys" || inputKinds.kind() === "mouse",
   });
 
   return {

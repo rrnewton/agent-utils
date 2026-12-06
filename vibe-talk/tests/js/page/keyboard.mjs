@@ -4137,9 +4137,15 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     await page.documentEvent("focusout", { target: page.el("search-toggle") });
     await page.settle();
     assert.equal(tip().hidden, true, `${platform}: the hint stayed after focus left`);
-    page.finePointer = false;
-    await showsNothing(page.el("search-toggle"), "the search glass under a coarse pointer");
-    page.finePointer = true;
+    await page.documentEvent("pointerdown", { target: page.el("search-toggle"), pointerType: "touch" });
+    await page.documentEvent("focusin", { target: page.el("search-toggle") });
+    await passTime(page, 200);
+    await page.settle();
+    assert.ok(!tip() || tip().hidden, `${platform}: a touch focus raised the hint`);
+    await page.documentEvent("pointerover", { target: page.el("search-toggle"), pointerType: "touch" });
+    await passTime(page, 200);
+    await page.settle();
+    assert.ok(!tip() || tip().hidden, `${platform}: a touch hover raised the hint`);
     // A long message's fold, on a channel of long messages.
     const tall = await keyboardPage(platform);
     const foldRow = tall.el("discord-log").children.find((li) => foldButton(li));

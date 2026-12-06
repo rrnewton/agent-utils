@@ -684,7 +684,7 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's re
       rowWords: (className) => ({ "done-button": "e or Cmd+E", "unpack-pack": "^" })[className] || "",
       viewWords: (choice) => ({ flat: "Cmd+2", docs: "Cmd+5 or Cmd+9" })[choice] || "",
       sendWords: (id) => (id === "channel-send" ? "Enter" : null),
-      finePointer: () => fine,
+      keyboardFocus: () => fine,
       setTimer: (run, ms) => { const timer = { run, ms }; timers.push(timer); return timer; },
       clearTimer: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); },
       viewport: () => ({ width: 1280, height: 800 }),
@@ -750,12 +750,14 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: the hover hint shows a button's re
     fire("pointerdown", { target: low });
     assert.equal(tip.hidden, true, "a press kept the hint");
     fine = false;
-    fire("pointerover", { target: search, pointerType: "mouse" });
     fire("focusin", { target: search });
-    assert.equal(timers.length, 0, "a coarse pointer armed a hint");
-    fine = true;
+    assert.equal(timers.length, 0, "a touch focus armed a hint");
     fire("pointerover", { target: search, pointerType: "touch" });
     assert.equal(timers.length, 0, "a touch armed a hint");
+    fire("pointerover", { target: search, pointerType: "mouse" });
+    assert.equal(timers.length, 1, "a mouse rest after a touch armed no hint: the event says its own kind");
+    showTimers();
+    assert.equal(tip.hidden, false, "a mouse rest after a touch showed no hint");
     tooltip.unmount();
     assert.equal(tip.removed, true, "unmount left the hint element");
     assert.equal(listeners.length, 0, "unmount left hint listeners");

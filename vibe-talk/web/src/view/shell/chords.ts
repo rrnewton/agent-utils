@@ -81,9 +81,11 @@ export function chordMatches(chord: KeyChord, event: KeyEvent): boolean {
   const key = typedKey(event);
   // A shifted 0 is never the Ctrl+0 chord: on the Digit0 key it is the ")" of the collapsed-lines
   // chord, which `parenByPlace` reads for that chord below — a browser reporting the digit itself
-  // while Shift is held must not hand it to Ctrl+0 (`#525 cmd-0-voice-view`). (Shifted digits 1 to 4
-  // keep matching: on AZERTY Shift is what types the digit, and the view chords read it as such.)
-  if (chord.key.length === 1 && chord.key !== " ") return (key === chord.key && !(chord.key === "0" && event.shiftKey)) || digitByPlace(chord, event) || parenByPlace(chord, event);
+  // while Shift is held must not hand it to Ctrl+0 (`#525 cmd-0-voice-view`). A shifted 9 is the
+  // same for "(" on Digit9: the digit a browser reports while Cmd and Shift are held is the
+  // collapsed-lines chord by its place, never the Documents chord (`#2107`). (Shifted digits 1
+  // to 4 keep matching: on AZERTY Shift is what types the digit, and the view chords read it as such.)
+  if (chord.key.length === 1 && chord.key !== " ") return (key === chord.key && !(chord.key === "0" && event.shiftKey) && !(chord.key === "9" && event.shiftKey)) || digitByPlace(chord, event) || parenByPlace(chord, event);
   return key === chord.key && Boolean(chord.shift) === Boolean(event.shiftKey);
 }
 

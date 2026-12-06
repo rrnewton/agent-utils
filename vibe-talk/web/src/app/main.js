@@ -4183,7 +4183,6 @@ const keyboard = createKeyboardComposition({
   quoteFromKeyboard: () => quoteOwner.quoteSelectionNow(),
   modKeyName: () => modKeyName(),
   enterSends: () => enterSends.current(),
-  finePointer: () => typeof window.matchMedia === "function" && window.matchMedia("(pointer: fine)").matches,
   manyChatServices: () => channelDirectory.providers().size > 1,
   chatServiceName: () => chatServiceName(),
   threadOrderWords: () => THREAD_ORDER_NAMES.map((name) => THREAD_ORDERS[name].name).join(", "),

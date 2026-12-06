@@ -6,7 +6,8 @@
 // reads the same keys from `aria-keyshortcuts`, and the hint must not announce them twice. It
 // never covers the button it describes where the viewport admits a place beside it, never moves
 // content, and goes away on pointer leave, Escape, any key, a press, a scroll or a resize.
-// A coarse pointer never raises it.
+// A coarse pointer never raises it: a hover says its own kind, and a focus is asked of the
+// input-kinds owner, so the script keeps no second opinion about the device.
 
 import { createListening } from "../dom/index.ts";
 
@@ -73,8 +74,12 @@ export interface KeyTooltipDependencies {
   viewWords(viewChoice: string): string;
   /** The words for a Send or new-line button `id`, or null where it is neither. */
   sendWords(id: string): string | null;
-  /** Whether the reader's pointer is a fine one (a mouse or pen), asked as each event arrives. */
-  finePointer(): boolean;
+  /**
+   * Whether a focus may raise the hint: the reader last used the keys or the mouse, as the
+   * input-kinds owner reads it — never a script opinion about the device. A hover needs no
+   * such word: the pointer event itself says mouse or pen, and a touch is turned away there.
+   */
+  keyboardFocus(): boolean;
   /** Arm `run` after `ms`; the page's timers where not given. */
   setTimer?(run: () => void, ms: number): unknown;
   /** Forget a timer armed by `setTimer`. */
@@ -118,7 +123,9 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
   const { listen, unmount: takeListeners } = createListening();
   const setTimer = deps.setTimer ?? ((run: () => void, ms: number): unknown => setTimeout(run, ms));
   const clearTimer = deps.clearTimer ?? ((timer: unknown): void => { clearTimeout(timer as ReturnType<typeof setTimeout>); });
-  const viewport = deps.viewport ?? ((): { width: number; height: number } => ({ width: window.innerWidth, height: window.innerHeight }));
+  const viewport = deps.viewport ?? ((): { width: number; height: number } => ({
+    width: document.documentElement.clientWidth, height: document.documentElement.clientHeight,
+  }));
 
   const tip = document.createElement("div") as unknown as TooltipElement;
   tip.className = "key-tooltip";
@@ -270,8 +277,8 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
   }
 
   /** A rest on `candidate` (pointer or focus): its hint after the one short delay, or nothing where no live key presses it. */
-  function rest(candidate: TooltipCandidate | null): void {
-    if (candidate === null || !deps.finePointer()) return;
+  function rest(candidate: TooltipCandidate | null, fine: boolean): void {
+    if (candidate === null || !fine) return;
     if (candidate === shown || candidate === pending?.candidate) return;
     const words = isDisabled(candidate) ? "" : wordsFor(candidate);
     if (words === "" && labelFor(candidate, candidate.getAttribute("title")) === "") {
@@ -288,7 +295,7 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
 
   listen<PointerEvent>(document, "pointerover", (event) => {
     if (event.pointerType === "touch") return;
-    rest(candidateOf(event.target));
+    rest(candidateOf(event.target), true);
   });
   listen<PointerEvent>(document, "pointerout", (event) => {
     const candidate = candidateOf(event.target);
@@ -297,7 +304,7 @@ export function mountKeyTooltip(deps: KeyTooltipDependencies): KeyTooltip {
     if (shown === candidate) hide();
   });
   listen<FocusEvent>(document, "focusin", (event) => {
-    rest(candidateOf(event.target));
+    rest(candidateOf(event.target), deps.keyboardFocus());
   });
   listen<FocusEvent>(document, "focusout", (event) => {
     const candidate = candidateOf(event.target);

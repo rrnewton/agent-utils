@@ -70,7 +70,7 @@ function fakeDeps(log, overrides = {}) {
     showScreen: () => {}, showHelp: () => {}, openMenus: () => [], closeOpenMenu: () => false,
     closeRowMenuOnEscape: () => false, replyKeysHere: () => false, closeReply: () => {},
     putOutLitCard: () => false, clearAllThreadFocus: () => false, clearLinkedMark: () => false,
-    modKeyName: () => "Ctrl", enterSends: () => true, finePointer: () => true, manyChatServices: () => false, chatServiceName: () => "chat",
+    modKeyName: () => "Ctrl", enterSends: () => true, manyChatServices: () => false, chatServiceName: () => "chat",
     threadOrderWords: () => "newest", minCollapsedLines: () => 3, maxCollapsedLines: () => 12,
     placeFromKeyboard: () => {}, threadStripFromKeyboard: () => {}, foldStepFromKeyboard: () => {},
     collapsedLinesFromKeyboard: () => {}, packFromKeyboard: () => {}, unpackFromKeyboard: () => {},
