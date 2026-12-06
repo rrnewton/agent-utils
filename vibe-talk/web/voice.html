@@ -1795,6 +1795,8 @@
               <section class="settings-section" id="settings-server" aria-labelledby="settings-server-title">
                 <h2 id="settings-server-title">Server</h2>
                 <p id="settings-server-host" class="settings-server-host"></p>
+                <!-- `#2856 visible-vibe-talk-versions`. Which build this server is, beside which server it is: the version client-config reported, drawn by the settings readouts. Empty until the server has said, and on a server too old to send one. -->
+                <span id="settings-server-version" class="settings-server-version"></span>
                 <!-- `#2297 vibe-talk-settings-header-layout`. A short status, not a sentence: shown only while the server serves a newer page build; a tap reloads, and both builds are in its tooltip and in Storage and connection. Up to date, the head says nothing about the build. -->
                 <button id="settings-page-update" class="chip settings-update-chip" type="button" hidden>Update available · Reload</button>
                 <!-- `#457 settings-server-side`. Quiet by design: it speaks only while a change is still on its way to the server, or cannot get there. -->

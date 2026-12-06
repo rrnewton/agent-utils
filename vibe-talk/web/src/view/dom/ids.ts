@@ -714,6 +714,7 @@ export interface ElementById {
   "settings-server-host": HTMLParagraphElement;
   "settings-server-title": HTMLHeadingElement;
   "settings-server-url": HTMLElement;
+  "settings-server-version": HTMLSpanElement;
   "settings-service": HTMLSelectElement;
   "settings-service-row": HTMLDivElement;
   "settings-storage": HTMLElement;

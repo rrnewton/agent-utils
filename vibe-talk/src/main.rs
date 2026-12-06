@@ -286,6 +286,11 @@ struct Args {
     startup_probe_wait: Option<String>,
 }
 
+/// The line `--version` prints (`#2856 visible-vibe-talk-versions`).
+fn version_line() -> String {
+    format!("vibe-talk {}", env!("CARGO_PKG_VERSION"))
+}
+
 fn parse_args() -> anyhow::Result<Option<Args>> {
     let mut args = Args {
         config: None,
@@ -302,7 +307,7 @@ fn parse_args() -> anyhow::Result<Option<Args>> {
                 return Ok(None);
             }
             "--version" => {
-                println!("vibe-talk {}", env!("CARGO_PKG_VERSION"));
+                println!("{}", version_line());
                 return Ok(None);
             }
             "--config" => {
@@ -1746,6 +1751,15 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_version_line_names_the_crate_version() {
+        // `#2856 visible-vibe-talk-versions`
+        assert_eq!(
+            version_line(),
+            format!("vibe-talk {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_open_stream_cannot_hold_shutdown_past_the_deadline() {

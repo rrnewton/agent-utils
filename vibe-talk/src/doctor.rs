@@ -202,9 +202,12 @@ pub fn failed(findings: &[Finding]) -> bool {
 }
 
 /// Render findings as plain lines for a terminal: `FAIL name: detail Fix: ...`.
+///
+/// The first line names the build being checked (`#2856 visible-vibe-talk-versions`), so a
+/// pre-flight report says which version it is about.
 #[must_use]
 pub fn render(findings: &[Finding]) -> String {
-    let mut out = String::new();
+    let mut out = format!("vibe-talk {}\n", env!("CARGO_PKG_VERSION"));
     for finding in findings {
         let word = match finding.level {
             Level::Fail => "FAIL",
@@ -249,6 +252,18 @@ id = "111"
 label = "lead"
 writable = true
 "#;
+
+    #[test]
+    fn the_render_opens_with_the_crate_version() {
+        // `#2856 visible-vibe-talk-versions`
+        let expected = format!("vibe-talk {}\n", env!("CARGO_PKG_VERSION"));
+        assert_eq!(render(&[]), expected);
+        assert!(
+            render(&check(&config(BASE))).starts_with(&expected),
+            "the version line is not first: {}",
+            render(&check(&config(BASE)))
+        );
+    }
 
     #[test]
     fn a_complete_configuration_has_no_failure() {

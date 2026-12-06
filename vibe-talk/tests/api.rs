@@ -356,6 +356,27 @@ async fn upstream_read_moves_only_the_provider_cursor_and_reports_its_contract()
 }
 
 #[tokio::test]
+async fn every_version_surface_reports_the_crate_version() {
+    // `#2856 visible-vibe-talk-versions`: /healthz and client-config name the build the
+    // manifest names, so "at least X.Y.Z" can be checked against either.
+    let harness = harness();
+    let expected = env!("CARGO_PKG_VERSION");
+    let (status, health) = call(&harness, "GET", "/healthz", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(health["version"], expected, "healthz: {health}");
+    let (status, config) = call(
+        &harness,
+        "GET",
+        "/api/v1/client-config",
+        Some(READ_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(config["version"], expected, "client-config: {config}");
+}
+
+#[tokio::test]
 async fn healthz_is_public_and_says_nothing_about_the_configuration() {
     let harness = harness();
     let (status, payload) = call(&harness, "GET", "/healthz", None, None).await;

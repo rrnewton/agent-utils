@@ -88,11 +88,22 @@ test("`#372 settings-header-layout`: the host's port is its own part, an IPv6 ad
   }
 });
 
+test("`#2856 visible-vibe-talk-versions`: the Server line names the version the server reported at sign-in", async () => {
+  const page = newPage();
+  // Before sign-in the server has not said, and the line claims nothing.
+  assert.equal(page.el("settings-server-version").text(), "", "a version is shown before the server said one");
+  await signIn(page);
+  // The fixture's client-config reports version "test" (fixture.mjs).
+  assert.equal(page.el("settings-server-version").text(), "vibe-talk test");
+  assert.equal(page.el("settings-server-version").title, "vibe-talk test");
+});
+
 /**
  * What is wrong with the head of Settings against `#372` and `#2297 vibe-talk-settings-header-layout`, as
  * sentences; empty when nothing is: the server line, then Expand all, Welcome and Open help as one row of
  * equal columns filling the column, in that order, before the sections; the build said by a short chip in
- * the server line, never by a sentence in the head.
+ * the server line, never by a sentence in the head; and, since `#2856 visible-vibe-talk-versions`, the
+ * server's version named on that line, after the host.
  */
 function settingsHeadProblems(html, css) {
   const problems = [];
@@ -121,6 +132,9 @@ function settingsHeadProblems(html, css) {
   if (!chip) problems.push("the server line has no update chip, hidden until there is an update");
   else if (chip[1].length > 25) problems.push(`the update chip says ${chip[1].length} characters, a sentence rather than a status`);
   if (at("settings-page-build") >= 0) problems.push("the build sentence is in the head");
+  // `#2856 visible-vibe-talk-versions`: the server's version on the server line, after the host.
+  if (at("settings-server-version") < 0) problems.push("the server line does not name the version");
+  else if (!(at("settings-server-host") < at("settings-server-version"))) problems.push("the version is not after the host on the server line");
   // The row fills the column in equal columns; nothing pushes it to an end.
   const row = cssRules(css, ".settings-head-actions").join("\n");
   if (!/display:\s*grid/.test(row) || !/grid-auto-flow:\s*column/.test(row) || !/grid-auto-columns:\s*minmax\(0,\s*1fr\)/.test(row)) {
@@ -195,6 +209,10 @@ test("`#2297 vibe-talk-settings-header-layout`: the check refuses the end-aligne
   assert.deepStrictEqual(settingsHeadProblems(HTML, jumpy), ["the server line does not hold the chip's height, so the chip coming up moves everything below it"]);
   const long = HTML.replace(/(<button id="settings-page-update"[^>]*>)[^<]*/, "$1This page is build f2c5af26; reload to run the new one");
   assert.deepStrictEqual(settingsHeadProblems(long, CSS_CODE), ["the update chip says 54 characters, a sentence rather than a status"]);
+  // `#2856 visible-vibe-talk-versions`: the version gone from the server line.
+  const unversioned = HTML.replace(/<span id="settings-server-version"[^>]*><\/span>/, "");
+  assert.notEqual(unversioned, HTML, "the negative control changed nothing");
+  assert.deepStrictEqual(settingsHeadProblems(unversioned, CSS_CODE), ["the server line does not name the version"]);
 });
 
 test("a token the server accepts leads to the main interface", async () => {

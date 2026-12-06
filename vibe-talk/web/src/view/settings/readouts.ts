@@ -19,6 +19,7 @@ export interface SettingsReadoutsDependencies {
 
 export interface SettingsReadouts {
   serverHost(): void;
+  serverVersion(version: unknown): void;
   pageBuild(): void;
   agentLink(): void;
   speechPrep(enabled: unknown): void;
@@ -137,6 +138,21 @@ export function mountSettingsReadouts(deps: SettingsReadoutsDependencies): Setti
       : "This browser refused to store the setting, so links will open in the browser after a reload.";
   }
 
-  return { serverHost: renderServerHost, pageBuild: renderPageBuild, agentLink: renderAgentLink,
-    speechPrep: renderSpeechPrepState, slackOpenChanged };
+  /**
+   * `#2856 visible-vibe-talk-versions`. Which build the server is, on the Server line: what
+   * client-config said, word for word. Anything but a non-empty string leaves the line empty —
+   * a server too old to send a version is never reported as a version it is not (the same stance
+   * as renderSpeechPrepState). The whole text is the tooltip, so an ellipsized long version
+   * stays reachable (R6).
+   */
+  function renderServerVersion(version: unknown): void {
+    const said = typeof version === "string" ? version.trim() : "";
+    const text = said === "" ? "" : `vibe-talk ${said}`;
+    const line = deps.lookup("settings-server-version");
+    setTextIfChanged(line, text);
+    if (line.title !== text) line.title = text;
+  }
+
+  return { serverHost: renderServerHost, serverVersion: renderServerVersion, pageBuild: renderPageBuild,
+    agentLink: renderAgentLink, speechPrep: renderSpeechPrepState, slackOpenChanged };
 }

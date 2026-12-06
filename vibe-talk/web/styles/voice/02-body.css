@@ -252,6 +252,22 @@
   vertical-align: bottom;
 }
 
+/* `#2856 visible-vibe-talk-versions`. The server's version on the Server line, quiet like the
+   host beside it (R5, R15): one line (R7), its width reserved in `ch` so the version arriving
+   with client-config moves neither the host nor the update chip (R12). A version longer than
+   the reservation ellipsizes with the whole value in its tooltip (R6). */
+#screen-settings .settings-server-version {
+  flex: 0 0 auto;
+  min-width: 15ch;
+  max-width: 24ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
 /* `#2297 vibe-talk-settings-header-layout`. The buttons: equal columns, one per button, spanning the
    column at the panes' own gap, so on a desk of three panes each button stands over a pane. A label
    too long for its share is cut, never wrapped or pushed past the edge. */

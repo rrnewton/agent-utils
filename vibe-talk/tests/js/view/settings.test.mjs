@@ -573,6 +573,33 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   assert.deepEqual(holds, [true, false, true, false, false, false, false]);
 });
 
+test("`#2856 visible-vibe-talk-versions`: the Server line names the version client-config said, and nothing when it said none", () => {
+  const { mountSettingsReadouts } = VIEW_SETTINGS;
+  const els = {};
+  const readouts = mountSettingsReadouts({
+    lookup: (id) => (els[id] ||= { textContent: "", title: "" }),
+    deploymentHost: () => "example.test:8443",
+    pageOutOfDate: () => false,
+    pageBuild: "",
+    serverPageBuild: "",
+    voice: { name: "Agent", settings_url: null, instance_id: null },
+    renderFolds: () => {},
+    deviceSettings: () => ({}),
+  });
+  readouts.serverVersion("0.2.0");
+  assert.equal(els["settings-server-version"].textContent, "vibe-talk 0.2.0");
+  assert.equal(els["settings-server-version"].title, "vibe-talk 0.2.0");
+  // A newer server's version replaces it word for word, trimmed.
+  readouts.serverVersion(" 0.3.1 ");
+  assert.equal(els["settings-server-version"].textContent, "vibe-talk 0.3.1");
+  // An older server that sends no version is never reported as one.
+  for (const none of [undefined, null, "", "   ", 7]) {
+    readouts.serverVersion(none);
+    assert.equal(els["settings-server-version"].textContent, "", `version ${String(none)} drew a line`);
+    assert.equal(els["settings-server-version"].title, "");
+  }
+});
+
 test("`#624 voice-page-modularity`: sign-in shows the main screen on a network failure and sign-in on a refusal", async () => {
   const { createSignIn, SAVE_LABEL } = VIEW_SETTINGS;
   assert.equal(SAVE_LABEL, "Save token");
