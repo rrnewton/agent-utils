@@ -3820,10 +3820,7 @@ async fn incompleteness(
     if let Some(incomplete) = &held.incomplete {
         add(
             incomplete.why.clone(),
-            incomplete
-                .as_of_ms
-                .or(held.checked_ms)
-                .or(oldest_created),
+            incomplete.as_of_ms.or(held.checked_ms).or(oldest_created),
         );
     }
     found

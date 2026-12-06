@@ -1171,9 +1171,10 @@ fn synthesise_flat(
     let roots: Vec<(String, i64)> = rows
         .iter()
         .filter_map(|row| {
-            row.message.thread.as_ref().and_then(|thread| {
-                thread.is_root.then(|| (thread.id.clone(), row.created_ms))
-            })
+            row.message
+                .thread
+                .as_ref()
+                .and_then(|thread| thread.is_root.then(|| (thread.id.clone(), row.created_ms)))
         })
         .collect();
     let bottom_ms = rows.first().map(|row| row.created_ms);
@@ -1196,8 +1197,7 @@ fn synthesise_flat(
         };
         if let Some((at_ms, below_id)) = below {
             replies.retain(|row| {
-                row.created_ms < at_ms
-                    || (row.created_ms == at_ms && row.message.id.0 != below_id)
+                row.created_ms < at_ms || (row.created_ms == at_ms && row.message.id.0 != below_id)
             });
         }
         if replies.len() > STALE_FLAT_REPLIES {
@@ -1234,7 +1234,9 @@ fn synthesise_flat(
         let scan = cache
             .thread_totals(chan)
             .served()
-            .map_or(512, |(total, _)| usize::try_from(total).unwrap_or(usize::MAX));
+            .map_or(512, |(total, _)| {
+                usize::try_from(total).unwrap_or(usize::MAX)
+            });
         if let Read::Served(list) = cache.thread_list(chan, scan) {
             for (record, root) in &list.threads {
                 if root.created_ms >= bottom_ms
@@ -1254,10 +1256,9 @@ fn synthesise_flat(
                 };
                 if in_stretch {
                     outside_roots += 1;
-                    oldest_short_root =
-                        Some(oldest_short_root.map_or(root.created_ms, |old| {
-                            old.min(root.created_ms)
-                        }));
+                    oldest_short_root = Some(
+                        oldest_short_root.map_or(root.created_ms, |old| old.min(root.created_ms)),
+                    );
                 }
             }
         }
@@ -1299,7 +1300,10 @@ fn synthesise_flat(
         parts.push("this server's copy has a gap in this stretch".to_owned());
     }
     let incomplete = (!parts.is_empty()).then(|| CopyIncomplete {
-        why: format!("This server's copy may be missing replies: {}.", parts.join("; ")),
+        why: format!(
+            "This server's copy may be missing replies: {}.",
+            parts.join("; ")
+        ),
         as_of_ms: oldest_short_root,
     });
     Some(FlatSynthesis { long, incomplete })
@@ -1308,12 +1312,7 @@ fn synthesise_flat(
 /// Whether a listing of `thread`'s scope proves its replies whole from its root at
 /// `root_ms`: a head whose listing began at or before the root, with coverage contiguous
 /// from the root to the head's settled top. The serve rule's gap test, for one thread.
-fn thread_listing_proves(
-    cache: &MessageCache,
-    chan: &ChanKey,
-    thread: &str,
-    root_ms: i64,
-) -> bool {
+fn thread_listing_proves(cache: &MessageCache, chan: &ChanKey, thread: &str, root_ms: i64) -> bool {
     let query = shadow::Query::Newest {
         scope: Scope::Thread(thread.to_owned()),
         limit: 1,
@@ -3028,12 +3027,9 @@ impl Sink {
                         // may have been a creation, edit or deletion in this stretch.
                         dropped.is_some_and(|dropped| checked <= dropped)
                             || (bottom < top
-                                && super::coverage::covers(&view.coverage, bottom, top)
-                                    .is_none())
+                                && super::coverage::covers(&view.coverage, bottom, top).is_none())
                             || (lower <= head.head_ms
-                                && view
-                                    .head_checked_from_ms
-                                    .is_none_or(|from| from > lower))
+                                && view.head_checked_from_ms.is_none_or(|from| from > lower))
                             || view.rows.iter().any(|row| {
                                 row.created_ms > head.head_ms
                                     || (row.created_ms >= top
@@ -3059,10 +3055,7 @@ impl Sink {
             return None;
         }
         let (notice, incomplete) = match synthesis {
-            Some(synthesis) => (
-                bounded_all_notice(synthesis.long),
-                synthesis.incomplete,
-            ),
+            Some(synthesis) => (bounded_all_notice(synthesis.long), synthesis.incomplete),
             None => (None, None),
         };
         Some(StaleTimeline {

@@ -781,9 +781,10 @@ impl crate::chat::ChatClient for TimelineChat {
             // previous page named. A test channel holds fewer than a hundred messages.
             let all = self.inner.fetch_page(channel, 100, None, None).await?;
             let mut summaries: Vec<crate::threads::ThreadSummary> = Vec::new();
-            for root in all.iter().filter(|m| {
-                m.thread.as_ref().is_some_and(|thread| thread.is_root)
-            }) {
+            for root in all
+                .iter()
+                .filter(|m| m.thread.as_ref().is_some_and(|thread| thread.is_root))
+            {
                 let thread = root.thread.as_ref().expect("a root carries its record");
                 let replies: Vec<&crate::model::Message> = all
                     .iter()
@@ -839,8 +840,7 @@ impl crate::chat::ChatClient for TimelineChat {
                 None => summaries.len(),
             };
             let start = end.saturating_sub(limit);
-            let page: Vec<crate::threads::ThreadSummary> =
-                summaries[start..end].to_vec();
+            let page: Vec<crate::threads::ThreadSummary> = summaries[start..end].to_vec();
             let next_before = (start > 0)
                 .then(|| page.first().map(|summary| summary.id.clone()))
                 .flatten();
