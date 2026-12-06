@@ -579,6 +579,9 @@ pub enum LandedAnswer {
 #[derive(Debug, Default)]
 pub struct Landed {
     inner: Mutex<Inner>,
+    /// Woken when a read is kept: a waiter proving a behind read landed waits on this
+    /// event, never on a poll (`#2845 discord-all-cache-answer`).
+    kept: tokio::sync::Notify,
 }
 
 #[derive(Debug, Default)]
@@ -658,6 +661,14 @@ impl Landed {
                 kept_for,
             },
         );
+        drop(inner);
+        self.kept.notify_one();
+    }
+
+    /// A future that completes when the next read is kept ([`Self::keep_for`]): take it
+    /// before the read whose landing is awaited, so the keep cannot slip past.
+    pub fn kept_notified(&self) -> tokio::sync::futures::Notified<'_> {
+        self.kept.notified()
     }
 
     /// Take how the read `key` names from the cursor `after` ended, when it landed within

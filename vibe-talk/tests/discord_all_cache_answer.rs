@@ -657,6 +657,8 @@ async fn a_step_back_from_a_synthesised_all_page_answers_from_the_file() {
         },
     )
     .await;
+    let kept = d.state.landed.kept_notified();
+    tokio::pin!(kept);
     let held = d.chat.hold_next_timeline();
     let answer = d.spawn_call(
         "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=enter".to_owned(),
@@ -668,6 +670,9 @@ async fn a_step_back_from_a_synthesised_all_page_answers_from_the_file() {
     assert_eq!(status, StatusCode::OK, "{body}");
     held.entered.await.expect("the behind read reached upstream");
     held.release.send(()).expect("the behind read is waiting");
+    tokio::time::timeout(WAIT, &mut kept)
+        .await
+        .expect("the behind read landed before the step");
     // The step is taken from the cache-answered page's own cursor.
     let cursor = body["next_before"]
         .as_str()
@@ -709,6 +714,9 @@ async fn an_access_refusal_behind_a_copy_answer_reaches_the_next_read() {
             body: "forbidden".to_owned(),
         },
     );
+    // Taken before the read that starts the behind read: the keep cannot slip past.
+    let kept = d.state.landed.kept_notified();
+    tokio::pin!(kept);
     let body = ok(
         &d.state,
         "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
@@ -718,23 +726,15 @@ async fn an_access_refusal_behind_a_copy_answer_reaches_the_next_read() {
     assert_eq!(d.flat_reads(), 1, "the behind read was the refused one");
 
     // The refusal is kept for the next read: it answers with the refusal, never hides
-    // behind the copy for good. Condition-wait on the public answer, backstopped.
-    let collect = async {
-        loop {
-            let (status, body) = call(
-                &d.state,
-                "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
-            )
-            .await;
-            if status != StatusCode::OK {
-                return (status, body);
-            }
-            tokio::task::yield_now().await;
-        }
-    };
-    let (status, body) = tokio::time::timeout(WAIT, collect)
+    // behind the copy for good. The wait is the keep's own event, backstopped.
+    tokio::time::timeout(WAIT, &mut kept)
         .await
-        .expect("the refusal reached a following read");
+        .expect("the refused behind read was kept for the next read");
+    let (status, body) = call(
+        &d.state,
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+    )
+    .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
     assert!(
         body["detail"].as_str().is_some_and(|d| d.contains("403")),
