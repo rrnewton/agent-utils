@@ -514,6 +514,11 @@ pub struct LiveHub {
     /// same streams as messages, as an event of its own name, so the page that asked steps again
     /// at once. No replay tail: a page that reconnects takes the step again itself.
     older: broadcast::Sender<crate::contract::LiveOlderEvent>,
+    /// A thread-list read begun behind a dated answer landed (`#2848 cache-miss-at-once`):
+    /// its summaries and way back, carried on the channel's stream as an event of its own
+    /// name so the page folds them into its list with no further request. No replay tail:
+    /// a page that reconnects reads the list from the copy the read filled.
+    threads: broadcast::Sender<crate::contract::LiveThreadsEvent>,
     /// A message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`):
     /// carried on the same streams, as an event of its own name with no cursor. No replay tail:
     /// a page that missed one reads the labels with the message next time, merged at serve time.
@@ -597,6 +602,7 @@ impl LiveHub {
             store: std::sync::OnceLock::new(),
             settings: settings_sender,
             older: broadcast::channel(OLDER_CAPACITY).0,
+            threads: broadcast::channel(OLDER_CAPACITY).0,
             labels: broadcast::channel(LABELS_CAPACITY).0,
             summaries_health: summaries_sender,
             summaries_last: Mutex::new(None),
@@ -734,6 +740,19 @@ impl LiveHub {
     #[must_use]
     pub fn subscribe_older(&self) -> broadcast::Receiver<crate::contract::LiveOlderEvent> {
         self.older.subscribe()
+    }
+
+    /// Tell every open page that a thread-list read begun behind a dated answer landed,
+    /// with the summaries and way back it brought (`#2848 cache-miss-at-once`).
+    pub fn publish_threads(&self, event: crate::contract::LiveThreadsEvent) {
+        // No subscriber is not an error: nobody is open to tell.
+        let _ = self.threads.send(event);
+    }
+
+    /// Landed thread lists from now on, for one stream to carry.
+    #[must_use]
+    pub fn subscribe_threads(&self) -> broadcast::Receiver<crate::contract::LiveThreadsEvent> {
+        self.threads.subscribe()
     }
 
     /// Settings changes from now on, for one stream to carry.
@@ -1946,6 +1965,10 @@ pub const EVENT_SETTINGS: &str = "settings";
 /// vibe-talk-all-view-older-load-stuck`.
 pub const EVENT_OLDER: &str = "older";
 
+/// The SSE event name for a landed thread list (`#2848 cache-miss-at-once`): a
+/// thread-list read begun behind a dated answer, carrying its summaries and way back.
+pub const EVENT_THREADS: &str = "threads";
+
 /// How many `older` events one slow subscriber may fall behind before it skips some: each is
 /// one walk's end, at most one per channel view at a time.
 const OLDER_CAPACITY: usize = 64;
@@ -2023,6 +2046,8 @@ pub fn events(
         settings_receiver: broadcast::Receiver<Vec<crate::client_settings::SyncedSetting>>,
         /// Ends of older-history walks, this channel's carried (`#2264`).
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
+        /// Landed thread lists, this channel's carried (`#2848`).
+        threads_receiver: broadcast::Receiver<crate::contract::LiveThreadsEvent>,
         /// Label changes, this channel's carried (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
         summaries_receiver: broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
@@ -2036,6 +2061,7 @@ pub fn events(
     let profiles = crate::render::profile_base_for(&app.config, &channel);
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
+    let threads_receiver = app.live.subscribe_threads();
     let labels_receiver = app.live.subscribe_labels();
     let start = State {
         replay: subscription.replay.into_iter().collect(),
@@ -2051,6 +2077,7 @@ pub fn events(
         replay_hues: None,
         settings_receiver,
         older_receiver,
+        threads_receiver,
         labels_receiver,
         summaries_receiver,
         // A reset stream ends at its reset frame: no attach standing after it.
@@ -2134,6 +2161,18 @@ pub fn events(
                             Err(broadcast::error::RecvError::Lagged(_))
                             | Err(broadcast::error::RecvError::Closed) => {
                                 state.older_receiver = state.app.live.subscribe_older();
+                            }
+                        }
+                    }
+                    threads = state.threads_receiver.recv() => {
+                        match threads {
+                            Ok(event) if event.channel_id == state.channel => {
+                                return Some((Ok(threads_event(&event)), state));
+                            }
+                            Ok(_) => {}
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.threads_receiver = state.app.live.subscribe_threads();
                             }
                         }
                     }
@@ -2526,6 +2565,15 @@ fn reset_event(missed: u64) -> axum::response::sse::Event {
 
 /// A live stream `older` event (`#2264 vibe-talk-all-view-older-load-stuck`): no `id`, as a
 /// settings event has none, so it never moves a subscriber's resume cursor.
+fn threads_event(event: &crate::contract::LiveThreadsEvent) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .event(EVENT_THREADS)
+        .json_data(event)
+        // Summaries serialize as every timeline page's do; if it ever could fail, the
+        // page's next list read answers from the copy the read filled.
+        .unwrap_or_else(|_| axum::response::sse::Event::default().event(EVENT_THREADS).data("{}"))
+}
+
 fn older_event(event: &crate::contract::LiveOlderEvent) -> axum::response::sse::Event {
     axum::response::sse::Event::default()
         .event(EVENT_OLDER)

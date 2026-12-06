@@ -5361,6 +5361,11 @@ const threadList = createThreadList({
   withPendingThreads: (summaries) => withPendingThreads(/** @type {any} */ (summaries)),
   cardView: (choice) => cardView(choice),
   threadReplies: (id, message) => threadReplies(id, message),
+  drawThreadsPage: (payload) => {
+    if (selection().view === "threads") {
+      applyTimelinePagePass({ ...payload, channel: knownChannel(selectedChannelId()) });
+    }
+  },
 });
 const {
   noteThreadListLanded, threadWords, threadName, threadChoices, openThreadChoice,
@@ -8588,6 +8593,7 @@ const liveStream = createLiveStream({
   reportUnrelayed: (messages, reason) => voiceCall().reportUnrelayed(/** @type {any} */ (messages), /** @type {any} */ (reason)),
   refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => timelineView.takeOlderEvent(event),
   onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
+  onThreadsEvent: (event) => threadList.takeThreadsEvent(event),
   onSummariesHealthEvent: (event) => summariesHealthRef?.(/** @type {any} */ (event)), hiddenNow: () => document.hidden,
   noteHiddenMessage: () => hiddenStream.noteMessage(),
   relayToAgent: (message, selfPosted, replayed, arrival) => voiceCall().relayToAgent(message, selfPosted, replayed, arrival),

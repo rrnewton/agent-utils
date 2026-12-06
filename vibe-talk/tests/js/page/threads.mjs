@@ -484,6 +484,45 @@ test("`#281 view-keys`: the thread list pages back on the server's cursor where 
   assert.equal(writes(), writesBefore, "the thread list wrote something");
 });
 
+test("`#2848 cache-miss-at-once`: a list being read says so, then folds the landed threads from their event with no further request", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  await signIn(page);
+  const summaries = [agedSummary(page, 2, 10), agedSummary(page, 1, 5)];
+  page.timeline = async (path) => {
+    const url = new URL(path, "http://fixture.test");
+    if (url.searchParams.get("view") !== "threads") {
+      return json(200, timelineAnswer({ view: "flat", messages: [message({ id: "300", content: "main channel announcement" })], has_threads: true }));
+    }
+    // The copy holds no list yet: dated, cursorless, saying older threads are being read.
+    return json(200, timelineAnswer({
+      view: "threads", threads: [], has_threads: true, has_more: true, next_before: null,
+      notice: "Older threads are being read.",
+      refresh_failed: "This server holds nothing of this view yet; it is being read.",
+      as_of: new Date(page.clock() - 3600000).toISOString(),
+    }));
+  };
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+  await pickThread(page, "threads");
+  assert.deepStrictEqual(cardIds(page), [], "the being-read list drew cards it does not hold");
+  assert.equal(page.el("timeline-notice").textContent, "Older threads are being read.");
+  const reads = () => page.timelineCalls.filter((call) => /view=threads/.test(call));
+  const before = reads().length;
+  assert.ok(before >= 1, "the list was not read");
+  // The behind read lands and publishes its summaries as one event: the list folds
+  // them in, cursor and all, with no further page request.
+  const stream = page.stream();
+  await deliver(page, stream,
+    `event: threads\ndata: ${JSON.stringify({
+      channel_id: CHANNEL.id, threads: summaries.map((summary) => ({ binding: null, ...summary })), next_before: "back-cursor",
+      has_more: true, observed_ms: page.clock(),
+    })}\n\n`);
+  assert.deepStrictEqual(cardIds(page), summaries.map((summary) => summary.id),
+    "the landed threads did not fold into the list");
+  assert.equal(reads().length, before, "folding the event spent a page request");
+  assert.equal(page.el("side-more-threads").hidden, false, "the way back from the event is not offered");
+});
+
 test("`#281 view-keys`: Older threads says when its read fails, keeps the cards it had, and tries again", async () => {
   const page = newPage();
   page.threadingSupported = true;

@@ -38,6 +38,8 @@ export interface LiveStreamDependencies {
   onOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void;
   /** `#2279`: a message's labels changed from a message menu (a `LiveLabelsEvent`). */
   onLabelsEvent?(event: unknown): void;
+  /** `#2848`: a thread-list read begun behind a dated answer landed (a `LiveThreadsEvent`). */
+  onThreadsEvent?(event: unknown): void;
   /** `#2722`: the summariser-health standing changed (a `LiveSummariesHealthEvent`). */
   onSummariesHealthEvent?(event: { overall?: unknown; headline?: unknown }): void;
   hiddenNow(): boolean;
@@ -240,6 +242,18 @@ function onStreamFrame(frame: LiveFrame): void {
       return;
     }
     if (deps.contractIs("LiveLabelsEvent", event)) deps.onLabelsEvent?.(event);
+    return;
+  }
+  // `#2848 cache-miss-at-once`. A thread-list read begun behind a dated answer landed:
+  // its summaries and way back, folded into the list with no further request.
+  if (frame.event === "threads") {
+    let event = null;
+    try {
+      event = JSON.parse(frame.data || "null");
+    } catch (_error) {
+      return;
+    }
+    if (deps.contractIs("LiveThreadsEvent", event)) deps.onThreadsEvent?.(event);
     return;
   }
   // `#2722 vibe-talk-summaries-health-live-push`. The summariser-health standing changed:

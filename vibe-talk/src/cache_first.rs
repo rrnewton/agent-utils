@@ -455,12 +455,16 @@ pub fn eligible(request: &TimelineRequest) -> bool {
 
 /// Whether what the cache holds answers `request`: anything of its view, except that "Older
 /// threads…" (`reason=threads`) asks for the thread list's way back, which only an upstream list
-/// gives.
+/// gives — unless the answer is the dated, cursorless "older threads are being read" page
+/// (`being_read`, `#2848 cache-miss-at-once`): the one behind read it starts publishes the
+/// older threads and their way back by live event, so the page folds them with no further
+/// request and the missing cursor is what the event supplies.
 #[must_use]
-pub fn answers(request: &TimelineRequest, next_before: Option<&str>) -> bool {
+pub fn answers(request: &TimelineRequest, next_before: Option<&str>, being_read: bool) -> bool {
     !(request.view == TimelineView::Threads
         && ReadReason::current() == ReadReason::Threads
-        && next_before.is_none())
+        && next_before.is_none()
+        && !being_read)
 }
 
 /// Where a request's read was answered from, for its access line (`served_from`).

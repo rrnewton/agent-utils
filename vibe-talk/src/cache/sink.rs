@@ -1378,6 +1378,20 @@ pub struct StaleTimeline {
     pub incomplete: Option<CopyIncomplete>,
 }
 
+/// What a read the copy cannot answer yet is answered with ([`Sink::miss_timeline`]):
+/// the facts a dated empty page needs. `#2848 cache-miss-at-once`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MissTimeline {
+    /// Whether the file holds any thread of the channel.
+    pub has_threads: bool,
+    /// When the scope's newest end was last listed, local time; `None` when no read of
+    /// it has landed.
+    pub checked_ms: Option<i64>,
+    /// Threads view only: the list is proven empty (no thread records, Main listed), so
+    /// the answer says there is nothing older rather than more coming.
+    pub threads_empty_proven: bool,
+}
+
 /// How much of one thread the file holds ([`Sink::held_replies`]). `#708 vt-live-push`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeldThread {
@@ -3081,6 +3095,97 @@ impl Sink {
             notice,
             incomplete,
         })
+    }
+
+    /// Whether `ask`'s scope may be answered with a dated empty page ([`MissTimeline`]):
+    /// the identity and access gates [`Self::stale_timeline`] keeps all pass — serving on,
+    /// the channel routed, its account checked (again after the read), the scope readable
+    /// and not blocked — and the scope holds nothing a stale answer may hand back. A gate
+    /// failure is `None`: the read keeps today's path, where upstream's answer (or its
+    /// refusal) decides, so a doubt about identity or access is never masked as an empty
+    /// page. `#2848 cache-miss-at-once`.
+    pub async fn miss_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<MissTimeline> {
+        if !self.serve_enabled() {
+            return None;
+        }
+        let Ask::Timeline {
+            view,
+            limit: asked,
+            ..
+        } = ask
+        else {
+            return None;
+        };
+        let asked = *asked;
+        let route_of = |sink: &Self| {
+            let routes = sink.state.routes();
+            routes
+                .fills
+                .get(channel)
+                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .map(|route| (route.key.clone(), route.shape, route.recent_via_flat))
+        };
+        let (key, shape, recent_via_flat) = route_of(self)?;
+        let cache = self.cache()?;
+        let chan = ChanKey::new(key.clone(), channel.as_str());
+        let miss = if *view == TimelineView::Threads {
+            let chan = chan.clone();
+            tokio::task::spawn_blocking(move || {
+                let list = cache.thread_list(&chan, asked).served()?;
+                // A miss only where the stale list itself would be empty: every record
+                // it could list is one whose root is a partial text.
+                if list.threads.iter().any(|(_, root)| !root.content_partial) {
+                    return None;
+                }
+                let (total, _) = cache.thread_totals(&chan).served()?;
+                Some(MissTimeline {
+                    has_threads: total > 0,
+                    checked_ms: list.main_checked_ms,
+                    threads_empty_proven: total == 0 && list.main_checked_ms.is_some(),
+                })
+            })
+            .await
+            .ok()
+            .flatten()?
+        } else {
+            // The same query a stale answer would read: Flat synthesises from Main on
+            // both shapes that synthesise, and every other view reads its own scope.
+            let query = match shadow::query(ask, shape, recent_via_flat) {
+                Some(shadow::Query::Newest { scope, .. }) => shadow::Query::Newest {
+                    scope,
+                    limit: asked.saturating_add(1),
+                },
+                None if *view == TimelineView::Flat => shadow::Query::Newest {
+                    scope: Scope::Main,
+                    limit: asked.saturating_add(1),
+                },
+                _ => return None,
+            };
+            tokio::task::spawn_blocking(move || {
+                let Read::Served(view) = cache.shadow_view(&chan, &query) else {
+                    return None;
+                };
+                // A miss only where a stale answer would hand back nothing: no rows, or
+                // every row a text no read has proven whole. Rows held whole that a stale
+                // answer refuses for a shape reason (a narrowed channel) keep today's path.
+                if view.rows.iter().any(|row| !row.content_partial) {
+                    return None;
+                }
+                Some(MissTimeline {
+                    has_threads: view.has_threads,
+                    checked_ms: view
+                        .head_checked_ms
+                        .or(view.head.map(|head| head.head_listed_ms)),
+                    threads_empty_proven: false,
+                })
+            })
+            .await
+            .ok()
+            .flatten()?
+        };
+        route_of(self)
+            .is_some_and(|(again, ..)| again == key)
+            .then_some(miss)
     }
 
     /// What the file holds of one thread, for its layout (`#2385

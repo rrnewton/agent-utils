@@ -2746,7 +2746,21 @@ struct StoodIn {
     /// listing and the latest upstream read of the view that answered. Not for a live-fed
     /// channel's thread list between upstream reads of it ([`live_fed_answer`]).
     dated: bool,
+    /// The copy held nothing to hand back (`#2848 cache-miss-at-once`): the page is dated
+    /// empty, its `next_after` is the origin (or the request's own cursor, for a forward
+    /// read), and `miss_has_more` says whether more may exist past it.
+    miss: bool,
+    /// For a miss: whether older history may exist (newest and unproven-empty thread
+    /// lists), as against a thread list proven empty.
+    miss_has_more: bool,
 }
+
+/// What a miss answer says in `refresh_failed` (`#2848 cache-miss-at-once`).
+const CACHE_MISS: &str = "This server holds nothing of this view yet; it is being read.";
+
+/// What a thread-list answer with no way back yet carries as its notice (`#2848
+/// cache-miss-at-once`): said in the list's quiet notice line, never a toast.
+const THREADS_BEING_READ: &str = "Older threads are being read.";
 
 /// What a page answered from the cache first says in `refresh_failed`: nothing failed, but as for
 /// a failure the page lets it answer for nothing it lacks and reads again soon, by when the read
@@ -2804,6 +2818,8 @@ async fn live_fed_answer(
         held,
         why: None,
         dated: false,
+        miss: false,
+        miss_has_more: false,
     })
 }
 
@@ -2990,10 +3006,18 @@ async fn read_or_stand_in(
     // new thread while Slack was limiting `conversations.replies`. Such an answer is dated by the
     // oldest observation it holds, so the page says how old it is rather than wait.
     if crate::cache_first::eligible(request) {
-        if let Some(held) = held_for(state, channel, request)
-            .await
-            .filter(|held| crate::cache_first::answers(request, held.next_before.as_deref()))
-        {
+        // "Older threads…" with a held list but no way back yet: the dated,
+        // cursorless being-read answer (`#2848 cache-miss-at-once`), whose one behind
+        // read publishes the older threads and their way back by live event.
+        let being_read = request.view == crate::threads::TimelineView::Threads
+            && crate::read_reason::ReadReason::current()
+                == crate::read_reason::ReadReason::Threads;
+        if let Some(mut held) = held_for(state, channel, request).await.filter(|held| {
+            crate::cache_first::answers(request, held.next_before.as_deref(), being_read)
+        }) {
+            if being_read && held.next_before.is_none() && held.notice.is_none() {
+                held.notice = Some(THREADS_BEING_READ.to_owned());
+            }
             match state.landed.take(&key, request.after.as_deref()) {
                 Some(crate::cache_first::LandedAnswer::Page(landed)) => {
                     return Ok(Answered::Landed(landed));
@@ -3008,6 +3032,8 @@ async fn read_or_stand_in(
                     held,
                     why: Some(CACHE_FIRST),
                     dated: true,
+                    miss: false,
+                    miss_has_more: false,
                 }));
             }
             match state.message_cache.claim_refresh(key.clone()) {
@@ -3047,7 +3073,83 @@ async fn read_or_stand_in(
                 held,
                 why: Some(CACHE_FIRST),
                 dated: true,
+                miss: false,
+                miss_has_more: false,
             }));
+        }
+        // `#2848 cache-miss-at-once`: the copy holds nothing to hand back, but its
+        // identity and access gates pass. Answer dated and empty at once, with the one
+        // behind read started (or its retry armed) exactly as a cache-first answer
+        // starts it; what it brings is published by live event and kept for the next
+        // read. Counts keeps its fail-fast error below: an empty page would lie about
+        // unread counts, and nobody waits on a counts read.
+        if crate::read_reason::ReadReason::current() != crate::read_reason::ReadReason::Counts
+        {
+            let ask = Ask::Timeline {
+                view: request.view,
+                thread: request.thread_id.clone(),
+                limit: usize::from(request.limit.max(1)),
+            };
+            if let Some(miss) = state.message_cache.miss_timeline(channel, &ask).await {
+                match state.landed.take(&key, request.after.as_deref()) {
+                    Some(crate::cache_first::LandedAnswer::Page(landed)) => {
+                        return Ok(Answered::Landed(landed));
+                    }
+                    Some(crate::cache_first::LandedAnswer::Refused(error)) => {
+                        return Err(error);
+                    }
+                    None => {}
+                }
+                let view_key = RefreshKey::view(
+                    channel.clone(),
+                    request.view,
+                    request.thread_id.as_deref(),
+                );
+                match state.message_cache.claim_refresh(key.clone()) {
+                    Some(claim) if state.refresh_schedule.try_schedule(&view_key) => {
+                        spawn_behind_cache_first(
+                            state,
+                            channel,
+                            request,
+                            read,
+                            claim,
+                            key,
+                            Vec::new(),
+                        );
+                    }
+                    _ => {
+                        // The schedule is not due, or a read of the view is already
+                        // running: the retry waits for the due instant as a condition
+                        // and reads then, so landing never depends on the next poll.
+                        drop(read);
+                        spawn_behind_refresh_retry(
+                            state.clone(),
+                            channel.clone(),
+                            request.clone(),
+                            key,
+                            Vec::new(),
+                            1,
+                        );
+                    }
+                }
+                crate::cache_first::note(crate::cache_first::Source::CacheFirst);
+                let list = request.view == crate::threads::TimelineView::Threads;
+                return Ok(Answered::StandIn(StoodIn {
+                    held: crate::cache::sink::StaleTimeline {
+                        messages: Vec::new(),
+                        has_threads: miss.has_threads,
+                        checked_ms: miss.checked_ms,
+                        threads: Vec::new(),
+                        next_before: None,
+                        notice: list.then(|| THREADS_BEING_READ.to_owned()),
+                        reaches_start: false,
+                    },
+                    why: Some(CACHE_MISS),
+                    dated: true,
+                    miss: true,
+                    miss_has_more: !miss.threads_empty_proven,
+                }));
+            }
         }
     }
     let deadline = tokio::time::Instant::now() + stand_in_wait(state, channel, request);
@@ -3068,6 +3170,8 @@ async fn read_or_stand_in(
                     held,
                     why: Some("The chat service is still answering an earlier read."),
                     dated: true,
+                    miss: false,
+                    miss_has_more: false,
                 }));
             }
             if fails_fast() {
@@ -3114,6 +3218,8 @@ async fn read_or_stand_in(
                     held,
                     why: Some(why),
                     dated: true,
+                    miss: false,
+                    miss_has_more: false,
                 }));
             }
             if fails_fast() {
@@ -3145,6 +3251,8 @@ async fn read_or_stand_in(
                         held,
                         why: Some(why),
                         dated: true,
+                        miss: false,
+                        miss_has_more: false,
                     }))
                 }
                 None => Err(error),
@@ -3190,6 +3298,50 @@ fn behind_read_wanted(
         .cache()
         .map_or_else(crate::store::now_ms, |cache| cache.now_ms());
     now_ms.saturating_sub(checked_ms) > i64::try_from(LISTED_FRESH.as_millis()).unwrap_or(i64::MAX)
+}
+
+/// Publish what a behind read found that its answer did not hold: its messages by live
+/// event, as the poller's read of them would put them there (`#1227 poll-storm-stale-thread`:
+/// the page no longer reads again in seconds to collect them), and for a thread list its
+/// summaries and way back as one `threads` event, so the list folds them in with no further
+/// request (`#2848 cache-miss-at-once`). A message already out is not published again (the
+/// hub remembers what it published); a summary's root goes out as a message first, so Main
+/// gains the row the card stands on.
+fn publish_behind_page(
+    state: &AppState,
+    channel: &ChannelId,
+    request: &crate::threads::TimelineRequest,
+    page: &crate::threads::TimelinePage,
+    served: &[Message],
+    observed_ms: i64,
+) {
+    for message in &page.messages {
+        if served.iter().any(|was| was.id == message.id) {
+            continue;
+        }
+        match &message.thread {
+            Some(thread) if !thread.is_root => {
+                state.live.publish_reply(channel, message.clone());
+            }
+            _ => state.live.publish(channel, message.clone()),
+        }
+    }
+    if request.view == crate::threads::TimelineView::Threads {
+        for summary in &page.threads {
+            if let Some(root) = &summary.root {
+                if !served.iter().any(|was| was.id == root.id) {
+                    state.live.publish(channel, root.clone());
+                }
+            }
+        }
+        state.live.publish_threads(crate::contract::LiveThreadsEvent {
+            channel_id: channel.clone(),
+            threads: page.threads.clone(),
+            next_before: page.next_before.clone(),
+            has_more: page.has_more,
+            observed_ms,
+        });
+    }
 }
 
 /// Read `read` upstream behind a page answered from the cache first, under `claim`, and keep its
@@ -3246,23 +3398,7 @@ fn spawn_behind_cache_first(
                 Ok((page, position)) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
                     note_upstream_read(&state.message_cache, &channel, &request, &page, noted_ms);
-                    // `#1227 poll-storm-stale-thread`: what the refresh found that the
-                    // answer did not hold goes to the page by live event, as the poller's
-                    // read of it would put it there — the page no longer reads again in
-                    // seconds to collect it (`#617 cold-load-first-paint`'s guarantee, kept
-                    // on the push path). A message already out is not published again
-                    // (the hub remembers what it published).
-                    for message in &page.messages {
-                        if served.iter().any(|was| was.id == message.id) {
-                            continue;
-                        }
-                        match &message.thread {
-                            Some(thread) if !thread.is_root => {
-                                state.live.publish_reply(&channel, message.clone());
-                            }
-                            _ => state.live.publish(&channel, message.clone()),
-                        }
-                    }
+                    publish_behind_page(&state, &channel, &request, &page, &served, noted_ms);
                     let owed = page.owed_threads.clone();
                     let retry_served = page.messages.clone();
                     let retry_key = key.clone();
@@ -3459,17 +3595,7 @@ fn spawn_behind_refresh_retry(
                 Ok(page) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
                     note_upstream_read(&state.message_cache, &channel, &request, &page, began_ms);
-                    for message in &page.messages {
-                        if served.iter().any(|was| was.id == message.id) {
-                            continue;
-                        }
-                        match &message.thread {
-                            Some(thread) if !thread.is_root => {
-                                state.live.publish_reply(&channel, message.clone());
-                            }
-                            _ => state.live.publish(&channel, message.clone()),
-                        }
-                    }
+                    publish_behind_page(&state, &channel, &request, &page, &served, began_ms);
                     let owed = page.owed_threads.clone();
                     let retry_served = page.messages.clone();
                     let retry_key = key.clone();
@@ -3654,7 +3780,13 @@ async fn stood_in(
     stood: StoodIn,
 ) -> Result<(ChannelInfo, crate::threads::TimelinePage), OpError> {
     use crate::timeline_forward as forward;
-    let StoodIn { held, why, dated } = stood;
+    let StoodIn {
+        held,
+        why,
+        dated,
+        miss,
+        miss_has_more,
+    } = stood;
     let incomplete = incompleteness(state, &channel.id, request, &held).await;
     // `#622 cache-first-reads`: the copy is as new as the latest upstream read of the view that
     // answered, when that is later than the cache's latest listing of the view's newest end (a
@@ -3673,7 +3805,11 @@ async fn stood_in(
     // page back is read upstream, from the newest, as a page with no cursor reads it.
     let list = request.view == crate::threads::TimelineView::Threads;
     // `#650 cache-first-older-reads`: nor a page the file holds from the view's start.
-    let next_before = if list {
+    // A miss has no rows to encode a cursor from, and no way back to give: older
+    // history is unknown, not absent (`#2848 cache-miss-at-once`).
+    let next_before = if miss {
+        None
+    } else if list {
         held.next_before
     } else if held.reaches_start {
         None
@@ -3701,7 +3837,9 @@ async fn stood_in(
     };
     let as_of = match &incomplete {
         Some(incomplete) => Some(incomplete.as_of_ms),
-        None => checked_ms.or(oldest_seen),
+        None => checked_ms
+            .or(oldest_seen)
+            .or_else(|| miss.then(crate::store::now_ms)),
     };
     let mut page = crate::threads::TimelinePage {
         messages: held.messages,
@@ -3709,7 +3847,11 @@ async fn stood_in(
         has_threads: held.has_threads,
         observed_ms: held.checked_ms.or(oldest_seen),
         settled_below_ms: None,
-        has_more: next_before.is_some(),
+        has_more: if miss {
+            miss_has_more
+        } else {
+            next_before.is_some()
+        },
         next_before,
         notice: held.notice,
         // A failure says how old the copy is. An answer beside a live feed is as new as the feed.
@@ -3742,12 +3884,24 @@ async fn stood_in(
             );
         }
     }
-    page.next_after = Some(forward::encode(
-        &channel.id,
-        request.view,
-        thread,
-        &forward::Forward::Generic(forward::position_of(&page, request.view)),
-    )?);
+    if miss && request.after.is_some() {
+        // A forward miss claims no progress: an empty delta at the request's own cursor,
+        // so the next forward read asks from where this one did.
+        page.delta = Some(crate::threads::TimelineDelta {
+            more: false,
+            complete: false,
+            deleted: Vec::new(),
+            removed_threads: Vec::new(),
+        });
+        page.next_after = request.after.clone();
+    } else {
+        page.next_after = Some(forward::encode(
+            &channel.id,
+            request.view,
+            thread,
+            &forward::Forward::Generic(forward::position_of(&page, request.view)),
+        )?);
+    }
     let noise = crate::noise::filter_for(state, &channel.id).await;
     stamp(state, &mut page.messages);
     noise.mark(&mut page.messages);

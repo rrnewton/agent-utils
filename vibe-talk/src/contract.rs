@@ -1846,6 +1846,30 @@ pub struct LiveOlderEvent {
     pub ok: bool,
 }
 
+/// The data of a live stream `threads` event: an upstream thread-list read begun behind a
+/// dated answer landed, and these are its summaries. `#2848 cache-miss-at-once`: a list
+/// read the copy could not answer (or could answer only without a way back) is answered
+/// at once saying older threads are being read, and this event carries what the behind
+/// read brought — summaries and the way back — so the page folds them into its list with
+/// no further request. Carried with no `id`, as a settings or older event has none, so it
+/// never moves a resume cursor; a page that missed it learns the same list from its next
+/// list read, which the copy then answers.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveThreadsEvent {
+    /// Channel whose thread list was read.
+    pub channel_id: ChannelId,
+    /// The summaries the read brought, oldest activity first.
+    pub threads: Vec<crate::threads::ThreadSummary>,
+    /// The list's way back to older threads, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_before: Option<String>,
+    /// Whether older threads exist past `next_before`.
+    pub has_more: bool,
+    /// When the read that brought these began, local milliseconds: what the summaries
+    /// are as of.
+    pub observed_ms: i64,
+}
+
 /// One message's labels changed from a message menu (`#2279 vibe-talk-post-facto-labels`), on
 /// this or another device. Carried on the live streams as SSE event `labels`, with no `id` (as a
 /// settings or older event has none), so it never moves a resume cursor. The state is whole,
@@ -2590,6 +2614,7 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<DeleteComposerDraftRequest>(),
         // `#2264 vibe-talk-all-view-older-load-stuck`. Appended, for the same reason.
         generator.subschema_for::<LiveOlderEvent>(),
+        generator.subschema_for::<LiveThreadsEvent>(),
         // `#2279 vibe-talk-post-facto-labels`. Appended, for the same reason.
         generator.subschema_for::<LiveLabelsEvent>(),
         generator.subschema_for::<MessageLabelRequest>(),

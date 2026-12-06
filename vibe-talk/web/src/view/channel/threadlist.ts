@@ -118,6 +118,8 @@ export interface ThreadListDependencies {
   /** One page of the channel's pinned threads from the server's copy (`#2919
    * thread-picker-pinned-paging`). Optional: without it the Pinned filter is not offered. */
   readPinnedThreads?(channel: string, before: string | null, limit: number): Promise<PinnedThreadsPayload>;
+  /** `#2848`: draw a landed thread list on the one-column list, when it is on screen. Optional for doubles. */
+  drawThreadsPage?(payload: unknown): void;
 }
 
 /** The thread list's commands and questions. */
@@ -140,6 +142,8 @@ export interface ThreadList {
   closeThread(): unknown;
   olderThreadsToRead(): boolean;
   loadOlderThreads(): Promise<void>;
+  /** `#2848`: fold a landed thread list from its live event, with no further request. */
+  takeThreadsEvent(event: unknown): void;
   olderThreadsFailure(): string;
   threadCards(summaries: readonly unknown[]): HTMLElement[];
   addThreadDecoration(meta: HTMLElement, message: Message, row: HTMLElement, everyThread?: boolean): void;
@@ -1304,6 +1308,41 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     deps.renderSideColumn();
   }
 
+  /**
+   * A thread list landed behind a dated answer (`#2848 cache-miss-at-once`): fold its
+   * summaries and way back exactly as the list read that brought them would have, and
+   * redraw the list surfaces — no further request. The summaries' roots arrived as
+   * message events just before it.
+   */
+  function takeThreadsEvent(event: unknown): void {
+    const landed = event as {
+      channel_id?: unknown; threads?: unknown; next_before?: unknown;
+      has_more?: unknown; observed_ms?: unknown;
+    } | null;
+    if (!landed || String(landed.channel_id) !== String(deps.selectedChannelId())) return;
+    if (!Array.isArray(landed.threads)) return;
+    const payload = {
+      messages: [],
+      threads: landed.threads,
+      thread: null,
+      has_threads: true,
+      has_more: landed.has_more === true,
+      next_before: typeof landed.next_before === "string" ? landed.next_before : null,
+      observed_ms: typeof landed.observed_ms === "number" ? landed.observed_ms : null,
+      dismissed: [...((deps.currentCanon() as { dismissed?: Set<string> }).dismissed ?? [])],
+    };
+    deps.foldTimelinePage(payload, false, "threads", null);
+    noteNewestThreadPage(String(landed.channel_id), payload);
+    noteThreadListLanded(String(landed.channel_id));
+    deps.saveChannelScope();
+    renderThreadSelect();
+    renderThreadHeading();
+    deps.renderSideColumn();
+    if (deps.renderChannelRows) deps.renderChannelRows();
+    deps.syncUnreadReplies();
+    deps.drawThreadsPage?.(payload);
+  }
+
   function olderThreadsFailure(): string {
     if (threadPages.channel !== String(deps.selectedChannelId()) || !threadPages.failed) return "";
     return `Could not load older threads: ${threadPages.error.replace(/[.\s]+$/, "")}.`;
@@ -1471,7 +1510,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     noteThreadListLanded, threadWords, threadName, threadChoices, openThreadChoice,
     knownThreadChoice, openThreadName, olderThreadsOnServer, renderThreadSelect, refreshOpenPicker,
     renderThreadHeading, onThreadSelect, refreshThreadDirectory, openThread, closeThread,
-    olderThreadsToRead, loadOlderThreads, olderThreadsFailure, threadCards, addThreadDecoration, gatherCount,
+    olderThreadsToRead, loadOlderThreads, takeThreadsEvent, olderThreadsFailure, threadCards, addThreadDecoration, gatherCount,
     threadPagesLoading: () => threadPages.loading && threadPages.channel === String(deps.selectedChannelId()),
     noteNewestThreadPage,
     forgetDirectoryRead: (channel: string) => { threadDirectoryReadAt.delete(channel); },
