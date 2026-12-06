@@ -4409,32 +4409,55 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         discarded_queued_input: &mut Vec<String>,
     ) -> Result<()> {
         let deadline = std::time::Instant::now() + wait_timeout;
-        let idle = |this: &Self| -> bool {
-            this.pending_prompts(agent_name)
-                .is_ok_and(|pending| pending.is_empty())
-                && this
-                    .client
-                    .pane_info(pane)
-                    .is_ok_and(|info| matches!(info.status.as_str(), "idle" | "done"))
+        // Idle is the verified status `agentctl status` reports (#2838
+        // agentctl-model-failure-idle), never the raw Herdr report: a Muse
+        // pane whose turn ended on a model failure reads idle from its
+        // pinned-process screen proof while Herdr still says working, and
+        // restart must agree with status or it waits forever. The detail
+        // names the blocker a refusal reports.
+        let idle = |this: &Self| -> (bool, String) {
+            match this.pending_prompts(agent_name) {
+                Ok(pending) if !pending.is_empty() => {
+                    return (false, format!("{} prompt(s) queued", pending.len()));
+                }
+                Ok(_) => {}
+                Err(error) => return (false, format!("queue unreadable: {error}")),
+            }
+            match this.pane_info(agent_name) {
+                Ok(info) => {
+                    let detail = match &info.reported_status {
+                        Some(reported) if reported != &info.status => {
+                            format!("{} (Herdr reports {reported})", info.status)
+                        }
+                        _ => info.status.clone(),
+                    };
+                    (matches!(info.status.as_str(), "idle" | "done"), detail)
+                }
+                Err(error) => (false, format!("pane unreadable: {error}")),
+            }
         };
-        if !idle(self) && !when_idle {
+        let (is_idle, detail) = idle(self);
+        if !is_idle && !when_idle {
             return Err(fail(format!(
-                "'{agent_name}' is not idle with an empty queue; rerun with --when-idle to wait"
+                "'{agent_name}' is not idle with an empty queue (status {detail}); rerun with --when-idle to wait"
             )));
         }
-        while !idle(self) {
+        let mut detail = detail;
+        while !idle(self).0 {
             if std::time::Instant::now() >= deadline {
+                detail = idle(self).1;
                 return Err(fail(format!(
-                    "'{agent_name}' did not become idle within {wait_timeout:?}; nothing was exited"
+                    "'{agent_name}' did not become idle within {wait_timeout:?} (last status {detail}); nothing was exited"
                 )));
             }
             std::thread::sleep(Duration::from_millis(250));
         }
         // Idle twice, seconds apart: Herdr status flaps.
         std::thread::sleep(Duration::from_secs(3));
-        if !idle(self) {
+        let (stayed, detail) = idle(self);
+        if !stayed {
             return Err(fail(format!(
-                "'{agent_name}' did not stay idle; nothing was exited"
+                "'{agent_name}' did not stay idle (status {detail}); nothing was exited"
             )));
         }
         // Right before the exit: the harness's own queued UI inputs are

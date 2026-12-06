@@ -1917,6 +1917,48 @@ def test_restart_carries_settings_the_profile_gained_after_launch(
     result = manager.restart("worker")
     assert result["action"] == "restarted", result
     assert result["profile_refresh"] == ["argv"], result
+
+
+def test_restart_when_idle_exits_a_model_failure_pane_herdr_calls_working(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838 agentctl-model-failure-idle: the verified status decides
+    # restart idle, so a model-failure pane Herdr reports working exits.
+    manager, fake, old = prepare_revive(tmp_path, monkeypatch, harness="muse")
+    assert old.pane_id is not None
+    process = old.harness_anchor if old.adapter == "herdr" else old.custom_process_identity
+    assert process is not None
+    alive = {"value": True}
+    monkeypatch.setattr(
+        fake, "process_liveness",
+        lambda expected: "alive" if alive["value"] and expected == process else "dead",
+        raising=False)
+    fake.custom_running = True
+    session = old.native_session.value if old.native_session else "muse-native"
+    fake.infos[old.pane_id] = replace(
+        fake.infos[old.pane_id], agent="muse", status="working",
+        session_agent="muse", session_value=session)
+    rule = "─" * 80
+    screen = (
+        "  End every turn with one verdict line.\n\n  context compaction cancelled\n\n"
+        "◆ model failed: model `model-a` does not exist or you lack access [request_id=req-1]\n\n"
+        f"{rule}\n❯\n{rule}\nmain · ↓ to select\n"
+        "└ ◆ Watch build END  watching   39h 14m 00s\n"
+        "  model-a-preview · max · ctx 84% · /home/user/work · YOLO\n"
+    )
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: screen)
+    original_send_text = fake.send_text
+
+    def send_text(pane_id: str, text: str, **kwargs: object) -> None:
+        original_send_text(pane_id, text, **kwargs)
+        if text == "/exit":
+            alive["value"] = False
+            fake.custom_running = False
+            fake.custom_at_idle_shell = True
+
+    monkeypatch.setattr(fake, "send_text", send_text)
+    result = manager.restart("worker", when_idle=True, wait_timeout=5)
+    assert result["action"] == "restarted", result
     new = manager.get("worker")
     assert any(pair == ("--settings", "/private/lane-settings.json")
                for pair in zip(new.arguments, new.arguments[1:], strict=False))

@@ -1680,28 +1680,39 @@ def restart(manager: ManagedAgents, name: str, *, when_idle: bool = False,
         except Exception:
             alive = False
 
-    def idle() -> bool:
+    def idle() -> tuple[bool, str]:
+        # Idle is the verified status `agentctl status` reports (#2838
+        # agentctl-model-failure-idle), never the raw Herdr report: a Muse
+        # pane whose turn ended on a model failure reads idle from its
+        # pinned-process screen proof while Herdr still says working. The
+        # detail names the blocker a refusal reports.
         pending_dir = Path(manager._queue(name)) / "pending"
         queued = pending_dir.is_dir() and any(pending_dir.iterdir())
         if queued:
-            return False
+            return False, "prompt(s) queued"
         try:
-            return manager.client.pane_info(cast(str, record.pane_id)).status in ("idle", "done")
-        except Exception:
-            return False
+            info = manager._checked(record)
+        except Exception as error:
+            return False, f"pane unreadable: {error}"
+        detail = info.status
+        if info.reported_status and info.reported_status != info.status:
+            detail = f"{info.status} (Herdr reports {info.reported_status})"
+        return info.status in ("idle", "done"), detail
 
     discarded_queued_input: list[str] = []
     if alive:
         deadline = time.monotonic() + wait_timeout
-        if not idle() and not when_idle:
-            raise AgentDeliveryError(f"{name!r} is not idle with an empty queue; rerun with --when-idle to wait")
-        while not idle():
+        is_idle, detail = idle()
+        if not is_idle and not when_idle:
+            raise AgentDeliveryError(f"{name!r} is not idle with an empty queue (status {detail}); rerun with --when-idle to wait")
+        while not idle()[0]:
             if time.monotonic() >= deadline:
-                raise AgentDeliveryError(f"{name!r} did not become idle; nothing was restarted")
+                raise AgentDeliveryError(f"{name!r} did not become idle (last status {idle()[1]}); nothing was restarted")
             time.sleep(0.25)
         time.sleep(3)
-        if not idle():
-            raise AgentDeliveryError(f"{name!r} did not stay idle; nothing was restarted")
+        stayed, detail = idle()
+        if not stayed:
+            raise AgentDeliveryError(f"{name!r} did not stay idle (status {detail}); nothing was restarted")
         # Right before the exit: the harness's own queued UI inputs are
         # not in agentctl's queue and no resume replays them (#2045).
         from agentctl.queued_input import check_queued_ui_input

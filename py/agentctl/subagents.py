@@ -2401,20 +2401,21 @@ class _WorkspaceClient:
                     # chat-status-disagreement): an empty editor reads idle.
                     # The plugin-hooks trust dialog is a pane waiting on a
                     # person, named as itself (#1893); nothing answers it.
+                    # The verified screen proof decides idle and staged (#2838
+                    # agentctl-model-failure-idle): callers verify the pinned
+                    # process around the read, so a headerless idle frame is
+                    # idle evidence whatever Herdr reports; a screen with no
+                    # composer frame stays working, fail-closed.
                     status=(
                         "waiting: hooks trust"
                         if muse_hooks_trust_prompt(screen)
                         else "idle"
                         if (
                             muse_idle_composer(screen)
-                            or (
-                                reported_status in ("idle", "done")
-                                and muse_verified_process_idle_composer(screen)
-                            )
+                            or muse_verified_process_idle_composer(screen)
                         )
                         else "staged"
-                        if (reported_status in ("idle", "done")
-                            and muse_verified_process_composer(screen)
+                        if (muse_verified_process_composer(screen)
                             and not muse_verified_process_turn_running(screen))
                         else "working"
                     ),

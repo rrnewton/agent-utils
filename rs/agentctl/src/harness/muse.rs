@@ -799,6 +799,32 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_model_failure_is_a_turn_error_until_the_next_prompt() {
+        // #2838 agentctl-model-failure-idle: the recorded journal shape of a
+        // turn whose model does not exist (synthetic fixture): a model
+        // request, the task stream failure, then the run terminal `failed`.
+        const JOURNAL: &str = include_str!("../../testdata/muse-journal-model-failed.jsonl");
+        let ended = read_text(JOURNAL, 7);
+        let error = ended
+            .turn_error
+            .expect("the failed run terminal ends the turn on an error");
+        assert_eq!(error.at, 1_797_000_001.552);
+        assert_eq!(error.kind.as_deref(), Some("failed"));
+        assert!(
+            error
+                .detail
+                .starts_with("model `model-a` does not exist or you lack access"),
+            "{}",
+            error.detail
+        );
+        assert_eq!(ended.request_since, None);
+        // The next accepted prompt puts the failure behind the agent.
+        let recovered = read_text(JOURNAL, 12);
+        assert_eq!(recovered.turn_error, None);
+        assert_eq!(recovered.prompt_at, Some(1_797_000_010.2));
+    }
+
+    #[test]
     fn a_journal_proves_a_prompt_taken_only_by_its_text_after_the_claim() {
         // #1882 agentctl-false-failed-deliveries: Muse records a taken prompt
         // as `runtime.user_intent.accepted` the moment it accepts it, including

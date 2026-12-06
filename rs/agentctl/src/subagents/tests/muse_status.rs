@@ -61,6 +61,35 @@ fn verified_muse_yolo_composer_reports_idle_and_staged() {
     assert_eq!(manager.status("worker").unwrap()["agent_status"], "idle");
 }
 
+// #2838 agentctl-model-failure-idle: a turn that ended on a model failure
+// leaves an idle prompt under a headerless frame while Herdr still reports
+// working; the verified screen proof reads idle and flags the disagreement.
+#[test]
+fn a_model_failure_turn_end_reports_idle_with_the_disagreement_flagged() {
+    let fixture = Fixture::new();
+    let manager = start_muse(&fixture);
+    let rule = "─".repeat(80);
+    let screen = format!(
+        "  End every turn with one verdict line.\n\n  context compaction cancelled\n\n\
+         ◆ model failed: model `model-a` does not exist or you lack access [request_id=req-1]\n\n\
+         {rule}\n❯\n{rule}\nmain · ↓ to select\n\
+         └ ◆ Watch build END  watching   39h 14m 00s\n  \
+         model-a-preview · max · ctx 84% · /home/user/work · YOLO\n"
+    );
+    show(&fixture, "working", &screen);
+    let status = manager.status("worker").unwrap();
+    assert_eq!(status["agent_status"], "idle", "{status}");
+    assert_eq!(status["herdr_agent_status"], "working", "{status}");
+    assert_eq!(status["status_disagreement"], true, "{status}");
+    // The same screen mid-turn still reads working.
+    let running = screen.replace(
+        "◆ model failed:",
+        "◇ Calling tools (9m 39s · esc to interrupt)\n◆ model failed:",
+    );
+    show(&fixture, "idle", &running);
+    assert_eq!(manager.status("worker").unwrap()["agent_status"], "working");
+}
+
 // Ported from py/tests/test_herdr_subagents.py
 // test_owned_muse_delivers_at_every_footer_mode_and_through_a_collapsed_paste.
 //

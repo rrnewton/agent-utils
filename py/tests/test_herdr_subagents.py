@@ -2034,6 +2034,35 @@ def test_verified_muse_yolo_composer_reports_idle_and_staged(
     assert manager.status("worker")["agent_status"] == "idle"
 
 
+def test_model_failure_turn_end_reports_idle_with_disagreement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2838 agentctl-model-failure-idle: Herdr still reports working after
+    # the turn ended on the model failure; the verified screen proof reads
+    # idle and flags the disagreement.
+    manager, fake = setup(tmp_path, monkeypatch)
+    manager.start("worker", cwd=str(tmp_path), harness="muse")
+    fake.infos["w1:p1"] = replace(fake.infos["w1:p1"], status="working")
+    rule = "─" * 80
+    screen = (
+        "  End every turn with one verdict line.\n\n  context compaction cancelled\n\n"
+        "◆ model failed: model `model-a` does not exist or you lack access [request_id=req-1]\n\n"
+        f"{rule}\n❯\n{rule}\nmain · ↓ to select\n"
+        "└ ◆ Watch build END  watching   39h 14m 00s\n"
+        "  model-a-preview · max · ctx 84% · /home/user/work · YOLO\n"
+    )
+    monkeypatch.setattr(fake, "read", lambda *_args, **_kwargs: screen)
+    status = manager.status("worker")
+    assert status["agent_status"] == "idle"
+    assert status["herdr_agent_status"] == "working"
+    assert status["status_disagreement"] is True
+    screen = screen.replace(
+        "◆ model failed:",
+        "◇ Calling tools (9m 39s · esc to interrupt)\n◆ model failed:",
+    )
+    assert manager.status("worker")["agent_status"] == "working"
+
+
 def _owned_muse_editor(
     fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch, *, mode: str,
     header: bool = True, collapse_over: int | None = None,

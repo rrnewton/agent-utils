@@ -813,16 +813,21 @@ pub(crate) fn muse_screen_has_composer(screen: &str) -> bool {
 /// The status a pinned Muse pane reports: idle, staged or working, in that order.
 ///
 /// A frame whose transcript ends in Muse's progress line is working, never idle or staged.
-/// `reported_status` is Herdr's own report for the pane. A paused Muse **goal**
+/// The screen proof decides: callers verify the pinned Muse process around the read, so an
+/// idle composer (empty editor, no progress row, exactly one footer) is idle evidence on its
+/// own, whatever Herdr reports. Herdr's report (`reported_status`) is recorded beside the
+/// derived status so a disagreement stays visible, but it no longer gates the proof: a
+/// headerless frame in a long session (the versioned header scrolled away) read `working`
+/// for hours after a turn ended on a model failure while Herdr's detector stayed at
+/// `working` (#2838 agentctl-model-failure-idle). A screen with no composer frame still
+/// falls through to `working`, fail-closed. A paused Muse **goal**
 /// (`Goal (paused …)` on the footer) is a Muse planning state, not a hold: Muse accepts
 /// and acts on typed input while its goal is paused, and the bridge delivered to such a
 /// pane all day in the incident, so a paused goal with an empty editor is `idle` and takes
 /// input like any idle pane (#734 chat-status-disagreement). Only an explicit
 /// `agentctl pause` (a record state, not this screen status), a staged draft, or a running
-/// turn holds input. A headerless (verified-process) frame counts only while Herdr itself
-/// reports the pane idle or done; a frame with the versioned header is idle on its own
-/// evidence.
-pub(crate) fn muse_verified_pane_status(reported_status: &str, screen: &str) -> &'static str {
+/// turn holds input.
+pub(crate) fn muse_verified_pane_status(_reported_status: &str, screen: &str) -> &'static str {
     // The plugin-hooks trust dialog is a pane waiting on a person, named as
     // itself whatever the terminal host reports (#1893
     // agentctl-launch-failed-but-live); launches and the watchers answer
@@ -830,12 +835,9 @@ pub(crate) fn muse_verified_pane_status(reported_status: &str, screen: &str) -> 
     if crate::client::muse_hooks_trust_prompt(screen) {
         return "waiting: hooks trust";
     }
-    let reported_idle = matches!(reported_status, "idle" | "done");
-    if muse_idle_composer(screen) || (reported_idle && muse_verified_process_idle_composer(screen))
-    {
+    if muse_idle_composer(screen) || muse_verified_process_idle_composer(screen) {
         "idle"
-    } else if reported_idle
-        && muse_verified_process_composer(screen)
+    } else if muse_verified_process_composer(screen)
         && !muse_verified_process_turn_running(screen)
     {
         "staged"
@@ -1978,16 +1980,49 @@ mod tests {
             assert_eq!(muse_verified_pane_status(reported, &headed_paused), "idle");
         }
         for reported in ["working", "unknown", "blocked"] {
-            // Headerless evidence counts only while Herdr agrees the pane is idle.
-            assert_eq!(muse_verified_pane_status(reported, &idle), "working");
-            assert_eq!(muse_verified_pane_status(reported, &staged), "working");
-            assert_eq!(muse_verified_pane_status(reported, &paused), "working");
-            // The versioned header is evidence on its own, but never pauses.
+            // The verified screen proof decides (#2838): a headerless idle frame
+            // is idle evidence on its own, because callers verify the pinned
+            // process around the read. The headed frame agrees.
+            assert_eq!(muse_verified_pane_status(reported, &idle), "idle");
+            assert_eq!(muse_verified_pane_status(reported, &staged), "staged");
+            assert_eq!(muse_verified_pane_status(reported, &paused), "idle");
             assert_eq!(muse_verified_pane_status(reported, &headed), "idle");
             assert_eq!(muse_verified_pane_status(reported, &headed_paused), "idle");
         }
         let echo = format!("Goal (paused)\n{idle}");
         assert_eq!(muse_verified_pane_status("done", &echo), "idle");
+    }
+
+    #[test]
+    fn a_model_failure_turn_end_reads_idle_whatever_herdr_reports() {
+        // #2838 agentctl-model-failure-idle: the turn ended on the model
+        // failure row, the editor is empty, a monitor watches in the panel,
+        // and the five-field footer names the model. No versioned header
+        // (a long session scrolled it away), Herdr still says working.
+        let rule = "─".repeat(80);
+        let screen = format!(
+            "  End every turn with one verdict line.\n\n  context compaction cancelled\n\n\
+             ◆ model failed: model `model-a` does not exist or you lack access [request_id=req-1]\n\n\
+             {rule}\n❯\n{rule}\nmain · ↓ to select\n\
+             └ ◆ Watch build END  watching   39h 14m 00s\n  \
+             model-a-preview · max · ctx 84% · /home/user/work · YOLO\n"
+        );
+        assert_eq!(muse_verified_pane_status("working", &screen), "idle");
+        assert_eq!(muse_verified_pane_status("unknown", &screen), "idle");
+        // A progress row above the editor is a running turn, Herdr or not.
+        let running = screen.replace(
+            "◆ model failed:",
+            "◇ Calling tools (9m 39s · esc to interrupt)\n◆ model failed:",
+        );
+        assert_eq!(muse_verified_pane_status("idle", &running), "working");
+        // A draft in the editor is staged, not idle and not working.
+        let staged = screen.replace("❯\n", "❯ half a draft\n");
+        assert_eq!(muse_verified_pane_status("working", &staged), "staged");
+        // No composer frame at all stays working, fail-closed.
+        assert_eq!(
+            muse_verified_pane_status("idle", "◆ model failed: model `model-a` does not exist\n"),
+            "working"
+        );
     }
 
     #[test]

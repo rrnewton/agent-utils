@@ -41,6 +41,14 @@ fn recoverable(harness: &str, reports_session: bool) -> (Fixture, AgentRecord) {
         .unwrap();
     let record = fixture.manager().load("worker").unwrap();
     kill_owned(&fixture, &record);
+    if harness == "muse" {
+        // A live Muse pane shows its composer frame; restart's verified
+        // idle proof reads it (#2838), so present an idle frame by default.
+        let rule = "─".repeat(40);
+        *fixture.client.screen.lock().unwrap() = Some(format!(
+            "old transcript\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+        ));
+    }
     (fixture, record)
 }
 
@@ -88,8 +96,10 @@ fn restart_refuses_to_drop_queued_ui_input_and_discard_records_it() {
     fixture.client.started.store(true, Ordering::Relaxed);
     fixture.client.custom_alive.store(true, Ordering::Relaxed);
     fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
-    *fixture.client.screen.lock().unwrap() =
-        Some("◆ Queued input\n└ stale recovery request, do not act on it\n\n❯\n".to_owned());
+    let rule = "─".repeat(40);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "◆ Queued input\n└ stale recovery request, do not act on it\n\n{rule}\n❯\n{rule}\nmodel-a-preview · xhigh · /work · YOLO\n"
+    ));
     let error = fixture
         .manager()
         .restart("worker", false, Duration::from_secs(30), TIMEOUT)
@@ -133,6 +143,80 @@ fn restart_refuses_to_drop_queued_ui_input_and_discard_records_it() {
         result["discarded_queued_input"],
         json!(["stale recovery request, do not act on it"]),
         "{result}"
+    );
+}
+
+#[test]
+fn restart_when_idle_exits_a_model_failure_pane_herdr_still_calls_working() {
+    // #2838 agentctl-model-failure-idle: the turn ended on the model
+    // failure row, the editor is idle, a monitor watches in the panel, and
+    // Herdr's raw report stays working. Restart's idle test is the
+    // verified status, so --when-idle fires at once instead of timing out.
+    let (fixture, mut old) = recoverable("muse", false);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    *fixture.client.status.lock().unwrap() = Some("working".to_owned());
+    let rule = "─".repeat(80);
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "  End every turn with one verdict line.\n\n  context compaction cancelled\n\n\
+         ◆ model failed: model `model-a` does not exist or you lack access [request_id=req-1]\n\n\
+         {rule}\n❯\n{rule}\nmain · ↓ to select\n\
+         └ ◆ Watch build END  watching   39h 14m 00s\n  \
+         model-a-preview · max · ctx 84% · /home/user/work · YOLO\n"
+    ));
+    let result = fixture
+        .manager()
+        .restart("worker", true, Duration::from_secs(5), TIMEOUT)
+        .unwrap();
+    assert_eq!(result["action"], "restarted", "{result}");
+    assert!(
+        fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "the harness was exited"
+    );
+    // A running turn on the same screen shape still refuses, naming it.
+    let (fixture, mut old) = recoverable("muse", false);
+    old.session_agent = Some("muse".to_owned());
+    old.session_value = Some("sess-1".to_owned());
+    fixture.manager().save(&old).unwrap();
+    let pane = old.pane_id.clone().unwrap();
+    fixture.client.dead_panes.lock().unwrap().remove(&pane);
+    fixture.client.started.store(true, Ordering::Relaxed);
+    fixture.client.custom_alive.store(true, Ordering::Relaxed);
+    fixture.client.exit_to_shell.store(true, Ordering::Relaxed);
+    *fixture.client.status.lock().unwrap() = Some("idle".to_owned());
+    *fixture.client.screen.lock().unwrap() = Some(format!(
+        "◇ Calling tools (9m 39s · esc to interrupt)\n{rule}\n❯\n{rule}\nmodel-a-preview · max · /home/user/work · YOLO\n"
+    ));
+    let error = fixture
+        .manager()
+        .restart("worker", true, Duration::from_secs(1), TIMEOUT)
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("did not become idle")
+            && error.to_string().contains("working"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("/exit")),
+        "a refused restart must not exit the harness"
     );
 }
 

@@ -9717,6 +9717,34 @@ mod tests {
     }
 
     #[test]
+    fn a_withdrawn_model_failure_raises_the_model_error_once_status_reads_idle() {
+        // #2838 agentctl-model-failure-idle: the recorded journal shape of a
+        // withdrawn-model failure. With status idle (the verified screen
+        // proof), the watcher raises it; the next accepted prompt clears it.
+        const JOURNAL: &str = include_str!("../testdata/muse-journal-model-failed.jsonl");
+        let adapter = crate::harness::adapter("muse").expect("muse adapter");
+        let activity = |lines: usize| {
+            let all: Vec<&[u8]> = JOURNAL.lines().map(str::as_bytes).collect();
+            let mut activity = Activity::default();
+            adapter.read_transcript(&all[..lines], &mut activity);
+            activity
+        };
+        let mut row = observation("lane", "idle", Some("\u{276f} \n"));
+        row.harness = Some("muse".to_owned());
+        row.transcript = Some(activity(7));
+        let found = turn_error_finding(&row, 1_797_000_100.0)
+            .expect("the withdrawn-model failure is raised");
+        assert_eq!(found.kind, EpisodeKind::ApiError);
+        assert!(
+            found.detail.contains("model `model-a` does not exist"),
+            "{}",
+            found.detail
+        );
+        row.transcript = Some(activity(12));
+        assert!(turn_error_finding(&row, 1_797_000_100.0).is_none());
+    }
+
+    #[test]
     fn an_api_error_episode_is_reported_once_after_the_idle_threshold() {
         // #2523 end to end through a watch pass: no verdict, no retry banner, only the
         // transcript's record that the turn failed.
