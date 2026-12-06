@@ -257,9 +257,14 @@ async fn answers_while_held_as(d: &Deployment, uri: &str, token: &str) -> (Statu
 fn assert_answered_at_once(body: &Value) {
     match body.get("refresh_failed") {
         None => {}
-        Some(why) => assert_eq!(
-            why.as_str(),
-            Some("Answered from this server's copy while the chat service is read."),
+        // The cache-first words, or the copy's own shortfall named (`#2845
+        // discord-all-cache-answer`): both are answered from state at once. A deadline
+        // stand-in ("did not answer in time", "still answering", "limiting") is neither.
+        Some(why) => assert!(
+            why.as_str().is_some_and(|why| {
+                why == "Answered from this server's copy while the chat service is read."
+                    || why.starts_with("This server's copy may be missing")
+            }),
             "answered only after a provider deadline, not from state at once: {body}"
         ),
     }

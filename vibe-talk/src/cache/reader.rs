@@ -1353,6 +1353,38 @@ pub(crate) fn thread_totals(
     )
 }
 
+/// Thread records [`thread_list`] cannot list, in ONE aggregate read: those whose root row the
+/// file does not hold as a root, and rooted ones counted at no replies. A thread list put
+/// together from the file says so when either is nonzero for a provider whose own list would
+/// carry them (`#2845 discord-all-cache-answer`).
+pub(crate) fn thread_unlisted(
+    connection: &Connection,
+    chan: &ChanKey,
+) -> rusqlite::Result<(u64, u64)> {
+    let Some(chan_id) = chan_id(connection, chan)? else {
+        return Ok((0, 0));
+    };
+    connection.query_row(
+        "SELECT \
+           COALESCE(SUM(CASE WHEN NOT EXISTS (SELECT 1 FROM message m \
+             WHERE m.chan = t.chan AND m.message_id = t.root_id AND m.is_root = 1) \
+             THEN 1 ELSE 0 END), 0), \
+           COALESCE(SUM(CASE WHEN EXISTS (SELECT 1 FROM message m \
+             WHERE m.chan = t.chan AND m.message_id = t.root_id AND m.is_root = 1) \
+             AND COALESCE(t.reply_count, 1) = 0 THEN 1 ELSE 0 END), 0) \
+         FROM thread t WHERE t.chan = ?1",
+        params![chan_id],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)
+                    .map(|n| u64::try_from(n).unwrap_or(0))?,
+                row.get::<_, i64>(1)
+                    .map(|n| u64::try_from(n).unwrap_or(0))?,
+            ))
+        },
+    )
+}
+
 /// Every provider the file holds an account record for, with how many channels and messages it
 /// holds for it: the providers a route snapshot that does not name them must not sweep away
 /// (`#1070 cache-account-mismatch-guard`). Detached channels of an erase in progress answer to

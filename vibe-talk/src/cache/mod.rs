@@ -3030,6 +3030,15 @@ impl MessageCache {
         })
     }
 
+    /// Thread records [`Self::thread_list`] cannot list: rootless, and rooted at no replies
+    /// ([`reader::thread_unlisted`]). `#2845 discord-all-cache-answer`.
+    #[must_use]
+    pub fn thread_unlisted(&self, chan: &ChanKey) -> Read<(u64, u64)> {
+        self.read_scope(chan, &Scope::Main.key(), |connection| {
+            reader::thread_unlisted(connection, chan)
+        })
+    }
+
     /// Whether `thread`'s scope is blocked. `#614 timeline-read-failures`.
     #[must_use]
     pub fn thread_blocked(&self, chan: &ChanKey, thread: &str) -> bool {

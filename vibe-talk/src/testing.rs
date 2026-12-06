@@ -716,6 +716,10 @@ impl TimelineChat {
                 .reply_to
                 .as_ref()
                 .is_some_and(|parent| parent.as_str() == thread)
+            || message
+                .thread
+                .as_ref()
+                .is_some_and(|held| held.id == thread)
     }
 }
 
@@ -771,7 +775,84 @@ impl crate::chat::ChatClient for TimelineChat {
             return Err(error);
         }
         if request.view == TimelineView::Threads {
-            return Ok(TimelinePage::default());
+            // The thread list as a native provider lists it (`#2845
+            // discord-all-cache-answer`): every thread root the channel holds, summarised
+            // from its held replies, oldest activity first, paged by the boundary the
+            // previous page named. A test channel holds fewer than a hundred messages.
+            let all = self.inner.fetch_page(channel, 100, None, None).await?;
+            let mut summaries: Vec<crate::threads::ThreadSummary> = Vec::new();
+            for root in all.iter().filter(|m| {
+                m.thread.as_ref().is_some_and(|thread| thread.is_root)
+            }) {
+                let thread = root.thread.as_ref().expect("a root carries its record");
+                let replies: Vec<&crate::model::Message> = all
+                    .iter()
+                    .filter(|m| {
+                        m.thread
+                            .as_ref()
+                            .is_some_and(|held| held.id == thread.id && !held.is_root)
+                    })
+                    .collect();
+                let activity = replies
+                    .iter()
+                    .map(|m| m.timestamp.as_str())
+                    .max()
+                    .unwrap_or(root.timestamp.as_str())
+                    .to_owned();
+                summaries.push(crate::threads::ThreadSummary {
+                    class: None,
+                    id: thread.id.clone(),
+                    root: Some(root.clone()),
+                    title: crate::threads::root_title(root),
+                    reply_count: thread
+                        .reply_count
+                        .or_else(|| u64::try_from(replies.len()).ok()),
+                    reply_count_exact: thread.reply_count_exact,
+                    updated_at: activity,
+                    display_name: None,
+                    summary: None,
+                    hue: None,
+                    unread_count: None,
+                    unread_exact: false,
+                    last_reply_at: None,
+                    last_reply_author: None,
+                    last_reply_author_id: None,
+                    last_reply_excerpt: None,
+                    participants: Vec::new(),
+                    participants_more: 0,
+                    pinned: None,
+                    root_done: None,
+                    replies_done: None,
+                });
+            }
+            summaries.sort_by(|a, b| {
+                a.updated_at
+                    .cmp(&b.updated_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            let limit = usize::from(request.limit.clamp(1, 99));
+            let end = match &request.before {
+                Some(cursor) => summaries
+                    .iter()
+                    .position(|summary| &summary.id == cursor)
+                    .unwrap_or(summaries.len()),
+                None => summaries.len(),
+            };
+            let start = end.saturating_sub(limit);
+            let page: Vec<crate::threads::ThreadSummary> =
+                summaries[start..end].to_vec();
+            let next_before = (start > 0)
+                .then(|| page.first().map(|summary| summary.id.clone()))
+                .flatten();
+            Self::held(&self.hold).await;
+            return Ok(TimelinePage {
+                has_threads: !summaries.is_empty(),
+                has_more: next_before.is_some(),
+                next_before,
+                threads: page,
+                as_of: lock(&self.as_of).clone(),
+                ..TimelinePage::default()
+            });
         }
         let limit = usize::from(request.limit.clamp(1, 99));
         let thread = request.thread_id.as_deref();

@@ -1105,9 +1105,200 @@ pub enum ServeOutcome {
     NotServed(Option<Shadowed>),
 }
 
-/// The most replies of one thread a stale answer of Slack's All carries: the newest, as Slack's
-/// own All read brings a bounded number. `#611 timeline-read-failures`.
+/// The most replies of one thread a stale answer of All carries: the newest, as an upstream
+/// All read brings a bounded number. `#611 timeline-read-failures`, `#2845
+/// discord-all-cache-answer` (Discord's All is put together the same way).
 const STALE_FLAT_REPLIES: usize = 20;
+
+/// Why a stale answer may be missing messages, and the instant it is complete up to: what the
+/// caller dates the page by and says in its `refresh_failed` (`#2845
+/// discord-all-cache-answer`). Only a real shortfall makes one: a thread the file holds short
+/// of its root's count, replies held with no listing behind them, a thread rooted outside the
+/// page's window with replies inside it, a gap in Main's coverage, or thread records the list
+/// cannot list. The reply cap alone never does: it is the page's normal bound, said by the
+/// notice ([`bounded_all_notice`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyIncomplete {
+    /// Why, in words for the reader.
+    pub why: String,
+    /// The instant the answer is complete up to, local time; `None` leaves the caller to date
+    /// it by the scope's checked instant.
+    pub as_of_ms: Option<i64>,
+}
+
+/// The bounded-All notice: the wording an upstream All read uses when it brings a bounded
+/// number of a thread's replies, for `long` threads the cap cut. The cap is the page's normal
+/// bound, so this notice never marks the answer incomplete (`#2845 discord-all-cache-answer`).
+fn bounded_all_notice(long: usize) -> Option<String> {
+    if long == 0 {
+        return None;
+    }
+    let threads = if long == 1 {
+        "1 thread here has".to_owned()
+    } else {
+        format!("{long} threads here have")
+    };
+    Some(format!(
+        "Some threads' replies are not in All: {threads} more than {STALE_FLAT_REPLIES} \
+         replies, and All brings the newest {STALE_FLAT_REPLIES} of each; open a thread to \
+         read all of it."
+    ))
+}
+
+/// What putting All together from Main's rows and hled replies found ([`synthesise_flat`]).
+struct FlatSynthesis {
+    /// Threads the reply cap cut: the bounded notice's count, never an incompleteness.
+    long: usize,
+    /// Why the synthesis may be missing replies, when it may.
+    incomplete: Option<CopyIncomplete>,
+}
+
+/// Put All together in `rows` (Main's rows of the page or step, oldest first): the newest held
+/// replies of each thread rooted on them, capped at [`STALE_FLAT_REPLIES`], sorted and deduped
+/// in. `below` is the step's boundary `(at_ms, id)` for a step back, so only replies below it
+/// join; `None` for a newest page. `gap` says Main's own coverage does not prove the stretch
+/// whole. `None` when a thread in doubt refuses the whole answer, as Slack's synthesis has
+/// always refused it. `#2845 discord-all-cache-answer`: Discord's All joins Slack's here; its
+/// proof is piecewise (Main's claims, each thread's listing or shortfall), never a Flat listing
+/// (Discord's Flat page proves nothing, `observe::listed`).
+fn synthesise_flat(
+    cache: &MessageCache,
+    chan: &ChanKey,
+    rows: &mut Vec<super::CachedMessage>,
+    below: Option<(i64, &str)>,
+    gap: bool,
+) -> Option<FlatSynthesis> {
+    let roots: Vec<(String, i64)> = rows
+        .iter()
+        .filter_map(|row| {
+            row.message.thread.as_ref().and_then(|thread| {
+                thread.is_root.then(|| (thread.id.clone(), row.created_ms))
+            })
+        })
+        .collect();
+    let bottom_ms = rows.first().map(|row| row.created_ms);
+    let mut long = 0usize;
+    let mut short_threads = 0usize;
+    let mut short_counted = 0u64;
+    let mut short_held = 0u64;
+    let mut unproven_threads = 0usize;
+    let mut oldest_short_root: Option<i64> = None;
+    for (thread, root_ms) in &roots {
+        let mut replies = match cache.newest(
+            chan,
+            &Scope::Thread(thread.clone()),
+            STALE_FLAT_REPLIES.saturating_add(1),
+        ) {
+            Read::Served(replies) => replies,
+            // A thread in doubt is in doubt for All too.
+            Read::Blocked => return None,
+            _ => Vec::new(),
+        };
+        if let Some((at_ms, below_id)) = below {
+            replies.retain(|row| {
+                row.created_ms < at_ms
+                    || (row.created_ms == at_ms && row.message.id.0 != below_id)
+            });
+        }
+        if replies.len() > STALE_FLAT_REPLIES {
+            long += 1;
+            replies.drain(..replies.len() - STALE_FLAT_REPLIES);
+        }
+        match cache.thread_shortfall(chan, thread).served().flatten() {
+            Some((counted, held, short_root_ms)) => {
+                short_threads += 1;
+                short_counted = short_counted.saturating_add(counted);
+                short_held = short_held.saturating_add(held);
+                let at = short_root_ms.unwrap_or(*root_ms);
+                oldest_short_root = Some(oldest_short_root.map_or(at, |old| old.min(at)));
+            }
+            None if !replies.is_empty() => {
+                // Replies held with no count and no listing behind them are held, not proven:
+                // a record that counts them (or a shortfall's absence by a listing) is the
+                // proof, and neither stands here.
+                let record = cache.thread(chan, thread).served().flatten();
+                if record.is_none_or(|record| record.reply_count.is_none()) {
+                    unproven_threads += 1;
+                }
+            }
+            None => {}
+        }
+        rows.extend(replies);
+    }
+    // Threads rooted before this stretch whose replies fall inside it: an upstream All read
+    // brings them (it reads every thread, then pages by time); a Main-rooted synthesis does
+    // not, and says so.
+    let mut outside_roots = 0usize;
+    if let Some(bottom_ms) = bottom_ms {
+        if let Read::Served(list) = cache.thread_list(chan, 512) {
+            for (record, root) in &list.threads {
+                if root.created_ms >= bottom_ms
+                    || roots.iter().any(|(id, _)| id == &record.thread_id)
+                    || record.last_activity_ms < bottom_ms
+                {
+                    continue;
+                }
+                let in_stretch = match below {
+                    None => true,
+                    Some((at_ms, _)) => matches!(
+                        cache.newest(chan, &Scope::Thread(record.thread_id.clone()), 1),
+                        Read::Served(replies) if replies.iter().any(|row| {
+                            row.created_ms >= bottom_ms && row.created_ms < at_ms
+                        })
+                    ),
+                };
+                if in_stretch {
+                    outside_roots += 1;
+                    oldest_short_root =
+                        Some(oldest_short_root.map_or(root.created_ms, |old| {
+                            old.min(root.created_ms)
+                        }));
+                }
+            }
+        }
+    }
+    rows.sort_by_key(|row| (row.created_ms, row.message.id.clone()));
+    rows.dedup_by(|a, b| a.message.id == b.message.id);
+    let mut parts: Vec<String> = Vec::new();
+    if short_threads > 0 {
+        parts.push(format!(
+            "{} more replies than this server holds ({short_held} of {short_counted} read)",
+            if short_threads == 1 {
+                "1 thread here counts".to_owned()
+            } else {
+                format!("{short_threads} threads here count")
+            }
+        ));
+    }
+    if unproven_threads > 0 {
+        parts.push(format!(
+            "{} replies this server has not read in full",
+            if unproven_threads == 1 {
+                "1 thread here has".to_owned()
+            } else {
+                format!("{unproven_threads} threads here have")
+            }
+        ));
+    }
+    if outside_roots > 0 {
+        parts.push(format!(
+            "{} rooted before this page have replies in it that this server has not read",
+            if outside_roots == 1 {
+                "1 thread".to_owned()
+            } else {
+                format!("{outside_roots} threads")
+            }
+        ));
+    }
+    if gap {
+        parts.push("this server's copy has a gap in this stretch".to_owned());
+    }
+    let incomplete = (!parts.is_empty()).then(|| CopyIncomplete {
+        why: format!("This server's copy may be missing replies: {}.", parts.join("; ")),
+        as_of_ms: oldest_short_root,
+    });
+    Some(FlatSynthesis { long, incomplete })
+}
 
 /// Whether a thread's root, which its scope lacks, may go ahead of the `held` replies the scope
 /// answers a page of `asked` with ([`Sink::stale_timeline`]): only where it sits over no gap, alone
@@ -1146,6 +1337,10 @@ pub struct StaleTimeline {
     /// ([`super::below::reaches_start`]): a page that says so has no way back. Slack's All, by
     /// Main's claims. `#650 cache-first-older-reads`.
     pub reaches_start: bool,
+    /// Why this answer may be missing messages, when it may ([`CopyIncomplete`]): the caller
+    /// dates the page by it and says it, rather than the answer waiting upstream. `#2845
+    /// discord-all-cache-answer`.
+    pub incomplete: Option<CopyIncomplete>,
 }
 
 /// How much of one thread the file holds ([`Sink::held_replies`]). `#708 vt-live-push`.
@@ -1192,6 +1387,12 @@ pub struct HeldBelow {
     /// How many messages of the view's scope are at or above the page's oldest, counted to
     /// [`Sink::held_below`]'s `newer_cap`: how far below the newest end the step lies.
     pub newer: usize,
+    /// Why this step may be missing replies, when it may ([`CopyIncomplete`]): the caller
+    /// dates the page by it and says it. `#2845 discord-all-cache-answer`.
+    pub incomplete: Option<CopyIncomplete>,
+    /// The bounded-All notice when the reply cap cut a thread of this step
+    /// ([`bounded_all_notice`]); never an incompleteness.
+    pub notice: Option<String>,
 }
 
 /// One message and its neighbours answered from the file ([`Sink::held_around`]): a stretch the
@@ -2678,9 +2879,13 @@ impl Sink {
     ///
     /// Main and one thread on every shape but a channel narrowed to one thread, whose pages carry
     /// a thread record the cache does not keep; a bridge's All, which the cache keeps as a scope;
-    /// and Slack's All, put together as Slack's own read puts it together: Main, and the newest
-    /// replies the cache holds of each thread rooted on it. `#614 timeline-read-failures`: and
-    /// Slack's thread list, put together from the file's thread records ([`Self::stale_thread_list`]).
+    /// and Slack's and Discord's All, put together as an upstream All read puts it together:
+    /// Main, and the newest replies the cache holds of each thread rooted on it
+    /// ([`synthesise_flat`]). `#614 timeline-read-failures`: and Slack's and Discord's thread
+    /// lists, put together from the file's thread records ([`Self::stale_thread_list`]). A
+    /// synthesis that may be missing replies says so ([`CopyIncomplete`]) rather than waiting
+    /// upstream; the reply cap alone is said by the notice and is no incompleteness. `#2845
+    /// discord-all-cache-answer`.
     ///
     /// `#688 vt-timeline-latency`: a thread whose scope lacks its root (one nobody has read yet:
     /// the root is Main's, and only a read of the thread lists it in the thread's scope) is
@@ -2706,19 +2911,21 @@ impl Sink {
         };
         let (key, shape, recent_via_flat) = route_of(self)?;
         if *view == TimelineView::Threads {
-            if shape != Shape::Slack {
+            if !matches!(shape, Shape::Slack | Shape::DiscordNative) {
                 return None;
             }
             let Ask::Timeline { limit, .. } = ask else {
                 return None;
             };
-            let list = self.stale_thread_list(&key, channel, *limit).await?;
+            let list = self.stale_thread_list(&key, channel, *limit, shape).await?;
             return (route_of(self).is_some_and(|(again, ..)| again == key)).then_some(list);
         }
         if shape == Shape::SlackThread {
             return None;
         }
         let slack_flat = shape == Shape::Slack && *view == TimelineView::Flat;
+        let discord_flat = shape == Shape::DiscordNative && *view == TimelineView::Flat;
+        let flat_synthesis = slack_flat || discord_flat;
         let asked = *asked;
         // One more than the page: the row that says whether the file holds more below it (`#650
         // cache-first-older-reads`).
@@ -2727,7 +2934,7 @@ impl Sink {
                 scope,
                 limit: asked.saturating_add(1),
             },
-            None if slack_flat => shadow::Query::Newest {
+            None if flat_synthesis => shadow::Query::Newest {
                 scope: Scope::Main,
                 limit: asked.saturating_add(1),
             },
@@ -2769,38 +2976,60 @@ impl Sink {
             // Not with a row left out below (a text no read proved whole): it may be the oldest.
             let reaches_start = !view.rows.iter().any(|row| row.content_partial)
                 && super::below::reaches_start(&view.coverage, &view.rows, more_held, thread);
-            if slack_flat {
-                let roots: Vec<String> = view
-                    .rows
-                    .iter()
-                    .filter_map(|row| row.message.thread.as_ref())
-                    .filter(|thread| thread.is_root)
-                    .map(|thread| thread.id.clone())
-                    .collect();
-                for thread in roots {
-                    match cache.newest(&chan, &Scope::Thread(thread), STALE_FLAT_REPLIES) {
-                        Read::Served(replies) => view.rows.extend(replies),
-                        // A thread in doubt is in doubt for All too.
-                        Read::Blocked => return None,
-                        _ => {}
+            let mut synthesis = None;
+            if flat_synthesis {
+                // Main's stretch, by the serve rule's own gap test (`shadow::newest`): coverage
+                // contiguous from the window's bottom to the head's settled top, and the band
+                // above it vouched for by the latest listing. A gap here labels the synthesis
+                // incomplete; it never sends the read upstream (`#2845`).
+                let bottom = if view.rows.len() >= asked {
+                    view.rows[view.rows.len() - asked].created_ms
+                } else {
+                    0
+                };
+                let gap = match view.head {
+                    None => true,
+                    Some(head) => {
+                        let top = head.settled_top();
+                        let checked = view.head_checked_ms.unwrap_or(head.head_listed_ms);
+                        let lower = bottom.max(top);
+                        (bottom < top
+                            && super::coverage::covers(&view.coverage, bottom, top).is_none())
+                            || (lower <= head.head_ms
+                                && view
+                                    .head_checked_from_ms
+                                    .is_none_or(|from| from > lower))
+                            || view.rows.iter().any(|row| {
+                                row.created_ms > head.head_ms
+                                    || (row.created_ms >= top
+                                        && row.vouched_ms.is_none_or(|v| v < checked))
+                            })
                     }
+                };
+                synthesis = synthesise_flat(&cache, &chan, &mut view.rows, None, gap);
+                if synthesis.is_none() {
+                    return None;
                 }
-                view.rows
-                    .sort_by_key(|row| (row.created_ms, row.message.id.clone()));
-                view.rows.dedup_by(|a, b| a.message.id == b.message.id);
             }
             view.rows.retain(|row| !row.content_partial);
-            Some((view, reaches_start))
+            Some((view, reaches_start, synthesis))
         })
         .await
         .ok()
         .flatten()?;
-        let (view, reaches_start) = view;
+        let (view, reaches_start, synthesis) = view;
         // Checked again after the read, as a serve is: an account or a route that changed under it
         // must not let rows read as one account out as another's.
         if view.rows.is_empty() || route_of(self).is_none_or(|(again, ..)| again != key) {
             return None;
         }
+        let (notice, incomplete) = match synthesis {
+            Some(synthesis) => (
+                bounded_all_notice(synthesis.long),
+                synthesis.incomplete,
+            ),
+            None => (None, None),
+        };
         Some(StaleTimeline {
             reaches_start,
             checked_ms: view
@@ -2818,7 +3047,8 @@ impl Sink {
                 .collect(),
             threads: Vec::new(),
             next_before: None,
-            notice: None,
+            notice,
+            incomplete,
         })
     }
 
@@ -2927,27 +3157,51 @@ impl Sink {
             .then_some(read)
     }
 
-    /// Slack's thread list as the file holds it: the `limit` threads with the latest activity
-    /// whose roots it holds whole, oldest activity first, each summarised as Slack's own list
-    /// summarises it (its root, the root's first line as its title, its reply count, and its latest
-    /// activity). `None` when it holds no thread. `#614 timeline-read-failures`.
+    /// The thread list as the file holds it: the `limit` threads with the latest activity
+    /// whose roots it holds whole, oldest activity first, each summarised as the provider's own
+    /// list summarises it (its root, the root's first line as its title, its reply count, and
+    /// its latest activity). `None` when it holds no thread. `#614 timeline-read-failures`,
+    /// `#2845 discord-all-cache-answer` (Discord's list joins Slack's).
     ///
     /// Live ingestion keeps it current between reads of the list: every reply it delivers moves its
     /// thread's activity forward, and every read of Main or of the list sets the counts. A thread
-    /// whose root is older than anything the file holds is not listed, as one older than Slack's
-    /// own scan is not.
+    /// whose root is older than anything the file holds is not listed, as one older than the
+    /// provider's own scan is not. Records the list cannot carry — a root the file does not
+    /// hold, and on Discord a thread counted at no replies, which its inventory lists — make
+    /// the answer incomplete ([`CopyIncomplete`]), never an upstream wait.
     async fn stale_thread_list(
         &self,
         key: &str,
         channel: &ChannelId,
         limit: usize,
+        shape: Shape,
     ) -> Option<StaleTimeline> {
         let cache = self.cache()?;
         let chan = ChanKey::new(key.to_owned(), channel.as_str());
-        let list = tokio::task::spawn_blocking(move || cache.thread_list(&chan, limit).served())
-            .await
-            .ok()
-            .flatten()?;
+        let (list, unlisted) = tokio::task::spawn_blocking(move || {
+            let list = cache.thread_list(&chan, limit).served()?;
+            let unlisted = cache.thread_unlisted(&chan).served()?;
+            Some((list, unlisted))
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let (rootless, zero_reply) = unlisted;
+        // A root held only as a push brought it is left out below, and is unlisted too.
+        let partial_roots = u64::try_from(
+            list.threads
+                .iter()
+                .filter(|(_, root)| root.content_partial)
+                .count(),
+        )
+        .unwrap_or(u64::MAX);
+        let unlisted = rootless
+            + partial_roots
+            + if shape == Shape::DiscordNative {
+                zero_reply
+            } else {
+                0
+            };
         let mut threads: Vec<crate::threads::ThreadSummary> = list
             .threads
             .into_iter()
@@ -2991,6 +3245,17 @@ impl Sink {
             return None;
         }
         threads.reverse();
+        let incomplete = (unlisted > 0).then(|| CopyIncomplete {
+            why: format!(
+                "This server's copy may be missing threads: {} it cannot list yet.",
+                if unlisted == 1 {
+                    "1 thread".to_owned()
+                } else {
+                    format!("{unlisted} threads")
+                }
+            ),
+            as_of_ms: list.main_checked_ms,
+        });
         Some(StaleTimeline {
             messages: Vec::new(),
             has_threads: true,
@@ -2999,6 +3264,7 @@ impl Sink {
             next_before: None,
             notice: None,
             reaches_start: false,
+            incomplete,
         })
     }
 
@@ -3165,9 +3431,11 @@ impl Sink {
     /// blocked, no text a push brought that no read has proven whole), and one more: the claims it
     /// rests on were listed after the latest offer dropped for the channel, which may have been an
     /// edit or a deletion in the stretch. The same views as there: Main and one thread on every
-    /// shape but a channel narrowed to one thread, a bridge's All, and Slack's All, put together
-    /// as its stand-in is, from Main's step and the newest replies the file holds of each thread
-    /// rooted on it that are older than the page, proven by Main's claims alone (`whole` false).
+    /// shape but a channel narrowed to one thread, a bridge's All, and Slack's and Discord's
+    /// All, put together as its stand-in is, from Main's step and the newest replies the file
+    /// holds of each thread rooted on it that are older than the page, proven by Main's claims
+    /// alone (`whole` false), with any shortfall said ([`CopyIncomplete`]). `#2845
+    /// discord-all-cache-answer`.
     /// `newer_cap`: count the scope's messages at or above `at_ms` up to this many.
     pub async fn held_below(
         &self,
@@ -3196,7 +3464,9 @@ impl Sink {
             return None;
         }
         let slack_flat = shape == Shape::Slack && *view == TimelineView::Flat;
-        let scope = if slack_flat {
+        let discord_flat = shape == Shape::DiscordNative && *view == TimelineView::Flat;
+        let flat_synthesis = slack_flat || discord_flat;
+        let scope = if flat_synthesis {
             Scope::Main
         } else {
             shadow::query(ask, shape, recent_via_flat)?.scope()?.clone()
@@ -3260,38 +3530,41 @@ impl Sink {
                 Read::Served(rows) => rows.iter().filter(|row| row.created_ms >= at_ms).count(),
                 _ => newer_cap,
             };
-            if slack_flat {
-                let roots: Vec<String> = view
-                    .rows
-                    .iter()
-                    .filter_map(|row| row.message.thread.as_ref())
-                    .filter(|thread| thread.is_root)
-                    .map(|thread| thread.id.clone())
-                    .collect();
-                for thread in roots {
-                    match cache.newest(&chan, &Scope::Thread(thread), STALE_FLAT_REPLIES) {
-                        Read::Served(replies) => {
-                            view.rows.extend(replies.into_iter().filter(|row| {
-                                row.created_ms < at_ms
-                                    || (row.created_ms == at_ms && row.message.id.0 != below_id)
-                            }))
-                        }
-                        Read::Blocked => return None,
-                        _ => {}
-                    }
+            let mut synthesis = None;
+            if flat_synthesis {
+                synthesis = synthesise_flat(
+                    &cache,
+                    &chan,
+                    &mut view.rows,
+                    Some((at_ms, &below_id)),
+                    false,
+                );
+                if synthesis.is_none() {
+                    return None;
                 }
-                view.rows
-                    .sort_by_key(|row| (row.created_ms, row.message.id.clone()));
-                view.rows.dedup_by(|a, b| a.message.id == b.message.id);
             }
             view.rows.retain(|row| !row.content_partial);
+            // A shortfall in the stretch unproves the step: it answers as a covered suffix
+            // does, always saying there is more below, with the shortfall named.
+            let incomplete = synthesis
+                .as_ref()
+                .and_then(|synthesis| synthesis.incomplete.clone());
+            let (has_more, is_proven) = if incomplete.is_some() {
+                (true, false)
+            } else {
+                (has_more, is_proven)
+            };
             Some(HeldBelow {
                 has_threads: view.has_threads,
                 has_more,
-                whole: !slack_flat && is_proven,
+                whole: !flat_synthesis && is_proven,
                 proven: is_proven,
                 listed_ms,
                 newer,
+                incomplete,
+                notice: synthesis
+                    .as_ref()
+                    .and_then(|synthesis| bounded_all_notice(synthesis.long)),
                 messages: view
                     .rows
                     .into_iter()

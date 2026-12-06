@@ -2885,6 +2885,12 @@ async fn held_for(
     held.threads = threads;
     held.next_before = upstream.next_before;
     held.notice = upstream.notice;
+    // The upstream list is authoritative for what it listed: a shortfall the copy alone had
+    // is complete up to when that read began, and still said for anything newer it cannot
+    // list (`#2845 discord-all-cache-answer`).
+    if let Some(incomplete) = &mut held.incomplete {
+        incomplete.as_of_ms = Some(upstream.began_ms);
+    }
     Some(held)
 }
 
@@ -3152,8 +3158,11 @@ pub const LISTED_FRESH: std::time::Duration = std::time::Duration::from_secs(90)
 /// [`LISTED_FRESH`]: the live feed and that listing already brought what the read would, and each
 /// such read spent a call of the provider's rate limit per page poll. `#695 vt-behind-reads`: on the
 /// live Slack instance they were the largest single caller of a 120-a-minute budget the owner's other
-/// tools share. Always for the thread list, whose way back only an upstream list gives, and for a view
-/// no read has listed or none lately. The answer is marked as the cache's either way
+/// tools share. Always for the thread list, whose way back only an upstream list gives, for a view
+/// no read has listed or none lately, and for an answer the copy itself says may be missing
+/// replies ([`crate::cache::sink::CopyIncomplete`]): a fresh listing of Main does not bring a
+/// short thread's replies, so it must not suppress the read that would (`#2845
+/// discord-all-cache-answer`). The answer is marked as the cache's either way
 /// (`refresh_failed`), so the page answers for nothing it lacks.
 fn behind_read_wanted(
     state: &AppState,
@@ -3162,6 +3171,7 @@ fn behind_read_wanted(
     held: &crate::cache::sink::StaleTimeline,
 ) -> bool {
     if request.view == crate::threads::TimelineView::Threads
+        || held.incomplete.is_some()
         || !crate::recent::live_fed(state, channel)
     {
         return true;
@@ -3805,6 +3815,17 @@ async fn incompleteness(
             unreconciled.since_ms.or(held.checked_ms).or(oldest_created),
         );
     }
+    // What the copy itself found short putting All or the thread list together (`#2845
+    // discord-all-cache-answer`): dated no later than the short piece's own instant.
+    if let Some(incomplete) = &held.incomplete {
+        add(
+            incomplete.why.clone(),
+            incomplete
+                .as_of_ms
+                .or(held.checked_ms)
+                .or(oldest_created),
+        );
+    }
     found
 }
 
@@ -3879,8 +3900,13 @@ async fn older_from_cache(
         .cache()
         .map_or_else(crate::store::now_ms, |cache| cache.now_ms());
     // An unproven (partial) step reads behind however fresh its claims are: the walk
-    // is what fills the gap the suffix stopped at (`#2066 vibe-talk-page-freeze`).
-    if held.newer < reach && (!held.proven || now_ms - held.listed_ms > OLDER_REFRESH_AFTER_MS) {
+    // is what fills the gap the suffix stopped at (`#2066 vibe-talk-page-freeze`). A step
+    // the copy says may be missing replies reads behind for the same reason (`#2845`).
+    if held.newer < reach
+        && (!held.proven
+            || held.incomplete.is_some()
+            || now_ms - held.listed_ms > OLDER_REFRESH_AFTER_MS)
+    {
         spawn_behind_older(state, caller, &channel.id, request, below, &held.messages);
     }
     crate::cache_first::note(if held.proven {
@@ -3899,8 +3925,19 @@ async fn older_from_cache(
         observed_ms: Some(held.listed_ms),
         has_more: next_before.is_some(),
         next_before,
-        as_of: (!held.whole).then(|| crate::clock::iso_from_ms(held.listed_ms)),
-        refresh_failed: (!held.whole).then(|| CACHE_FIRST.to_owned()),
+        notice: held.notice.clone(),
+        as_of: (!held.whole).then(|| {
+            crate::clock::iso_from_ms(
+                held.incomplete
+                    .as_ref()
+                    .and_then(|incomplete| incomplete.as_of_ms)
+                    .unwrap_or(held.listed_ms),
+            )
+        }),
+        refresh_failed: match &held.incomplete {
+            Some(incomplete) => Some(incomplete.why.clone()),
+            None => (!held.whole).then(|| CACHE_FIRST.to_owned()),
+        },
         ..crate::threads::TimelinePage::default()
     };
     let noise = crate::noise::filter_for(state, &channel.id).await;
