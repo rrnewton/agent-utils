@@ -411,7 +411,10 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 check(frame["top"] is not None and frame["bottom"] is not None,
                       f"{label}: the quoted post left the list at frame {index}")
             baseline = float(frames[click_at - 1]["top"])  # type: ignore[arg-type]
-            open_end = keyboard_at if keyboard_at is not None else closed_at
+            # The opening capture ends where the keyboard phase (phone) or the Cancel
+            # press (desk) begins: the frame the box is judged in is the last one the
+            # box stands open in, never a frame after Cancel put it away.
+            open_end = keyboard_at if keyboard_at is not None else cancel_at
             # The counts (#2119): covered frames in the opening capture, the last line's
             # covered frames, and the opening's movement steps.
             covered = covered_in(frames, click_at, open_end)
@@ -470,10 +473,10 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 check(hits["send"] and hits["cancel"],
                       f"{label} {phase}: Send/Cancel not hittable where drawn: {hits}")
             if keyboard_at is not None:
-                kb_steps = steps_in(frames, keyboard_at, closed_at)
+                kb_steps = steps_in(frames, keyboard_at, cancel_at)
                 check(len(kb_steps) <= 1,
                       f"{label}: the keyboard opening moved the quoted post in {len(kb_steps)} steps")
-                kb_covered = covered_in(frames, keyboard_at, closed_at)
+                kb_covered = covered_in(frames, keyboard_at, cancel_at)
                 check(not kb_covered,
                       f"{label}: with the keyboard up the box covers the quoted post "
                       f"in {len(kb_covered)} frames")
