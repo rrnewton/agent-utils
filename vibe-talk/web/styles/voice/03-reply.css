@@ -242,6 +242,15 @@
   #side-reply[data-foot-docked] {
     z-index: 3;
   }
+
+  /* `#2119 vibe-talk-quote-reply-dock-keeps-post-visible`: a Quote reply's docked box capped
+     at the quoted post's last line. The reply session stands the writing area's height (its
+     inline least and most heights) at the room below that line; the words scroll inside it,
+     so the quote and the caret stay in the box while the post stays on screen above it. */
+  #column-reply[data-quote-capped] #reply-text,
+  #side-reply[data-quote-capped] #reply-text {
+    overflow-y: auto;
+  }
 }
 
 /* Sized like `.fold` beside it: a quiet control on the metadata row, not a second action

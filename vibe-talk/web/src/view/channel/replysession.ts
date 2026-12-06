@@ -864,9 +864,13 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     renderDraftChip();
     // `#2395`: the box at its opened height, docked at the foot, never over the row it answers. Not
     // for a Quote reply: its words are in the box, read where they were selected, and the post being
-    // quoted stays pixel-still (`#2063`, the owner's own ask for exactly that act).
+    // quoted stays pixel-still (`#2063`, the owner's own ask for exactly that act). A Quote reply's
+    // dock is capped at the quoted post's last line instead (`#2119`, `dockReplyAtFoot`): stood
+    // again here, at the height the fit just gave it, in the same pass that opens it.
     if (!block && footDock && replyState.list && replyState.target) {
       keepAnsweredRowClear(replyState.list, String(replyState.target.id), footDock.mount, replyPane());
+    } else if (block && footDock) {
+      footDock.place();
     }
     if (replyState.docked && replyState.list && replyState.target) gatherAfterOpen(replyState.list, String(replyState.target.id));
     if (!focus) return;
@@ -1287,7 +1291,13 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       // `#2395`: the gap the box keeps under its row in the stream, measured before it is docked.
       const row = deps.rowIn(list, id);
       answeredGap = row && deps.shownNode(row) ? Math.max(0, mount.getBoundingClientRect().top - row.getBoundingClientRect().bottom) : 0;
-      dockReplyAtFoot(mount, pane);
+      // `#2119 vibe-talk-quote-reply-dock-keeps-post-visible`: a Quote reply's dock is capped at
+      // the quoted post's last line, with the gap the box keeps under the row it is drawn under
+      // (the anchor row's foot to the box's head, as the stream draws it) left above the box too.
+      const anchor = replyState.anchor;
+      const gap = anchor && deps.shownNode(anchor)
+        ? Math.max(0, mount.getBoundingClientRect().top - anchor.getBoundingClientRect().bottom) : 0;
+      dockReplyAtFoot(mount, pane, replyState.quote ? { list, id, gap } : null);
     }
   }
 
@@ -1386,26 +1396,90 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * in, the scroller whose next scroll releases it, and the listeners that keep its place.
    * Null while the box stands under its row as usual.
    */
-  let footDock: { mount: HTMLElement; scroller: HTMLElement; release: () => void; place: () => void; watcher?: ResizeObserver | null; onScroll?: () => void } | null = null;
+  let footDock: { mount: HTMLElement; scroller: HTMLElement; release: () => void; place: (fromScroll?: boolean) => void; watcher?: ResizeObserver | null; onScroll?: () => void } | null = null;
+
+  /**
+   * `#2119 vibe-talk-quote-reply-dock-keeps-post-visible`: the writing area's least height in a
+   * capped quote box, in px: three lines at the field's own line height, with its padding and
+   * borders, measured as the tall-row reckoning measures a row (`answeredTopFoot`).
+   */
+  function quoteFieldMinimum(field: HTMLElement): number {
+    const style = typeof getComputedStyle === "function" ? getComputedStyle(field) : null;
+    const line = style ? Number.parseFloat(style.lineHeight) : Number.NaN;
+    const lines = Number.isFinite(line) && line > 0 ? line : Number.parseFloat(style ? style.fontSize : "") * 1.4 || 20;
+    const pad = style ? (Number.parseFloat(style.paddingTop) || 0) + (Number.parseFloat(style.paddingBottom) || 0) : 0;
+    const borders = style ? (Number.parseFloat(style.borderTopWidth) || 0) + (Number.parseFloat(style.borderBottomWidth) || 0) : 0;
+    return Math.ceil(3 * lines + pad + borders);
+  }
 
   /** Stand `mount` at the foot of `pane`, over the rows, their place untouched (`#2063`). The
    * box keeps the room kept for it under its row and is stood at the foot by its own `top`
    * (out of flow, so no row, spacer or scroll position moves, and presses land on it as
-   * drawn), until the box under its row would stand inside the foot itself. */
-  function dockReplyAtFoot(mount: HTMLElement, pane: { scroller(): HTMLElement; head(): number; foot(): number }): void {
+   * drawn), until the box under its row would stand inside the foot itself. A Quote reply's
+   * box (`quoted`) is capped at the quoted post's last line (`#2119`): it is never stood
+   * higher than that line, its writing area shrinks to the room below the post, and only
+   * where even the least box (its fixed parts plus three lines) cannot fit below the post
+   * does the list move, once, by exactly the shortfall, at the reader's own act of opening
+   * or resizing — never under the reader's scroll, which the cap follows instead. */
+  function dockReplyAtFoot(mount: HTMLElement, pane: { scroller(): HTMLElement; head(): number; foot(): number },
+    quoted: { list: HTMLElement; id: string; gap: number } | null = null): void {
     releaseFootDock();
     const scroller = pane.scroller();
     /** How far the box stands above its anchored place, in px (never positive). */
     let lift = 0;
-    const place = (): void => {
+    /** The writing area's height cap last stood (`#2119`), or null where none stands. */
+    let cappedField: number | null = null;
+    const place = (fromScroll = false): void => {
       if (!footDock) return;
+      // `#2119`: where the box's head may stand highest: the pane's head, and for a Quote
+      // reply the quoted post's last line with the box's stream gap under it, re-measured
+      // at every standing so a scroll, a gather or a resize is followed, not fought. A
+      // quoted row not drawn is not on screen to be covered: the head cap alone stands.
+      const quotedFloor = (): { floor: number; shown: boolean } => {
+        if (!quoted) return { floor: pane.head(), shown: false };
+        const row = deps.rowIn(quoted.list, quoted.id);
+        if (!row || !deps.shownNode(row)) return { floor: pane.head(), shown: false };
+        return { floor: Math.max(pane.head(), row.getBoundingClientRect().bottom + quoted.gap), shown: true };
+      };
+      let { floor, shown } = quotedFloor();
+      if (quoted) {
+        // The writing area inside this mount, found in the mount itself: a standing from
+        // a resize listener runs outside the reply's column, where a column-scoped
+        // lookup could name the other column's box.
+        const found = typeof mount.querySelector === "function" ? mount.querySelector("#reply-text") : null;
+        const field = (found || deps.el("reply-text")) as HTMLElement;
+        const chrome = mount.getBoundingClientRect().height - field.getBoundingClientRect().height;
+        const minimum = chrome + quoteFieldMinimum(field);
+        // The tall case: the least box cannot fit below the quoted post's last line, so
+        // the list goes up by exactly the shortfall and the post's last lines stand above
+        // the box. Once per standing that finds the shortfall, and not under a scroll.
+        if (!fromScroll && shown && pane.foot() - floor < minimum - 0.5) {
+          deps.nudge(pane.scroller(), minimum - (pane.foot() - floor));
+          ({ floor, shown } = quotedFloor());
+        }
+        // The box shrinks to the room below the post rather than covering it: its writing
+        // area takes what the room leaves over the box's fixed parts and scrolls inside
+        // itself, its least height lowered with the cap so it can stand below its usual
+        // three lines only where the room leaves no more.
+        const desired = Math.max(0, Math.floor(pane.foot() - floor - chrome));
+        if (cappedField === null || Math.abs(desired - cappedField) >= 1) {
+          const style = typeof getComputedStyle === "function" ? getComputedStyle(field) : null;
+          const baseMin = style ? Number.parseFloat(style.minHeight) : Number.NaN;
+          const least = Number.isFinite(baseMin) ? baseMin : field.getBoundingClientRect().height;
+          field.style.maxHeight = `${desired}px`;
+          field.style.minHeight = `${Math.min(least, desired)}px`;
+          cappedField = desired;
+        }
+        mount.setAttribute("data-quote-capped", "");
+      }
       const rect = mount.getBoundingClientRect();
       const anchoredTop = rect.top - lift;
       let next = lift + pane.foot() - rect.bottom;
-      // Never stood above the pane's head either: in a band too short for the box
-      // (a docked panel, a keyboard up) its head stays clear of what floats there,
-      // and its foot is the reader's scroll to reach, as before.
-      if (anchoredTop + next < pane.head()) next = pane.head() - anchoredTop;
+      // Never stood above the floor either: the pane's head, or the quoted post's last
+      // line (`#2119`). In a band too short for the box (a docked panel, a keyboard up)
+      // its head stays clear of what floats there, and its foot is the reader's scroll
+      // to reach, as before.
+      if (anchoredTop + next < floor) next = floor - anchoredTop;
       // A sub-pixel settling of the rows around it is not a move: standing the box
       // again for one would put its buttons a frame away from where they were drawn.
       if (Math.abs(next - lift) < 1) return;
@@ -1422,7 +1496,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       if (!footDock) return;
       const naturalBottom = mount.getBoundingClientRect().bottom - lift;
       if (naturalBottom <= pane.foot() + 1) releaseFootDock();
-      else place();
+      // Followed, never fought: a scroll-caused standing moves no list (`#2119`).
+      else place(true);
     };
     const watcher = typeof ResizeObserver === "function" ? new ResizeObserver(() => place()) : null;
     footDock = { mount, scroller, release, place };
@@ -1449,6 +1524,16 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (window.visualViewport) window.visualViewport.removeEventListener("resize", place);
     mount.removeAttribute("data-foot-docked");
     mount.style.removeProperty("top");
+    // `#2119`: a capped quote box handed back to its row stands at its natural height
+    // again, and the room its row keeps under it follows in the same pass.
+    if (mount.hasAttribute("data-quote-capped")) {
+      mount.removeAttribute("data-quote-capped");
+      const found = typeof mount.querySelector === "function" ? mount.querySelector("#reply-text") : null;
+      const field = (found || deps.el("reply-text")) as HTMLElement;
+      field.style.removeProperty("max-height");
+      field.style.removeProperty("min-height");
+      if (replyState.docked) fitInlineRoom();
+    }
   }
 
   /** Scroll `pane` so that the row of `list` holding message `id` has its top at `top` again, where both are known. */
