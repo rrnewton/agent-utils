@@ -394,3 +394,38 @@ body {
     --app-standalone: 1;
   }
 }
+
+/* `#2107 vibe-talk-shortcut-hover-hints`. The shortcut hint over a button that has one: its own
+   words over the keys that press it, in the author tip's dress (`#520`, 09-to-do-view.css) so the
+   page keeps one tooltip surface. Fixed and taking no pointer, so it moves nothing (R12) and
+   never steals the hover it answers; placed by script on whole pixels beside its button (R11),
+   below it where there is room. Shown only for a fine pointer's rest or keyboard focus; the
+   script gates that, and this stays the drawing. */
+.key-tooltip {
+  position: fixed;
+  margin: 0;
+  z-index: var(--z-menu);
+  max-width: min(20rem, calc(100vw - 1rem));
+  padding: 0.3rem 0.55rem;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 0.5rem;
+  box-shadow: 0 1px 6px color-mix(in srgb, var(--shadow) 35%, transparent);
+  font-size: 0.75rem;
+  line-height: 1.3;
+  pointer-events: none;
+}
+
+.key-tooltip-label {
+  display: block;
+}
+
+.key-tooltip kbd {
+  display: inline-block;
+  margin-top: 0.15rem;
+  color: var(--ink);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  font-weight: 600;
+}

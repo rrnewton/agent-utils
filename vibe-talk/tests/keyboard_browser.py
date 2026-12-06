@@ -1726,6 +1726,69 @@ def view_keys(walk: Walk, mod: str, words: str) -> None:
                       "highlight off, and then went back to two columns, and to All from a card and from its scroller")
 
 
+def hover_hints(walk: Walk, words: str) -> None:
+    """`#2107 vibe-talk-shortcut-hover-hints`: a fine rest shows a button's shortcut from the registry."""
+
+    def hint(selector: str, expected: str, where: str) -> None:
+        walk.page.hover(selector)
+        walk.page.wait_for_function(
+            "(expected) => { const tip = document.querySelector('.key-tooltip');"
+            " return tip && !tip.hidden && tip.textContent.includes(expected); }",
+            arg=expected, timeout=5000)
+        walk.settled()
+        walk.shot(f"hover-hint-{where}-{words.lower()}")
+
+    hint("#search-toggle", f"/ or {words}+/", "search")
+    hint("#open-settings", f", or {words}+,", "settings")
+    hint("#thread-select", f"{words}+1, {words}+2, {words}+3, {words}+4", "view-picker")
+    # The picker's All row says its own chord alone.
+    walk.page.click("#thread-select")
+    walk.page.wait_for_selector(".thread-picker-fixed[data-value='flat']", state="visible", timeout=5000)
+    hint(".thread-picker-fixed[data-value='flat']", f"{words}+2", "picker-all")
+    walk.page.click(".thread-picker-fixed[data-value='main']")
+    walk.page.wait_for_function("() => document.getElementById('thread-select').value === 'main'", timeout=5000)
+    # Keyboard focus raises the same hint; leaving takes it away.
+    walk.page.focus("#search-toggle")
+    walk.page.wait_for_function(
+        "() => { const tip = document.querySelector('.key-tooltip'); return tip && !tip.hidden; }", timeout=5000)
+    walk.page.evaluate("() => document.getElementById('search-toggle').blur()")
+    walk.page.wait_for_function(
+        "() => { const tip = document.querySelector('.key-tooltip'); return tip && tip.hidden; }", timeout=5000)
+    # The same hint in the dark scheme, for the stills.
+    walk.cdp.send("Emulation.setEmulatedMedia",
+                  {"media": "", "features": [{"name": "prefers-color-scheme", "value": "dark"}]})
+    walk.page.reload(wait_until="load")
+    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    hint("#search-toggle", f"/ or {words}+/", "search-dark")
+    walk.cdp.send("Emulation.setEmulatedMedia", {"media": "", "features": []})
+    walk.page.reload(wait_until="load")
+    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    # A phone's coarse pointer never raises it: a touch tap opens the search, and no hint stands.
+    walk.cdp.send("Emulation.setDeviceMetricsOverride",
+                  {"width": 393, "height": 852, "deviceScaleFactor": 2, "mobile": True})
+    walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": True})
+    walk.page.wait_for_function("() => !window.matchMedia('(pointer: fine)').matches", timeout=5000)
+    centre = walk.page.evaluate(
+        "() => { const r = document.getElementById('search-toggle').getBoundingClientRect();"
+        " return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; }")
+    walk.cdp.send("Input.dispatchTouchEvent",
+                  {"type": "touchStart", "touchPoints": [{"x": centre["x"], "y": centre["y"], "id": 1}]})
+    walk.cdp.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    walk.page.wait_for_function("() => !document.getElementById('search-field').hidden", timeout=5000)
+    walk.settled()
+    coarse = walk.page.evaluate(
+        "() => { const tip = document.querySelector('.key-tooltip'); return tip ? tip.hidden : true; }")
+    check(coarse is True, "a coarse pointer raised the shortcut hint on a phone")
+    walk.shot(f"hover-hint-phone-{words.lower()}")
+    walk.cdp.send("Emulation.setTouchEmulationEnabled", {"enabled": False})
+    walk.cdp.send("Emulation.clearDeviceMetricsOverride", {})
+    walk.page.reload(wait_until="load")
+    walk.page.wait_for_selector("#search-toggle", state="visible", timeout=10000)
+    walk.notes.append(f"hovering the glass, the gear, the view picker and its All row showed their {words} "
+                      "shortcuts from the registry, keyboard focus raised the same hint, the dark scheme "
+                      "showed it too, and a phone's touch raised none")
+
+
 def picker_and_help_keys(walk: Walk) -> None:
     """Ctrl+K and a channel chosen gives the keys back to the list; Esc leaves the picker; Help's Back after "?"."""
     opened = walk.key_until("Control+k", "() => document.activeElement && document.activeElement.id === 'discord-channel'",
@@ -1849,6 +1912,7 @@ def main() -> int:
             picker_and_help_keys(walk)
             two_columns_single(walk)
             view_keys(walk, "Control", "Ctrl")
+            hover_hints(walk, "Ctrl")
 
             # The same on a Mac, as `navigator.platform` reports it there: the page says Cmd, and Cmd
             # (Meta) is the chord. A second tab of the signed-in profile, its platform emulated.
@@ -1869,6 +1933,7 @@ def main() -> int:
             mac_walk.step = walk.step
             cmd_e_keys(mac_walk, api, "Meta", "Cmd")
             view_keys(mac_walk, "Meta", "Cmd")
+            hover_hints(mac_walk, "Cmd")
             walk.notes.extend(mac_walk.notes)
 
             check(not errors, f"the page threw: {errors}")

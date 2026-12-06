@@ -18,6 +18,8 @@ export interface SaidBinding {
   readonly controls?: readonly string[];
   /** Classes of the buttons of a row this key presses, the same. */
   readonly rowControls?: readonly string[];
+  /** The view this key chooses, where one button per view stands for it (`viewChoice` of the keymap). */
+  readonly viewChoice?: string;
 }
 
 /** The names this list gives the named keys. */
@@ -58,6 +60,7 @@ export function chordShortcuts(chord: KeyChord): string[] {
  */
 export function viewKeysNote(mod: string): string {
   return `${mod}+0 goes to the voice view, and ${mod}+1 to ${mod}+4 work from anywhere, in a message box or the search too, and type nothing there. ` +
+    `${mod}+5 and ${mod}+9 go to Documents. ` +
     "1, 2 and 3 on their own no longer change the view. In a browser tab, Chrome and Edge let this page have " +
     `${mod}+1 to ${mod}+4 before their own tab switching; a browser that keeps them for its tabs switches tabs ` +
     "instead, and the view picker in the bar chooses the same four views.";
@@ -70,6 +73,12 @@ export interface KeyHintsDependencies {
   singleKeysOn(): boolean;
   /** The name of the reader's Ctrl or Cmd key. */
   modKeyName(): string;
+  /** Whether a bare Enter sends: the reader's "Enter to send", as the box handler reads it. */
+  enterSends(): boolean;
+  /** The Send buttons' ids (`SEND_KEYS`), whose shortcut is their box's Enter. */
+  readonly sendButtonIds: readonly string[];
+  /** The new-line keys' ids (`NEWLINE_KEYS`), whose shortcut is the box's other Enter. */
+  readonly newlineButtonIds: readonly string[];
   /** An element of the page by id. */
   byId(id: string): HTMLElement;
   /** Where the row buttons' shortcuts are kept for the rows drawn later. */
@@ -87,10 +96,26 @@ export interface KeyHints {
   /** The chords of a binding, said: "↓ or j", "1, 2, 3". `live` leaves out what the switch has turned off. */
   bindingWords(binding: SaidBinding, live?: boolean): string;
   /**
+   * The live words for the page control `id`, in the reader's own modifier words: every binding that
+   * names it, its live chords said, joined ", ". Empty where no live key presses it. The hover
+   * tooltip reads these at show time, so a hint is the registry as it stands (`#2107`).
+   */
+  controlWords(id: string): string;
+  /** The same, for a row button of class `className`. */
+  rowWords(className: string): string;
+  /** The same, for the view `viewChoice` names: its picker's row and the view switch's cell. */
+  viewWords(viewChoice: string): string;
+  /**
+   * The words for a Send or new-line button `id`, from the same `enterSends` reading the box handler
+   * decides a send by: a Send is "Enter" while Enter sends and `${mod}+Enter` while it does not, and
+   * a new-line key the other Enter. Null where `id` is neither.
+   */
+  sendWords(id: string): string | null;
+  /**
    * Say the keys where a reader looks for them, from the keymap and in the words on their own keyboard:
    * the list of every key on the Keyboard entry of the Help screen; the switch in Settings and the line
-   * under it; the `aria-keyshortcuts` of each button, which is what a screen reader reads, on the page
-   * and on every row; and the tooltips of the glass, the gear and the Back buttons.
+   * under it; and the `aria-keyshortcuts` of each button, which is what a screen reader reads, on the
+   * page and on every row. Hover hints are the tooltip's, computed from the same registry at show time.
    */
   render(): void;
 }
@@ -116,6 +141,30 @@ export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
     return out;
   }
 
+  /** The live words of every binding `pick` takes, said in the reader's modifier words and joined ", ". */
+  function wordsOf(pick: (binding: SaidBinding) => boolean): string {
+    return deps.keymap().filter(pick).map((binding) => bindingWords(binding, true)).filter((words) => words !== "").join(", ");
+  }
+
+  function controlWords(id: string): string {
+    return wordsOf((binding) => (binding.controls || []).includes(id));
+  }
+
+  function rowWords(className: string): string {
+    return wordsOf((binding) => (binding.rowControls || []).includes(className));
+  }
+
+  function viewWords(viewChoice: string): string {
+    return wordsOf((binding) => binding.viewChoice === viewChoice);
+  }
+
+  function sendWords(id: string): string | null {
+    const sends = deps.enterSends();
+    if (deps.sendButtonIds.includes(id)) return sends ? "Enter" : `${deps.modKeyName()}+Enter`;
+    if (deps.newlineButtonIds.includes(id)) return sends ? "Shift+Enter" : "Enter";
+    return null;
+  }
+
   function render(): void {
     const el = deps.byId;
     const mod = deps.modKeyName();
@@ -137,12 +186,16 @@ export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
         }
       }
     }
-    const binding = (id: string): SaidBinding =>
-      deps.keymap().find((one) => (one.controls || []).includes(id)) as SaidBinding;
-    el("search-toggle").setAttribute("title", `Search messages (${bindingWords(binding("search-toggle"), true)})`);
-    el("open-settings").setAttribute("title", `Settings (${bindingWords(binding("open-settings"), true)})`);
-    for (const id of ["close-settings", "close-help"]) {
-      el(id).setAttribute("title", "Back (Esc)");
+    // The Send and new-line buttons' keys, said as `aria-keyshortcuts` from the same `enterSends`
+    // reading their hover words come from: a Send is Enter while Enter sends and the chord while it
+    // does not, and a new-line key the other Enter (`#2107`). Titles stay their owners' — the hover
+    // tooltip adds the words at show time, so no title here can drift from the registry.
+    const sends = deps.enterSends();
+    for (const id of deps.sendButtonIds) {
+      el(id).setAttribute("aria-keyshortcuts", sends ? "Enter" : "Control+Enter Meta+Enter");
+    }
+    for (const id of deps.newlineButtonIds) {
+      el(id).setAttribute("aria-keyshortcuts", sends ? "Shift+Enter" : "Enter");
     }
     const groups: HTMLElement[] = [];
     if (!single) {
@@ -178,5 +231,5 @@ export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
     el("keyboard-keys").replaceChildren(...groups);
   }
 
-  return { bindingWords, render };
+  return { bindingWords, controlWords, rowWords, viewWords, sendWords, render };
 }

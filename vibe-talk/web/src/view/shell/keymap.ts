@@ -622,6 +622,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       group: KEYS_VIEW, chords: [{ key: "^" }],
       does: "In the Thread list, pack the thread of the selected card or message back into its card, the card " +
         "kept where it is, as its triangle does. Enter or o on a card goes round collapsed, whole and unpacked",
+      rowControls: ["unpack-pack"],
       run: (_event, target) => packFromKeyboard(target),
     },
     // `#419 threads-view-main-messages`. a was free; it acts only over the Threads view's cards, as its chip does.
@@ -691,14 +692,14 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
         `${maxCollapsedLines()} lines, ${minCollapsedLines()} the header alone. ${modKeyName()}+( is ` +
         `${modKeyName()}+Shift+9. Kept on the server for every device, as Collapsed message lines in Settings, and ` +
         "never taken in a text field, where it types its bracket",
-      controls: ["collapsed-lines"],
+      controls: ["collapsed-lines", "collapsed-lines-smaller"],
       run: (_event, target) => collapsedLinesFromKeyboard(-1, target),
     },
     {
       group: KEYS_VIEW, chords: [{ key: ")", mod: true }], repeats: true,
       does: () => `One line more, as ${modKeyName()}+( shows one fewer. ${modKeyName()}+) is ` +
         `${modKeyName()}+Shift+0`,
-      controls: ["collapsed-lines"],
+      controls: ["collapsed-lines", "collapsed-lines-larger"],
       run: (_event, target) => collapsedLinesFromKeyboard(1, target),
     },
     {

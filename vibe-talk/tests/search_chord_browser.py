@@ -333,7 +333,16 @@ def with_single_keys_off(walk: Walk) -> None:
     page.focus("#scroll-area")
     bare_slash_opens_nothing(walk, "on the list with single keys off")
     title = page.evaluate("() => document.getElementById('search-toggle').title")
-    check(title == "Search messages (Ctrl+/)", f"with single keys off the glass says {title!r}")
+    check(title == "Search messages", f"with single keys off the glass says {title!r}")
+    # `#2107 vibe-talk-shortcut-hover-hints`: the words live in the hover hint now, computed at show
+    # time — with single keys off the glass's hint is the chord alone.
+    page.hover("#search-toggle")
+    page.wait_for_function(
+        "() => { const tip = document.querySelector('.key-tooltip');"
+        " return tip && !tip.hidden && tip.textContent.includes('Ctrl+/'); }", timeout=5000)
+    hint = str(page.evaluate("() => document.querySelector('.key-tooltip').textContent"))
+    check("Search messages" in hint and "Ctrl+/" in hint and "/ or" not in hint,
+          f"with single keys off the glass's hint says {hint!r}")
     chord(walk, "Control+/", "on the list with single keys off")
     page.click("#open-settings")
     page.evaluate("() => { const box = document.getElementById('single-keys'); box.checked = true;"

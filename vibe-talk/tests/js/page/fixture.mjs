@@ -3481,6 +3481,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
       get innerHeight() {
         return page.viewport.layout;
       },
+      get innerWidth() {
+        return page.viewport.width ?? 1280;
+      },
+      // `#2107 vibe-talk-shortcut-hover-hints`: a fine pointer unless a test says otherwise
+      // (`page.finePointer = false`), and the colour scheme the page already asks after.
+      matchMedia: (query) => ({
+        matches: query === "(pointer: fine)" ? page.finePointer !== false
+          : query === "(prefers-color-scheme: dark)" ? page.darkScheme === true : false,
+        media: query,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+      }),
       visualViewport: {
         get height() {
           return page.viewport.visual;
