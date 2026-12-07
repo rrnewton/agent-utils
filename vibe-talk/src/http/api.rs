@@ -9071,7 +9071,7 @@ pub async fn pinned_threads(
         has_more: answered.page.has_more,
         next_before: answered.page.next_before.take(),
         total: answered.total,
-        revision: thread_facts.revision,
+        revision: thread_facts.thread_pins_revision,
         notice: answered.notice,
     })))
 }
