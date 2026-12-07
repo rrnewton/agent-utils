@@ -5217,6 +5217,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Some(healed) = &plan.healed_slot_project {
             candidate.slot_project = Some(healed.clone());
         }
+        if candidate.slot.is_some() {
+            candidate.unboxed_reason = None;
+        }
         candidate.arguments = plan.arguments;
         if let Some(refreshed) = &plan.refreshed {
             candidate.model = refreshed.model.clone();
@@ -5245,8 +5248,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot_project: candidate.slot_project.as_deref(),
             slot_isolation: candidate.slot_isolation.as_deref(),
             boxed_source: candidate.slot.as_deref().and(candidate.boxed_source.as_deref()),
-            unboxed_reason: candidate.unboxed_reason.as_deref(),
-            slot_view: candidate.slot_view.as_ref(),
+            unboxed_reason: if candidate.slot.is_none() { candidate.unboxed_reason.as_deref() } else { None },
+            slot_view: if candidate.slot.is_some() { candidate.slot_view.as_ref() } else { None },
             workspace_label: previous_label.as_deref(),
             native_session: Some((&plan.native.value, "asserted")),
         })?);
@@ -6399,8 +6402,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot_project: refreshed.slot_project.as_deref(),
             slot_isolation: refreshed.slot_isolation.as_deref(),
             boxed_source: refreshed.slot.as_deref().and(refreshed.boxed_source.as_deref()),
-            unboxed_reason: refreshed.unboxed_reason.as_deref(),
-            slot_view: refreshed.slot_view.as_ref(),
+            unboxed_reason: if refreshed.slot.is_none() { refreshed.unboxed_reason.as_deref() } else { None },
+            slot_view: if refreshed.slot.is_some() { refreshed.slot_view.as_ref() } else { None },
             workspace_label: label,
             native_session: session.as_deref().map(|value| (value, "asserted")),
         })?);

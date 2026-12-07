@@ -3873,8 +3873,9 @@ class ManagedAgents:
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
             environment_names=record.environment_names, slot=record.slot,
             slot_project=record.slot_project, slot_isolation=record.slot_isolation,
-            boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
-            slot_view=record.slot_view,
+            boxed_source=record.boxed_source if record.slot else None,
+            unboxed_reason=None if record.slot else record.unboxed_reason,
+            slot_view=record.slot_view if record.slot else None,
             workspace_label=workspace_label, native_session=native,
         )
 
@@ -4333,8 +4334,9 @@ class ManagedAgents:
                     executable=relay_executable, argv=arguments, cwd=root, profile=profile,
                     environment_names=record.environment_names, slot=slot,
                     slot_project=launch_project, slot_isolation=effective_isolation,
-                    boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
-                    slot_view=launch_view,
+                    boxed_source=record.boxed_source if record.slot else None,
+                    unboxed_reason=None if record.slot else record.unboxed_reason,
+                    slot_view=launch_view if record.slot else None,
                     workspace_label=project_workspace,
                     native_session=None if conversation is None else (conversation, "asserted"),
                 ))
@@ -7887,8 +7889,9 @@ class ManagedAgents:
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
             environment_names=record.environment_names, slot=record.slot,
             slot_project=record.slot_project, slot_isolation=record.slot_isolation,
-            boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
-            slot_view=record.slot_view,
+            boxed_source=record.boxed_source if record.slot else None,
+            unboxed_reason=None if record.slot else record.unboxed_reason,
+            slot_view=record.slot_view if record.slot else None,
             workspace_label=label, native_session=(value, "argv"),
         )
         previous = {"terminal_id": record.terminal_id, "harness_pid": old.pid}

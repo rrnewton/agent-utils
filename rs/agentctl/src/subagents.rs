@@ -10070,8 +10070,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
             boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
-            unboxed_reason: record.unboxed_reason.as_deref(),
-            slot_view: record.slot_view.as_ref(),
+            unboxed_reason: if record.slot.is_none() { record.unboxed_reason.as_deref() } else { None },
+            slot_view: if record.slot.is_some() { record.slot_view.as_ref() } else { None },
             workspace_label: label.as_deref(),
             native_session: Some((&id, "argv")),
         })?;
@@ -10324,8 +10324,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
             boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
-            unboxed_reason: record.unboxed_reason.as_deref(),
-            slot_view: record.slot_view.as_ref(),
+            unboxed_reason: if record.slot.is_none() { record.unboxed_reason.as_deref() } else { None },
+            slot_view: if record.slot.is_some() { record.slot_view.as_ref() } else { None },
             workspace_label: label.as_deref(),
             native_session: Some((session, if names_session { "argv" } else { "asserted" })),
         })?);
@@ -12277,8 +12277,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
             boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
-            unboxed_reason: record.unboxed_reason.as_deref(),
-            slot_view: record.slot_view.as_ref(),
+            unboxed_reason: if record.slot.is_none() { record.unboxed_reason.as_deref() } else { None },
+            slot_view: if record.slot.is_some() { record.slot_view.as_ref() } else { None },
             workspace_label: project_workspace.as_deref(),
             native_session: record
                 .native_session

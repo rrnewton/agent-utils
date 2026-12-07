@@ -959,6 +959,7 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
     slot_project = policy.healed_slot_project or old.slot_project
     candidate = replace(old, token=token, created_at=time.time(), lifecycle="starting",
         slot_project=slot_project,
+        unboxed_reason=None if old.slot else old.unboxed_reason,
         adapter=_revived_adapter(old),
         model=policy.model, reasoning_effort=policy.reasoning_effort,
         environment_names=list(policy.environment_names),
@@ -975,8 +976,9 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
         executable=policy.relay_executable, argv=policy.arguments, cwd=old.cwd, profile=old.profile,
         environment_names=candidate.environment_names, slot=old.slot, slot_project=slot_project,
         slot_isolation=old.slot_isolation,
-        boxed_source=old.boxed_source if old.slot else None, unboxed_reason=old.unboxed_reason,
-        slot_view=old.slot_view,
+        boxed_source=old.boxed_source if old.slot else None,
+        unboxed_reason=None if old.slot else old.unboxed_reason,
+        slot_view=old.slot_view if old.slot else None,
         workspace_label=None if previous is None else cast("str | None", previous["workspace_label"]),
         native_session=(conversation, "asserted"),
     )
