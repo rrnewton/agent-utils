@@ -168,6 +168,8 @@ test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses
     ["dataReachBack", "vibe-talk.voice.data-reach-back", 0, [[5000, "5000"], [0, "0"]], 0],
     // `#2427 vibe-talk-windowed-default-on`: the rows each channel view keeps resident; 0 = default.
     ["residentRows", "vibe-talk.voice.resident-rows", 0, [[200, "200"], [0, "0"]], 0],
+    // `#2862 vibe-talk-windowed-lists-setting`: Message loading, Balanced unless kept otherwise.
+    ["messageLoading", "vibe-talk.voice.message-loading", "balanced", [["lazy", "lazy"], ["eager", "eager"], ["balanced", "balanced"]], "balanced"],
   ];
   const refused = () => { throw new Error("SecurityError"); };
   const off = createDeviceSettings({ getItem: refused, setItem: refused, removeItem: refused });
@@ -190,6 +192,10 @@ test("`#624 voice-page-modularity`: each device setting reads, keeps and refuses
   const stray = createDeviceSettings({ getItem: () => "{nonsense", setItem: () => {}, removeItem: () => {} });
   assert.deepStrictEqual([stray.get(DEVICE_SETTINGS.readAudioSource), stray.get(DEVICE_SETTINGS.openInView),
     stray.get(DEVICE_SETTINGS.slackOpen), stray.get(DEVICE_SETTINGS.readSteerOffset)], [null, "flat", "browser", null]);
+  // `#2862`: an unknown Message loading is Balanced, never the stray text.
+  const createKeptText = (text) => createDeviceSettings({ getItem: () => text, setItem: () => {}, removeItem: () => {} });
+  assert.equal(stray.get(DEVICE_SETTINGS.messageLoading), "balanced");
+  assert.equal(createKeptText("Eager").get(DEVICE_SETTINGS.messageLoading), "balanced", "a near-miss spelling chose a profile");
   // `#1821 vibe-talk-discuss-state-persists`: a damaged panel entry is no entry, never a throw.
   assert.equal(stray.get(DEVICE_SETTINGS.discussPanel), null);
   assert.equal(createDeviceSettings({ getItem: () => "{\"open\":\"yes\",\"channelId\":7}", setItem: () => {}, removeItem: () => {} })

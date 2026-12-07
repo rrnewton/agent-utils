@@ -65,7 +65,7 @@ import {DISMISSED_SENDS_DAYS,
   sentReceiptRetires as receiptRetires,
   underDraft,
   unsentText,} from "../core/outbox/index.ts";
-import {DEFAULT_COLLAPSED_LINES, DEFAULT_DISCUSS_WIDTH, DEFAULT_TWO_COLUMN_SPLIT, DEVICE_SETTINGS, IDENTITY_KEY, MAX_COLLAPSED_LINES, MIN_COLLAPSED_LINES, captureSettingsAtLoad, clampDiscussWidth, clampTwoColumnSplit, createCardMaxLines, createCollapsedLines, createEnterSends, createInAppLinks, createKeptSwitch, createMarkReadFirstPercent, createMarkReadLongWords, createQuoteReadPercent, createSettingsSync, residencyBudget} from "../core/settings/index.ts";
+import {DEFAULT_COLLAPSED_LINES, DEFAULT_DISCUSS_WIDTH, DEFAULT_TWO_COLUMN_SPLIT, DEVICE_SETTINGS, IDENTITY_KEY, MAX_COLLAPSED_LINES, MIN_COLLAPSED_LINES, captureSettingsAtLoad, clampDiscussWidth, clampTwoColumnSplit, createCardMaxLines, createCollapsedLines, createEnterSends, createInAppLinks, createKeptSwitch, createMarkReadFirstPercent, createMarkReadLongWords, createQuoteReadPercent, createSettingsSync, loadingProfile, residencyBudget} from "../core/settings/index.ts";
 import {childByClass,
   createGeometry,
   createOncePerFrame,
@@ -112,6 +112,7 @@ import {CANNED_PROMPTS,
   mountAppearance, mountDocumentsReact,
   mountAudioDevices,
   mountBarPlacement,
+  mountMessageLoading,
   mountCannedPrompts,
   mountChannelBoxListeners,
   createClientConfig,
@@ -4505,6 +4506,18 @@ const barPlacement = mountBarPlacement({
   renderControlBar: () => renderControlBar(),
 });
 
+/**
+ * `#2862 vibe-talk-windowed-lists-setting`. Settings' Message loading, Lazy, Balanced or Eager, kept on this
+ * device: web/src/view/settings `mountMessageLoading`, its numbers core/settings/loading.ts's. The list reads
+ * them on each check (`residency`, `loading` below), so a new choice needs no reload.
+ *
+ * @type {import("../view/settings/index.ts").MessageLoadingControl}
+ */
+const messageLoading = mountMessageLoading({
+  lookup: (id) => el(id),
+  deviceSettings: () => deviceSettings(),
+});
+
 /** What is on the bar right now is web/src/view/shell's now (`createControlBar`, `#624`). */
 const controlBar = createControlBar({
   el: (id) => el(id),
@@ -8161,6 +8174,8 @@ const timelineView = createTimelineView({
   keepComposer: (area, top) => scrollKeeping.keepComposer(area, top),
   // `#2427`: the rows each channel view keeps resident (core/settings/residency.ts).
   residency: () => residencyBudget(deviceSettings(), document.documentElement.clientWidth < 900),
+  // `#2862`: how close to the top the next older page is read, and how far out a seam fills (Message loading).
+  loading: () => loadingProfile(messageLoading.stored(), document.documentElement.clientWidth < 900),
 });
 const { loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows, rowsAsDrawn, applyTimelinePage: applyTimelinePagePass, renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage, loadOlderTimeline, foldLiveMessage: foldLiveMessagePass, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta: foldTimelineDeltaPass, loadOlder, maybeLoadOlder, takeDeferredOlder, appendChannelRow: appendChannelRowPass, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition: channelReadPositionPass, settleAfterRead: settleAfterReadPass, landedReadPosition } = timelineView;
 // A read's page landing, a live arrival and a poll's delta, as the client debug mode's spans (`#2276`).
@@ -9526,8 +9541,8 @@ application.track(mountSignInControls({
 
 // Settings' switches and choices, each restored as kept before it is heard, since the controls carry the live truth
 // `start()` and the rest read: the microphone's checkboxes, the audio devices (`#619 voice-bluetooth-output`), where
-// the bar sits (`#58 control-bar`), where Slack links open (`#481 slack-app-deep-link`), the read-new button and
-// select (`#44 live-push`, `#126 read-new-selector`), and resuming (`#46 conversation-replay`). One owner in
+// the bar sits (`#58 control-bar`), where Slack links open (`#481 slack-app-deep-link`), how eagerly messages load
+// (`#2862 vibe-talk-windowed-lists-setting`), the read-new button and select (`#44 live-push`, `#126 read-new-selector`), and resuming (`#46 conversation-replay`). One owner in
 // web/src/view/settings/switches.ts (`#624 voice-page-modularity`), mounted here, in the page's order; its `unmount`
 // waits for the ordered boot's teardown.
 application.track(mountSettingsSwitches({
@@ -9542,6 +9557,8 @@ application.track(mountSettingsSwitches({
   barPlacementChanged: () => barPlacement.changed(),
   storedSlackOpen: () => storedSlackOpen(),
   slackOpenChanged: () => settingsReadouts.slackOpenChanged(),
+  storedMessageLoading: () => messageLoading.stored(),
+  messageLoadingChanged: () => messageLoading.changed(),
   // Least-to-most talking, wrapping back to off, so the whole range is reachable with taps and without a menu.
   cycleReadNew: () => chooseReadNew(RELAY_MODES[(RELAY_MODES.indexOf(relayMode()) + 1) % RELAY_MODES.length]),
   chooseReadNew: (mode) => chooseReadNew(mode),

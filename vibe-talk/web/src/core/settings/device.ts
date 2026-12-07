@@ -4,6 +4,8 @@
 // setting IS — its key, its encoding, its default — is said once, and the page only draws it.
 
 import type { StoragePort } from "../../ports/index.ts";
+import { DEFAULT_MESSAGE_LOADING, messageLoadingOf } from "./loading.ts";
+import type { MessageLoading } from "./loading.ts";
 import { DEFAULT_THEME_CONFIG, themeConfigOf, themeConfigRaw } from "./themeconfig.ts";
 import type { ThemeConfig } from "./themeconfig.ts";
 import {
@@ -537,6 +539,17 @@ export const DEVICE_SETTINGS = Object.freeze({
     write: (n: number) => String(clampDataReachBack(n)),
     refused: { value: DEFAULT_DATA_REACH_BACK },
   } satisfies DeviceSetting<number>,
+  /**
+   * `#2862 vibe-talk-windowed-lists-setting`. Settings' Message loading: "lazy", "balanced" or "eager"
+   * (core/settings/loading.ts). ABSENT, UNKNOWN OR REFUSED MEANS BALANCED, the page's numbers from
+   * before the choice. Kept on this device and never synced: what a long list costs is the device's.
+   */
+  messageLoading: {
+    key: "vibe-talk.voice.message-loading",
+    read: (raw: string | null): MessageLoading => messageLoadingOf(raw),
+    write: (choice: MessageLoading) => messageLoadingOf(choice),
+    refused: { value: DEFAULT_MESSAGE_LOADING },
+  } satisfies DeviceSetting<MessageLoading>,
 });
 
 /** The device's settings, kept in its storage. */

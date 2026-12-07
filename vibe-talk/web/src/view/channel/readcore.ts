@@ -352,6 +352,12 @@ export interface TimelineViewDependencies {
    * stays resident. `#2426` R2 reads its `islandRows` too: a far-back reader's island.
    */
   residency?(): ResidencyBudgetShape | null;
+  /**
+   * `#2862 vibe-talk-windowed-lists-setting`: how eagerly the list loads, from Settings' Message loading
+   * (core/settings/loading.ts), read on each check: how close to the top the next older page is read, and
+   * how far beyond the screen a seam fills. Absent or null: `olderTriggerPx` and the islands' own margin.
+   */
+  loading?(): { olderTriggerPx: number; gapFillMarginPx: number } | null;
   screensView(): string;
   renderJumpNewest(): void;
 }
@@ -527,6 +533,8 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const cardRunKey = deps.cardRunKey;
   const cardRunRows = deps.cardRunRows;
   const OLDER_TRIGGER_PX = deps.olderTriggerPx;
+  /** `#2862`: the Message loading choice's numbers, or null for the shipped ones. */
+  const loadingNow = (): { olderTriggerPx: number; gapFillMarginPx: number } | null => (deps.loading ? deps.loading() : null);
   const preservingScroll = deps.preservingScroll;
   const columnWork = deps.columnWork;
   const settleReplays = deps.settleReplays;
@@ -569,6 +577,11 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
       const resident = deps.residency ? deps.residency() : null;
       if (resident) return { newestRows: resident.newestRows, islandRows: resident.islandRows };
       return islandBudget((el("scroll-area").clientWidth || 0) < 600);
+    },
+    // `#2862`: how far out a seam starts filling, as Message loading says.
+    fillMarginPx: () => {
+      const loading = loadingNow();
+      return loading ? loading.gapFillMarginPx : null;
     },
     holding: (change) => preservingScroll(change),
     // `#2551 search-fill-unfiltered`: a fill (or a break-off) redraws inside `holding`. Where a filter chooses rows,
@@ -2288,7 +2301,15 @@ function maybeLoadOlder() {
   // `#2264`: nor while the server is fetching this step's rows, or after it could not: the stream's
   // `older` event, or the reader's tap, takes the step then.
   if (olderStepHeld()) return;
-  if (el("scroll-area").scrollTop > OLDER_TRIGGER_PX) {
+  // `#2862 vibe-talk-windowed-lists-setting`: how close to the top counts is Message loading's (Eager
+  // reads ahead of the reader; Lazy and Balanced wait for the top), read now so a change applies at once.
+  // Only once the reader has left the newest: at the newest, residency gives the oldest rows up again
+  // (`applyResidency`), so a read-ahead there could take back what the next arrival lets go of, and the
+  // shipped distance stands.
+  const area = el("scroll-area");
+  const loading = loadingNow();
+  const trigger = loading && !followsNewest(area) ? loading.olderTriggerPx : OLDER_TRIGGER_PX;
+  if (area.scrollTop > trigger) {
     return;
   }
   // `#68 pull-to-refresh`. A FINGER ON THE GLASS SUSPENDS THIS STEP — not just a finger that has

@@ -251,6 +251,8 @@ test("`#624 voice-page-modularity`: Settings' switches and choices are restored 
     barPlacementChanged: said("bar changed"),
     storedSlackOpen: said("stored slack", "app"),
     slackOpenChanged: said("slack changed"),
+    storedMessageLoading: said("stored loading", "eager"),
+    messageLoadingChanged: said("loading changed"),
     cycleReadNew: said("cycle read new"),
     chooseReadNew: said("choose read new"),
     renderReadNew: said("say read new"),
@@ -260,10 +262,11 @@ test("`#624 voice-page-modularity`: Settings' switches and choices are restored 
   });
   assert.deepStrictEqual(log, ["stored mic", "listen mic-echo-cancellation change", "listen mic-noise-suppression change", "listen mic-auto-gain change",
     "refresh devices", "listen audio-input-device change", "listen audio-output-device change", "listen audio-route-toggle change", "listen media devicechange",
-    "stored bar", "listen bar-placement change", "stored slack", "listen slack-open-in change", "listen read-new click", "listen relay-to-agent change",
+    "stored bar", "listen bar-placement change", "stored slack", "listen slack-open-in change",
+    "stored loading", "listen message-loading change", "listen read-new click", "listen relay-to-agent change",
     "say read new", "say live", "stored resume", "listen resume-toggle change"], "a control was restored or heard out of the page's order");
   assert.deepStrictEqual(["mic-echo-cancellation", "mic-noise-suppression", "mic-auto-gain"].map((id) => nodes[id].checked), [false, true, false]);
-  assert.deepStrictEqual([nodes["bar-placement"].value, nodes["slack-open-in"].value, nodes["resume-toggle"].checked], ["top", "app", true],
+  assert.deepStrictEqual([nodes["bar-placement"].value, nodes["slack-open-in"].value, nodes["message-loading"].value, nodes["resume-toggle"].checked], ["top", "app", "eager", true],
     "a choice was not restored as kept");
   log.length = 0;
   fire("mic-noise-suppression", "change");
@@ -273,13 +276,14 @@ test("`#624 voice-page-modularity`: Settings' switches and choices are restored 
   fire("media", "devicechange");
   fire("bar-placement", "change");
   fire("slack-open-in", "change");
+  fire("message-loading", "change");
   fire("read-new", "click");
   // The select names its mode as it is when it changes.
   nodes["relay-to-agent"].value = "gist";
   fire("relay-to-agent", "change");
   fire("resume-toggle", "change");
   assert.deepStrictEqual(log, ["mic changed", "devices changed", "devices changed", "say route", "refresh devices", "say route", "bar changed",
-    "slack changed", "cycle read new", "choose read new gist", "resume toggled"]);
+    "slack changed", "loading changed", "cycle read new", "choose read new gist", "resume toggled"]);
   switches.unmount();
   assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
 });
@@ -293,7 +297,7 @@ test("`#624 voice-page-modularity`: Settings' switches mount where the browser h
     lookup: node, storedMicSettings: () => ({ echoCancellation: true, noiseSuppression: true, autoGainControl: true }),
     micSettingsChanged: nothing, refreshAudioDevices: nothing, audioDevicesChanged: nothing, renderAudioRoute: nothing,
     mediaDevices: () => undefined, storedBarPlacement: () => "bottom", barPlacementChanged: nothing, storedSlackOpen: () => "browser",
-    slackOpenChanged: nothing, cycleReadNew: nothing, chooseReadNew: nothing, renderReadNew: nothing, renderLiveState: nothing,
+    slackOpenChanged: nothing, storedMessageLoading: () => "balanced", messageLoadingChanged: nothing, cycleReadNew: nothing, chooseReadNew: nothing, renderReadNew: nothing, renderLiveState: nothing,
     resumeWanted: () => false, resumeToggled: nothing,
   });
   assert.ok(!heard.includes("devicechange"), "a device change was listened for with no media devices");
@@ -719,4 +723,42 @@ test("`#1398 reading-width-handle-gate`: the handle stands on the message column
   assert.equal(readingGripLeft({ left: 24, right: 724, width: 700 }, { left: 24, width: 1280 }), 700);
   // Two columns on a wide screen: the main column's edge, not the second column's.
   assert.equal(readingGripLeft({ left: 0, right: 1720, width: 1720 }, { left: 0, width: 3440 }), 1720);
+});
+
+test("`#2862 vibe-talk-windowed-lists-setting`: Message loading draws the kept choice, keeps a new one with a read-back, and says what it does", () => {
+  const { mountMessageLoading } = VIEW_SETTINGS;
+  const { MESSAGE_LOADING_WORDS, messageLoadingWords } = PRESENT_SETTINGS;
+  const nodes = { "message-loading": { value: "" }, "message-loading-state": { textContent: "" } };
+  const kept = new Map();
+  const key = "vibe-talk.voice.message-loading";
+  // A device's settings over a map, held to the setting's own reader and writer as core/settings keeps them.
+  const deviceSettings = (refuse = false) => ({
+    get: (setting) => setting.read(kept.get(setting.key) ?? null),
+    keep: (setting, value) => { if (!refuse) kept.set(setting.key, setting.write(value)); },
+    keptAs: (setting, value) => kept.get(setting.key) === setting.write(value),
+  });
+  let settings = deviceSettings();
+  const control = mountMessageLoading({ lookup: (id) => nodes[id], deviceSettings: () => settings });
+  assert.equal(control.stored(), "balanced", "a device that never chose is not Balanced");
+  control.render();
+  assert.equal(nodes["message-loading"].value, "balanced");
+  for (const choice of ["eager", "lazy", "balanced"]) {
+    nodes["message-loading"].value = choice;
+    control.changed();
+    assert.deepStrictEqual([kept.get(key), control.stored(), nodes["message-loading"].value], [choice, choice, choice], choice);
+    assert.equal(nodes["message-loading-state"].textContent, `Saved. ${MESSAGE_LOADING_WORDS[choice]}`);
+  }
+  // Anything else the select could carry is Balanced, never kept as written.
+  nodes["message-loading"].value = "turbo";
+  control.changed();
+  assert.equal(kept.get(key), "balanced");
+  // A browser that keeps nothing says so, draws what is in force, and claims nothing was saved.
+  kept.clear();
+  settings = deviceSettings(true);
+  nodes["message-loading"].value = "eager";
+  control.changed();
+  assert.equal(nodes["message-loading"].value, "balanced", "the select shows a choice that is not in force");
+  assert.equal(nodes["message-loading-state"].textContent, messageLoadingWords(false, "balanced"));
+  assert.match(nodes["message-loading-state"].textContent, /refused/);
+  assert.doesNotMatch(Object.values(MESSAGE_LOADING_WORDS).join(" "), /window(?:ed)? list/i, "the old name is back in the words");
 });

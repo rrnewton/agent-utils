@@ -161,3 +161,55 @@ test("`#2427` residency budget: small defaults, its own key, never the polluted 
   store.set("vibe-talk.voice.resident-rows", "0");
   assert.equal(residencyBudget(settings, true).newestRows, RESIDENT_ROWS_PHONE);
 });
+
+test("`#2862 vibe-talk-windowed-lists-setting`: Message loading is one strategy's numbers; Balanced is exactly the page's numbers from before the choice", async () => {
+  const { LOADING_PROFILES, MESSAGE_LOADINGS, DEFAULT_MESSAGE_LOADING, loadingProfile, messageLoadingOf, residencyBudget,
+    createDeviceSettings, DEVICE_SETTINGS, RESIDENT_ROWS_PHONE, RESIDENT_ROWS_DESKTOP, SYNCED_SETTING_KEYS } = SETTINGS;
+  const { OLDER_TRIGGER_PX, ISLAND_NEWEST_PHONE, ISLAND_NEWEST_DESKTOP, ISLAND_ROWS_PHONE, ISLAND_ROWS_DESKTOP } = CHANNELS;
+  const { GAP_FILL_MARGIN_PX } = await moduleForTests("src/view/channel/islandview.ts");
+  assert.deepStrictEqual([...MESSAGE_LOADINGS], ["lazy", "balanced", "eager"]);
+  assert.equal(DEFAULT_MESSAGE_LOADING, "balanced");
+  // The table, every choice on a phone and on a desk.
+  const want = {
+    lazy: { phone: [100, 100, 80, 200], desk: [100, 100, 80, 200] },
+    balanced: { phone: [150, 150, 80, 600], desk: [200, 200, 80, 600] },
+    eager: { phone: [300, 300, 1200, 1200], desk: [500, 500, 1600, 1600] },
+  };
+  const numbers = (one) => [one.newestRows, one.islandRows, one.olderTriggerPx, one.gapFillMarginPx];
+  for (const choice of MESSAGE_LOADINGS) {
+    assert.deepStrictEqual(numbers(loadingProfile(choice, true)), want[choice].phone, `${choice} on a phone`);
+    assert.deepStrictEqual(numbers(loadingProfile(choice, false)), want[choice].desk, `${choice} on a desk`);
+    assert.ok(Object.isFrozen(LOADING_PROFILES[choice].phone) && Object.isFrozen(LOADING_PROFILES[choice].desk), `${choice} can be changed`);
+  }
+  assert.ok(Object.isFrozen(LOADING_PROFILES));
+  // Balanced changes nothing: the constants the page shipped with, owned by their own modules.
+  assert.deepStrictEqual(numbers(loadingProfile("balanced", true)),
+    [RESIDENT_ROWS_PHONE, ISLAND_ROWS_PHONE, OLDER_TRIGGER_PX, GAP_FILL_MARGIN_PX]);
+  assert.deepStrictEqual(numbers(loadingProfile("balanced", false)),
+    [RESIDENT_ROWS_DESKTOP, ISLAND_ROWS_DESKTOP, OLDER_TRIGGER_PX, GAP_FILL_MARGIN_PX]);
+  assert.deepStrictEqual([ISLAND_NEWEST_PHONE, ISLAND_NEWEST_DESKTOP], [RESIDENT_ROWS_PHONE, RESIDENT_ROWS_DESKTOP]);
+  // Lazy to eager only ever grows, and Eager stays far under the 5,000 the owner called too large.
+  for (const phone of [true, false]) {
+    const [lazy, balanced, eager] = MESSAGE_LOADINGS.map((choice) => numbers(loadingProfile(choice, phone)));
+    lazy.forEach((n, at) => assert.ok(n <= balanced[at] && balanced[at] <= eager[at], `column ${at} shrinks towards eager`));
+    assert.ok(eager[0] <= 500);
+    // Not below the 100 rows tests/residency_browser.py proves the islands walk back with (75 thrashed on a phone).
+    assert.ok(lazy[0] >= 100 && lazy[1] >= 100, "Lazy keeps fewer rows than the islands are proven at");
+  }
+  // Anything but the three names is Balanced.
+  for (const raw of [null, undefined, "", "Eager", "turbo", 2, {}]) assert.equal(messageLoadingOf(raw), "balanced", String(raw));
+  assert.deepStrictEqual(numbers(loadingProfile("turbo", false)), want.balanced.desk);
+  // The residency budget: the choice's rows, unless the device's hand override is above 0.
+  const store = new Map();
+  const settings = createDeviceSettings({ getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, v), removeItem: (k) => store.delete(k) });
+  const rows = (phone) => { const b = residencyBudget(settings, phone); return [b.newestRows, b.islandRows]; };
+  assert.deepStrictEqual([rows(true), rows(false)], [[150, 150], [200, 200]]);
+  settings.keep(DEVICE_SETTINGS.messageLoading, "lazy");
+  assert.deepStrictEqual([rows(true), rows(false)], [[100, 100], [100, 100]]);
+  settings.keep(DEVICE_SETTINGS.messageLoading, "eager");
+  assert.deepStrictEqual([rows(true), rows(false)], [[300, 300], [500, 500]]);
+  store.set("vibe-talk.voice.resident-rows", "40");
+  assert.deepStrictEqual([rows(true), rows(false)], [[40, 40], [40, 40]], "the hand override lost to the choice");
+  // Kept on this device: the server never keeps it (`src/client_settings.rs`).
+  assert.ok(!SYNCED_SETTING_KEYS.includes(DEVICE_SETTINGS.messageLoading.key), "Message loading is synced");
+});

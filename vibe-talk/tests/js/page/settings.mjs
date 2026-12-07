@@ -3120,3 +3120,41 @@ test("`#1961 vibe-talk-colour-themes`: no accent blue stands hard-coded outside 
   }
   assert.match(cssRules(CSS_CODE, ".discuss-head").join("\n"), /background:\s*var\(--discuss-head-bg(?:,|\))/, "the Discuss header does not paint the themed variable");
 });
+
+// --- `#2862 vibe-talk-windowed-lists-setting` -----------------------------------------------------
+//
+// The owner, 2026-11-20: "Need a better name for this feature than "Windowed Lists"... maybe we can have
+// a setting for how eager/lazy loading is." The windowed switch went with `#2426` R1; what is left is one
+// incremental strategy, named Message loading in Settings, with a per-device Lazy, Balanced or Eager.
+
+test("`#2862 vibe-talk-windowed-lists-setting`: Message loading sits in Screen and keys with its ? and three choices, Balanced on a fresh device, kept across a reload, and nothing shown says windowed", async () => {
+  const screen = settingsSection("Screen and keys");
+  assert.ok(screen.includes('data-single-setting="message-loading"'), "Message loading is not in Screen and keys, the per-device section");
+  assert.ok(!settingsSection("Messages").includes('id="message-loading"'), "Message loading is among the synced choices");
+  const group = settingsGroup("Message loading");
+  assert.match(group, /<button class="help-link" id="help-link-message-loading" type="button" data-help="message-loading"/);
+  assert.match(group, /<label for="message-loading">Message loading<\/label>/);
+  assert.deepStrictEqual([...group.matchAll(/<option value="([a-z]+)">/g)].map((m) => m[1]), ["lazy", "balanced", "eager"]);
+  // The select is as wide as its widest choice, and the Slack and control-bar selects beside it are the
+  // widest that fit the section's card on a phone: no choice is worded longer than theirs (a first
+  // wording ran past the card at 412 px and 1280 px, and scrolled the screen sideways on a phone).
+  const labels = (html) => [...html.matchAll(/<option value="[a-z]+">([^<]*)<\/option>/g)].map((m) => m[1].length);
+  const room = Math.max(...labels(settingsGroup("Opening links")), ...labels(settingsGroup("Control bar")));
+  assert.ok(Math.max(...labels(group)) <= room, `a Message loading choice is longer than the ${room} characters that fit`);
+  const entry = helpEntry("message-loading");
+  assert.match(entry, /<h2>Message loading<\/h2>/);
+  assert.match(entry, /incrementally/, "the help does not say loading is incremental");
+  assert.doesNotMatch(HTML_CODE, /windowed/i, "a shown word still says windowed");
+
+  const store = new Map();
+  const page = newPage(store);
+  await signIn(page);
+  assert.equal(page.el("message-loading").value, "balanced", "a fresh device does not show Balanced");
+  page.el("message-loading").value = "eager";
+  await page.el("message-loading").dispatch("change");
+  assert.equal(store.get("vibe-talk.voice.message-loading"), "eager");
+  assert.match(page.el("message-loading-state").textContent, /^Saved\. Eager: /);
+  // A RELOAD: same storage, a brand new run of the same script.
+  const reloaded = newPage(store);
+  assert.equal(reloaded.el("message-loading").value, "eager", "the select does not show the choice in force");
+});

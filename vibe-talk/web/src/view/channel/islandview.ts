@@ -48,6 +48,11 @@ export interface IslandViewDependencies {
   filtering?(): boolean;
   /** How much one view keeps, or null for no islands (the Threads list, a thread). */
   budget(): IslandBudget | null;
+  /**
+   * `#2862 vibe-talk-windowed-lists-setting`: how far beyond the band, in px, a seam starts filling and is
+   * counted, as Settings' Message loading says. Absent, or null: `GAP_FILL_MARGIN_PX` (Balanced).
+   */
+  fillMarginPx?(): number | null;
   /** Hold the row being read across `change` with the one scroll owner (`preservingScroll`). */
   holding(change: () => void): void;
   /**
@@ -98,6 +103,11 @@ function seamsIn(list: Element): HTMLElement[] {
 }
 
 export function createIslandView(deps: IslandViewDependencies): IslandView {
+  /** How far beyond the band a seam fills and is counted: Message loading's margin, else Balanced's. */
+  const fillMargin = (): number => {
+    const chosen = deps.fillMarginPx ? deps.fillMarginPx() : null;
+    return typeof chosen === "number" && Number.isFinite(chosen) && chosen >= 0 ? chosen : GAP_FILL_MARGIN_PX;
+  };
   const filling = new Set<string>();
   /** When a seam's last fill failed or brought nothing, by key: scrolling waits GAP_RETRY_MS after it. */
   const stalled = new Map<string, number>();
@@ -367,8 +377,9 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const standing = seamsIn(list);
     if (!standing.length) return;
     const box = area.getBoundingClientRect();
-    const top = box.top - GAP_FILL_MARGIN_PX;
-    const bottom = box.top + (area.clientHeight || 0) + GAP_FILL_MARGIN_PX;
+    const margin = fillMargin();
+    const top = box.top - margin;
+    const bottom = box.top + (area.clientHeight || 0) + margin;
     const view = deps.viewKey();
     for (const seam of standing) {
       const key = seam.getAttribute(GAP_ATTR);
@@ -411,8 +422,9 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const standing = seamsIn(list);
     if (!standing.length) return;
     const box = area.getBoundingClientRect();
-    const top = box.top - GAP_FILL_MARGIN_PX;
-    const bottom = box.top + (area.clientHeight || 0) + GAP_FILL_MARGIN_PX;
+    const margin = fillMargin();
+    const top = box.top - margin;
+    const bottom = box.top + (area.clientHeight || 0) + margin;
     for (const seam of standing) {
       const rect = seam.getBoundingClientRect();
       if (rect.bottom < top || rect.top > bottom) continue;

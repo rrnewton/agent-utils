@@ -9468,12 +9468,34 @@ the groups sit as rows inside a handful of sections, and each section is the car
 | **Voice agent** | Sending (ask before the agent sends — first, where it is looked for), Instructions, Resuming, Arriving messages during a call, Reading full messages in channel view, Canned prompts, Microphone, and the provider's console link |
 | **Messages** | Your own messages, Mark-read automatically, Combining messages, Rich headers, Recently dismissed |
 | **Channels** | the per-channel box: rename, remove, add, browse, clear unread upstream — for one channel, or for all of them (`#349 channel-settings-all`) — and Who is who for the channel chosen (`#402 who-is-who-channel-box`); with several chat services, a Service picker first (`#355 provider-grouped-channels`); under the box, the hidden channels, folded (`#401 hidden-channels-fold`) |
-| **Screen and keys** | Text size, Reading width, Control bar, Typing, Keyboard |
+| **Screen and keys** | Text size, Reading width, Control bar, Opening links, Message loading, Typing, Keyboard |
 | **Storage and connection** | Stored conversations, Saved messages on this server (the message cache's switch, its Erase and what it holds; shown only to the write token, and only when client-config carries `message_cache` — `#208 persistent-cache`), Token, Connection status |
 
 A section's title is an `h2` a size up; a group inside it keeps its own small `h3` heading and its
 `?`, with a rule above it. No control, `?` or id changed; only where each one sits. The page suite
 holds the section list and which groups each section holds.
+
+**Message loading: how eagerly a channel loads, on this device** (`#2862
+vibe-talk-windowed-lists-setting`). Messages load incrementally: opening a channel reads one page of 50
+and shows it, older pages are read only as the reader scrolls back, and a view keeps a small window of
+its newest messages, letting the oldest go past it (`#2427`), with a far-back stretch kept as its own
+island (`#2426`). There is one loading strategy; the old "Windowed lists" switch went with `#2426` R1.
+**Settings → Screen and keys → Message loading** sets how eager that one strategy is, as three sets of
+numbers (web/src/core/settings/loading.ts):
+
+| Choice | Rows kept, phone / desk | Next older page read | A gap between stretches fills from |
+|---|---|---|---|
+| Lazy | 100 / 100 | at the top (80 px) | 200 px beyond the screen |
+| Balanced (the default) | 150 / 200 | at the top (80 px) | 600 px beyond the screen |
+| Eager | 300 / 500 | 1,200 px (phone) or 1,600 px (desk) before the top | 1,200 or 1,600 px beyond the screen |
+
+Balanced is what the page did before the choice existed. Eager reads ahead only once the reader has
+left the newest: at the newest the newest window is trimmed back, and a read-ahead there would take
+back what the next arrival lets go of. The choice is the device key `vibe-talk.voice.message-loading`
+(`lazy`, `balanced` or `eager`; anything else reads as Balanced), kept on the device and never synced,
+since what a long list costs depends on the device. The hand override `vibe-talk.voice.resident-rows`,
+when above 0, still sets the row counts. A new choice applies without a reload, from the next read,
+arrival or scroll.
 
 **Every way a message is read out is in Voice agent, together** (`#332
 settings-voice-agent-section`). Resuming (a new call is told what was said), **Arriving messages

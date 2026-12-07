@@ -4302,3 +4302,58 @@ for (const how of ["a tap on Newest", "End"]) {
 // The reader's own send is `#1983 vibe-talk-all-view-send-flash`'s and is not changed here: it adds its
 // row at the foot without moving the anchor (tests/js/page/sending.mjs), and with the keyboard fitted the
 // confirmed send is followed as that regime always has been (`followsNewest` in the dispatch).
+
+// --- `#2862 vibe-talk-windowed-lists-setting` -----------------------------------------------------
+//
+// The owner, 2026-11-20: "maybe we can have a setting for how eager/lazy loading is." Settings' Message
+// loading sets how close to the top the next older page is read: Eager reads ahead once the reader has
+// left the newest, Lazy and Balanced wait for the top, as the page always did. Counted in reads served
+// and pixels, never in time.
+
+/** A channel of `size` tall messages a step, opened at its newest under the Message loading `choice`. */
+async function loadingChannel(choice, size) {
+  const store = new Map(choice ? [["vibe-talk.voice.message-loading", choice]] : []);
+  const page = newPage(store);
+  await signIn(page);
+  pagedChannel(page, { steps: 10, size, content: (i) => longMessage(`m${i}`) });
+  await showDiscord(page, []);
+  await page.settle();
+  return { page, area: page.el("scroll-area") };
+}
+
+test("`#2862 vibe-talk-windowed-lists-setting`: Eager reads the next older page before the reader reaches the top; Lazy and Balanced wait for it", async () => {
+  for (const [choice, reads] of [[null, 0], ["balanced", 0], ["lazy", 0], ["eager", 1]]) {
+    const { page, area } = await loadingChannel(choice, 12);
+    const served = page.pagesServed.length;
+    const rows = page.el("discord-log").children.length;
+    assert.ok(area.scrollHeight - area.clientHeight > 1500, "the channel is too short to stand 1000 px below its top");
+    area.scrollTop = 1000;
+    const first = page.el("discord-log").children[0];
+    const firstTop = first.getBoundingClientRect().top;
+    await area.dispatch("scroll");
+    await page.settle();
+    assert.equal(page.pagesServed.length - served, reads, `${choice || "nothing kept"}: older pages read 1000 px below the top`);
+    if (!reads) continue;
+    assert.match(page.pagesServed[page.pagesServed.length - 1], /before=/, "Eager read the newest page instead of an older one");
+    assert.equal(page.el("discord-log").children.length, rows + 12, "Eager's page did not land above");
+    // The row the reader was looking at stands where it stood: the page went in above it (owner rule 370).
+    assert.ok(Math.abs(first.getBoundingClientRect().top - firstTop) <= 0.5,
+      `the reading row moved ${first.getBoundingClientRect().top - firstTop} px when Eager's page landed`);
+  }
+});
+
+test("`#2862`: at the newest, every choice waits for the top, so a read-ahead never takes back what residency lets go of", async () => {
+  // A channel short enough that the newest stands within Eager's distance of the top.
+  const { page, area } = await loadingChannel("eager", 7);
+  assert.ok(area.scrollTop > sourceConstant("OLDER_TRIGGER_PX") && area.scrollTop < 1200,
+    `the newest stands ${area.scrollTop} px below the top, outside the case this checks`);
+  const served = page.pagesServed.length;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(page.pagesServed.length, served, "Eager read ahead while the reader stood at the newest");
+  // The same reader one line up from the newest has left it, and Eager reads ahead.
+  area.scrollTop -= 200;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(page.pagesServed.length, served + 1, "Eager did not read ahead once the reader left the newest");
+});

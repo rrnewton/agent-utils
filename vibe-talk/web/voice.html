@@ -3072,6 +3072,28 @@
                   </section>
 
                   <section class="settings-group">
+                    <div class="settings-inline" data-single-setting="message-loading"><button class="help-link" id="help-link-message-loading" type="button" data-help="message-loading" aria-label="About message loading" title="How eagerly this device loads messages: older pages are always read as you scroll back, never all at once.">?</button>
+                      <!--
+                        `#2862 vibe-talk-windowed-lists-setting`. The one incremental loading strategy (`#2426`),
+                        and how eager it is: how many messages a channel view keeps, how close to the top the next
+                        older page is read, and how far ahead a gap between loaded stretches fills (the numbers are
+                        web/src/core/settings/loading.ts). Balanced is what the page did before the choice. The owner,
+                        2026-11-20: "Need a better name for this feature than "Windowed Lists"... maybe we can have a
+                        setting for how eager/lazy loading is." Kept on this device and never synced: what a long
+                        list costs is the device's, so it sits in this section with the other per-device choices.
+                      -->
+                      <label for="message-loading">Message loading</label>
+                      <select id="message-loading" aria-describedby="message-loading-state">
+                        <option value="lazy">Lazy — keep the fewest</option>
+                        <option value="balanced">Balanced — the default</option>
+                        <option value="eager">Eager — read ahead, keep more</option>
+                      </select>
+                      <p id="message-loading-state" class="hint" aria-live="polite"></p>
+                    
+                  </div>
+                  </section>
+
+                  <section class="settings-group">
                     <div class="settings-inline" data-single-setting="typing">
                       <!--
                         `#225 enter-to-send`. One rule for every message box — the channel, a thread, a
@@ -4051,6 +4073,25 @@
                 ninety characters, and a maximised browser is twice that. Drag the edge of the
                 column, or use the slider — they set the same thing. On a phone it does nothing,
                 because there is no room for a column and no margin to put beside it.
+              </p>
+            </details>
+
+            <details id="help-message-loading" class="help-entry">
+              <summary><h2>Message loading</h2></summary>
+              <p class="hint">
+                Messages load incrementally. Opening a channel reads one page of 50 messages and shows it;
+                older pages are read only as you scroll back, so a channel with thousands of messages is never
+                loaded all at once. A view keeps a small window of the newest messages and lets the oldest go
+                past it, and scrolling far back keeps the stretch you are reading as its own island, with a
+                line saying how much between is not loaded.
+              </p>
+              <p class="hint">
+                The choice sets how eager that is, on this device only. Lazy keeps the fewest messages (100),
+                reads the next older page when you reach the top, and fills a gap only when it is nearly on
+                screen. Balanced, the default, keeps 150 or 200. Eager keeps 300
+                or 500 and reads the next older page while there is still a screen or two above you, so
+                scrolling back rarely waits. Keeping fewer messages makes a long session lighter; the messages
+                that go are read again from the server when you scroll back to them.
               </p>
             </details>
 

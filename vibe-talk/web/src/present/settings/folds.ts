@@ -66,6 +66,7 @@ const HELP_TOPICS: readonly string[] = Object.freeze([
   "message-links",
   "summaries",
   "reading-width",
+  "message-loading",
   "collapsed-lines",
   "card-max-lines",
   "resuming",

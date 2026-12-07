@@ -6048,3 +6048,37 @@ test("`#2884 vibe-talk-scheduled-send-and-drafts-list`: a Drafts list row names 
   assert.equal(reply.label, "Draft in #build noise · reply, reply words");
   assert.equal(draftsListIdentity(reply.draft), "reply\nm8");
 });
+
+test("`#2862 vibe-talk-windowed-lists-setting`: a seam is counted from as far out as Message loading says, and from Balanced's 600 px when nothing says", async () => {
+  const { createIslandView, GAP_FILL_MARGIN_PX } = await moduleForTests("src/view/channel/islandview.ts");
+  const key = "a|b";
+  // One seam, standing `below` px under the bottom of an 800 px band; its fills are held off (a search's
+  // filter stands) so only the count, which reads the margin the same way the fill does, is asked.
+  const asked = (margin, below) => {
+    const counted = [];
+    const seam = { hasAttribute: (name) => name === "data-island-gap", getAttribute: () => key,
+      getBoundingClientRect: () => ({ top: 800 + below, bottom: 820 + below }) };
+    const islands = createIslandView({
+      list: () => ({ children: [seam] }),
+      area: () => ({ clientHeight: 800, getBoundingClientRect: () => ({ top: 0 }) }),
+      canon: () => ({ views: new Map([["flat", { gaps: [{ olderId: "a", newerId: "b", count: null }] }]]) }),
+      viewKey: () => "flat",
+      view: () => "flat",
+      budget: () => ({ newestRows: 200, islandRows: 200 }),
+      filtering: () => true,
+      countBetween: (older, newer) => { counted.push(`${older}|${newer}`); return new Promise(() => {}); },
+      ...(margin === undefined ? {} : { fillMarginPx: () => margin }),
+    });
+    islands.onScroll();
+    return counted.length;
+  };
+  assert.equal(GAP_FILL_MARGIN_PX, 600);
+  // Nothing said, or something unusable: Balanced's margin.
+  for (const margin of [undefined, null, -5, Number.NaN]) {
+    assert.equal(asked(margin, 400), 1, `${margin}: a seam 400 px out was not counted`);
+    assert.equal(asked(margin, 700), 0, `${margin}: a seam 700 px out was counted`);
+  }
+  // Lazy's 200 px waits for the seam to come near; Eager's 1600 px reaches well past Balanced's.
+  assert.deepStrictEqual([asked(200, 150), asked(200, 400)], [1, 0], "Lazy's margin was not the one read");
+  assert.deepStrictEqual([asked(1600, 1500), asked(1600, 1700)], [1, 0], "Eager's margin was not the one read");
+});
