@@ -1744,6 +1744,102 @@ so pinned older builds keep reading the records and ignore the header field.
 `agentctl list` and `agentctl status` rows already carry `managed_by` and
 now also `children_count`, the number of direct children in this registry.
 
+**Team mode (Rust edition only, #2923).** Team mode is an opinionated
+org-tree layer over the control tree, switched on per registry in
+`REGISTRY/team-mode.json` (schema `agentctl-team-mode/v1`). It is not the
+`team` recovery family (`team verify` and its siblings): its commands are
+`agentctl report` and `agentctl set --team-role`, and with no
+`team-mode.json` every command behaves exactly as without it. Everything in
+team mode is advisory and fail-open: nothing refuses a start, a send, a
+land, or a stop.
+
+```json
+{
+  "schema": "agentctl-team-mode/v1",
+  "enabled": true,
+  "direct_report_cap": 5,
+  "idle_hours": 12,
+  "report_due_et": "21:00",
+  "missing_row_grace_hours": 2,
+  "misc_lieutenant": "misc",
+  "retention_days": 400,
+  "external_managers": []
+}
+```
+
+- **Daily report rows.** A manager writes one row per direct report per
+  Eastern report day:
+
+  ```sh
+  agentctl report write lane-a --state productive --deliverable 'landed abc1234' --next 'gate the follow-up'
+  agentctl report write lane-b --state blocked --blocked-on gate-queue --next 'waive or fix at 09:00 ET'
+  agentctl report list --manager coordinator
+  agentctl report prune --before 2026-01-01 --apply
+  ```
+
+  States are `productive`, `blocked` (which requires `--blocked-on` naming
+  the holder who must act next), `idle`, and `dead`. `--deliverable TEXT`
+  repeats; the list is hand-filled from what the manager verified (commits
+  landed, pull requests, issues closed) and is never collected from pushes
+  or transcripts. `--goal` defaults to the agent's recorded goal, `--issue`
+  repeats, `--manager` defaults to the proved caller when it manages the
+  report, else its recorded manager, else the designated coordinator, and
+  `--date` defaults to today (Eastern). Rows live at
+  `REGISTRY/reports/<date>/<report>.json` (schema `agentctl-report/v1`);
+  rewriting a day replaces that report's row. `report list` groups a day's
+  rows by manager and, once the day's due time (`report_due_et`, default
+  21:00 ET) plus `missing_row_grace_hours` (default 2) has passed, names
+  live direct reports with no row, judged by the current tree. Report days
+  past `retention_days` (default 400) are listed as prunable in
+  `health.json`; `report prune` removes them only with `--apply` (dry run
+  otherwise). With team mode off, the `report` commands still work as plain
+  record-keeping.
+- **Roles.** `agentctl set NAME --team-role liaison,coordinator` records
+  team roles drawn from `liaison`, `coordinator`, and `worker`
+  (`--no-team-role` clears them). One agent may hold both liaison and
+  coordinator. The field is who-am-i documentation shown by `list`,
+  `status`, and `tree`; no command enforces it. Older builds warn once
+  about the unknown record key and keep it on rewrite.
+- **The cap.** At most `direct_report_cap` (default 5) **live** direct
+  reports per manager: records whose `managed_by` resolves to the manager
+  and whose lifecycle is `running` or `starting`. Stopped records never
+  count (unlike `children_count`, which counts them). `start`, `adopt`,
+  and `manage` print a warning naming the manager and its live count when
+  an operation would exceed the cap, add `team_warning` to their JSON, and
+  then succeed exactly as without team mode. `agentctl tree` marks
+  over-cap managers; `tree --json` adds each node's `reports_to`,
+  `team_roles`, and `live_children`, plus `over_cap` while team mode is on.
+  One-off workers belong under a `misc` lieutenant (`misc_lieutenant`).
+- **The hourly health duty.** `agentctl watch` (the keeper) runs a
+  `team_health` duty at most once an hour, gated by `team-mode.json` only
+  (it is not a `watch.json` duty name). It cross-checks the tree and the
+  last 7 days of rows against proved process liveness and activity
+  evidence (record file, processed prompts, declared progress file) and
+  sends the keeper-resolved coordinator (`restore.json`'s coordinator
+  wins, else the designation) **one** batched notice naming anomalies:
+  `dead`, `idle` past `idle_hours` (default 12; paused and standing agents
+  are exempt), `missing-row`, `row-disagrees` (a `productive` row the
+  facts contradict, or three straight productive days with no
+  deliverables), `over-cap`, `orphan`, and `unregistered` (a workspace tab
+  running a recognised harness that no record claims). When nothing is
+  wrong it sends nothing. Orphan, unregistered, and missing-row pings
+  repeat at most once per Eastern day per agent; an agent whose manager is
+  in another registry stops being pinged once that manager is acknowledged
+  in `external_managers` (`{"agent": NAME, "registry": PATH}`), and an
+  incomplete census reports no orphan, missing-row, or over-cap findings
+  at all. A missing `liaison` role is recorded in `health.json` only,
+  never sent.
+
+  Team findings live **only** under `team_health` in `health.json`: they
+  never enter `findings`, never set or clear the top-level `ok`, never
+  change `watch --once`'s exit code, and never affect `team verify`'s
+  `watcher-dead-agents` check. A malformed `team-mode.json` disables the
+  duty for that pass and names the error there; an undeliverable batch
+  (no coordinator resolved, the coordinator unreachable, the send failed)
+  is recorded with its reason and retried next hour. The notice carries a
+  deterministic message id, a one-hour TTL, and the `team-health`
+  supersede key, so a restarted keeper never sends a second copy.
+
 **Handing the coordinator role over.** Inter-team delivery (`agent-teams`)
 follows the designation, but only through declarations that name the
 registry; one pinned to the old coordinator's name keeps delivering into its

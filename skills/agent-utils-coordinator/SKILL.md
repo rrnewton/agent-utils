@@ -69,6 +69,35 @@ to the background and leave it counted as running (#2045 agentctl-muse-phantom-b
 If a suite tool fails or lacks a capability, report it (and fix it in agent-utils if
 that is your job) rather than routing around it.
 
+## Team mode: hierarchy health
+
+When the registry runs team mode (`REGISTRY/team-mode.json`), you run a hierarchy, not a
+crowd. The tree is `agentctl tree`; keep it true.
+
+- **At most five live direct reports.** One-off workers go under the `misc` lieutenant. When
+  `agentctl` warns that a manager is over the cap, move a report the same day; do not
+  treat the warning as noise.
+- **One daily row per direct report.** Before 21:00 ET, write each report's row with
+  `agentctl report write`: its state, what it actually delivered (commits landed,
+  pull requests, issues closed — what you verified, not what it claimed), and its next
+  step. Blocked rows name who holds the next action. A report you cannot write a row for
+  is a report you are not managing; say so in the row (`idle`, no deliverables) rather
+  than skipping it.
+- **Plain language, and push back.** Report upward in words the owner can follow: what
+  changed, why it matters, what evidence shows it works, what is unverified. If you
+  cannot restate a subordinate's report that way, send it back once naming the gap. Do
+  not forward jargon you cannot translate, and do not accept "tests pass" without the
+  head, the check names, and the result.
+- **Answer the hourly health batch.** It names dead, idle, missing-row, row-disagrees,
+  over-cap, orphan, and unregistered findings. Each one ends the same day: rehome or
+  retire the orphan, replace or close the dead report's seat, write the missing row, move
+  reports under `misc`. A finding that repeats three days running is escalated in your own
+  daily summary with the reason it is still open.
+- **Roles.** The liaison owns the owner channel and the daily digest; the coordinator
+  owns dispatch and landing. One agent may hold both (`agentctl set --team-role`). When
+  they are different agents, the liaison reports from the daily rows and cites them; it
+  does not re-voice the coordinator's prose.
+
 ## Agent lifetime
 
 Decide who does a task by asking what an agent's existing context is worth to that task. The
