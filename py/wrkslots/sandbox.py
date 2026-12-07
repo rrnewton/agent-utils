@@ -1610,7 +1610,13 @@ def _target_fd_path(target: str) -> tuple[int, str]:
     path component after resolution cannot redirect the mount (#1583).
     """
 
-    descriptor = os.open(target, os.O_PATH | os.O_CLOEXEC)
+    try:
+        descriptor = os.open(target, os.O_PATH | os.O_CLOEXEC)
+    except OSError as exc:
+        raise MountError(
+            f"open mount target {target!r}: {exc.strerror or exc}",
+            exc.errno or 0,
+        ) from exc
     return descriptor, f"/proc/self/fd/{descriptor}"
 
 
