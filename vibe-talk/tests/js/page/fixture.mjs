@@ -2549,6 +2549,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         reply_dismissals: view === "main" && page.threads.length > 0 && !url.searchParams.get("before")
           ? replyDismissals(messages, page.dealtWith) : undefined,
         pins_revision: page.servePinsRevision ? page.pinsRevision : undefined,
+        // `#2919 thread-picker-pinned-paging`: the thread pins' revision, as the server carries it.
+        thread_pins_revision: page.threadPinsRevision,
         // `#2279`: the menu labels' revision, when a test turns it on (a server with a store).
         labels_revision: page.serveLabelsRevision ? page.labelsRevision : undefined,
         bookmark: page.servedBookmark(),
@@ -2789,6 +2791,20 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     pendingPinWrites: [],
     /** Make every pin request fail as a dropped connection does: the fetch itself rejects. */
     pinNetworkDown: false,
+    /**
+     * `#2919 thread-picker-pinned-paging`: the thread pins this fake server keeps, thread id →
+     * `{pinned, updated_ms}` — a real little store, as the server's `thread_pins` is: an unpin is
+     * kept as a record, and the pinned-threads route reads the same records back.
+     */
+    threadPinRecords: new Map(),
+    /** The thread pins' revision, moved by every change, as the server's is. */
+    threadPinsRevision: 0,
+    /** Every thread-pin write, as `{method, id}`, in order. */
+    threadPinCalls: [],
+    /** Every pinned-threads read's path, in order. */
+    pinnedThreadsCalls: [],
+    /** `{status, error, detail}` for pinned-threads reads to answer with instead, or null. */
+    pinnedThreadsFailure: null,
     /** Drop every request, as a lost connection does (`#2730`). */
     networkDown: false,
     /**
@@ -4259,6 +4275,97 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         if (changed) page.pinsRevision += 1;
         return json(200, answer({ message_id: id, pinned: false, changed, unpinned: [],
           revision: page.pinsRevision }));
+      }
+      // `#2919 thread-picker-pinned-paging`. The thread pins, as the server keeps them
+      // (`#1550 thread-list-pins`): explicit records listed by thread id, writes idempotent and
+      // recording an unpin, and the pinned-threads route answering effective pins (explicit plus
+      // bang-bound defaults from held roots) as summaries, keyset-paged newest activity first.
+      const threadPinRoute = /^\/api\/v1\/channels\/([^/?]+)\/thread-pins(?:\/([^/?]+))?$/.exec(String(path));
+      if (threadPinRoute) {
+        const method = (options && options.method) || "GET";
+        if (!threadPinRoute[2]) {
+          return json(200, { channel: page.channels[0],
+            records: [...page.threadPinRecords.entries()].sort(([a], [b]) => (a < b ? -1 : 1))
+              .map(([thread_id, record]) => ({ thread_id, pinned: record.pinned, updated_ms: record.updated_ms })),
+            revision: page.threadPinsRevision });
+        }
+        const id = decodeURIComponent(threadPinRoute[2]);
+        page.threadPinCalls.push({ method, id });
+        const pinned = method === "PUT";
+        const held = page.threadPinRecords.get(id);
+        const changed = !held || held.pinned !== pinned;
+        if (changed) {
+          page.threadPinRecords.set(id, { pinned, updated_ms: page.clock() + page.threadPinsRevision });
+          page.threadPinsRevision += 1;
+        }
+        return json(200, { channel: page.channels[0], thread_id: id, pinned, changed,
+          revision: page.threadPinsRevision });
+      }
+      const pinnedThreadsRoute = /^\/api\/v1\/channels\/([^/?]+)\/pinned-threads(?:\?([^#]*))?$/.exec(String(path));
+      if (pinnedThreadsRoute) {
+        page.pinnedThreadsCalls.push(String(path));
+        if (page.pinnedThreadsFailure) {
+          const { status, error, detail } = page.pinnedThreadsFailure;
+          return json(status, { error, detail });
+        }
+        const query = new URLSearchParams(pinnedThreadsRoute[2] || "");
+        const limit = Math.min(99, Math.max(1, Number(query.get("limit")) || 50));
+        const before = query.get("before");
+        let boundary = null;
+        if (before) {
+          const cut = before.indexOf(":");
+          const ms = cut > 0 ? Number(before.slice(0, cut)) : NaN;
+          if (!Number.isInteger(ms) || ms < 0 || !before.slice(cut + 1)) {
+            return json(400, { error: "bad_request", detail: "before must be a continuation returned by this route" });
+          }
+          boundary = { ms, id: before.slice(cut + 1) };
+        }
+        const agentOf = (content) => {
+          const first = String(content || "").split(/\s+/).find((word) => word !== "") || "";
+          const name = first.startsWith("!@") ? first.slice(2) : "";
+          const reserved = ["archive", "agents", "locks", "bridges", "aliases", "turnover-pins", "restore", "restore-reports", "lean-settings"];
+          return name && name.length <= 32 && /^[a-z][a-z0-9-]*$/.test(name) && !reserved.includes(name) ? name : null;
+        };
+        const roots = new Map(page.messages.filter((m) => m.thread && m.thread.is_root === true)
+          .map((m) => [String(m.thread.id), m]));
+        const effective = new Map();
+        for (const [id, root] of roots) {
+          if (agentOf(root.content)) {
+            effective.set(id, { pinMs: Date.parse(root.timestamp) || 0 });
+          }
+        }
+        for (const [id, record] of page.threadPinRecords) {
+          if (record.pinned) effective.set(id, { pinMs: record.updated_ms });
+          else effective.delete(id);
+        }
+        const summaryOf = (id, pinMs) => {
+          const known = page.threads.find((thread) => String(thread.id) === id);
+          if (known) return boundSummary({ ...known, pinned: true });
+          const root = roots.get(id);
+          if (root) {
+            const replies = page.messages.filter((m) => m.thread && String(m.thread.id) === id);
+            const at = Math.max(...replies.map((m) => Date.parse(m.timestamp) || 0), Date.parse(root.timestamp) || 0);
+            const line = String(root.content || "").split("\n").map((part) => part.trim()).find((part) => part !== "") || "Thread";
+            return boundSummary({ id, root, title: line.length > 80 ? `${line.slice(0, 79)}…` : line,
+              reply_count: root.thread.reply_count ?? null, reply_count_exact: root.thread.reply_count_exact === true,
+              updated_at: new Date(at).toISOString(), pinned: true });
+          }
+          return boundSummary({ id, root: null, title: "Thread", reply_count: null, reply_count_exact: false,
+            updated_at: new Date(pinMs).toISOString(), pinned: true });
+        };
+        const all = [...effective.entries()].map(([id, { pinMs }]) => {
+          const summary = summaryOf(id, pinMs);
+          return { id, summary, at: Date.parse(summary.updated_at) || pinMs };
+        }).sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : -1));
+        const rest = boundary ? all.filter((row) => row.at < boundary.ms
+          || (row.at === boundary.ms && row.id < boundary.id)) : all;
+        const pageRows = rest.slice(0, limit);
+        const hasMore = rest.length > limit;
+        const last = pageRows[pageRows.length - 1];
+        return json(200, { channel: page.channels[0],
+          threads: pageRows.map((row) => row.summary).reverse(),
+          has_more: hasMore, next_before: hasMore && last ? `${last.at}:${last.id}` : null,
+          total: all.length, revision: page.threadPinsRevision });
       }
       // `#240 reading-bookmark`. One bookmark, kept by the server's rule.
       const bookmarkRoute = /^\/api\/v1\/channels\/([^/?]+)\/bookmark(?:\?if_revision=(-?\d+))?$/.exec(String(path));
@@ -8536,6 +8643,28 @@ function delayedReply(page) {
 const threadOptions = (page) =>
   page.el("thread-select").children.map((option) => [option.value, option.textContent]);
 
+// `#2919 thread-picker-pinned-paging`. The picker's pop-up, which hangs off the document root.
+const pickerPopup = (page) => page.documentElement.querySelectorAll(".thread-picker-popup")[0] || null;
+const pickerRows = (page) => page.documentElement.querySelectorAll(".thread-picker-thread")
+  .map((row) => ({ value: row.getAttribute("data-value"), pinned: row.hasAttribute("data-pinned"),
+    current: row.hasAttribute("data-current"), row }));
+const pickerRowIds = (page) => pickerRows(page).map((row) => String(row.value).replace(/^thread:/, ""));
+const pickerPageLabel = (page) =>
+  (page.documentElement.querySelectorAll(".thread-picker-pagelabel")[0] || {}).textContent || "";
+const pickerPageButton = (page, label) => page.documentElement.querySelectorAll(".thread-picker-pagebutton")
+  .find((button) => button.getAttribute("aria-label") === label) || null;
+const pickerPinnedToggle = (page) =>
+  page.documentElement.querySelectorAll(".thread-picker-pinned-toggle")[0] || null;
+const pickerNote = (page) =>
+  (page.documentElement.querySelectorAll(".thread-picker-note")[0] || {}).textContent || "";
+const pickerRetry = (page) =>
+  page.documentElement.querySelectorAll(".thread-picker-retry")[0] || null;
+/** Open the picker's pop-up the way a finger does, and let its reads land. */
+async function openPicker(page) {
+  await page.el("thread-select").dispatch("pointerdown");
+  await page.settle();
+}
+
 // --- one name, one age scale, and the Threads screen (`#194 thread-picker-polish`) ---------------
 //
 // The owner, from a phone screenshot of an open thread: "I would like that thread identity at the
@@ -11038,6 +11167,8 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   storedPin, storedTexts, summaryText, tagOf, tagged, takesASide, tallChannel, tallColumns,
   tapArrow, tapBookmarkClear, tapKind, tapPin, tapRow, test, testsDefined, textOfRow, threadBadge,
   threadButton, threadData, threadHistory, threadOptions, threadPage, threadedService,
+  openPicker, pickerNote, pickerPageButton, pickerPageLabel, pickerPinnedToggle, pickerPopup,
+  pickerRetry, pickerRowIds, pickerRows,
   threadsHistory, throughHere, timelineAnswer, timelineReads, tokenValues, touchAt, turnDone,
   turnSummariesOn, turnTodoOn, twoColumnServer, twoColumns, twoServices, typeAndPause, typedFrames,
   typingPaused, unfiltered, unpackData, unpackPage, unpackRows, unpackedRow, unreadChip, unreadSaid,

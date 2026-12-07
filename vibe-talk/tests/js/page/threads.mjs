@@ -27,6 +27,8 @@ import { PAGE_CODE, brokenModule, BASE_CSS, BIG, BIG_ROOT, CHANNEL, CHARS_PER_LI
   scrollToGap, search, sentWithoutKey, showDiscord, shownIds, sideAtFoot, sideIds, sideRow, signIn,
   sourceConstant, sseMessage, sseUpdate, stackPlaces, startTalking, statusText, tagOf, tallChannel,
   test, threadBadge, threadButton, threadData, threadOptions, threadPage, threadedService,
+  openPicker, pickerNote, pickerPageButton, pickerPageLabel, pickerPinnedToggle, pickerPopup,
+  pickerRetry, pickerRowIds, pickerRows,
   timelineAnswer, twoColumnServer, twoColumns, unpackData, unpackPage, unpackRows, unpackedRow,
   putReplyDown, untilDeepLink, upstreamReadButton, viewOf, wideCard, replyArrowOf, REPLY_DOUBLE_TAP_MS } from "./fixture.mjs";
 
@@ -174,7 +176,7 @@ test("ages read as days and hours, never 42h, on one compact scale", async () =>
   }
 });
 
-test("the picker lists the views, then one screenful of threads, newest first; the older ones are the thread list's", async () => {
+test("the picker lists the views, then one screenful of threads, newest first; the older ones are its next pages", async () => {
   const page = newPage();
   page.threadingSupported = true;
   await signIn(page);
@@ -190,10 +192,207 @@ test("the picker lists the views, then one screenful of threads, newest first; t
   assert.equal(offered.length, 4 + cap, "the picker listed more than one screenful");
   // `#281 view-keys`. No "… Older threads" opening a screen of its own: the thread list has them all.
   assert.ok(!offered.some(([value]) => value === "older"), "the picker still offers a way to the Threads screen");
+  // `#2919 thread-picker-pinned-paging`: the rest are the picker's own next pages. Page 1 stands
+  // in the pop-up chronological (oldest of the page at the top); Back shows the older page and
+  // the select's options follow it.
+  await openPicker(page);
+  assert.deepStrictEqual(pickerRowIds(page),
+    Array.from({ length: cap }, (_, i) => `spaces/A/threads/r${11 - cap + 1 + i}`),
+    "page 1 is not the newest screenful, oldest of it at the top");
+  assert.equal(pickerPageLabel(page), "Page 1 of 2");
+  assert.equal(pickerPageButton(page, "Newer threads").disabled, true, "Forward stands live on page 1");
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.equal(pickerPageLabel(page), "Page 2 of 2");
+  assert.deepStrictEqual(pickerRowIds(page), ["spaces/A/threads/r0", "spaces/A/threads/r1", "spaces/A/threads/r2", "spaces/A/threads/r3"]);
+  assert.deepStrictEqual(threadOptions(page).slice(4).map(([value]) => value),
+    ["thread:spaces/A/threads/r3", "thread:spaces/A/threads/r2", "thread:spaces/A/threads/r1", "thread:spaces/A/threads/r0"],
+    "the select's options did not follow to page 2");
+  assert.equal(pickerPageButton(page, "Older threads").disabled, true, "Back stands live on the oldest page");
+  await pickerPageButton(page, "Newer threads").click();
+  await page.settle();
+  assert.equal(pickerPageLabel(page), "Page 1 of 2", "Forward did not come back to page 1");
   // A desk wide enough is offered two columns too, the fourth view, before the threads.
   await page.setDesk(true);
   assert.deepStrictEqual(threadOptions(page).slice(0, 4),
     [["main", "Main"], ["flat", "All"], ["threads", "Thread list"], ["columns", "Two columns"]]);
+});
+
+/** A server of `count` thread summaries, s1 the newest, paged ten at a time on one cursor. */
+function pagedSummaries(page, count, failOlderOnce = false) {
+  const all = Array.from({ length: count }, (_, i) => agedSummary(page, i + 1, (i + 1) * 5));
+  const cursor = "opaque cursor /&?";
+  const standard = page.timeline;
+  let failures = failOlderOnce ? 1 : 0;
+  page.timeline = async (path) => {
+    const url = new URL(path, "http://fixture.test");
+    if (url.searchParams.get("view") !== "threads") {
+      const answer = JSON.parse(await (await standard(path)).text());
+      return json(200, { ...answer, has_more: true, next_before: "older-history" });
+    }
+    const before = url.searchParams.get("before");
+    if (before === cursor && failures > 0) {
+      failures -= 1;
+      return json(502, { error: "discord_error", detail: "the provider is down" });
+    }
+    const slice = before === cursor ? all.slice(10) : all.slice(0, 10);
+    return json(200, timelineAnswer({ view: "threads", threads: [...slice].reverse(), has_threads: true,
+      has_more: before !== cursor, next_before: before !== cursor ? cursor : null,
+      thread_pins_revision: page.threadPinsRevision }));
+  };
+  return all;
+}
+
+test("`#2919 thread-picker-pinned-paging`: Back past the held threads reads the older page on the server's cursor, and the label learns the total", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  const all = pagedSummaries(page, 20);
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+  await openPicker(page);
+  const reads = () => page.timelineCalls.filter((call) => /view=threads/.test(call));
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(0, 8).map((thread) => thread.id).reverse(),
+    "page 1 is not the newest eight");
+  assert.equal(pickerPageLabel(page), "Page 1", "the label claimed a total before the walk ended");
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(8, 10).map((thread) => thread.id).reverse(),
+    "page 2 is not the rest of what the store holds");
+  assert.equal(reads().length, 1, "paging within the held threads read the server");
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.equal(reads().length, 2, "Back past the held threads did not read exactly one older page");
+  assert.equal(new URL(reads().at(-1), "http://fixture.test").searchParams.get("before"), "opaque cursor /&?",
+    "the older read did not step on the server's cursor");
+  // Page 2 stood short (two threads held of its eight): the read fills it where it stands
+  // rather than jumping over the threads it brought, and the total is known now.
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(8, 16).map((thread) => thread.id).reverse(),
+    "the older read did not fill the standing page");
+  assert.equal(pickerPageLabel(page), "Page 2 of 3");
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(16, 20).map((thread) => thread.id).reverse());
+  assert.equal(pickerPageLabel(page), "Page 3 of 3");
+  assert.equal(pickerPageButton(page, "Older threads").disabled, true);
+  await pickerPageButton(page, "Newer threads").click();
+  await page.settle();
+  assert.equal(pickerPageLabel(page), "Page 2 of 3", "Forward did not return a page");
+});
+
+test("`#2919 thread-picker-pinned-paging`: a failed older read keeps the page standing and Retry lands it", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  const all = pagedSummaries(page, 20, true);
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+  await openPicker(page);
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.equal(pickerPageLabel(page), "Page 2");
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.match(pickerNote(page), /Could not load older threads/, "the failure was not said in the pane");
+  assert.equal(pickerPageLabel(page), "Page 2", "the failed turn moved the reader anyway");
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(8, 10).map((thread) => thread.id).reverse(),
+    "the failed turn took the standing rows away");
+  await pickerRetry(page).click();
+  await page.settle();
+  assert.equal(pickerPageLabel(page), "Page 2 of 3", "Retry did not land the older page");
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(8, 16).map((thread) => thread.id).reverse(),
+    "Retry did not fill the standing page");
+});
+
+test("`#2919 thread-picker-pinned-paging`: the Pinned filter finds a pinned thread off page 1 and opens it", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  const all = pagedSummaries(page, 12);
+  const bangRoot = message({ id: "900", content: "!@agent-one please look at this",
+    timestamp: new Date(page.clock() - 55 * 3600000).toISOString(),
+    thread: { id: all[10].id, root_message_id: "900", is_root: true, reply_count: 1, reply_count_exact: true } });
+  page.messages = [bangRoot];
+  page.threadPinRecords.set(all[11].id, { pinned: true, updated_ms: page.clock() - 100 * 3600000 });
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" }), bangRoot]);
+  await openPicker(page);
+  assert.ok(!pickerRowIds(page).includes(all[11].id), "the premise: the pinned thread stands on page 1");
+  const toggle = pickerPinnedToggle(page);
+  assert.equal(toggle.getAttribute("aria-pressed"), "false");
+  assert.equal(toggle.getAttribute("aria-label"), "Show only pinned threads");
+  await toggle.click();
+  await page.settle();
+  assert.equal(pickerPinnedToggle(page).getAttribute("aria-pressed"), "true", "the toggle did not take");
+  assert.deepStrictEqual(pickerRowIds(page), [all[11].id, all[10].id],
+    "the filter did not list exactly the explicit pin and the bang-bound default, oldest first");
+  assert.ok(pickerRows(page).every((row) => row.pinned), "a filtered row wears no pin");
+  assert.equal(pickerPageLabel(page), "Page 1 of 1");
+  assert.equal(page.pinnedThreadsCalls.length, 1, "the filter read the pinned route more than once");
+  const row = pickerRows(page).find((one) => one.value === `thread:${all[11].id}`).row;
+  await row.descendants().find((node) => node.className === "thread-picker-open").click();
+  await page.settle();
+  assert.equal(page.el("thread-select").value, `thread:${all[11].id}`, "choosing the pinned thread did not open it");
+  assert.equal(pickerPopup(page).hidden, true, "the pop-up stayed up over the opened thread");
+});
+
+test("`#2919 thread-picker-pinned-paging`: unpinning in the filter empties it honestly, and the filter keeps the open thread out", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  const all = pagedSummaries(page, 12);
+  page.threadPinRecords.set(all[11].id, { pinned: true, updated_ms: page.clock() - 3600000 });
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+  await openPicker(page);
+  await pickThread(page, `thread:${all[2].id}`);
+  await pickerPinnedToggle(page).click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), [all[11].id], "the unpinned open thread stood in the filtered list");
+  assert.ok(threadOptions(page).some(([value]) => value === `thread:${all[2].id}`),
+    "the select lost the open thread's option under the filter");
+  const row = pickerRows(page)[0].row;
+  await row.descendants().find((node) => node.className === "thread-pin").click();
+  await page.settle();
+  assert.deepStrictEqual(page.threadPinCalls, [{ method: "DELETE", id: all[11].id }], "the unpin was not written");
+  assert.deepStrictEqual(pickerRowIds(page), [], "the unpinned row stayed in the filtered list");
+  assert.equal(pickerNote(page), "No pinned threads");
+  await pickerPinnedToggle(page).click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), all.slice(0, 8).map((thread) => thread.id).reverse(),
+    "turning the filter off did not return to the shortlist");
+});
+
+test("`#2919 thread-picker-pinned-paging`: the place is kept across close and reopen, and a reload starts fresh", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  const all = pagedSummaries(page, 20);
+  page.threadPinRecords.set(all[15].id, { pinned: true, updated_ms: page.clock() - 3600000 });
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+  await openPicker(page);
+  await pickerPageButton(page, "Older threads").click();
+  await page.settle();
+  assert.equal(pickerPageLabel(page), "Page 2");
+  // The toolbar button toggles the pop-up shut; reopening keeps the page.
+  await page.el("thread-select").dispatch("pointerdown");
+  await page.settle();
+  assert.equal(pickerPopup(page).hidden, true, "the second tap did not close the pop-up");
+  await openPicker(page);
+  assert.equal(pickerPageLabel(page), "Page 2", "reopening lost the page");
+  await pickerPinnedToggle(page).click();
+  await page.settle();
+  assert.deepStrictEqual(pickerRowIds(page), [all[15].id]);
+  await press(page, page.el("thread-select"), "Escape");
+  assert.equal(pickerPopup(page).hidden, true, "Escape did not close the pop-up");
+  await openPicker(page);
+  assert.equal(pickerPinnedToggle(page).getAttribute("aria-pressed"), "true", "reopening lost the filter");
+  assert.deepStrictEqual(pickerRowIds(page), [all[15].id], "reopening lost the filtered rows");
+  const again = reloadWith(page.storage, [message({ id: "300", content: "main channel announcement" })], (p) => {
+    p.threadingSupported = true;
+    pagedSummaries(p, 20);
+    p.threadPinRecords.set(all[15].id, { pinned: true, updated_ms: p.clock() - 3600000 });
+  });
+  await reopenedChannel(again);
+  await openPicker(again);
+  assert.equal(pickerPageLabel(again), "Page 1", "a reload kept the old page");
+  assert.equal(pickerPinnedToggle(again).getAttribute("aria-pressed"), "false", "a reload kept the filter on");
 });
 
 test("`#281 view-keys`: the thread list pages back on the server's cursor where it stands, and a card opens its thread across the window, Back coming back to the list", async () => {

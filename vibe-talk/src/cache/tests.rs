@@ -1461,6 +1461,132 @@ fn thread_records_need_replies_and_their_activity_only_moves_forward() {
     );
 }
 
+/// `#2919 thread-picker-pinned-paging`: the copy's pinned threads — explicit pins and
+/// bang-bound defaults resolved against held roots and records, keyset-paged by activity.
+#[test]
+fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
+    let fx = Fixture::new("cache-pinned-threads");
+    let root_of = |id: &str, content: &str, at: i64, replies: u64| {
+        let mut root = message(id, "ada", content, at);
+        root.thread = Some(MessageThread {
+            class: None,
+            hue: None,
+            display_name: None,
+            summary: None,
+            id: id.to_owned(),
+            root_message_id: Some(mid(id)),
+            is_root: true,
+            broadcast: false,
+            reply_count: Some(replies),
+            reply_count_exact: true,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        root
+    };
+    fx.list(
+        vec![
+            root_of("m1", "!@agent-one look at this", T0, 1),
+            root_of("m2", "an ordinary thread", T0 + STEP, 1),
+            root_of("m3", "a thread nobody answered", T0 + 3 * STEP, 0),
+        ],
+        T0 + 4 * STEP,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("m1".to_owned()),
+        vec![reply("r1", "m1", "on it", T0 + 5 * STEP)],
+        T0 + 5 * STEP,
+        None,
+    );
+    fx.list_scope(
+        Scope::Thread("m2".to_owned()),
+        vec![reply("r2", "m2", "done", T0 + 2 * STEP)],
+        T0 + 5 * STEP,
+        None,
+    );
+    let explicit = vec![
+        ("m2".to_owned(), true, T0 + 9 * STEP),
+        ("m3".to_owned(), true, T0 + 8 * STEP),
+        ("ghost".to_owned(), true, T0 + 7 * STEP),
+    ];
+    let excluded = std::collections::HashSet::new();
+    let first = fx
+        .cache
+        .pinned_threads(&fx.chan, &explicit, &excluded, 2, None)
+        .served()
+        .expect("served");
+    assert!(first.complete, "the copy answered whole");
+    assert_eq!(first.total, 4);
+    assert!(first.has_more);
+    assert_eq!(
+        first
+            .rows
+            .iter()
+            .map(|row| row.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ghost", "m1"],
+        "newest activity first: the bare pin by its pin time, then the bang-bound thread"
+    );
+    assert!(first.rows[0].root.is_none() && first.rows[0].record.is_none());
+    assert_eq!(first.rows[0].activity_ms, T0 + 7 * STEP);
+    assert_eq!(first.rows[1].activity_ms, T0 + 5 * STEP);
+    assert!(first.rows[1].root.is_some() && first.rows[1].record.is_some());
+    let cursor = first.next_before.clone().expect("a cursor");
+    let (ms, id) = cursor.split_once(':').expect("a keyset cursor");
+    let second = fx
+        .cache
+        .pinned_threads(
+            &fx.chan,
+            &explicit,
+            &excluded,
+            2,
+            Some((ms.parse().expect("ms"), id)),
+        )
+        .served()
+        .expect("served");
+    assert_eq!(
+        second
+            .rows
+            .iter()
+            .map(|row| row.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["m3", "m2"]
+    );
+    assert!(!second.has_more && second.next_before.is_none());
+    // The zero-reply pin stands with its root and no record.
+    assert!(second.rows[0].root.is_some() && second.rows[0].record.is_none());
+    assert_eq!(second.rows[0].activity_ms, T0 + 3 * STEP);
+
+    // A recorded unpin takes the bang-bound default away; an excluded thread is left out.
+    let mut unpinned = explicit.clone();
+    unpinned.push(("m1".to_owned(), false, T0 + 10 * STEP));
+    let excluded: std::collections::HashSet<String> = ["m2".to_owned()].into_iter().collect();
+    let rest = fx
+        .cache
+        .pinned_threads(&fx.chan, &unpinned, &excluded, 10, None)
+        .served()
+        .expect("served");
+    assert_eq!(rest.total, 2);
+    assert_eq!(
+        rest.rows
+            .iter()
+            .map(|row| row.thread_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["ghost", "m3"]
+    );
+}
+
 #[test]
 fn unrouted_channels_old_rows_and_coverage_below_the_age_limit_are_never_written() {
     let fx = Fixture::with_limits(
