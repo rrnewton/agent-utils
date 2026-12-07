@@ -95,8 +95,22 @@ export function createLinkJumps(): LinkJumps {
     levels(levels) {
       const top = linkJumps[linkJumps.length - 1];
       if (!top) return levels;
-      // Screens and menus the reader opens while the jump loads are theirs, never the jump's.
-      if (top.landed === null) return [...top.below, "jump", ...levels.filter(ownLevel)];
+      // Screens and menus the reader opens while the jump loads are theirs, never the jump's. One
+      // already open under it (`below`) is counted there, not again over it: a jump taken from
+      // outside the window (`#2863`'s pop-out) leaves such a menu up, where a tap in the window
+      // would have put it away first.
+      if (top.landed === null) {
+        const counted = new Map<string, number>();
+        for (const tag of top.below) if (ownLevel(tag)) counted.set(tag, (counted.get(tag) ?? 0) + 1);
+        const opened = levels.filter((tag) => {
+          if (!ownLevel(tag)) return false;
+          const under = counted.get(tag) ?? 0;
+          if (under === 0) return true;
+          counted.set(tag, under - 1);
+          return false;
+        });
+        return [...top.below, "jump", ...opened];
+      }
       let common = 0;
       while (common < top.landed.length && top.landed[common] === levels[common]) common += 1;
       // Not while a return under it is putting a place back: what is open then is on its way.

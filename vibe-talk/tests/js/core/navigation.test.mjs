@@ -155,6 +155,21 @@ test("`#624 voice-page-modularity`: a jump is a level over what was open, a late
   assert.equal(ownLevel("menu:x") && ownLevel("help") && !ownLevel("thread"), true);
 });
 
+test("`#2863 vibe-talk-message-pop-out`: a jump taken while a menu is already up counts that menu once, under the jump, while it loads and after it lands", () => {
+  const { createLinkJumps } = NAVIGATION;
+  const jumps = createLinkJumps();
+  const spot = { place: null, column: "main", pinned: false, anchor: null, offset: 0, focus: null };
+  const jump = { spot, below: ["menu:drafts"], landed: null };
+  jumps.take(jump);
+  assert.deepStrictEqual(jumps.levels(["menu:drafts"]), ["menu:drafts", "jump"],
+    "the menu open under the jump was counted again over it");
+  assert.deepStrictEqual(jumps.levels(["menu:drafts", "help"]), ["menu:drafts", "jump", "help"],
+    "a screen opened while the jump loads is not its own level over it");
+  jump.landed = ["menu:drafts"];
+  assert.deepStrictEqual(jumps.levels(["menu:drafts"]), ["menu:drafts", "jump"],
+    "landing changed the levels the jump under way had");
+});
+
 test("`#1082 documents-back-chain`: a document jump absorbs its document, and a second document is a level over it", () => {
   const { createLinkJumps } = NAVIGATION;
   const jumps = createLinkJumps();

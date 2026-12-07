@@ -34,6 +34,7 @@ export { createGlossaryView } from "../view/channel/index.ts";
 export { createTimelineView } from "../view/channel/index.ts";
 export { COLLAPSE_OVER_CHARS, FOLD_LESS, FOLD_MORE, createFolding } from "../view/channel/index.ts";
 export { createChannelRows } from "../view/channel/index.ts";
+export { createMessagePopouts } from "../view/channel/index.ts";
 export { createSearchRows } from "../view/channel/index.ts";
 export { SEARCH_OLDER_HITS, SEARCH_OLDER_MS, SEARCH_OLDER_PAGES, SEARCH_OLDER_TAP_MS, createCardGaps, createChannelRefresh, createLiveStream, createMessageBodies, createOutboxRows, createPackControls, createRowDress, createUnpackBlock, mountOlderWalks } from "../view/channel/index.ts";
 export { createRowLinks } from "../view/channel/index.ts";

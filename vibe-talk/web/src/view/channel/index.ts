@@ -295,6 +295,9 @@ export * from "./searchopen.ts";
 export * from "./servicewords.ts";
 export * from "./channelhead.ts";
 export * from "./openinview.ts";
+// `#2863 vibe-talk-message-pop-out`: a message drawn into a window of its own, its links driving this one.
+export { POPOUT_FEATURES, POPOUT_STALE_WORDS, createMessagePopouts, popoutName } from "./popout.ts";
+export type { MessagePopouts, MessagePopoutsDependencies } from "./popout.ts";
 export * from "./freshness.ts";
 export { createPendingReplies } from "./pendingreplies.ts";
 export type { PendingReplies, PendingRepliesDependencies } from "./pendingreplies.ts";

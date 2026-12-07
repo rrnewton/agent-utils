@@ -159,6 +159,7 @@ import {createGlossaryView} from "../view/channel/index.ts";
 import {createTimelineView} from "../view/channel/index.ts";
 import {COLLAPSE_OVER_CHARS, FOLD_LESS, FOLD_MORE, createFolding} from "../view/channel/index.ts";
 import {createChannelRows} from "../view/channel/index.ts";
+import {createMessagePopouts} from "../view/channel/index.ts";
 import {createSearchRows} from "../view/channel/index.ts";
 import {SEARCH_OLDER_HITS, SEARCH_OLDER_MS, SEARCH_OLDER_PAGES, SEARCH_OLDER_TAP_MS, createCardGaps, createChannelRefresh, createLiveStream, createMessageBodies, createOutboxRows, createPackControls, createRowDress, createUnpackBlock, mountOlderWalks} from "../view/channel/index.ts";
 import {createRowLinks} from "../view/channel/index.ts";
@@ -6162,6 +6163,48 @@ const rowDress = createRowDress({
 });
 const { answeredBy, dressChannelRow, dressUnpackedRows } = rowDress;
 
+// `#2863 vibe-talk-message-pop-out`. A message popped out into a window of its own, drawn by this
+// page (web/src/view/channel `createMessagePopouts`): nothing runs in the window, and each in-app
+// link tapped there drives this one — a message link lands here with the `#2080` stay rule
+// (`jumpFromPopout`), a document link opens here. When this page goes away its windows are marked
+// stale; a theme or text-size change here is mirrored onto them.
+const messagePopouts = createMessagePopouts({
+  openWindow: (name, features) => (typeof window.open === "function" ? window.open("", name, features) : null),
+  stylesheets: () => {
+    const links = typeof document.querySelectorAll === "function"
+      ? [...document.querySelectorAll('link[rel="stylesheet"]')] : [];
+    const hrefs = links.map((link) => String(/** @type {HTMLLinkElement} */ (link).href || "")).filter(Boolean);
+    return hrefs.length > 0 ? hrefs : ["/style.css", "/voice.css"];
+  },
+  rootAttributes: () => {
+    const root = document.documentElement;
+    if (!root || typeof root.getAttributeNames !== "function") return [];
+    return root.getAttributeNames().map((name) => /** @type {[string, string]} */ ([name, root.getAttribute(name) || ""]));
+  },
+  renderBodyInto: (body, messages) => { renderBodyInto(body, messages); },
+  channelLabel: (id) => channelLabel(id),
+  keepsInApp: (ref) => keepsInApp(ref),
+  followLink: (ref, shortKind) => { void guardQuietly(() => shellNavigation.jumpFromPopout(ref, shortKind))(); },
+  openDocument: (key) => shellNavigation.jumpToDocumentLink(key),
+  staleLink: () => shellNavigation.showStaleLinkFailure(),
+  showPopped: (channel, message) => {
+    const ref = deepLinkRefOf(/** @type {any} */ ({ ...message, channel_id: message.channel_id || channel }));
+    void guardQuietly(() => shellNavigation.jumpFromPopout({ service: ref.provider, channel: ref.channel, message: ref.message, thread: ref.thread }))();
+  },
+  blocked: () => showError("The browser blocked the new window. Allow pop-ups for this site, then choose Open in window again.", { stay: true }),
+  focusMain: () => {
+    try {
+      if (typeof window.focus === "function") window.focus();
+    } catch {
+      // The browser keeps the focus where it is; the jump has landed either way.
+    }
+  },
+});
+window.addEventListener("pagehide", () => messagePopouts.staleAll());
+if (typeof MutationObserver !== "undefined" && document.documentElement) {
+  new MutationObserver(() => messagePopouts.mirror()).observe(document.documentElement, { attributes: true });
+}
+
 // Drawing a channel row is web/src/view/channel's now (`createChannelRows`, `#624
 // voice-page-modularity`): empty messages, split posts as one, the row and everything on it,
 // its menu, marking read through it, copying, and the channel summary line. Opening a reply
@@ -6207,6 +6250,7 @@ const channelRows = createChannelRows({
   isPinnedId: (id) => isPinnedId(id),
   filterToLabel: (label, row) => filterToLabel(label, row),
   openLabelPicker: (messages, row, anchor) => postFactoLabelsRef?.open(messages, row, anchor),
+  openPopout: (messages) => { messagePopouts.open(String(messages[0]?.channel_id || selectedChannelId() || ""), messages); },
   togglePin: (messages) => togglePin(messages),
   toggleBookmarkAt,
   copyDeepLink,

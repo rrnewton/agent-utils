@@ -861,6 +861,48 @@ function classWords(className) {
   return words;
 }
 
+/**
+ * `#2863 vibe-talk-message-pop-out`. A blank window of the page's origin, as `window.open("", name)`
+ * hands one back: a document of its own (root, head, body, title) for the page to draw into, and an
+ * `importNode` that copies a node as a browser does — its attributes, text and children, and none of
+ * its listeners. Nothing runs in it. `close()` is the reader closing it, which sets `closed`.
+ */
+function fakePopupWindow(name) {
+  const clone = (node) => {
+    const copy = new FakeElement(node.id, node.tagName);
+    copy.textContent = node.textContent;
+    copy.className = node.className;
+    copy.hidden = node.hidden;
+    if (node.namespaceURI) copy.namespaceURI = node.namespaceURI;
+    for (const [key, value] of node.attributes) copy.attributes.set(key, value);
+    copy.append(...node.children.map(clone));
+    return copy;
+  };
+  const documentElement = new FakeElement("", "html");
+  const head = new FakeElement("", "head");
+  const body = new FakeElement("", "body");
+  documentElement.append(head, body);
+  const document = {
+    documentElement, head, body, title: "",
+    createElement: (tag) => new FakeElement("", String(tag).toLowerCase()),
+    createTextNode: (data) => {
+      const node = new FakeElement("", "#text");
+      node.textContent = String(data);
+      return node;
+    },
+    importNode: (node, deep) => {
+      const copy = clone(node);
+      if (!deep) copy.replaceChildren();
+      return copy;
+    },
+  };
+  return {
+    name, document, closed: false, focuses: 0,
+    focus() { this.focuses += 1; },
+    close() { this.closed = true; },
+  };
+}
+
 class FakeElement {
   constructor(id, tagName = "") {
     this.id = id;
@@ -3494,6 +3536,12 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     }
     await page.settle();
   };
+  // `#2863 vibe-talk-message-pop-out`. Every `window.open` the page makes, the windows it got back
+  // (`fakePopupWindow`), and the focus it asked back for this one. `page.popupsBlocked` is a browser
+  // that blocks pop-ups: `open` answers null.
+  page.opens = [];
+  page.popups = [];
+  page.mainFocuses = 0;
   const context = {
     document,
     localStorage,
@@ -3504,6 +3552,21 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     window: {
       AudioContext: function () { return new FakeAudioContext(page); },
       location: { origin: "https://vibe.example", reload: () => { page.reloads = (page.reloads || 0) + 1; } },
+      // `#2863 vibe-talk-message-pop-out`: a blank window of this origin by name, the same one again
+      // while it is open, as a browser answers `window.open("", name, features)`.
+      open: (url, name, features) => {
+        page.opens.push({ url, name, features });
+        if (page.popupsBlocked) return null;
+        let popup = page.popups.find((one) => one.name === name && !one.closed);
+        if (!popup) {
+          popup = fakePopupWindow(name);
+          page.popups.push(popup);
+        }
+        return popup;
+      },
+      focus: () => {
+        page.mainFocuses += 1;
+      },
       // `#429 keyboard-hides-bar`. See `page.viewport`.
       get innerHeight() {
         return page.viewport.layout;

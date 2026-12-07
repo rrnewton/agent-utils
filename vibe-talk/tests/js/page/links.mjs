@@ -9,7 +9,7 @@ import { moduleForTests } from "../../../web/build.mjs";
 
 import { CHANNEL, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
-  cssBlock, cssRules, doneButton, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
+  cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
   replyInStream, rowMore,
   rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
@@ -2356,4 +2356,197 @@ test("`#890 voice-page-linked-highlight`: the × on its note puts the mark out, 
   // And Esc with no mark is Back, as before.
   await press(again, again.el("scroll-area"), "Escape");
   assert.equal(again.el("thread-heading").hidden, true);
+});
+
+// --- `#2863 vibe-talk-message-pop-out` -----------------------------------------------------------------
+//
+// The owner, 2026-11-22: pop a message that references several others out into a window of its own and
+// use it as a floating index, each reference clicked to drive the main window back to it. The page draws
+// the window (`fakePopupWindow` in the fixture stands for the blank window a browser hands back); nothing
+// runs in it, and a tap on one of its links lands the message here with the `#2080` stay rule.
+
+/** The ⋯ menu's Open in window on `row`, chosen as a pointer chooses it. */
+async function openInWindow(page, row) {
+  await rowMoreButton(row).click();
+  const item = rowMoreMenu(row).children.find((node) => node.className === "row-popout-button");
+  assert.ok(item, "the ⋯ menu has no Open in window");
+  await item.click();
+  await page.settle();
+  // The menu's own level goes back through the browser, as choosing any of its items does.
+  if (page.history && page.history.asked.length > 0) await page.traverse();
+  await page.settle();
+  return item;
+}
+
+/** The pop-out's drawing: its root, the message card, and the in-app link drawn in it. */
+function popoutParts(popup) {
+  const root = popup.document.body.children[0];
+  const card = root.children.find((node) => node.className === "popout-message");
+  const link = card.descendants().find((node) => node.tagName === "a" && node.hasAttribute("data-msg"));
+  const show = root.descendants().find((node) => node.className === "popout-show");
+  const stale = root.children.find((node) => node.className === "popout-stale");
+  return { root, card, link, show, stale };
+}
+
+/** A tap at `target` inside the pop-out, heard where the page listens (its drawing's root). */
+async function tapInPopout(page, popup, target, extra = {}) {
+  const event = { target, button: 0, prevented: false, preventDefault() { this.prevented = true; }, ...extra };
+  await popoutParts(popup).root.dispatch("click", event);
+  await page.settle();
+  return event;
+}
+
+test("`#2863 vibe-talk-message-pop-out`: Open in window draws the message into a blank window of its own, and a tap on its link there lands the linked message HERE in the view on screen, as ONE jump entry Back undoes, the window left as it was", async () => {
+  const page = await linkedPage();
+  assert.equal(page.el("thread-select").value, "flat", "fixture: the channel did not open in All");
+  const row = rowWithId(page, "300");
+  const item = await openInWindow(page, row);
+  assert.equal(item.textContent, "Open in window");
+  assert.equal(rowMoreMenu(row).hidden, true, "the ⋯ menu stayed open after choosing Open in window");
+  assert.equal(page.opens.length, 1, "Open in window did not open exactly one window");
+  const [opened] = page.opens;
+  assert.equal(opened.url, "", "the window is not a blank one this page draws into");
+  assert.equal(opened.name, `vibe-talk-message-${CHANNEL.id}-300`, "the window is not named for its message");
+  assert.match(opened.features, /^popup,width=\d+,height=\d+$/, "the window is not asked for as a popup");
+  assert.doesNotMatch(opened.features, /noopener/, "a noopener window could not be drawn into");
+  const [popup] = page.popups;
+  assert.ok(popup.focuses >= 1, "the window was not brought forward");
+
+  // Drawn: the page's own stylesheets by address, a header, and the body as a row draws it, carrying
+  // none of the main document's listeners (each would act on this page's columns, not that window).
+  const doc = popup.document;
+  assert.deepStrictEqual(doc.head.children.map((node) => [node.tagName, node.getAttribute("rel"), node.getAttribute("href")]),
+    [["link", "stylesheet", "/style.css"], ["link", "stylesheet", "/voice.css"]], "the window does not load the page's stylesheets");
+  assert.equal(doc.body.className, "popout-body");
+  assert.match(doc.title, new RegExp(`#${CHANNEL.label}`), "the window's title does not name the channel");
+  const { card, link, show, stale } = popoutParts(popup);
+  assert.equal(card.getAttribute("data-id"), "300");
+  assert.ok(link, "the message's link is not drawn in the window");
+  assert.equal(link.getAttribute("data-msg"), msgMark(CHANNEL.id, "204", "spaces/A/threads/another"));
+  assert.equal(link.listeners.size, 0, "the drawing carried a listener of the main document");
+  assert.equal(link.getAttribute("target"), "_blank", "a link left to the browser would navigate the window away");
+  assert.equal(show.textContent, "Show in main window");
+  assert.equal(stale.hidden, true, "a fresh window says it is stale");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" }, "opening the window left a level on this page's Back");
+
+  // A tap on the link in the window: the reply lands here, in All, where All shows it (the stay rule);
+  // no thread opens, and the jump is one level Back undoes.
+  const beforeTap = page.history.index;
+  const tap = await tapInPopout(page, popup, link);
+  assert.equal(tap.prevented, true, "the tap was left to the browser, which would leave for the chat service");
+  await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
+  assert.equal(page.el("thread-select").value, "flat", "the pop-out's link left All for the thread view");
+  assert.equal(page.el("thread-heading").hidden, true, "the pop-out's link opened the reply's thread");
+  assert.equal(page.history.index - beforeTap, 1, "the jump did not take exactly one entry");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the jump is not one level over the channel");
+  assert.ok(page.mainFocuses >= 1, "the main window did not ask for the focus back");
+  assert.equal(popup.closed, false, "the window closed after a tap");
+  assert.equal(popoutParts(popup).card.getAttribute("data-id"), "300", "the window's drawing changed after a tap");
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" }, "Back did not undo the pop-out's jump");
+
+  // A modified tap is the browser's (a new tab), as on any link here.
+  const modified = await tapInPopout(page, popup, link, { metaKey: true });
+  assert.equal(modified.prevented, false, "a Cmd-tap in the window was taken from the browser");
+
+  // Show in main window lands the popped message itself.
+  await show.click();
+  await page.settle();
+  await untilDeepLink(page, () => rowWithId(page, "300")?.getAttribute("data-landed") === "true");
+
+  // The same message again: the same window, drawn again, not a second one.
+  await openInWindow(page, rowWithId(page, "300"));
+  assert.equal(page.opens.length, 2);
+  assert.equal(page.opens[1].name, opened.name, "the same message asked for a second window");
+  assert.equal(page.popups.length, 1, "the same message stacked a duplicate window");
+
+  // NEGATIVE CONTROL: without the stay rule the same tap opens the reply's thread.
+  const strayed = await linkedPage({ script: await brokenModule([{ file: "src/view/shell/navigation.ts",
+    find: "jumpFromSpot(ref, spot, { stay: true, enter })", replace: "jumpFromSpot(ref, spot, { enter })" }]) });
+  await openInWindow(strayed, rowWithId(strayed, "300"));
+  await tapInPopout(strayed, strayed.popups[0], popoutParts(strayed.popups[0]).link);
+  await untilDeepLink(strayed, () => rowWithId(strayed, "204")?.getAttribute("data-landed") === "true");
+  assert.equal(strayed.el("thread-heading").hidden, false, "the control without the stay rule stayed in All anyway");
+});
+
+test("`#2863 vibe-talk-message-pop-out`: from Documents a tap in the window brings the channel up and lands there; a blocked window says so and stays said; when this page goes away its windows say they are stale, their links inert", async () => {
+  const page = await linkedPage();
+  await openInWindow(page, rowWithId(page, "300"));
+  const [popup] = page.popups;
+  await enterDocs(page);
+  await tapInPopout(page, popup, popoutParts(popup).link);
+  await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
+  assert.equal(page.tab(), "discord", "the tap from Documents did not bring the channel up");
+  await page.browserBack();
+  await untilDeepLink(page, () => page.tab() === "docs");
+  assert.equal(statusText(page), "Back on the Documents list.", "Back did not return to Documents");
+  await enterChannel(page);
+
+  // Over Settings: the tap is the reader's ask for the message, so Settings closes and it lands.
+  await page.el("open-settings").click();
+  await page.settle();
+  assert.equal(page.screen(), "settings", "fixture: Settings did not open");
+  await tapInPopout(page, popup, popoutParts(popup).link);
+  await untilDeepLink(page, () => page.screen() === "main" && rowWithId(page, "204")?.getAttribute("data-landed") === "true");
+
+  // Blocked: no window, and the persistent panel says why and what to do.
+  page.popupsBlocked = true;
+  await openInWindow(page, rowWithId(page, "300"));
+  assert.equal(page.popups.length, 1, "a blocked window was drawn anyway");
+  assert.equal(page.el("error").hidden, false, "a blocked window was not reported");
+  assert.match(page.el("error").textContent, /blocked the new window.*Allow pop-ups/, "the report does not name the fix");
+  page.expireTimers(12000);
+  assert.equal(page.el("error").hidden, false, "the blocked report faded on its own");
+  page.popupsBlocked = false;
+
+  // Stale: this page going away marks the window, in its markup, since no listener of a page that is
+  // gone can be counted on to run.
+  for (const fn of page.windowListenersFor("pagehide")) await fn({ type: "pagehide" });
+  const { root, link, show, stale } = popoutParts(popup);
+  assert.equal(stale.hidden, false, "the window does not say it is stale");
+  assert.match(stale.textContent, /main window reloaded or closed.*Reopen this message from its ⋯ menu/);
+  assert.equal(root.hasAttribute("data-stale"), true);
+  assert.equal(link.getAttribute("href"), null, "a stale window's in-app link still goes somewhere");
+  assert.equal(link.getAttribute("aria-disabled"), "true");
+  assert.equal(show.disabled, true, "a stale window's Show in main window still offers itself");
+  const jumpsBefore = backFacts(page);
+  const tap = await tapInPopout(page, popup, link);
+  assert.equal(tap.prevented, true);
+  assert.deepStrictEqual(backFacts(page), jumpsBefore, "a stale window's link still drove this page");
+  // A window the reader closed is forgotten: opening it again draws a fresh one.
+  popup.close();
+  await openInWindow(page, rowWithId(page, "300"));
+  assert.equal(page.popups.length, 2, "a closed window was not replaced by a fresh one");
+  assert.equal(popoutParts(page.popups[1]).stale.hidden, true, "the fresh window is stale");
+});
+
+test("`#2863 vibe-talk-message-pop-out` with `#2884 vibe-talk-scheduled-send-and-drafts-list`: a tap in the window lands here while the Drafts list is up, as one jump over the list's level; Back undoes the jump with the list still up, Back again closes it, and the drafts stand", async () => {
+  const page = await linkedPage({ stored: twoDrafts() });
+  assert.equal(page.el("draft-chip-label").textContent, "Drafts (2)", "fixture: the chip does not count both drafts");
+  await openInWindow(page, rowWithId(page, "300"));
+  const [popup] = page.popups;
+  await tapDraftChip(page);
+  assert.equal(page.el("drafts-list").hidden, false, "fixture: the chip did not open the Drafts list");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "menu:drafts" }, "fixture: the list is not one level over All");
+
+  await tapInPopout(page, popup, popoutParts(popup).link);
+  await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
+  assert.equal(page.el("thread-select").value, "flat", "the pop-out's link left All for the thread view");
+  assert.equal(page.el("thread-heading").hidden, true, "the pop-out's link opened the reply's thread");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "jump" }, "the jump is not one level over the list");
+  assert.equal(page.el("drafts-list").hidden, false, "the jump closed the list the reader had up");
+  assert.equal(popup.closed, false, "the window closed after a tap");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
+  assert.equal(page.el("drafts-list").hidden, false, "undoing the jump closed the list under it");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "menu:drafts" }, "Back did not undo the pop-out's jump alone");
+
+  await page.browserBack();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, true, "Back left the list up");
+  assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" }, "closing the list left its entry standing");
+  assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 204/, "the jump lost the reply draft");
+  assert.match(page.storage.get("vibe-talk.channel-drafts"), /composer draft for B/, "the jump lost the composer draft");
 });

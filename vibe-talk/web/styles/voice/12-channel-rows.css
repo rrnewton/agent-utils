@@ -541,3 +541,99 @@
 .messages li.island-gap[data-seam-below] {
   margin-bottom: var(--gap-room);
 }
+
+/* ------------------------------------------------------------------ a message popped out ----- */
+/*
+ * `#2863 vibe-talk-message-pop-out`. The window the ⋯ menu's Open in window draws (web/src/view/
+ * channel/popout.ts): this page's own stylesheets over a document that holds one message, so its
+ * colours, type and message text are the page's. It scrolls as any document does: the page's body
+ * is a fixed three-row frame that never scrolls (00-frame.css), which a window holding one message
+ * has no use for. Its body text is a row's size, at the reader's own text scale, mirrored from the
+ * main window's root.
+ */
+body.popout-body {
+  display: block;
+  height: auto;
+  min-height: 100dvh;
+  overflow: auto;
+  overscroll-behavior: auto;
+}
+
+.popout {
+  box-sizing: border-box;
+  max-width: 48rem;
+  margin: 0 auto;
+  padding: 0.75rem 1rem 1.5rem;
+}
+
+.popout-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.75rem;
+  margin-bottom: 0.75rem;
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid var(--edge);
+}
+
+.popout-author {
+  font-weight: 650;
+}
+
+.popout-channel,
+.popout-time {
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+.popout-show {
+  margin-left: auto;
+  min-height: 2.25rem;
+  padding: 0.35rem 0.8rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+  background: none;
+  color: var(--ink);
+  font: inherit;
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.popout-show:hover:not(:disabled) {
+  border-color: var(--accent);
+}
+
+.popout-show:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.popout-message {
+  padding: 0.75rem 1rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.75rem;
+  background: var(--panel);
+}
+
+.popout-message .body {
+  font-size: calc(0.88rem * var(--msg-scale, 1));
+}
+
+/* Stale: the main window that drew this one reloaded or closed. The banner says so and names the
+   fix; the in-app links have lost their addresses (popout.ts), and read as the plain words they are. */
+.popout-stale {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--warn);
+  border-radius: 0.6rem;
+}
+
+.popout-stale[hidden] {
+  display: none;
+}
+
+.popout[data-stale] a[aria-disabled="true"] {
+  color: var(--muted);
+  text-decoration: none;
+  cursor: default;
+}

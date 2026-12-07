@@ -65,14 +65,14 @@ ADDRESS = "https://acme.slack.com/archives/C0123ABCD/p1700000000000100"
 # What the clipboard holds before each copy: a copy of nothing leaves it there.
 SENTINEL = "open-upstream-link-browser: the clipboard before the copy"
 
-# One row's ⋯ menu: its items in order (the link among the buttons), its box, and whether the page
-# scrolls sideways.
+# One row's ⋯ menu: its items in order (the link among the buttons), the ones the stylesheet draws,
+# its box, and whether the page scrolls sideways.
 MENU_JS = """(id) => {
     const row = document.querySelector(`#discord-log > li[data-id="${id}"]`);
     const menu = row ? row.querySelector('.row-more-menu') : null;
     const rect = menu ? menu.getBoundingClientRect() : null;
     return {
-        items: menu ? [...menu.querySelectorAll('button, a')].filter((one) => !one.hidden)
+        items: menu ? [...menu.querySelectorAll('button, a')].filter((one) => !one.hidden && one.getClientRects().length > 0)
             .map((one) => ({className: one.className, text: one.textContent, tag: one.tagName,
                 href: one.getAttribute('href'), target: one.getAttribute('target'),
                 rel: one.getAttribute('rel')})) : [],
@@ -305,12 +305,20 @@ class Reader:
         items = opened["items"]
         assert isinstance(items, list)
         self.check(bool(opened["open"]), f"the ⋯ menu did not open: {opened}")
-        self.check([item["className"] for item in items[:4]] == ["row-copy-button", "row-open-link-button", "row-copy-link-button", "row-copy-deep-link-button"],
+        # `#2863 vibe-talk-message-pop-out`: on the desk Open in window stands beside the link; the
+        # phone's stylesheet does not draw it (a window there is a tab).
+        desk = bool(page.evaluate("() => matchMedia('(min-width: 900px) and (pointer: fine)').matches"))
+        popout = ["row-popout-button"] if desk else []
+        head = ["row-copy-button", "row-open-link-button", *popout, "row-copy-link-button", "row-copy-deep-link-button"]
+        self.check([item["className"] for item in items[:len(head)]] == head,
                    f"the link and its copies are not under Copy text: {items}")
-        self.check(items[2]["text"] == "Copy Slack link" and items[2]["tag"] == "BUTTON",
+        copy_at = len(head) - 2
+        self.check(items[copy_at]["text"] == "Copy Slack link" and items[copy_at]["tag"] == "BUTTON",
                    f"the Copy item is not named for its service: {items}")
-        self.check(items[3]["text"] == "Copy vibe-talk link",
+        self.check(items[copy_at + 1]["text"] == "Copy vibe-talk link",
                    f"the app's own copy is not offered: {items}")
+        if popout:
+            self.check(items[2]["text"] == "Open in window", f"the desk's Open in window is not beside the link: {items}")
         link = items[1]
         self.check(link["text"] == "Open in Slack", f"the item is not named for its service: {items}")
         self.check(link["tag"] == "A" and link["href"] == ADDRESS and link["target"] == "_blank"

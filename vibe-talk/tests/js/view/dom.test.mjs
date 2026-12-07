@@ -1846,6 +1846,18 @@ test("`#624 voice-page-modularity`: ↓ and ↑ read on through a tall message, 
     for (const one of [...items, ...items[3].children]) one.parentNode = one === items[3].children[0] ? items[3] : root;
     state.menu = { root, button: opener };
     assert.deepStrictEqual(keys.menuItems().map((one) => one.id), ["a", "b", "d"], "the menu's items are not its shown buttons and links, in order, without its own opener");
+    // `#2863 vibe-talk-message-pop-out`: an item the stylesheet does not draw here (no client rects:
+    // Open in window on a phone) is no item the arrows land on; one with a box is, as is one with no
+    // layout to read.
+    const first = item("t");
+    const undrawn = item("u", "BUTTON", { getClientRects: () => [] });
+    const boxed = item("v", "BUTTON", { getClientRects: () => [{ width: 10, height: 10 }] });
+    const deskRoot = { children: [first, undrawn, boxed] };
+    for (const one of deskRoot.children) one.parentNode = deskRoot;
+    state.menu = { root: deskRoot, button: opener };
+    assert.deepStrictEqual(keys.menuItems().map((one) => one.id), ["t", "v"], "an undrawn menu item is still one the arrows land on");
+    assert.deepStrictEqual(run(() => keys.stepFromKeyboard(first, 1)), [true, "focus v quietly", 1000], "↓ landed on the undrawn item");
+    state.menu = { root, button: opener };
     assert.deepStrictEqual(run(() => keys.stepFromKeyboard(items[3].children[0], 1)), [true, "focus a quietly", 1000], "↓ on the last item did not go round to the first");
     assert.deepStrictEqual(run(() => keys.stepFromKeyboard(items[0], -1)), [true, "focus d quietly", 1000], "↑ on the first item did not go round to the last");
     assert.deepStrictEqual([run(() => keys.stepFromKeyboard(items[3], 1)), run(() => keys.stepFromKeyboard(items[3], -1))], [[true, "focus a quietly", 1000], [true, "focus d quietly", 1000]],

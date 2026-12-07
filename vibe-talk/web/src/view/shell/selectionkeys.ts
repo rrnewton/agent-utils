@@ -152,6 +152,10 @@ export function createSelectionKeys<Pane extends SteppedPane>(deps: SelectionKey
     const walk = (node: MenuNode): void => {
       for (const kid of node.children || []) {
         if (kid.hidden) continue;
+        // An item the stylesheet does not draw here (`#2863`'s Open in window, a desk's item, on
+        // a phone) is no item the eye can see, so the arrows pass it. Read from layout where there
+        // is layout: a box with no client rects is not drawn.
+        if (typeof kid.getClientRects === "function" && kid.getClientRects().length === 0) continue;
         const tag = String(kid.tagName).toUpperCase();
         if ((tag === "BUTTON" && kid !== menu.button) || tag === "A") items.push(kid);
         else walk(kid as MenuNode);

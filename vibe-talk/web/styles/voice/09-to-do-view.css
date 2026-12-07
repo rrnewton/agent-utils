@@ -104,6 +104,13 @@
   display: none;
 }
 
+/* `#2863 vibe-talk-message-pop-out`. Open in window is a desk's item: on a phone a new window is
+   only a new tab, so it is not drawn. The desktop regime (20-desktop-regime.css) draws it, as it
+   decides the reading column: one regime, decided here, never a second check in the script. */
+.row-more-menu > .row-popout-button {
+  display: none;
+}
+
 /* `#206 pin-message`. The owner: "put the copy text button first and then group the two mark read
    buttons." Copy text and Pin are the everyday items and come first; the two that mark read sit
    under a hairline and a caption of their own, so they read as one choice made two ways rather

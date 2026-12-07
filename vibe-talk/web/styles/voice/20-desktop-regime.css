@@ -19,6 +19,12 @@
  * so that the phone declaration is still the first one `cssBlock()` finds.
  */
 @media (min-width: 900px) and (pointer: fine) {
+  /* `#2863 vibe-talk-message-pop-out`: on a desk the ⋯ menu offers Open in window (hidden on a
+     phone in 09-to-do-view.css), drawn as its neighbours are. */
+  .row-more-menu > .row-popout-button {
+    display: block;
+  }
+
   /* `#2071 vibe-talk-thread-picker-grid-toggle`: on a desk the thread
      picker's fixed views are one equal row (the 2x2 grid in
      18-control-bar.css is the phone default); an odd fifth option does

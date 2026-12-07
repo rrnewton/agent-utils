@@ -35,24 +35,27 @@ const MESSAGE_EPOCH = Date.parse("2026-08-19T04:31:00.000Z");
 const shownPinnedIds = (page) =>
   page.el("pinned-log").children.filter((li) => !li.hasClass("search-hidden")).map((li) => li.getAttribute("data-id"));
 
-test("the ⋯ menu is Copy text, its vibe-talk link, then Pin, Add label, then the bookmark, then the two that mark read under one caption", async () => {
+test("the ⋯ menu is Copy text, Open in window, its vibe-talk link, then Pin, Add label, then the bookmark, then the two that mark read under one caption", async () => {
   for (const upstream of [false, true]) {
     const page = newPage();
     page.upstreamReadMarkSupported = upstream;
     await signIn(page);
     const rows = await showDiscord(page, backlog(2));
     const items = rowMoreMenu(rows[0]).children;
-    // `#462 webapp-deep-links`: the app's own link with the copies, Pin after them.
+    // `#462 webapp-deep-links`: the app's own link with the copies, Pin after them. `#2863
+    // vibe-talk-message-pop-out`: Open in window under Copy text where the row has no address to
+    // open in its service (beside that link where it has one, `done.mjs`).
     assert.deepStrictEqual(items.map((node) => node.className),
-      ["row-copy-button", "row-copy-deep-link-button", "row-pin-button", "row-label-button", "row-bookmark-button", "row-more-group"], `the menu's order (upstream ${upstream})`);
+      ["row-copy-button", "row-popout-button", "row-copy-deep-link-button", "row-pin-button", "row-label-button", "row-bookmark-button", "row-more-group"], `the menu's order (upstream ${upstream})`);
     assert.equal(items[0].textContent, "Copy text", "Copy text is not first");
-    assert.equal(items[1].textContent, "Copy vibe-talk link");
-    assert.equal(items[2].textContent, "Pin message");
+    assert.equal(items[1].textContent, "Open in window");
+    assert.equal(items[2].textContent, "Copy vibe-talk link");
+    assert.equal(items[3].textContent, "Pin message");
     // `#2279 vibe-talk-post-facto-labels`: labels after the fact, beside the pin.
-    assert.equal(items[3].textContent, "Add label…");
+    assert.equal(items[4].textContent, "Add label…");
     // `#240 reading-bookmark`.
-    assert.equal(items[4].textContent, "Bookmark above");
-    const group = items[5];
+    assert.equal(items[5].textContent, "Bookmark above");
+    const group = items[6];
     assert.equal(group.getAttribute("role"), "group", "the two that mark read are not a group");
     assert.equal(group.getAttribute("aria-label"), "Mark read");
     const [caption, through, provider] = group.children;

@@ -155,6 +155,8 @@ export interface ChannelRowsDependencies extends ChannelRenderPassDependencies {
   filterToLabel(label: string, row: HTMLElement): void;
   /** Open the label picker for the row's messages (`#2279`), under `anchor`. */
   openLabelPicker(messages: Message[], row: HTMLElement, anchor: HTMLElement): void;
+  /** `#2863 vibe-talk-message-pop-out`: draw the row's messages into a window of their own. */
+  openPopout(messages: Message[]): void;
 }
 
 /** The row drawer's commands and questions. */
@@ -850,6 +852,21 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
         deps.guardQuietly(() => copyUpstreamLink(upstreamUrl, linkService))();
       }));
     }
+    // `#2863 vibe-talk-message-pop-out`: the message in a window of its own, beside Open in
+    // <service>. Built on every row; the stylesheet alone draws it, in the desktop regime only
+    // (20-desktop-regime.css), as it decides the reading column: on a phone a window is a tab.
+    const popoutItem = document.createElement("button");
+    popoutItem.className = "row-popout-button";
+    popoutItem.setAttribute("type", "button");
+    popoutItem.setAttribute(
+      "title",
+      "Open this message in a window of its own: its links bring their messages up here, in this window"
+    );
+    popoutItem.textContent = "Open in window";
+    popoutItem.addEventListener("click", deps.inThisColumn(() => {
+      setMenu(false);
+      deps.openPopout(messages);
+    }));
     const readThrough = document.createElement("button");
     readThrough.className = "row-read-through-button";
     readThrough.setAttribute("type", "button");
@@ -931,7 +948,7 @@ export function createChannelRows(deps: ChannelRowsDependencies): ChannelRows {
       setMenu(false);
       deps.guardQuietly(() => deps.copyDeepLink(message))();
     }));
-    menu.append(copy, ...(openLink ? [openLink] : []), ...(copyLink ? [copyLink] : []), deepCopy, pinItem, labelItem, bookmarkItem, readGroup);
+    menu.append(copy, ...(openLink ? [openLink] : []), popoutItem, ...(copyLink ? [copyLink] : []), deepCopy, pinItem, labelItem, bookmarkItem, readGroup);
     more.append(moreButton, menu);
     acts.append(more);
     const done = document.createElement("button");

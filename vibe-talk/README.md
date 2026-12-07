@@ -637,6 +637,16 @@ the message part of its address it still opens the message's channel, and where 
 been learned yet the web address opens as it always did. Other services have no such scheme
 and are unchanged (`#481 slack-app-deep-link`).
 
+**A message in a window of its own.** On a desk (the desktop layout: a wide window and a mouse),
+the ⋯ menu's **Open in window** pops the message out into a small window beside this one, to keep
+a message that cites several others open as an index (`#2863 vibe-talk-message-pop-out`). The
+page draws the window itself, from its own stylesheet; nothing runs in it, so it opens no second
+connection and loads nothing else. Each message link clicked there brings its message up in the
+main window, in the view on screen where that view can show it, marked as the linked message, one
+Back step each; the pop-out stays as it was. When the main window reloads or closes, the pop-out
+says so and its links stop working; reopen the message from its ⋯ menu. On a phone the item is
+not offered, since a new window there is only a new tab.
+
 The manifest asks browsers that support `display_override` (including Chrome Android) for
 `standalone`, while retaining `display: browser` as the standards-defined fallback. Safari on iOS
 currently ignores `display_override`, and this page deliberately does not opt into Apple's

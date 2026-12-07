@@ -36,6 +36,16 @@ reader, and the reader's Back restores that thread visibly — its pane drawn ag
 `display: none` with its rows in the DOM but no box. A phone has no side column to restore (one
 column, or the thread list), so this step is the desk's.
 
+`#2863 vibe-talk-message-pop-out`: 220's body also names 201 ("the plan"), so it references two other
+messages, the owner's floating index. On the desk, last: 220's ⋯ menu offers Open in window (the stylesheet
+draws it in the desktop regime) -> chosen: a second page opens, blank (about:blank) and of this origin, its
+opener this page, holding 220 drawn in the page's own stylesheets (its body's colours and font are this
+page's) with no script and no load but the stylesheets -> each of its two links clicked: 206, then 201,
+landed HERE in All (the stay rule: no thread opens), the Linked message mark on screen, the pop-out still
+open and unchanged -> this page's Back undoes the last landing -> this page reloaded: the pop-out shows its
+stale banner and its in-app links lose their addresses. On the phone the same menu does not draw the item.
+Stills (--screenshots): the open menu and the pop-out, each in dark and light, and the phone's menu.
+
 No page error at any step. Pass --screenshots DIR to keep a PNG of each landing.
 """
 
@@ -47,7 +57,7 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import quote, unquote, urlsplit
 
 import offline_cache_browser as fixture
@@ -57,7 +67,9 @@ import page_sources
 import browser_waits
 
 if TYPE_CHECKING:
-    from playwright.sync_api import BrowserType, Page, Route
+    from collections.abc import Callable
+
+    from playwright.sync_api import BrowserContext, BrowserType, Page, Route
 
 # (label, width, height, phone). The phone is the owner's: 393x852.
 SIZES = (("desk-1280", 1280, 800, False), ("phone-393", 393, 852, True))
@@ -104,7 +116,10 @@ class LinkedApi(ColumnsApi):
         super().__init__()
         for row in self.messages:
             if row["id"] == "220":
-                row["content_html"] = link_body(address("206"), mark("206", RUNNER), address("206"))
+                # `#2863`: two references, the pop-out's floating index; the first is the one the
+                # walk above taps in the list.
+                row["content_html"] = (link_body(address("206"), mark("206", RUNNER), address("206"))
+                                       + link_body(address("201"), mark("201"), "the plan"))
             if row["id"] == "207":
                 row["content_html"] = link_body(address("201"), mark("201"), "the plan")
             if row["id"] == "206":
@@ -165,6 +180,53 @@ LINK_JS = """(id) => {
     return {text: a.textContent, inApp: a.hasAttribute('data-in-app'), href: a.getAttribute('href'),
             x: r.left + Math.min(r.width / 2, 20), y: r.top + r.height / 2};
 }"""
+
+
+# `#2863 vibe-talk-message-pop-out`. The open ⋯ menu's Open in window: there, drawn (a box), its words, and
+# the item above it.
+POPOUT_ITEM_JS = """() => {
+    const item = document.querySelector('.row-more-menu:not([hidden]) .row-popout-button');
+    return {present: Boolean(item), drawn: Boolean(item) && item.getClientRects().length > 0,
+            text: item ? item.textContent : '', after: item?.previousElementSibling?.className || ''};
+}"""
+
+# The pop-out drawn and its stylesheets applied.
+POPOUT_READY_JS = """() => {
+    const sheets = [...document.styleSheets];
+    return Boolean(document.querySelector('.popout-message')) && sheets.length > 0
+        && sheets.every((sheet) => { try { return sheet.cssRules.length > 0; } catch (_e) { return false; } });
+}"""
+
+# What the pop-out is: its address, its opener's origin, what runs and loads in it, its body's look, and
+# what it holds.
+POPOUT_FACTS_JS = """() => {
+    const style = getComputedStyle(document.body);
+    return {
+        url: location.href, openerOrigin: window.opener ? window.opener.location.origin : null,
+        sheets: [...document.querySelectorAll('link[rel="stylesheet"]')].map((link) => link.href),
+        scripts: document.scripts.length,
+        resources: performance.getEntriesByType('resource').map((entry) => entry.name),
+        background: style.backgroundColor, color: style.color, font: style.fontFamily,
+        id: document.querySelector('.popout-message')?.getAttribute('data-id') || null,
+        links: document.querySelectorAll('.popout-message a[data-msg]').length,
+        show: document.querySelector('.popout-show')?.textContent || '',
+        stale: !document.querySelector('.popout-stale').hidden,
+    };
+}"""
+
+# This page's body, as the pop-out's is compared with it.
+BODY_STYLE_JS = """() => {
+    const style = getComputedStyle(document.body);
+    return {background: style.backgroundColor, color: style.color, font: style.fontFamily,
+            sheets: [...document.querySelectorAll('link[rel="stylesheet"]')].map((link) => link.href)};
+}"""
+
+# A stale pop-out: its banner's words, in-app links still holding an address, its button disabled.
+POPOUT_STALE_JS = """() => ({
+    words: document.querySelector('.popout-stale').textContent,
+    hrefs: document.querySelectorAll('.popout-message a[data-msg][href]').length,
+    disabled: document.querySelector('.popout-show').disabled,
+})"""
 
 
 class Spot:
@@ -378,6 +440,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             errors: list[str] = []
             page.on("pageerror", lambda error: errors.append(str(error)))
             reader = Reader(Desk(page, args.screenshots, label, width, height), phone)
+            reader.leaving = leaving
             page.goto(f"{origin}/", wait_until="load")
             browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
             # `#1781`: sign-in lands on the channel, open in All.
@@ -387,6 +450,9 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             reader.walk()
             if not phone:
                 reader.side_document()
+                reader.popout(context, origin)
+            else:
+                reader.no_popout_on_phone()
             check(not left, f"{label}: a tap left for the service: {left}")
             check(not errors, f"{label}: the page threw: {errors}")
             context.close()
@@ -404,6 +470,8 @@ class Reader:
     def __init__(self, desk: Desk, phone: bool) -> None:
         self.desk = desk
         self.phone = phone
+        # The walk's route for an address that leaves for the service (`#2863` lifts and restores it).
+        self.leaving: Callable[[Route], None] = lambda route: route.abort()
 
     @property
     def page(self) -> Page:
@@ -557,6 +625,134 @@ class Reader:
             self.desk.check(after["selected"] == other["id"], f"the mouse did not select {other['id']}: {after['selected']}")
             self.desk.check(after["linked"] == "true", "the mouse crossing another message took the mark away")
         self.desk.notes.append(f"{message_id} marked, note {note['height']:.0f}px, x {clear['width']:.0f}x{clear['height']:.0f}px")
+
+    def open_menu(self, message_id: str) -> None:
+        """The row's ⋯ menu, opened as the pointer opens it."""
+        page = self.page
+        self.scroll_to_middle(message_id)
+        page.click(f'#discord-log > li[data-id="{message_id}"] .row-more-button')
+        self.desk.wait_for("() => document.querySelector('.row-more-menu:not([hidden])') !== null",
+                           f"{message_id}'s ⋯ menu did not open")
+        self.desk.settled()
+
+    def shot_both(self, target: Page, name: str, mirrored: bool = True) -> None:
+        """A still of `target` in dark and in light, the scheme put back to dark after. Both windows
+        change scheme together, as one desk's would: the pop-out's theme is the main window's,
+        mirrored onto its root, so a pop-out still waits for the mirror to match (a stale one, whose
+        main window is gone, is mirrored no more: `mirrored=False`)."""
+        if not self.desk.screenshots:
+            return
+        schemes: tuple[tuple[Literal["dark", "light"], bool], ...] = (("dark", True), ("light", True), ("dark", False))
+        for scheme, keep in schemes:
+            for page in {id(one): one for one in (self.page, target)}.values():
+                page.emulate_media(color_scheme=scheme)
+            self.desk.settled()
+            if target is not self.page and mirrored:
+                theme = self.page.evaluate("() => document.documentElement.getAttribute('data-theme')")
+                target.wait_for_function(f"() => document.documentElement.getAttribute('data-theme') === {theme!r}",
+                                         polling=100)
+            if keep:
+                target.screenshot(path=str(self.desk.screenshots / f"{self.desk.label}-{name}-{scheme}.png"))
+
+    def no_popout_on_phone(self) -> None:
+        """`#2863`: on the phone the ⋯ menu does not draw Open in window: a window there is a tab."""
+        self.open_menu("220")
+        drawn: Json = self.page.evaluate(POPOUT_ITEM_JS)
+        self.desk.check(bool(drawn["present"]) and not drawn["drawn"],
+                        f"the phone's ⋯ menu draws Open in window: {drawn}")
+        self.shot_both(self.page, "menu-no-popout")
+        self.page.keyboard.press("Escape")
+        self.desk.notes.append("phone: the ⋯ menu holds Open in window undrawn")
+
+    def popout(self, context: BrowserContext, origin: str) -> None:
+        """`#2863 vibe-talk-message-pop-out`, on the desk: 220 popped out, its two links driving this page."""
+        page = self.page
+        notes = self.desk.notes
+        # One column, the owner's All: the side document's walk above left two open.
+        if page.evaluate("() => document.getElementById('side-column').getClientRects().length > 0"):
+            page.click("#column-toggle")
+            self.desk.wait_for("() => document.getElementById('side-column').getClientRects().length === 0",
+                               "two columns did not close for the pop-out walk")
+            self.desk.settled()
+        self.scroll_to_middle("220")
+        start = self.spot("220").index
+        self.open_menu("220")
+        drawn: Json = page.evaluate(POPOUT_ITEM_JS)
+        self.desk.check(bool(drawn["drawn"]) and drawn["text"] == "Open in window",
+                        f"the desk's ⋯ menu does not draw Open in window: {drawn}")
+        self.desk.check(drawn["after"] == "row-copy-button",
+                        f"Open in window is not under Copy text on a row with no service address: {drawn}")
+        self.shot_both(page, "menu-popout")
+        # Playwright holds a new window's first requests while it attaches to it, and with a route
+        # installed on the context the pop-out's stylesheet request (made by this page, in the same
+        # task as the open) is held for good: no browser does that. So the routes are lifted for the
+        # open and put back once the pop-out has its stylesheet, still catching any later leaving.
+        context.unroute_all()
+        with context.expect_page() as opened:
+            page.click(".row-more-menu:not([hidden]) .row-popout-button")
+        popup = opened.value
+        browser_waits.hot_host_timeouts(popup)
+        # Polled on an interval, not on frames: a window behind the main one may be given none.
+        popup.wait_for_function(POPOUT_READY_JS, polling=100)
+        context.route("https://discord.com/**", self.leaving)
+        context.route("https://paste.example/**", self.leaving)
+        facts: Json = popup.evaluate(POPOUT_FACTS_JS)
+        mine: Json = page.evaluate(BODY_STYLE_JS)
+        self.desk.check(facts["url"] == "about:blank", f"the pop-out is not a blank window: {facts['url']}")
+        self.desk.check(facts["openerOrigin"] == origin, f"the pop-out's opener is not this page: {facts}")
+        self.desk.check(facts["sheets"] == mine["sheets"],
+                        f"the pop-out does not load this page's own stylesheets: {facts['sheets']} against {mine['sheets']}")
+        self.desk.check(facts["scripts"] == 0, f"something runs in the pop-out: {facts['scripts']} scripts")
+        resources = facts["resources"] if isinstance(facts["resources"], list) else []
+        self.desk.check(bool(resources) and all(str(name).endswith(".css") for name in resources),
+                        f"the pop-out loaded something besides the stylesheets: {resources}")
+        self.desk.check(facts["background"] == mine["background"] and facts["font"] == mine["font"]
+                        and facts["color"] == mine["color"],
+                        f"the pop-out is not drawn in this page's styles: {facts} against {mine}")
+        self.desk.check(facts["id"] == "220" and facts["links"] == 2 and "Show in main window" in str(facts["show"]),
+                        f"the pop-out does not hold 220 with its two links: {facts}")
+        self.desk.check(not facts["stale"], "a fresh pop-out says it is stale")
+        # The menu's own level goes back as choosing any item of it does; the pop-out adds none.
+        self.desk.wait_for(f"() => navigation.currentEntry.index === {start}"
+                           " && document.querySelector('.row-more-menu:not([hidden])') === null",
+                           "opening the pop-out left this page's history moved")
+        self.shot_both(popup, "popout-window")
+        sheets = facts["sheets"] if isinstance(facts["sheets"], list) else []
+        notes.append(f"pop-out: about:blank of this origin, this page's {len(sheets)} stylesheet(s), no script")
+
+        landings = 0
+        for target, nth in (("206", 0), ("201", 1)):
+            popup.click(f".popout-message a[data-msg] >> nth={nth}")
+            self.desk.wait_for(f"() => ({LANDED_JS})('{target}')", f"the pop-out's link did not land {target} here")
+            self.desk.settled()
+            landings += 1
+            landed = self.spot(target)
+            self.desk.check(not landed.thread and landed.picker == "flat",
+                            f"the pop-out's link to {target} left All: {landed.picker}")
+            self.desk.check(landed.index == start + landings,
+                            f"the pop-out's links moved {landed.index - start} entries, not {landings}")
+            mark: Json | None = page.evaluate(MARK_JS, target)
+            self.desk.check(mark is not None and mark["linked"] == "true" and "Linked message" in str(mark["words"]),
+                            f"{target} landed from the pop-out without its Linked message mark: {mark}")
+            self.desk.check(not popup.is_closed() and popup.evaluate("() => location.href") == "about:blank"
+                            and popup.evaluate("() => document.querySelector('.popout-message').getAttribute('data-id')") == "220",
+                            "the pop-out changed after its link was clicked")
+        self.desk.shot("popout-landed")
+        notes.append("pop-out links landed 206 then 201 here in All, Linked message each time, pop-out unchanged")
+
+        self.back()
+        self.desk.wait_for("() => document.getElementById('status').textContent === 'Back where you were.'",
+                           "Back after the pop-out's landing did not come back")
+        self.desk.check(self.spot("201").index == start + 1, "Back did not undo exactly the last landing")
+
+        page.reload(wait_until="load")
+        popup.wait_for_function("() => document.querySelector('.popout-stale') && !document.querySelector('.popout-stale').hidden",
+                                polling=100)
+        stale: Json = popup.evaluate(POPOUT_STALE_JS)
+        self.desk.check("reloaded or closed" in str(stale["words"]) and stale["hrefs"] == 0 and bool(stale["disabled"]),
+                        f"the pop-out did not go stale when this page reloaded: {stale}")
+        self.shot_both(popup, "popout-stale", mirrored=False)
+        notes.append("this page reloaded: the pop-out says it is stale, in-app links inert")
 
     def walk(self) -> None:
         notes = self.desk.notes

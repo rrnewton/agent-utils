@@ -175,9 +175,11 @@ test("Open in the ⋯ menu links to the message's own address in its service, an
   ]);
   assert.equal(rows.length, 4, "the fixture did not produce four rows");
   const items = rowMoreMenu(rows[0]).children;
-  assert.deepStrictEqual(items.map((node) => node.className).slice(0, 4),
-    ["row-copy-button", "row-open-link-button", "row-copy-link-button", "row-copy-deep-link-button"],
-    "the link and its copies are not with Copy text at the menu's head");
+  // `#2863 vibe-talk-message-pop-out`: Open in window beside Open in <service>, the two ways to
+  // open the message elsewhere side by side.
+  assert.deepStrictEqual(items.map((node) => node.className).slice(0, 5),
+    ["row-copy-button", "row-open-link-button", "row-popout-button", "row-copy-link-button", "row-copy-deep-link-button"],
+    "the link, Open in window and the copies are not with Copy text at the menu's head");
   const link = rows[0].descendants().find((node) => node.className === "row-open-link-button");
   assert.equal(String(link.tagName).toUpperCase(), "A", "the item is not a real link");
   assert.equal(link.textContent, "Open in Discord");

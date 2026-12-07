@@ -547,6 +547,11 @@ export interface PageNavigation {
   /** `#2080`: jump landing in `view` (a Discuss return-to-bound tap). */
   jumpToMessageInView(ref: MessageLinkRef, view: "flat" | "main"): Promise<void>;
   jumpToSentMessage(ref: MessageLinkRef): Promise<void>;
+  /** `#2863 vibe-talk-message-pop-out`: a link tapped in a popped-out message's window, landed
+   * here with the `#2080` stay rule; the channel's view comes up first from another view. */
+  jumpFromPopout(ref: MessageLinkRef, shortKind?: string | null): Promise<void>;
+  /** `#2080`: a link whose mark this page cannot read: say so persistently, with Reload. */
+  showStaleLinkFailure(): void;
   returnFromLinkJump(): void;
   putBackOnSpot(spot: NavLinkSpot): boolean;
   pressViewSwitch(): void;
@@ -1720,6 +1725,16 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    */
   async function jumpToSentMessage(ref: MessageLinkRef): Promise<void> {
     if (deps.screens().screen() !== "main") return undefined;
+    const { spot, enter } = channelEntryFor(ref);
+    await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: deps.storedOpenInView(), center: true, enter }));
+  }
+
+  /**
+   * The spot a jump from the main screen's current view takes, and how it brings the channel's
+   * view up first where another view is on screen (`#580`): from the call's view or Documents
+   * the spot is that view, and Back returns to it; on the channel's view it is the reader's spot.
+   */
+  function channelEntryFor(ref: MessageLinkRef): { spot: NavLinkSpot; enter: (() => Promise<void>) | null } {
     const fromDocs = deps.screens().view() === "docs";
     const fromCall = deps.screens().view() !== "discord" && !fromDocs;
     const spot: NavLinkSpot = fromDocs
@@ -1733,7 +1748,32 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // A channel the jump changes to is read as it is chosen; the one already chosen is read here.
       if (String(deps.selectedChannelId()) === ref.channel) await readEnteredChannel(deps.viewRestored());
     } : null;
-    await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: deps.storedOpenInView(), center: true, enter }));
+    return { spot, enter };
+  }
+
+  /**
+   * `#2863 vibe-talk-message-pop-out`: a link tapped in a popped-out message's window, which
+   * drives this one. A summary's tap is the model (`#2080`): the message lands in the view on
+   * screen where that view can show it, with the Linked message bubble, or the persistent panel
+   * says why — never a silent no-op. Each tap is one link-jump level, so Back undoes it. From
+   * the call's view or Documents the channel's view comes up first, as a sent card's Open in
+   * channel does (`#580`); over Help or Settings, those close first, the tap being the reader's
+   * explicit ask for the message. A short reference does what its tap does in the channel
+   * (`#1565`).
+   */
+  async function jumpFromPopout(ref: MessageLinkRef, shortKind: string | null = null): Promise<void> {
+    if (deps.screens().screen() === "help") deps.closeHelp();
+    if (deps.screens().screen() === "settings") deps.closeSettings();
+    if (deps.screens().screen() !== "main") {
+      deps.showError("Sign in here first: links from a popped-out message open in this window.", { stay: true });
+      return undefined;
+    }
+    if (deps.screens().view() === "discord" && (shortKind === "thread" || shortKind === "email")) {
+      await jumpToShortRef(shortKind, ref, null);
+      return undefined;
+    }
+    const { spot, enter } = channelEntryFor(ref);
+    await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { stay: true, enter }));
   }
 
   /**
@@ -2231,7 +2271,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     noteDeepLinkReaderMove, deepLinkReaderMoved, deepLinkRefOf, deepLinkFromAddress, deepLinkFor,
     syncDeepLinkAddress, linkedRowShown, landOnDeepLink, waitForDeepLink, applyDeepLink, copyDeepLink,
     keepsInApp, messageLinkLabel, wireMessageLinks, onMessageLinkTap, linkJumpSpot, withLinkJumps,
-    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToChannel, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, returnFromLinkJump,
-    putBackOnSpot, pressViewSwitch, readEnteredChannel, changeSelectedChannel, showView,
+    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToChannel, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, jumpFromPopout,
+    showStaleLinkFailure, returnFromLinkJump, putBackOnSpot, pressViewSwitch, readEnteredChannel, changeSelectedChannel, showView,
   };
 }
