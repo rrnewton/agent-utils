@@ -1245,6 +1245,7 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
     # --no-slot is the visible exception; a boxed start outside a slot
     # refuses instead of starting unboxed.
     sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "HerdrClient", lambda **_kwargs: cast(HerdrClient, fake))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     slot = tmp_path / "worktrees" / "slots" / "s3"
     slot.mkdir(parents=True)
