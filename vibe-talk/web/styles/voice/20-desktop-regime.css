@@ -2544,17 +2544,18 @@ li.discord-message[data-root-continuation] .thread-replies {
  * above the pill. The chips stand in that lane when the channel's box is out of sight, and on the box
  * (`--chips-foot`) when it is in sight, over the room at the list's end; either way no row is under the
  * mark at rest. Only the list's foot moves, so no row moves when a thread is selected (`#299`); a reader
- * at the foot is kept there as for any growth at the foot. Not while a phone's keyboard is up, where the
- * mark stands down (19-control-pane.css).
+ * at the foot is kept there as for any growth at the foot. While a phone's keyboard is up the mark stands down
+ * with the jump chips, and the lane and the box's extra room with it: the keyboard's own block, 19-control-pane.css,
+ * which holds every rule keyed on the keyboard (`#429`).
  */
-:root:not([data-keyboard="open"]) #screen-main[data-thread-mark] > #scroll-area {
+#screen-main[data-thread-mark] > #scroll-area {
   margin-bottom: calc(var(--scroll-tools-clearance, 0px) + 0.75rem);
 }
 
 /* ...and at the list's end, where the chips stand on the channel's box, the room the box keeps above itself for
    them (the row's measured room, 02-body.css) grows by the same three-quarter rem, so the ×'s hit area clears the
    newest row there too. */
-:root:not([data-keyboard="open"]) #screen-main[data-thread-mark] #channel-composer {
+#screen-main[data-thread-mark] #channel-composer {
   margin-top: calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px) + 0.75rem);
 }
 

@@ -618,6 +618,16 @@
     display: none;
   }
 
+  /* `#2920`: the thread mark stands down with them, so the lane the list keeps for it at its foot, and the extra
+     room above the channel's box, stand down too (20-desktop-regime.css): the box keeps the chips' room alone. */
+  :root[data-keyboard="open"][data-pane="discord"] #screen-main[data-thread-mark] > #scroll-area {
+    margin-bottom: 0;
+  }
+
+  :root[data-keyboard="open"][data-pane="discord"] #screen-main[data-thread-mark] #channel-composer {
+    margin-top: calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px));
+  }
+
   /* `#1680`. The reply in the stream, compact while it is being written: no helper text, and
      one line holding Post to main as a small toggle at its start and Cancel and Send reply at
      its end. The destination line and the target's id come back with the keyboard down; a

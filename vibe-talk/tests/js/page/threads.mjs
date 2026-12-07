@@ -2137,11 +2137,17 @@ test("`#2920 vibe-talk-thread-selected-mark`: the markup and the stylesheet — 
     "a narrow row does not say only \"Thread\"");
   assert.match(CSS_CODE, /#scroll-tools > :is\([^)]*#thread-focus-mark[^)]*\) \{\s*display: none;/, "the mark stays up over a reply being typed on a phone");
   // Liaison 2219: while it is up the list ends the row's measured room, and the ×'s overhang, above the screen's foot.
-  assert.equal(declaredIn(cssBlock(':root:not([data-keyboard="open"]) #screen-main[data-thread-mark] > #scroll-area'), "margin-bottom"),
+  assert.equal(declaredIn(cssBlock('#screen-main[data-thread-mark] > #scroll-area'), "margin-bottom"),
     "calc(var(--scroll-tools-clearance, 0px) + 0.75rem)", "the list keeps no lane for the mark");
   // ...and at the list's end the room above the channel's box grows by the ×'s overhang too.
-  assert.equal(declaredIn(cssBlock(':root:not([data-keyboard="open"]) #screen-main[data-thread-mark] #channel-composer'), "margin-top"),
+  assert.equal(declaredIn(cssBlock('#screen-main[data-thread-mark] #channel-composer'), "margin-top"),
     "calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px) + 0.75rem)", "the box's room leaves the ×'s hit area over the newest row");
+  // While a phone's keyboard is up the mark stands down, and its lane and the box's extra room with it, in the
+  // keyboard's own touch-screen block (`#429`: no keyboard rule outside it).
+  assert.equal(declaredIn(cssBlock(':root[data-keyboard="open"][data-pane="discord"] #screen-main[data-thread-mark] > #scroll-area'), "margin-bottom"), "0",
+    "the lane stays with the keyboard up");
+  assert.equal(declaredIn(cssBlock(':root[data-keyboard="open"][data-pane="discord"] #screen-main[data-thread-mark] #channel-composer'), "margin-top"),
+    "calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px))", "the box keeps the mark's extra room with the keyboard up");
   for (const block of CSS_CODE.match(/[^{}]*thread-focus-mark[^{}]*\{[^{}]*\}/g) || []) {
     assert.doesNotMatch(block, /transition|animation/, `the mark moves: ${block.trim()}`);
   }
