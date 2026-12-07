@@ -28,7 +28,7 @@ from agentctl.killpid import SIGNALS as _KILL_SIGNALS
 from agentctl.sessions import Sessions
 from agentctl.skill_install import install_skill
 from agentctl.stop_recovery import StopRecoveryParser, stop_refusal_message
-from agentctl.subagents import display_token_shapes, environment_entries, redact_token_values
+from agentctl.subagents import environment_entries, redact_token_values
 
 
 def guide(document: str) -> int:
@@ -955,7 +955,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
         print(json.dumps({"outcome": exc.outcome, "message_id": exc.message_id,
-            "artifact": exc.artifact, "error": display_token_shapes(str(exc)), "safe_to_retry": isinstance(exc, AgentPending)}, sort_keys=True))
+            "artifact": exc.artifact, "error": str(exc), "safe_to_retry": isinstance(exc, AgentPending)}, sort_keys=True))
         if args.command == "stop":
             print(stop_refusal_message(
                 exc, prefix="agentctl", registry=args.registry, herdr_bin=args.herdr_bin,
@@ -971,7 +971,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_record_sha256=args.expected_record_sha256,
             ), file=sys.stderr)
         else:
-            print(f"agentctl: {display_token_shapes(str(exc))}", file=sys.stderr)
+            print(f"agentctl: {exc}", file=sys.stderr)
         return exc.exit_code if isinstance(exc, HerdrRunError) else 2
 
 

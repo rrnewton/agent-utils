@@ -87,15 +87,15 @@ pub fn io_error(action: &str, path: &Path, error: io::Error) -> Error {
     )
 }
 
-/// A path as it may be shown in an error: token-shaped segments (a
-/// `<nanos>-<pid>` generation or a 32+ lowercase-hex generation, as in
-/// `archive/NAME-<token>` or `.revives/<token>.json`) become their
-/// `sha256:<12 hex>` markers, so an error never prints a record token.
+/// A name or path as it may be shown: token-shaped segments become their
+/// `sha256:<12 hex>` markers. A token is a `<10+ digits>-<digits>`
+/// generation or exactly 32 lowercase hex; longer hex runs (commit SHAs,
+/// digests) are not tokens and stay readable. This is the one scan both
+/// agentctl editions and this crate share.
 #[must_use]
-pub fn display_path(path: &Path) -> String {
+pub fn display_token_shapes(text: &str) -> String {
     use sha2::{Digest, Sha256};
 
-    let text = path.display().to_string();
     let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -126,7 +126,7 @@ pub fn display_path(path: &Path) -> String {
                 index = end;
                 continue;
             }
-            if run.len() >= 32 {
+            if run.len() == 32 {
                 out.push_str(&format!(
                     "sha256:{:.12}",
                     format!("{:x}", Sha256::digest(run.as_bytes()))
@@ -143,9 +143,79 @@ pub fn display_path(path: &Path) -> String {
     out
 }
 
+/// A path as it may be shown in an error: only components under a
+/// token-bearing directory (`archive`, `.revives`, `.renames`,
+/// `.abandoned`, or an `.orphan-` entry) are masked, so an error never
+/// prints a record token while commits, digests and queue message ids
+/// elsewhere in a path stay readable.
+#[must_use]
+pub fn display_path(path: &Path) -> String {
+    let mut out = String::new();
+    let mut token_bearing = false;
+    for component in path.components() {
+        let text = component.as_os_str().to_string_lossy();
+        if matches!(
+            text.as_ref(),
+            "archive" | ".revives" | ".renames" | ".abandoned"
+        ) {
+            token_bearing = true;
+            if !out.is_empty() && !out.ends_with('/') {
+                out.push('/');
+            }
+            out.push_str(&text);
+            continue;
+        }
+        if !out.is_empty() && !out.ends_with('/') {
+            out.push('/');
+        }
+        if token_bearing || text.starts_with(".orphan-") {
+            out.push_str(&display_token_shapes(&text));
+        } else {
+            out.push_str(&text);
+        }
+    }
+    if out.is_empty() {
+        path.display().to_string()
+    } else {
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_token_shapes_matches_the_shared_table() {
+        // #2743: the one shared fixture, also read by both agentctl editions.
+        use sha2::{Digest, Sha256};
+
+        let cases = include_str!("../../agentctl/testdata/token_shape_cases.txt");
+        for line in cases.lines().filter(|line| !line.trim().is_empty()) {
+            let (raw, shown) = line.split_once('\t').expect("tab-separated case");
+            let shown = {
+                let mut out = shown.to_owned();
+                while let Some(at) = out.find("<marker:") {
+                    let end = out[at..].find('>').expect("marker placeholder") + at;
+                    let token = &out[at + "<marker:".len()..end];
+                    let marker = format!(
+                        "sha256:{:.12}",
+                        format!("{:x}", Sha256::digest(token.as_bytes()))
+                    );
+                    out.replace_range(at..=end, &marker);
+                }
+                out
+            };
+            assert_eq!(display_token_shapes(raw), shown, "{raw}");
+        }
+        // A queue message id in a queue path is not a token.
+        assert_eq!(
+            display_path(Path::new(
+                "/registry/agents/worker/queue/inbox/1796397645818201107-3660124.json"
+            )),
+            "/registry/agents/worker/queue/inbox/1796397645818201107-3660124.json"
+        );
+    }
 
     #[test]
     fn io_errors_mask_token_shaped_path_segments() {

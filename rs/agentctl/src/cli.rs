@@ -3866,12 +3866,10 @@ impl Cli {
 /// Print the final error line. In the service log it starts with the UTC time, like every other
 /// service log line, so the log shows when the service stopped as well as why.
 fn print_failure(service_log: bool, message: std::fmt::Arguments<'_>) {
-    // No failure text prints a record token, whatever path it names.
-    let shown = crate::subagents::display_token_shapes(&message.to_string());
     if service_log {
-        crate::chat_service::service_log(format_args!("agentctl: {shown}"));
+        crate::chat_service::service_log(format_args!("agentctl: {message}"));
     } else {
-        eprintln!("agentctl: {shown}");
+        eprintln!("agentctl: {message}");
     }
 }
 

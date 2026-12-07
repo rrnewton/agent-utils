@@ -283,6 +283,35 @@ def test_named_revive_run_accepts_the_marker_and_refuses_it_after_replacement(
         manager.revive("worker", expected_token=token_marker(old.token))
 
 
+def test_pending_message_error_prints_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # A queue message id has the token shape but is not a token: the
+    # pending JSON error keeps it exact, beside its message_id field.
+    from agentctl.errors import AgentPending
+
+    sessions, _token, registry = _adopt(tmp_path, monkeypatch)
+    message_id = "1796397645818201107-3660124"
+
+    class PendingSessions:
+        alias_used = None
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def status(self, _name: str, *, show_argv: bool = False) -> object:
+            raise AgentPending(
+                f"message {message_id} remains pending",
+                message_id=message_id, artifact="inbox")
+
+    monkeypatch.setattr(cli, "Sessions", PendingSessions)
+    assert cli.main(["--registry", registry, "status", "worker"]) == 75
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["message_id"] == message_id
+    assert shown["error"] == f"message {message_id} remains pending"
+
+
 def test_recovery_command_carries_marker_not_value() -> None:
     error = AgentCtlError("refused")
     error.recovery_action = RecoveryAction(

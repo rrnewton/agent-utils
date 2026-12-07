@@ -149,7 +149,7 @@ def _token_shaped(candidate: str, tokens: list[str]) -> bool:
     parts = candidate.split("-")
     if len(parts) == 2 and len(parts[0]) >= 10 and all(p.isdigit() for p in parts):
         return True
-    return len(candidate) >= 32 and "-" not in candidate and all(
+    return len(candidate) == 32 and "-" not in candidate and all(
         c in "0123456789abcdef" for c in candidate)
 
 

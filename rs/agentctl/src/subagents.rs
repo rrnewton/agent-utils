@@ -7429,49 +7429,9 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
 }
 
 /// A directory or file name as it may be shown: token-shaped segments
-/// (a `<nanos>-<pid>` generation or a 32+ hex generation) become markers.
+/// become markers (the one shared scan in agent-queue).
 pub(crate) fn display_token_shapes(name: &str) -> String {
-    // Scan maximal lowercase-hex runs: test the <digits>-<digits> shape
-    // first, then a 32+ hex generation (digit-led included).
-    let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
-    let mut out = String::with_capacity(name.len());
-    let bytes = name.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        if is_hex(bytes[index]) {
-            let start = index;
-            while index < bytes.len() && is_hex(bytes[index]) {
-                index += 1;
-            }
-            let run = &name[start..index];
-            let digits = run.bytes().all(|byte| byte.is_ascii_digit());
-            if digits
-                && run.len() >= 10
-                && index < bytes.len()
-                && bytes[index] == b'-'
-                && index + 1 < bytes.len()
-                && bytes[index + 1].is_ascii_digit()
-            {
-                let mut end = index + 1;
-                while end < bytes.len() && bytes[end].is_ascii_digit() {
-                    end += 1;
-                }
-                out.push_str(&token_marker(&name[start..end]));
-                index = end;
-                continue;
-            }
-            if run.len() >= 32 {
-                out.push_str(&token_marker(run));
-                continue;
-            }
-            out.push_str(run);
-            continue;
-        }
-        let width = name[index..].chars().next().map_or(1, char::len_utf8);
-        out.push_str(&name[index..index + width]);
-        index += width;
-    }
-    out
+    agent_queue::error::display_token_shapes(name)
 }
 
 /// How a token value may be shown: its marker, or itself when already a marker.

@@ -356,8 +356,9 @@ def display_token_shapes(name: str) -> str:
     """A path or file name as it may be shown: token-shaped segments become markers.
 
     Maximal lowercase-hex runs are scanned: a ``<digits>-<digits>`` run is
-    tested first, then a 32+ hex generation (digit-led included) -- the
-    same scan the other edition runs.
+    tested first, then an exactly-32 hex generation (digit-led included;
+    longer runs are commits or digests, not tokens) -- the same scan the
+    other edition runs.
     """
     out: list[str] = []
     index = 0
@@ -376,13 +377,34 @@ def display_token_shapes(name: str) -> str:
                 tail += 1
             out.append("sha256:" + hashlib.sha256(name[index:tail].encode("utf-8")).hexdigest()[:12])
             index = tail
-        elif len(run) >= 32:
+        elif len(run) == 32:
             out.append("sha256:" + hashlib.sha256(run.encode("utf-8")).hexdigest()[:12])
             index = end
         else:
             out.append(run)
             index = end
     return "".join(out)
+
+
+def display_path(path: str) -> str:
+    """A path as it may be shown in an error.
+
+    Only components under a token-bearing directory (``archive``,
+    ``.revives``, ``.renames``, ``.abandoned``, or an ``.orphan-`` entry)
+    are masked, so commits, digests and queue message ids elsewhere in a
+    path stay readable.
+    """
+    out: list[str] = []
+    token_bearing = False
+    for component in path.split("/"):
+        if component in ("archive", ".revives", ".renames", ".abandoned"):
+            token_bearing = True
+            out.append(component)
+        elif token_bearing or component.startswith(".orphan-"):
+            out.append(display_token_shapes(component))
+        else:
+            out.append(component)
+    return "/".join(out)
 
 
 def _os_error_text(exc: OSError) -> str:
@@ -403,16 +425,16 @@ def _validate_private_directory(path: str, purpose: str, *, tighten: bool = Fals
     try:
         metadata = os.stat(path, follow_symlinks=False)
     except OSError as exc:
-        raise AgentDeliveryError(f"cannot inspect {purpose} {display_token_shapes(path)}: {_os_error_text(exc)}") from exc
+        raise AgentDeliveryError(f"cannot inspect {purpose} {display_path(path)}: {_os_error_text(exc)}") from exc
     if not stat.S_ISDIR(metadata.st_mode) or metadata.st_uid != os.getuid():
-        raise AgentDeliveryError(f"unsafe {purpose}: {display_token_shapes(path)}")
+        raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
     if stat.S_IMODE(metadata.st_mode) & 0o077:
         if not tighten:
-            raise AgentDeliveryError(f"{purpose} is not private: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"{purpose} is not private: {display_path(path)}")
         try:
             os.chmod(path, 0o700, follow_symlinks=False)
         except OSError as exc:
-            raise AgentDeliveryError(f"cannot make {purpose} private {display_token_shapes(path)}: {_os_error_text(exc)}") from exc
+            raise AgentDeliveryError(f"cannot make {purpose} private {display_path(path)}: {_os_error_text(exc)}") from exc
 
 
 def _open_private_lock(path: str, purpose: str) -> int:
@@ -429,11 +451,11 @@ def _open_private_lock(path: str, purpose: str) -> int:
             or metadata.st_uid != os.getuid()
             or stat.S_IMODE(metadata.st_mode) & 0o077
         ):
-            raise AgentDeliveryError(f"unsafe {purpose}: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
         keep_open = True
         return descriptor
     except OSError as exc:
-        raise AgentDeliveryError(f"cannot open {purpose} {display_token_shapes(path)}: {_os_error_text(exc)}") from exc
+        raise AgentDeliveryError(f"cannot open {purpose} {display_path(path)}: {_os_error_text(exc)}") from exc
     finally:
         if descriptor >= 0 and not keep_open:
             os.close(descriptor)
@@ -461,9 +483,9 @@ def _read_queue_json(
         descriptor = os.open(path, flags)
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-            raise AgentDeliveryError(f"unsafe {purpose}: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
         if require_private and stat.S_IMODE(metadata.st_mode) & 0o077:
-            raise AgentDeliveryError(f"{purpose} is not private: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"{purpose} is not private: {display_path(path)}")
         # Preserve the generic queue's historical unlimited mode. Chat and
         # other bounded callers take the strict helper above.
         with os.fdopen(descriptor, encoding="utf-8") as handle:
@@ -472,7 +494,7 @@ def _read_queue_json(
     except AgentDeliveryError:
         raise
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        raise AgentDeliveryError(f"cannot read {purpose} {display_token_shapes(path)}: {_shown_error(exc)}") from exc
+        raise AgentDeliveryError(f"cannot read {purpose} {display_path(path)}: {_shown_error(exc)}") from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -494,30 +516,30 @@ def _read_bounded_queue_json(
         try:
             descriptor = os.open(path, flags)
         except OSError as exc:
-            raise AgentDeliveryError(f"cannot open {purpose} {display_token_shapes(path)}: {_os_error_text(exc)}") from exc
+            raise AgentDeliveryError(f"cannot open {purpose} {display_path(path)}: {_os_error_text(exc)}") from exc
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
-            raise AgentDeliveryError(f"unsafe {purpose}: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
         if require_private and stat.S_IMODE(metadata.st_mode) & 0o077:
-            raise AgentDeliveryError(f"{purpose} is not private: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"{purpose} is not private: {display_path(path)}")
         if metadata.st_nlink != 1:
-            raise AgentDeliveryError(f"{purpose} must not be hard-linked: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"{purpose} must not be hard-linked: {display_path(path)}")
         if metadata.st_size > max_artifact_bytes:
             raise AgentDeliveryError(
-                f"{purpose} exceeds max_artifact_bytes={max_artifact_bytes}: {display_token_shapes(path)}")
+                f"{purpose} exceeds max_artifact_bytes={max_artifact_bytes}: {display_path(path)}")
         encoded = bytearray()
         while True:
             remaining = max_artifact_bytes + 1 - len(encoded)
             if remaining <= 0:
                 raise AgentDeliveryError(
-                    f"{purpose} exceeds max_artifact_bytes={max_artifact_bytes}: {display_token_shapes(path)}")
+                    f"{purpose} exceeds max_artifact_bytes={max_artifact_bytes}: {display_path(path)}")
             block = os.read(descriptor, min(64 << 10, remaining))
             if not block:
                 break
             encoded.extend(block)
             if len(encoded) > max_artifact_bytes:
                 raise AgentDeliveryError(
-                    f"{purpose} exceeds max_artifact_bytes={max_artifact_bytes}: {display_token_shapes(path)}")
+                    f"{purpose} exceeds max_artifact_bytes={max_artifact_bytes}: {display_path(path)}")
         final_metadata = os.fstat(descriptor)
         if (
             final_metadata.st_dev != metadata.st_dev
@@ -529,7 +551,7 @@ def _read_bounded_queue_json(
             or final_metadata.st_nlink != 1
             or final_metadata.st_ctime_ns != metadata.st_ctime_ns
         ):
-            raise AgentDeliveryError(f"{purpose} changed while it was read: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"{purpose} changed while it was read: {display_path(path)}")
         decoded = json.loads(
             bytes(encoded).decode("utf-8"),
             object_pairs_hook=_reject_duplicate_json_keys,
@@ -540,7 +562,7 @@ def _read_bounded_queue_json(
     except AgentDeliveryError:
         raise
     except (OSError, UnicodeError, json.JSONDecodeError, ValueError, RecursionError) as exc:
-        raise AgentDeliveryError(f"cannot read {purpose} {display_token_shapes(path)}: {_shown_error(exc)}") from exc
+        raise AgentDeliveryError(f"cannot read {purpose} {display_path(path)}: {_shown_error(exc)}") from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
@@ -578,18 +600,18 @@ def _verify_queue_lock(
 ) -> None:
     """A lock on an archived or replaced inode cannot protect the reused queue path."""
     if _queue_directory_identity(root) != directory_identity:
-        raise AgentDeliveryError(f"queue directory changed while waiting for {purpose}: {display_token_shapes(root)}")
+        raise AgentDeliveryError(f"queue directory changed while waiting for {purpose}: {display_path(root)}")
     try:
         current = os.stat(path, follow_symlinks=False)
         opened = os.fstat(descriptor)
     except OSError as exc:
-        raise AgentDeliveryError(f"cannot inspect {purpose} after locking {display_token_shapes(path)}: {_os_error_text(exc)}") from exc
+        raise AgentDeliveryError(f"cannot inspect {purpose} after locking {display_path(path)}: {_os_error_text(exc)}") from exc
     for metadata in (current, opened):
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or stat.S_IMODE(metadata.st_mode) & 0o077):
-            raise AgentDeliveryError(f"unsafe {purpose}: {display_token_shapes(path)}")
+            raise AgentDeliveryError(f"unsafe {purpose}: {display_path(path)}")
     if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-        raise AgentDeliveryError(f"{purpose} changed while waiting: {display_token_shapes(path)}")
+        raise AgentDeliveryError(f"{purpose} changed while waiting: {display_path(path)}")
 
 
 def _atomic_policy_directory(policy: AtomicWritePolicy) -> int:
@@ -1201,7 +1223,7 @@ def _masked_os_error(exc: OSError, path: str) -> OSError:
     """The same failure with a token-free file name, for printed errors."""
     if exc.errno is None:
         return exc
-    return OSError(exc.errno, exc.strerror or "atomic write failed", display_token_shapes(path))
+    return OSError(exc.errno, exc.strerror or "atomic write failed", display_path(path))
 
 
 def _atomic_json(
@@ -2179,7 +2201,7 @@ def _validate_existing_queue(root: str) -> None:
 
 def _check_artifact_size(path: str, max_artifact_bytes: int | None) -> None:
     if max_artifact_bytes is not None and os.stat(path, follow_symlinks=False).st_size > max_artifact_bytes:
-        raise _ArtifactTooLarge(f"queue artifact exceeds max_artifact_bytes={max_artifact_bytes}: {display_token_shapes(path)}")
+        raise _ArtifactTooLarge(f"queue artifact exceeds max_artifact_bytes={max_artifact_bytes}: {display_path(path)}")
 
 
 def _transition(source: str, destination: str, *, max_artifact_bytes: int | None = None) -> None:
@@ -2334,10 +2356,10 @@ def _load(path: str, *, max_artifact_bytes: int | None = None) -> dict[str, obje
         or not raw["text"]
     ):
         raise AgentDeliveryError(
-            f"queued message {display_token_shapes(path)} must have a nonempty string text field"
+            f"queued message {display_path(path)} must have a nonempty string text field"
         )
     if "id" in raw and not isinstance(raw["id"], str):
-        raise AgentDeliveryError(f"queued message {display_token_shapes(path)} has a non-string id field")
+        raise AgentDeliveryError(f"queued message {display_path(path)} has a non-string id field")
     return {str(key): value for key, value in raw.items()}
 
 
@@ -2421,7 +2443,7 @@ def _delivery_attempts(document: dict[str, object], path: str) -> int:
     value = document[key]
     if type(value) is not int or not 0 <= value <= _U64_MAX:
         raise AgentDeliveryError(
-            f"queued message {display_token_shapes(path)} has an invalid nonnegative integer {key} field"
+            f"queued message {display_path(path)} has an invalid nonnegative integer {key} field"
         )
     return value
 
