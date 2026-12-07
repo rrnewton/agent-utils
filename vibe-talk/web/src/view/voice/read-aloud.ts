@@ -105,7 +105,11 @@ interface DocumentPayload {
   sections?: readonly number[];
   /** `#1330 doc-read-highlight`: where this read is, for the surface that drew it. */
   onReadingBlock?: DocumentReadingBlock;
-  /** `#2006 vibe-talk-documents-react`: React pressed on this read: its block and words. */
+  /**
+   * `#2006 vibe-talk-documents-react`: React pressed on this read: its block and words. `#2864
+   * vibe-talk-react-keeps-reading`: a string answer is why no reply could open, said in words, with the read
+   * left as it was; anything else is a reply opened.
+   */
   onReact?: (block: number, text: string) => unknown;
 }
 /** Fields are filled by the selected transport; guards retain the original read ticket and lifetime rules. */
@@ -161,9 +165,12 @@ export interface ReadAloudDependencies<Column = unknown> {
   readStripChanged?(): void;
   /**
    * `#821 voice-page-read-aloud-react`. React: open a quoted reply to message `id` on `text`, the words a
-   * pause held, under `box` where they stood.
+   * pause held, under `box` where they stood. `#2864 vibe-talk-react-keeps-reading`: null (or nothing) where it
+   * opened, else why not, in words; a promise of that where the message had to be brought back first.
    */
-  openSentenceReply(id: string, text: string, box: ScreenBox | null): void;
+  openSentenceReply(id: string, text: string, box: ScreenBox | null): string | null | void | Promise<string | null>;
+  /** `#2864`: whether message `id`'s row stands on screen to open a reply on now (absent: assume it does). */
+  sentenceRowShown?(id: string): boolean;
   /** `#837 voice-page-jump-to-reading`: the read, or where it is, changed (`readingRowsShown`). */
   readingMoved(): void;
   leftEl(id: string): HTMLElement;
@@ -1344,6 +1351,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     heldSentence = null;
     heldAnchor = null;
     composerHeldRead = false;
+    // `#2864`: any stop but a natural end's own, or Autoplay's next read starting, ends React's moment after it.
+    if (!readEnding && !readJumping) endReadEndReact(nowPlaying === null);
     const wasPending = pendingRead !== null;
     pendingRead = null;
     // `#487 read-aloud-recovery`. A read waiting to start again after it was cut off held the media
@@ -2343,6 +2352,26 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * (`resumeComposerHeldRead`), where a hand-paused read stays held for its Resume tap (`#554`).
    */
   let composerHeldRead = false;
+  /**
+   * `#2864 vibe-talk-react-keeps-reading`. The owner, 2026-11-22: "React button is dying for me without any
+   * explicit error message. It just does nothing and exits reading". At a read's natural end the strip went at
+   * once and the list grew into its room, so a React pressed a moment late landed on whatever row stood there
+   * now: a Thread button that left reading, or a row that read another message. And the owner, 2026-11-30: "I
+   * plan to pass the react button but then the reader finishes on that messages before I manage to." So, for
+   * this long after a message read heard to its end, the strip stays exactly where it was, React with it, and
+   * React replies to that message's last words, Autoplay's next read or none. Long enough for a thumb already
+   * on its way; short enough that the layout is back before the reader looks for it.
+   */
+  const READ_END_REACT_MS = 4000;
+  /**
+   * `#2864`. The most of a message React quotes where no row draws its words to hold (`heardFromCopy`): a
+   * sentence or two, cut at a word, not the whole message again.
+   */
+  const REACT_QUOTE_MAX_CHARS = 280;
+  /** `#2864`. The message read heard to its end while React still answers it: its last words, where they stood. */
+  let readEndReact: { held: HeldSentence; anchor: { getBoundingClientRect(): DOMRect } | null; timer: ReturnType<typeof setTimeout> } | null = null;
+  /** `#2864`. True while a read's natural end stops it (`endReadGoingOn`): that stop keeps `readEndReact`. */
+  let readEnding = false;
   /** `#1587 autoplay-follow-scroll`: whether the reader's own scroll has paused following, and the port watched for it. */
   const followPause = createFollowPause();
   let followPort: HTMLElement | null = null;
@@ -2953,22 +2982,93 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     return readSectionStarts(playing as Playing & { segments: SpeechSegment[] });
   }
 
+  /**
+   * `#821 voice-page-read-aloud-react`. React, pressed: a quoted reply on the words heard. `#828
+   * voice-page-read-nav-center`: pressed while the read plays, it holds the read first, on the sentence being
+   * heard, and replies to that at once.
+   *
+   * `#2864 vibe-talk-react-keeps-reading`: every press ends in one of two ways. The reply opens on the words
+   * heard, the read held behind it (`#1967`: its Send carries the read on); or React says why not in words, in
+   * the page's error panel, and the read is left exactly as it was: never held for nothing, never stopped.
+   * So React finds its words BEFORE it holds anything: the pause's own, else the sentence or block being
+   * heard, else (no row draws the message) the device voice's words or the message as the page holds it.
+   * Through its moment after a message read heard to its end (`readEndReact`) it answers that message, even
+   * where Autoplay's next read has begun, which it holds as a reply composer would.
+   */
   function reactToHeldSentence() {
-    // `#2006`: a document read Reacts on its lit block, through its surface.
-    if (nowPlaying !== null && nowPlaying!.kind === "document" && nowPlaying!.document?.onReact) {
-      if (!readingPaused()) pauseReading();
-      const playing = nowPlaying!;
-      const block = documentModelBlock();
-      const text = playing.document!.texts[block] ?? playing.document!.texts[0] ?? "";
-      playing.document!.onReact!(block, text);
+    const after = readEndReact;
+    if (after !== null) {
+      // The moment is spent: the strip goes now where nothing plays, before the box is placed on the layout left.
+      endReadEndReact(true);
+      if (deps.sentenceRowShown && !deps.sentenceRowShown(after.held.id)) {
+        // Folded away or not drawn: brought back first; the box's focus holds whatever plays (`pauseForComposer`).
+        sayReactProblem(deps.openSentenceReply(after.held.id, after.held.text, null));
+        return;
+      }
+      if (nowPlaying !== null && !readingPaused() && !pauseForComposer()) {
+        sayReactProblem("React could not hold the next read, so it opened no reply over it: pause it, then press React.");
+        return;
+      }
+      const box = after.anchor ? boxOf(after.anchor) : null;
+      sayReactProblem(deps.openSentenceReply(after.held.id, after.held.text, box && box.bottom > box.top ? box : after.held.box));
       return;
     }
-    if (nowPlaying !== null && !readingPaused()) pauseForComposer();
-    const held = heldSentence;
-    if (!readingPaused() || held === null) return;
+    const playing = nowPlaying;
+    if (playing === null) {
+      sayReactProblem("React has nothing to reply to: no message is being read.");
+      return;
+    }
+    // `#2006`: a document read Reacts on its lit block, through its surface.
+    if (playing.kind === "document") {
+      if (!playing.document?.onReact) return;
+      const wasHeld = readingPaused();
+      const block = documentModelBlock();
+      const text = playing.document.texts[block] ?? playing.document.texts[0] ?? "";
+      const answer = playing.document.onReact(block, text);
+      if (typeof answer === "string") {
+        sayReactProblem(answer);
+        return;
+      }
+      // The reply is open: the read is held behind it as React has always held it (`#2006`), its own hold
+      // and not the box's, so a Send leaves it held (where the box's focus claimed it first, it is given back).
+      if (!wasHeld) {
+        if (!readingPaused()) pauseReading();
+        composerHeldRead = false;
+      }
+      return;
+    }
+    const heard = readingPaused() && heldSentence !== null
+      ? { held: heldSentence, anchor: heldAnchor }
+      : sentenceHeardNow(playing) ?? heardFromCopy(playing);
+    if (heard === null) {
+      sayReactProblem("React has nothing to quote: none of this message's words are on the page.");
+      return;
+    }
+    const shown = deps.sentenceRowShown ? deps.sentenceRowShown(heard.held.id) : true;
+    if (!shown) {
+      // Brought back first, the read playing on meanwhile; the box's focus holds it (`pauseForComposer`).
+      sayReactProblem(deps.openSentenceReply(heard.held.id, heard.held.text, null));
+      return;
+    }
+    let words = heard;
+    if (!readingPaused()) {
+      if (!pauseForComposer()) {
+        sayReactProblem("React could not hold this read, so it opened no reply over it: pause it, then press React.");
+        return;
+      }
+      // The pause took the words at the instant it held; they are the press's own.
+      if (heldSentence !== null) words = { held: heldSentence, anchor: heldAnchor };
+    }
     // Where the words stand now: the list may have moved since the pause.
-    const box = heldAnchor ? boxOf(heldAnchor) : null;
-    deps.openSentenceReply(held.id, held.text, box && box.bottom > box.top ? box : held.box);
+    const box = words.anchor ? boxOf(words.anchor) : null;
+    sayReactProblem(deps.openSentenceReply(words.held.id, words.held.text, box && box.bottom > box.top ? box : words.held.box));
+  }
+
+  /** `#2864`. Say in words why React opened no reply, where it said so (a promise: once it knows). */
+  function sayReactProblem(problem: unknown) {
+    void Promise.resolve(problem).then((said) => {
+      if (typeof said === "string" && said !== "") deps.showError(said);
+    }, () => deps.showError("React could not open a reply."));
   }
 
   /** "2 of 5" for a read of several parts; "" for a read of one, or none. */
@@ -3118,7 +3218,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // second row and the chips back for the moment of every Next. So too through the wait before a
     // read cut off is tried again (`recoverRead`). `renderReadLayout` takes it away if either ends
     // without a block playing. (On a desk too: there it no longer blinks out on a Next.)
-    const held = position === "" && !wasHidden && (readJumpPending || readRecovering);
+    // `#2864 vibe-talk-react-keeps-reading`: and through React's moment after a message read heard to its end.
+    const held = position === "" && !wasHidden && (readJumpPending || readRecovering || readEndReact !== null);
     deps.readingMoved();
     // `#821 voice-page-read-aloud-react`. A read of one block draws React alone in its strip (`reactAlone`),
     // where a read of several has it beside the arrows.
@@ -3528,12 +3629,50 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * phone, a steering wheel), could not take back.
    */
   function endReadGoingOn(goingOn: boolean) {
+    // `#2864 vibe-talk-react-keeps-reading`: a message's last words, taken before the stop puts the light out,
+    // and React's moment after it begun before the stop runs, so the strip never goes from under the thumb.
+    const finished = nowPlaying !== null && nowPlaying.kind !== "document" ? nowPlaying : null;
+    const heard = finished === null ? null : sentenceHeardNow(finished) ?? heardFromCopy(finished);
+    if (heard !== null) armReadEndReact(heard);
     readJumping = goingOn;
+    readEnding = true;
     try {
       stopReading();
     } finally {
       readJumping = false;
+      readEnding = false;
     }
+  }
+
+  /** `#2864`. React's moment after a message read heard to its end: `heard` its last words, for `READ_END_REACT_MS`. */
+  function armReadEndReact(heard: { held: HeldSentence; anchor: { getBoundingClientRect(): DOMRect } | null }) {
+    if (readEndReact !== null) clearTimeout(readEndReact.timer);
+    readEndReact = { held: heard.held, anchor: heard.anchor, timer: setTimeout(() => endReadEndReact(true), READ_END_REACT_MS) };
+  }
+
+  /** `#2864`. React's moment after a read is over; `render` draws the strip again (it goes where nothing plays). */
+  function endReadEndReact(render: boolean) {
+    if (readEndReact === null) return;
+    clearTimeout(readEndReact.timer);
+    readEndReact = null;
+    if (render) renderReadSteer();
+  }
+
+  /**
+   * `#2864`. The words of the message `playing` reads where no row draws them to light or hold: what the device
+   * voice is saying, else the start of the message as the page holds it. Null where the page holds none of it.
+   */
+  function heardFromCopy(playing: Playing): { held: HeldSentence; anchor: null } | null {
+    const segment = playing.segments ? playing.segments[playing.segment || 0] : null;
+    const id = segment && Array.isArray(playing.parts) && playing.parts[segment.part] ? String(playing.parts[segment.part]) : playing.id;
+    const spoken = playing.utterance && typeof playing.utterance.text === "string" ? wordsOf(playing.utterance.text) : "";
+    const message = spoken === "" ? readableMessage(id) : null;
+    const text = spoken !== "" ? spoken : message ? wordsOf(String(message.content || "")) : "";
+    if (text === "") return null;
+    // A quote is a few words to answer, not the whole message again.
+    const cut = text.length <= REACT_QUOTE_MAX_CHARS ? text
+      : `${text.slice(0, text.lastIndexOf(" ", REACT_QUOTE_MAX_CHARS) > 0 ? text.lastIndexOf(" ", REACT_QUOTE_MAX_CHARS) : REACT_QUOTE_MAX_CHARS)}…`;
+    return { held: { id, text: cut, box: null }, anchor: null };
   }
 
   /**
@@ -3648,16 +3787,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (strip) strip.setAttribute("data-paused", paused ? "true" : "false");
     // `#821 voice-page-read-aloud-react`. React, while a pause holds words to reply to; `#828
     // voice-page-read-nav-center`, and while the read plays, when pressing it pauses on what is being heard.
-    // A pause that held nothing has nothing to reply to.
+    // `#2864`: a pause that held no words still has the message's own to reply to.
     // Through a jump's or a recovery's wait it keeps its place in the row, which stays centred, and waits too.
     const react = deps.el("read-react");
     if (react) {
-      const waiting = nowPlaying === null && (readJumpPending || readRecovering);
-      const hidden = nowPlaying === null && !waiting;
+      const waiting = nowPlaying === null && (readJumpPending || readRecovering) && readEndReact === null;
+      // `#2864 vibe-talk-react-keeps-reading`: React stays, pressable, through its moment after a read heard to
+      // its end, and a pause that held nothing still has the message's words to reply to (`reactToHeldSentence`).
+      const hidden = nowPlaying === null && !waiting && readEndReact === null;
       if (react.hidden !== hidden) react.hidden = hidden;
       // `#2006`: a document read Reacts on its lit block, so it waits only
       // where its surface offered no React (no `onReact` on the read).
-      const idle = waiting || (paused && heldSentence === null && nowPlaying?.kind !== "document") ||
+      const idle = waiting ||
         (nowPlaying !== null && nowPlaying!.kind === "document" && !nowPlaying!.document?.onReact);
       if (react.disabled !== idle) react.disabled = idle;
     }
@@ -3718,7 +3859,8 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     if (!strip) return;
     // A strip held up through a jump or a recovery (`renderReadSteer`) goes when that ends with nothing playing;
     // one standing for React alone (`#821`) stays while the read plays or its pause holds words.
-    if (!strip.hidden && readingPosition() === "" && !readJumpPending && !readRecovering && !reactAlone()) {
+    // `#2864`: and one held for React's moment after a read heard to its end stays until that moment ends.
+    if (!strip.hidden && readingPosition() === "" && !readJumpPending && !readRecovering && !reactAlone() && readEndReact === null) {
       strip.hidden = true;
       renderReadTimeline();
     }

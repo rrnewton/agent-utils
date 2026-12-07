@@ -386,11 +386,15 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
   }
 
   /** React pressed on the open document's read: open its reply, resolved at Send. */
-  function reactToDocument(react: { key: string; block: number; text: string; box: { top: number; bottom: number; left: number; right: number } | null }): void {
+  /**
+   * `#2006`: React on the open document's read. `#2864 vibe-talk-react-keeps-reading`: null where the reply
+   * opened, else why not, which React says in the error panel (the status line takes itself away), the
+   * read left playing.
+   */
+  function reactToDocument(react: { key: string; block: number; text: string; box: { top: number; bottom: number; left: number; right: number } | null }): string | null {
     const mention = lastMention();
     if (mention === null) {
-      deps.onStatus?.("No message has mentioned this document yet, so there is nowhere for a reply to go.");
-      return;
+      return "React has nowhere to post: no message has mentioned this document yet.";
     }
     const policy = deps.reactPolicy();
     const name = discussionName();
@@ -422,6 +426,7 @@ export function createDocumentsView(deps: DocumentsViewDependencies): DocumentsV
         idempotency_key: reactKey("reply"),
       });
     });
+    return null;
   }
 
   /** Jump to last mention: the mentioning message, through the page's jump. */

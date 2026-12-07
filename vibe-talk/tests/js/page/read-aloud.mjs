@@ -1423,6 +1423,10 @@ test("Previous and Next move the read a block at a time; Previous on the first b
   await page.el("read-next").click();
   await page.settle();
   assert.ok(page.dismissCalls.length > dismissedBefore, "Next on the last block did not finish the message");
+  // `#2864 vibe-talk-react-keeps-reading`: the strip stays for React's moment after the read, then goes.
+  assert.equal(page.el("read-steer").hidden, false, "the strip went from under the thumb as the read finished");
+  page.expireTimers(sourceConstant("READ_END_REACT_MS"));
+  await page.settle();
   assert.equal(page.el("read-steer").hidden, true, "the strip outlived the finished read");
 });
 
@@ -1453,6 +1457,10 @@ test("`#1035 read-next-finish`: the right-arrow key steps the read and finishes 
   await press(page, page.el("scroll-area"), "ArrowRight");
   await page.settle();
   assert.deepEqual(page.dismissCalls, [{ messages: [BLOCKED_ID] }], "ArrowRight on the last block did not finish the read");
+  // `#2864 vibe-talk-react-keeps-reading`: the strip stays for React's moment after the read, then goes.
+  assert.equal(page.el("read-steer").hidden, false, "the strip went from under the thumb as the arrow finished the read");
+  page.expireTimers(sourceConstant("READ_END_REACT_MS"));
+  await page.settle();
   assert.equal(page.el("read-steer").hidden, true, "the strip outlived the read the arrow finished");
 });
 
@@ -2552,6 +2560,10 @@ test("the blocks of a message heard to its end archive it once, after the last b
   page.audio.sources.at(-1).onended();
   await page.settle();
   assert.deepEqual(page.dismissCalls, [{ messages: [BLOCKED_ID] }]);
+  // `#2864 vibe-talk-react-keeps-reading`: the strip stays for React's moment after the read, then goes.
+  assert.equal(page.el("read-steer").hidden, false, "the strip went from under the thumb as the read ended");
+  page.expireTimers(sourceConstant("READ_END_REACT_MS"));
+  await page.settle();
   assert.equal(page.el("read-steer").hidden, true);
   // `#1800`: the output stays alive for the keep-alive after the read ends, so a following read
   // never starts cold; once it lapses the output is let go.
@@ -6337,4 +6349,205 @@ test("`#1039 documents-read-parity` stage 3: view switches stop the other kind's
   assert.equal(messagesPage.pure("readAloudOwner().readingMode"), false,
     "entering Documents kept the channel's reading mode");
   assert.deepEqual(messagesPage.dismissCalls, [], "the stopped message was archived");
+});
+
+// --- `#2864 vibe-talk-react-keeps-reading` ------------------------------------------------------------
+//
+// The owner, 2026-11-22: "React button is dying for me without any explicit error message. It just does
+// nothing and exits reading". In real Chromium (a phone at 360x780, Autoplay off) the strip went the moment a
+// message read ended, the list grew into its room, and a React pressed a moment late landed on a row's Thread
+// button there, which left reading with nothing opened. Every press now opens the reply on the words heard,
+// or says why not in the error panel with the read left as it was.
+
+const REACT_FIRST = "The first sentence of the message is here.";
+const REACT_LAST = "And this is the very last sentence of it.";
+
+/** What React's press left: the reply, the read and the mode, and what the error panel says. */
+function reactLeft(page) {
+  return {
+    reply: page.el("quick-reply").hidden === false,
+    playing: playingId(page),
+    held: page.pure("readAloudOwner().nowPlaying ? readAloudOwner().nowPlaying.paused === true : null"),
+    mode: page.pure("readAloudOwner().readingMode"),
+    error: String(page.el("error").textContent || ""),
+  };
+}
+
+/** A device-voice read of `messages[0]` in reading mode, Autoplay as `autoplay` says. */
+async function reactReadPage(messages, autoplay = false) {
+  const page = devicePage(undefined, new Map([["vibe-talk.voice.autoplay", autoplay ? "1" : "0"]]));
+  await signIn(page);
+  const rows = await inReadingMode(page, messages);
+  await rows[0].dispatch("click", {});
+  await page.settle();
+  return { page, rows };
+}
+
+/** Say every utterance the device voice has started, to the read's end. */
+async function hearToEnd(page, id) {
+  for (let guard = 0; guard < 20 && playingId(page) === id; guard += 1) {
+    page.deviceSpeech.utterances.at(-1).end();
+    await page.settle();
+  }
+  assert.notEqual(playingId(page), id, "fixture: the read never ended");
+}
+
+test("`#2864 vibe-talk-react-keeps-reading`: after a read heard to its end the strip stays and React replies to its last words, then the strip goes", async () => {
+  const id = "1000000000000000001";
+  const { page } = await reactReadPage([
+    message({ id, content: `${REACT_FIRST} ${REACT_LAST}`, timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: "1000000000000000002", content: "A message after it.", timestamp: "2026-08-19T05:31:00.000Z" }),
+  ]);
+  const layout = page.document.documentElement.getAttribute("data-read-strip");
+  await hearToEnd(page, id);
+  assert.deepEqual(page.dismissCalls, [{ messages: [id] }], "the premise: the read did not end as heard");
+  // Before: the strip went at once and the list grew into its room, so the thumb's press landed on a row.
+  assert.equal(page.el("read-steer").hidden, false, "the strip went from under the thumb the moment the read ended");
+  assert.equal(page.document.documentElement.getAttribute("data-read-strip"), layout,
+    "the read's end changed the layout under the thumb at once");
+  assert.equal(page.el("read-react").hidden, false, "React left with the read's end");
+  assert.equal(page.el("read-react").disabled, false, "React cannot be pressed in its moment after the read");
+  await page.el("read-react").click();
+  await page.settle();
+  const left = reactLeft(page);
+  assert.equal(left.reply, true, `React in its moment after the read opened no reply: ${JSON.stringify(left)}`);
+  assert.equal(page.el("quick-reply-quote").textContent, REACT_LAST, "React did not quote the message's last words");
+  assert.equal(left.mode, true, "React left reading mode");
+  assert.equal(left.playing, null, "React started another read");
+  assert.equal(left.error, "", "React said it failed where it opened the reply");
+  await page.el("quick-reply-text").setValue("about that last line");
+  await page.el("quick-reply-send").click();
+  await page.settle();
+  const posted = page.repliesPosted.at(-1).body;
+  assert.equal(posted.reply_to, id, "the reply is not to the message just heard");
+  assert.equal(posted.text, `> ${REACT_LAST}\n\nabout that last line`);
+  assert.equal(page.el("read-steer").hidden, true, "the strip stayed once its moment was spent");
+
+  // Untouched, the moment passes and the strip goes, the layout given back as a read's end gives it.
+  const again = await reactReadPage([message({ id, content: `${REACT_FIRST} ${REACT_LAST}` })]);
+  await hearToEnd(again.page, id);
+  assert.equal(again.page.el("read-steer").hidden, false, "the premise: the strip went at the read's end");
+  assert.equal(again.page.expireTimers(sourceConstant("READ_END_REACT_MS")), 1, "no moment after the read was armed");
+  await again.page.settle();
+  assert.equal(again.page.el("read-steer").hidden, true, "the strip outlived React's moment after the read");
+  assert.equal(again.page.el("read-react").hidden, true, "React outlived its moment after the read");
+  assert.equal(again.page.document.documentElement.hasAttribute("data-read-strip"), false, "the layout was not given back");
+  assert.equal(again.page.pure("readAloudOwner().readingMode"), true, "the moment's end left reading mode");
+});
+
+test("`#2864 vibe-talk-react-keeps-reading`: a tap on another row or Stop ends React's moment after the read", async () => {
+  const id = "1000000000000000001";
+  const { page, rows } = await reactReadPage([
+    message({ id, content: `${REACT_FIRST} ${REACT_LAST}`, timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: "1000000000000000002", content: "A message after it, read next.", timestamp: "2026-08-19T05:31:00.000Z" }),
+  ]);
+  await hearToEnd(page, id);
+  assert.equal(page.el("read-react").hidden, false, "the premise: React left with the read's end");
+  await rows[1].dispatch("click", {});
+  await page.settle();
+  assert.equal(playingId(page), "1000000000000000002", "the premise: the tap did not read its row");
+  await page.el("read-react").click();
+  await page.settle();
+  assert.equal(page.el("quick-reply-quote").textContent, "A message after it, read next.",
+    "after the reader started another read, React still answered the message before it");
+  await page.el("quick-reply-cancel").click();
+  await page.settle();
+
+  const stopped = await reactReadPage([message({ id, content: `${REACT_FIRST} ${REACT_LAST}` })]);
+  await hearToEnd(stopped.page, id);
+  await stopped.page.el("read-aloud").click();
+  await stopped.page.settle();
+  assert.equal(stopped.page.pure("readAloudOwner().readingMode"), false, "the premise: Read did not leave reading mode");
+  assert.equal(stopped.page.el("read-steer").hidden, true, "the strip outlived leaving reading mode");
+  assert.equal(stopped.page.el("read-react").hidden, true, "React outlived leaving reading mode");
+});
+
+test("`#2864 vibe-talk-react-keeps-reading`: with Autoplay on, React in its moment answers the message just heard and holds the next read", async () => {
+  const ids = ["1000000000000000001", "1000000000000000002"];
+  const second = "The second message starts to be read here.";
+  const { page } = await reactReadPage([
+    message({ id: ids[0], content: `${REACT_FIRST} ${REACT_LAST}`, timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: ids[1], content: second, timestamp: "2026-08-19T05:31:00.000Z" }),
+  ], true);
+  await hearToEnd(page, ids[0]);
+  assert.equal(playingId(page), ids[1], "the premise: Autoplay did not go on to the next message");
+  const said = page.deviceSpeech.utterances.length;
+  await page.el("read-react").click();
+  await page.settle();
+  const left = reactLeft(page);
+  assert.equal(left.reply, true, `React in its moment opened no reply: ${JSON.stringify(left)}`);
+  // Before: React held the next read and quoted ITS first words, though the reader reacted to the last.
+  assert.equal(page.el("quick-reply-quote").textContent, REACT_LAST, "React answered the next read, not the message heard");
+  assert.equal(left.playing, ids[1], "React stopped the next read");
+  assert.equal(left.held, true, "the next read plays on under the reply");
+  await page.el("quick-reply-text").setValue("one more thing");
+  await page.el("quick-reply-send").click();
+  await page.settle();
+  assert.equal(page.repliesPosted.at(-1).body.reply_to, ids[0], "the reply is not to the message just heard");
+  assert.equal(page.el("read-aloud-label").text(), "Pause", "Send did not carry the next read on");
+  assert.ok(page.deviceSpeech.utterances.length > said, "Send did not carry the next read on");
+  assert.match(String(page.deviceSpeech.utterances.at(-1).text), /second message/, "the read carried on elsewhere");
+
+  // Past the moment, React answers the read in progress, as before.
+  const later = await reactReadPage([
+    message({ id: ids[0], content: `${REACT_FIRST} ${REACT_LAST}`, timestamp: "2026-08-19T05:30:00.000Z" }),
+    message({ id: ids[1], content: second, timestamp: "2026-08-19T05:31:00.000Z" }),
+  ], true);
+  await hearToEnd(later.page, ids[0]);
+  later.page.expireTimers(sourceConstant("READ_END_REACT_MS"));
+  await later.page.settle();
+  await later.page.el("read-react").click();
+  await later.page.settle();
+  assert.equal(later.page.el("quick-reply-quote").textContent, second, "past its moment React did not answer the read in progress");
+});
+
+test("`#2864 vibe-talk-react-keeps-reading`: React on a read whose row is not on screen never holds the read for nothing", async () => {
+  const id = "1000000000000000001";
+  for (const how of ["hidden", "removed"]) {
+    const { page, rows } = await reactReadPage([
+      message({ id, content: `${REACT_FIRST} ${REACT_LAST}`, timestamp: "2026-08-19T05:30:00.000Z" }),
+      message({ id: "1000000000000000002", content: "A message after it.", timestamp: "2026-08-19T05:31:00.000Z" }),
+    ]);
+    assert.equal(playingId(page), id, `${how}: the premise: the message is not being read`);
+    // As a fold or a filter hides a row, or the list's window lets it go.
+    if (how === "hidden") rows[0].hidden = true;
+    else rows[0].parentNode.removeChild(rows[0]);
+    const cancelled = page.deviceSpeech.cancellations;
+    await page.el("read-react").click();
+    await page.settle();
+    await page.settle();
+    const left = reactLeft(page);
+    // Before: the read was held, React went grey and nothing was opened or said.
+    assert.ok(left.reply || left.error !== "", `${how}: React did nothing and said nothing: ${JSON.stringify(left)}`);
+    if (left.reply) {
+      assert.equal(page.el("quick-reply-quote").textContent, REACT_FIRST, `${how}: the reply does not quote the words heard`);
+      assert.equal(left.held, true, `${how}: the read plays on under the reply`);
+    } else {
+      assert.match(left.error, /React/, `${how}: the error panel does not say what failed`);
+      assert.equal(left.held, false, `${how}: React held the read and opened nothing`);
+      assert.equal(page.deviceSpeech.cancellations, cancelled, `${how}: React stopped the device voice and opened nothing`);
+    }
+    assert.equal(left.mode, true, `${how}: React left reading mode`);
+    assert.equal(left.playing, id, `${how}: React ended the read`);
+  }
+});
+
+test("`#2864 vibe-talk-react-keeps-reading`: React on a document no message mentions says why, the read playing on", async () => {
+  const page = devicePage();
+  await openWiredDocument(page);
+  await page.el("read-aloud").click();
+  await page.settle();
+  assert.equal(playingId(page), "doc:field-notes", "the premise: the document is not playing");
+  const cancelled = page.deviceSpeech.cancellations;
+  await page.el("read-react").click();
+  await page.settle();
+  const left = reactLeft(page);
+  // Before: the read was held and the reason went to the status line alone, which takes itself away.
+  assert.equal(left.reply, false, "React opened a reply with nowhere to post it");
+  assert.match(left.error, /no message has mentioned this document/, "the error panel does not say why React opened nothing");
+  assert.equal(left.held, false, "React held the document read and opened nothing");
+  assert.equal(page.deviceSpeech.cancellations, cancelled, "React stopped the device voice and opened nothing");
+  assert.equal(page.el("read-aloud-label").text(), "Pause", "the document read does not play on");
+  await page.el("read-aloud-stop").click();
+  await page.settle();
 });

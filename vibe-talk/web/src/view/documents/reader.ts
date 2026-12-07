@@ -58,7 +58,10 @@ export interface DocumentsReaderDependencies {
     /** `#2006`: React pressed on this read: its block and words, for the view's reply. */
     onReact?: (block: number, text: string) => unknown;
   }, from?: { part: number; block: number | null; piece?: number; offset?: number }): unknown;
-  /** `#2006`: React was pressed on the open document's read (its block, words and box). */
+  /**
+   * `#2006`: React was pressed on the open document's read (its block, words and box). `#2864`: answers why no
+   * reply opened, in words, where none did; anything else is a reply opened.
+   */
   onDocumentReact?: (react: { key: string; block: number; text: string; box: { top: number; bottom: number; left: number; right: number } | null }) => unknown;
   /** Stop the reading of document `key`, where that document's is the one playing; no other. */
   stopSpeaking?(key: string): unknown;
@@ -1262,14 +1265,16 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       // `#2266`: the one section definition, for the owner's fat arrows.
       sections: buildSections(blocks).sections.map((section) => section.start),
       onReadingBlock,
-      onReact: (block: number, text: string) => {
-        if (currentDoc === null) return;
+      // `#2864 vibe-talk-react-keeps-reading`: a string answer is why no reply opened, for React to say.
+      onReact: (block: number, text: string): unknown => {
+        if (currentDoc === null) return "React could not open a reply: this document is no longer open.";
         let box: { top: number; bottom: number; left: number; right: number } | null = null;
         if (litElement !== null && typeof litElement.getBoundingClientRect === "function") {
           const rect = litElement.getBoundingClientRect();
           box = { top: rect.top, bottom: rect.bottom, left: rect.left, right: rect.right };
         }
-        deps.onDocumentReact?.({ key: currentDoc.key, block, text, box });
+        if (!deps.onDocumentReact) return "React could not open a reply: this reader offers no reply.";
+        return deps.onDocumentReact({ key: currentDoc.key, block, text, box });
       },
     };
     // The owner reports its own failures; nothing here follows the ask.

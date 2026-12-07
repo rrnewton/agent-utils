@@ -5700,6 +5700,13 @@ const TUNING_BANDS = {
     "a device engine needs time to initialize but must not strand a tapped row indefinitely"],
   BROWSER_SPEECH_FINISH_MS: [30000, 120000,
     "short chunks at half speed may take many seconds; a hung engine must eventually release the row"],
+  READ_END_REACT_MS: [1500, 10000,
+    "how long after a message read heard to its end the strip stays where it was and React answers that " +
+    "message (#2864 vibe-talk-react-keeps-reading): much less and a thumb already on its way lands on the row " +
+    "the list grew into its room, much more and the layout the read's end gives back waits on nothing"],
+  REACT_QUOTE_MAX_CHARS: [120, 600,
+    "the most of a message React quotes where no row draws its words to hold (#2864): much less cuts the " +
+    "sentence answered, much more quotes the whole message back"],
   READ_SPEED_STEP: [5, 25,
     "what one press of the pace stepper's − or + moves the pace by (#567 pace-stepper): the owner " +
     "wants a few presses of + to be a clear change, and the range is 50 to 200"],

@@ -1023,6 +1023,7 @@ function readAloudOwner() {
     get el() { return el; },
     readStripChanged: () => measureReadSteerSoon(),
     openSentenceReply: (id, text, box) => openSentenceReply(id, text, box),
+    sentenceRowShown: (id) => sentenceRowShown(id),
     readingMoved: () => readingJump.refresh(),
     get leftEl() { return leftEl; },
     get deviceSettings() { return deviceSettings; },
@@ -7016,6 +7017,9 @@ const replySession = createReplySession({
   openThread: (id, opts) => openThread(id, opts),
   closeThread: () => closeThread(),
   jumpToMessageLink: (ref) => jumpToMessageLink(/** @type {any} */ (ref)),
+  // `#2864 vibe-talk-react-keeps-reading`: React brings back a message no list draws now, in the view on screen.
+  jumpToMessageInPlace: (ref) => shellNavigation.jumpToMessageInPlace(/** @type {any} */ (ref)),
+  openReadRun: (row) => openReadRun(/** @type {any} */ (row)),
   focusAtEnd: (box) => focusAtEnd(box),
   focusList: (pane) => focusList(/** @type {any} */ (pane)),
   followFoot: (area) => followFoot(area),
@@ -7045,7 +7049,7 @@ const replySession = createReplySession({
 });
 const {
   replyState, replyRoute, replyBoundForThread, rememberDraft, draftMarker, renderDraftMarkers,
-  noteDraft, inSight, renderDraftChip, openSentenceReply, pressDraftChip, cancelQuickReply,
+  noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, cancelQuickReply,
   answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
   cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply, placeRowsInPlaceAgain,
   fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,

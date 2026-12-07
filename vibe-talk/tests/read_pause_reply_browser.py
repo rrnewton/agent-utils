@@ -49,6 +49,17 @@ unsure then settled, land in the box, which the Draft chip then counts. And with
 still opens the box focused and says to use the keyboard's microphone. The device voice, whose pause empties
 its engine and lights no sentence, holds the block being read instead, and React quotes that.
 
+`#2864 vibe-talk-react-keeps-reading`. The owner, 2026-11-22: "React button is dying for me without any explicit
+error message. It just does nothing and exits reading". At a read's natural end the strip went at once and the list
+grew into its room, so a React pressed a moment late landed on whatever stood there now: at 360x780 a row's Thread
+button, which left reading with nothing opened; at 412x915 and 1280x800 a row, which read another message; with
+Autoplay on, the next read's React, which quoted that read. So, on a phone by touch with Autoplay off, a phone with
+it on, and a desk by mouse: the device voice reads the long first message to its end (page time moved by the walk a
+step at a time under Playwright's clock, so React's moment after the read cannot pass while the host is slow to
+tap), React is still the topmost thing where it stood while the read played, and a tap there opens the quick reply
+quoting the message's last words, reading mode on, nothing else read (with Autoplay, the next read held behind the
+box), and Send posts to the message heard.
+
 Pass --web-root DIR to run against another copy of the page (the one before #554 fails at the device
 voice's resume), --screenshots DIR to keep PNGs, and --benchmark to also fail when a resume is not heard
 within --resume-within-s seconds (default 4).
@@ -1228,6 +1239,116 @@ def run_react(browser: Browser, args: argparse.Namespace, voice: str, size: tupl
         thread.join()
 
 
+# `#2864 vibe-talk-react-keeps-reading`. React's centre while the read plays, and whether React is the
+# topmost thing at a point (the walk taps where the thumb was already going).
+REACT_CENTRE_JS = ("() => { const r = document.getElementById('read-react').getBoundingClientRect();"
+                   " return [r.left + r.width / 2, r.top + r.height / 2]; }")
+REACT_AT_JS = ("([x, y]) => { const at = document.elementFromPoint(x, y); const n = document.getElementById('read-react');"
+               " return at !== null && (at === n || n.contains(at)); }")
+WHAT_AT_JS = ("([x, y]) => { const at = document.elementFromPoint(x, y); if (!at) return null;"
+              " return [at.tagName, at.id || (at.closest('[id]') || {}).id || '', (at.textContent || '').trim().slice(0, 30)]; }")
+READING_JS = "() => readAloudOwner().nowPlaying ? readAloudOwner().nowPlaying.id : null"
+# The page time the walk moves the read on by between two looks at it: a few of the device voice's
+# words, so the read's end is seen within a step of it, far inside React's moment after it.
+END_STEP_MS = 200
+# The most steps the walk moves the read by before it calls the read stuck: page time, not a clock.
+END_STEPS = 2000
+NEXT_MESSAGE = "210"
+
+
+def react_end_walk(desk: Desk, api: VoicesApi, touch: bool, autoplay: bool) -> None:
+    """`#2864`: a React pressed just as a read ends answers that message, and never lands on the list."""
+    page = desk.page
+    sign_in(desk)
+    page.click("#audio-source")
+    desk.wait_for("() => document.getElementById('audio-source').getAttribute('aria-checked') === 'false'",
+                  "react end: the audio switch did not choose the device voice")
+    press(page, "#read-aloud", touch)
+    desk.wait_for("() => document.getElementById('read-aloud').getAttribute('data-active') === 'true'",
+                  "react end: Read did not turn on")
+    # From here page time is the walk's to move. The read is moved to its end a step at a time, and React's
+    # moment after it cannot pass while a loaded host is slow to reach the tap: no verdict rests on a clock.
+    page.clock.install()
+    row = f"#{LIST} > li[data-id='{MESSAGE}']"
+    tap_row_body(desk, row, touch, "react end")
+    wait_until(page, f"() => ({READING_JS})() === {MESSAGE!r}", "react end: the read of the message did not start")
+    centre = page.evaluate(REACT_CENTRE_JS)
+    desk.check(page.evaluate(REACT_AT_JS, centre) is True, "react end: React is not the topmost thing while the read plays")
+    # As a date, which Playwright reads exactly; a bare number is taken in its own unit, not the page's ms.
+    page.clock.pause_at(str(page.evaluate("() => new Date(Date.now() + 1).toISOString()")))
+    for _ in range(END_STEPS):
+        if page.evaluate(READING_JS) != MESSAGE:
+            break
+        page.clock.run_for(END_STEP_MS)
+    check(page.evaluate(READING_JS) != MESSAGE, "react end: the read never ended")
+    playing = page.evaluate(READING_JS)
+    desk.check(playing == (NEXT_MESSAGE if autoplay else None),
+               f"react end: after the read {'Autoplay went on to' if autoplay else 'what plays is'} {playing!r}")
+    # Before: the strip went at once and the list grew into its room, so this point was a row, or a row's
+    # Thread button (360x780), and the tap read another message or left reading with nothing opened.
+    desk.check(page.evaluate(REACT_AT_JS, centre) is True,
+               f"react end: React left from under the thumb as the read ended; there now: {page.evaluate(WHAT_AT_JS, centre)}")
+    desk.shot("1-read-ended")
+    sent = len(api.posted())
+    if touch:
+        page.touchscreen.tap(centre[0], centre[1])
+    else:
+        page.mouse.click(centre[0], centre[1])
+    page.clock.run_for(50)
+    wait_until(page, "() => !document.getElementById('quick-reply').hidden",
+               f"react end: React opened no reply; there now: {page.evaluate(WHAT_AT_JS, centre)}")
+    content = next(str(one.get("content", "")) for one in api.messages if str(one.get("id")) == MESSAGE)
+    quote = " ".join(str(page.evaluate("() => document.getElementById('quick-reply-quote').textContent")).split())
+    words = " ".join(content.split())
+    desk.check(quote != "" and words.endswith(quote), f"react end: the reply quotes {quote!r}, not the message's last words")
+    desk.check(page.evaluate("() => readAloudOwner().readingMode") is True, "react end: React left reading mode")
+    if autoplay:
+        desk.check(page.evaluate(READING_JS) == NEXT_MESSAGE and label(page) == "Resume",
+                   f"react end: the next read is not held behind the reply: {page.evaluate(READING_JS)!r}, {label(page)!r}")
+    else:
+        desk.check(page.evaluate(READING_JS) is None, f"react end: React started a read of {page.evaluate(READING_JS)!r}")
+    desk.shot("2-reply-on-the-message-heard")
+    # The moment is spent once the reply is open: page time may run on as it likes.
+    page.clock.resume()
+    page.fill("#quick-reply-text", "About that last line")
+    press(page, "#quick-reply-send", touch)
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+    while time.monotonic() < deadline and len(api.posted()) <= sent:
+        page.wait_for_timeout(POLL_MS)
+    posted = api.posted()[sent:]
+    desk.check(len(posted) == 1 and posted[0].get("reply_to") == MESSAGE, f"react end: what was posted was {posted}")
+    desk.notes.append(f"React {'with Autoplay on ' if autoplay else ''}just after the read's end stayed under the thumb, "
+              f"quoted {quote[-30:]!r} and posted to the message heard")
+
+
+def run_react_end(browser: Browser, args: argparse.Namespace, size: tuple[int, int], touch: bool, autoplay: bool) -> str:
+    api = VoicesApi()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler(api))
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    width, height = size
+    try:
+        context, page, version = open_page(browser, width, height, touch)
+        errors: list[str] = []
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.add_init_script(AUDIO_PROBE)
+        page.add_init_script(ANDROID_VOICE)
+        page.add_init_script(NO_RECOGNITION)
+        page.add_init_script(f"try {{ localStorage.setItem('vibe-talk.voice.autoplay', '{1 if autoplay else 0}'); }} catch (e) {{}}")
+        desk = PauseDesk(page, args.screenshots, f"react-end-{'autoplay-' if autoplay else ''}{width}", width, height)
+        page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
+        react_end_walk(desk, api, touch, autoplay)
+        check(not errors, f"react end {width}x{height}: the page threw: {errors}")
+        context.close()
+        return f"{version}, React at the read's end at {width}x{height}: " + "; ".join(desk.notes)
+    finally:
+        api.stopping.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
 def run(browser: Browser, args: argparse.Namespace, voice: str) -> str:
     api = VoicesApi()
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler(api))
@@ -1306,6 +1427,9 @@ def main() -> int:
                     report.append(run_react(browser, args, "agent", size, touch, True))
                 report.append(run_react(browser, args, "agent", (412, 915), True, False))
                 report.append(run_react(browser, args, "device", (412, 915), True, True))
+                # `#2864 vibe-talk-react-keeps-reading`: React just after a read's end, where the owner pressed it.
+                for size, touch, autoplay in (((360, 780), True, False), ((412, 915), True, True), ((1280, 800), False, False)):
+                    report.append(run_react_end(browser, args, size, touch, autoplay))
                 # `#1967 vibe-talk-reader-pause-on-any-composer`: every path into a composer, while playing.
                 for voice in ("agent", "device"):
                     report.append(run_composer_pause(browser, args, voice, True))

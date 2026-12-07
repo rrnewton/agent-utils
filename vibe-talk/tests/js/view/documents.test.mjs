@@ -2833,9 +2833,12 @@ test("documents jumps: last mention jumps, discussion under B fizzles with its n
     await view.show();
     await view.show("doc-a");
     view.readAloud();
-    reads[0].onReact(0, "Doc A");
+    const answer = reads[0].onReact(0, "Doc A");
     assert.equal(replies.length, 0, "React opened a reply with nowhere to post");
-    assert.ok(statuses.some((text) => text.includes("No message has mentioned")), `the notice was not said: ${statuses}`);
+    // `#2864 vibe-talk-react-keeps-reading`: the reason is React's answer, which it says in the error panel
+    // (the status line takes itself away), the read left playing.
+    assert.match(String(answer), /no message has mentioned this document/, `React was not told why: ${answer}`);
+    assert.equal(statuses.length, 0, `the reason went to the status line too: ${statuses}`);
   });
 });
 

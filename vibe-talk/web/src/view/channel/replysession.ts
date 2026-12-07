@@ -104,6 +104,10 @@ export interface ReplySessionDependencies {
   openThread(id: string, opts?: unknown): void;
   closeThread(): void;
   jumpToMessageLink(ref: unknown): Promise<unknown>;
+  /** `#2864`: the page's one jump, staying in the view on screen where that view can show the message. */
+  jumpToMessageInPlace(ref: { service: string; channel: string; message: string; thread: null }): Promise<unknown>;
+  /** `#2864`: open the folded read run `row` stands in, in place. */
+  openReadRun(row: Element): void;
   focusAtEnd(box: HTMLElement): void;
   focusList(pane: unknown): void;
   followFoot(area: HTMLElement): void;
@@ -142,7 +146,10 @@ export interface ReplySession {
   noteDraft(kind: string, key: string, channel: string, written: boolean): void;
   inSight(node: HTMLElement, area: HTMLElement | null): boolean;
   renderDraftChip(): void;
-  openSentenceReply(id: string, text: string, box: { top: number; bottom: number; left: number; right: number } | null): void;
+  /** `#2864`: null where the reply opened, else why not; a promise where the message had to be brought back first. */
+  openSentenceReply(id: string, text: string, box: { top: number; bottom: number; left: number; right: number } | null): string | null | Promise<string | null>;
+  /** `#2864`: whether message `id`'s row stands on screen to open a reply on now. */
+  sentenceRowShown(id: string): boolean;
   pressDraftChip(): Promise<void>;
   cancelQuickReply(): void;
   answerQuickReplyDiscard(discard: boolean): void;
@@ -445,14 +452,19 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * @param {string} id
    * @returns {{row: HTMLLIElement, column: ColumnFields} | null}
    */
-  function draftRow(id: string): { column: ReplyColumnLike; row: HTMLElement } | null {
+  function draftRow(id: string, hidden = false): { column: ReplyColumnLike; row: HTMLElement } | null {
     for (const column of [deps.columns.main, ...(deps.sideColumnUp() ? [deps.columns.side] : [])]) {
       const row = deps.inColumn(column, () => /** @type {HTMLLIElement | undefined} */ (
-        [...deps.el("discord-log").children].find((li) => !((li as HTMLElement).hidden) &&
+        [...deps.el("discord-log").children].find((li) => ((li as HTMLElement).hidden === hidden) &&
           deps.rowMessages(li).some((message) => String(message.id) === id))));
       if (row) return { row: row as unknown as HTMLElement, column };
     }
     return null;
+  }
+
+  /** `#2864 vibe-talk-react-keeps-reading`. Whether message `id`'s row stands on screen to open a reply on now. */
+  function sentenceRowShown(id: string): boolean {
+    return draftRow(id) !== null;
   }
 
   /**
@@ -512,23 +524,54 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * started in the box where the browser can hear (the press is the gesture it needs), else the line says to
    * use the keyboard's. The read stays paused behind it: carrying on is the reader's own tap.
    *
+   * `#2864 vibe-talk-react-keeps-reading`: never a silent no-op. A row folded away in a read run is opened in
+   * place, and a message no list draws now is brought back by the page's one jump, in the view on screen
+   * (`jumpToMessageInPlace`, which lands through the shared landing), before the reply opens on it. The answer
+   * is null where the reply opened, else why it could not, for React to say in words; at once where the row
+   * stands on screen, after the jump where it had to be brought back.
+   *
    * @param {string} id
    * @param {string} text
    * @param {{top: number, bottom: number, left: number, right: number} | null} box
    */
-  function openSentenceReply(id: string, text: string, box: { top: number; bottom: number; left: number; right: number } | null): void {
+  function openSentenceReply(id: string, text: string, box: { top: number; bottom: number; left: number; right: number } | null): string | null | Promise<string | null> {
     const found = draftRow(id);
-    if (!found) {
-      deps.setStatus("That message is not on screen to reply to.");
-      return;
+    if (found) return openSentenceReplyOn(found, id, text, box);
+    const hidden = draftRow(id, true);
+    if (hidden) {
+      // Folded into a run of read messages: that run opened in place, and the reply on the row it shows.
+      if (hidden.row.hasAttribute("data-read-run")) deps.inColumn(hidden.column, () => deps.openReadRun(hidden.row));
+      const opened = draftRow(id);
+      if (opened) return openSentenceReplyOn(opened, id, text, null);
+      // Drawn but kept out of sight by what the list shows now: a jump would land on nothing seen.
+      return "React could not open a reply: a filter or a fold is keeping that message out of the list right now.";
     }
+    return (async () => {
+      // Not drawn at all (the list's window let it go): brought back by the page's one jump, in this view.
+      await deps.jumpToMessageInPlace({ service: "", channel: String(deps.selectedChannelId() || ""), message: id, thread: null });
+      const shown = draftRow(id);
+      if (!shown) return "React could not open a reply: that message is not on screen, and it could not be brought back.";
+      const landed = shown;
+      deps.inColumn(landed.column, () => deps.intoView(landed.row, "center"));
+      // Where it stands now, not where it stood before it was brought back.
+      return openSentenceReplyOn(landed, id, text, null);
+    })();
+  }
+
+  /** `openSentenceReply` on the row found for it: null where the quick reply opened, else why not. */
+  function openSentenceReplyOn(found: { column: ReplyColumnLike; row: HTMLElement }, id: string, text: string,
+      box: { top: number; bottom: number; left: number; right: number } | null): string | null {
     // `#829 voice-page-dictation-polish`: the keyboard kept down from before the box takes the focus. A reply
     // opened while one listens (React again) stops that listening first, whose end would give the keyboard back.
     deps.dictation.stop();
     deps.dictation.quietKeyboard();
     deps.inColumn(found.column, () => deps.quoteOwner().openSentenceReply(found.row, id, text, box));
-    if (!deps.el("quick-reply").hidden) deps.dictation.start();
-    else deps.dictation.showKeyboard();
+    if (!deps.el("quick-reply").hidden) {
+      deps.dictation.start();
+      return null;
+    }
+    deps.dictation.showKeyboard();
+    return "React could not open a reply on that message.";
   }
 
   /**
@@ -1555,7 +1598,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
 
   return {
     replyState, replyRoute, replyBoundForThread, rememberDraft, draftMarker, renderDraftMarkers,
-    noteDraft, inSight, renderDraftChip, openSentenceReply, pressDraftChip, cancelQuickReply, placeRowsInPlaceAgain,
+    noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, cancelQuickReply, placeRowsInPlaceAgain,
     answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
     cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply,
     fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
