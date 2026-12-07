@@ -3076,6 +3076,9 @@ impl Sink {
         limit: usize,
         before: Option<(i64, String)>,
     ) -> Option<super::PinnedThreads> {
+        if !self.serve_enabled() {
+            return None;
+        }
         let (key, shape) = {
             let routes = self.state.routes();
             let route = routes
