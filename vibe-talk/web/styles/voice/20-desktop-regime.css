@@ -2521,6 +2521,107 @@ li.discord-message[data-root-continuation] .thread-replies {
 }
 
 /*
+ * `#2920 vibe-talk-thread-selected-mark`. WHICH THREAD IS SELECTED, said while it is: a chip of the floating row
+ * over the list's foot (#scroll-tools), so it takes no room in the list and moves no row (the selection changes
+ * amounts only, above), and stays in sight wherever the reader is. In the linked note's accent (`#890`,
+ * `.linked-marker`), with the thread's own colour in its dot, as its strips have it.
+ *
+ *   * ON A NARROW ROW, "THREAD". At 412px "Thread selected: <name>" beside Newest and the bookmark's chip would
+ *     wrap the row onto a second line, over more of the list. So under the row's 30rem (the Undo chip's container
+ *     query, `#245`), the mark says "Thread" and its dot, and the row keeps one line; the whole words are its
+ *     name and tooltip either way (R6).
+ *   * WIDER, THE NAME GIVES WAY, NEVER THE ROW: one line, ellipsized inside the mark.
+ *   * THE ×, the page's one dismiss glyph (R8), is a whole 48px wide inside the pill, and its hit area reaches
+ *     48px tall beyond the pill (R9), which keeps a chip's height so it sits on the row's one line.
+ *
+ * The room it does take is the row's, by the row's own rule (`--scroll-tools-clearance`, measured): at the
+ * list's end the newest row stands whole above it.
+ */
+#scroll-tools > .thread-focus-mark {
+  min-width: 0;
+  max-width: 100%;
+  gap: 0.4rem;
+  padding: 0 0 0 0.6rem;
+  border-color: var(--accent);
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+
+#scroll-tools > .thread-focus-mark > .thread-focus-dot {
+  flex: none;
+  width: 0.6rem;
+  height: 0.6rem;
+  border-radius: 50%;
+  background: hsl(var(--thread-hue, 210) var(--thread-sat, 55%) var(--thread-light, 50%));
+  box-shadow: 0 0 0 1.5px var(--on-accent);
+}
+
+#scroll-tools > .thread-focus-mark > .thread-focus-words {
+  min-width: 0;
+  max-width: 22em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#scroll-tools > .thread-focus-mark .thread-focus-narrow {
+  display: none;
+}
+
+#scroll-tools > .thread-focus-mark > .thread-focus-clear {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: stretch;
+  width: 3rem;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0 999px 999px 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 1rem;
+  line-height: 1;
+  cursor: pointer;
+}
+
+/* The hit area, 48px tall about the pill's middle: beyond the pill, so the pill keeps a chip's height. */
+#scroll-tools > .thread-focus-mark > .thread-focus-clear::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 3rem;
+  transform: translateY(-50%);
+}
+
+#scroll-tools > .thread-focus-mark > .thread-focus-clear:hover,
+#scroll-tools > .thread-focus-mark > .thread-focus-clear:focus-visible {
+  background: color-mix(in srgb, var(--bg) 25%, transparent);
+}
+
+#scroll-tools > .thread-focus-mark > .thread-focus-clear:focus-visible {
+  outline: 2px solid var(--on-accent);
+  outline-offset: -3px;
+}
+
+@container scroll-tools (width < 30rem) {
+  #scroll-tools > .thread-focus-mark .thread-focus-wide,
+  #scroll-tools > .thread-focus-mark .thread-focus-name {
+    display: none;
+  }
+
+  #scroll-tools > .thread-focus-mark .thread-focus-narrow {
+    display: inline;
+  }
+}
+
+/*
  * `#492 threads-row-widths`. A thread unpacked under its card in the Threads view. The owner, 2026-10-22:
  * "The thread messages are less wide than the card above them ... I understand that they need to be
  * indented on their left edge, good. But why does the right edge need to come in!!?" and "My messages

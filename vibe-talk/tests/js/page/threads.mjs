@@ -2047,6 +2047,96 @@ test("`#299 all-thread-strip`: a press on a strip selects its thread in All — 
   assert.equal(focusOf(blind).thread, first.id, "the negative control let go too, so the check above proves nothing");
 });
 
+test("`#2920 vibe-talk-thread-selected-mark`: a selected thread in All shows the floating mark — its name, a dot in its colour, a × that lets go and hands the keys to the list — while the selection's words are announced, not floated; another thread renames it, and Esc, the strip again, Thread(N) and another view take it down with the selection, which Back brings again", async () => {
+  const page = await threadPage();
+  const mark = page.el("thread-focus-mark");
+  const [first] = page.threads;
+  assert.equal(mark.hidden, true, "the mark is up with no thread selected");
+  await stripOf(rowWithId(page, "202")).strip.click();
+  assert.equal(mark.hidden, false, "selecting a thread raised no mark");
+  assert.equal(page.el("thread-focus-name").textContent, "first thread root");
+  assert.equal(mark.getAttribute("aria-label"), "Thread selected: first thread root", "the mark's accessible name");
+  assert.equal(page.el("thread-focus-words").getAttribute("title"), "Thread selected: first thread root", "the mark's tooltip");
+  assert.equal(page.el("thread-focus-dot").style.getPropertyValue("--thread-hue"), stripOf(rowWithId(page, "202")).hue,
+    "the dot is not its thread's colour");
+  // Announced, not floated (the liaison's still review of `#2885`): the line still says it, and stands down.
+  assert.match(page.el("status").textContent, /^Thread selected: first thread root — 2 of 5 messages here\. Esc clears it\.$/);
+  assert.equal(page.el("status-line").hasAttribute("data-idle"), true, "the selection's words floated over the rows");
+  // Another thread's strip renames it.
+  await stripOf(rowWithId(page, "203")).strip.click();
+  assert.equal(page.el("thread-focus-name").textContent, "second thread root", "the mark kept the old thread's name");
+  assert.equal(mark.getAttribute("aria-label"), "Thread selected: second thread root");
+  // The × lets go, the mark goes with it, and the keys are the list's: the × itself has just gone.
+  const clear = page.el("thread-focus-clear");
+  assert.equal(clear.getAttribute("aria-label"), "Clear the thread selection");
+  assert.equal(clear.getAttribute("title"), "Clear the thread selection");
+  await clear.click();
+  await page.settle();
+  assert.deepStrictEqual(focusOf(page), NO_FOCUS, "the × did not let go of the thread");
+  assert.equal(mark.hidden, true, "the mark outlived its selection");
+  assert.equal(focused(page), page.el("scroll-area"), "the × left the keys nowhere");
+  assert.equal(page.el("status").textContent, "Thread selection cleared.");
+  assert.equal(page.el("status-line").hasAttribute("data-idle"), true, "letting go floated its words over the rows");
+  // Esc, and the strip again, take it down.
+  await stripOf(rowWithId(page, "201")).strip.click();
+  await press(page, page.el("scroll-area"), "Escape");
+  assert.equal(mark.hidden, true, "Esc let go and left the mark up");
+  await stripOf(rowWithId(page, "201")).strip.click();
+  await stripOf(rowWithId(page, "201")).strip.click();
+  assert.equal(mark.hidden, true, "the strip again let go and left the mark up");
+  // Thread(N): the thread's own view has no selection, so no mark; Back to All brings both again.
+  await stripOf(rowWithId(page, "201")).strip.click();
+  await threadBadge(rowWithId(page, "202")).click();
+  await page.settle();
+  assert.equal(page.el("thread-select").value, `thread:${first.id}`, "Thread(N) did not open the thread");
+  assert.equal(mark.hidden, true, "the mark stayed up in the thread's own view");
+  await page.el("thread-back").click();
+  await page.settle();
+  assert.equal(focusOf(page).thread, first.id);
+  assert.equal(mark.hidden, false, "back in All with the thread still selected, the mark did not come back");
+  // Main: no selection is drawn there, so no mark.
+  await pickThread(page, "main");
+  assert.equal(mark.hidden, true, "the mark stayed up in Main");
+  // The control: with no mark painted, the checks above fail where the mark is first looked for.
+  const blind = newPage(new Map(), await brokenModule([{ file: "src/view/channel/threadstrip.ts",
+    find: "    paintFocusMark(id);\n", replace: "" }]));
+  const data = threadData();
+  blind.threadingSupported = true;
+  blind.threads = data.threads;
+  await signIn(blind);
+  await showDiscord(blind, data.messages);
+  await stripOf(rowWithId(blind, "202")).strip.click();
+  assert.equal(blind.el("thread-focus-mark").hidden, true, "the negative control raised the mark too, so the check above proves nothing");
+});
+
+test("`#2920 vibe-talk-thread-selected-mark`: the markup and the stylesheet — a hidden chip of the floating row after Back to reply, a 48px × hit area in the linked note's accent, the name ellipsized, a narrow row's \"Thread\", and down with the jump chips while a phone's keyboard is up", () => {
+  assertMarkupContains("scroll-tools", "thread-focus-mark");
+  assertMarkupContains("thread-focus-mark", "thread-focus-clear");
+  const tools = HTML_CODE.slice(HTML_CODE.indexOf('id="scroll-tools"'));
+  assert.ok(tools.indexOf('id="back-to-reply"') < tools.indexOf('id="thread-focus-mark"') &&
+    tools.indexOf('id="thread-focus-mark"') < tools.indexOf('id="undo-dismiss"'), "the mark is not between the ways back and the Undo chips");
+  assert.match(HTML_CODE, /<span id="thread-focus-mark" class="chip thread-focus-mark" role="group" aria-label="Thread selected" hidden>/);
+  const look = cssBlock("#scroll-tools > .thread-focus-mark");
+  assert.equal(declaredIn(look, "background"), "var(--accent)");
+  assert.equal(declaredIn(look, "color"), "var(--on-accent)");
+  assert.equal(declaredIn(look, "border-color"), "var(--accent)");
+  assert.equal(declaredIn(look, "min-width"), "0");
+  const words = cssBlock("#scroll-tools > .thread-focus-mark > .thread-focus-words");
+  assert.equal(declaredIn(words, "text-overflow"), "ellipsis");
+  assert.equal(declaredIn(words, "white-space"), "nowrap");
+  const clear = cssBlock("#scroll-tools > .thread-focus-mark > .thread-focus-clear");
+  assert.equal(declaredIn(clear, "width"), "3rem", "the × is not a 48px target across");
+  const hit = cssBlock("#scroll-tools > .thread-focus-mark > .thread-focus-clear::before");
+  assert.equal(declaredIn(hit, "height"), "3rem", "the × is not a 48px target tall");
+  assert.equal(declaredIn(hit, "position"), "absolute");
+  assert.match(CSS_CODE, /@container scroll-tools \(width < 30rem\) \{\s*#scroll-tools > \.thread-focus-mark \.thread-focus-wide,\s*#scroll-tools > \.thread-focus-mark \.thread-focus-name \{\s*display: none;\s*\}\s*#scroll-tools > \.thread-focus-mark \.thread-focus-narrow \{\s*display: inline;\s*\}\s*\}/,
+    "a narrow row does not say only \"Thread\"");
+  assert.match(CSS_CODE, /#scroll-tools > :is\([^)]*#thread-focus-mark[^)]*\) \{\s*display: none;/, "the mark stays up over a reply being typed on a phone");
+  for (const block of CSS_CODE.match(/[^{}]*thread-focus-mark[^{}]*\{[^{}]*\}/g) || []) {
+    assert.doesNotMatch(block, /transition|animation/, `the mark moves: ${block.trim()}`);
+  }
+});
+
 test("`#299 all-thread-strip`: the selection lives on — a live reply of the thread arrives in it and any other message out of it; the read mode, Hide read, the search, Thread(N) and back keep it; another channel has its own", async () => {
   const page = newPage(new Map(), SCRIPT, (p) => {
     p.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];

@@ -43,7 +43,8 @@ four views are offered, in the view picker and on Ctrl+1 to Ctrl+4 (Cmd on a Mac
   also has a strip in the thread's colour down its left edge: a click on it (or `t` on the selected
   message) selects that thread without leaving All, dimming every other message; the same strip,
   `t` again or Esc lets go. Read state still shows: the thread's own archived messages stay dimmed,
-  and a dimmed unread message outside the thread keeps its colour, while read ones go grey.
+  and a dimmed unread message outside the thread keeps its colour, while read ones go grey. While a thread
+  is selected, a mark among the floating chips says which ("Thread" on a phone), and its × lets go.
 * **Thread list** is a card per thread — its name and summary, or its first message, and its reply
   counts — ordered by most recent activity at the bottom, across the window. Opening the list starts
   at that end; **Older threads…** above the oldest card reads further back. Esc goes back to the view

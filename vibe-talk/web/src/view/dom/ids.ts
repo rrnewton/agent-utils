@@ -819,6 +819,11 @@ export interface ElementById {
   "thread-card-binding": HTMLSpanElement;
   "thread-card-count": HTMLSpanElement;
   "thread-card-text": HTMLButtonElement;
+  "thread-focus-clear": HTMLButtonElement;
+  "thread-focus-dot": HTMLSpanElement;
+  "thread-focus-mark": HTMLSpanElement;
+  "thread-focus-name": HTMLSpanElement;
+  "thread-focus-words": HTMLSpanElement;
   "thread-heading": HTMLDivElement;
   "thread-list": HTMLOListElement;
   "thread-select": HTMLSelectElement;

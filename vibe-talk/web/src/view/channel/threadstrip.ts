@@ -23,7 +23,8 @@ export interface ThreadStripDependencies {
   heldMessages(): Message[];
   threadHue(id: unknown): string;
   sayRowShortcut(el: Element, name: string): void;
-  setStatus(text: string): void;
+  /** `float: false` announces the words without floating them over the rows (`#2920`). */
+  setStatus(text: string, options?: { readonly float?: boolean }): void;
   threadName(choice: unknown): string;
   knownThreadChoice(id: string, summary: unknown): unknown;
   channelOnScreen(): boolean;
@@ -125,6 +126,7 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
     } else if (list.getAttribute("data-focus-thread") !== id) {
       list.setAttribute("data-focus-thread", id);
     }
+    paintFocusMark(id);
     for (const row of [...list.children] as HTMLElement[]) {
       const held = rowMessages(row);
       const within = id !== null && held.some((message) => threadOf(message as never) === id);
@@ -139,6 +141,48 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
     }
   }
 
+  /** Whether the mark's × is listened to yet: the shell's markup is there before any selection is drawn. */
+  let markWired = false;
+
+  /**
+   * `#2920 vibe-talk-thread-selected-mark`. The floating "Thread selected: name ×" in the chips row, up exactly
+   * while a selection is drawn in All on screen (not under the Pinned filter or the thread list, where Esc would
+   * not let go of it either). Its name and tooltip carry the whole name; the stylesheet shortens what it shows on a
+   * narrow row. Every part is written only where it changed, as the strips are.
+   */
+  function paintFocusMark(id: string | null): void {
+    const mark = el("thread-focus-mark");
+    if (!markWired) {
+      markWired = true;
+      el("thread-focus-clear").addEventListener("click", letGoFromMark);
+    }
+    if (id === null || !deps.channelOnScreen() || deps.layoutThreadList() || deps.pinsOnly()) {
+      if (!mark.hidden) mark.hidden = true;
+      return;
+    }
+    const name = String(deps.threadName(deps.knownThreadChoice(id, null)));
+    const label = `Thread selected: ${name}`;
+    const named = el("thread-focus-name");
+    if (named.textContent !== name) named.textContent = name;
+    if (mark.getAttribute("aria-label") !== label) mark.setAttribute("aria-label", label);
+    const words = el("thread-focus-words");
+    if (words.getAttribute("title") !== label) words.setAttribute("title", label);
+    const dot = el("thread-focus-dot");
+    const hue = String(deps.threadHue(id));
+    if (dot.style.getPropertyValue("--thread-hue") !== hue) dot.style.setProperty("--thread-hue", hue);
+    if (mark.hidden) mark.hidden = false;
+  }
+
+  /** The mark's ×: let go as Esc does, and hand the keys to the list, since the × itself has just gone. */
+  function letGoFromMark(): void {
+    if (!clearAllThreadFocus()) {
+      // Up where Esc would not let go: let go all the same, so the mark never outlives its selection.
+      allThreadFocus.delete(String(deps.selectedChannelId()));
+      deps.inColumn(deps.mainColumn(), () => paintAllThreadFocus());
+    }
+    deps.inColumn(deps.mainColumn(), () => el("scroll-area").focus({ preventScroll: true }));
+  }
+
   function toggleAllThreadFocus(id: string): void {
     const channel = String(deps.selectedChannelId());
     const letting = allThreadFocus.get(channel) === id;
@@ -146,13 +190,14 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
     else allThreadFocus.set(channel, id);
     paintAllThreadFocus();
     if (letting) {
-      deps.setStatus("Thread selection cleared.");
+      deps.setStatus("Thread selection cleared.", { float: false });
       return;
     }
     const rows = [...el("discord-log").children] as HTMLElement[];
     const here = rows.flatMap(idsOf).length;
     const mine = rows.filter((row) => row.hasAttribute("data-thread-in")).flatMap(idsOf).length;
-    deps.setStatus(`Thread selected: ${deps.threadName(deps.knownThreadChoice(id, null))} — ${mine} of ${here} messages here. Esc clears it.`);
+    // `#2920`: announced, not floated over the rows: the mark in the chips row says it, and stays.
+    deps.setStatus(`Thread selected: ${deps.threadName(deps.knownThreadChoice(id, null))} — ${mine} of ${here} messages here. Esc clears it.`, { float: false });
   }
 
   function clearAllThreadFocus(): boolean {
@@ -162,7 +207,7 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
       if (!allThreadFocus.has(channel)) return false;
       allThreadFocus.delete(channel);
       paintAllThreadFocus();
-      deps.setStatus("Thread selection cleared.");
+      deps.setStatus("Thread selection cleared.", { float: false });
       return true;
     });
   }

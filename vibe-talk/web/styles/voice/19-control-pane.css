@@ -599,7 +599,7 @@
 
   /* `#1680 inline-reply-keyboard-clutter`. No floating chips over the form while the keyboard
      is up: the jump chips (to the newest, to the bookmark, to the unread, to the reading), the
-     Draft chip and Back to reply stand down, and the chips row moves to the top of the list,
+     Draft chip, Back to reply and the thread selection's mark (`#2920`) stand down, and the chips row moves to the top of the list,
      where the three Undo chips (a dismissal, a dismissed send, a removed bookmark) stay
      reachable without covering the box being written in or its row. The chips' own hidden
      state is untouched, so the whole row stands again at the list's foot, exactly as it was
@@ -614,7 +614,7 @@
     top: 0.35rem;
   }
 
-  :root[data-keyboard="open"][data-pane="discord"] #scroll-tools > :is(#jump-newest, #jump-bookmark, #jump-unread, #jump-reading, #draft-chip, #back-to-reply) {
+  :root[data-keyboard="open"][data-pane="discord"] #scroll-tools > :is(#jump-newest, #jump-bookmark, #jump-unread, #jump-reading, #draft-chip, #back-to-reply, #thread-focus-mark) {
     display: none;
   }
 

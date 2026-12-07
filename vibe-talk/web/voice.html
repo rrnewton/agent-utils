@@ -1543,6 +1543,21 @@
             -->
             <button id="back-to-reply" class="chip" type="button" hidden>Back to reply</button>
             <!--
+              `#2920 vibe-talk-thread-selected-mark`. Which thread is selected in All (`#299
+              all-thread-strip`: a strip, or t), for as long as it is: a selection left on dims every
+              other row, which read as a read-state bug while nothing on screen said a thread was
+              chosen (`#2885`). Up exactly while `paintAllThreadFocus` draws a selection. A chip of
+              this floating row, so it takes no room in the list and moves no row; in the linked
+              note's accent (`#890`). On a phone's narrow row it says only "Thread", so it never adds
+              a line to the row; the whole "Thread selected: name" is its name and tooltip either way.
+              The × lets go, as Esc does.
+            -->
+            <span id="thread-focus-mark" class="chip thread-focus-mark" role="group" aria-label="Thread selected" hidden>
+              <span id="thread-focus-dot" class="thread-focus-dot" aria-hidden="true"></span>
+              <span id="thread-focus-words" class="thread-focus-words"><span class="thread-focus-wide">Thread selected: </span><span id="thread-focus-name" class="thread-focus-name"></span><span class="thread-focus-narrow">Thread</span></span>
+              <button id="thread-focus-clear" class="thread-focus-clear" type="button" aria-label="Clear the thread selection" title="Clear the thread selection">×</button>
+            </span>
+            <!--
               `#50 todo-view`. The way back from a dismissal, including a bulk one. It carries the
               exact set the server said it cleared, so it restores that and nothing else — and it
               is absent until there is something to undo.

@@ -27,7 +27,9 @@ At a 1280x800 desk with a mouse, in the dark scheme and the light, in All:
   keeping its read state's look (`#2885`: unread at 0.55 in its colour, read at 0.3 and drained); the
   thread's own keep their read state's amounts (its Done replies at 0.42 and drained, the rest at full
   strength), their strips its colour -> a live reply of the thread arrives at full strength, a live
-  message of no thread receded in its colour -> the strip again lets go; Esc lets go;
+  message of no thread receded in its colour -> `#2920`: the mark "Thread selected: <name> ×" is up in the chips
+  row, in the window and clear of Newest, with its whole name as its name and tooltip, no status pill floating, and
+  the row no taller for it -> the strip again lets go; Esc lets go;
   another thread's strip moves the selection; t on a message selects its thread and t again lets go ->
   Thread(N) opens the thread, and Back finds All with the thread still selected -> the first reply to
   the thread nobody had answered, live: its root gets a strip, and its words do not move.
@@ -36,7 +38,9 @@ On a 412x915 phone by touch, in the dark scheme and the light: the strips a 22px
 bar -> a tap selects the thread -> a finger drawn sideways from a strip archives nothing, opens no
 details and writes nothing: no Done, put-back or read-cursor POST, counted where the page issues it and
 waited for by events, not a clock (`#2400`; the page's own telemetry, such as a hot host's freeze
-report, is not a swipe's write) -> no horizontal overflow.
+report, is not a swipe's write) -> no horizontal overflow -> `#2920`: the mark says only "Thread" on the phone's row
+and adds no line to it, its × a 48px target, and a tap on its × lets go. At the desk, the mark's × lets go too and
+leaves the keys on the list.
 
 `#2885 vibe-talk-dim-follows-read-state`, at the same four sizes, over a channel of its own (invented
 messages): a thread whose root is unread, a message in its middle archived, the owner's read reply under
@@ -48,7 +52,8 @@ server's verdict), a pinned archived and a pinned unread message, and archived o
   and the drain its read state gives it there (unread 1; archived 0.42; pinned archived 0.68; noise 0.32;
   out of a selected thread unread 0.55 in its colour, read 0.3 drained, pinned archived 0.42) -> a row the
   reader is on comes back to full strength -> Fold read: in every one of those views, a row is folded into
-  a read run exactly when it is drawn read. The old forced full strength of a selected thread's own rows
+  a read run exactly when it is drawn read -> `#2920`: at the list's end, with the thread selected, no row is
+  under a chip or the mark (the row's measured room covers it). The old forced full strength of a selected thread's own rows
   and its drained 0.3 over every other row fail the walk in All with the thread selected.
 
 No page error at any step. Pass --screenshots DIR to keep a PNG of each state for review; --web-root
@@ -612,6 +617,96 @@ def check_selected(desk: Desk, api: StripApi, found: Json, thread_id: str, where
             desk.check(chroma(drawn) <= GREY, f"{where}: {row['id']}'s strip is drawn {drawn}, not grey")
 
 
+# --- `#2920 vibe-talk-thread-selected-mark`: the floating mark of the selection ------------------------------
+
+# The mark as laid out: whether it shows, its box against the window, the chips row and the jump to the newest
+# message; its words and name; the ×'s box and whether a press 22px from its middle in each direction lands on it
+# (a 48px target); and whether the status line floats over the rows (it is announced, not floated, `data-idle`).
+MARK_JS = """() => {
+  const box = (n) => { const r = n.getBoundingClientRect();
+    return {left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height}; };
+  const shown = (n) => Boolean(n) && n.getClientRects().length > 0 && getComputedStyle(n).display !== 'none';
+  const mark = document.getElementById('thread-focus-mark');
+  const tools = document.getElementById('scroll-tools');
+  const newest = document.getElementById('jump-newest');
+  const clear = document.getElementById('thread-focus-clear');
+  const line = document.getElementById('status-line');
+  let hits = [];
+  if (shown(clear)) {
+    const c = box(clear); const x = (c.left + c.right) / 2; const y = (c.top + c.bottom) / 2;
+    hits = [[x, y - 22], [x, y + 22], [x - 22, y], [x + 22, y]].map(([px, py]) => {
+      const at = document.elementFromPoint(px, py); return Boolean(at && at.closest('#thread-focus-clear')); });
+  }
+  const words = mark.querySelector('.thread-focus-words');
+  return {shown: shown(mark), box: shown(mark) ? box(mark) : null, tools: box(tools), toolsHeight: box(tools).height,
+          newest: shown(newest) ? box(newest) : null, label: mark.getAttribute('aria-label') || '',
+          title: words ? words.getAttribute('title') || '' : '', text: words ? words.innerText.trim() : '',
+          clear: shown(clear) ? box(clear) : null, hits,
+          floats: shown(line) && !line.hasAttribute('data-idle'), width: innerWidth, height: innerHeight};
+}"""
+
+# Every row on the list's screen that a chip or the mark covers, at rest: the room the list keeps at its end is
+# for exactly this (`--scroll-tools-clearance`), so at the end there must be none.
+COVERED_JS = """() => {
+  const box = (n) => n.getBoundingClientRect();
+  const meets = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const area = box(document.getElementById('scroll-area'));
+  const chips = [...document.getElementById('scroll-tools').children]
+    .filter((c) => c.getClientRects().length > 0 && getComputedStyle(c).display !== 'none').map((c) => [c.id, box(c)]);
+  const rows = [...document.querySelectorAll('#discord-log > li[data-id]')].filter((li) => li.getClientRects().length > 0)
+    .map((li) => [li.getAttribute('data-id'), box(li)]).filter(([, b]) => b.bottom > area.top && b.top < area.bottom);
+  const covered = [];
+  for (const [id, b] of rows) for (const [chip, c] of chips) if (meets(b, c)) covered.push(`${id} under #${chip}`);
+  return {covered, chips: chips.map(([id]) => id), rows: rows.length};
+}"""
+
+
+def selected_name(desk: Desk) -> str:
+    """The selected thread's name as the page says it: the status line's announced words, "Thread selected: <name> —
+    N of M messages here. Esc clears it.", read just after the selection."""
+    said = str(desk.page.evaluate("() => document.getElementById('status').textContent"))
+    found = re.match(r"^Thread selected: (.*) — \d+ of \d+ messages here\. Esc clears it\.$", said)
+    desk.check(found is not None, f"the selection was not announced: {said!r}")
+    assert found is not None
+    return found.group(1)
+
+
+def check_mark(desk: Desk, where: str, name: str, compact: bool) -> Json:
+    """The mark up for the thread `name`: in the window, in the chips row and clear of Newest, saying "Thread selected:
+    <name>" (only "Thread" on a narrow row) with the whole of it as its name and tooltip, a × that takes a press 22px
+    from its middle every way, and no status pill floating over the rows."""
+    mark: Json = desk.page.evaluate(MARK_JS)
+    desk.check(bool(mark["shown"]), f"{where}: no mark is up for the selected thread")
+    box, tools = part(mark, "box"), part(mark, "tools")
+    desk.check(number(box, "left") >= -0.5 and number(box, "right") <= number(mark, "width") + 0.5 and number(box, "top") >= -0.5
+               and number(box, "bottom") <= number(mark, "height") + 0.5, f"{where}: the mark is not inside the window: {box}")
+    desk.check(all(number(box, k) >= number(tools, k) - 0.5 for k in ("left", "top")) and
+               all(number(box, k) <= number(tools, k) + 0.5 for k in ("right", "bottom")), f"{where}: the mark is not in the chips row: {box} in {tools}")
+    if mark["newest"] is not None:
+        newest = part(mark, "newest")
+        apart = (number(box, "left") >= number(newest, "right") - 0.5 or number(box, "right") <= number(newest, "left") + 0.5 or
+                 number(box, "top") >= number(newest, "bottom") - 0.5 or number(box, "bottom") <= number(newest, "top") + 0.5)
+        desk.check(apart, f"{where}: the mark covers the jump to the newest message: {box} over {newest}")
+    whole = f"Thread selected: {name}"
+    desk.check(mark["label"] == whole and mark["title"] == whole, f"{where}: the mark's name is {mark['label']!r}, its tooltip {mark['title']!r}")
+    if compact:
+        desk.check(mark["text"] == "Thread", f"{where}: on a narrow row the mark says {mark['text']!r}, not only 'Thread'")
+    else:
+        desk.check(str(mark["text"]).startswith("Thread selected:"), f"{where}: the mark says {mark['text']!r}")
+    hits = mark["hits"]
+    desk.check(isinstance(hits, list) and len(hits) == 4 and all(hits), f"{where}: the × is not a 48px target: {hits} around {mark['clear']}")
+    desk.check(not mark["floats"], f"{where}: the selection's words float over the rows on the status pill")
+    return mark
+
+
+def check_nothing_covered(desk: Desk, where: str) -> None:
+    """At the list's end, at rest: no row on the list's screen under a chip or the mark."""
+    found: Json = desk.page.evaluate(COVERED_JS)
+    desk.check(not found["covered"], f"{where}: at the list's end rows are under the chips: {found['covered']} (chips {found['chips']})")
+    chips = found["chips"]
+    desk.check(isinstance(chips, list) and "thread-focus-mark" in chips, f"{where}: the mark is not up at the list's end: chips {chips}")
+
+
 def desk_walk(desk: Desk, api: StripApi) -> None:
     page = desk.page
     page.mouse.move(5, desk.height - 5)
@@ -640,6 +735,7 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
 
     # A click on the summarised thread's strip: nothing moves, and the rest recede.
     before = state(desk)
+    row_before = number(desk.page.evaluate(MARK_JS), "toolsHeight")
     page.mouse.click(x, y)
     page.mouse.move(5, desk.height - 5)
     desk.wait_for(f"() => document.getElementById('discord-log').getAttribute('data-focus-thread') === '{RUNNER}'",
@@ -651,6 +747,10 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
              if any(abs(number(part(row, "box"), k) - number(part(row_by_id(before, str(row["id"])), "box"), k)) >= 0.5 for k in ("top", "left", "height"))]
     desk.check(not moved, f"selecting a thread moved rows {moved}")
     check_selected(desk, api, after, RUNNER, "selected by its strip")
+    runner_name = selected_name(desk)
+    marked = check_mark(desk, "selected by its strip", runner_name, compact=False)
+    desk.check(abs(number(marked, "toolsHeight") - row_before) < 0.5,
+               f"the mark made the chips row taller: {row_before}px -> {marked['toolsHeight']}px")
     desk.shot("c1-selected")
     desk.notes.append("a click on a strip selected its thread in All: nothing scrolled or moved, the rest receded with grey "
                       "strips, unread in their colour and read drained, the thread's own rows at their read state's "
@@ -733,6 +833,21 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
     desk.shot("c2-first-reply")
     desk.notes.append("the first reply to a thread nobody had answered gave its root a strip without moving its words")
 
+    # `#2920`: the mark's × lets go, the mark goes, and the keys are the list's.
+    page.evaluate(f"() => document.querySelector(\"#discord-log > li[data-id='{PIVOT}']\").scrollIntoView({{block: 'start'}})")
+    desk.settled()
+    page.mouse.click(*bar_point(row_by_id(state(desk), PIVOT)))
+    page.mouse.move(5, desk.height - 5)
+    desk.wait_for(f"() => document.getElementById('discord-log').getAttribute('data-focus-thread') === '{RUNNER}'", "a click did not select")
+    check_mark(desk, "selected again", selected_name(desk), compact=False)
+    page.click("#thread-focus-clear")
+    desk.wait_for("() => !document.getElementById('discord-log').hasAttribute('data-focus-thread')"
+                  " && document.getElementById('thread-focus-mark').hidden"
+                  " && document.activeElement === document.getElementById('scroll-area')",
+                  "the mark's × did not let go, take the mark down and give the keys to the list")
+    desk.notes.append("the mark said which thread was selected, in the chips row and no taller than it, with no status pill "
+                      "floating; its × (a 48px target) let go and gave the keys to the list")
+
 
 def phone_walk(desk: Desk, api: StripApi, context: BrowserContext) -> None:
     page = desk.page
@@ -743,13 +858,32 @@ def phone_walk(desk: Desk, api: StripApi, context: BrowserContext) -> None:
     # A tap on the summarised thread's strip: selected, still All.
     root = row_by_id(found, PIVOT)
     x, y = bar_point(root)
+    unmarked: Json = page.evaluate(MARK_JS)
     page.touchscreen.tap(x + 6, y)
     desk.wait_for(f"() => document.getElementById('discord-log').getAttribute('data-focus-thread') === '{RUNNER}'",
                   "a tap on the strip did not select its thread")
     desk.settled()
     selected = state(desk)
     check_selected(desk, api, selected, RUNNER, "a tap on its strip")
+    runner_name = selected_name(desk)
+    marked = check_mark(desk, "a tap on its strip", runner_name, compact=True)
+    # `#2920` (the liaison's `#2885` still review): on a phone the mark adds no line to the chips row, so it covers
+    # no more of the list than the row already did. Measured with the jump to the newest message up on both sides.
+    desk.check(unmarked["newest"] is not None and marked["newest"] is not None,
+               "the jump to the newest message is not up mid-list, so the row's height proves nothing")
+    desk.check(abs(number(marked, "toolsHeight") - number(unmarked, "toolsHeight")) < 0.5,
+               f"the mark made the chips row taller on a phone: {unmarked['toolsHeight']}px -> {marked['toolsHeight']}px")
     desk.shot("c1-selected")
+
+    # `#2920`: the mark's ×, by a tap, lets go and takes the mark down. Before the sideways finger below, which
+    # ends in a fling: a tap that lands while a fling runs only stops it, and Chromium sends that tap no click.
+    page.locator("#thread-focus-clear").tap()
+    desk.wait_for("() => !document.getElementById('discord-log').hasAttribute('data-focus-thread')"
+                  " && document.getElementById('thread-focus-mark').hidden", "a tap on the mark's × did not let go")
+    desk.notes.append("the mark said \"Thread\" on the phone's row, adding no line to it; a tap on its × let go")
+    page.touchscreen.tap(x + 6, y)
+    desk.wait_for(f"() => document.getElementById('discord-log').getAttribute('data-focus-thread') === '{RUNNER}'"
+                  " && !document.getElementById('thread-focus-mark').hidden", "a tap on the strip did not select its thread again")
 
     # A finger drawn sideways from a strip: nothing archived, no details.
     reply = next(row for row in rows_of(selected) if row["strip"] and in_view(desk, row) and row["id"] not in READ_REPLIES
@@ -787,6 +921,8 @@ def phone_walk(desk: Desk, api: StripApi, context: BrowserContext) -> None:
 # --- `#2885 vibe-talk-dim-follows-read-state`: the read look is the read state's, in every view ---------
 
 READ_THREAD = "spaces/A/threads/readstate"
+# A phone keyboard's height, as tests/reply_keyboard_clutter_browser.py takes it.
+KEYBOARD_PX = 336
 # 201 heads READ_THREAD; 202, archived, is in its middle; 203, the owner's reply under it, is read; 204,
 # its newest reply, is unread. Outside it: 200 and 210 unread, 205 noise, 206 pinned and archived, 207
 # pinned and unread, 208 and 209 archived. Every read row stands next to another read row in each view
@@ -998,6 +1134,30 @@ def read_state_walk(chromium: BrowserType, args: argparse.Namespace, label: str,
             desk.check(within == sorted(READ_IN_THREAD), f"the selected thread's rows are {within}")
             selected_looks = check_look(desk, found, "All with the thread selected", True, everyone)
             shoot_from_top(desk, "r3-all-thread-selected")
+            # `#2920`: the mark for the thread; at the list's end, at rest, no row under a chip or the mark.
+            check_mark(desk, "the read-state thread selected", selected_name(desk), compact=touch)
+            page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
+            desk.wait_for("() => document.getElementById('jump-newest').hidden", "the list did not reach its end")
+            desk.wait_for(AT_REST_JS, "the rows never came to rest at the list's end")
+            desk.settled()
+            check_nothing_covered(desk, "All with the thread selected, at the list's end")
+            desk.shot("r3-end-thread-selected")
+            if touch:
+                # A phone's keyboard up over the channel's box (as Chrome on Android resizes for it,
+                # tests/reply_keyboard_clutter_browser.py): the mark stands down with the jump chips.
+                page.tap("#channel-compose-text")
+                page.set_viewport_size({"width": width, "height": height - KEYBOARD_PX})
+                desk.wait_for("() => document.documentElement.getAttribute('data-keyboard') === 'open'",
+                              "the keyboard did not come up over the channel's box")
+                desk.wait_for("() => getComputedStyle(document.getElementById('thread-focus-mark')).display === 'none'",
+                              "the mark stayed up over the box being typed in")
+                desk.settled()
+                desk.shot("r3-keyboard-up")
+                page.evaluate("() => document.activeElement && document.activeElement.blur()")
+                page.set_viewport_size({"width": width, "height": height})
+                desk.wait_for("() => document.documentElement.getAttribute('data-keyboard') !== 'open'"
+                              " && getComputedStyle(document.getElementById('thread-focus-mark')).display !== 'none'",
+                              "the keyboard went down and the mark did not come back")
             selected_runs = check_fold_agrees(desk, selected_looks, "All with the thread selected")
             # The strip again lets go (Esc does too: the strips' walk checks it).
             if touch:
