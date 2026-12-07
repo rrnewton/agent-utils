@@ -4615,6 +4615,38 @@ fn run_tail(registry: &Path, herdr_bin: &Path, value: Tail) -> Result<i32, Failu
 /// Whether `command` changes agents' state, so that [`crate::registry_layout::auto_migrate`]
 /// runs before it. Everything else, including every read, dry run, and service whose own writes
 /// are not agents' state (chat, inbox, hold, progress), leaves the registry's layout alone.
+/// The team-mode cap warning (#2923): after a start, adopt, or manage
+/// that leaves the agent's manager over the live-direct-report cap, warn
+/// on stderr and in the result JSON. It never refuses: the command has
+/// already succeeded exactly as it would with team mode off.
+fn team_cap_warning<A: crate::subagents::ManagedApi + ?Sized>(
+    manager: &crate::subagents::ManagedAgents<'_, A>,
+    registry: &std::path::Path,
+    agent: &str,
+    result: &mut serde_json::Value,
+) {
+    let team = crate::team_mode::load(registry);
+    if !team.enabled() {
+        return;
+    }
+    let Some(parent) = manager.resolved_manager(agent) else {
+        return;
+    };
+    let Ok(children) = manager.live_children(&parent) else {
+        return;
+    };
+    if children.len() > team.config.direct_report_cap {
+        let warning = format!(
+            "{parent} would have {} live direct reports (cap {}); consider {}",
+            children.len(),
+            team.config.direct_report_cap,
+            team.config.misc_lieutenant
+        );
+        eprintln!("agentctl: warning: {warning}");
+        result["team_warning"] = serde_json::json!(warning);
+    }
+}
+
 fn writes_registry(command: &Commands) -> bool {
     match command {
         Commands::Restore(value) => !value.dry_run && !(value.migrate_reports && !value.apply),
@@ -6559,6 +6591,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     manager.start(&value.agent.name, &value.cwd, options)?
                 };
                 manager.bring_coordinator_tab_forward(&value.agent.name, tab_socket);
+                let mut started = started;
+                team_cap_warning(&manager, &args.registry, &value.agent.name, &mut started);
                 started
             }
         }
@@ -6577,6 +6611,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             )?;
             manager.designate_after(&mut result, &value.agent.name, value.as_coordinator);
             manager.bring_coordinator_tab_forward(&value.agent.name, tab_socket);
+            team_cap_warning(&manager, &args.registry, &value.agent.name, &mut result);
             result
         }
         Commands::Coordinator(value) => match value.command {
@@ -6671,16 +6706,20 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Purpose(value) => {
             manager.purpose(&value.agent.name, value.text.as_deref(), value.clear)?
         }
-        Commands::Manage(value) => manager.manage(
-            &value.agent.name,
-            match (value.by, value.clear, value.pin, value.unpin) {
-                (_, _, true, _) => ManageAction::Pin,
-                (_, _, _, true) => ManageAction::Unpin,
-                (Some(manager), _, _, _) => ManageAction::By(manager),
-                (None, true, _, _) => ManageAction::Clear,
-                (None, false, _, _) => ManageAction::Caller,
-            },
-        )?,
+        Commands::Manage(value) => {
+            let mut result = manager.manage(
+                &value.agent.name,
+                match (value.by, value.clear, value.pin, value.unpin) {
+                    (_, _, true, _) => ManageAction::Pin,
+                    (_, _, _, true) => ManageAction::Unpin,
+                    (Some(manager), _, _, _) => ManageAction::By(manager),
+                    (None, true, _, _) => ManageAction::Clear,
+                    (None, false, _, _) => ManageAction::Caller,
+                },
+            )?;
+            team_cap_warning(&manager, &args.registry, &value.agent.name, &mut result);
+            result
+        }
         Commands::Tree(value) => {
             let tree = manager.tree()?;
             if value.json {

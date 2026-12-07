@@ -1029,6 +1029,59 @@ impl AgentRecord {
     }
 }
 
+/// How one agent's recorded manager resolves, for the team-mode health
+/// duty's orphan rule (#2923).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum TeamManagerState {
+    /// A live record of this registry answers to the edge.
+    Resolved(String),
+    /// No `managed_by` edge is recorded.
+    NoEdge,
+    /// The edge names a record that exists but is not reachable (stopped,
+    /// archived, or launch-failed).
+    ManagerStopped(String),
+    /// The edge's token no record answers to.
+    StaleEdge,
+    /// The edge names another registry, which this registry cannot resolve.
+    CrossRegistry { agent: String, registry: String },
+}
+
+/// One agent as the team-mode health duty sees it (#2923).
+#[derive(Clone, Debug)]
+pub(crate) struct TeamAgentSnapshot {
+    pub name: String,
+    pub lifecycle: String,
+    pub reachable: bool,
+    pub paused: bool,
+    pub standing: bool,
+    pub manager_state: TeamManagerState,
+    pub team_roles: Vec<String>,
+    /// Proved process death: `Some(true)` gone, `Some(false)` live,
+    /// `None` unable (no pinned process, or its liveness unknown).
+    pub dead: Option<bool>,
+    pub dead_evidence: String,
+    /// Newest activity evidence as `(unix time, source)`.
+    pub last_activity: Option<(f64, String)>,
+    /// The record's pane, workspace, terminal, and viewer tab, for the
+    /// duty's unregistered-tab scan.
+    pub pane_id: Option<String>,
+    pub workspace_id: Option<String>,
+    pub terminal_id: Option<String>,
+    pub viewer_tab_id: Option<String>,
+}
+
+/// The registry as the team-mode health duty sees it (#2923).
+#[derive(Clone, Debug)]
+pub(crate) struct TeamSnapshot {
+    pub agents: Vec<TeamAgentSnapshot>,
+    pub designated: Option<String>,
+    /// Every registered name produced a readable record. Orphan, missing-row
+    /// and over-cap findings require a complete census (#2807 rule).
+    pub census_complete: bool,
+    pub registered: usize,
+    pub readable: usize,
+}
+
 /// One agent as control decisions see it.
 #[derive(Clone, Debug)]
 pub(crate) struct ControlNode {
@@ -1578,6 +1631,148 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             && manager_chain(&nodes, &registry, target)
                 .iter()
                 .any(|manager| manager == ancestor)
+    }
+
+    /// Whom `agent` reports to through its recorded `managed_by` edge,
+    /// resolved to a live record of this registry; `None` when it has no
+    /// usable recorded manager (the tree's coordinator fallback is a
+    /// display rule, not a manager).
+    pub(crate) fn resolved_manager(&self, agent: &str) -> Option<String> {
+        let (nodes, _, registry) = self.control_view().ok()?;
+        manager_chain(&nodes, &registry, agent).first().cloned()
+    }
+
+    /// One agent as the team-mode health duty sees it (#2923): tree facts
+    /// plus proved process and activity evidence.
+    pub(crate) fn team_snapshot(&self) -> Result<TeamSnapshot> {
+        let names = self.registered_names()?;
+        let records = self.readable_records()?;
+        let census_complete = names.len() == records.len();
+        let nodes = Self::control_nodes(&records);
+        let designated = self
+            .designated_record(&records)?
+            .and_then(|(_, record)| record.map(|record| record.name));
+        let registry = PathBuf::from(self.registry_text());
+        let mut agents = Vec::new();
+        for node in &nodes {
+            let record = records.iter().find(|record| record.name == node.name);
+            let manager = tree_parent(&nodes, &registry, &node.name, Some(&node.name));
+            let edge = node.managed_by.clone();
+            let manager_state = match (&edge, &manager) {
+                (_, Some(parent)) => TeamManagerState::Resolved(parent.clone()),
+                (None, None) => TeamManagerState::NoEdge,
+                (Some(edge), None) if edge.registry != registry.to_string_lossy() => {
+                    TeamManagerState::CrossRegistry {
+                        agent: edge.agent.clone(),
+                        registry: edge.registry.clone(),
+                    }
+                }
+                (Some(edge), None) => {
+                    match records
+                        .iter()
+                        .find(|candidate| candidate.answers_to(&edge.token))
+                    {
+                        Some(stopped) => TeamManagerState::ManagerStopped(stopped.name.clone()),
+                        None => TeamManagerState::StaleEdge,
+                    }
+                }
+            };
+            let (dead, dead_evidence) = match record.and_then(|record| record.acting_process()) {
+                Some(identity) => match self.client.process_liveness(identity) {
+                    crate::agent::ProcessLiveness::Dead => (
+                        Some(true),
+                        format!(
+                            "pinned harness process {} is gone",
+                            identity.pid
+                        ),
+                    ),
+                    crate::agent::ProcessLiveness::Alive => {
+                        (Some(false), "pinned harness process is live".to_owned())
+                    }
+                    crate::agent::ProcessLiveness::Unknown => {
+                        (None, "pinned harness process liveness unknown".to_owned())
+                    }
+                },
+                None => (None, "no pinned harness process recorded".to_owned()),
+            };
+            let last_activity = record.and_then(|record| self.last_activity(record));
+            agents.push(TeamAgentSnapshot {
+                name: node.name.clone(),
+                lifecycle: record.map(|record| record.lifecycle.clone()).unwrap_or_default(),
+                reachable: node.reachable,
+                paused: record.is_some_and(|record| record.paused),
+                standing: record.is_some_and(|record| record.standing()),
+                manager_state,
+                team_roles: record.map(|record| record.team_roles()).unwrap_or_default(),
+                dead,
+                dead_evidence,
+                last_activity,
+                pane_id: record.and_then(|record| record.pane_id.clone()),
+                workspace_id: record.and_then(|record| record.workspace_id.clone()),
+                terminal_id: record.and_then(|record| record.terminal_id.clone()),
+                viewer_tab_id: record.and_then(|record| record.viewer_tab()),
+            });
+        }
+        Ok(TeamSnapshot {
+            agents,
+            designated,
+            census_complete,
+            registered: names.len(),
+            readable: records.len(),
+        })
+    }
+
+    /// The newest activity evidence for one record: its record file, the
+    /// newest prompt it processed, or its declared progress file, whichever
+    /// is newest. `None` when no evidence exists (idle is then unable,
+    /// never guessed).
+    fn last_activity(&self, record: &AgentRecord) -> Option<(f64, String)> {
+        let mut best: Option<(f64, String)> = None;
+        let mut consider = |when: f64, source: &str| {
+            if best.as_ref().is_none_or(|(known, _)| when > *known) {
+                best = Some((when, source.to_owned()));
+            }
+        };
+        if let Ok(metadata) = fs::metadata(&record.path) {
+            if let Ok(modified) = metadata.modified() {
+                if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
+                    consider(elapsed.as_secs_f64(), "record file");
+                }
+            }
+        }
+        if let Ok(queue) = self.queue(&record.name) {
+            let processed = queue.join(agent_queue::queue::PROCESSED);
+            if let Ok(entries) = fs::read_dir(&processed) {
+                for entry in entries.filter_map(Result::ok) {
+                    if let Ok(metadata) = entry.metadata() {
+                        if let Ok(modified) = metadata.modified() {
+                            if let Ok(elapsed) =
+                                modified.duration_since(std::time::UNIX_EPOCH)
+                            {
+                                consider(elapsed.as_secs_f64(), "processed prompt");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(Some(progress)) = crate::progress_metric::load(&self.registry, &record.name) {
+            if let Some(file) = progress.file.as_deref() {
+                let file = if file.is_absolute() {
+                    file.to_owned()
+                } else {
+                    Path::new(&record.cwd).join(file)
+                };
+                if let Ok(metadata) = fs::metadata(&file) {
+                    if let Ok(modified) = metadata.modified() {
+                        if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
+                            consider(elapsed.as_secs_f64(), "progress file");
+                        }
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// How many direct children `agent` has in this registry, for the

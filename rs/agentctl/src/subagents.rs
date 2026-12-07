@@ -60,7 +60,7 @@ pub(crate) use control::HeadlessViewerProof;
 pub(crate) use control::{
     acknowledge_team_notice, agent_teams_state_dir, controller_of, declared_team_for_registry,
     designated_coordinator_name, restore_agent_names, team_declaration_flags,
-    team_undeliverable_notices, tree_order,
+    team_undeliverable_notices, tree_order, TeamAgentSnapshot, TeamManagerState, TeamSnapshot,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
 pub use headless::{

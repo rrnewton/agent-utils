@@ -5848,6 +5848,599 @@ fn prune_duplicate_notices(alerted: &mut BTreeMap<String, f64>, panes: &[crate::
 }
 
 /// Tell the coordinator about failing findings, each at most once an hour, when it can hear.
+/// Team-mode health duty state (#2923), persisted in `health.json` under
+/// `team_health_state` so the hourly bound and the once-a-day ping bounds
+/// survive a watch restart.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct TeamHealthState {
+    #[serde(default)]
+    last_run_at: f64,
+    #[serde(default)]
+    orphan_ping_dates: BTreeMap<String, String>,
+    #[serde(default)]
+    missing_ping_dates: BTreeMap<String, String>,
+    #[serde(default)]
+    last_health: Value,
+}
+
+/// One team-health anomaly, before it becomes JSON: the batch line is
+/// rendered from `detail`, and `ping_key` bounds repeating pings.
+struct TeamAnomaly {
+    kind: &'static str,
+    agent: String,
+    manager: Option<String>,
+    detail: String,
+    evidence: String,
+    /// When set, this anomaly enters the batch at most once per Eastern
+    /// day under this key; `None` enters every hourly batch.
+    ping_key: Option<String>,
+}
+
+impl TeamAnomaly {
+    fn to_json(&self, pinged: bool) -> Value {
+        json!({
+            "kind": self.kind,
+            "agent": self.agent,
+            "manager": self.manager,
+            "detail": self.detail,
+            "evidence": self.evidence,
+            "pinged": pinged,
+        })
+    }
+}
+
+/// Tabs in the registry's own workspace running a recognised agent harness
+/// that no record claims (#2923 unregistered orphans). Any probe failure
+/// makes the scan unable: an incomplete census reports no unregistered
+/// findings, the #2807 rule.
+fn unregistered_tabs<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    snapshot: &crate::subagents::TeamSnapshot,
+) -> std::result::Result<Vec<TeamAnomaly>, String> {
+    let own = resolve_own_label(client, registry)?;
+    let panes = client
+        .panes_in_workspace(&own)
+        .map_err(|error| format!("pane listing unreadable: {error}"))?;
+    let claimed: std::collections::BTreeSet<&str> = snapshot
+        .agents
+        .iter()
+        .filter(|agent| {
+            agent.workspace_id.as_deref() == Some(own.as_str()) || agent.workspace_id.is_none()
+        })
+        .filter_map(|agent| agent.pane_id.as_deref())
+        .collect();
+    let viewer_tabs: std::collections::BTreeSet<&str> = snapshot
+        .agents
+        .iter()
+        .filter_map(|agent| agent.viewer_tab_id.as_deref())
+        .collect();
+    let mut anomalies = Vec::new();
+    for pane in &panes {
+        if claimed.contains(pane.pane_id.as_str()) || viewer_tabs.contains(pane.tab_id.as_str()) {
+            continue;
+        }
+        let info = client
+            .pane_info(&pane.pane_id)
+            .map_err(|error| format!("pane {} unreadable: {error}", pane.pane_id))?;
+        let Some(harness) = info.agent.as_deref() else {
+            continue;
+        };
+        let name = info
+            .session_agent
+            .clone()
+            .unwrap_or_else(|| pane.pane_id.clone());
+        anomalies.push(TeamAnomaly {
+            kind: "unregistered",
+            agent: name.clone(),
+            manager: None,
+            detail: format!(
+                "{name} runs a {harness} harness in this workspace (pane {}) but has no agent record. Adopt it (agentctl adopt) or close the tab by hand",
+                pane.pane_id
+            ),
+            evidence: format!("pane {} in workspace {own}; no record claims it", pane.pane_id),
+            ping_key: Some(format!("unregistered:{}", pane.pane_id)),
+        });
+    }
+    Ok(anomalies)
+}
+
+/// The team-mode health duty (#2923): once an hour, cross-check the tree
+/// and the daily report rows against facts and send the coordinator one
+/// batched notice — or stay silent. Findings live only in the returned
+/// `team_health` value: this function never touches `findings`, the
+/// top-level `ok`, or the watch exit code, by construction.
+#[allow(clippy::too_many_lines)]
+fn team_health_pass<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    check_only: bool,
+    state: &mut TeamHealthState,
+) -> Value {
+    let team = crate::team_mode::load(registry);
+    if let Some(error) = &team.error {
+        return json!({
+            "enabled": false,
+            "config_error": error,
+            "anomalies": [],
+            "recorded": [],
+            "unable": [],
+            "notice": {"sent": false, "reason": "team mode config unreadable"},
+        });
+    }
+    if !team.config.enabled {
+        return json!({
+            "enabled": false,
+            "anomalies": [],
+            "recorded": [],
+            "unable": [],
+            "notice": {"sent": false, "reason": "team mode off"},
+        });
+    }
+    let now = host.now();
+    // At most hourly, across restarts: between runs the last run's health
+    // stands, with its own checked-at time.
+    if !check_only && state.last_run_at > 0.0 && now - state.last_run_at < 3600.0 {
+        let mut last = state.last_health.clone();
+        if last.is_object() {
+            last["next_run_at"] = json!(state.last_run_at + 3600.0);
+            return last;
+        }
+    }
+    let today = crate::team_mode::et_date(now);
+    let mut unable: Vec<String> = Vec::new();
+    let mut recorded: Vec<Value> = Vec::new();
+    let mut anomalies: Vec<TeamAnomaly> = Vec::new();
+
+    let manager = match ManagedAgents::new(client, registry) {
+        Ok(manager) => manager,
+        Err(error) => {
+            return json!({
+                "enabled": true,
+                "checked_at": now,
+                "anomalies": [],
+                "recorded": [],
+                "unable": [format!("registry unreadable: {error}")],
+                "notice": {"sent": false, "reason": "registry unreadable"},
+            });
+        }
+    };
+    let snapshot = match manager.team_snapshot() {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            return json!({
+                "enabled": true,
+                "checked_at": now,
+                "anomalies": [],
+                "recorded": [],
+                "unable": [format!("snapshot failed: {error}")],
+                "notice": {"sent": false, "reason": "snapshot failed"},
+            });
+        }
+    };
+    let census_complete = snapshot.census_complete;
+    if !census_complete {
+        unable.push(format!(
+            "census incomplete ({} registered, {} readable); orphan, missing-row and over-cap findings skipped",
+            snapshot.registered, snapshot.readable
+        ));
+    }
+
+    // Report rows for the last 7 Eastern report days.
+    let mut rows_by_report: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for back in 0..7 {
+        let Some(date) = crate::team_mode::date_add_days(&today, -back) else {
+            break;
+        };
+        let (rows, errors) = crate::team_mode::read_rows(registry, &date);
+        unable.extend(errors);
+        for row in rows {
+            if let Some(report) = row.get("report").and_then(Value::as_str) {
+                rows_by_report
+                    .entry(report.to_owned())
+                    .or_default()
+                    .insert(date.clone(), row);
+            }
+        }
+    }
+    let row_state = |row: &Value| {
+        row.get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned()
+    };
+    let row_deliverables = |row: &Value| {
+        row.get("deliverables")
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+
+    let designated = snapshot.designated.clone();
+    let mut live_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for agent in &snapshot.agents {
+        if let crate::subagents::TeamManagerState::Resolved(parent) = &agent.manager_state {
+            if agent.reachable {
+                live_children
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(agent.name.clone());
+            }
+        }
+    }
+
+    for agent in &snapshot.agents {
+        let manager_name = match &agent.manager_state {
+            crate::subagents::TeamManagerState::Resolved(parent) => Some(parent.clone()),
+            _ => None,
+        };
+        // dead / idle: per-agent facts, computed even on an incomplete census.
+        let mut idle = false;
+        if agent.reachable && agent.dead == Some(true) {
+            anomalies.push(TeamAnomaly {
+                kind: "dead",
+                agent: agent.name.clone(),
+                manager: manager_name.clone(),
+                detail: format!(
+                    "{} is dead (record {}; {}). Replace it, rehome its reports, or close its seat",
+                    agent.name, agent.lifecycle, agent.dead_evidence
+                ),
+                evidence: agent.dead_evidence.clone(),
+                ping_key: None,
+            });
+        } else if agent.reachable && !agent.paused && !agent.standing {
+            match &agent.last_activity {
+                Some((when, source)) => {
+                    let quiet_hours = (now - when) / 3600.0;
+                    if quiet_hours > team.config.idle_hours {
+                        idle = true;
+                        anomalies.push(TeamAnomaly {
+                            kind: "idle",
+                            agent: agent.name.clone(),
+                            manager: manager_name.clone(),
+                            detail: format!(
+                                "{} has shown no activity for {quiet_hours:.0} hours (last: {source} at {})",
+                                agent.name,
+                                crate::team_mode::format_et(*when)
+                            ),
+                            evidence: format!("last activity {source} at unix {when:.0}"),
+                            ping_key: None,
+                        });
+                    }
+                }
+                None => unable.push(format!(
+                    "idle unable for {}: no activity evidence",
+                    agent.name
+                )),
+            }
+        }
+        // row-disagrees: the row is a statement; the facts outrank it.
+        if let Some(rows) = rows_by_report.get(&agent.name) {
+            if let Some((newest_date, newest)) = rows.iter().max_by(|a, b| a.0.cmp(b.0)) {
+                if row_state(newest) == "productive"
+                    && (agent.dead == Some(true) || idle)
+                {
+                    anomalies.push(TeamAnomaly {
+                        kind: "row-disagrees",
+                        agent: agent.name.clone(),
+                        manager: manager_name.clone(),
+                        detail: format!(
+                            "{}'s {newest_date} row says productive, but the facts say {}",
+                            agent.name,
+                            if agent.dead == Some(true) { "dead" } else { "idle" }
+                        ),
+                        evidence: agent.dead_evidence.clone(),
+                        ping_key: None,
+                    });
+                }
+            }
+            let mut dates: Vec<&String> = rows.keys().collect();
+            dates.sort();
+            if dates.len() >= 3 {
+                let last3 = &dates[dates.len() - 3..];
+                let consecutive = crate::team_mode::date_diff_days(last3[0], last3[2]) == Some(2);
+                let empty_productive = last3.iter().all(|date| {
+                    let row = &rows[*date];
+                    row_state(row) == "productive" && row_deliverables(row) == 0
+                });
+                if consecutive && empty_productive {
+                    anomalies.push(TeamAnomaly {
+                        kind: "row-disagrees",
+                        agent: agent.name.clone(),
+                        manager: manager_name.clone(),
+                        detail: format!(
+                            "{} has attested productive with no deliverables for 3 straight days ({} to {})",
+                            agent.name, last3[0], last3[2]
+                        ),
+                        evidence: "daily rows in the report archive".to_owned(),
+                        ping_key: None,
+                    });
+                }
+            }
+        }
+        if !census_complete || !agent.reachable {
+            continue;
+        }
+        // missing-row: live reports under a resolved manager, due passed.
+        if let crate::subagents::TeamManagerState::Resolved(parent) = &agent.manager_state {
+            let have = rows_by_report.get(&agent.name);
+            for back in [1_i64, 0] {
+                let Some(date) = crate::team_mode::date_add_days(&today, -back) else {
+                    continue;
+                };
+                let due_passed = crate::team_mode::et_due_unix(&date, team.config.report_due_et)
+                    .is_some_and(|due| {
+                        now > due + team.config.missing_row_grace_hours * 3600.0
+                    });
+                if due_passed && have.is_none_or(|rows| !rows.contains_key(&date)) {
+                    anomalies.push(TeamAnomaly {
+                        kind: "missing-row",
+                        agent: agent.name.clone(),
+                        manager: Some(parent.clone()),
+                        detail: format!(
+                            "{} has no report row for {date} (manager {parent})",
+                            agent.name
+                        ),
+                        evidence: format!("no row at reports/{date}/{}.json", agent.name),
+                        ping_key: Some(format!("missing:{}", agent.name)),
+                    });
+                    break;
+                }
+            }
+        }
+        // orphan: no accountable manager, whatever the tree display says.
+        if Some(&agent.name) != designated.as_ref() {
+            let orphan_reason = match &agent.manager_state {
+                crate::subagents::TeamManagerState::Resolved(_) => None,
+                crate::subagents::TeamManagerState::NoEdge => {
+                    Some("no manager is recorded for it".to_owned())
+                }
+                crate::subagents::TeamManagerState::ManagerStopped(stopped) => Some(format!(
+                    "its manager {stopped} is stopped"
+                )),
+                crate::subagents::TeamManagerState::StaleEdge => {
+                    Some("its recorded manager no longer exists".to_owned())
+                }
+                crate::subagents::TeamManagerState::CrossRegistry {
+                    agent: external,
+                    registry: external_registry,
+                } => {
+                    if crate::team_mode::external_manager_acknowledged(
+                        &team.config,
+                        external,
+                        external_registry,
+                    ) {
+                        recorded.push(json!({
+                            "kind": "external-manager",
+                            "agent": agent.name,
+                            "manager": external,
+                            "registry": external_registry,
+                            "detail": "acknowledged external manager; not pinged",
+                        }));
+                        None
+                    } else {
+                        Some(format!(
+                            "its manager {external} is in another registry ({external_registry}), unacknowledged"
+                        ))
+                    }
+                }
+            };
+            if let Some(reason) = orphan_reason {
+                anomalies.push(TeamAnomaly {
+                    kind: "orphan",
+                    agent: agent.name.clone(),
+                    manager: None,
+                    detail: format!(
+                        "{} has no accountable manager: {reason}. Rehome it (agentctl manage {} --by NAME), retire it, or acknowledge its external manager in team-mode.json",
+                        agent.name, agent.name
+                    ),
+                    evidence: reason.clone(),
+                    ping_key: Some(format!("orphan:{}", agent.name)),
+                });
+            }
+        }
+    }
+
+    // over-cap: the live count only (section 5.2 of the design).
+    if census_complete {
+        for (manager_name, children) in &live_children {
+            if children.len() > team.config.direct_report_cap {
+                anomalies.push(TeamAnomaly {
+                    kind: "over-cap",
+                    agent: manager_name.clone(),
+                    manager: Some(manager_name.clone()),
+                    detail: format!(
+                        "{manager_name} has {} live direct reports; the cap is {}. Move one-offs under {}",
+                        children.len(),
+                        team.config.direct_report_cap,
+                        team.config.misc_lieutenant
+                    ),
+                    evidence: format!("live direct reports: {}", children.join(", ")),
+                    ping_key: None,
+                });
+            }
+        }
+        match unregistered_tabs(client, registry, &snapshot) {
+            Ok(found) => anomalies.extend(found),
+            Err(reason) => unable.push(format!("unregistered scan unable: {reason}")),
+        }
+    }
+
+    // no-liaison: recorded, never sent.
+    if !snapshot
+        .agents
+        .iter()
+        .any(|agent| agent.reachable && agent.team_roles.iter().any(|role| role == "liaison"))
+    {
+        recorded.push(json!({
+            "kind": "no-liaison",
+            "detail": "no live agent records the liaison role; the daily digest has no named owner (agentctl set NAME --team-role liaison)",
+        }));
+    }
+    let prunable = crate::team_mode::prunable_dates(registry, &today, team.config.retention_days);
+
+    // The batch: ping-bounded kinds enter at most once per Eastern day.
+    let mut batch: Vec<&TeamAnomaly> = Vec::new();
+    let mut pinged_keys: Vec<String> = Vec::new();
+    for anomaly in &anomalies {
+        match &anomaly.ping_key {
+            None => batch.push(anomaly),
+            Some(key) => {
+                let dates = if key.starts_with("missing:") {
+                    &state.missing_ping_dates
+                } else {
+                    &state.orphan_ping_dates
+                };
+                if dates.get(key) != Some(&today) {
+                    batch.push(anomaly);
+                    pinged_keys.push(key.clone());
+                }
+            }
+        }
+    }
+    anomalies.sort_by(|a, b| (a.kind, &a.agent).cmp(&(b.kind, &b.agent)));
+
+    let recipient = config
+        .coordinator
+        .clone()
+        .or_else(|| designated.clone());
+    let recipient_reachable = recipient.as_deref().is_some_and(|name| {
+        snapshot
+            .agents
+            .iter()
+            .any(|agent| agent.name == name && agent.reachable)
+    });
+    let notice = if batch.is_empty() {
+        json!({"sent": false, "reason": "nothing to report"})
+    } else if check_only {
+        json!({"sent": false, "reason": "check only", "would_send": batch.len()})
+    } else if !config.duties.notify {
+        json!({"sent": false, "reason": "notify duty off (skipped-by-config)"})
+    } else if recipient.is_none() {
+        eprintln!(
+            "agentctl watch: team health: {} anomalies recorded but no coordinator is resolved; designate one with `agentctl coordinator set NAME`",
+            batch.len()
+        );
+        json!({
+            "sent": false,
+            "reason": "undeliverable: no coordinator resolved; remedy: agentctl coordinator set NAME",
+            "would_send": batch.len(),
+        })
+    } else if !recipient_reachable {
+        json!({
+            "sent": false,
+            "reason": "undeliverable: the coordinator cannot hear (not reachable)",
+            "would_send": batch.len(),
+        })
+    } else {
+        let recipient = recipient.expect("recipient checked above");
+        let lines = batch
+            .iter()
+            .map(|anomaly| format!("- {}", anomaly.detail))
+            .collect::<Vec<_>>();
+        let text = format!(
+            "[agentctl watch: team health] {} {} at {}:\n{}",
+            batch.len(),
+            if batch.len() == 1 { "anomaly" } else { "anomalies" },
+            crate::team_mode::format_et(now),
+            lines.join("\n")
+        );
+        // Deterministic per hour and anomaly set, with a one-hour TTL and
+        // the team-health supersede key: a restarted keeper re-derives the
+        // same id instead of sending a second copy.
+        let mut hasher = Sha256::new();
+        for anomaly in &batch {
+            hasher.update(anomaly.kind.as_bytes());
+            hasher.update(b":");
+            hasher.update(anomaly.agent.as_bytes());
+            hasher.update(b"\n");
+        }
+        let digest = hasher.finalize();
+        let message_id = format!(
+            "team-health-{}-{}",
+            (now as u64) / 3600,
+            digest[..6]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        let result = manager.send_identified(
+            &recipient,
+            &text,
+            DrainOptions {
+                ready_timeout: Duration::from_secs(30),
+                deliver_while_working: true,
+                not_after: Some(((now + 3600.0) * 1000.0) as u64),
+                ..DrainOptions::default()
+            },
+            Some(&message_id),
+            Some("team-health"),
+        );
+        match result {
+            Ok(result) => {
+                for key in &pinged_keys {
+                    if key.starts_with("missing:") {
+                        state.missing_ping_dates.insert(key.clone(), today.clone());
+                    } else {
+                        state.orphan_ping_dates.insert(key.clone(), today.clone());
+                    }
+                }
+                json!({
+                    "sent": true,
+                    "message_id": message_id,
+                    "recipient": recipient,
+                    "anomalies": batch.len(),
+                    "outcome": json!(result)["outcome"],
+                })
+            }
+            Err(error) => json!({
+                "sent": false,
+                "message_id": message_id,
+                "recipient": recipient,
+                "reason": format!("undeliverable: {error}"),
+                "would_send": batch.len(),
+            }),
+        }
+    };
+
+    let anomaly_json: Vec<Value> = anomalies
+        .iter()
+        .map(|anomaly| {
+            let pinged = batch.iter().any(|sent| std::ptr::eq(*sent, anomaly));
+            anomaly.to_json(pinged)
+        })
+        .collect();
+    let health = json!({
+        "enabled": true,
+        "checked_at": now,
+        "checked_at_et": crate::team_mode::format_et(now),
+        "census_complete": census_complete,
+        "agents": snapshot.agents.len(),
+        "anomalies": anomaly_json,
+        "recorded": recorded,
+        "unable": unable,
+        "prunable_report_days": prunable,
+        "notice": notice,
+    });
+    if !check_only {
+        state.last_run_at = now;
+        state.last_health = health.clone();
+        // Ping bounds only matter for agents that still exist.
+        let known: std::collections::BTreeSet<String> =
+            snapshot.agents.iter().map(|agent| agent.name.clone()).collect();
+        state.orphan_ping_dates.retain(|key, _| {
+            key.strip_prefix("orphan:")
+                .is_none_or(|name| known.contains(name))
+        });
+        state.missing_ping_dates.retain(|key, _| {
+            key.strip_prefix("missing:")
+                .is_none_or(|name| known.contains(name))
+        });
+    }
+    health
+}
+
 fn alert<A: ManagedApi + ?Sized>(
     client: &A,
     registry: &Path,
@@ -7397,6 +7990,14 @@ pub fn watch<A: ManagedApi + ?Sized>(
         .and_then(read_report)
         .and_then(|previous| serde_json::from_value(previous["timer_stopped_noted"].clone()).ok())
         .unwrap_or_default();
+    // Team-mode health duty state (#2923): the hourly bound and the
+    // once-a-day ping bounds survive a watch restart. Absent in older
+    // health files, which reads as never run.
+    let mut team_health_state: TeamHealthState = path
+        .as_deref()
+        .and_then(read_report)
+        .and_then(|previous| serde_json::from_value(previous["team_health_state"].clone()).ok())
+        .unwrap_or_default();
     // Units whose cooldown finding has already gone to stderr this episode (#961): a
     // cooldown is logged once when it starts, not on every pass it spans.
     let mut cooldown_noted: std::collections::BTreeSet<String> = Default::default();
@@ -7453,6 +8054,16 @@ pub fn watch<A: ManagedApi + ?Sized>(
         } else {
             alert(client, registry, config, host, &findings, &mut alerted)
         };
+        // The team-mode health duty (#2923) runs beside the findings and
+        // never into them: its anomalies live only under `team_health`.
+        let team_health = team_health_pass(
+            client,
+            registry,
+            config,
+            host,
+            options.check_only,
+            &mut team_health_state,
+        );
         let line = |row: &Value| {
             format!(
                 "{} {}: {}",
@@ -7498,6 +8109,8 @@ pub fn watch<A: ManagedApi + ?Sized>(
             "warnings": warnings,
             "findings": findings,
             "notice": notice,
+            "team_health": team_health,
+            "team_health_state": team_health_state,
             "alerted": alerted,
             "timer_repaired_at": timer_repaired_at,
             "timer_stopped_noted": timer_stopped_noted,
