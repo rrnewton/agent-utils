@@ -1252,13 +1252,13 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
     _write_slot_box_profiles(tmp_path, {"by_default": True})
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, slot)))
     monkeypatch.setattr(fake, "enter_slot_sandbox", lambda pane_id, line, *, timeout=30.0: 4242, raising=False)
-    assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot), "--effort", "low", "--", "--yolo"]) == 0
+    assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot), "--effort", "low", "--harness-arg=--yolo"]) == 0
     record = sessions.get("boxed")
     assert record.slot == "s3" and record.boxed_source == "team-default"
-    assert cli.main(["--registry", str(sessions.registry), "start", "plain", "--cwd", str(slot), "--no-slot", "--effort", "low", "--", "--yolo"]) == 0
+    assert cli.main(["--registry", str(sessions.registry), "start", "plain", "--cwd", str(slot), "--no-slot", "--effort", "low", "--harness-arg=--yolo"]) == 0
     record = sessions.get("plain")
     assert record.slot is None and record.unboxed_reason == "explicit-opt-out"
-    assert cli.main(["--registry", str(sessions.registry), "start", "lost", "--cwd", str(tmp_path), "--effort", "low", "--", "--yolo"]) != 0
+    assert cli.main(["--registry", str(sessions.registry), "start", "lost", "--cwd", str(tmp_path), "--effort", "low", "--harness-arg=--yolo"]) != 0
     assert cli.main(["--registry", str(sessions.registry), "start", "bad", "--cwd", str(slot),
                      "--no-slot", "--slot", "s3"]) != 0
 
