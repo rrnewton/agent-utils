@@ -1191,9 +1191,9 @@ pub(crate) fn pinned_threads(
                 "SELECT thread_id, root_id, reply_count, reply_count_exact, last_activity_ms
                  FROM thread WHERE chan = ? AND thread_id IN ({marks})"
             ))?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&chan_id];
-            binds.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
-            let rows = statement.query_map(binds.as_slice(), |row| {
+            let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
+            values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+            let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok(ThreadRecord {
                     thread_id: row.get(0)?,
                     root_id: row.get::<_, Option<String>>(1)?.map(MessageId),
@@ -1214,9 +1214,9 @@ pub(crate) fn pinned_threads(
                 "SELECT thread_id, MAX(created_ms) FROM message
                  WHERE chan = ? AND thread_id IN ({marks}) GROUP BY thread_id"
             ))?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&chan_id];
-            binds.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
-            let rows = statement.query_map(binds.as_slice(), |row| {
+            let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
+            values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+            let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
             for row in rows {
@@ -1260,9 +1260,9 @@ pub(crate) fn pinned_threads(
                 continue;
             }
             let mut statement = snapshot.prepare(&sql)?;
-            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&chan_id];
-            binds.extend(keys.iter().map(|id| id as &dyn rusqlite::ToSql));
-            let rows = statement.query_map(binds.as_slice(), |row| {
+            let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
+            values.extend(keys.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+            let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok((cached(&chan.channel_id, row)?, row.get::<_, String>(10)?))
             })?;
             for row in rows {
