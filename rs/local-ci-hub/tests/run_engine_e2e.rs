@@ -1665,6 +1665,7 @@ fn doctor_reports_host_limits() {
 }
 
 #[test]
+#[ignore = "agent-utils-2918: signals a bare pid"]
 fn sweep_defers_under_measurement_hold() {
     // A live measurement hold defers sweep deletions: the
     // orphan is reported deferred, nothing terminalizes and
