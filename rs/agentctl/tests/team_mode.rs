@@ -337,8 +337,11 @@ fn a_missing_row_never_changes_the_watch_verdict() {
     );
 
     // Negative control: a real finding (a configured unit that is not
-    // active) DOES change findings and ok, proving the equality above can
-    // fail — the isolation assertions are not vacuous.
+    // active) DOES change the findings triples and drives ok, proving the
+    // equality above can fail — the isolation assertions are not vacuous.
+    // (The stand-in herdr already fails ok in every run here, so the
+    // control proves itself through the triples and the ok derivation,
+    // not through an exit-code change.)
     scratch.restore_config(
         r#"{"schema":"agentctl-restore/v1","coordinator":"coordinator","units":["agentctl-team-mode-absent-unit-xyz.service"]}"#,
     );
@@ -348,12 +351,37 @@ fn a_missing_row_never_changes_the_watch_verdict() {
         triples(&on_health),
         "the negative control must change findings"
     );
-    assert_eq!(control_health["ok"], false, "the control finding fails ok");
-    assert_ne!(
-        control_output.status.code(),
-        on_output.status.code(),
-        "the negative control must change the exit code"
+    assert!(
+        control_health["findings"]
+            .as_array()
+            .is_some_and(|rows| rows.iter().any(|row| {
+                row["check"] == "unit"
+                    && row["subject"] == "agentctl-team-mode-absent-unit-xyz.service"
+                    && row["ok"] == false
+            })),
+        "the control finding is present and failing: {}",
+        control_health["findings"]
     );
+    assert_eq!(control_health["ok"], false, "the control finding fails ok");
+    assert_eq!(
+        control_output.status.code(),
+        Some(1),
+        "a failing ok maps to exit 1"
+    );
+    // And the ok derivation itself reacts to findings: computed from the
+    // control findings it is false, computed from the team-on findings it
+    // reproduces the reported ok — so a leaked team anomaly, which would
+    // add a failing row, would flip it.
+    let computed_ok = |health: &serde_json::Value| {
+        health["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .filter(|row| row.get("skipped").is_none())
+            .all(|row| row["ok"] == true)
+    };
+    assert_eq!(computed_ok(&on_health), on_health["ok"] == true);
+    assert!(!computed_ok(&control_health));
 }
 
 #[test]
