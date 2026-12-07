@@ -323,6 +323,17 @@ pub fn format_et(unix: f64) -> String {
     et_datetime(unix).format("%Y-%m-%d %H:%M ET").to_string()
 }
 
+/// `2026-12-08T02:05:00Z` for a unix time: stored timestamps stay UTC.
+#[must_use]
+pub fn format_unix_utc(unix: f64) -> String {
+    chrono::Utc
+        .timestamp_opt(unix as i64, 0)
+        .single()
+        .unwrap_or_default()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string()
+}
+
 /// The unix time at which report day `date`'s row comes due (its
 /// `report_due_et` wall time that Eastern day). `None` for a bad date.
 #[must_use]

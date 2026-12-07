@@ -1652,7 +1652,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let designated = self
             .designated_record(&records)?
             .and_then(|(_, record)| record.map(|record| record.name));
-        let registry = PathBuf::from(self.registry_text());
+        let registry_text = self.registry_text();
+        let registry = PathBuf::from(&registry_text);
         let mut agents = Vec::new();
         for node in &nodes {
             let record = records.iter().find(|record| record.name == node.name);
@@ -1661,7 +1662,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let manager_state = match (&edge, &manager) {
                 (_, Some(parent)) => TeamManagerState::Resolved(parent.clone()),
                 (None, None) => TeamManagerState::NoEdge,
-                (Some(edge), None) if edge.registry != registry.to_string_lossy() => {
+                (Some(edge), None) if edge.registry != registry_text => {
                     TeamManagerState::CrossRegistry {
                         agent: edge.agent.clone(),
                         registry: edge.registry.clone(),
@@ -1679,17 +1680,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             };
             let (dead, dead_evidence) = match record.and_then(|record| record.acting_process()) {
                 Some(identity) => match self.client.process_liveness(identity) {
-                    crate::agent::ProcessLiveness::Dead => (
+                    ProcessLiveness::Dead => (
                         Some(true),
                         format!(
                             "pinned harness process {} is gone",
                             identity.pid
                         ),
                     ),
-                    crate::agent::ProcessLiveness::Alive => {
+                    ProcessLiveness::Alive => {
                         (Some(false), "pinned harness process is live".to_owned())
                     }
-                    crate::agent::ProcessLiveness::Unknown => {
+                    ProcessLiveness::Unknown => {
                         (None, "pinned harness process liveness unknown".to_owned())
                     }
                 },
@@ -3056,7 +3057,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "blocked_on": blocked_on,
             "deliverables": deliverables,
             "next_step": next_step,
-            "written_at": crate::agent::format_unix(now),
+            "written_at": crate::team_mode::format_unix_utc(now),
             "written_by": caller.unwrap_or_else(|| "operator".to_owned()),
         });
         let (path, replaced) =

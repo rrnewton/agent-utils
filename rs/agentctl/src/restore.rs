@@ -6280,6 +6280,8 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
     }
     let prunable = crate::team_mode::prunable_dates(registry, &today, team.config.retention_days);
 
+    anomalies.sort_by(|a, b| (a.kind, &a.agent).cmp(&(b.kind, &b.agent)));
+
     // The batch: ping-bounded kinds enter at most once per Eastern day.
     let mut batch: Vec<&TeamAnomaly> = Vec::new();
     let mut pinged_keys: Vec<String> = Vec::new();
@@ -6299,8 +6301,6 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
             }
         }
     }
-    anomalies.sort_by(|a, b| (a.kind, &a.agent).cmp(&(b.kind, &b.agent)));
-
     let recipient = config
         .coordinator
         .clone()
