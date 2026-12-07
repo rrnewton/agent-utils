@@ -1657,7 +1657,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let mut agents = Vec::new();
         for node in &nodes {
             let record = records.iter().find(|record| record.name == node.name);
-            let manager = tree_parent(&nodes, &registry, &node.name, Some(&node.name));
+            let manager = tree_parent(&nodes, &registry, node).map(|parent| parent.name.clone());
             let edge = node.managed_by.clone();
             let manager_state = match (&edge, &manager) {
                 (_, Some(parent)) => TeamManagerState::Resolved(parent.clone()),
@@ -1733,7 +1733,14 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 best = Some((when, source.to_owned()));
             }
         };
-        if let Ok(metadata) = fs::metadata(&record.path) {
+        let record_path = self
+            .directory(&record.name)
+            .ok()
+            .map(|directory| directory.join("agent.json"));
+        if let Some(metadata) = record_path
+            .as_deref()
+            .and_then(|path| fs::metadata(path).ok())
+        {
             if let Ok(modified) = metadata.modified() {
                 if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
                     consider(elapsed.as_secs_f64(), "record file");
@@ -1743,7 +1750,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         if let Ok(queue) = self.queue(&record.name) {
             let processed = queue.join(agent_queue::queue::PROCESSED);
             if let Ok(entries) = fs::read_dir(&processed) {
-                for entry in entries.filter_map(Result::ok) {
+                for entry in entries.flatten() {
                     if let Ok(metadata) = entry.metadata() {
                         if let Ok(modified) = metadata.modified() {
                             if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
@@ -3103,7 +3110,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if !node.reachable {
                     continue;
                 }
-                let Some(parent) = tree_parent(&nodes, &registry, &node.name, Some(&node.name))
+                let Some(parent) =
+                    tree_parent(&nodes, &registry, node).map(|parent| parent.name.clone())
                 else {
                     continue;
                 };
