@@ -41,6 +41,23 @@ impl HarnessAdapter for ClaudeCode {
         "claude"
     }
 
+    /// Claude Code's MCP servers and channel plugins run in its foreground process group,
+    /// so the leader must be recognised for `anchor` to pin it. The installer runs a versioned
+    /// binary, `.../claude/versions/<version>`, whose file name is the version.
+    fn native_group_leader(&self, executable: &std::path::Path) -> bool {
+        if executable.file_name().is_some_and(|name| name == "claude") {
+            return true;
+        }
+        let parent = executable.parent();
+        parent
+            .and_then(|dir| dir.file_name())
+            .is_some_and(|name| name == "versions")
+            && parent
+                .and_then(|dir| dir.parent())
+                .and_then(|dir| dir.file_name())
+                .is_some_and(|name| name == "claude")
+    }
+
     fn display_name(&self) -> &'static str {
         "Claude Code"
     }
@@ -747,6 +764,25 @@ pub(crate) fn transcript_took_prompt(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod group_leader_tests {
+    use super::ClaudeCode;
+    use crate::harness::HarnessAdapter;
+    use std::path::Path;
+
+    #[test]
+    fn claude_leaders_are_the_named_or_versioned_binary_only() {
+        let claude = ClaudeCode;
+        assert!(claude.native_group_leader(Path::new("/usr/local/bin/claude")));
+        assert!(
+            claude.native_group_leader(Path::new("/home/u/.local/share/claude/versions/2.1.337"))
+        );
+        assert!(!claude.native_group_leader(Path::new("/usr/bin/node")));
+        assert!(!claude.native_group_leader(Path::new("/bin/bash")));
+        assert!(!claude.native_group_leader(Path::new("/opt/other/versions/2.1.337")));
+    }
 }
 
 #[cfg(test)]
