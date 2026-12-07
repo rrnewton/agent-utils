@@ -1257,9 +1257,11 @@ fn the_same_posts_outside_a_listen_channel_need_a_mention() {
             false,
             "plain words, no mention",
         ));
+        // An unlisted bot is ignored even when it mentions us (an allowed one is heard: see
+        // `an_allowed_bot_is_heard_outside_a_listen_channel_only_when_it_addresses_us`).
         fake.push(listen_message(
             2_002,
-            VOICE_BOT,
+            RANDOM_BOT,
             true,
             &format!("<@{OURS}> from a bot"),
         ));
@@ -1287,4 +1289,63 @@ fn a_listen_channel_must_be_subscribed_and_never_a_relay_channel() {
         ChatSubscription::open(&mut backend, &relay).is_err(),
         "a subscribed relay channel is refused as a listen channel"
     );
+}
+
+#[test]
+fn an_allowed_bot_is_heard_outside_a_listen_channel_only_when_it_addresses_us() {
+    // #agent-teams-relay in plain prose: the other host's coordinator bot is an allowed sender
+    // (not a relay peer) and @-mentions this bot. An unlisted bot mentioning us stays ignored.
+    const LEAD_BOT: u64 = 1_532_416_065_114_607_830;
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(listen_message(3_000, OWNER, false, "history")));
+    let mut backend = make_backend(&shared);
+    let request = SubscribeRequest::new(
+        vec![ChannelId::new(LISTEN.to_string()).expect("channel")],
+        [OWNER, LEAD_BOT]
+            .iter()
+            .map(|id| SenderId::new(id.to_string()).expect("sender"))
+            .collect(),
+        None,
+    )
+    .expect("request")
+    .with_backend_configuration(
+        BackendConfiguration::new(
+            CONFIG_SCHEMA,
+            json!({"bot_user_id": OURS.to_string(), "host": "newton-fedora",
+                   "token_file": "/nonexistent/.env", "poll_seconds": 2, "heartbeat_seconds": 5})
+            .as_object()
+            .cloned()
+            .expect("object"),
+        )
+        .expect("configuration"),
+    );
+    let mut subscription = ChatSubscription::open(&mut backend, &request).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| {
+        fake.push(listen_message(
+            3_001,
+            LEAD_BOT,
+            true,
+            &format!("<@{OURS}> status of #4092?"),
+        ));
+        fake.push(listen_message(
+            3_002,
+            LEAD_BOT,
+            true,
+            "chatter that addresses nobody",
+        ));
+        fake.push(listen_message(
+            3_003,
+            RANDOM_BOT,
+            true,
+            &format!("<@{OURS}> do a thing"),
+        ));
+    });
+    let (event, _) = take(&mut subscription);
+    let (sender, text, _, _) = created(&event);
+    assert_eq!(sender, LEAD_BOT.to_string());
+    assert_eq!(text, "status of #4092?");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    subscription.close().expect("close");
 }

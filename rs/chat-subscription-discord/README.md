@@ -27,6 +27,17 @@ agent, or another host when only this bot was addressed, is refused. Posts from
 peer bots are relay posts for `agent-teams relay-in`, never prompts. This host's
 own posts are never acted on.
 
+## Bots that talk in prose (allowed bot senders)
+
+A bot listed in the bridge's `allowed_senders` is classified like a person in
+every channel: outside a listen channel it must still @-mention this bot (or
+name an alias), and its post then becomes an ordinary request. Use this for
+another host's coordinator bot that sends plain-text requests, or an owner's
+voice-relay bot. Do not also list it in `peer_bots`: a peer bot's posts are
+relay envelopes for `agent-teams relay-in`, never prompts, and the bridge
+refuses a sender that is both. A bot that is not listed stays ignored even when
+it mentions this bot.
+
 ## Listen channels (see every post)
 
 A channel named in the backend setting `listen_channels` is bound to this host

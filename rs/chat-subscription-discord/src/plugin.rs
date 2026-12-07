@@ -11,6 +11,7 @@
 //! | Configured peer bot in a relay channel, also a subscription relay sender, and a line of its text opens an `agent-teams-` fence | `message_created` with the peer's id, text unchanged (the bridge hands it to `agent-teams relay-in`, never a prompt) |
 //! | Any post in a listen channel (no mention needed; persons, bots and webhooks alike), sender allowed | `message_created`, exactly as an addressed post |
 //! | Same, sender not allowed, post not addressed to this bot | `checkpoint`, with a plugin log line (no reaction: a listen channel's chatter is not spammed) |
+//! | A bot listed in `allowed_senders` that addresses this host (outside a listen channel) | `message_created`, exactly as an owner's addressed post |
 //! | Everything else: unaddressed (MSG-1), own posts, other bots, webhooks, system notices, unparsable messages, a peer bot's ordinary chat | `checkpoint` (no reaction, no reply) |
 //!
 //! **Owner channels and relay channels are separate.** The bridge treats a relay channel as
@@ -882,8 +883,12 @@ impl DiscordDriver {
         }
         let post = Post {
             author: message.author_id,
-            // A webhook or system post is never a person, whatever its author fields say.
-            author_is_bot: message.author_is_bot || message.webhook || message.author_is_system,
+            // A webhook or system post is never a person, whatever its author fields say. A bot
+            // the bridge lists in `allowed_senders` (another host's coordinator bot that talks
+            // in prose, an owner's voice-relay bot) is classified like a person: it must still
+            // address this bot outside a listen channel, and the bridge admits it by id.
+            author_is_bot: (message.author_is_bot || message.webhook || message.author_is_system)
+                && !self.allowed.contains(&message.author_id.to_string()),
             content: &message.content,
         };
         let listening = self.listen_channels.contains(&message.channel_id);
