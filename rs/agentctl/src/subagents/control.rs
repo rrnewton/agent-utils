@@ -1682,10 +1682,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 Some(identity) => match self.client.process_liveness(identity) {
                     ProcessLiveness::Dead => (
                         Some(true),
-                        format!(
-                            "pinned harness process {} is gone",
-                            identity.pid
-                        ),
+                        format!("pinned harness process {} is gone", identity.pid),
                     ),
                     ProcessLiveness::Alive => {
                         (Some(false), "pinned harness process is live".to_owned())
@@ -1699,7 +1696,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let last_activity = record.and_then(|record| self.last_activity(record));
             agents.push(TeamAgentSnapshot {
                 name: node.name.clone(),
-                lifecycle: record.map(|record| record.lifecycle.clone()).unwrap_or_default(),
+                lifecycle: record
+                    .map(|record| record.lifecycle.clone())
+                    .unwrap_or_default(),
                 reachable: node.reachable,
                 paused: record.is_some_and(|record| record.paused),
                 standing: record.is_some_and(|record| record.standing()),
@@ -1747,9 +1746,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 for entry in entries.filter_map(Result::ok) {
                     if let Ok(metadata) = entry.metadata() {
                         if let Ok(modified) = metadata.modified() {
-                            if let Ok(elapsed) =
-                                modified.duration_since(std::time::UNIX_EPOCH)
-                            {
+                            if let Ok(elapsed) = modified.duration_since(std::time::UNIX_EPOCH) {
                                 consider(elapsed.as_secs_f64(), "processed prompt");
                             }
                         }
@@ -3005,8 +3002,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         manager: Option<String>,
         date: Option<String>,
     ) -> Result<Value> {
-        crate::team_mode::validate_report_state(state, blocked_on.as_deref())
-            .map_err(fail)?;
+        crate::team_mode::validate_report_state(state, blocked_on.as_deref()).map_err(fail)?;
         if next_step.trim().is_empty() {
             return Err(fail("a report row needs a next step (--next TEXT)"));
         }
@@ -3060,8 +3056,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             "written_at": crate::team_mode::format_unix_utc(now),
             "written_by": caller.unwrap_or_else(|| "operator".to_owned()),
         });
-        let (path, replaced) =
-            crate::team_mode::write_row(&self.registry, &row).map_err(fail)?;
+        let (path, replaced) = crate::team_mode::write_row(&self.registry, &row).map_err(fail)?;
         Ok(json!({
             "report": record.name,
             "date": date,
@@ -3154,11 +3149,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     .filter(|date| date.as_str() < before.as_str())
                     .collect()
             }
-            None => crate::team_mode::prunable_dates(
-                &self.registry,
-                &today,
-                team.config.retention_days,
-            ),
+            None => {
+                crate::team_mode::prunable_dates(&self.registry, &today, team.config.retention_days)
+            }
         };
         dates.sort();
         let mut removed: Vec<String> = Vec::new();
@@ -4078,7 +4071,10 @@ mod tests {
         let rendered = render_tree(&tree);
         assert!(rendered.contains("[liaison]"), "{rendered}");
         assert!(rendered.contains("[coordinator]"), "{rendered}");
-        assert!(rendered.contains("over cap: 6 live direct reports"), "{rendered}");
+        assert!(
+            rendered.contains("over cap: 6 live direct reports"),
+            "{rendered}"
+        );
         assert!(rendered.contains("[worker]"), "{rendered}");
     }
 

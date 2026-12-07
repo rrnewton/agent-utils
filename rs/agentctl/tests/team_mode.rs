@@ -23,10 +23,8 @@ struct Scratch {
 
 impl Scratch {
     fn new(label: &str) -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "agentctl-team-mode-{label}-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("agentctl-team-mode-{label}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         for directory in ["registry/agents", "home", "state"] {
             fs::create_dir_all(root.join(directory)).expect("create scratch directory");
@@ -137,8 +135,8 @@ impl Scratch {
             arguments.push("--check-only");
         }
         let output = self.agentctl(&arguments);
-        let health: serde_json::Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|error| {
+        let health: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
                 panic!(
                     "watch --once printed no health JSON ({error}): stdout={} stderr={}",
                     text(&output.stdout),
@@ -176,43 +174,63 @@ fn report_rows_round_trip_and_roles_show_in_the_tree() {
 
     let roles = scratch.agentctl(&["set", "coordinator", "--team-role", "liaison,coordinator"]);
     assert!(roles.status.success(), "{}", text(&roles.stderr));
-    assert_eq!(stdout_json(&roles)["team_roles"], serde_json::json!(["liaison", "coordinator"]));
+    assert_eq!(
+        stdout_json(&roles)["team_roles"],
+        serde_json::json!(["liaison", "coordinator"])
+    );
     let bad_role = scratch.agentctl(&["set", "coordinator", "--team-role", "boss"]);
-    assert!(!bad_role.status.success(), "an unknown role must be refused");
+    assert!(
+        !bad_role.status.success(),
+        "an unknown role must be refused"
+    );
 
     let written = scratch.agentctl(&[
-        "report", "write", "lane-a",
-        "--state", "productive",
-        "--deliverable", "landed abc1234",
-        "--next", "gate the follow-up",
-        "--date", "2020-01-02",
+        "report",
+        "write",
+        "lane-a",
+        "--state",
+        "productive",
+        "--deliverable",
+        "landed abc1234",
+        "--next",
+        "gate the follow-up",
+        "--date",
+        "2020-01-02",
     ]);
     assert!(written.status.success(), "{}", text(&written.stderr));
     let written = stdout_json(&written);
     assert_eq!(written["manager"], "coordinator");
     assert_eq!(written["replaced"], false);
-    let row_path = scratch
-        .root
-        .join("registry/reports/2020-01-02/lane-a.json");
+    let row_path = scratch.root.join("registry/reports/2020-01-02/lane-a.json");
     let row: serde_json::Value =
         serde_json::from_slice(&fs::read(&row_path).expect("row file")).expect("row JSON");
     assert_eq!(row["schema"], "agentctl-report/v1");
     assert_eq!(row["deliverables"], serde_json::json!(["landed abc1234"]));
 
     let blocked = scratch.agentctl(&[
-        "report", "write", "lane-a",
-        "--state", "blocked",
-        "--next", "wait",
-        "--date", "2020-01-02",
+        "report",
+        "write",
+        "lane-a",
+        "--state",
+        "blocked",
+        "--next",
+        "wait",
+        "--date",
+        "2020-01-02",
     ]);
-    assert!(!blocked.status.success(), "blocked without --blocked-on must be refused");
+    assert!(
+        !blocked.status.success(),
+        "blocked without --blocked-on must be refused"
+    );
 
     let listed = scratch.agentctl(&["report", "list", "--date", "2020-01-02"]);
     assert!(listed.status.success(), "{}", text(&listed.stderr));
     let listed = stdout_json(&listed);
     assert_eq!(listed["rows"].as_array().map(Vec::len), Some(1));
     assert!(
-        listed["missing"].as_array().is_some_and(|missing| missing.is_empty()),
+        listed["missing"]
+            .as_array()
+            .is_some_and(|missing| missing.is_empty()),
         "lane-a has a row for 2020-01-02: {listed}"
     );
 
@@ -221,7 +239,10 @@ fn report_rows_round_trip_and_roles_show_in_the_tree() {
     let tree = stdout_json(&tree);
     let root = &tree["roots"][0];
     assert_eq!(root["name"], "coordinator");
-    assert_eq!(root["team_roles"], serde_json::json!(["liaison", "coordinator"]));
+    assert_eq!(
+        root["team_roles"],
+        serde_json::json!(["liaison", "coordinator"])
+    );
     let lane = root["children"]
         .as_array()
         .and_then(|children| children.iter().find(|child| child["name"] == "lane-a"))
@@ -231,7 +252,10 @@ fn report_rows_round_trip_and_roles_show_in_the_tree() {
 
     let pruned = scratch.agentctl(&["report", "prune", "--before", "2020-01-03"]);
     assert!(pruned.status.success(), "{}", text(&pruned.stderr));
-    assert_eq!(stdout_json(&pruned)["prunable"], serde_json::json!(["2020-01-02"]));
+    assert_eq!(
+        stdout_json(&pruned)["prunable"],
+        serde_json::json!(["2020-01-02"])
+    );
     assert!(row_path.exists(), "a dry-run prune removes nothing");
 }
 
@@ -431,7 +455,10 @@ fn orphan_pings_are_bounded_once_a_day_and_the_batch_is_hourly() {
         .and_then(|rows| rows.iter().find(|row| row["kind"] == "orphan"))
         .expect("orphan still recorded")
         .clone();
-    assert_eq!(orphan["pinged"], false, "already pinged today: not in the batch");
+    assert_eq!(
+        orphan["pinged"], false,
+        "already pinged today: not in the batch"
+    );
 }
 
 #[test]

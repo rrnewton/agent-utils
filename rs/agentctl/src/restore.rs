@@ -6118,9 +6118,7 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
         // row-disagrees: the row is a statement; the facts outrank it.
         if let Some(rows) = rows_by_report.get(&agent.name) {
             if let Some((newest_date, newest)) = rows.iter().max_by(|a, b| a.0.cmp(b.0)) {
-                if row_state(newest) == "productive"
-                    && (agent.dead == Some(true) || idle)
-                {
+                if row_state(newest) == "productive" && (agent.dead == Some(true) || idle) {
                     anomalies.push(TeamAnomaly {
                         kind: "row-disagrees",
                         agent: agent.name.clone(),
@@ -6128,7 +6126,11 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
                         detail: format!(
                             "{}'s {newest_date} row says productive, but the facts say {}",
                             agent.name,
-                            if agent.dead == Some(true) { "dead" } else { "idle" }
+                            if agent.dead == Some(true) {
+                                "dead"
+                            } else {
+                                "idle"
+                            }
                         ),
                         evidence: agent.dead_evidence.clone(),
                         ping_key: None,
@@ -6170,9 +6172,7 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
                     continue;
                 };
                 let due_passed = crate::team_mode::et_due_unix(&date, team.config.report_due_et)
-                    .is_some_and(|due| {
-                        now > due + team.config.missing_row_grace_hours * 3600.0
-                    });
+                    .is_some_and(|due| now > due + team.config.missing_row_grace_hours * 3600.0);
                 if due_passed && have.is_none_or(|rows| !rows.contains_key(&date)) {
                     anomalies.push(TeamAnomaly {
                         kind: "missing-row",
@@ -6196,9 +6196,9 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
                 crate::subagents::TeamManagerState::NoEdge => {
                     Some("no manager is recorded for it".to_owned())
                 }
-                crate::subagents::TeamManagerState::ManagerStopped(stopped) => Some(format!(
-                    "its manager {stopped} is stopped"
-                )),
+                crate::subagents::TeamManagerState::ManagerStopped(stopped) => {
+                    Some(format!("its manager {stopped} is stopped"))
+                }
                 crate::subagents::TeamManagerState::StaleEdge => {
                     Some("its recorded manager no longer exists".to_owned())
                 }
@@ -6301,10 +6301,7 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
             }
         }
     }
-    let recipient = config
-        .coordinator
-        .clone()
-        .or_else(|| designated.clone());
+    let recipient = config.coordinator.clone().or_else(|| designated.clone());
     let recipient_reachable = recipient.as_deref().is_some_and(|name| {
         snapshot
             .agents
@@ -6342,7 +6339,11 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
         let text = format!(
             "[agentctl watch: team health] {} {} at {}:\n{}",
             batch.len(),
-            if batch.len() == 1 { "anomaly" } else { "anomalies" },
+            if batch.len() == 1 {
+                "anomaly"
+            } else {
+                "anomalies"
+            },
             crate::team_mode::format_et(now),
             lines.join("\n")
         );
@@ -6427,8 +6428,11 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
         state.last_run_at = now;
         state.last_health = health.clone();
         // Ping bounds only matter for agents that still exist.
-        let known: std::collections::BTreeSet<String> =
-            snapshot.agents.iter().map(|agent| agent.name.clone()).collect();
+        let known: std::collections::BTreeSet<String> = snapshot
+            .agents
+            .iter()
+            .map(|agent| agent.name.clone())
+            .collect();
         state.orphan_ping_dates.retain(|key, _| {
             key.strip_prefix("orphan:")
                 .is_none_or(|name| known.contains(name))

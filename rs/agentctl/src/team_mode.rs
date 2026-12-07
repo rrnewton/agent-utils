@@ -224,11 +224,7 @@ pub fn load(registry: &Path) -> TeamModeLoad {
 
 /// Whether `edge` names an acknowledged external manager.
 #[must_use]
-pub fn external_manager_acknowledged(
-    config: &TeamModeConfig,
-    agent: &str,
-    registry: &str,
-) -> bool {
+pub fn external_manager_acknowledged(config: &TeamModeConfig, agent: &str, registry: &str) -> bool {
     config
         .external_managers
         .iter()
@@ -402,9 +398,9 @@ pub fn validate_report_state(state: &str, blocked_on: Option<&str>) -> Result<()
     }
     match (state, blocked_on) {
         ("blocked", Some(blocker)) if !blocker.trim().is_empty() => Ok(()),
-        ("blocked", _) => Err(
-            "a blocked row must name whom it is blocked on (--blocked-on NAME)".to_owned(),
-        ),
+        ("blocked", _) => {
+            Err("a blocked row must name whom it is blocked on (--blocked-on NAME)".to_owned())
+        }
         (_, Some(_)) => Err(format!(
             "state {state:?} takes no --blocked-on; only a blocked row names its blocker"
         )),
@@ -429,13 +425,8 @@ pub fn write_row(registry: &Path, row: &Value) -> Result<(PathBuf, bool), String
         .filter(|name| agent_queue::registry::is_agent_name(name))
         .ok_or_else(|| "report row has no valid report name".to_owned())?;
     let directory = agent_queue::registry::reports_directory(registry).join(date);
-    agent_queue::fsio::create_private_directory(
-        &directory,
-        "team-mode report archive",
-        true,
-        true,
-    )
-    .map_err(|error| error.to_string())?;
+    agent_queue::fsio::create_private_directory(&directory, "team-mode report archive", true, true)
+        .map_err(|error| error.to_string())?;
     let path = directory.join(format!("{report}.json"));
     let replaced = path.is_file();
     agent_queue::fsio::atomic_json(&path, row).map_err(|error| error.to_string())?;
@@ -515,9 +506,7 @@ pub fn row_dates(registry: &Path) -> Vec<String> {
 pub fn prunable_dates(registry: &Path, today: &str, retention_days: i64) -> Vec<String> {
     row_dates(registry)
         .into_iter()
-        .filter(|date| {
-            date_diff_days(date, today).is_some_and(|age| age > retention_days)
-        })
+        .filter(|date| date_diff_days(date, today).is_some_and(|age| age > retention_days))
         .collect()
 }
 
@@ -531,9 +520,8 @@ pub fn remove_date(registry: &Path, date: &str) -> Result<(), String> {
         return Err(format!("{date:?} is not a report day (YYYY-MM-DD)"));
     }
     let directory = agent_queue::registry::reports_directory(registry).join(date);
-    fs::remove_dir_all(&directory).map_err(|error| {
-        format!("cannot remove {}: {error}", directory.display())
-    })
+    fs::remove_dir_all(&directory)
+        .map_err(|error| format!("cannot remove {}: {error}", directory.display()))
 }
 
 #[cfg(test)]
@@ -541,10 +529,8 @@ mod tests {
     use super::*;
 
     fn scratch(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "agentctl-team-mode-{name}-{}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("agentctl-team-mode-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         path
@@ -578,7 +564,11 @@ mod tests {
             "/here/.agentctl"
         ));
 
-        fs::write(registry.join(TEAM_MODE_FILE), r#"{"enabled":true,"bogus":1}"#).unwrap();
+        fs::write(
+            registry.join(TEAM_MODE_FILE),
+            r#"{"enabled":true,"bogus":1}"#,
+        )
+        .unwrap();
         let broken = load(&registry);
         assert!(!broken.enabled(), "an unknown key disables, never enables");
         assert!(broken.error.unwrap().contains("bogus"));

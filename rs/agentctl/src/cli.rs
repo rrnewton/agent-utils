@@ -6694,8 +6694,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 manager.set_viewer_tab(&value.agent.name, value.viewer_tab)?
             } else if value.team_role.is_some() || value.no_team_role {
                 let roles = match &value.team_role {
-                    Some(text) => crate::team_mode::parse_team_roles(text)
-                        .map_err(Failure::Usage)?,
+                    Some(text) => {
+                        crate::team_mode::parse_team_roles(text).map_err(Failure::Usage)?
+                    }
                     None => Vec::new(),
                 };
                 manager.set_team_roles(&value.agent.name, roles)?
