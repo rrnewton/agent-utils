@@ -79,19 +79,25 @@ pub const BRIDGES: &str = "bridges";
 /// (#1777). A collection of its own, like `agents/` and `locks/`, so no number of
 /// aliases buries the registry's fixed items.
 pub const ALIASES: &str = "aliases";
+/// The directory holding team-mode daily report rows, one
+/// `reports/<date>/<report>.json` per report per day (#2923). Reserved
+/// before anything writes there: it was a legal agent name until then.
+pub const REPORTS: &str = "reports";
 /// Names no agent may take: each is a directory of the registry itself.
 /// `turnover-pins` holds services-turnover pin files (#1220), not an agent.
 /// `restore` (its `reports/` collection) and `restore-reports`
 /// joined when an older migration moved the former into `agents/` as if it
 /// were an agent (#1425): every known registry directory belongs here, in
 /// one list shared by migration, listing, and doctor. `lean-settings` holds
-/// the rendered settings of coordinator-lean agents (#2322).
-pub const RESERVED_NAMES: [&str; 9] = [
+/// the rendered settings of coordinator-lean agents (#2322). `reports`
+/// holds team-mode daily report rows (#2923).
+pub const RESERVED_NAMES: [&str; 10] = [
     "archive",
     AGENTS,
     LOCKS,
     BRIDGES,
     ALIASES,
+    REPORTS,
     "turnover-pins",
     "restore",
     "restore-reports",
@@ -144,6 +150,12 @@ pub fn locks_directory(registry: &Path) -> PathBuf {
 #[must_use]
 pub fn aliases_directory(registry: &Path) -> PathBuf {
     registry.join(ALIASES)
+}
+
+/// `REGISTRY/reports`: the team-mode report archive (#2923).
+#[must_use]
+pub fn reports_directory(registry: &Path) -> PathBuf {
+    registry.join(REPORTS)
 }
 
 /// The alias record for old name `name`: `REGISTRY/aliases/<name>.json`.
@@ -696,6 +708,10 @@ mod tests {
         assert!(!is_agent_name("restore-reports"));
         // #2322: the coordinator-lean settings collection is a registry directory.
         assert!(!is_agent_name("lean-settings"));
+        // #2923: the team-mode report archive is reserved before anything writes there.
+        fs::create_dir_all(reports_directory(&registry).join("2026-12-07")).unwrap();
+        assert!(!is_agent_name("reports"));
+        assert!(locate(&registry, "reports").is_err());
         assert!(locate(&registry, "restore").is_err());
         assert!(names(&registry).unwrap().is_empty());
         assert!(is_tripwire(&registry.join("agents/agent.json")));

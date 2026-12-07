@@ -67,11 +67,14 @@ BRIDGES = "bridges"
 #: The directory holding rename aliases, one ``aliases/<old>.json`` per kept old
 #: name (#1777 agentctl-rename-keep-alias), a collection of its own.
 ALIASES = "aliases"
+#: The directory holding team-mode daily report rows, one
+#: ``reports/<date>/<report>.json`` per report per day (#2923).
+REPORTS = "reports"
 #: Every known registry directory, one list shared with the Rust edition:
 #: migration, listing and doctor all refuse these as agent names. ``restore``
 #: and ``restore-reports`` joined after an older migration moved the former
 #: into ``agents/`` as if it were an agent.
-RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, "turnover-pins", "restore", "restore-reports", "lean-settings")
+RESERVED_NAMES = ("archive", AGENTS, LOCKS, BRIDGES, ALIASES, REPORTS, "turnover-pins", "restore", "restore-reports", "lean-settings")
 #: Registry-wide ``.<stem>.lock`` files that are fixed items, not agents' layout-1 locks.
 FIXED_LOCK_STEMS = ("identity", "coordinator", "restore")
 LEGACY_SUPPORT_ENDS = "2026-11-26"
@@ -845,7 +848,7 @@ def auto_migrate(registry: Path, environment: Callable[[str], str | None] = os.e
 
 __all__ = [
     "AGENTS", "AUTO_MIGRATE_VARIABLE", "CURRENT", "FIXED_LOCK_STEMS", "LEGACY", "LEGACY_SUPPORT_ENDS",
-    "ALIASES", "BRIDGES", "LOCKS", "REMOVAL_ISSUE", "RENAMES_TRIPWIRE", "RENAMES_TRIPWIRE_TEXT", "RESERVED_NAMES", "TRIPWIRE", "TRIPWIRE_TEXT", "agents_directory", "alias_path", "aliases_directory",
+    "ALIASES", "BRIDGES", "LOCKS", "REMOVAL_ISSUE", "RENAMES_TRIPWIRE", "RENAMES_TRIPWIRE_TEXT", "REPORTS", "RESERVED_NAMES", "TRIPWIRE", "TRIPWIRE_TEXT", "agents_directory", "alias_path", "aliases_directory",
     "auto_migrate", "current_directory", "current_names", "directory", "directory_at", "is_agent_name",
     "is_tripwire", "legacy_directory", "nested_agents_registry", "legacy_lock_files", "legacy_names", "locate", "lock_paths",
     "lock_still_current", "locks_directory", "migrate", "names", "notice", "prepare", "prepare_locks", "record_directories", "stray_names",
