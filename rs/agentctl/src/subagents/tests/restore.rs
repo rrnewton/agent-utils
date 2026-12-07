@@ -2394,6 +2394,7 @@ fn promotable_slotted(fixture: &Fixture, name: &str, slot: &str) -> AgentRecord 
     record.slot = Some(slot.to_owned());
     record.slot_project = Some(fixture.root.display().to_string());
     record.slot_isolation = Some("userns".to_owned());
+    record.unboxed_reason = None;
     record.launch_spec = None;
     fixture.manager().save(&record).unwrap();
     record
@@ -4051,6 +4052,7 @@ fn after_a_restart_restore_holds_boxed_slots_then_hands_each_to_its_back_agent()
     boxed.slot = Some("boxed-slot".to_owned());
     boxed.slot_project = Some(fixture.root.display().to_string());
     boxed.slot_isolation = Some("userns".to_owned());
+    boxed.unboxed_reason = None;
     boxed.launch_spec = None;
     fixture.manager().save(&boxed).unwrap();
     let host = ScriptedHost::new();
@@ -4100,6 +4102,7 @@ fn after_a_restart_restore_holds_the_slot_of_each_running_boxed_agent() {
     lane.slot = Some("lane-slot".to_owned());
     lane.slot_project = Some(fixture.root.display().to_string());
     lane.slot_isolation = Some("userns".to_owned());
+    lane.unboxed_reason = None;
     lane.launch_spec = None;
     fixture.manager().save(&lane).unwrap();
     let host = ScriptedHost::new();
