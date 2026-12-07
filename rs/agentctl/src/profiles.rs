@@ -126,6 +126,16 @@ pub(crate) fn permission_bypass_flag(harness: &str, argv: &[String]) -> Option<&
                 Some("--dangerously-bypass-approvals-and-sandbox (or --yolo)")
             }
         }
+        "agy" => {
+            if argv
+                .iter()
+                .any(|item| item == "--dangerously-skip-permissions")
+            {
+                None
+            } else {
+                Some("--dangerously-skip-permissions")
+            }
+        }
         "muse" => {
             if has_value("--approval-mode", "never") || argv.iter().any(|item| item == "--yolo") {
                 None
@@ -670,7 +680,11 @@ pub(crate) fn validate_structured_harness_argument_conflicts(
             && argv.iter().any(|value| {
                 value_option(value, "-r", "--resume")
                     || matches!(value.as_str(), "-c" | "--continue")
-            }));
+            }))
+        || (harness == "agy"
+            && argv
+                .iter()
+                .any(|value| crate::harness::agy::conversation_selector(value)));
     if structured_resume && duplicate_resume {
         return Err(fail(format!(
             "{label} cannot repeat the structured resume selector in raw arguments"
@@ -1138,7 +1152,7 @@ fn validate(name: String, mut raw: RawProfile) -> Result<LaunchProfile, AgentErr
     let combination_supported = if raw.mode == "interactive" {
         matches!(
             raw.harness.as_str(),
-            "codex" | "claude" | "muse" | "agentcloud"
+            "codex" | "claude" | "muse" | "agy" | "agentcloud"
         )
     } else {
         matches!(raw.harness.as_str(), "codex" | "agy" | "muse")
@@ -2450,6 +2464,8 @@ pub(crate) fn effort_levels(harness: &str) -> Option<&'static [&'static str]> {
             "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
         ]),
         "codex" => Some(&["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]),
+        // The suffixes agy's model ids carry (`agy models`); see `harness::agy::effort_mismatch`.
+        "agy" => Some(&["low", "medium", "high", "xhigh"]),
         _ => None,
     }
 }

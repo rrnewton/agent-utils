@@ -2158,7 +2158,7 @@ enum SkillCommand {
 #[derive(Args)]
 struct SkillInstall {
     /// Target harness; repeat; omission installs all supported harnesses
-    #[arg(long, value_parser = ["codex", "claude", "muse"])]
+    #[arg(long, value_parser = ["codex", "claude", "muse", "agy"])]
     harness: Vec<String>,
     /// Replace divergent regular content; symlinks are always refused
     #[arg(long)]
@@ -6305,6 +6305,16 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     false,
                 )
             };
+            // agy names the effort in the model id itself (`gemini-4-neon-high`), so a
+            // model alone declares it.
+            let reasoning_effort = if harness == "agy" && reasoning_effort.is_none() {
+                model
+                    .as_deref()
+                    .and_then(crate::harness::agy::model_effort)
+                    .map(str::to_owned)
+            } else {
+                reasoning_effort
+            };
             // #1216 (owner reply 321): effort is always declared by the agentctl layer,
             // never left to a harness or machine default. A profile's reasoning_effort
             // or an explicit --effort/--reasoning-effort satisfies this; neither refuses.
@@ -6317,6 +6327,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 return Err(Failure::Usage(format!(
                     "no reasoning effort declared for harness {harness:?} (mode {mode}): declare reasoning_effort in the launch profile or pass --effort LEVEL (accepted levels: {levels})"
                 )));
+            }
+            // agy declares its effort in the model id; the declared effort must be that one.
+            if harness == "agy" {
+                if let Some(problem) = reasoning_effort.as_deref().and_then(|effort| {
+                    crate::harness::agy::effort_mismatch(model.as_deref(), effort)
+                }) {
+                    return Err(Failure::Usage(problem));
+                }
             }
             // #1822: an interactive launch with no bypass flag refuses here,
             // profile and ad-hoc alike (a profile was already refused at load).
@@ -8669,7 +8687,7 @@ fn capabilities_document(
     json!({
         "interactive": {
             "backends": ["herdr"],
-            "harnesses": ["codex", "claude", "muse"]
+            "harnesses": ["codex", "claude", "muse", "agy"]
         },
         "term_backends": {
             "available": ["herdr", "tmux"],

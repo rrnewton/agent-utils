@@ -11650,7 +11650,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 "native session id must be nonempty and contain no NUL",
             ));
         }
-        if matches!(options.harness.as_str(), "codex" | "claude" | "muse") {
+        if matches!(
+            options.harness.as_str(),
+            "codex" | "claude" | "muse" | "agy"
+        ) {
             crate::profiles::validate_structured_harness_argument_conflicts(
                 &format!("{} launch", options.harness),
                 &options.harness,
@@ -11695,6 +11698,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if let Some(policy) = self.lean_policy(options.profile.as_deref(), &cwd) {
             structured_arguments =
                 self.lean_arguments(&structured_arguments, &policy, agent_name)?;
+        }
+        // A harness with its own folder-trust screen trusts this launch's directory for the
+        // session only, so an unattended start never parks on it.
+        if let Some(adapter) = crate::harness::adapter(&options.harness) {
+            let trust = adapter.workspace_trust_arguments(&cwd, &structured_arguments);
+            structured_arguments.extend(trust);
         }
         // #1158: a launch that can park on an in-TUI question says so at once,
         // while someone is still watching the start.
@@ -13533,6 +13542,12 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         if let Some(policy) = &lean_policy {
             arguments = self.lean_arguments(&arguments, policy, &record.name)?;
+        }
+        // The launch's session-only folder trust, as at start; a no-op when already present.
+        if let Some(adapter) = crate::harness::adapter(&record.harness) {
+            let trust =
+                adapter.workspace_trust_arguments(std::path::Path::new(&record.cwd), &arguments);
+            arguments.extend(trust);
         }
         let codex_non_login_shell = record.harness == "codex"
             && self

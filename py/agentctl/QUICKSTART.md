@@ -59,7 +59,7 @@ while keeping their terminals available for direct inspection.
    agentctl start reviewer --cwd . --profile preferred-reviewer
    ```
 
-   Resume a saved local interactive Claude, Codex, or Muse conversation with
+   Resume a saved local interactive Claude, Codex, Muse, or agy conversation with
    that profile's launch settings:
 
    ```sh

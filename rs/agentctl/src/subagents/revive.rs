@@ -396,7 +396,9 @@ fn muse_held_ids(record: &AgentRecord, held: &[PathBuf]) -> Vec<String> {
 }
 
 pub(super) fn capture_held_session(record: &mut AgentRecord) -> Option<String> {
-    if record.native_session.is_some() || !matches!(record.harness.as_str(), "muse" | "codex") {
+    if record.native_session.is_some()
+        || !matches!(record.harness.as_str(), "muse" | "codex" | "agy")
+    {
         return None;
     }
     let adapter = crate::harness::adapter(&record.harness)?;
@@ -2313,10 +2315,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 record.adapter.as_str(),
                 "herdr" | "herdr-pane" | "herdr-relay" | "herdr-foreign" | "tmux" | "tmux-foreign"
             )
-            || !matches!(record.harness.as_str(), "claude" | "codex" | "muse")
+            || !matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy")
         {
             return Err(fail(
-                "revive requires a local interactive Claude, Codex, or Muse agent",
+                "revive requires a local interactive Claude, Codex, Muse, or agy agent",
             ));
         }
         if record.is_foreign() && record.launch_spec.is_none() {
@@ -4347,9 +4349,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "agent '{agent_name}' has no recorded pane to restart in"
             )));
         };
-        if !matches!(record.harness.as_str(), "muse" | "claude" | "codex") {
+        if !matches!(record.harness.as_str(), "muse" | "claude" | "codex" | "agy") {
             return Err(fail(format!(
-                "restart supports Muse, Claude, and Codex, not {:?}",
+                "restart supports Muse, Claude, Codex, and agy, not {:?}",
                 record.harness
             )));
         }
