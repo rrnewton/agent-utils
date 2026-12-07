@@ -11,6 +11,7 @@ import { draftIdentity } from "./draftledger.ts";
 /** The ledger as queries read it. */
 export interface DraftLedgerLike {
   inChannel(channel: string, live: (draft: DraftEntry) => boolean): DraftEntry[];
+  all(live: (draft: DraftEntry) => boolean): DraftEntry[];
 }
 
 /** What draft queries ask of the page. */
@@ -32,6 +33,12 @@ export interface DraftQueries {
   draftHeld(draft: DraftEntry): boolean;
   draftLive(draft: DraftEntry): boolean;
   draftsHere(): DraftEntry[];
+  /**
+   * `#2884 vibe-talk-scheduled-send-and-drafts-list`: every channel's live drafts, newest first —
+   * the ledger's, then any its stores hold that it does not name. A reply draft the ledger does not
+   * name says nothing of its channel, so only one whose message the channel on screen holds is found.
+   */
+  draftsEverywhere(): DraftEntry[];
 }
 
 /** Draft queries over `deps`. */
@@ -84,5 +91,34 @@ function draftsHere(): DraftEntry[] {
   return [...known, ...more];
 }
 
-  return { draftHeld, draftLive, draftsHere };
+function draftsEverywhere(): DraftEntry[] {
+  const known = draftLedger.all(draftLive);
+  const seen = new Set(known.map(draftIdentity));
+  const more: DraftEntry[] = [];
+  const add = (kind: DraftEntry["kind"], key: string, channel: string) => {
+    if (!channel) return;
+    const draft: DraftEntry = { kind, key, channel, at: 0 };
+    if (seen.has(draftIdentity(draft)) || !draftLive(draft)) return;
+    seen.add(draftIdentity(draft));
+    more.push(draft);
+  };
+  for (const key of channelDrafts.keys()) {
+    let parts = null;
+    try {
+      parts = JSON.parse(key);
+    } catch (_error) {
+      parts = null;
+    }
+    if (Array.isArray(parts)) add("composer", key, String(parts[0] ?? ""));
+  }
+  for (const key of quickDrafts.keys()) add("quick", key, key.split("\n")[0] || "");
+  const shown = channelStore.current();
+  if (shown.channel) {
+    const held = new Set(shown.messages.map((message) => String(message.id)));
+    for (const id of replyDrafts.ids()) if (held.has(id)) add("reply", id, shown.channel);
+  }
+  return [...known, ...more];
+}
+
+  return { draftHeld, draftLive, draftsHere, draftsEverywhere };
 }

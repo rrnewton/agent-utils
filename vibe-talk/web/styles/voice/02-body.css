@@ -1080,8 +1080,10 @@
   border-top: 1px solid var(--data-rule);
 }
 
-/* The row is one button, and must not look like one: no border, no fill, the panel's ink, full width. */
-.dismissed-send-open {
+/* The row is one button, and must not look like one: no border, no fill, the panel's ink, full width.
+   The Drafts list's rows are the same button (`#2884`, 09-to-do-view.css adds their lines). */
+.dismissed-send-open,
+.drafts-list-open {
   display: grid;
   gap: 0.1rem;
   box-sizing: border-box;
@@ -1100,11 +1102,14 @@
 }
 
 .dismissed-send-open:hover,
-.dismissed-send-open:focus-visible {
+.dismissed-send-open:focus-visible,
+.drafts-list-open:hover,
+.drafts-list-open:focus-visible {
   background: var(--data-rule);
 }
 
-.dismissed-send-open:focus-visible {
+.dismissed-send-open:focus-visible,
+.drafts-list-open:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: -2px;
 }

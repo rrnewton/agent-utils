@@ -134,6 +134,8 @@ export interface NavLinkSpot {
   readonly mark?: { readonly channel: string; readonly id: string } | null;
   readonly call?: boolean;
   readonly docs?: boolean;
+  /** `#2884 vibe-talk-scheduled-send-and-drafts-list`: taken from the Drafts list, which Back reopens. */
+  readonly drafts?: boolean;
 }
 
 /** A jump taken (structural twin of `core/navigation`'s `LinkJump`). */
@@ -292,6 +294,14 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
    */
   glossaryOpen?(): boolean;
   closeGlossary?(): boolean;
+  /**
+   * `#2884 vibe-talk-scheduled-send-and-drafts-list`: whether the Drafts list is up, its close, and
+   * its reopening after a jump taken from it is undone (Back puts the reader back, then the list).
+   * Its `menu:drafts` level is a menu's. Unwired, there is no list.
+   */
+  draftsListOpen?(): boolean;
+  closeDraftsList?(): boolean;
+  reopenDraftsList?(): void;
   /** Close the open document one step: the previous one, or its list. */
   closeDocument(): void;
   threadListBack(): void;
@@ -511,19 +521,26 @@ export interface PageNavigation {
    * off a link tap's side effects for a jump that is not a link tap (`#2815`'s Draft jump): no read
    * start, no Linked mark or linked status. The address still follows the reader.
    */
-  jumpToMessageLink(ref: MessageLinkRef, from?: Element | null, opts?: { readStart?: boolean; linked?: boolean }): Promise<boolean>;
+  jumpToMessageLink(ref: MessageLinkRef, from?: Element | null, opts?: { readStart?: boolean; linked?: boolean; drafts?: boolean }): Promise<boolean>;
   /**
    * `#2815 vibe-talk-draft-jump-pushes-back`: jump to a message a list on screen already draws,
    * landing it where it is in the column worked on, with its own jump level (`#2273`), and with
    * none of a link tap's side effects (no Linked mark, no linked status, no read start). Resolves
    * whether the jump still stands when it settles.
    */
-  jumpToDrawnMessage(ref: MessageLinkRef): Promise<boolean>;
+  jumpToDrawnMessage(ref: MessageLinkRef, opts?: { drafts?: boolean }): Promise<boolean>;
   /**
    * `#2815`: jump into a thread as a `:thread:` link does (its side thread in two columns, its
    * thread view in one), with none of a link tap's side effects. Resolves whether the jump stands.
+   * `opts.drafts` (`#2884`): taken from the Drafts list, so the jump's Back reopens it.
    */
-  jumpToThread(channel: string, thread: string): Promise<boolean>;
+  jumpToThread(channel: string, thread: string, opts?: { drafts?: boolean }): Promise<boolean>;
+  /**
+   * `#2884 vibe-talk-scheduled-send-and-drafts-list`: jump to another channel as its channel link
+   * does (no message, no thread), with none of a link tap's side effects; false for the channel on
+   * screen (a place jump there is `#2819`'s). Resolves whether the jump stands.
+   */
+  jumpToChannel(channel: string, opts?: { drafts?: boolean }): Promise<boolean>;
   /** `#2080 vibe-talk-summary-link-stays-in-view`: jump without leaving the view on screen
    * where that view can show the message (a summary's citation tap). */
   jumpToMessageInPlace(ref: MessageLinkRef): Promise<void>;
@@ -622,6 +639,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     // `#2233 vibe-talk-glossary-popup`. The full-screen glossary covers everything, so it is the top.
     if (deps.glossaryOpen?.()) open.push("menu:glossary");
+    // `#2884 vibe-talk-scheduled-send-and-drafts-list`. The Drafts list, over all of it.
+    if (deps.draftsListOpen?.()) open.push("menu:drafts");
     return open;
   }
 
@@ -656,6 +675,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     if (name === "menu:dismissed" && !el("dismissed-send-popout").hidden) return deps.closeDismissedPopout();
     if (name === "menu:glossary") return deps.glossaryOpen?.() ? Boolean(deps.closeGlossary?.()) : false;
+    if (name === "menu:drafts") return deps.draftsListOpen?.() ? Boolean(deps.closeDraftsList?.()) : false;
     if (name === "menu:outline") {
       if (deps.closeDocumentOutline) return deps.closeDocumentOutline();
       const toggle = el("doc-outline-open");
@@ -1395,13 +1415,13 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
   }
 
   async function jumpToShortRef(kind: string, ref: MessageLinkRef, from: Element | null = null,
-    opts: { readStart?: boolean; linked?: boolean } = {}): Promise<boolean> {
+    opts: { readStart?: boolean; linked?: boolean; drafts?: boolean } = {}): Promise<boolean> {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
     const here = String(deps.selectedChannelId() || "");
     if (kind === "thread" && ref.thread) {
       const now = ref.channel === here ? channelPlace() : null;
       if (now && now.layout === "two") {
-        const spot = tapSpot(from);
+        const spot = draftSpot(tapSpot(from), opts);
         const under = linkJumps.top();
         if (under && under.landed === null) under.landed = screenLevelsNow();
         const jump: NavLinkJump = { spot, below: backLevels(), landed: null };
@@ -1427,7 +1447,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       }
       // One column, from All, Main or another thread (or another channel): the thread
       // view itself, root highlighted, with the message jump's Back level.
-      const spot = tapSpot(from);
+      const spot = draftSpot(tapSpot(from), opts);
       return deps.inColumn(deps.mainColumn(), async () => {
         const stands = await jumpFromSpot(ref, spot, opts);
         if (stands) await highlightThreadRoot(ref.channel, undefined, false, opts.linked !== false);
@@ -1532,6 +1552,11 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     return from ? documentLinkSpot(from) : linkJumpSpot();
   }
 
+  /** `#2884`: `spot`, marked as taken from the Drafts list where `opts` says so (its Back reopens the list). */
+  function draftSpot(spot: NavLinkSpot, opts: { drafts?: boolean }): NavLinkSpot {
+    return opts.drafts ? { ...spot, drafts: true } : spot;
+  }
+
   /**
    * Where to come back to from a document link tapped at `from`
    * (`#1082 documents-back-chain`): the jump spot, with its anchor the linking
@@ -1632,10 +1657,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * at any point undoes it.
    */
   async function jumpToMessageLink(ref: MessageLinkRef, from: Element | null = null,
-    opts: { readStart?: boolean; linked?: boolean } = {}): Promise<boolean> {
+    opts: { readStart?: boolean; linked?: boolean; drafts?: boolean } = {}): Promise<boolean> {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
     // Where the reader is, in the column the link was tapped in; the jump itself is the left column's.
-    const spot = tapSpot(from);
+    const spot = draftSpot(tapSpot(from), opts);
     return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, opts));
   }
 
@@ -1644,16 +1669,29 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
    * tap (the Draft chip): the spot is the eye's anchor in the column worked on, the landing carries
    * no Linked mark or linked status, and no read starts. The address still follows the reader.
    */
-  async function jumpToDrawnMessage(ref: MessageLinkRef): Promise<boolean> {
+  async function jumpToDrawnMessage(ref: MessageLinkRef, opts: { drafts?: boolean } = {}): Promise<boolean> {
     if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
     if (!ref.message) return false;
-    return jumpToHeldMessage(ref, linkJumpSpot(), false);
+    return jumpToHeldMessage(ref, draftSpot(linkJumpSpot(), opts), false);
   }
 
   /** `#2815`: the `:thread:` jump for the Draft chip's thread composer, with no link side effects. */
-  async function jumpToThread(channel: string, thread: string): Promise<boolean> {
+  async function jumpToThread(channel: string, thread: string, opts: { drafts?: boolean } = {}): Promise<boolean> {
     return jumpToShortRef("thread", { service: "", channel, message: "", thread }, null,
-      { readStart: false, linked: false });
+      { readStart: false, linked: false, drafts: opts.drafts === true });
+  }
+
+  /**
+   * `#2884 vibe-talk-scheduled-send-and-drafts-list`: the channel link's jump (`jumpFromSpot` with
+   * no message and no thread) for a main box's draft in another channel, with no link side effects.
+   * The channel on screen is not a jump: false, and nothing said (`#2819` owns a place jump there).
+   */
+  async function jumpToChannel(channel: string, opts: { drafts?: boolean } = {}): Promise<boolean> {
+    if (deps.screens().screen() !== "main" || deps.screens().view() !== "discord") return false;
+    if (!channel || channel === String(deps.selectedChannelId() || "")) return false;
+    const spot = draftSpot(linkJumpSpot(), opts);
+    return deps.inColumn(deps.mainColumn(), () => jumpFromSpot({ service: "", channel, message: null, thread: null },
+      spot, { readStart: false, linked: false }));
   }
 
   /**
@@ -1867,6 +1905,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     // `#2815`: the floating quick reply belongs to the place being left; its words stay kept as
     // its draft, and the chip offers it again from the restored spot.
     deps.closeQuickReply();
+    // `#2884`: the jump a jump taken during the return would stand over, so a list reopening sees it.
+    const under = linkJumps.top();
     linkJumps.returnStarted();
     void deps.guardQuietly(returnToLinkSpot)(jump.spot).finally(() => {
       linkJumps.returnEnded();
@@ -1874,6 +1914,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       // Focus stranded in a box the return hid settles on the restored list; a shown text field
       // keeps its focus, as `settleFocus` decides everywhere.
       deps.settleFocus();
+      // `#2884 vibe-talk-scheduled-send-and-drafts-list`: a jump taken from the Drafts list comes
+      // back to the list, over the spot just put back, unless another jump was taken meanwhile.
+      if (jump.spot.drafts && linkJumps.top() === under) {
+        deps.reopenDraftsList?.();
+        scheduleBackSync();
+      }
     });
   }
 
@@ -2185,7 +2231,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     noteDeepLinkReaderMove, deepLinkReaderMoved, deepLinkRefOf, deepLinkFromAddress, deepLinkFor,
     syncDeepLinkAddress, linkedRowShown, landOnDeepLink, waitForDeepLink, applyDeepLink, copyDeepLink,
     keepsInApp, messageLinkLabel, wireMessageLinks, onMessageLinkTap, linkJumpSpot, withLinkJumps,
-    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, returnFromLinkJump,
+    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToChannel, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, returnFromLinkJump,
     putBackOnSpot, pressViewSwitch, readEnteredChannel, changeSelectedChannel, showView,
   };
 }

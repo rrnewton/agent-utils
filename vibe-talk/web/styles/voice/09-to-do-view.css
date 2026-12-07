@@ -1250,7 +1250,8 @@ li[data-labels-below] > .meta > .label-chips {
    (popover), so neither it nor the phone keyboard its field opens moves the list:
    placed by labelpicker.ts under the row's ⋯ on a desktop, full width at the top
    of the visible viewport on a phone; its own list scrolls in what is left. */
-#label-picker {
+#label-picker,
+#drafts-list {
   position: fixed;
   inset: auto;
   margin: 0;
@@ -1270,22 +1271,26 @@ li[data-labels-below] > .meta > .label-chips {
   z-index: 40;
 }
 
-#label-picker[hidden] {
+#label-picker[hidden],
+#drafts-list[hidden] {
   display: none;
 }
 
-.label-picker-head {
+.label-picker-head,
+.drafts-list-head {
   display: flex;
   align-items: center;
   gap: 0.5rem;
 }
 
-.label-picker-title {
+.label-picker-title,
+.drafts-list-title {
   margin: 0;
   font-size: 1rem;
 }
 
-.label-picker-close {
+.label-picker-close,
+.drafts-list-close {
   margin-left: auto;
   min-width: var(--toggle-hit);
   min-height: var(--toggle-hit);
@@ -1351,7 +1356,8 @@ li[data-labels-below] > .meta > .label-chips {
   cursor: not-allowed;
 }
 
-.label-picker-list {
+.label-picker-list,
+.drafts-list-rows {
   list-style: none;
   margin: 0;
   padding: 0;
@@ -1404,6 +1410,50 @@ li[data-labels-below] > .meta > .label-chips {
   margin-left: auto;
   color: var(--muted);
   font-size: 0.85rem;
+}
+
+/* `#2884 vibe-talk-scheduled-send-and-drafts-list`: the Drafts list's rows, built as Settings'
+   Recently dismissed rows are (02-body.css, `.dismissed-send-open`): one button per row, the panel's
+   ink, full width; a place line with the age at its end, then ONE line of the words, cut here. */
+#drafts-list {
+  width: min(25rem, calc(100vw - 1rem));
+}
+
+.drafts-list-row + .drafts-list-row {
+  border-top: 1px solid var(--edge);
+}
+
+.drafts-list-open {
+  min-height: 48px;
+}
+
+.drafts-list-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  min-width: 0;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.drafts-list-place {
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.drafts-list-age {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.drafts-list-words {
+  display: block;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
 /* `#251 author-filter`. Whose messages, left of Links: its square abuts Links' as Pinned's does, on

@@ -19,6 +19,8 @@ export interface LinkSpot {
   /** Taken from the call's view, which a return goes back to. */
   readonly call?: boolean;
   readonly docs?: boolean;
+  /** `#2884 vibe-talk-scheduled-send-and-drafts-list`: taken from the Drafts list, which a return reopens. */
+  readonly drafts?: boolean;
 }
 
 /** A jump taken: where it was taken from, the levels open under it, and the levels open when it landed (null while under way). */

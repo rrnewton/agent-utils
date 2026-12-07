@@ -1402,8 +1402,10 @@ def drafts_walk(walk: Walk) -> None:
     """`#819 voice-page-quoted-reply-and-draft-chip`. A draft in each place a reply is written: the box at the
     channel's foot, a reply under its message, a quick reply closed by Esc. The Draft chip counts the ones whose
     box is off screen (`#846 draft-chip-honest`: never the box at the foot while it is drawn); after a reload it
-    still does; and each tap opens the next, newest first, focused, with its words: the reply, the quick reply,
-    the box (off screen while the reply stands in its place), and round to the reply again."""
+    still does; and each draft opens focused, with its words: the reply, the quick reply, the box (off screen
+    while the reply stands in its place), and the reply again. With more than one draft offered the chip opens
+    the Drafts list (`#2884 vibe-talk-scheduled-send-and-drafts-list`) and the draft is its row; with one, the
+    chip opens it at once."""
     page = walk.page
 
     def state() -> Json:
@@ -1468,11 +1470,23 @@ def drafts_walk(walk: Walk) -> None:
     walk.wait_for("() => document.getElementById('draft-chip-label').textContent === 'Drafts (2)'"
                   " && !document.getElementById('draft-chip').hidden",
                   f"drafts: after a reload the chip says {state()['chip']!r}")
-    # Each tap: the next draft, newest first, opened and focused with its words.
+    # Each draft in turn, opened and focused with its words: through the list where it opens.
     expected = (("reply-text", "reply draft"), ("quick-reply-text", "quick draft"),
                 ("channel-compose-text", "composer draft"), ("reply-text", "reply draft"))
+    listed = 0
     for turn, (box, words) in enumerate(expected):
         walk.press("#draft-chip")
+        walk.wait_for("() => !document.getElementById('drafts-list').hidden"
+                      " || (document.activeElement && document.activeElement.id.endsWith('-text'))",
+                      f"drafts, tap {turn + 1}: the chip opened neither the list nor a draft: {state()}")
+        if page.evaluate("() => !document.getElementById('drafts-list').hidden"):
+            listed += 1
+            if listed == 1:
+                walk.shot("drafts-list")
+            # A box may hold more than the typed words (a quote above them): the row whose words hold them.
+            walk.press(f"#drafts-list-rows .drafts-list-open:has(.drafts-list-words:has-text({json.dumps(words)}))")
+            walk.wait_for("() => document.getElementById('drafts-list').hidden",
+                          f"drafts, tap {turn + 1}: the row left the list up")
         walk.wait_for(f"() => document.activeElement && document.activeElement.id === '{box}'",
                       f"drafts, tap {turn + 1}: #{box} did not take the focus: {state()}")
         walk.wait_for(f"() => document.getElementById('{box}').value.endsWith({json.dumps(words)})",
@@ -1488,6 +1502,7 @@ def drafts_walk(walk: Walk) -> None:
             walk.check(now["reply"] is True, f"drafts, tap {turn + 1}: the reply is not open: {now}")
         else:
             page.evaluate("() => document.activeElement && document.activeElement.blur()")
+    walk.check(listed >= 1, "drafts: two drafts offered never opened the Drafts list")
     # The reply open, the quick reply's draft and the box's, which the reply stands in place of, are off screen.
     walk.check(state()["chip"] == "Drafts (2)", f"drafts: after the round the chip says {state()['chip']!r}")
     # Scrolled off screen, the open reply's draft is offered too; scrolled back, it is not.
@@ -1514,9 +1529,9 @@ def drafts_walk(walk: Walk) -> None:
     walk.wait_for("() => document.getElementById('draft-chip-label').textContent === 'Drafts (2)'",
                   f"drafts: the reply scrolled back on screen is still offered: {state()}")
     walk.notes.append("a draft in the box (not counted while the box is drawn), a quick reply and a reply raised the "
-                      "Draft chip, which still counted the two off screen after a reload and opened each draft in "
-                      "turn, newest first, focused with its words (the quick reply left open put away by the next "
-                      "tap, kept; the box's while the reply stood in its place), then the newest again")
+                      "Draft chip, which still counted the two off screen after a reload; with two offered it opened "
+                      "the Drafts list (#2884), each draft opened from its row focused with its words (the quick "
+                      "reply left open put away by the next tap, kept; the box's while the reply stood in its place)")
 
 
 def triple_click_case(walk: Walk, list_box: dict[str, float]) -> None:

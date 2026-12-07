@@ -4675,6 +4675,21 @@ writable = true</pre>
     </div>
 
     <!--
+      `#2884 vibe-talk-scheduled-send-and-drafts-list`: the Drafts list. With more than one draft off
+      screen, the Draft chip opens it: each row the draft's place, the start of its words and its age,
+      newest first; a row opens its draft in place and Back brings the list back. In the top layer
+      while open (popover), fixed like the label picker, so it never moves the list under it.
+      Drawn by web/src/view/channel/draftslist.ts.
+    -->
+    <div id="drafts-list" class="drafts-list" role="dialog" aria-labelledby="drafts-list-title" popover="manual" hidden>
+      <div class="drafts-list-head">
+        <h2 id="drafts-list-title" class="drafts-list-title">Drafts</h2>
+        <button id="drafts-list-close" class="drafts-list-close" type="button" aria-label="Close drafts" title="Close">×</button>
+      </div>
+      <ul id="drafts-list-rows" class="drafts-list-rows" aria-label="Unsent drafts, newest first"></ul>
+    </div>
+
+    <!--
       The dock: the third grid ROW, not a pinned or absolutely positioned overlay, which is why it
       cannot drift, overlap the transcript, or be scrolled off the bottom of the page.
 

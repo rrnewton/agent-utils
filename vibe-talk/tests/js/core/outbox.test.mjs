@@ -601,6 +601,50 @@ test("`#892 voice-page-optimistic-done`: a write the server never answered goes 
     { wait: async () => {}, waiting: () => {} }), /refused/, "the server's refusal was not thrown");
 });
 
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list`: the ledger lists every channel's live drafts newest first, and the queries add the stores' unnamed drafts with their channel", () => {
+  const { createDraftLedger, createDraftQueries } = OUTBOX;
+  const saved = new Map();
+  const storage = { getItem: (key) => (saved.has(key) ? saved.get(key) : null), setItem: (key, value) => saved.set(key, String(value)), removeItem: (key) => saved.delete(key) };
+  let clock = 1000;
+  const ledger = createDraftLedger({ storage, makeRoom() {}, now: () => clock });
+  ledger.touch("composer", '["c1",null]', "c1");
+  clock = 2000;
+  ledger.touch("reply", "m9", "c2");
+  clock = 3000;
+  ledger.touch("quick", "c1\nm2\nwords", "c1");
+  const live = new Set(['["c1",null]', "m9", "c1\nm2\nwords"]);
+  assert.deepStrictEqual(ledger.all((entry) => live.has(entry.key)).map((entry) => [entry.kind, entry.channel]),
+    [["quick", "c1"], ["reply", "c2"], ["composer", "c1"]], "the ledger does not list every channel, newest first");
+  live.delete("m9");
+  assert.deepStrictEqual(ledger.all((entry) => live.has(entry.key)).map((entry) => entry.key), ["c1\nm2\nwords", '["c1",null]'],
+    "a draft its store no longer holds is listed");
+
+  // The stores hold drafts the ledger does not name: a box in channel c3, a quick reply in c4, and a
+  // reply to a message the channel on screen (c1) holds; a reply to a message it does not hold is left out.
+  const composer = new Map([['["c1",null]', "here"], ['["c3","t7"]', "in a thread there"]]);
+  const quick = new Map([["c1\nm2\nwords", "quoted"], ["c4\nm5\nquote", "quoted there"]]);
+  const reply = new Map([["m9", "answer"], ["m11", "answer held here"], ["m12", "answer nowhere"]]);
+  const queries = createDraftQueries({
+    ledger,
+    composerDraft: (key) => composer.get(key), composerDraftKeys: () => composer.keys(),
+    replyDraft: (key) => reply.get(key), replyDraftIds: () => reply.keys(),
+    quickDraft: (key) => quick.get(key), quickDraftKeys: () => quick.keys(),
+    quickDraftMessage: (key) => key.split("\n")[1],
+    storeNow: () => ({ channel: "c1", removed: new Set(), messages: [{ id: "m11" }] }),
+    selectedChannelId: () => "c1",
+  });
+  assert.deepStrictEqual(queries.draftsEverywhere().map((draft) => [draft.kind, draft.key, draft.channel]), [
+    ["quick", "c1\nm2\nwords", "c1"],
+    ["reply", "m9", "c2"],
+    ["composer", '["c1",null]', "c1"],
+    ["composer", '["c3","t7"]', "c3"],
+    ["quick", "c4\nm5\nquote", "c4"],
+    ["reply", "m11", "c1"],
+  ], "every channel's drafts, the ledger's first, then the stores' with their channel");
+  assert.deepStrictEqual(queries.draftsHere().map((draft) => draft.key), ["c1\nm2\nwords", '["c1",null]', "m11"],
+    "the channel on screen's drafts changed");
+});
+
 test("`#624 voice-page-modularity`: loading restores a saved send as decoded and never replays it, from the module alone", () => {
   const { createOutboxLoads, createDraftQueries, createOutboxStore } = OUTBOX;
   const saved = new Map([["vibe-talk.outgoing-messages", JSON.stringify([{
@@ -632,7 +676,7 @@ test("`#624 voice-page-modularity`: loading restores a saved send as decoded and
   // loading itself stores the decoded entry as-is and only touches state/phase/detail.
   assert.equal(scheduled, 0, "loading must never replay a POST");
   const queries = createDraftQueries({
-    ledger: { inChannel: () => [] },
+    ledger: { inChannel: () => [], all: () => [] },
     composerDraft: () => "words", composerDraftKeys: () => [],
     replyDraft: () => undefined, replyDraftIds: () => [],
     quickDraft: () => undefined, quickDraftKeys: () => [],
