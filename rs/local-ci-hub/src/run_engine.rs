@@ -2441,14 +2441,12 @@ pub fn sweep(
         dry_run,
         ..SweepReport::default()
     };
-    if !project.state_dir.exists() {
-        return Ok(report);
-    }
-    let layout = Layout::validated(&project.state_dir, !dry_run)?;
     // Deletions defer while a measurement hold or host quiet
     // is active on the generic defer surface: nothing is
-    // deleted, terminalized, or written, and the deferral
-    // and its sources are reported. Fail-closed throughout.
+    // deleted, terminalized, or written (the check runs
+    // before layout validation creates any directory), and
+    // the deferral and its sources are reported. Fail-closed
+    // throughout.
     let sweep_limits = crate::host_limits::load_effective(crate::host_limits::Reader::Sweep, None);
     report.host_limits_path = sweep_limits.path.display().to_string();
     let now_epoch = SystemTime::now()
@@ -2461,6 +2459,10 @@ pub fn sweep(
         report.defer_sources = defer_sources;
         return Ok(report);
     }
+    if !project.state_dir.exists() {
+        return Ok(report);
+    }
+    let layout = Layout::validated(&project.state_dir, !dry_run)?;
     let lock_admission = |layout: &Layout| -> Result<Option<File>, String> {
         if dry_run && !layout.admission_lock.exists() {
             return Ok(None);
@@ -4890,7 +4892,13 @@ pub fn doctor(project: &ProjectConfig) -> (serde_json::Value, bool) {
             project_runs.display()
         ));
     }
-    let ok = git_ok && eff.errors.is_empty() && sanity.is_empty() && other_handles == 0;
+    let ok = git_ok
+        && eff.errors.is_empty()
+        && host_section["sanity_errors"]
+            .as_array()
+            .map(|a| a.is_empty())
+            .unwrap_or(false)
+        && other_handles == 0;
     let report = serde_json::json!({
         "schema": "local-ci-hub/doctor/v1",
         "ok": ok,
