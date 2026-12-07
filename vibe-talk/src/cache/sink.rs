@@ -3076,17 +3076,13 @@ impl Sink {
         limit: usize,
         before: Option<(i64, String)>,
     ) -> Option<super::PinnedThreads> {
-        let (key, account, shape) = {
+        let (key, shape) = {
             let routes = self.state.routes();
             let route = routes
                 .fills
                 .get(channel)
                 .filter(|route| self.verification(&route.key) == Verification::Verified)?;
-            (
-                route.key.clone(),
-                route.provider_account.clone(),
-                route.shape,
-            )
+            (route.key.clone(), route.shape)
         };
         if shape == Shape::SlackThread {
             return Some(super::PinnedThreads {
@@ -3112,7 +3108,10 @@ impl Sink {
         .flatten()?;
         let routes = self.state.routes();
         let route = routes.fills.get(channel)?;
-        (route.key == key && route.provider_account == account).then_some(page)
+        (route.key == key
+            && route.shape == shape
+            && self.verification(&route.key) == Verification::Verified)
+            .then_some(page)
     }
 
     /// The cache and its key for `channel`, while the channel has a verified route and a cache

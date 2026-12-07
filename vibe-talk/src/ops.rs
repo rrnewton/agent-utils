@@ -9677,7 +9677,9 @@ pub struct PinnedThreadsPage {
     /// The page's summaries, oldest activity first, ready for the serve-time
     /// pipeline the timeline route applies (classes, hues, rendering, names,
     /// facts).
-    pub page: TimelinePage,
+    pub page: crate::threads::TimelinePage,
+    /// The thread-pin revision the records were read at.
+    pub revision: i64,
     /// How many effectively pinned threads the answer's set holds.
     pub total: u64,
     /// Present when the list may be incomplete: one short sentence for the reader.
@@ -9782,7 +9784,7 @@ pub async fn pinned_threads(
             )
         }
     };
-    let mut threads: Vec<ThreadSummary> = rows
+    let mut threads: Vec<crate::threads::ThreadSummary> = rows
         .into_iter()
         .map(|row| {
             let (title, reply_count, reply_count_exact, root) = match (row.root, &row.record) {
@@ -9813,7 +9815,7 @@ pub async fn pinned_threads(
                 ),
                 (None, None) => ("Thread".to_owned(), None, false, None),
             };
-            ThreadSummary {
+            crate::threads::ThreadSummary {
                 class: None,
                 id: row.thread_id,
                 title,
@@ -9843,13 +9845,14 @@ pub async fn pinned_threads(
     Ok((
         channel,
         PinnedThreadsPage {
-            page: TimelinePage {
+            page: crate::threads::TimelinePage {
                 threads,
                 has_threads: total > 0,
                 has_more,
                 next_before,
-                ..TimelinePage::default()
+                ..crate::threads::TimelinePage::default()
             },
+            revision: pins.revision,
             total,
             notice,
         },
