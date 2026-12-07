@@ -41,7 +41,8 @@ export interface TooltipCandidate extends TooltipNode {
   readonly value?: string;
   readonly selectedOptions?: readonly { readonly textContent?: string | null }[];
   readonly options?: readonly { readonly value?: string; readonly textContent?: string | null }[];
-  readonly children?: readonly TooltipNode[];
+  /** Its children, each with the text an option names its choice by. */
+  readonly children?: readonly (TooltipNode & { readonly textContent?: string | null })[];
   getAttribute(name: string): string | null;
   setAttribute(name: string, value: string): void;
   removeAttribute(name: string): void;

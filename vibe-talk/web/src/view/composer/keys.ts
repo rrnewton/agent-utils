@@ -37,7 +37,7 @@ const PASTE_ENTER_MS = 250;
  * while Enter to send is on. Nothing in this page took the Shift away (`paste-never-sends` leaves a
  * typed Enter as it was), and there was never a Shift to take. So the new line is a key of the page's.
  */
-const NEWLINE_KEYS = [["channel-newline", "channel-compose-text"], ["side-newline", "side-compose-text"],
+const NEWLINE_KEYS: readonly (readonly [string, string])[] = [["channel-newline", "channel-compose-text"], ["side-newline", "side-compose-text"],
   ["reply-newline", "reply-text"]];
 
 /**
@@ -46,7 +46,7 @@ const NEWLINE_KEYS = [["channel-newline", "channel-compose-text"], ["side-newlin
  * `enterSends` reading `onKey` decides a send by. The call's Send posts `compose-text`; Discuss's
  * follow-up Send its follow-up box.
  */
-export const SEND_KEYS = [["send-text", "compose-text"], ["channel-send", "channel-compose-text"],
+export const SEND_KEYS: readonly (readonly [string, string])[] = [["send-text", "compose-text"], ["channel-send", "channel-compose-text"],
   ["reply-send", "reply-text"], ["side-send", "side-compose-text"],
   ["quick-reply-send", "quick-reply-text"], ["discuss-send", "discuss-followup"]];
 
