@@ -27,6 +27,9 @@ export interface SettingsSwitchesDependencies {
   /** `#481 slack-app-deep-link`. Where this device opens Slack links, and a new choice. */
   storedSlackOpen(): string;
   slackOpenChanged(): unknown;
+  /** `#2862 vibe-talk-windowed-lists-setting`. This device's Message loading choice, and a new one. */
+  storedMessageLoading(): string;
+  messageLoadingChanged(): unknown;
   /** `#44 live-push`, `#126 read-new-selector`. The bar's button steps to the next mode; the select names one. */
   cycleReadNew(): unknown;
   chooseReadNew(mode: string): unknown;
@@ -73,6 +76,9 @@ export function mountSettingsSwitches(deps: SettingsSwitchesDependencies): Setti
   // `#481 slack-app-deep-link`. Where this device opens Slack links, as the bar's placement is.
   (el("slack-open-in") as HTMLSelectElement).value = deps.storedSlackOpen();
   listen<Event>(el("slack-open-in"), "change", () => deps.slackOpenChanged());
+  // `#2862 vibe-talk-windowed-lists-setting`. How eagerly this device loads messages, as the bar's placement is.
+  (el("message-loading") as HTMLSelectElement).value = deps.storedMessageLoading();
+  listen<Event>(el("message-loading"), "change", () => deps.messageLoadingChanged());
   // `#44 live-push`, extended by `#126 read-new-selector`. TWO controls over one value: the button on the bar, where
   // the reader is when a message arrives, and the select in Settings, where there is room to say what the three modes
   // mean. Both go through `chooseReadNew`, which writes the key and redraws the other one. The bar button CYCLES rather

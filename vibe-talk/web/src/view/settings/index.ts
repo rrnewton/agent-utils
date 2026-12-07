@@ -33,6 +33,8 @@ export { restoreStoredSettings } from "./restore.ts";
 export type { StoredSettingsDependencies } from "./restore.ts";
 export { mountBarPlacement } from "./placement.ts";
 export type { BarPlacement, BarPlacementDependencies } from "./placement.ts";
+export { mountMessageLoading } from "./loading.ts";
+export type { MessageLoadingControl, MessageLoadingDependencies } from "./loading.ts";
 export { mountChannelSettings } from "./channels.ts";
 export type { ChannelSettings, ChannelSettingsDependencies } from "./channels.ts";
 export { mountAgentSettings } from "./agent.ts";

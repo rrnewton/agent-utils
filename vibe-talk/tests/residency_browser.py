@@ -22,7 +22,10 @@ and with the resident rows at 20000 (the negative control) nothing is given up. 
 liaison's condition on the evidence): a reply box opened, with a typed draft, on the row 120 above the
 newest (in the far-back island, outside the newest window), and a read aloud started on that row; the
 reader goes to the newest and two messages arrive: rows are given up and the row stays, with its reply
-box and draft, or still being read. Counts and geometry only; every wait is a condition, no wall-clock
+box and draft, or still being read. `#2862 vibe-talk-windowed-lists-setting`: two more legs keep no
+resident-rows override and choose Settings' Message loading instead: "lazy", whose newest window (100 rows)
+is the cap the same walk holds the page to, and "eager" (300 rows on a phone; on a desk its 500 is more
+than the walk holds, so nothing goes). Counts and geometry only; every wait is a condition, no wall-clock
 budget.
 Pass --screenshots DIR to keep PNGs; --web-root DIR for another page copy.
 """
@@ -58,6 +61,12 @@ PAGE = 50
 TOTAL = 400
 WALKED = 300
 RESIDENT = 100
+# `#2862 vibe-talk-windowed-lists-setting`: Message loading's Lazy and Eager newest windows
+# (web/src/core/settings/loading.ts). Lazy is 100 on both: at 75 on a phone this walk stalled, the
+# islands taking a step back, breaking off and filling the middle again in a cycle.
+LAZY_PHONE = 100
+LAZY_DESK = 100
+EAGER_PHONE = 300
 Json = dict[str, object]
 PHONE_AGENT = ("Mozilla/5.0 (Linux; Android 15; Pixel 7) AppleWebKit/537.36 "
                "(KHTML, like Gecko) Chrome/151.0.0.0 Mobile Safari/537.36")
@@ -464,7 +473,14 @@ def main() -> int:
     report: list[str] = []
     with sync_playwright() as playwright:
         for size, width, height, phone in (("412x915", 412, 915, True), ("1280x800", 1280, 800, False)):
-            for resident, case in ((RESIDENT, ""), (20000, ""), (RESIDENT, "reply"), (RESIDENT, "read")):
+            # `#2862 vibe-talk-windowed-lists-setting`: the "lazy" and "eager" legs keep no resident-rows
+            # override and choose Message loading instead, whose newest window is what the walk then holds
+            # the page to: the choice reaches residency through the page's wiring. Eager on a desk keeps
+            # 500, more than this walk holds, so nothing goes there, as at 20000; Eager also reads ahead
+            # of the reader on the way back, which the walk's steps take in their stride.
+            for resident, case in ((RESIDENT, ""), (20000, ""), (RESIDENT, "reply"), (RESIDENT, "read"),
+                                   (LAZY_PHONE if phone else LAZY_DESK, "lazy"),
+                                   (EAGER_PHONE if phone else 20000, "eager")):
                 api = FakeApi()
                 server, thread_, url = serve(api, web_root)
                 try:
@@ -479,14 +495,17 @@ def main() -> int:
                         page = context.pages[0]
                         errors: list[str] = []
                         page.on("pageerror", lambda error: errors.append(str(error)))
+                        keep = (f"localStorage.setItem('vibe-talk.voice.message-loading', '{case}'); "
+                                if case in ("lazy", "eager")
+                                else f"localStorage.setItem('vibe-talk.voice.resident-rows', '{resident}'); ")
                         page.add_init_script(
                             "try { localStorage.setItem('vibe-talk.welcome.dismissed', '1'); "
-                            f"localStorage.setItem('vibe-talk.voice.resident-rows', '{resident}'); }} catch (e) {{}}")
+                            f"{keep}}} catch (e) {{}}")
                         if case == "read":
                             page.add_init_script(DEVICE_VOICE)
                         page.goto(url, wait_until="load")
                         label = f"{size}-{args.color_scheme}-resident{resident}" + (f"-{case}" if case else "")
-                        if case:
+                        if case in ("reply", "read"):
                             report.append(pinned_walk(page, api, label, case, phone, args.screenshots))
                         else:
                             report.append(walk(page, api, label, resident, args.screenshots))

@@ -361,6 +361,7 @@ export interface ElementById {
   "help-link-mark-read": HTMLButtonElement;
   "help-link-message-cache": HTMLButtonElement;
   "help-link-message-links": HTMLButtonElement;
+  "help-link-message-loading": HTMLButtonElement;
   "help-link-microphone": HTMLButtonElement;
   "help-link-reading-width": HTMLButtonElement;
   "help-link-resuming": HTMLButtonElement;
@@ -375,6 +376,7 @@ export interface ElementById {
   "help-mark-read": HTMLDetailsElement;
   "help-message-cache": HTMLDetailsElement;
   "help-message-links": HTMLDetailsElement;
+  "help-message-loading": HTMLDetailsElement;
   "help-microphone": HTMLDetailsElement;
   "help-reading-width": HTMLDetailsElement;
   "help-resuming": HTMLDetailsElement;
@@ -475,6 +477,8 @@ export interface ElementById {
   "message-cache-help-days": HTMLSpanElement;
   "message-cache-help-megabytes": HTMLSpanElement;
   "message-cache-state": HTMLParagraphElement;
+  "message-loading": HTMLSelectElement;
+  "message-loading-state": HTMLParagraphElement;
   "mic-auto-gain": HTMLInputElement;
   "mic-echo-cancellation": HTMLInputElement;
   "mic-noise-suppression": HTMLInputElement;
