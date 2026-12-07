@@ -1256,6 +1256,9 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
     _write_slot_box_profiles(slot, {"by_default": True})
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, slot)))
     monkeypatch.setattr(fake, "enter_slot_sandbox", lambda pane_id, line, *, timeout=30.0: 4242, raising=False)
+    # Codex boxes behind the root relay, which resolves the harness
+    # executable through the client before asking for the relay line.
+    monkeypatch.setattr(fake, "_harness_executable", lambda harness: f"/bin/{harness}", raising=False)
     assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot), "--effort", "low", "--harness-arg=--yolo"]) == 0
     record = sessions.get("boxed")
     assert record.slot == "s3" and record.boxed_source == "team-default"
