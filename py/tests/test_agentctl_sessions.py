@@ -1237,6 +1237,7 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     slot = tmp_path / "worktrees" / "slots" / "s3"
     slot.mkdir(parents=True)
+    (tmp_path / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
     _write_slot_box_profiles(tmp_path, {"by_default": True})
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, slot)))
     monkeypatch.setattr(fake, "enter_slot_sandbox", lambda pane_id, line, *, timeout=30.0: 4242, raising=False)
@@ -1687,13 +1688,17 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
     slot_path.mkdir(parents=True)
     entered: list[tuple[str, str]] = []
 
+    # #2889: Claude Code and Codex have no userns boxed form; their
+    # limits-only cgroup form is the explicit isolation this test boxes with.
+    isolation_expected = "userns" if harness == "muse" else "cgroup"
+
     def slot_shell(
         slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
         registry: object = None, view: object = None,
     ) -> tuple[str, str, str]:
-        assert slot == "worker-slot" and isolation == "userns"
+        assert slot == "worker-slot" and isolation == isolation_expected
         assert project == str(tmp_path) and explicit_project
-        return "exec boxed-shell", str(slot_path), "userns"
+        return "exec boxed-shell", str(slot_path), isolation_expected
 
     def enter(pane_id: str, command_line: str, *, timeout: float) -> int:
         assert fake.launched == [] and timeout > 0
@@ -1705,7 +1710,7 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
     assert cli.main([
         "start", "worker", "--cwd", str(tmp_path), "--registry", str(sessions.registry),
         "--profile", "owner-policy", "--resume", "selected-conversation",
-        "--slot", "worker-slot", "--slot-isolation", "userns", "--slot-project", str(tmp_path),
+        "--slot", "worker-slot", "--slot-isolation", isolation_expected, "--slot-project", str(tmp_path),
     ]) == 0
     captured = capsys.readouterr()
     result = json.loads(captured.out)
@@ -1715,7 +1720,7 @@ def test_profile_resume_cli_preserves_policy_and_boxes_the_selected_native_launc
     assert record.profile == "owner-policy" and record.model == "chosen-model"
     assert record.reasoning_effort == "high" and record.cwd == str(slot_path)
     assert record.slot == "worker-slot" and record.slot_project == str(tmp_path)
-    assert record.slot_isolation == "userns" and entered == [("w1:p1", "exec boxed-shell")]
+    assert record.slot_isolation == isolation_expected and entered == [("w1:p1", "exec boxed-shell")]
     assert fake.infos["w1:p1"].cwd == str(slot_path)
     assert fake.environments == [("TAB_SETTING=owner value",)]
     assert record.environment_names == ["TAB_SETTING"] and "owner value" not in captured.out
