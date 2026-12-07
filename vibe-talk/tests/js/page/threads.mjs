@@ -2139,6 +2139,9 @@ test("`#2920 vibe-talk-thread-selected-mark`: the markup and the stylesheet — 
   // Liaison 2219: while it is up the list ends the row's measured room, and the ×'s overhang, above the screen's foot.
   assert.equal(declaredIn(cssBlock(':root:not([data-keyboard="open"]) #screen-main[data-thread-mark] > #scroll-area'), "margin-bottom"),
     "calc(var(--scroll-tools-clearance, 0px) + 0.75rem)", "the list keeps no lane for the mark");
+  // ...and at the list's end the room above the channel's box grows by the ×'s overhang too.
+  assert.equal(declaredIn(cssBlock(':root:not([data-keyboard="open"]) #screen-main[data-thread-mark] #channel-composer'), "margin-top"),
+    "calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px) + 0.75rem)", "the box's room leaves the ×'s hit area over the newest row");
   for (const block of CSS_CODE.match(/[^{}]*thread-focus-mark[^{}]*\{[^{}]*\}/g) || []) {
     assert.doesNotMatch(block, /transition|animation/, `the mark moves: ${block.trim()}`);
   }

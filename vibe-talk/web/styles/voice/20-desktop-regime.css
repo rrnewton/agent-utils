@@ -2551,6 +2551,13 @@ li.discord-message[data-root-continuation] .thread-replies {
   margin-bottom: calc(var(--scroll-tools-clearance, 0px) + 0.75rem);
 }
 
+/* ...and at the list's end, where the chips stand on the channel's box, the room the box keeps above itself for
+   them (the row's measured room, 02-body.css) grows by the same three-quarter rem, so the ×'s hit area clears the
+   newest row there too. */
+:root:not([data-keyboard="open"]) #screen-main[data-thread-mark] #channel-composer {
+  margin-top: calc(var(--scroll-tools-clearance, 0px) + var(--read-steer-clearance, 0px) + 0.75rem);
+}
+
 #scroll-tools > .thread-focus-mark {
   min-width: 0;
   max-width: 100%;
