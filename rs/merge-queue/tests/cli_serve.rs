@@ -726,6 +726,7 @@ fn sigterm_mid_validation_cancels_it_and_ejects_nothing() {
 }
 
 #[test]
+#[ignore = "agent-utils-2918: signals a bare pid"]
 fn a_control_group_stop_ejects_nothing() {
     // A service manager that signals every process in the unit (systemd's default
     // KillMode=control-group): the validation dies of the signal at the same moment the daemon
@@ -748,6 +749,7 @@ fn a_control_group_stop_ejects_nothing() {
 }
 
 #[test]
+#[ignore = "agent-utils-2918: signals a bare pid"]
 fn a_validation_killed_from_outside_stops_the_run_without_a_verdict() {
     // The validation alone is killed (an operator, the OOM killer): the daemon keeps running,
     // the run stops with no verdict and says why, and the change stays queued for a retry.

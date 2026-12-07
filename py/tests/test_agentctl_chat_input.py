@@ -804,6 +804,7 @@ print('pre-spawn-refusal-ok')
     assert not marker.exists()
 
 
+@pytest.mark.skip(reason="agent-utils-2918: signals a bare pid (temporary until reworked)")
 def test_stopped_supervisor_and_anchor_are_woken_for_exact_cleanup() -> None:
     stream = _stream(
         "child=os.fork()\n"

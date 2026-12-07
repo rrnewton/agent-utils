@@ -805,6 +805,7 @@ fn detached_run_survives_caller_group_kill() {
 }
 
 #[test]
+#[ignore = "agent-utils-2918: signals a bare pid"]
 fn detached_supervisor_death_leaves_sweepable_run() {
     // Supervisor SIGKILLed mid-run: the validator (its own
     // group, life lock inherited) outlives it, finishes, and
@@ -1128,6 +1129,7 @@ fn stop_sync_run_from_second_process() {
 }
 
 #[test]
+#[ignore = "agent-utils-2918: signals a bare pid"]
 fn stop_already_terminal_unknown_and_orphaned() {
     // Already-terminal is a no-op report (exit 0); an unknown
     // id is usage (2); an orphaned run refuses sweep-owns (75)
@@ -1333,6 +1335,7 @@ fn stop_unproven_identity_refuses_and_signals_nothing() {
 }
 
 #[test]
+#[ignore = "agent-utils-2918: signals a bare pid"]
 fn stop_escalates_past_a_wedged_supervisor() {
     // Escalation: the supervisor is SIGSTOPped, so it
     // genuinely cannot notice the stop journal at any load.

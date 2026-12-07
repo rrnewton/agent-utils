@@ -1006,6 +1006,7 @@ def test_command_timeout_terminates_descendants_holding_output_pipes(tmp_path: P
     _assert_command_child_gone(child_pid, "timed-out")
 
 
+@pytest.mark.skip(reason="agent-utils-2918: signals a bare pid (temporary until reworked)")
 @pytest.mark.parametrize("cleanup", ["cooperative", "emergency", "census-error"])
 def test_command_timeout_contains_group_when_supervisor_is_stopped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup: str,
@@ -1287,6 +1288,7 @@ def test_active_command_anchor_fault_always_kills_its_group(
                 pass
 
 
+@pytest.mark.skip(reason="agent-utils-2918: signals a bare pid (temporary until reworked)")
 def test_command_supervisor_crash_after_adapter_start_uses_frozen_census(tmp_path: Path) -> None:
     """A separate reaper models init; the bridge must prove its orphan group vanished."""
     pids = tmp_path / "crashed-supervisor-pids"

@@ -141,6 +141,7 @@ def _kill_launcher_mid_mutation(
         subprocess.run(["kill", "-9", str(child_pid)], check=False)
 
 
+@pytest.mark.skip(reason="agent-utils-2918: signals a bare pid (temporary until reworked)")
 def test_validate_rows_die_with_launcher_then_recover_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -177,6 +178,7 @@ def test_validate_rows_die_with_launcher_then_recover_completes(
     assert wrkslots._load_active(config).slots == ()
 
 
+@pytest.mark.skip(reason="agent-utils-2918: signals a bare pid (temporary until reworked)")
 def test_agent_row_dies_with_launcher_then_recover_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -202,6 +204,7 @@ def test_agent_row_dies_with_launcher_then_recover_completes(
     assert wrkslots._load_active(config).slots == ()
 
 
+@pytest.mark.skip(reason="agent-utils-2918: signals a bare pid (temporary until reworked)")
 def test_agent_rows_die_with_launcher_then_recover_completes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

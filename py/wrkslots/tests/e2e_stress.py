@@ -946,7 +946,23 @@ def main(argv: Sequence[str] | None = None) -> int:
         ),
     )
     failures: list[str] = []
+    # Scenarios whose act is killing an engine pid read from a
+    # record with no identity proof: skipped until reworked
+    # to proven-spawn signaling (#2918).
+    skipped_scenarios = {
+        "dirty-death",
+        "unpublished-death",
+        "crashed-descendant",
+        "concurrent-stress",
+    }
     for name, scenario in scenarios:
+        if name in skipped_scenarios:
+            trace.add(
+                "scenario-skip",
+                name=name,
+                reason="agent-utils-2918: signals a bare pid (temporary until reworked)",
+            )
+            continue
         trace.add("scenario-start", name=name)
         try:
             scenario()
