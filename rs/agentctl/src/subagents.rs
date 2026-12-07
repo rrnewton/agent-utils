@@ -4232,7 +4232,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             if observed == status {
                 return Ok(());
             }
-            if runtime.monotonic() >= deadline {
+            if Instant::now() >= deadline {
                 return Err(crate::error::AdapterError::unavailable(format!(
                     "relayed {} in pane {pane_id} did not become {status} within {timeout_ms} ms (last {observed})",
                     self.record.harness
@@ -6541,7 +6541,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                         .expect("custom submission lock poisoned") = None;
                     return Ok(());
                 }
-                if runtime.monotonic() >= deadline {
+                if Instant::now() >= deadline {
                     return Err(crate::error::AdapterError::unavailable(
                         "Muse did not show a verified post-Enter screen transition",
                     ));
@@ -6649,7 +6649,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                         retry.next = Instant::now() + retry.wait;
                     }
                 }
-                if runtime.monotonic() >= deadline {
+                if Instant::now() >= deadline {
                     return Err(crate::error::AdapterError::unavailable(
                         "Muse did not show a verified post-Enter screen transition",
                     ));
@@ -6971,7 +6971,7 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
             if screen != before && muse_verified_process_paste_is_exact_composer(&screen, text) {
                 break screen;
             }
-            if runtime.monotonic() >= deadline {
+            if Instant::now() >= deadline {
                 if let Some(staged) =
                     self.await_late_muse_paste(pane_id, text, &before, screen, &runtime)?
                 {
@@ -7236,7 +7236,7 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
                     {
                         break screen;
                     }
-                    if runtime.monotonic() >= deadline {
+                    if Instant::now() >= deadline {
                         if let Some(staged) =
                             self.await_late_muse_paste(pane_id, text, &before, screen, runtime)?
                         {
@@ -15749,7 +15749,7 @@ its drain would also type, so it was not queued",
                 if adapter.stalled_goal_resume(&after).is_none() {
                     break;
                 }
-                if runtime.monotonic() >= deadline {
+                if Instant::now() >= deadline {
                     return Err(fail(
                         "goal resume outcome unconfirmed; no continue prompt sent",
                     ));
@@ -16301,6 +16301,7 @@ its drain would also type, so it was not queued",
     /// and the queue's stalled pastes are re-checked under the lock before any
     /// key: a prompt a watcher delivered in the gap is never interrupted for,
     /// and no key lands behind another prompt's undrawn paste.
+    #[allow(clippy::too_many_arguments)]
     fn interrupt_with_bound(
         &self,
         agent_name: &str,
@@ -16343,6 +16344,7 @@ its drain would also type, so it was not queued",
         if before.queued == 0 && require_held {
             return Ok(json!({
                 "interrupted": false,
+                "pressed": false,
                 "submitted": false,
                 "detail": "no input is queued in the harness; nothing was pressed",
             }));
@@ -16355,6 +16357,7 @@ its drain would also type, so it was not queued",
         if !require_held && watched.is_none() && bound.is_some() && !before.running {
             return Ok(json!({
                 "interrupted": false,
+                "pressed": false,
                 "submitted": false,
                 "detail": "no running turn is visible; nothing was pressed",
             }));
@@ -16369,6 +16372,7 @@ its drain would also type, so it was not queued",
             {
                 return Ok(json!({
                     "interrupted": false,
+                    "pressed": false,
                     "submitted": false,
                     "detail": "the urgent prompt left the queue while the interrupt waited; nothing was pressed",
                 }));
@@ -16407,6 +16411,7 @@ its drain would also type, so it was not queued",
             if moved {
                 return Ok(json!({
                     "interrupted": false,
+                    "pressed": false,
                     "submitted": false,
                     "detail": "the turn moved, ended or showed a dialog since the watcher looked; nothing was pressed",
                 }));
@@ -16436,6 +16441,7 @@ its drain would also type, so it was not queued",
         if typing_deadline.is_some_and(|typing_deadline| now >= typing_deadline) {
             return Ok(json!({
                 "interrupted": false,
+                "pressed": false,
                 "submitted": false,
                 "detail": "not enough time left in the send deadline to interrupt and still type under the lock; nothing was pressed",
             }));
@@ -16444,7 +16450,7 @@ its drain would also type, so it was not queued",
             .map_or(now.saturating_add(INTERRUPT_SETTLE), |typing_deadline| {
                 typing_deadline.min(now.saturating_add(INTERRUPT_SETTLE))
             });
-        let settle = settle_deadline.saturating_duration_since(now);
+        let settle = settle_deadline.saturating_sub(now);
         // Past Escape, a failed read or key is reported as a press that
         // happened, never as an error that reads as no key at all.
         let pressed_report = |detail: String| -> Result<Value> {
@@ -16721,7 +16727,12 @@ its drain would also type, so it was not queued",
             );
             return Ok(value);
         }
-        let deadline = started.saturating_add(total);
+        // Nothing is typed after this interrupt (the prompt is already in
+        // the harness queue), so no typing budget is reserved: the settle
+        // may use the caller's whole remaining deadline.
+        let deadline = started
+            .saturating_add(total)
+            .saturating_add(URGENT_TYPING_BUDGET);
         match self.interrupt_with_bound(
             agent_name,
             true,
@@ -17130,6 +17141,7 @@ its drain would also type, so it was not queued",
                 let mut value = json!(result);
                 value["urgent"] = json!({
                     "interrupted": true,
+                    "pressed": true,
                     "detail": format!("{detail}; the urgent prompt was then typed"),
                 });
                 Ok(value)
@@ -17138,7 +17150,7 @@ its drain would also type, so it was not queued",
                 true,
                 true,
                 format!(
-                    "{detail}; the urgent prompt still was not delivered: {}",
+                    "{detail}; the retry returned {}",
                     result
                         .blocked
                         .as_deref()
@@ -17149,10 +17161,7 @@ its drain would also type, so it was not queued",
             Err(AgentError::Pending(next)) => still_pending(
                 true,
                 true,
-                format!(
-                    "{detail}; the urgent prompt still was not delivered: {}",
-                    next.message
-                ),
+                format!("{detail}; the retry returned {}", next.message),
             ),
             Err(error) => {
                 if let Some(judged) =

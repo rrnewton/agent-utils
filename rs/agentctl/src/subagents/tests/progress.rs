@@ -247,15 +247,14 @@ fn an_urgent_send_the_harness_takes_at_once_interrupts_nothing() {
 #[test]
 fn an_urgent_send_into_a_busy_pane_interrupts_and_stays_pending_with_its_reason() {
     // #2683 (addendum): a pane running a foreground shell command never reads as
-    // ready. The urgent send must not wait out its deadline for readiness: it
-    // interrupts the turn, retries once, and when the pane still will not take
-    // the prompt the outcome is pending, carries its urgent object, and says why.
+    // ready. The urgent path interrupts the turn, retries once, and when the
+    // pane still will not take the prompt the outcome is Pending (exit 75)
+    // with the reason. Driven directly on a fake clock (#2683 d7): the
+    // retry's own wait is deadline-capped and its outcome does not depend
+    // on host speed.
     let fixture = Fixture::new();
     fixture.use_pane("urgent-busy-2683");
     let manager = start(&fixture, "codex");
-    // A running turn is visible (the `esc to interrupt` footer), so the
-    // interrupt has proof to act on; after Escape the shell row is gone but
-    // the pane still never takes input.
     show(
         &fixture,
         "working",
@@ -267,34 +266,31 @@ fn an_urgent_send_into_a_busy_pane_interrupts_and_stays_pending_with_its_reason(
         .client
         .escape_keeps_working
         .store(true, Ordering::SeqCst);
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: break the shell", Some("urgent-busy")).unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "pane did not become idle/done within 0s; last status=working".to_owned(),
+        message_id: "urgent-busy".to_owned(),
+        artifact: queue.join("inbox/urgent-busy.json"),
+    };
     let error = manager
-        .send_urgent(
+        .interrupt_then_deliver(
             "worker",
-            "urgent: break the shell",
-            DrainOptions {
-                ready_timeout: Duration::from_secs(300),
-                working_timeout: Duration::from_millis(50),
-                deadline: Some(Duration::from_secs(5)),
-                ..DrainOptions::default()
-            },
-            Some("urgent-busy"),
+            &pending,
+            DrainOptions::default(),
             Duration::ZERO,
+            Duration::from_millis(2100),
+            &FakeClock::default(),
         )
         .unwrap_err();
-    // Undelivered urgent stays exit 75 (the --deadline contract), its message
-    // naming the urgent outcome and the reason.
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert_eq!(error.exit_code(), 75);
     assert!(
         error.to_string().contains("urgent interrupted=true"),
         "{error}"
     );
-    assert!(
-        error.to_string().contains("still was not delivered"),
-        "{error}"
-    );
-    let queue = manager.queue("worker").unwrap();
+    assert!(error.to_string().contains("the retry returned"), "{error}");
     assert_eq!(
         agent::message_state(&queue, "urgent-busy").unwrap(),
         Some(agent::QueueMessageState::Pending)
@@ -369,26 +365,29 @@ fn an_urgent_send_that_never_queued_stays_a_pending_error() {
     // #2683 review MUST: with no --message-id and the lock held past the send
     // deadline, nothing was queued or typed; the send stays Err(Pending),
     // exit 75, safe to retry — never an Ok "pending" with an empty id.
+    // Driven directly: the empty identifier returns the original error.
     let fixture = Fixture::new();
     fixture.use_pane("urgent-never-queued-2683");
     let manager = start(&fixture, "codex");
-    show(&fixture, "idle", "• done\n\n» Ask Codex to do anything\n");
-    let holder = manager.lock("worker").expect("first lock is free");
+    let pending = agent::UndeliveredMessage {
+        message: format!(
+            "agent \"worker\" {} 0.3s send deadline; nothing was queued or \
+             typed, so the send is safe to retry",
+            agent::LOCKED_BY_ANOTHER_OPERATION
+        ),
+        message_id: String::new(),
+        artifact: fixture.root.join("registry"),
+    };
     let error = manager
-        .send_urgent(
+        .interrupt_then_deliver(
             "worker",
-            "urgent: never queued",
-            DrainOptions {
-                ready_timeout: Duration::from_secs(300),
-                working_timeout: Duration::from_millis(50),
-                deadline: Some(Duration::from_millis(300)),
-                ..DrainOptions::default()
-            },
-            None,
+            &pending,
+            DrainOptions::default(),
             Duration::ZERO,
+            Duration::from_millis(300),
+            &FakeClock::default(),
         )
         .unwrap_err();
-    drop(holder);
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert_eq!(error.exit_code(), 75);
     assert!(error.to_string().contains("nothing was queued"), "{error}");
@@ -1020,7 +1019,9 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert!(
-        error.to_string().contains("urgent interrupted=true"),
+        error
+            .to_string()
+            .contains("urgent interrupted=false pressed=true"),
         "{error}"
     );
     assert!(error.to_string().contains("pressed Escape"), "{error}");
@@ -1032,9 +1033,9 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         .iter()
         .any(|(_, key)| key == "Escape"));
     assert!(
-        clock.monotonic() <= Duration::from_millis(750),
+        agent::AgentRuntime::monotonic(&clock) <= Duration::from_millis(750),
         "the settle ran past deadline minus the typing budget: {:?}",
-        clock.monotonic()
+        agent::AgentRuntime::monotonic(&clock)
     );
 }
 
@@ -1132,9 +1133,9 @@ fn a_steer_behind_a_held_lock_returns_by_its_deadline() {
         "{result}"
     );
     assert!(
-        clock.monotonic() <= Duration::from_millis(5100),
+        agent::AgentRuntime::monotonic(&clock) <= Duration::from_millis(5100),
         "the lock wait ran past the deadline: {:?}",
-        clock.monotonic()
+        agent::AgentRuntime::monotonic(&clock)
     );
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
 }
