@@ -2054,6 +2054,8 @@ test("`#2920 vibe-talk-thread-selected-mark`: a selected thread in All shows the
   assert.equal(mark.hidden, true, "the mark is up with no thread selected");
   await stripOf(rowWithId(page, "202")).strip.click();
   assert.equal(mark.hidden, false, "selecting a thread raised no mark");
+  // Liaison 2219: and the list keeps a lane at its foot for it, so at rest it covers no row (the stylesheet).
+  assert.equal(page.el("screen-main").hasAttribute("data-thread-mark"), true, "the mark is up with no lane kept for it");
   assert.equal(page.el("thread-focus-name").textContent, "first thread root");
   assert.equal(mark.getAttribute("aria-label"), "Thread selected: first thread root", "the mark's accessible name");
   assert.equal(page.el("thread-focus-words").getAttribute("title"), "Thread selected: first thread root", "the mark's tooltip");
@@ -2074,6 +2076,7 @@ test("`#2920 vibe-talk-thread-selected-mark`: a selected thread in All shows the
   await page.settle();
   assert.deepStrictEqual(focusOf(page), NO_FOCUS, "the × did not let go of the thread");
   assert.equal(mark.hidden, true, "the mark outlived its selection");
+  assert.equal(page.el("screen-main").hasAttribute("data-thread-mark"), false, "the lane outlived the mark");
   assert.equal(focused(page), page.el("scroll-area"), "the × left the keys nowhere");
   assert.equal(page.el("status").textContent, "Thread selection cleared.");
   assert.equal(page.el("status-line").hasAttribute("data-idle"), true, "letting go floated its words over the rows");
@@ -2097,6 +2100,7 @@ test("`#2920 vibe-talk-thread-selected-mark`: a selected thread in All shows the
   // Main: no selection is drawn there, so no mark.
   await pickThread(page, "main");
   assert.equal(mark.hidden, true, "the mark stayed up in Main");
+  assert.equal(page.el("screen-main").hasAttribute("data-thread-mark"), false, "Main kept the mark's lane");
   // The control: with no mark painted, the checks above fail where the mark is first looked for.
   const blind = newPage(new Map(), await brokenModule([{ file: "src/view/channel/threadstrip.ts",
     find: "    paintFocusMark(id);\n", replace: "" }]));
@@ -2109,7 +2113,7 @@ test("`#2920 vibe-talk-thread-selected-mark`: a selected thread in All shows the
   assert.equal(blind.el("thread-focus-mark").hidden, true, "the negative control raised the mark too, so the check above proves nothing");
 });
 
-test("`#2920 vibe-talk-thread-selected-mark`: the markup and the stylesheet — a hidden chip of the floating row after Back to reply, a 48px × hit area in the linked note's accent, the name ellipsized, a narrow row's \"Thread\", and down with the jump chips while a phone's keyboard is up", () => {
+test("`#2920 vibe-talk-thread-selected-mark`: the markup and the stylesheet — a hidden chip of the floating row after Back to reply, a 48px × hit area in the linked note's accent, the name ellipsized, a narrow row's \"Thread\", down with the jump chips while a phone's keyboard is up, and a lane kept for it at the list's foot", () => {
   assertMarkupContains("scroll-tools", "thread-focus-mark");
   assertMarkupContains("thread-focus-mark", "thread-focus-clear");
   const tools = HTML_CODE.slice(HTML_CODE.indexOf('id="scroll-tools"'));
@@ -2132,6 +2136,9 @@ test("`#2920 vibe-talk-thread-selected-mark`: the markup and the stylesheet — 
   assert.match(CSS_CODE, /@container scroll-tools \(width < 30rem\) \{\s*#scroll-tools > \.thread-focus-mark \.thread-focus-wide,\s*#scroll-tools > \.thread-focus-mark \.thread-focus-name \{\s*display: none;\s*\}\s*#scroll-tools > \.thread-focus-mark \.thread-focus-narrow \{\s*display: inline;\s*\}\s*\}/,
     "a narrow row does not say only \"Thread\"");
   assert.match(CSS_CODE, /#scroll-tools > :is\([^)]*#thread-focus-mark[^)]*\) \{\s*display: none;/, "the mark stays up over a reply being typed on a phone");
+  // Liaison 2219: while it is up the list ends the row's measured room, and the ×'s overhang, above the screen's foot.
+  assert.equal(declaredIn(cssBlock(':root:not([data-keyboard="open"]) #screen-main[data-thread-mark] > #scroll-area'), "margin-bottom"),
+    "calc(var(--scroll-tools-clearance, 0px) + 0.75rem)", "the list keeps no lane for the mark");
   for (const block of CSS_CODE.match(/[^{}]*thread-focus-mark[^{}]*\{[^{}]*\}/g) || []) {
     assert.doesNotMatch(block, /transition|animation/, `the mark moves: ${block.trim()}`);
   }

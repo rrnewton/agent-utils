@@ -29,7 +29,8 @@ At a 1280x800 desk with a mouse, in the dark scheme and the light, in All:
   strength), their strips its colour -> a live reply of the thread arrives at full strength, a live
   message of no thread receded in its colour -> `#2920`: the mark "Thread selected: <name> ×" is up in the chips
   row, in the window and clear of Newest, with its whole name as its name and tooltip, no status pill floating, and
-  the row no taller for it -> the strip again lets go; Esc lets go;
+  the row no taller for it, and at rest mid-list no row under it (the list keeps a lane for it) -> the strip
+  again lets go; Esc lets go;
   another thread's strip moves the selection; t on a message selects its thread and t again lets go ->
   Thread(N) opens the thread, and Back finds All with the thread still selected -> the first reply to
   the thread nobody had answered, live: its root gets a strip, and its words do not move.
@@ -645,16 +646,24 @@ MARK_JS = """() => {
           floats: shown(line) && !line.hasAttribute('data-idle'), width: innerWidth, height: innerHeight};
 }"""
 
-# Every row on the list's screen that a chip or the mark covers, at rest: the room the list keeps at its end is
-# for exactly this (`--scroll-tools-clearance`), so at the end there must be none.
+# Every row the list shows that a chip, the mark or the ×'s 48px hit area covers, at rest (liaison 2219: anywhere in
+# the list, not only at its end). A row is taken as the list shows it, clipped to the scroll area (its overflow hides
+# the rest); the × takes a press over its whole hit area, beyond the pill, so that covers what is under it too.
 COVERED_JS = """() => {
   const box = (n) => n.getBoundingClientRect();
   const meets = (a, b) => a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+  const shown = (n) => n.getClientRects().length > 0 && getComputedStyle(n).display !== 'none';
   const area = box(document.getElementById('scroll-area'));
-  const chips = [...document.getElementById('scroll-tools').children]
-    .filter((c) => c.getClientRects().length > 0 && getComputedStyle(c).display !== 'none').map((c) => [c.id, box(c)]);
+  const chips = [...document.getElementById('scroll-tools').children].filter(shown).map((c) => [c.id, box(c)]);
+  const clear = document.getElementById('thread-focus-clear');
+  if (shown(clear)) {
+    const c = box(clear); const mid = (c.top + c.bottom) / 2;
+    chips.push(['thread-focus-clear (its hit area)', {left: c.left, right: c.right, top: mid - 24, bottom: mid + 24}]);
+  }
   const rows = [...document.querySelectorAll('#discord-log > li[data-id]')].filter((li) => li.getClientRects().length > 0)
-    .map((li) => [li.getAttribute('data-id'), box(li)]).filter(([, b]) => b.bottom > area.top && b.top < area.bottom);
+    .map((li) => { const b = box(li);
+      return [li.getAttribute('data-id'), {left: b.left, right: b.right, top: Math.max(b.top, area.top), bottom: Math.min(b.bottom, area.bottom)}]; })
+    .filter(([, b]) => b.bottom > b.top);
   const covered = [];
   for (const [id, b] of rows) for (const [chip, c] of chips) if (meets(b, c)) covered.push(`${id} under #${chip}`);
   return {covered, chips: chips.map(([id]) => id), rows: rows.length};
@@ -700,11 +709,11 @@ def check_mark(desk: Desk, where: str, name: str, compact: bool) -> Json:
 
 
 def check_nothing_covered(desk: Desk, where: str) -> None:
-    """At the list's end, at rest: no row on the list's screen under a chip or the mark."""
+    """At rest, wherever the list stands: no row the list shows under a chip, the mark or the ×'s hit area."""
     found: Json = desk.page.evaluate(COVERED_JS)
-    desk.check(not found["covered"], f"{where}: at the list's end rows are under the chips: {found['covered']} (chips {found['chips']})")
+    desk.check(not found["covered"], f"{where}: rows are under the chips: {found['covered']} (chips {found['chips']})")
     chips = found["chips"]
-    desk.check(isinstance(chips, list) and "thread-focus-mark" in chips, f"{where}: the mark is not up at the list's end: chips {chips}")
+    desk.check(isinstance(chips, list) and "thread-focus-mark" in chips, f"{where}: the mark is not up: chips {chips}")
 
 
 def desk_walk(desk: Desk, api: StripApi) -> None:
@@ -751,6 +760,7 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
     marked = check_mark(desk, "selected by its strip", runner_name, compact=False)
     desk.check(abs(number(marked, "toolsHeight") - row_before) < 0.5,
                f"the mark made the chips row taller: {row_before}px -> {marked['toolsHeight']}px")
+    check_nothing_covered(desk, "selected by its strip, mid-list at rest")
     desk.shot("c1-selected")
     desk.notes.append("a click on a strip selected its thread in All: nothing scrolled or moved, the rest receded with grey "
                       "strips, unread in their colour and read drained, the thread's own rows at their read state's "
@@ -873,6 +883,7 @@ def phone_walk(desk: Desk, api: StripApi, context: BrowserContext) -> None:
                "the jump to the newest message is not up mid-list, so the row's height proves nothing")
     desk.check(abs(number(marked, "toolsHeight") - number(unmarked, "toolsHeight")) < 0.5,
                f"the mark made the chips row taller on a phone: {unmarked['toolsHeight']}px -> {marked['toolsHeight']}px")
+    check_nothing_covered(desk, "a tap on its strip, mid-list at rest")
     desk.shot("c1-selected")
 
     # `#2920`: the mark's ×, by a tap, lets go and takes the mark down. Before the sideways finger below, which
@@ -1136,6 +1147,7 @@ def read_state_walk(chromium: BrowserType, args: argparse.Namespace, label: str,
             shoot_from_top(desk, "r3-all-thread-selected")
             # `#2920`: the mark for the thread; at the list's end, at rest, no row under a chip or the mark.
             check_mark(desk, "the read-state thread selected", selected_name(desk), compact=touch)
+            check_nothing_covered(desk, "All with the thread selected, mid-list at rest")
             page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
             desk.wait_for("() => document.getElementById('jump-newest').hidden", "the list did not reach its end")
             desk.wait_for(AT_REST_JS, "the rows never came to rest at the list's end")

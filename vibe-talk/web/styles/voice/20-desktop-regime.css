@@ -2536,7 +2536,21 @@ li.discord-message[data-root-continuation] .thread-replies {
  *
  * The room it does take is the row's, by the row's own rule (`--scroll-tools-clearance`, measured): at the
  * list's end the newest row stands whole above it.
+ *
+ * AND A LANE FOR IT, MID-LIST TOO (liaison 2219; the owner on chips over text, `#2648`). Floating over the
+ * list, the mark stood at rest on the row under it, over its words, its ⋯ and its Done. So while the mark
+ * is up (`data-thread-mark`, drawn with it) the list keeps a lane at its foot: the scroll area ends the
+ * row's measured room above the screen's foot, plus the three-quarter rem the ×'s 48px hit area reaches
+ * above the pill. The chips stand in that lane when the channel's box is out of sight, and on the box
+ * (`--chips-foot`) when it is in sight, over the room at the list's end; either way no row is under the
+ * mark at rest. Only the list's foot moves, so no row moves when a thread is selected (`#299`); a reader
+ * at the foot is kept there as for any growth at the foot. Not while a phone's keyboard is up, where the
+ * mark stands down (19-control-pane.css).
  */
+:root:not([data-keyboard="open"]) #screen-main[data-thread-mark] > #scroll-area {
+  margin-bottom: calc(var(--scroll-tools-clearance, 0px) + 0.75rem);
+}
+
 #scroll-tools > .thread-focus-mark {
   min-width: 0;
   max-width: 100%;

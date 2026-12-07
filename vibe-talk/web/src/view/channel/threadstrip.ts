@@ -156,10 +156,15 @@ export function createThreadStrip(deps: ThreadStripDependencies): ThreadStrip {
       markWired = true;
       el("thread-focus-clear").addEventListener("click", letGoFromMark);
     }
+    // `#2920` (liaison 2219): while the mark is up the list keeps a lane at its foot for the chips row, so
+    // at rest the mark covers no row's words or controls anywhere in the list (the rule in the `#299` block).
+    const screen = el("screen-main");
     if (id === null || !deps.channelOnScreen() || deps.layoutThreadList() || deps.pinsOnly()) {
       if (!mark.hidden) mark.hidden = true;
+      if (screen.hasAttribute("data-thread-mark")) screen.removeAttribute("data-thread-mark");
       return;
     }
+    if (!screen.hasAttribute("data-thread-mark")) screen.setAttribute("data-thread-mark", "");
     const name = String(deps.threadName(deps.knownThreadChoice(id, null)));
     const label = `Thread selected: ${name}`;
     const named = el("thread-focus-name");
