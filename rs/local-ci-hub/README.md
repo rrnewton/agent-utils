@@ -126,12 +126,17 @@ write `could-not-run` / `stop-requested` — never a row. A
 validator that already exited keeps its real verdict; the stop
 arrived too late. If the supervisor does not terminalize
 within `--grace-seconds` (default 600, 0 escalates at once),
-stop re-verifies the recorded supervisor/validator identities
-(pid + start ticks + boot id, recorded pids only, never a
-/proc scan) immediately before signaling, kills the
-supervisor pid and then the validator group, and — once both
-are proven dead — terminalizes from its own side through the
-same retirement proofs sweep uses. Nothing is signaled on a
+stop pins the recorded supervisor/validator identities by
+pidfd (pid + start ticks + boot id + pid namespace, verified
+after the open, so a reused pid number can never be
+signaled; recorded pids only, never a /proc scan), journals
+what it verified, kills the validator group and then the
+supervisor, and — once both are proven dead — terminalizes
+from its own side through the same retirement proofs sweep
+uses. A signal that does not land (for example the group
+flag on a pre-6.9 kernel) journals `escalation-failed` and
+refuses rather than terminalizing over live processes; a
+supervisor that is already finishing is never killed. Nothing is signaled on a
 refusal, and a refusal before the journal exists leaves no
 stop file: a malformed recorded identity is
 `identity-unproven`, a run nobody owns is `sweep-owns`, and a
@@ -145,10 +150,49 @@ grandchild that called `setsid` escapes the group kill by
 design (only a cgroup would close that), as elsewhere in
 the engine.
 
+Host limits: one admin-installed file
+(`~/.local/etc/agent-utils/host-limits.toml`, or
+`$AGENT_UTILS_HOST_LIMITS_CONFIG`) caps every instance on
+the host. Admission charges its hard bounds: the project
+request clamps under `admission.max_concurrent_validation_runs`,
+cleanup debt refuses at the stricter of the host
+`admission.cleanup_pending_max` threshold and the project
+bound, and the disk floor is the larger of the host
+`admission.slot_fs_min_free_bytes` and the project floor.
+With no host file the engine runs on conservative built-in
+limp limits (1 slot, cleanup threshold 1, a 50 GiB floor)
+and warns on every run; it never refuses for the missing
+file alone. Malformed values fall back per key (the floor
+to the stricter of 50 GiB and 10% of the state filesystem);
+a bad version or an unusable file discards the whole file
+to built-ins. Every run's sidecar records the consulted
+path, each key's source, the warnings, the effective
+bounds and their binding, and a read-only gate-run count.
+`paths.state_root` applies only when the project config
+has no explicit `[land] state_dir`, so retained runs are
+never silently orphaned by a host-file edit. The
+`run_scope.*` ceilings (CPU, memory, pids) are parsed,
+recorded, and reported but not enforced in v1: there is no
+run scope to bind them to yet, and admission does no live
+headroom sampling — the hard bounds are the whole decision.
+`run doctor` reports the file (checks, effective values
+with sources, fallbacks, charged versus not-enforced keys,
+the resolved state root and any divergence, free bytes
+against the floor, the gate count, and sweep deferral);
+a missing host file is an error there and only there.
+
 `run sweep` reconciles retained state after crashes: it
 terminalizes runs nobody owns (a crash between admission and
 materialization leaves exactly such an `admitted` handle) and
-retires their journaled checkouts, oldest debt first. A
+retires their journaled checkouts, oldest debt first.
+Sweep deletions defer while a measurement hold or host
+quiet is active on the generic defer surface (the
+gate-defer file's holds directories and quiet command):
+nothing is deleted, terminalized, or written, and the
+deferral and its sources are reported (`deferred=true`).
+Malformed hold declarations and an unreadable marker with
+a future end defer too — the check fails closed; an
+expired hold never defers. A
 half-removed checkout whose git linkage is already gone is
 removed by a dirfd-relative walk (openat2 with
 `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`,

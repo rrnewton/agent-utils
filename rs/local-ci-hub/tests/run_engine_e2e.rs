@@ -142,6 +142,7 @@ struct Fixture {
     ledger: PathBuf,
     state: PathBuf,
     config: PathBuf,
+    host_limits: PathBuf,
     c1: String,
     c2: String,
 }
@@ -176,15 +177,39 @@ fn fixture(tag: &str) -> Fixture {
     );
     let config = base.join("local-ci-hub.toml");
     write_config(&config, &ledger, &state, 2, 0);
+    // A permissive host-limits file: admission charges the
+    // hard bounds, so fixtures name their host ceilings
+    // explicitly instead of inheriting limp built-ins.
+    let host_limits = base.join("host-limits.toml");
+    write_host_limits(&host_limits, 64, 64, 1000);
     Fixture {
         base,
         src,
         ledger,
         state,
         config,
+        host_limits,
         c1,
         c2,
     }
+}
+
+fn write_host_limits(path: &Path, slots: u64, cleanup: u64, floor: u64) {
+    std::fs::write(
+        path,
+        format!(
+            "version = 1\n\
+             [admission]\n\
+             max_concurrent_validation_runs = {slots}\n\
+             cleanup_pending_max = {cleanup}\n\
+             slot_fs_min_free_bytes = {floor}\n\
+             [run_scope]\n\
+             cpu_quota_cpus = 16\n\
+             memory_max_bytes = 1000000\n\
+             pids_max = 16384\n"
+        ),
+    )
+    .expect("host limits");
 }
 
 fn write_config(path: &Path, ledger: &Path, state: &Path, slots: u32, disk_floor: u64) {
@@ -225,6 +250,16 @@ fn hub_env(fx: &Fixture, mode: &str, env: &[(&str, &str)], extra: &[&str]) -> Ou
     let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
     local_ci_hub::store::clear_git_env(&mut command);
     command.env("TOY_MODE", mode);
+    command.env("AGENT_UTILS_HOST_LIMITS_CONFIG", &fx.host_limits);
+    // Neutral deferral/gate surfaces by default: the host's
+    // own gate-defer file and admission dir must not leak
+    // into fixtures. Caller env below overrides per test.
+    command.env("GATE_DEFER_CONFIG", fx.base.join("no-defer.toml"));
+    command.env("GATE_DEFER_HOLDS_DIR", "");
+    command.env("GATE_DEFER_SHARED_HOLDS_DIR", "");
+    command.env("GATE_DEFER_QUIET_COMMAND", "");
+    command.env("GATE_SLOTS_CONFIG", fx.base.join("no-gate-slots.toml"));
+    command.env("GATE_ADMISSION_DIR", "");
     for (key, value) in env {
         command.env(key, value);
     }
@@ -243,6 +278,11 @@ fn hub_in_dir(fx: &Fixture, dir: &Path, mode: &str, extra: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
     local_ci_hub::store::clear_git_env(&mut command);
     command.env("TOY_MODE", mode);
+    command.env("AGENT_UTILS_HOST_LIMITS_CONFIG", &fx.host_limits);
+    command.env("GATE_DEFER_CONFIG", fx.base.join("no-defer.toml"));
+    command.env("GATE_DEFER_HOLDS_DIR", "");
+    command.env("GATE_DEFER_SHARED_HOLDS_DIR", "");
+    command.env("GATE_DEFER_QUIET_COMMAND", "");
     command
         .arg("--config")
         .arg(&fx.config)
@@ -258,6 +298,7 @@ fn hub_seam_env(fx: &Fixture, mode: &str, env: &[(&str, &str)], extra: &[&str]) 
     let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub-test-seam"));
     local_ci_hub::store::clear_git_env(&mut command);
     command.env("TOY_MODE", mode);
+    command.env("AGENT_UTILS_HOST_LIMITS_CONFIG", &fx.host_limits);
     for (key, value) in env {
         command.env(key, value);
     }
@@ -1074,6 +1115,7 @@ fn stop_sync_run_from_second_process() {
     local_ci_hub::store::clear_git_env(&mut command);
     command
         .env("TOY_MODE", "block")
+        .env("AGENT_UTILS_HOST_LIMITS_CONFIG", &fx.host_limits)
         .env("TOY_RELEASE", &release)
         .arg("--config")
         .arg(&fx.config)
@@ -1432,6 +1474,309 @@ fn stop_escalates_past_a_wedged_supervisor() {
     assert!(journal.contains("\"requested\""), "{journal}");
     assert!(journal.contains("\"escalated\""), "{journal}");
     assert!(journal.contains("\"by\":\"stop\""), "{journal}");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn host_ceiling_clamps_admission_slots() {
+    // The host ceiling (1) clamps the project request (2):
+    // the second concurrent detached start refuses, and the
+    // sidecar records the host binding.
+    let fx = fixture("hostclamp");
+    write_host_limits(&fx.host_limits, 1, 64, 1000);
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let first = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-host1",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
+    let sidecar = sidecar_text(&fx, "run-host1");
+    assert!(sidecar.contains("\"slots_bound_by\": \"host\""), "{sidecar}");
+    assert!(sidecar.contains("\"file_present\": true"), "{sidecar}");
+    let second = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-host2",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(second.status.code(), Some(75), "{}", stdout(&second));
+    assert!(
+        stdout(&second).contains("admission-slots-full"),
+        "{}",
+        stdout(&second)
+    );
+    std::fs::write(&release, "go\n").expect("release first");
+    poll_handle_contains(&fx, "run-host1", "\"passed\"");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn host_disk_floor_refuses_start() {
+    // A host floor above the filesystem's free bytes refuses
+    // admission before any checkout or row, even though the
+    // project floor is 0.
+    let fx = fixture("hostfloor");
+    write_host_limits(&fx.host_limits, 64, 64, 1 << 62);
+    let out = hub(
+        &fx,
+        "pass",
+        &[
+            "run",
+            "start",
+            "--wait",
+            &fx.c2,
+            "--run-id",
+            "run-hostfloor",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("admission-disk-floor"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        !fx.state.join("run-checkouts/run-hostfloor").exists(),
+        "refused start created a checkout"
+    );
+    assert!(shard_lines(&fx).is_empty(), "refused start wrote a row");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn missing_host_file_runs_limp() {
+    // No host file: built-in limp limits apply (slots 1
+    // under the project request 2), the run still passes,
+    // and the sidecar records the missing file + warning.
+    let fx = fixture("hostlimp");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let absent = fx.base.join("absent-host-limits.toml");
+    let absent_text = absent.to_string_lossy().into_owned();
+    let first = hub_env(
+        &fx,
+        "block",
+        &[
+            ("TOY_RELEASE", release_text.as_str()),
+            ("AGENT_UTILS_HOST_LIMITS_CONFIG", absent_text.as_str()),
+        ],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-limp1",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
+    let sidecar = sidecar_text(&fx, "run-limp1");
+    assert!(sidecar.contains("\"file_present\": false"), "{sidecar}");
+    assert!(sidecar.contains("missing host-limits file"), "{sidecar}");
+    assert!(sidecar.contains("\"slots_bound_by\": \"host\""), "{sidecar}");
+    let second = hub_env(
+        &fx,
+        "block",
+        &[
+            ("TOY_RELEASE", release_text.as_str()),
+            ("AGENT_UTILS_HOST_LIMITS_CONFIG", absent_text.as_str()),
+        ],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-limp2",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(second.status.code(), Some(75), "{}", stdout(&second));
+    assert!(
+        stdout(&second).contains("admission-slots-full"),
+        "{}",
+        stdout(&second)
+    );
+    std::fs::write(&release, "go\n").expect("release first");
+    poll_handle_contains(&fx, "run-limp1", "\"passed\"");
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn doctor_reports_host_limits() {
+    // Doctor is the one surface where a missing host file is
+    // an error; with the fixture file every check passes.
+    let fx = fixture("doctor");
+    let ok = hub(&fx, "pass", &["run", "doctor"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+    assert!(stdout(&ok).contains("doctor ok=true"), "{}", stdout(&ok));
+    assert!(
+        stdout(&ok).contains("admission.max_concurrent_validation_runs=64"),
+        "{}",
+        stdout(&ok)
+    );
+    let absent = fx.base.join("absent-host-limits.toml");
+    let absent_text = absent.to_string_lossy().into_owned();
+    let bad = hub_env(
+        &fx,
+        "pass",
+        &[("AGENT_UTILS_HOST_LIMITS_CONFIG", absent_text.as_str())],
+        &["run", "doctor"],
+    );
+    assert_eq!(bad.status.code(), Some(1), "{}", stdout(&bad));
+    assert!(stdout(&bad).contains("missing host-limits file"), "{}", stdout(&bad));
+    let _ = std::fs::remove_dir_all(&fx.base);
+}
+
+#[test]
+fn sweep_defers_under_measurement_hold() {
+    // A live measurement hold defers sweep deletions: the
+    // orphan is reported deferred, nothing terminalizes and
+    // nothing is deleted; after WINDOW-END sweep settles it.
+    let fx = fixture("sweepdefer");
+    struct ReleaseOnDrop(PathBuf);
+    impl Drop for ReleaseOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::write(&self.0, "go\n");
+        }
+    }
+    let release = fx.base.join("release");
+    let _release_guard = ReleaseOnDrop(release.clone());
+    let release_text = release.to_string_lossy().into_owned();
+    let started = hub_env(
+        &fx,
+        "block",
+        &[("TOY_RELEASE", release_text.as_str())],
+        &[
+            "run",
+            "start",
+            &fx.c2,
+            "--run-id",
+            "run-deferred",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(started.status.code(), Some(0), "{}", stdout(&started));
+    poll_handle_contains(&fx, "run-deferred", "\"running\"");
+    let sidecar = poll_sidecar_contains(&fx, "run-deferred", "\"validator\"");
+    let pid = supervisor_pid(&sidecar);
+    let killed = Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .expect("kill runs");
+    assert!(killed.success());
+    std::fs::write(&release, "go\n").expect("release validator");
+    let backstop = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    loop {
+        let status = hub(&fx, "block", &["run", "status", "run-deferred"]);
+        if stdout(&status).contains("liveness=orphaned") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < backstop,
+            "run never orphaned: {}",
+            stdout(&status)
+        );
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let holds = fx.base.join("holds");
+    std::fs::create_dir_all(&holds).expect("holds dir");
+    let marker = fx.base.join("marker.txt");
+    let started_at = Command::new("date")
+        .args(["-u", "-d", "-60 seconds", "+%Y-%m-%dT%H:%M:%SZ"])
+        .output()
+        .expect("date runs");
+    let started_at = String::from_utf8_lossy(&started_at.stdout).trim().to_owned();
+    std::fs::write(&marker, format!("WINDOW-START {started_at}\n")).expect("marker");
+    std::fs::write(
+        holds.join("measure.json"),
+        format!(
+            "{{\"marker_file\": \"{}\", \"max_hold_seconds\": 3600}}",
+            marker.display()
+        ),
+    )
+    .expect("declaration");
+    let holds_text = holds.to_string_lossy().into_owned();
+    let deferred = hub_env(
+        &fx,
+        "block",
+        &[("GATE_DEFER_HOLDS_DIR", holds_text.as_str())],
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(deferred.status.code(), Some(0), "{}", stdout(&deferred));
+    assert!(stdout(&deferred).contains("deferred=true"), "{}", stdout(&deferred));
+    assert!(
+        handle_text(&fx, "run-deferred").contains("\"running\""),
+        "deferred sweep terminalized the orphan"
+    );
+    assert!(
+        fx.state.join("run-checkouts/run-deferred").exists(),
+        "deferred sweep deleted the checkout"
+    );
+    std::fs::write(
+        &marker,
+        format!("WINDOW-START {started_at}\nWINDOW-END {started_at}\n"),
+    )
+    .expect("marker end");
+    let swept = hub_env(
+        &fx,
+        "block",
+        &[("GATE_DEFER_HOLDS_DIR", holds_text.as_str())],
+        &[
+            "run",
+            "sweep",
+            "--source-repo",
+            fx.src.to_str().expect("utf8"),
+        ],
+    );
+    assert_eq!(swept.status.code(), Some(0), "{}", stdout(&swept));
+    assert!(handle_text(&fx, "run-deferred").contains("\"could-not-run\""));
+    assert!(
+        !fx.state.join("run-checkouts/run-deferred").exists(),
+        "cleared sweep retired the checkout"
+    );
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
@@ -1808,12 +2153,14 @@ fn slot_cap_refuses_a_second_concurrent_start() {
     let src_arg = fx.src.to_string_lossy().into_owned();
     let ledger_arg = fx.ledger.to_string_lossy().into_owned();
     let config_arg = fx.config.to_string_lossy().into_owned();
+    let host_arg = fx.host_limits.to_string_lossy().into_owned();
     let c2 = fx.c2.clone();
     let first = std::thread::spawn(move || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
         local_ci_hub::store::clear_git_env(&mut command);
         command
             .env("TOY_MODE", "block")
+            .env("AGENT_UTILS_HOST_LIMITS_CONFIG", &host_arg)
             .env("TOY_RELEASE", &release_arg)
             .args([
                 "--config",
@@ -2429,6 +2776,11 @@ fn sweep_concurrent_with_itself_terminalizes_once() {
         let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
         local_ci_hub::store::clear_git_env(&mut command);
         command
+            .env("AGENT_UTILS_HOST_LIMITS_CONFIG", &fx.host_limits)
+            .env("GATE_DEFER_CONFIG", fx.base.join("no-defer.toml"))
+            .env("GATE_DEFER_HOLDS_DIR", "")
+            .env("GATE_DEFER_SHARED_HOLDS_DIR", "")
+            .env("GATE_DEFER_QUIET_COMMAND", "")
             .arg("--config")
             .arg(&fx.config)
             .arg("--repo")
@@ -2458,6 +2810,7 @@ fn sweep_concurrent_with_itself_terminalizes_once() {
             ledger: fx.ledger.clone(),
             state: fx.state.clone(),
             config: fx.config.clone(),
+            host_limits: fx.host_limits.clone(),
             c1: fx.c1.clone(),
             c2: fx.c2.clone(),
         };
@@ -2955,12 +3308,14 @@ fn sweep_leaves_recorded_live_validator_and_real_start_alone() {
     let src_arg = fx.src.to_string_lossy().into_owned();
     let ledger_arg = fx.ledger.to_string_lossy().into_owned();
     let config_arg = fx.config.to_string_lossy().into_owned();
+    let host_arg = fx.host_limits.to_string_lossy().into_owned();
     let c2 = fx.c2.clone();
     let first = std::thread::spawn(move || {
         let mut command = Command::new(env!("CARGO_BIN_EXE_local-ci-hub"));
         local_ci_hub::store::clear_git_env(&mut command);
         command
             .env("TOY_MODE", "block")
+            .env("AGENT_UTILS_HOST_LIMITS_CONFIG", &host_arg)
             .env("TOY_RELEASE", &release_arg)
             .args([
                 "--config",
