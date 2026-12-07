@@ -634,6 +634,8 @@ fn emit_agent_error(
             "artifact": message.artifact,
             "error": error.to_string(),
             "safe_to_retry": error.safe_to_retry(),
+            "still_queued": error.still_queued(),
+            "resend": error.resend(),
         });
         if let Err(output_error) = write_json(&document) {
             eprintln!("herdr-agent: cannot write output: {output_error:?}");

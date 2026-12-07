@@ -4636,9 +4636,12 @@ impl<A: ManagedApi + ?Sized> GuardedTerminal<'_, '_, A> {
         }
     }
 
+    /// Run one input effect of `kind` (see [`agent::AgentRuntime::note_input_written`]) between
+    /// recipient checks, noting it to the delivery's runtime once Herdr confirms it.
     fn effect(
         &self,
         pane_id: &str,
+        kind: &str,
         action: impl FnOnce() -> crate::error::Result<()>,
     ) -> crate::error::Result<()> {
         if let Err(error) = self.workspace.verify_recipient(pane_id, true) {
@@ -4662,6 +4665,7 @@ impl<A: ManagedApi + ?Sized> GuardedTerminal<'_, '_, A> {
             });
         }
         self.effects.set(self.effects.get().saturating_add(1));
+        self.runtime.note_input_written(kind);
         match self.workspace.verify_recipient(pane_id, true) {
             Err(error) if error.kind() == AdapterErrorKind::RecipientChanged => {
                 Err(AdapterError::probable_misroute(format!(
@@ -4711,7 +4715,7 @@ impl<A: ManagedApi + ?Sized> GuardedInput for GuardedTerminal<'_, '_, A> {
             .read_screen_with_runtime(pane_id, self.runtime)
     }
     fn send_text(&self, pane_id: &str, text: &str) -> crate::error::Result<()> {
-        self.effect(pane_id, || {
+        self.effect(pane_id, agent::INPUT_PASTE, || {
             self.workspace.client.send_text_expect(
                 pane_id,
                 text,
@@ -4721,7 +4725,7 @@ impl<A: ManagedApi + ?Sized> GuardedInput for GuardedTerminal<'_, '_, A> {
         })
     }
     fn send_keys(&self, pane_id: &str, keys: &str) -> crate::error::Result<()> {
-        self.effect(pane_id, || {
+        self.effect(pane_id, agent::INPUT_KEY, || {
             self.workspace.client.send_keys_expect(
                 pane_id,
                 keys,
@@ -4731,7 +4735,7 @@ impl<A: ManagedApi + ?Sized> GuardedInput for GuardedTerminal<'_, '_, A> {
         })
     }
     fn native_prompt(&self, pane_id: &str, text: &str) -> crate::error::Result<()> {
-        self.effect(pane_id, || {
+        self.effect(pane_id, agent::INPUT_PROMPT, || {
             self.workspace.client.agent_prompt_expect(
                 pane_id,
                 text,
@@ -5371,9 +5375,12 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
     /// countermanded there. A target that printed the prompt, or newly shows it where typed
     /// input lands, received it whatever the peers show (#704 misroute-shared-text), and a
     /// target that newly shows its fingerprint outside tool output received it over peers
-    /// that are only `uncertain` (#1427 agentctl-misroute-false-positive). Otherwise
-    /// a prompt in several peers, or a peer whose last occurrence moved nearer the end without
-    /// a new one, cannot be told apart: the message is quarantined without a note. A receipt
+    /// that are only `uncertain` (#1427 agentctl-misroute-false-positive). Otherwise a prompt
+    /// newly in several peers, or newly in a peer while the target also shows it, cannot be
+    /// told apart: the message is quarantined without a note. A peer that only held the text
+    /// before the send (`uncertain`) is no misroute evidence at all (#2875
+    /// agentctl-misroute-quarantine-busy-target): with no fresh peer an unseen prompt is filed
+    /// unproven, never as a misroute, so the harness transcript can still prove it. A receipt
     /// that saw the prompt taken from the target's composer into the queue of a turn it was
     /// already running places it in the target as a printed one does: such a prompt is
     /// delivered, and the row says the receipt proved it (#953). Any other verified submission
@@ -5478,7 +5485,14 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 return Ok(());
             }
         }
-        if states.values().any(|state| *state != "absent") {
+        // Only a peer that NEWLY shows the prompt is evidence that this paste went astray. A
+        // peer that held the same text before the send (`uncertain`), as the earlier recipient
+        // of a copy sent to several agents does, is none (#2875
+        // agentctl-misroute-quarantine-busy-target): the write went to this pane, whose program
+        // was verified before and after it, so with no fresh peer the prompt reached the target
+        // and at most its submission is unproven. Filed as a probable misroute it skipped the
+        // transcript proof and told the sender only that it "may have been delivered".
+        if !fresh.is_empty() {
             self.log_readback(
                 pane_id,
                 text,
@@ -5493,6 +5507,15 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 json!(states)
             )));
         }
+        // An uncertain peer still keeps words the target shows only in a tool's output from
+        // counting as delivery (#704 misroute-shared-text): the sighting outside tool output was
+        // looked for just above, so such a send is unproven, never attributed.
+        let uncertain: Vec<&String> = states
+            .iter()
+            .filter(|(_, state)| **state == "uncertain")
+            .map(|(peer, _)| peer)
+            .collect();
+        let in_target = in_target && uncertain.is_empty();
         if let Some(label) = &collapsed {
             // The record says a collapsed paste, not the prompt's words, proved this delivery.
             self.log_readback(
@@ -5537,11 +5560,24 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             pane_id,
             text,
             "not-seen",
-            &json!({"receipt": receipt, "screen_tail": screen}),
+            &json!({"receipt": receipt, "screen_tail": screen, "peers": states}),
         );
+        let held_before = if uncertain.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; pane(s) {} held the same text before this send and show nothing new, which is \
+                 no sign of a misroute",
+                uncertain
+                    .iter()
+                    .map(|peer| peer.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         Err(AdapterError::unavailable(format!(
             "prompt for agent {} was submitted but never showed in pane {pane_id} within {}s; \
-             delivery is unproven{}",
+             delivery is unproven{held_before}{}",
             repr(Some(&self.record.name)),
             self.readback_limit().as_secs(),
             if logged {
@@ -8304,10 +8340,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         deadline
     }
 
-    /// `options` with the registry's hard deadline when the caller set none.
+    /// The registry's pending bound (#2874 agentctl-send-pending-no-recipient):
+    /// `settings.json` `pending_expiry_seconds`, else 6 hours. A settings file that cannot be
+    /// used is reported on standard error and never stops a send.
+    pub(crate) fn pending_expiry(&self) -> Duration {
+        let (bound, warning) = crate::profiles::pending_expiry(&self.registry);
+        if let Some(warning) = warning {
+            eprintln!("agentctl: {warning}");
+        }
+        bound
+    }
+
+    /// `options` with the registry's hard deadline and pending bound when the caller set none.
     fn with_send_deadline(&self, options: DrainOptions) -> DrainOptions {
         DrainOptions {
             deadline: Some(options.deadline.unwrap_or_else(|| self.send_deadline())),
+            pending_expiry: Some(
+                options
+                    .pending_expiry
+                    .unwrap_or_else(|| self.pending_expiry()),
+            ),
             ..options
         }
     }
@@ -8357,6 +8409,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         ),
                         message_id: message_id.unwrap_or_default().to_owned(),
                         artifact: self.registry.clone(),
+                        still_queued: queued,
                     })
                 } else {
                     error
@@ -9452,6 +9505,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             journals.push(RenameJournal::parse(&value, &path)?);
         }
         Ok(journals)
+    }
+
+    /// Why `agent_name`'s generation is unsure now, so its queued prompts are held untyped
+    /// (#2874 agentctl-send-pending-no-recipient): an incomplete rename or revive journal that
+    /// reserves the name, which every load refuses until it completes. `None` when nothing does.
+    pub(crate) fn generation_hold(&self, agent_name: &str) -> Option<String> {
+        self.refuse_pending_rename(&[agent_name])
+            .err()
+            .map(|error| error.to_string())
     }
 
     /// Refuse any of `names` while a rename journal reserves it.
@@ -14926,6 +14988,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let Ok(agents) = self.watch_rows() else {
             return rows;
         };
+        // The registry's pending bound, read once per pass (#2874).
+        let pending_expiry = self.pending_expiry();
         for row in agents {
             let Some(name) = row["name"].as_str() else {
                 continue;
@@ -14969,10 +15033,33 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     digest_id = crate::failed_digest::queue_digest(&queue).ok().flatten();
                 }
             }
+            // Prompts past the pending bound end set aside, never typed, even in a queue no
+            // drain can type now (a held or blocked agent): the pass reads the queue directly
+            // (#2874 agentctl-send-pending-no-recipient).
+            let mut expired = Vec::new();
+            if !check_only {
+                if let Ok(queue) = self.queue(name) {
+                    expired = agent::expire_pending(&queue, pending_expiry, now_millis)
+                        .unwrap_or_default();
+                }
+            }
             let Ok(pending) = self.pending_prompts(name) else {
                 continue;
             };
             if pending.is_empty() {
+                if !expired.is_empty() {
+                    rows.push(json!({
+                        "name": name,
+                        "queued": 0,
+                        "typed": 0,
+                        "remaining": 0,
+                        "oldest_seconds": null,
+                        "stale": false,
+                        "drain_error": null,
+                        "blocked": null,
+                        "expired": expired,
+                    }));
+                }
                 continue;
             }
             let oldest_seconds = pending
@@ -14986,6 +15073,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 let drained = self.drain(
                     name,
                     DrainOptions {
+                        pending_expiry: Some(pending_expiry),
                         ready_timeout: std::time::Duration::from_secs(10),
                         working_timeout: std::time::Duration::from_secs(10),
                         deadline: Some(std::time::Duration::from_secs(30)),
@@ -15074,6 +15162,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     && oldest_seconds.is_some_and(|seconds| seconds >= stale.as_secs()),
                 "drain_error": drain_error,
                 "blocked": blocked,
+                "expired": expired,
             }));
         }
         rows
@@ -16184,6 +16273,103 @@ its drain would also type, so it was not queued",
         let queued = agent::message_state(&self.queue(agent_name)?, message_id)?;
         // An agentterm view of a cloud session: its history is the evidence (#852 D).
         self.viewed_message_state(&record, message_id, queued)
+    }
+
+    /// The pane `agent_name`'s record names now (through a rename alias), for a send's output to
+    /// name its recipient (#2874); `None` for an agent with no pane or no readable record.
+    pub(crate) fn recorded_pane(&self, agent_name: &str) -> Option<String> {
+        let effective = match self.resolve_alias(agent_name).ok()? {
+            Some((resolved, _)) => resolved,
+            None => agent_name.to_owned(),
+        };
+        self.load(&effective).ok()?.pane_id
+    }
+
+    /// `agentctl receipt NAME ID` (#2874 agentctl-send-pending-no-recipient): where the prompt
+    /// `message_id` sent to `agent_name` ended, as [`agent::receipt`] reads it from the agent's
+    /// queue, naming the agent and the pane (the pane the delivery recorded, else the record's).
+    /// A headless or agentcloud agent reports its state from its own journal. Returns the
+    /// document and the command's exit status. Read-only.
+    pub fn receipt(&self, agent_name: &str, message_id: &str) -> Result<(Value, i32)> {
+        let effective = match self.resolve_alias(agent_name)? {
+            Some((resolved, alias)) => {
+                self.note_alias(agent_name, &alias);
+                resolved
+            }
+            None => agent_name.to_owned(),
+        };
+        // Read-only, and readable while an incomplete rename or revive holds the agent: the
+        // record is read without the load's refusal, which is what the hold reports. A record
+        // the rename left mid-rewrite is not needed to read the queue.
+        self.directory(&effective)?;
+        let hold = self.generation_hold(&effective);
+        let record = match self.read_record(&effective) {
+            Ok(record) => Some(record),
+            Err(_) if hold.is_some() => None,
+            Err(error) => return Err(error),
+        };
+        let (mut document, code) = if let Some(record) = record
+            .as_ref()
+            .filter(|record| record.is_headless() || record.is_cloud())
+        {
+            let state = self.message_state(&record.name, message_id)?;
+            let (name, code, resend) = match state {
+                Some(agent::QueueMessageState::Processed) => {
+                    ("delivered", 0, "no: it was delivered")
+                }
+                Some(agent::QueueMessageState::Pending) => (
+                    "pending",
+                    agent::RECEIPT_IN_TRANSIT,
+                    "no: it is still queued",
+                ),
+                Some(agent::QueueMessageState::Inflight) => (
+                    "inflight",
+                    agent::RECEIPT_IN_TRANSIT,
+                    "no: it is being delivered now",
+                ),
+                Some(agent::QueueMessageState::Failed) => (
+                    "failed",
+                    agent::RECEIPT_FAILED,
+                    "decide by reading the agent's transcript: its journal records no pane",
+                ),
+                Some(agent::QueueMessageState::Cancelled) => (
+                    "cancelled",
+                    agent::RECEIPT_SET_ASIDE,
+                    "only if still wanted: it was set aside untyped",
+                ),
+                None => (
+                    "unknown",
+                    agent::RECEIPT_UNKNOWN,
+                    "unknown: this agent holds no prompt with this id",
+                ),
+            };
+            (
+                json!({"message_id": message_id, "state": name, "resend": resend}),
+                code,
+            )
+        } else {
+            agent::receipt(&self.queue(&effective)?, message_id)?
+        };
+        document["agent"] = json!(record
+            .as_ref()
+            .map_or(effective.as_str(), |record| record.name.as_str()));
+        // A queued prompt of an agent whose generation is unsure is held: not typed until the
+        // rename or revive completes (#2874 MUST d).
+        if let (Some(reason), Some("pending")) = (&hold, document["state"].as_str()) {
+            document["state"] = json!("held");
+            document["reason"] = json!(reason);
+            document["resend"] = json!(
+                "no: it is held untyped until that completes, then delivered, or set aside at \
+                 the pending bound and told"
+            );
+        }
+        if document["pane"].is_null() {
+            if let Some(pane) = record.as_ref().and_then(|record| record.pane_id.as_ref()) {
+                document["pane"] = json!(pane);
+                document["pane_source"] = json!("agent record");
+            }
+        }
+        Ok((document, code))
     }
 
     pub(crate) fn message_state_with_runtime(
@@ -28001,6 +28187,8 @@ fi
     mod control;
     /// Offline retirement of an exact adopted generation with no runtime mutation.
     mod dead_adoption;
+    /// Recipient checks around input, anchors, rename transactions and doctor.
+    mod definite_hold;
     /// Launch and live effort options, and their per-harness refusal.
     mod effort;
     /// `/goal` commands typed raw and proved by the harness's answer.
@@ -28015,7 +28203,6 @@ fi
     mod herdr_compatibility;
     /// Muse plugin-hooks trust answers in managed panes (#1932).
     mod hooks_trust;
-    /// Recipient checks around input, anchors, rename transactions and doctor.
     mod identity;
     /// Supported launch-argument changes on a registered agent (#2558).
     mod launch_args;

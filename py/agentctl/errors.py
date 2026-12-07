@@ -73,15 +73,42 @@ class ProbableMisroute(AgentDeliveryError):
 
 
 class AgentPending(AgentDeliveryError):
-    """Nothing was injected; the durable prompt remains safe to retry."""
+    """Nothing was injected; the durable prompt stays queued unless ``still_queued`` is false.
+
+    A prompt still queued is typed by a later drain, so a resend under a new id would deliver it
+    twice: :func:`safe_to_retry` is true only when nothing was queued (#2874
+    agentctl-send-pending-no-recipient)."""
 
     exit_code = EXIT_BUSY
 
-    def __init__(self, message: str, *, message_id: str, artifact: str) -> None:
+    def __init__(self, message: str, *, message_id: str, artifact: str,
+                 still_queued: bool = True) -> None:
         super().__init__(message)
         self.message_id = message_id
         self.artifact = artifact
         self.outcome = "pending"
+        self.still_queued = still_queued
+
+
+def safe_to_retry(exc: AgentDeliveryError) -> bool:
+    """Whether repeating the same send is known to be safe: nothing typed and nothing queued."""
+    return isinstance(exc, AgentPending) and not exc.still_queued
+
+
+def still_queued(exc: AgentDeliveryError) -> bool:
+    """Whether the prompt of a typed send outcome is still queued for a later drain."""
+    return isinstance(exc, AgentPending) and exc.still_queued
+
+
+def resend_decision(exc: AgentDeliveryError) -> str:
+    """The resend decision for a typed send outcome, in words a sender acts on."""
+    if isinstance(exc, AgentPending):
+        if exc.still_queued:
+            return ("do not resend: it is still queued and a later drain types it; follow it "
+                    "with the receipt command")
+        return "resend: nothing was queued or typed"
+    return ("do not resend blindly: it may have been typed; the receipt command says whether "
+            "it reached the pane")
 
 
 class AgentPossiblySubmitted(AgentDeliveryError):

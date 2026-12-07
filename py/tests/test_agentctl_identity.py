@@ -975,9 +975,32 @@ def test_window_moving_past_an_old_match_in_a_peer_is_uncertain(
     fake.before_effect = scroll_peer
     fake.infos["w1:void"] = fake.infos[pane]
     fake.redirect_once[pane] = "w1:void"
-    with pytest.raises(AgentPossiblySubmitted, match="cannot be attributed"):
+    # The peer shows nothing NEW, so it is no misroute evidence (#2875
+    # agentctl-misroute-quarantine-busy-target): the prompt is filed unproven, never retried.
+    with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven") as raised:
         manager.send("worker", text)
+    assert "held the same text before this send" in str(raised.value)
     assert fake.keys_sent == []
+    assert "probable_misroute" not in _failed_documents(manager, "worker")[0]
+
+
+def test_a_prompt_the_target_never_shows_with_only_an_uncertain_peer_is_unproven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2875: a copy of the same text sent to the peer earlier is still on its screen; the target
+    # has not drawn this prompt. No pane newly shows it: unproven, not a PROBABLE MISROUTE.
+    manager, fake, pane = _started(tmp_path, monkeypatch)
+    manager.start("bystander", cwd=str(tmp_path), harness="claude")
+    other = manager.get("bystander").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    text = "the same instruction sent to several agents in turn"
+    fake.transcripts[other] = ["older output", text]
+    fake.infos["w1:void"] = fake.infos[pane]
+    fake.redirect_once[pane] = "w1:void"
+    with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven"):
+        manager.send("worker", text)
+    [document] = _failed_documents(manager, "worker")
+    assert "probable_misroute" not in document
 
 
 def test_by_default_a_pane_swap_is_quarantined_and_nothing_is_typed(
@@ -1542,3 +1565,60 @@ def test_a_rename_journal_from_a_newer_agentctl_is_read_around_its_new_keys() ->
     missing.pop("terminal_id")
     with pytest.raises(AgentDeliveryError, match="invalid rename journal"):
         subagents._validate_rename_journal(missing, path)
+
+
+def _write_item(path: Path, document: dict[str, object]) -> None:
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
+
+
+def test_reader_skew_this_edition_never_retypes_new_format_filings_and_set_asides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874 MUST (a), new to old: failed and set-aside records carrying the fields the Rust
+    # edition now writes (reached_pane, delivery_pane, input stamps, a pending_expiry detail)
+    # sit in the phases this edition never types; a later send is delivered and leaves them
+    # byte-identical.
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.send("worker", "a first prompt makes the queue")
+    queue = Path(manager._queue("worker"))
+    failed = queue / "failed" / "skew-failed.json"
+    cancelled = queue / "cancelled" / "skew-expired.json"
+    _write_item(failed, {
+        "text": "filed with the new fields", "id": "skew-failed", "queued_at": 1.0,
+        "possibly_submitted": True, "delivery_error": "cut", "reached_pane": "yes",
+        "reached_pane_evidence": "Herdr confirmed the paste", "delivery_pane": "w1:p1",
+        "paste_written_at": 2.0, "key_sent_at": 3.0,
+    })
+    _write_item(cancelled, {
+        "text": "set aside at the pending bound", "id": "skew-expired", "queued_at": 1.0,
+        "delivery_state": "cancelled", "cancel_reason": "expired",
+        "cancel_detail": "pending_expiry: queued 21600 s before", "cancelled_at": 2.0,
+    })
+    before = (failed.read_bytes(), cancelled.read_bytes())
+    manager.send("worker", "the next prompt for the worker agent")
+    assert fake.submitted[-1] == "the next prompt for the worker agent"
+    assert "filed with the new fields" not in fake.submitted
+    assert "set aside at the pending bound" not in fake.submitted
+    assert (failed.read_bytes(), cancelled.read_bytes()) == before
+
+
+def test_a_prompt_is_never_typed_while_a_rename_of_its_agent_is_incomplete(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874 MUST (d), the held side in this edition: while a rename journal reserves the name,
+    # every load refuses, so nothing is typed into the pane and the prompt waits in its queue.
+    manager, fake, pane = _started(tmp_path, monkeypatch)
+    record = manager.get("worker")
+    typed = list(fake.submitted)
+    manager._write_rename_journal({
+        "schema": "agentctl-rename/v1", "token": record.token, "old": "worker",
+        "new": "reviewer", "adapter": record.adapter, "pane_id": pane,
+        "tab_id": record.tab_id, "terminal_id": record.terminal_id,
+        "workspace_id": record.workspace_id, "journal_id": "0" * 32,
+        "started_at": time.time(),
+    })
+    with pytest.raises(AgentDeliveryError, match="rename of 'worker' to 'reviewer' is incomplete"):
+        manager.send("worker", "a prompt that must wait for the rename")
+    assert fake.submitted == typed

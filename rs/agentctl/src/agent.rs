@@ -206,6 +206,10 @@ pub struct UndeliveredMessage {
     pub message_id: String,
     /// Durable artifact holding the prompt.
     pub artifact: PathBuf,
+    /// Whether the prompt is still queued, so a later drain may type it (#2874
+    /// agentctl-send-pending-no-recipient): sending it again under a new id would then
+    /// deliver it twice. False only when this send provably queued nothing.
+    pub still_queued: bool,
 }
 
 /// Typed failure outcomes for interactive-agent delivery.
@@ -255,10 +259,42 @@ impl AgentError {
         }
     }
 
-    /// Report whether repeating the same send is known to be safe.
+    /// Report whether repeating the same send is known to be safe: only when nothing was typed
+    /// AND the prompt is not still queued (#2874 agentctl-send-pending-no-recipient). A pending
+    /// prompt left in its queue is typed by a later drain, so a resend under a new id would
+    /// deliver it twice; `still_queued` and the `receipt` command say where it is instead.
     #[must_use]
     pub const fn safe_to_retry(&self) -> bool {
-        matches!(self, Self::Pending(_))
+        matches!(self, Self::Pending(message) if !message.still_queued)
+    }
+
+    /// Whether the prompt of a typed send outcome is still queued for a later drain.
+    #[must_use]
+    pub const fn still_queued(&self) -> bool {
+        match self {
+            Self::Pending(message) => message.still_queued,
+            // A possibly-submitted prompt is filed, never typed again.
+            Self::PossiblySubmitted(_) | Self::Client(_) | Self::Delivery(_) => false,
+        }
+    }
+
+    /// The resend decision for a typed send outcome, in words a sender acts on: never resend a
+    /// queued or possibly-submitted prompt under a new id; resend one that provably queued
+    /// nothing.
+    #[must_use]
+    pub fn resend(&self) -> &'static str {
+        match self {
+            Self::Pending(message) if message.still_queued => {
+                "do not resend: it is still queued and a later drain types it; follow it with \
+                 the receipt command"
+            }
+            Self::Pending(_) => "resend: nothing was queued or typed",
+            Self::PossiblySubmitted(_) => {
+                "do not resend blindly: it may have been typed; the receipt command says whether \
+                 it reached the pane"
+            }
+            Self::Client(_) | Self::Delivery(_) => "see the error",
+        }
     }
 }
 
@@ -637,8 +673,9 @@ impl AgentApi for HerdrClient {
             &runtime.audit_id(),
             "unconfirmed",
             || {
-                HerdrClient::prompt_agent_with_cancellation(self, pane_id, text, &cancelled)
-                    .map(|()| Submission::Unconfirmed)
+                HerdrClient::prompt_agent_with_cancellation(self, pane_id, text, &cancelled)?;
+                runtime.note_input_written(INPUT_PROMPT);
+                Ok(Submission::Unconfirmed)
             },
         )
     }
@@ -742,6 +779,12 @@ pub struct DrainOptions {
     /// combined into a backlog batch, and keeps its queue place among owner prompts even
     /// when it opens with `/`. A drain that only types queued prompts ignores this.
     pub raw_prompt: bool,
+    /// The registry's pending bound (`pending_expiry_seconds`, #2874
+    /// agentctl-send-pending-no-recipient): before it types anything, the drain sets aside, as
+    /// `expired`, every queued prompt that was never typed and was queued at least this long
+    /// ago (see [`expire_pending`]). `None`, the default, sets nothing aside this way; the
+    /// managed send and drain paths pass the registry's setting.
+    pub pending_expiry: Option<Duration>,
 }
 
 /// Bounded backoff between composer-unreadable re-probes within one drain.
@@ -772,6 +815,7 @@ impl Default for DrainOptions {
             not_after: None,
             batch_working_backlog: false,
             raw_prompt: false,
+            pending_expiry: None,
         }
     }
 }
@@ -806,11 +850,36 @@ impl AgentRuntime for UntilRuntime<'_> {
         self.inner.cancelled() || self.inner.monotonic() >= self.until
     }
 
+    fn deadline_free(&self) -> Option<&dyn AgentRuntime> {
+        Some(self.inner.deadline_free().unwrap_or(self.inner))
+    }
+
     fn input_started(&self) {
         self.inner.input_started();
     }
     fn record_input_started(&self) -> std::result::Result<(), String> {
         self.inner.record_input_started()
+    }
+    fn note_input_written(&self, kind: &str) {
+        self.inner.note_input_written(kind);
+    }
+}
+
+/// [`AgentRuntime::note_input_written`]: the paste of the prompt was written to the pane.
+pub(crate) const INPUT_PASTE: &str = "paste";
+/// [`AgentRuntime::note_input_written`]: a key was sent to the pane.
+pub(crate) const INPUT_KEY: &str = "key";
+/// [`AgentRuntime::note_input_written`]: the prompt and its submission key went in one command.
+pub(crate) const INPUT_PROMPT: &str = "prompt";
+
+/// The record field a drain stamps (Unix seconds) the first time Herdr confirms one input effect
+/// of `kind`, or `None` for an unknown kind.
+fn input_written_field(kind: &str) -> Option<&'static str> {
+    match kind {
+        INPUT_PASTE => Some("paste_written_at"),
+        INPUT_KEY => Some("key_sent_at"),
+        INPUT_PROMPT => Some("prompt_written_at"),
+        _ => None,
     }
 }
 
@@ -823,6 +892,26 @@ pub trait AgentRuntime {
     /// Return whether a service owner requested cancellation.
     fn cancelled(&self) -> bool {
         false
+    }
+    /// This runtime with any send deadline taken off, for typing one prompt to its end: a send's
+    /// deadline ends its waits (for locks, for the pane to be ready, between prompts), but a
+    /// prompt already being typed is finished first, bounded by the delivery's own working and
+    /// stage timeouts (#2874 agentctl-send-pending-no-recipient). Cutting a paste or its
+    /// verification at the deadline left the prompt possibly submitted, never retried, and
+    /// its sender untold. A deadline wrapper returns what it wraps; `None`, the default, means
+    /// this runtime carries no deadline of its own. Cancellation by the caller or a signal still
+    /// stops typing.
+    fn deadline_free(&self) -> Option<&dyn AgentRuntime> {
+        None
+    }
+    /// Note that Herdr confirmed one input effect of this delivery in the target pane, right
+    /// after it returned: the paste written ([`INPUT_PASTE`]), a key sent ([`INPUT_KEY`]), or a
+    /// native prompt, text and submission key in one command ([`INPUT_PROMPT`]). A queue drain
+    /// records the first of each on the inflight item, so a delivery that fails afterwards can
+    /// say whether the prompt reached the pane (#2875 agentctl-misroute-quarantine-busy-target).
+    /// The default ignores the note.
+    fn note_input_written(&self, kind: &str) {
+        let _ = kind;
     }
     /// Bound one native working-state wait so cancellation can be observed.
     fn delivery_wait_chunk(&self) -> Option<Duration> {
@@ -1005,6 +1094,9 @@ impl AgentRuntime for QueueRuntime<'_> {
     fn typed_prompts_queue(&self) -> Option<PathBuf> {
         Some(self.queue.clone())
     }
+    fn note_input_written(&self, kind: &str) {
+        self.inner.note_input_written(kind);
+    }
 }
 
 /// A runtime that behaves as `inner` and asks a verified submission to withdraw a prompt the
@@ -1084,6 +1176,9 @@ impl AgentRuntime for WithdrawUnacceptedRuntime<'_> {
     fn record_input_started(&self) -> std::result::Result<(), String> {
         self.inner.record_input_started()
     }
+    fn note_input_written(&self, kind: &str) {
+        self.inner.note_input_written(kind);
+    }
 }
 
 impl AgentRuntime for WithdrawingRuntime<'_> {
@@ -1148,6 +1243,9 @@ impl AgentRuntime for WithdrawingRuntime<'_> {
     }
     fn record_input_started(&self) -> std::result::Result<(), String> {
         self.inner.record_input_started()
+    }
+    fn note_input_written(&self, kind: &str) {
+        self.inner.note_input_written(kind);
     }
 }
 
@@ -1279,6 +1377,19 @@ impl AgentRuntime for PasteTrackingRuntime<'_> {
         *document = stamped;
         Ok(())
     }
+    /// The first confirmed input effect of each kind, in memory and best-effort on the inflight
+    /// item, as `note_second_enter` records: a failed write loses only the evidence, never the
+    /// prompt.
+    fn note_input_written(&self, kind: &str) {
+        if let Some(field) = input_written_field(kind) {
+            let mut document = self.document.borrow_mut();
+            if !document.contains_key(field) {
+                document.insert(field.to_owned(), json!(unix_seconds()));
+                let _ = atomic_json(&self.inflight_path, &Value::Object(document.clone()));
+            }
+        }
+        self.inner.note_input_written(kind);
+    }
 }
 
 /// Stamps `paste_started_at` on every inflight item of one combined batch prompt when its
@@ -1288,9 +1399,20 @@ struct BatchTrackingRuntime<'a> {
     inflight_paths: Vec<PathBuf>,
     /// The placeholder the harness drew for the paste: see [`AgentRuntime::paste_drawn_as`].
     paste_label: std::cell::RefCell<Option<String>>,
+    /// The first confirmed input effect of each kind: see [`AgentRuntime::note_input_written`].
+    written: std::cell::RefCell<Map<String, Value>>,
 }
 
 impl AgentRuntime for BatchTrackingRuntime<'_> {
+    fn note_input_written(&self, kind: &str) {
+        if let Some(field) = input_written_field(kind) {
+            self.written
+                .borrow_mut()
+                .entry(field.to_owned())
+                .or_insert_with(|| json!(unix_seconds()));
+        }
+        self.inner.note_input_written(kind);
+    }
     fn audit_id(&self) -> String {
         self.inflight_paths
             .first()
@@ -2066,6 +2188,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         inner: runtime,
         queue: root.to_path_buf(),
     };
+    // A prompt this drain starts typing is typed to its end: the send's deadline does not cut a
+    // paste or its verification (see [`AgentRuntime::deadline_free`]).
+    let typing_queued = QueueRuntime {
+        inner: runtime.deadline_free().unwrap_or(runtime),
+        queue: root.to_path_buf(),
+    };
+    let typing_runtime: &dyn AgentRuntime = &typing_queued;
     let runtime: &dyn AgentRuntime = &queued;
     let started = runtime.monotonic();
     // Lock waits end at the lock timeout, and never later than the drain's deadline.
@@ -2107,6 +2236,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     ),
                     message_id: String::new(),
                     artifact: root.to_path_buf(),
+                    still_queued: false,
                 });
             }
             return error;
@@ -2137,6 +2267,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 message: format!("{waited}{queue}: {error}"),
                 message_id: String::new(),
                 artifact: root.to_path_buf(),
+                still_queued: true,
             });
         }
         match lock_bound {
@@ -2157,6 +2288,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     ),
                     message_id: String::new(),
                     artifact: root.to_path_buf(),
+                    still_queued: true,
                 })
             }
             _ => error,
@@ -2200,6 +2332,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
     let _repended_stranded = repend_stranded_inflight(&directories)?;
     let mut quarantined = recover_inflight(&directories)?;
     let mut cancelled = Vec::new();
+    // Prompts that waited past the pending bound without ever being typed end here, set aside
+    // and never typed, before this drain types anything (#2874): a blocked head no longer keeps
+    // the prompts behind it waiting forever.
+    if let Some(bound) = options.pending_expiry {
+        cancelled.extend(expire_pending_locked(
+            root,
+            &directories,
+            bound,
+            now_millis(),
+        )?);
+    }
     // A digest item recovered in flight is best-effort, at most once: set
     // it aside in cancelled/, never filed to failed/ or retried (#903).
     quarantined.retain(|id| {
@@ -2761,13 +2904,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         let followup_key = crate::harness_tui::followup_tui(info.agent.as_deref())
                             .map(|adapter| adapter.working_submit_key());
                         let withdrawing = WithdrawingRuntime {
-                            inner: runtime,
+                            inner: typing_runtime,
                             followup_key,
                         };
                         let batch_tracking = BatchTrackingRuntime {
                             inner: &withdrawing,
                             inflight_paths: active.iter().map(|(_, p)| p.clone()).collect(),
                             paste_label: std::cell::RefCell::new(None),
+                            written: std::cell::RefCell::new(Map::new()),
                         };
                         let batch_runtime: &dyn AgentRuntime = &batch_tracking;
                         let revert = |active: &[(BatchMember, PathBuf)],
@@ -2887,6 +3031,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     );
                                     document
                                         .insert("confirmed_at".to_owned(), json!(unix_seconds()));
+                                    document
+                                        .insert("delivery_pane".to_owned(), json!(info.pane_id));
                                     atomic_json(inflight, &Value::Object(document.clone()))?;
                                     transition(
                                         inflight,
@@ -2959,6 +3105,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                             "delivery_failed_at".to_owned(),
                                             json!(unix_seconds()),
                                         );
+                                        misrouted_reach(&info.pane_id, &detail)
+                                            .record(document, &info.pane_id);
                                         strip_paste_stamps(document);
                                         atomic_json(inflight, &Value::Object(document.clone()))?;
                                         let failed_path = directories.failed.join(
@@ -3018,8 +3166,24 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                 probable_misroute,
                             }) => {
                                 let detail = error.to_string();
+                                // One answer for the combined prompt, as every member was
+                                // typed in it (#2875).
+                                let typing_began = active.iter().any(|(_, inflight)| {
+                                    load_message(inflight)
+                                        .is_ok_and(|item| item.contains_key("paste_started_at"))
+                                });
+                                let reach = reached_pane(
+                                    client,
+                                    &info,
+                                    &combined,
+                                    &batch_tracking.written.borrow(),
+                                    typing_began,
+                                    &detail,
+                                    probable_misroute,
+                                );
                                 for (index, (member, inflight)) in active.iter().enumerate() {
                                     let document = &mut documents[index];
+                                    reach.record(document, &info.pane_id);
                                     let attempts = member.2.saturating_add(1);
                                     document
                                         .insert("delivery_attempts".to_owned(), json!(attempts));
@@ -3158,14 +3322,14 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 None
             };
             let withdrawing = WithdrawingRuntime {
-                inner: runtime,
+                inner: typing_runtime,
                 followup_key,
             };
             let chosen_runtime: &dyn AgentRuntime =
-                if followup_key.is_some() || runtime.withdraws_unaccepted(&identifier) {
+                if followup_key.is_some() || typing_runtime.withdraws_unaccepted(&identifier) {
                     &withdrawing
                 } else {
-                    runtime
+                    typing_runtime
                 };
             let tracking = PasteTrackingRuntime {
                 inner: chosen_runtime,
@@ -3296,6 +3460,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             strip_paste_stamps(&mut document);
                             document.insert("delivery_state".to_owned(), json!("queued"));
                             document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
+                            document.insert("delivery_pane".to_owned(), json!(info.pane_id));
                             atomic_json(&inflight_path, &Value::Object(document))?;
                             transition(
                                 &inflight_path,
@@ -3313,6 +3478,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         document.insert("possibly_submitted".to_owned(), Value::Bool(true));
                         document.insert("delivery_error".to_owned(), json!(detail.clone()));
                         document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+                        lost_paste_reach(client, &info, &typed)
+                            .record(&mut document, &info.pane_id);
                         strip_paste_stamps(&mut document);
                         atomic_json(&inflight_path, &Value::Object(document))?;
                         let failed_path = directories
@@ -3403,6 +3570,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         document.insert("delivery_error".to_owned(), json!(detail));
                         document.insert("probable_misroute".to_owned(), Value::Bool(true));
                         document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+                        misrouted_reach(&info.pane_id, &detail)
+                            .record(&mut document, &info.pane_id);
                         strip_paste_stamps(&mut document);
                         atomic_json(&inflight_path, &Value::Object(document))?;
                         let failed_path = directories
@@ -3466,6 +3635,8 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         json!(if queued { "queued" } else { "processed" }),
                     );
                     document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
+                    // The recipient, recorded with the delivery (#2874).
+                    document.insert("delivery_pane".to_owned(), json!(info.pane_id));
                     atomic_json(&inflight_path, &Value::Object(document))?;
                     transition(
                         &inflight_path,
@@ -3489,6 +3660,19 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         document.insert("probable_misroute".to_owned(), Value::Bool(true));
                     }
                     document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+                    // Whether it reached the target pane, from this delivery's own record and
+                    // one look at the target now (#2875).
+                    let written = tracking.document.borrow().clone();
+                    reached_pane(
+                        client,
+                        &info,
+                        &typed,
+                        &written,
+                        written.contains_key("paste_started_at"),
+                        &detail,
+                        probable_misroute,
+                    )
+                    .record(&mut document, &info.pane_id);
                     strip_paste_stamps(&mut document);
                     atomic_json(&inflight_path, &Value::Object(document))?;
                     let failed_path = directories
@@ -3808,6 +3992,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
                 ),
                 message_id: identifier.to_owned(),
                 artifact: root.to_path_buf(),
+                still_queued: false,
             }));
         }
         Err(error) => return Err(error),
@@ -3935,6 +4120,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
             ),
             message_id: identifier,
             artifact: failed_path,
+            still_queued: false,
         }));
     }
     let inflight_path = root.join("inflight").join(&filename);
@@ -3945,6 +4131,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
             ),
             message_id: identifier,
             artifact: inflight_path,
+            still_queued: false,
         }));
     }
     let inbox_path = [root.join("inbox"), root.join(agent_queue::queue::INBOX_V2)]
@@ -3963,6 +4150,7 @@ fn send_outcome(root: &Path, identifier: String, result: QueueResult) -> AgentRe
             ),
             message_id: identifier.clone(),
             artifact: inbox_path,
+            still_queued: true,
         }));
     }
     let processed_path = root.join("processed").join(&filename);
@@ -4170,6 +4358,219 @@ fn status_with_binding_mode_resolved<A: AgentApi + ?Sized>(
 /// phase while the caller holds the surrounding agent lifecycle lock.
 pub fn message_state(root: &Path, message_id: &str) -> AgentResult<Option<QueueMessageState>> {
     Ok(agent_queue::queue::message_state(root, message_id)?)
+}
+
+/// Whether the pending item `document` was ever typed: a paste of it stranded in a composer,
+/// or text recorded as typed. Such an item is not set aside by the pending bound, whose notice
+/// promises the prompt was never typed.
+fn ever_typed(document: &Map<String, Value>) -> bool {
+    ["stranded_at", "typed_as", "paste_started_at", "paste_label"]
+        .iter()
+        .any(|key| document.contains_key(*key))
+}
+
+/// Set aside, as `expired`, every queued prompt in `root` that was never typed and was queued
+/// at least `bound` ago, or whose own `not_after` passed, by `now_millis` (#2874
+/// agentctl-send-pending-no-recipient): a pending prompt ends, never waits forever, and the
+/// watcher tells its sender it was never typed, so sending it again is safe. Takes the queue's
+/// delivery lock without waiting; a drain holding it sets aside the same prompts itself.
+/// Returns the identifiers set aside.
+pub(crate) fn expire_pending(
+    root: &Path,
+    bound: Duration,
+    now_millis: u64,
+) -> AgentResult<Vec<String>> {
+    if fs::symlink_metadata(root).is_err() {
+        return Ok(Vec::new());
+    }
+    agent_queue::queue::validate_existing_queue(root)?;
+    let directories = QueueDirectories::new(root);
+    /// A lock waiter that gives a contended lock up at once.
+    struct NoWait;
+    impl agent_queue::fsio::Waiter for NoWait {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn sleep(&self, _duration: Duration) {}
+    }
+    let Ok(_lock) = agent_queue::queue::lock_delivery(
+        root,
+        agent_queue::queue::directory_identity(root)?,
+        &NoWait,
+    ) else {
+        return Ok(Vec::new());
+    };
+    expire_pending_locked(root, &directories, bound, now_millis)
+}
+
+/// [`expire_pending`] with the queue's delivery lock already held.
+fn expire_pending_locked(
+    root: &Path,
+    directories: &QueueDirectories,
+    bound: Duration,
+    now_millis: u64,
+) -> AgentResult<Vec<String>> {
+    let mut expired = Vec::new();
+    for path in pending_in_queue_order(directories)? {
+        let Ok(document) = load_message(&path) else {
+            continue;
+        };
+        if ever_typed(&document) {
+            continue;
+        }
+        let Ok(identifier) = message_id_from_path(&path) else {
+            continue;
+        };
+        let own =
+            agent_queue::queue::set_aside_reason(directories, &identifier, &document, now_millis)
+                .filter(|(reason, _)| *reason == "expired");
+        let detail = match own {
+            Some((_, detail)) => Some(detail),
+            None => document
+                .get("queued_at")
+                .and_then(Value::as_f64)
+                .filter(|queued_at| *queued_at + bound.as_secs_f64() <= now_millis as f64 / 1000.0)
+                .map(|queued_at| {
+                    format!(
+                        "pending_expiry: queued {:.0} s before, past the registry's \
+                         pending_expiry_seconds of {}; never typed",
+                        now_millis as f64 / 1000.0 - queued_at,
+                        bound.as_secs()
+                    )
+                }),
+        };
+        if let Some(detail) = detail {
+            expired.push(agent_queue::queue::set_aside(
+                root,
+                directories,
+                &path,
+                document,
+                "expired",
+                &detail,
+            )?);
+        }
+    }
+    Ok(expired)
+}
+
+/// `agentctl receipt` exit status for a prompt still in transit (pending or inflight).
+pub const RECEIPT_IN_TRANSIT: i32 = crate::error::EXIT_BUSY;
+/// `agentctl receipt` exit status for a prompt filed failed: its `resend` field decides.
+pub const RECEIPT_FAILED: i32 = crate::error::EXIT_TIMEOUT;
+/// `agentctl receipt` exit status for a prompt set aside untyped.
+pub const RECEIPT_SET_ASIDE: i32 = 65;
+/// `agentctl receipt` exit status for an identifier this queue never held.
+pub const RECEIPT_UNKNOWN: i32 = 1;
+
+/// Where the prompt `message_id` ended in the queue at `root`, as one definite state for its
+/// sender (#2874 agentctl-send-pending-no-recipient): `delivered` (with the pane it reached and
+/// what proved it), `pending` or `inflight` (still in transit), `failed` (with the reason and
+/// whether it reached the target pane), `cancelled` (set aside untyped, with the reason), or
+/// `unknown`. `resend` says what the sender should do. Read-only: the queue is not changed and
+/// no lock is taken, so a drain moving the item meanwhile shows on the next read. Returns the
+/// document and its exit status ([`RECEIPT_IN_TRANSIT`], [`RECEIPT_FAILED`],
+/// [`RECEIPT_SET_ASIDE`], [`RECEIPT_UNKNOWN`], or 0 for delivered).
+pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
+    agent_queue::queue::validate_message_id(message_id)?;
+    let filename = format!("{message_id}.json");
+    let directories = QueueDirectories::new(root);
+    let mut found: Option<(QueueMessageState, PathBuf, bool)> = None;
+    if fs::symlink_metadata(root).is_ok() {
+        for (directory, state) in directories.states() {
+            let path = directory.join(&filename);
+            if path.is_file() {
+                found = Some((state, path, false));
+                break;
+            }
+        }
+        if found.is_none() {
+            // An acknowledged failure (`agentctl failed ack`) moved to a dated archive.
+            found = fs::read_dir(root).ok().and_then(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with("failed-archive-")
+                    })
+                    .map(|entry| entry.path().join(&filename))
+                    .find(|path| path.is_file())
+                    .map(|path| (QueueMessageState::Failed, path, true))
+            });
+        }
+    }
+    let Some((state, path, acknowledged)) = found else {
+        return Ok((
+            json!({
+                "message_id": message_id,
+                "state": "unknown",
+                "resend": "unknown: this queue holds no prompt with this id",
+            }),
+            RECEIPT_UNKNOWN,
+        ));
+    };
+    let document = load_message(&path)?;
+    let text_field = |key: &str| document.get(key).and_then(Value::as_str).map(str::to_owned);
+    let text = agent_queue::text::original(&document).unwrap_or_default();
+    let mut receipt = json!({
+        "message_id": message_id,
+        "sender": crate::failed_digest::sender_of(&document, text),
+        "pane": text_field("delivery_pane"),
+        "record": path,
+    });
+    let code = match state {
+        QueueMessageState::Pending => {
+            receipt["state"] = json!("pending");
+            receipt["reason"] = json!(text_field("delivery_error"));
+            receipt["resend"] = json!("no: it is still queued and the next drain types it");
+            RECEIPT_IN_TRANSIT
+        }
+        QueueMessageState::Inflight => {
+            receipt["state"] = json!("inflight");
+            receipt["resend"] = json!("no: a drain is typing it now");
+            RECEIPT_IN_TRANSIT
+        }
+        QueueMessageState::Processed => {
+            receipt["state"] = json!("delivered");
+            receipt["delivery_state"] = json!(text_field("delivery_state"));
+            receipt["confirmed_at"] = document.get("confirmed_at").cloned().unwrap_or(Value::Null);
+            receipt["evidence"] = json!(text_field("transcript_proof"));
+            receipt["resend"] = json!("no: it was delivered");
+            0
+        }
+        QueueMessageState::Failed => {
+            receipt["state"] = json!("failed");
+            receipt["acknowledged"] = json!(acknowledged);
+            receipt["reason"] = json!(text_field("delivery_error"));
+            receipt["probable_misroute"] =
+                json!(document.get("probable_misroute") == Some(&Value::Bool(true)));
+            let reached = text_field("reached_pane");
+            receipt["reached_pane"] = json!(reached.as_deref().unwrap_or("not recorded"));
+            receipt["reached_pane_evidence"] = json!(text_field("reached_pane_evidence"));
+            receipt["resend"] = json!(match reached.as_deref() {
+                Some("yes") =>
+                    "no: it reached the target pane, so sending it again would duplicate it",
+                Some("no") => "yes: it never reached the target pane, so sending it again is safe",
+                _ => "decide by reading the target: this filing predates reached_pane",
+            });
+            RECEIPT_FAILED
+        }
+        QueueMessageState::Cancelled => {
+            receipt["state"] = json!("cancelled");
+            receipt["reason"] = json!(text_field("cancel_reason"));
+            receipt["detail"] = json!(text_field("cancel_detail"));
+            receipt["resend"] = json!(
+                if text_field("cancel_reason").as_deref() == Some("expired") {
+                    "yes, if still wanted: its time bound passed and it was never typed"
+                } else {
+                    "only if still wanted: it was set aside untyped"
+                }
+            );
+            RECEIPT_SET_ASIDE
+        }
+    };
+    Ok((receipt, code))
 }
 
 /// The identifiers of the prompts in the queue's inbox: those the next drain types, in queue
@@ -4674,6 +5075,160 @@ fn transcript_delivery_proof<A: AgentApi + ?Sized>(
 ) -> Option<String> {
     let claimed = document.get("inflight_at").and_then(Value::as_f64)?;
     client.transcript_took_with_runtime(info, text, claimed - TRANSCRIPT_PROOF_SLACK, runtime)
+}
+
+/// Whether a prompt whose delivery is being filed failed reached the target pane, and the
+/// evidence (#2875 agentctl-misroute-quarantine-busy-target): `yes` means the prompt's text is in
+/// the target pane (in its composer, or taken from it), so sending it again would duplicate it;
+/// `no` means it is not, so sending it again is safe. Recorded on the failed item as
+/// `reached_pane` and `reached_pane_evidence`, quoted by `agentctl receipt` and by the notice to
+/// its sender.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct Reach {
+    /// Whether the prompt reached the target pane.
+    pub(crate) reached: bool,
+    /// What showed it, in words.
+    pub(crate) evidence: String,
+}
+
+impl Reach {
+    fn yes(evidence: String) -> Self {
+        Self {
+            reached: true,
+            evidence,
+        }
+    }
+    fn no(evidence: String) -> Self {
+        Self {
+            reached: false,
+            evidence,
+        }
+    }
+
+    /// Record the answer on a failed item, with the pane it was meant for.
+    fn record(&self, document: &mut Map<String, Value>, pane: &str) {
+        document.insert(
+            "reached_pane".to_owned(),
+            json!(if self.reached { "yes" } else { "no" }),
+        );
+        document.insert("reached_pane_evidence".to_owned(), json!(self.evidence));
+        document.insert("delivery_pane".to_owned(), json!(pane));
+    }
+}
+
+/// How many rows of the target a failed delivery reads for its composer.
+const REACH_SCREEN_ROWS: usize = 200;
+
+/// Decide [`Reach`] for a delivery to `info`'s pane that is about to be filed failed, from what
+/// this delivery recorded (`written`: the stamps of [`AgentRuntime::note_input_written`];
+/// `typing_began`: `paste_started_at`) and one look at the target's composer now. The look uses
+/// a plain read, which the cancellation that may have ended the delivery cannot cut.
+///
+/// * A probable misroute (another pane newly shows the prompt, or the pane changed program
+///   around a write) did not reach the target's program: `no`.
+/// * The target's composer holds the prompt: `yes`, unsubmitted.
+/// * Herdr confirmed the paste (or the native prompt) in the target pane: `yes`.
+/// * Nothing was typed: `no`.
+/// * Typing began but Herdr confirmed no write, and the composer does not hold the prompt: the
+///   write was cut before it landed, and no submission key followed it: `no`.
+fn reached_pane<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    typed: &str,
+    written: &Map<String, Value>,
+    typing_began: bool,
+    detail: &str,
+    probable_misroute: bool,
+) -> Reach {
+    let pane = &info.pane_id;
+    if probable_misroute {
+        return Reach::no(format!(
+            "it did not reach the intended program in pane {pane}: {}",
+            detail.chars().take(300).collect::<String>()
+        ));
+    }
+    let harness = info.agent.as_deref().unwrap_or_default();
+    let composer = client
+        .read(pane, "visible", Some(REACH_SCREEN_ROWS))
+        .ok()
+        .and_then(|screen| crate::submission::composer_holds_prompt(harness, &screen, typed));
+    if composer == Some(true) {
+        return Reach::yes(format!(
+            "the prompt sits unsubmitted in the composer of pane {pane}"
+        ));
+    }
+    let left = match composer {
+        Some(false) => ", and its composer no longer holds it",
+        _ => "",
+    };
+    if written.contains_key("prompt_written_at") {
+        return Reach::yes(format!(
+            "Herdr confirmed the prompt and its submission key in pane {pane}{left}"
+        ));
+    }
+    if written.contains_key("paste_written_at") {
+        let key = if written.contains_key("key_sent_at") {
+            " and a key after it"
+        } else {
+            ""
+        };
+        return Reach::yes(format!(
+            "Herdr confirmed the paste{key} in pane {pane}{left}"
+        ));
+    }
+    if written.contains_key("key_sent_at") {
+        // A stranded prompt's flush: an earlier pass pasted it, this one pressed a key on it.
+        return Reach::yes(format!(
+            "Herdr confirmed a key in pane {pane} on the prompt an earlier pass typed there{left}"
+        ));
+    }
+    if !typing_began {
+        return Reach::no(format!("nothing was typed into pane {pane}"));
+    }
+    Reach::no(match composer {
+        Some(_) => format!(
+            "the paste into pane {pane} was cut before Herdr confirmed it, no key followed it, \
+             and its composer does not hold the prompt"
+        ),
+        None => format!(
+            "the paste into pane {pane} was cut before Herdr confirmed it and no key followed \
+             it; its composer could not be read"
+        ),
+    })
+}
+
+/// [`Reach`] for a prompt filed after it misrouted [`MAX_MISROUTES`] times: each time another
+/// program took it and was told to ignore it, so the target never had it.
+fn misrouted_reach(pane: &str, detail: &str) -> Reach {
+    Reach::no(format!(
+        "it reached another program instead of the target in pane {pane}, {MAX_MISROUTES} \
+         times, and was countermanded each time: {}",
+        detail.chars().take(300).collect::<String>()
+    ))
+}
+
+/// [`Reach`] for a paste filed after [`MAX_LOST_PASTE_PASSES`] passes found it never drawn: the
+/// composer holding it now is `yes`; otherwise the pane never took it.
+fn lost_paste_reach<A: AgentApi + ?Sized>(client: &A, info: &AgentPaneInfo, typed: &str) -> Reach {
+    let pane = &info.pane_id;
+    let harness = info.agent.as_deref().unwrap_or_default();
+    match client
+        .read(pane, "visible", Some(REACH_SCREEN_ROWS))
+        .ok()
+        .and_then(|screen| crate::submission::composer_holds_prompt(harness, &screen, typed))
+    {
+        Some(true) => Reach::yes(format!(
+            "the prompt sits unsubmitted in the composer of pane {pane}"
+        )),
+        Some(false) => Reach::no(format!(
+            "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes, and its \
+             composer does not hold it"
+        )),
+        None => Reach::no(format!(
+            "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes; its composer \
+             could not be read"
+        )),
+    }
 }
 
 fn deliver_one<A: AgentApi + ?Sized>(
@@ -5872,6 +6427,8 @@ fn io_error(action: &str, path: &Path, error: io::Error) -> AgentError {
 
 #[cfg(test)]
 mod tests {
+    // #2874/#2875: definite delivery states (deadline-free typing, reached_pane, receipt).
+    mod definite_state;
 
     #[test]
     fn a_stranded_prompts_flush_is_never_refused_for_its_text() {
@@ -9667,7 +10224,10 @@ mod tests {
         .unwrap_err();
         assert_eq!(error.exit_code(), 75);
         assert_eq!(error.outcome(), Some(QueueOutcome::Pending));
-        assert!(error.safe_to_retry());
+        // Still queued: a later drain types it, so a resend under a new id would duplicate it
+        // (#2874 agentctl-send-pending-no-recipient).
+        assert!(error.still_queued());
+        assert!(!error.safe_to_retry());
         let artifact = &error.undelivered().expect("pending details").artifact;
         let document = read_json(artifact).unwrap();
         assert_eq!(document["text"], "poll artifact survives");
@@ -9695,7 +10255,9 @@ mod tests {
         )
         .expect_err("cancelled delivery remains pending");
         assert_eq!(error.outcome(), Some(QueueOutcome::Pending));
-        assert!(error.safe_to_retry());
+        // Nothing typed, but the prompt is still queued: not safe to resend under a new id.
+        assert!(error.still_queued(), "{error}");
+        assert!(!error.safe_to_retry(), "{error}");
         assert!(fake.runs().is_empty());
     }
 
@@ -9722,7 +10284,9 @@ mod tests {
         )
         .expect_err("cancelled delivery remains pending");
         assert_eq!(error.outcome(), Some(QueueOutcome::Pending), "{error}");
-        assert!(error.safe_to_retry(), "{error}");
+        // Durable in the queue: still queued, so not safe to resend under a new id (#2874).
+        assert!(error.still_queued(), "{error}");
+        assert!(!error.safe_to_retry(), "{error}");
         assert!(fake.runs().is_empty());
         assert_eq!(
             pending_prompts(root).expect("pending").len(),
@@ -9771,6 +10335,10 @@ mod tests {
             None,
             "nothing was queued by the given-up send"
         );
+        // Nothing queued and nothing typed: the one pending ending that is safe to resend
+        // (#2874 agentctl-send-pending-no-recipient).
+        assert!(!error.still_queued(), "{error}");
+        assert!(error.safe_to_retry(), "{error}");
     }
 
     #[test]

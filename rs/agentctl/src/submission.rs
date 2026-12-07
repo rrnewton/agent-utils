@@ -321,6 +321,32 @@ pub trait PromptTerminal {
     }
 }
 
+/// A [`PromptTerminal`] that tells `runtime` about each input effect the terminal confirmed
+/// ([`AgentRuntime::note_input_written`]): the paste written, a key sent.
+struct NotingTerminal<'a> {
+    inner: &'a dyn PromptTerminal,
+    runtime: &'a dyn AgentRuntime,
+}
+
+impl PromptTerminal for NotingTerminal<'_> {
+    fn read_screen(&self, pane_id: &str) -> Result<String> {
+        self.inner.read_screen(pane_id)
+    }
+    fn send_text(&self, pane_id: &str, text: &str) -> Result<()> {
+        self.inner.send_text(pane_id, text)?;
+        self.runtime.note_input_written(crate::agent::INPUT_PASTE);
+        Ok(())
+    }
+    fn send_keys(&self, pane_id: &str, keys: &str) -> Result<()> {
+        self.inner.send_keys(pane_id, keys)?;
+        self.runtime.note_input_written(crate::agent::INPUT_KEY);
+        Ok(())
+    }
+    fn composer_probe(&self, pane_id: &str, harness: &str) -> Option<ComposerProbe> {
+        self.inner.composer_probe(pane_id, harness)
+    }
+}
+
 /// A prompt terminal that runs each input effect between recipient checks.
 ///
 /// Every write, including each submission-key retry inside [`submit_verified`],
@@ -986,6 +1012,23 @@ fn composer_is_this_text(view: &ComposerView, text: &str) -> bool {
         return region.contains(&format!("[Pasted Content {} chars]", text.chars().count()));
     }
     false
+}
+
+/// Whether the composer `screen` draws for `harness` holds the prompt `text` (its words, a
+/// fragment, or a paste placeholder of its size), or `None` when no composer can be recognised
+/// there: what a failed delivery reads to say whether its prompt sits unsubmitted in the target
+/// pane (#2875 agentctl-misroute-quarantine-busy-target).
+pub(crate) fn composer_holds_prompt(harness: &str, screen: &str, text: &str) -> Option<bool> {
+    let view = composer_view(harness, screen)?;
+    Some(staged(&view, text, 0) || composer_is_this_text(&view, text))
+}
+
+/// Whether `view`'s composer holds exactly the words of `text` (white space aside), not a
+/// fragment of them or a placeholder of their size: the only composer content a first delivery
+/// may take for its own prompt (#2874).
+fn composer_is_exactly_this_text(view: &ComposerView, text: &str) -> bool {
+    let solid = squash(&view.composer_solid);
+    !solid.is_empty() && solid == squash(text)
 }
 
 /// Whether `view`'s composer holds one paste placeholder and nothing else solid: on a stranded
@@ -1713,6 +1756,13 @@ pub fn submit_verified(
     timeouts: SubmitTimeouts,
     runtime: &dyn AgentRuntime,
 ) -> Result<Submission> {
+    // Every input effect the terminal confirms is noted to the runtime, so a delivery that fails
+    // later can say whether its prompt reached the pane (#2875).
+    let noting = NotingTerminal {
+        inner: terminal,
+        runtime,
+    };
+    let terminal: &dyn PromptTerminal = &noting;
     let placeholders_before = terminal
         .read_screen(pane_id)
         .ok()
@@ -1816,10 +1866,18 @@ fn submit_verified_typed(
         if let Some(before) = composer_view(harness, &screen) {
             // Stranded own paste for THIS prompt (a pending retry): press
             // Enter only, never re-type. Bare Enter on our text submits it
-            // once; on an empty composer it would be harmless.
+            // once; on an empty composer it would be harmless. Only a pass
+            // after one that typed it (a stranded retry) may take a fragment
+            // or a placeholder of the prompt's size for ours; on a first
+            // delivery only the prompt's exact words are, and anything else in
+            // the composer is a draft agentctl did not type, refused below
+            // untyped with no key pressed on it (#2874 MUST e: a foreign
+            // paste of the same line count was submitted here).
             if composer_draft(&before).is_some()
-                && (composer_is_this_text(&before, text)
-                    || (runtime.stranded_retry() && holds_one_placeholder_only(&before)))
+                && ((runtime.stranded_retry()
+                    && (composer_is_this_text(&before, text)
+                        || holds_one_placeholder_only(&before)))
+                    || composer_is_exactly_this_text(&before, text))
                 && !blocked(harness, &screen)
             {
                 let key = submit_key(harness, &before, runtime);
@@ -3394,6 +3452,40 @@ mod tests {
     }
 
     #[test]
+    fn a_foreign_draft_that_is_a_fragment_of_the_prompt_is_refused_with_no_key() {
+        // #2874 MUST (e), #2876 Case C: someone left words in the composer that happen to be a
+        // fragment of the prompt being delivered. On a first delivery that is no proof the text
+        // is ours: nothing is typed and no key is pressed on it (the stranded-flush branch
+        // pressed Enter here).
+        let screen = FakeScreen::new("claude", false);
+        screen.state().composer = "please review the parser".to_owned();
+        let reason = refusal(submit(
+            &screen,
+            "please review the parser change and report the verdict",
+        ));
+        assert!(reason.contains("refusing to append"), "{reason}");
+        let state = screen.state();
+        assert!(
+            state.pastes.is_empty() && state.keys.is_empty(),
+            "{state:?}"
+        );
+        assert_eq!(state.composer, "please review the parser", "left as it was");
+    }
+
+    #[test]
+    fn a_foreign_draft_in_a_codex_composer_is_refused_with_no_key() {
+        let screen = FakeScreen::new("codex", false);
+        screen.state().composer = "an operator's unsent note".to_owned();
+        let reason = refusal(submit(&screen, "mine"));
+        assert!(reason.contains("refusing to append"), "{reason}");
+        let state = screen.state();
+        assert!(
+            state.pastes.is_empty() && state.keys.is_empty(),
+            "{state:?}"
+        );
+    }
+
+    #[test]
     fn late_composer_is_awaited_before_typing() {
         let screen = FakeScreen::new("claude", false);
         screen.state().dialog = true;
@@ -3576,14 +3668,14 @@ mod tests {
     }
 
     #[test]
-    fn a_lone_chip_counted_as_its_line_count_is_flushed_with_a_bare_enter_on_any_attempt() {
+    fn a_lone_chip_counted_as_its_line_count_is_flushed_with_a_bare_enter_on_a_stranded_retry() {
         // #884 follow-up busy-evidence (b): a previous pass left our paste in
         // the composer as one collapsed chip, drawn [Pasted text #264 +3
         // lines] for a 3-line notice (the build counts lines, not line
-        // breaks). Even a fresh, non-stranded attempt recognises it through
-        // the shared line-count matcher and presses one bare Enter; it never
-        // types the text again. Screen shape from a real busy Claude Code
-        // pane (chip in the composer, paste-hint footer).
+        // breaks). The retry that pass recorded (stranded) recognises it
+        // through the shared line-count matcher and presses one bare Enter; it
+        // never types the text again. Screen shape from a real busy Claude
+        // Code pane (chip in the composer, paste-hint footer).
         let text = "watcher notice line one is long enough to wrap across the pane\n\
                     - second line of the notice also long enough to wrap around\n\
                     read the reply and give the agent its next task or stop it";
@@ -3592,12 +3684,40 @@ mod tests {
             claude_screen(&["• earlier"], "[Pasted text #264 +3 lines]", PASTE_STATUS),
             claude_screen(&["• earlier"], "", IDLE_STATUS),
         );
-        let clock = Clock::default();
+        let clock = stranded_clock(5.0);
         let outcome = submit_verified(&replay, "w1:p1", "claude", text, in_lock_timeouts(), &clock);
         let receipt = receipt(outcome);
         assert_eq!(receipt.key_presses, 1, "{receipt:?}");
         assert!(replay.pastes.lock().unwrap().is_empty(), "never retyped");
         assert_eq!(replay.keys.lock().unwrap().as_slice(), ["Enter"]);
+    }
+
+    #[test]
+    fn a_first_delivery_refuses_a_chip_of_its_size_that_no_pass_of_ours_typed() {
+        // #2874 MUST (e), #2876 Case C: on a first delivery a paste chip of the
+        // prompt's line count is not evidence the chip is ours: it may be a
+        // paste someone else left in the composer. The delivery refuses
+        // untyped and presses no key on it.
+        let text = "watcher notice line one is long enough to wrap across the pane\n\
+                    - second line of the notice also long enough to wrap around\n\
+                    read the reply and give the agent its next task or stop it";
+        let replay = Replay::new(
+            claude_screen(&["• earlier"], "[Pasted text #264 +3 lines]", IDLE_STATUS),
+            claude_screen(&["• earlier"], "[Pasted text #264 +3 lines]", IDLE_STATUS),
+            claude_screen(&["• earlier"], "[Pasted text #264 +3 lines]", IDLE_STATUS),
+        );
+        let clock = Clock::default();
+        let reason = refusal(submit_verified(
+            &replay,
+            "w1:p1",
+            "claude",
+            text,
+            in_lock_timeouts(),
+            &clock,
+        ));
+        assert!(reason.contains("nothing was typed"), "{reason}");
+        assert!(replay.pastes.lock().unwrap().is_empty(), "nothing typed");
+        assert!(replay.keys.lock().unwrap().is_empty(), "no key pressed");
     }
 
     #[test]

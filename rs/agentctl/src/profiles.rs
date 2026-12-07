@@ -2560,18 +2560,83 @@ const MAX_SEND_DEADLINE_SECONDS: f64 = 86_400.0;
 /// Largest `settings.json` read.
 const MAX_SETTINGS_BYTES: u64 = 64 * 1024;
 
+/// The `settings.json` key that bounds how long a prompt may wait in a queue untyped before it
+/// is set aside and its sender told it was never typed (#2874 agentctl-send-pending-no-recipient).
+pub(crate) const PENDING_EXPIRY_KEY: &str = "pending_expiry_seconds";
+
+/// The pending bound when the registry's `settings.json` does not set one: 6 hours from the
+/// prompt's `queued_at` (liaison-approved, #2874). A prompt's own `--ttl` wins when it is set.
+pub(crate) const DEFAULT_PENDING_EXPIRY: Duration = Duration::from_secs(6 * 3600);
+
+/// Longest `pending_expiry_seconds` accepted: seven days.
+const MAX_PENDING_EXPIRY_SECONDS: f64 = 7.0 * 86_400.0;
+
+/// The `settings.json` key for the age at which a still-pending prompt is stale: the watcher
+/// reports it and tells its sender once (#2874). `watch-agents --queue-stale-minutes` overrides
+/// it when given.
+pub(crate) const QUEUE_STALE_KEY: &str = "queue_stale_seconds";
+
+/// The stale threshold when neither the watcher flag nor `settings.json` sets one: 10 minutes.
+pub(crate) const DEFAULT_QUEUE_STALE: Duration = Duration::from_secs(600);
+
+/// Longest `queue_stale_seconds` accepted: one day.
+const MAX_QUEUE_STALE_SECONDS: f64 = 86_400.0;
+
 /// The registry's send deadline from `registry/settings.json` (`send_deadline_seconds`, positive
 /// seconds, at most one day), else [`DEFAULT_SEND_DEADLINE`]. A missing file or key is the
 /// default without comment. A file or value that cannot be used is also the default, with a
 /// warning for the caller to print: a damaged settings file must never stop a send.
 pub(crate) fn send_deadline(registry: &Path) -> (Duration, Option<String>) {
+    seconds_setting(
+        registry,
+        SEND_DEADLINE_KEY,
+        DEFAULT_SEND_DEADLINE,
+        MAX_SEND_DEADLINE_SECONDS,
+        "send deadline",
+    )
+}
+
+/// The registry's pending bound (`pending_expiry_seconds`, positive seconds, at most seven
+/// days), else [`DEFAULT_PENDING_EXPIRY`], read as [`send_deadline`] reads its key.
+pub(crate) fn pending_expiry(registry: &Path) -> (Duration, Option<String>) {
+    seconds_setting(
+        registry,
+        PENDING_EXPIRY_KEY,
+        DEFAULT_PENDING_EXPIRY,
+        MAX_PENDING_EXPIRY_SECONDS,
+        "pending bound",
+    )
+}
+
+/// The registry's stale threshold (`queue_stale_seconds`, positive seconds, at most one day),
+/// else [`DEFAULT_QUEUE_STALE`], read as [`send_deadline`] reads its key.
+pub(crate) fn queue_stale(registry: &Path) -> (Duration, Option<String>) {
+    seconds_setting(
+        registry,
+        QUEUE_STALE_KEY,
+        DEFAULT_QUEUE_STALE,
+        MAX_QUEUE_STALE_SECONDS,
+        "stale threshold",
+    )
+}
+
+/// One positive-seconds key of `registry/settings.json`, at most `maximum`, else `default`. A
+/// missing file or key is the default without comment; a file or value that cannot be used is
+/// the default with a warning naming `what`. Keys this build does not know are ignored.
+fn seconds_setting(
+    registry: &Path,
+    key: &str,
+    default: Duration,
+    maximum: f64,
+    what: &str,
+) -> (Duration, Option<String>) {
     let path = registry.join(SETTINGS_FILE);
     let fallback = |problem: String| {
         (
-            DEFAULT_SEND_DEADLINE,
+            default,
             Some(format!(
-                "{problem}; using the default send deadline of {} s",
-                DEFAULT_SEND_DEADLINE.as_secs()
+                "{problem}; using the default {what} of {} s",
+                default.as_secs()
             )),
         )
     };
@@ -2583,7 +2648,7 @@ pub(crate) fn send_deadline(registry: &Path) -> (Duration, Option<String>) {
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return (DEFAULT_SEND_DEADLINE, None);
+            return (default, None);
         }
         Err(error) => return fallback(format!("cannot read {}: {error}", path.display())),
     }
@@ -2600,17 +2665,16 @@ pub(crate) fn send_deadline(registry: &Path) -> (Duration, Option<String>) {
     let Some(settings) = document.as_object() else {
         return fallback(format!("{} is not a JSON object", path.display()));
     };
-    match settings.get(SEND_DEADLINE_KEY) {
-        None | Some(Value::Null) => (DEFAULT_SEND_DEADLINE, None),
+    match settings.get(key) {
+        None | Some(Value::Null) => (default, None),
         Some(value) => match value
             .as_f64()
             .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
-            .filter(|seconds| *seconds <= MAX_SEND_DEADLINE_SECONDS)
+            .filter(|seconds| *seconds <= maximum)
         {
             Some(seconds) => (Duration::from_secs_f64(seconds), None),
             None => fallback(format!(
-                "{SEND_DEADLINE_KEY} in {} must be a positive number of seconds, at most \
-                 {MAX_SEND_DEADLINE_SECONDS}, got {value}",
+                "{key} in {} must be a positive number of seconds, at most {maximum}, got {value}",
                 path.display()
             )),
         },
@@ -2704,6 +2768,47 @@ mod tests {
                 "{warning}"
             );
         }
+        fs::remove_dir_all(&registry).unwrap();
+    }
+
+    #[test]
+    fn the_pending_bound_and_stale_threshold_are_named_settings_with_named_defaults() {
+        // #2874 MUST (b): both bounds are keys of the registry's settings.json beside the send
+        // deadline, with one named default each (6 hours, 10 minutes); a damaged value is the
+        // default with a warning naming the key; and a file carrying them leaves the send
+        // deadline read unchanged (reader skew: the reader ignores keys it does not know).
+        let registry = std::env::temp_dir().join(format!(
+            "agentctl-pending-bound-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&registry).unwrap();
+        assert_eq!(DEFAULT_PENDING_EXPIRY, Duration::from_secs(21_600));
+        assert_eq!(DEFAULT_QUEUE_STALE, Duration::from_secs(600));
+        assert_eq!(pending_expiry(&registry), (DEFAULT_PENDING_EXPIRY, None));
+        assert_eq!(queue_stale(&registry), (DEFAULT_QUEUE_STALE, None));
+        let write = |text: &str| fs::write(registry.join(SETTINGS_FILE), text).unwrap();
+        write(&format!(
+            r#"{{"{PENDING_EXPIRY_KEY}": 3600, "{QUEUE_STALE_KEY}": 120, "send_deadline_seconds": 300}}"#
+        ));
+        assert_eq!(
+            pending_expiry(&registry),
+            (Duration::from_secs(3_600), None)
+        );
+        assert_eq!(queue_stale(&registry), (Duration::from_secs(120), None));
+        assert_eq!(send_deadline(&registry), (Duration::from_secs(300), None));
+        write(r#"{"pending_expiry_seconds": 99999999, "queue_stale_seconds": -1}"#);
+        let (bound, warning) = pending_expiry(&registry);
+        assert_eq!(bound, DEFAULT_PENDING_EXPIRY);
+        let warning = warning.expect("a warning");
+        assert!(warning.contains("pending_expiry_seconds"), "{warning}");
+        assert!(
+            warning.contains("default pending bound of 21600 s"),
+            "{warning}"
+        );
+        let (threshold, warning) = queue_stale(&registry);
+        assert_eq!(threshold, DEFAULT_QUEUE_STALE);
+        assert!(warning.expect("a warning").contains("queue_stale_seconds"));
         fs::remove_dir_all(&registry).unwrap();
     }
 

@@ -493,7 +493,9 @@ impl AgentApi for TmuxBackend {
             );
         }
         runtime.input_started();
-        self.run(pane_id, text).map(|()| Submission::Unconfirmed)
+        self.run(pane_id, text)?;
+        runtime.note_input_written(crate::agent::INPUT_PROMPT);
+        Ok(Submission::Unconfirmed)
     }
 
     fn wait_agent_status(&self, pane_id: &str, status: &str, timeout_ms: u64) -> Result<()> {

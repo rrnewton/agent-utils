@@ -302,7 +302,10 @@ fn revive_delivers_three_queued_prompts_in_order_and_archives_none() {
     for (index, id) in ["m-1", "m-2", "m-3"].iter().enumerate() {
         agent::atomic_json(
             &queue.join(format!("{id}.json")),
-            &json!({"id": id, "text": format!("queued prompt {id}"), "queued_at": 100.0 + index as f64}),
+            // Queued moments ago: inside the registry's pending bound (#2874), which sets aside a
+            // prompt that waited six hours untyped.
+            &json!({"id": id, "text": format!("queued prompt {id}"),
+                    "queued_at": agent_queue::queue::unix_seconds() - 10.0 + index as f64}),
         )
         .unwrap();
     }

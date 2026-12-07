@@ -382,6 +382,11 @@ enum Commands {
         after_help = "Examples:\n  agentctl cancel reviewer review-1\n  agentctl cancel reviewer hold-3 --reason superseded\n\nThe tombstone is QUEUE/cancel/MESSAGE_ID.json. A drain checks it after taking the prompt and before\ntyping, so a prompt reported pending is never typed: the drain moves it to cancelled/. outcome is\npending, unknown (no such prompt yet; one that arrives later is set aside too), inflight (a drain\nhas taken it and may be typing it), too_late (typed or quarantined), or already_cancelled. Once a\nqueue has a tombstone, the other edition refuses to drain it."
     )]
     Cancel(Cancel),
+    /// Say where one sent prompt ended: delivered (to which pane), still in transit, filed failed (and whether it reached the pane), or set aside
+    #[command(
+        after_help = "Examples:\n  agentctl receipt reviewer review-1\n  agentctl receipt reviewer 01796601875304671607-3287431\n\nEvery send prints its message_id and, when it did not end delivered, the receipt command for it\n(#2874 agentctl-send-pending-no-recipient). The receipt reads the agent's queue without changing it\nand prints one JSON document: agent, message_id, sender, state, pane, and resend, which says what\nthe sender should do. state is one of:\n  delivered  confirmed; pane is the pane it reached, delivery_state processed or queued (taken into\n             the queue of a running turn), evidence the transcript proof when one decided it\n  pending    still queued; the next drain (the running watch, any later send, agentctl drain)\n             types it, or the registry's pending bound (pending_expiry_seconds, default 6 h)\n             sets it aside untyped\n  held       queued but not typed while an incomplete rename or revive leaves the agent's\n             generation unsure; reason names it, and it is delivered once that completes\n  inflight   a drain is typing it now\n  failed     filed in failed/ and never typed again; reason says why, and reached_pane (yes or no,\n             with reached_pane_evidence) says whether its text reached the target pane: yes means\n             do not resend (it would duplicate), no means resending is safe; acknowledged is true\n             once `agentctl failed ack` archived it\n  cancelled  set aside untyped (a tombstone, --ttl expiry, --supersede-key, queue retire, or\n             revive); reason and detail say which\n  unknown    the queue never held this id\nExit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. The running\n`agentctl watch-agents` also tells a registered sender once about each of its prompts filed\nfailed, with the same reached_pane answer."
+    )]
+    Receipt(Receipt),
     /// Inspect blocking questions; reveal collapsed forms without selecting or submitting
     #[command(after_help = "Example: agentctl prompts reviewer")]
     Prompts(Named),
@@ -1435,6 +1440,48 @@ struct ApprovalAnswer {
     reason: Option<String>,
 }
 
+/// The watchers' stale threshold (#2874): `--queue-stale-minutes` when given, else the
+/// registry's `settings.json` `queue_stale_seconds`, else 10 minutes.
+fn queue_stale(registry: &Path, minutes: Option<u16>) -> Duration {
+    if let Some(minutes) = minutes {
+        return Duration::from_secs(u64::from(minutes) * 60);
+    }
+    let (threshold, warning) = crate::profiles::queue_stale(registry);
+    if let Some(warning) = warning {
+        eprintln!("agentctl: {warning}");
+    }
+    threshold
+}
+
+/// Name a send's recipient in its JSON (#2874 agentctl-send-pending-no-recipient): the agent
+/// (`agent`), the pane its record names (`pane`), and, unless the prompt was delivered, the
+/// `agentctl receipt` command that says where it ended. A queue-only send returns before any
+/// drain, so this is how its sender follows it to a definite state.
+fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
+    manager: &crate::subagents::ManagedAgents<'_, A>,
+    target: &str,
+    document: &mut Value,
+) {
+    if !document.is_object() {
+        return;
+    }
+    if document.get("agent").is_none() {
+        document["agent"] = json!(target);
+    }
+    if document.get("pane").is_none() {
+        if let Some(pane) = manager.recorded_pane(target) {
+            document["pane"] = json!(pane);
+        }
+    }
+    let delivered = document["outcome"] == "delivered";
+    if let Some(identifier) = document["message_id"]
+        .as_str()
+        .filter(|identifier| !delivered && !identifier.is_empty())
+    {
+        document["receipt"] = json!(format!("agentctl receipt {target} {identifier}"));
+    }
+}
+
 /// `agentctl approve` or `agentctl deny` (`#671 headless-approval-surface`).
 fn answer_prompt<A: crate::subagents::ManagedApi + ?Sized>(
     manager: &crate::subagents::ManagedAgents<'_, A>,
@@ -1549,9 +1596,9 @@ struct Watch {
     /// Directory for health.json and pass-progress.json (default: $XDG_STATE_HOME/agentctl/watch)
     #[arg(long, value_name = "DIR")]
     state_dir: Option<PathBuf>,
-    /// Minutes a queued prompt may stay pending before the pass reports it as stale, naming the agent and the age (default: 10)
-    #[arg(long, default_value = "10", value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(1..=1440))]
-    queue_stale_minutes: u16,
+    /// Minutes a queued prompt may stay pending before the pass reports it as stale, naming the agent and the age (default: queue_stale_seconds in the registry's settings.json, else 10 minutes)
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(1..=1440))]
+    queue_stale_minutes: Option<u16>,
     /// Override one watch duty for this run, repeatable: NAME=on|off with NAME one of notify, status_requests, tab_hygiene, unit_repair, herdr, slot_images, restore_check, queue_drain (default: config, else all on). An unknown name is refused. Example: --duty unit_repair=off runs hygiene and notices without ever restarting an owner-managed bridge unit
     #[arg(long = "duty", value_name = "NAME=on|off", value_parser = duty_override)]
     duties: Vec<String>,
@@ -1649,9 +1696,9 @@ struct WatchAgents {
     /// Say on standard error what each pass checks: every agent's status and how long its check took, and the pass's totals
     #[arg(long)]
     verbose: bool,
-    /// Minutes a queued prompt may stay pending before the pass reports it as stale, naming the agent and the age; every pass drains the queues first (default: 10). A stale queue held by a refusal that typed nothing (an unreadable composer, a refused recipient check, a draft in the editor) is escalated once per hold: the coordinator is told, or, when the held queue is the coordinator's own, each local agent with a message held there and the first --notice-fallback (with no fallback, one owner alarm is raised instead)
-    #[arg(long, default_value = "10", value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(1..=1440))]
-    queue_stale_minutes: u16,
+    /// Minutes a queued prompt may stay pending before the pass reports it as stale, naming the agent and the age, and before each registered sender of such a prompt is told once that it is still pending; every pass drains the queues first (default: queue_stale_seconds in the registry's settings.json, else 10 minutes). A stale queue held by a refusal that typed nothing (an unreadable composer, a refused recipient check, a draft in the editor) is escalated once per hold: the coordinator is told, or, when the held queue is the coordinator's own, each local agent with a message held there and the first --notice-fallback (with no fallback, one owner alarm is raised instead)
+    #[arg(long, value_name = "MINUTES", value_parser = clap::value_parser!(u16).range(1..=1440))]
+    queue_stale_minutes: Option<u16>,
     /// Agent told about the coordinator's own queue or composer, which a notice never waits in; repeatable, tried in order, skipping any agent whose own queue is stuck (default: none). Such a notice (owner requests stuck in the coordinator's queue, a delivery jam, a held queue, a draft in its editor) otherwise goes to no agent: it is logged and one owner alarm is raised (--owner-alarm-bridge)
     #[arg(long = "notice-fallback", value_name = "NAME")]
     notice_fallback: Vec<String>,
@@ -2296,7 +2343,7 @@ struct Send {
     /// Hard wall-clock limit in seconds for the whole send, counted from its start: waits for the agent's lock, the queue and pane locks, and readiness all end by then, and a send that has not typed its prompt gives up with exit 75, leaving the prompt pending (safe to retry) and every lock released. A prompt being typed is finished first (bounded by --working-timeout). Interactive agents only (default: send_deadline_seconds in the registry's settings.json, else 600)
     #[arg(long, value_name = "SECONDS", value_parser = positive_seconds)]
     deadline: Option<f64>,
-    /// Queue the prompt and return at once with outcome pending, without waiting for the agent's pane: for messages that must never block on a mid-turn agent, such as a coordinator's or a restore's. The prompt is durable in the queue; the running `agentctl watch` types it on its next pass (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), as does any later send or `agentctl drain`. Interactive agents only (headless and cloud sends already return once journaled)
+    /// Queue the prompt and return at once with outcome pending, without waiting for the agent's pane: for messages that must never block on a mid-turn agent, such as a coordinator's or a restore's. The prompt is durable in the queue; the running `agentctl watch` types it on its next pass (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), as does any later send or `agentctl drain`. The JSON names the recipient (`agent`, `pane`) and `receipt`, the `agentctl receipt NAME ID` command that says where the prompt ended; the running watch-agents tells a registered sender once if it is filed failed. Interactive agents only (headless and cloud sends already return once journaled)
     #[arg(long, conflicts_with_all = ["urgent", "deadline"])]
     queue_only: bool,
     #[command(flatten)]
@@ -2384,6 +2431,14 @@ struct Cancel {
     /// Why, recorded in the tombstone and in the cancelled item (default: cancelled)
     #[arg(long, default_value = "cancelled", value_name = "TEXT")]
     reason: String,
+}
+#[derive(Args)]
+struct Receipt {
+    #[command(flatten)]
+    agent: Named,
+    /// Queue message ID the send printed (its message_id), or the --message-id it was given
+    #[arg(value_name = "MESSAGE_ID")]
+    message_id: String,
 }
 #[derive(Args)]
 struct Read {
@@ -3925,7 +3980,7 @@ fn emit_agent_failure(
 ) -> i32 {
     if let Some(message) = error.undelivered() {
         if let Err(output) = write_json(
-            &json!({"outcome": error.outcome().map(QueueOutcome::as_str), "message_id": message.message_id, "artifact": message.artifact, "error": error.to_string(), "safe_to_retry": error.safe_to_retry()}),
+            &json!({"outcome": error.outcome().map(QueueOutcome::as_str), "message_id": message.message_id, "artifact": message.artifact, "error": error.to_string(), "safe_to_retry": error.safe_to_retry(), "still_queued": error.still_queued(), "resend": error.resend()}),
         ) {
             print_failure(service_log, format_args!("{output}"));
             if let Some(context) = stop_context {
@@ -5817,7 +5872,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     check_only: value.check_only,
                     wrkslots: crate::subagents::project_wrkslots(&args.registry),
                     state_dir: value.state_dir,
-                    queue_stale: Duration::from_secs(u64::from(value.queue_stale_minutes) * 60),
+                    queue_stale: queue_stale(&args.registry, value.queue_stale_minutes),
                 },
                 crate::tab_order::socket_for(&args.herdr_bin).as_deref(),
             );
@@ -5936,7 +5991,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 loop_repeats: usize::try_from(value.loop_repeats).unwrap_or(3),
                 loop_hold: Duration::from_secs(value.loop_minutes * 60),
                 step_history: crate::work_state::StepHistory::load(&value.step_history),
-                queue_stale: Duration::from_secs(u64::from(value.queue_stale_minutes) * 60),
+                queue_stale: queue_stale(&args.registry, value.queue_stale_minutes),
                 notice_fallback: value.notice_fallback,
                 standing: value.standing,
             };
@@ -7590,6 +7645,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     match deliver(target, &stamped, message_id.as_deref()) {
                         Ok(mut document) => {
                             document["agent"] = json!(target);
+                            name_recipient(&manager, target, &mut document);
                             recipients.push(target.clone());
                             deliveries.push(document);
                         }
@@ -7618,7 +7674,28 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             } else {
                 let (target, fields, message_id) = &targets[0];
                 let stamped = sender_header::stamp_with_fields(&raw_text, &sender, route, fields);
-                let mut document = deliver(target, &stamped, message_id.as_deref())?;
+                let mut document = match deliver(target, &stamped, message_id.as_deref()) {
+                    Ok(document) => document,
+                    // A send that did not end delivered still names its recipient and how to
+                    // follow it (#2874 agentctl-send-pending-no-recipient).
+                    Err(Failure::Agent(error)) if error.undelivered().is_some() => {
+                        let message = error.undelivered().expect("checked undelivered");
+                        let mut document = json!({
+                            "outcome": error.outcome().map(QueueOutcome::as_str),
+                            "message_id": message.message_id,
+                            "artifact": message.artifact,
+                            "error": error.to_string(),
+                            "safe_to_retry": error.safe_to_retry(),
+                            "still_queued": error.still_queued(),
+                            "resend": error.resend(),
+                        });
+                        name_recipient(&manager, target, &mut document);
+                        write_json(&document).map_err(Failure::Output)?;
+                        return Ok(error.exit_code());
+                    }
+                    Err(error) => return Err(error),
+                };
+                name_recipient(&manager, target, &mut document);
                 if value.to_manager {
                     document["to_manager"] = json!(true);
                     document["recipient"] = json!(target);
@@ -7719,6 +7796,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         }
         Commands::Cancel(value) => {
             manager.cancel_message(&value.agent.name, &value.message_id, &value.reason)?
+        }
+        Commands::Receipt(value) => {
+            let (document, code) = manager.receipt(&value.agent.name, &value.message_id)?;
+            write_json(&document).map_err(Failure::Output)?;
+            return Ok(code);
         }
         Commands::Drain(value) => {
             let options = DrainOptions {

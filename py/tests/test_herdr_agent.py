@@ -1498,7 +1498,11 @@ def test_send_cli_emits_structured_distinct_failure(monkeypatch: pytest.MonkeyPa
         "error": "busy",
         "message_id": "m",
         "outcome": "pending",
-        "safe_to_retry": True,
+        # #2874: still queued, so a resend under a new id would deliver it twice.
+        "safe_to_retry": False,
+        "still_queued": True,
+        "resend": "do not resend: it is still queued and a later drain types it; follow it "
+                  "with the receipt command",
     }
 
     failed_artifact = str(tmp_path / "failed" / "m2.json")
@@ -1510,7 +1514,8 @@ def test_send_cli_emits_structured_distinct_failure(monkeypatch: pytest.MonkeyPa
         ),
     )
     assert agent_cli.main(["send", "--pane", "w1:p1", "hello"]) == 76
-    assert json.loads(capsys.readouterr().out)["safe_to_retry"] is False
+    possibly = json.loads(capsys.readouterr().out)
+    assert possibly["safe_to_retry"] is False and possibly["still_queued"] is False
 
 
 def test_drain_cli_distinguishes_quarantine_from_pending(
@@ -1611,10 +1616,14 @@ def test_stop_refusal_changes_leave_ordinary_send_pending_json_and_stderr_unchan
     assert run(arguments) == error.exit_code
     captured = capsys.readouterr()
     assert captured.err == ""
-    assert json.loads(captured.out) == {
+    document = json.loads(captured.out)
+    # #2874: the pending prompt is still queued, so neither ending is safe to resend.
+    assert {key: document[key] for key in ("outcome", "message_id", "artifact", "error",
+                                           "safe_to_retry", "still_queued")} == {
         "outcome": error.outcome, "message_id": "m", "artifact": "retained.json",
-        "error": str(error), "safe_to_retry": not possibly_submitted,
+        "error": str(error), "safe_to_retry": False, "still_queued": not possibly_submitted,
     }
+    assert document["resend"].startswith("do not resend")
 
 
 def test_a_prompt_too_large_to_type_is_refused_and_a_long_one_warned_about() -> None:

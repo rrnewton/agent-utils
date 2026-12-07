@@ -22,7 +22,9 @@ if _PKG_PARENT not in sys.path:
 from agentctl import __version__, sender_header
 from agentctl.agent import Target, _shown_error, display_path, drain, read, send, status
 from agentctl.client import HerdrClient
-from agentctl.errors import AgentPending, AgentPossiblySubmitted, HerdrRunError
+from agentctl.errors import (
+    AgentPending, AgentPossiblySubmitted, HerdrRunError, resend_decision, safe_to_retry, still_queued,
+)
 from agentctl.subagents import ManagedAgents
 from agentctl.stop_recovery import StopRecoveryParser, stop_refusal_message
 
@@ -316,7 +318,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             "message_id": exc.message_id,
             "artifact": exc.artifact,
             "error": str(exc),
-            "safe_to_retry": isinstance(exc, AgentPending),
+            "safe_to_retry": safe_to_retry(exc),
+            "still_queued": still_queued(exc),
+            "resend": resend_decision(exc),
         }
         json.dump(
             pending if getattr(args, "show_tokens", False) else redact_token_values(pending),

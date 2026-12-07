@@ -1010,6 +1010,11 @@ struct WatchState {
     /// so each is reported once; forgotten once older than [`QUARANTINE_LOOKBACK_SECONDS`].
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     quarantines_reported: BTreeMap<String, f64>,
+    /// The sender-notice ledger (#2874 agentctl-send-pending-no-recipient), kept in its own
+    /// file, `delivery-notices.json` beside this state, never in this state's JSON: an older
+    /// watcher that rewrites the state cannot drop it (it never opens that file).
+    #[serde(skip)]
+    delivery_notices: DeliveryNotices,
     /// For each agent whose stale queue is held by a refusal that typed nothing and was
     /// escalated (#834), the kind of refusal escalated, so one hold is told once.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -1324,15 +1329,18 @@ pub struct QuarantinedPrompt {
     pub error: String,
     /// Whether it is one of the owner's chat requests.
     pub owner: bool,
+    /// Whether its text reached the target pane (`yes` or `no`), with the evidence, as the drain
+    /// that filed it recorded (#2875); `None` for a filing made before drains recorded it.
+    pub reached_pane: Option<(String, String)>,
 }
 
 /// How far back a probable-misroute quarantine is reported: one older than this, found when the
 /// watcher starts, is history rather than news.
 const QUARANTINE_LOOKBACK_SECONDS: f64 = 6.0 * 3600.0;
 
-/// A prompt a drain filed in `failed/` without holding the queue behind it (#2804
-/// agentctl-queue-undeliverable-head-blocks): its text can never be typed, or its delivery
-/// attempts ran out.
+/// A prompt a drain filed in `failed/` (#2804 agentctl-queue-undeliverable-head-blocks): its text
+/// can never be typed, its delivery attempts ran out, or (#2874 agentctl-send-pending-no-recipient)
+/// its delivery ended possibly submitted, which is never retried either.
 #[derive(Clone, Debug)]
 pub struct UndeliveredFiling {
     /// The agent whose queue holds it.
@@ -1352,12 +1360,76 @@ pub struct UndeliveredFiling {
     pub sender: String,
     /// Whether it is one of the owner's chat requests.
     pub owner: bool,
+    /// Whether its text reached the target pane (`yes` or `no`), with the evidence, as the drain
+    /// that filed it recorded (#2875); `None` for a filing made before drains recorded it.
+    pub reached_pane: Option<(String, String)>,
+}
+
+/// `reached_pane` and its evidence from a failed record, when the drain recorded them.
+fn recorded_reach(document: &serde_json::Map<String, Value>) -> Option<(String, String)> {
+    let answer = document.get("reached_pane").and_then(Value::as_str)?;
+    let evidence = document
+        .get("reached_pane_evidence")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    Some((answer.to_owned(), evidence.chars().take(300).collect()))
 }
 
 /// Key prefix, in the watcher state's quarantine map, of an undelivered-filing notice already
 /// sent to one recipient (#2804). Such a key is kept for as long as its filing stays in
 /// `failed/`, however old: a watcher that was down longer than a lookback still tells.
 const UNDELIVERED_KEY: &str = "undelivered:";
+
+/// The senders' delivery-notice ledger (#2874 agentctl-send-pending-no-recipient), persisted as
+/// `delivery-notices.json` in the watch state directory, a file older watchers never open.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct DeliveryNotices {
+    /// When this watcher began telling senders: a filing or set-aside older than this was there
+    /// before the notices began and is left to the recipient's digest, so a first pass does not
+    /// flood senders with history.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notices_since: Option<f64>,
+    /// Each notice queued, keyed `KIND:AGENT/ID->SENDER`, with when it was queued; a key lasts as
+    /// long as the record it is about stays in that state, so each is told once.
+    #[serde(default)]
+    told: BTreeMap<String, f64>,
+}
+
+/// The file name of [`DeliveryNotices`] beside the watch state.
+const DELIVERY_NOTICES_FILE: &str = "delivery-notices.json";
+
+/// One prompt a registered sender is told about by [`report_sender_states`] (#2874): still
+/// pending past the stale threshold, held untyped because its recipient's generation is unsure,
+/// or set aside untyped at the registry's pending bound.
+#[derive(Clone, Debug)]
+pub struct SenderState {
+    /// The agent whose queue holds it.
+    pub agent: String,
+    /// Its queue message ID.
+    pub id: String,
+    /// Its record.
+    pub path: PathBuf,
+    /// Who sent it, as the record or its sender header says.
+    pub sender: String,
+    /// The first line of its message after any sender header, cut short.
+    pub excerpt: String,
+    /// When it was queued, in Unix seconds.
+    pub queued_at: f64,
+    /// What it is now.
+    pub kind: SenderStateKind,
+}
+
+/// What a [`SenderState`] prompt is now.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SenderStateKind {
+    /// Queued and not typed yet, with the reason its last drain recorded, if any.
+    Pending(Option<String>),
+    /// Queued and deliberately not typed: the agent's generation is unsure (an incomplete
+    /// rename or revive journal reserves its name), named here.
+    Held(String),
+    /// Set aside untyped at the registry's pending bound, when, and the recorded detail.
+    Expired(f64, String),
+}
 
 /// One process in a managed session's scope whose working directory is
 /// under a masked path (#2163 interim watch guard).
@@ -1465,6 +1537,13 @@ pub trait Probe {
     /// queues could not be read, so no notice state is pruned on a guess. The default reads
     /// none.
     fn undelivered_filings(&mut self) -> Option<Vec<UndeliveredFiling>> {
+        None
+    }
+    /// Every interactive agent's pending prompts (with any generation hold on the agent) and
+    /// the prompts set aside untyped at the registry's pending bound, for the sender notices of
+    /// #2874; `None` when the queues could not be read, so no notice state is pruned on a
+    /// guess. The default reads none.
+    fn sender_states(&mut self) -> Option<Vec<SenderState>> {
         None
     }
     /// Red flags for agent-teams declarations delivering through this
@@ -4452,6 +4531,7 @@ fn watch_agents_once(
     let owner_waits = report_waiting_owner_prompts(probe, notifier, state, now, options);
     let quarantines = report_quarantines(probe, notifier, state, now, options);
     let undelivered = report_undelivered(probe, notifier, state, now, options);
+    let sender_states = report_sender_states(probe, notifier, state, now, options);
     // Idle sweep (#731 agentctl-paste-tail-flush): submit a draft of ours
     // that has sat unsent in an idle agent's editor, on this pass's own
     // screens so no second read is needed.
@@ -4543,7 +4623,7 @@ fn watch_agents_once(
             Some(json!({"agent": row.name, "new_messages": below}))
         })
         .collect();
-    json!({
+    let mut report = json!({
         "schema": STATE_SCHEMA,
         "checked_at": now,
         "coordinator": options.coordinator,
@@ -4611,7 +4691,9 @@ fn watch_agents_once(
                 })
             })
             .collect::<Vec<_>>(),
-    })
+    });
+    report["sender_states"] = json!(sender_states);
+    report
 }
 
 /// The quick check between full passes (#675 watch-blocked-fast-alerts): read only the visible
@@ -6191,6 +6273,7 @@ fn report_quarantines(
             excerpt,
             error,
             owner,
+            reached_pane,
             ..
         } = &prompt;
         let error: String = error.chars().take(400).collect();
@@ -6209,7 +6292,24 @@ fn report_quarantines(
         // delivered to its target, so the sender is told to look before resending, never
         // to send it again blind, which duplicates a delivered request (#1427
         // agentctl-misroute-false-positive).
-        let text = if error.contains("cannot be attributed") {
+        // A filing that records whether the text reached the target pane (#2875) says so, and
+        // the resend follows from it; only an older filing falls back to the guesses below.
+        let text = if let Some((answer, evidence)) = reached_pane {
+            if answer == "yes" {
+                format!(
+                    "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
+                     MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: \
+                     {error}. It reached {agent}'s pane: {evidence}. Do not send it again: a \
+                     second copy would duplicate it."
+                )
+            } else {
+                format!(
+                    "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
+                     MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: \
+                     {error}. It did not reach {agent}'s pane: {evidence}. {resend}"
+                )
+            }
+        } else if error.contains("cannot be attributed") {
             format!(
                 "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
                  MISROUTE: {id}, beginning \"{excerpt}\". Why: {error}. It may have been \
@@ -6246,6 +6346,183 @@ fn report_quarantines(
     rows
 }
 
+/// The ledger key prefix of a [`SenderStateKind`].
+fn sender_state_key(kind: &SenderStateKind) -> &'static str {
+    match kind {
+        SenderStateKind::Pending(_) => "stale:",
+        SenderStateKind::Held(_) => "held:",
+        SenderStateKind::Expired(..) => "expired:",
+    }
+}
+
+/// Tell each registered sender, once per prompt, where its prompts stand when they did not end
+/// delivered and no filing notice covers them (#2874 agentctl-send-pending-no-recipient): still
+/// pending past the stale threshold, held untyped because the recipient's generation is unsure
+/// (an incomplete rename or revive), or set aside untyped at the registry's pending bound. Each
+/// line names the recipient, the message and what the sender should do: never resend a pending
+/// or held prompt (a later drain types it, or the bound sets it aside and says so), and resend
+/// an expired one, which was never typed. One notice per sender per pass lists every new line;
+/// a line counts as told once that notice is queued, and its record lasts while the prompt
+/// stays in that state. Expiries from before the watcher's first notice pass are left alone.
+/// Returns one row per prompt considered, for the pass report.
+fn report_sender_states(
+    probe: &mut dyn Probe,
+    notifier: &mut dyn Notifier,
+    state: &mut WatchState,
+    now: f64,
+    options: &WatchAgentsOptions,
+) -> Vec<Value> {
+    let Some(states) = probe.sender_states() else {
+        return Vec::new();
+    };
+    let notices_since = *state.delivery_notices.notices_since.get_or_insert(now);
+    let key_of = |item: &SenderState| {
+        format!(
+            "{}{}/{}->{}",
+            sender_state_key(&item.kind),
+            item.agent,
+            item.id,
+            item.sender
+        )
+    };
+    let live: BTreeSet<String> = states.iter().map(key_of).collect();
+    state.delivery_notices.told.retain(|key, _| {
+        !["stale:", "held:", "expired:"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            || live.contains(key)
+    });
+    let registered = probe.registered_names().unwrap_or_default();
+    let mut rows = Vec::new();
+    let mut lines: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    for item in &states {
+        let SenderState {
+            agent,
+            id,
+            path,
+            sender,
+            excerpt,
+            queued_at,
+            kind,
+        } = item;
+        if sender == agent || !registered.contains(sender.as_str()) {
+            continue;
+        }
+        let waited = ((now - queued_at).max(0.0) / 60.0) as u64;
+        let line = match kind {
+            SenderStateKind::Pending(_) if now - queued_at < options.queue_stale.as_secs_f64() => {
+                continue
+            }
+            SenderStateKind::Pending(reason) => format!(
+                "{id} to {agent} (\"{excerpt}\") is still pending after {waited} min and was not \
+                 typed{}. The watcher types it when {agent} is ready, or sets it aside untyped \
+                 at the registry's pending bound and tells you. Do not resend: `agentctl receipt \
+                 {agent} {id}` shows it.",
+                reason
+                    .as_deref()
+                    .map(|reason| format!(
+                        " (last attempt: {})",
+                        reason.chars().take(200).collect::<String>()
+                    ))
+                    .unwrap_or_default()
+            ),
+            SenderStateKind::Held(reason) => format!(
+                "{id} to {agent} (\"{excerpt}\") is HELD and was not typed: {}. It is delivered \
+                 once that completes, or set aside untyped at the registry's pending bound and \
+                 told. Do not resend: `agentctl receipt {agent} {id}` shows it.",
+                reason.chars().take(300).collect::<String>()
+            ),
+            SenderStateKind::Expired(at, _) if *at < notices_since => continue,
+            SenderStateKind::Expired(..) => format!(
+                "{id} to {agent} (\"{excerpt}\") was set aside untyped after {waited} min at \
+                 the registry's pending bound: it was NEVER typed, so sending it again is safe. \
+                 Its exact text is kept in {} (text).",
+                path.display()
+            ),
+        };
+        let key = key_of(item);
+        let mut row = json!({"agent": agent, "id": id, "sender": sender,
+                             "state": sender_state_key(kind).trim_end_matches(':')});
+        if state.delivery_notices.told.contains_key(&key) {
+            row["told"] = json!(true);
+        } else {
+            lines.entry(sender.clone()).or_default().push((key, line));
+        }
+        rows.push(row);
+    }
+    for (sender, items) in lines {
+        let keys: Vec<&str> = items.iter().map(|(key, _)| key.as_str()).collect();
+        if options.check_only {
+            for row in rows
+                .iter_mut()
+                .filter(|row| row["sender"] == sender.as_str())
+            {
+                if row.get("told").is_none() {
+                    row["due"] = json!(true);
+                }
+            }
+            continue;
+        }
+        let mut text = "[agentctl watch-agents] where your messages stand:".to_owned();
+        for (_, line) in &items {
+            text.push_str("\n- ");
+            text.push_str(line);
+        }
+        let message_id = format!(
+            "agent-watch-sender-states-{:016x}",
+            stable_hash(&keys.join("|"))
+        );
+        let told = notifier.notify_urgent(&sender, &text, &message_id).is_ok();
+        for (key, _) in &items {
+            if told {
+                state.delivery_notices.told.insert(key.clone(), now);
+            }
+        }
+        for row in rows
+            .iter_mut()
+            .filter(|row| row["sender"] == sender.as_str() && row.get("told").is_none())
+        {
+            row["told"] = json!(told);
+        }
+    }
+    rows
+}
+
+/// The notice a sender gets about its prompt to `agent` filed possibly submitted (#2874
+/// agentctl-send-pending-no-recipient): why, and whether the text reached the target pane
+/// (#2875), which decides the resend: `yes` never resends, `no` resends, and a filing made before
+/// drains recorded it says to read the target first.
+fn possibly_submitted_notice(
+    agent: &str,
+    id: &str,
+    age: u64,
+    excerpt: &str,
+    error: &str,
+    path: &Path,
+    reached_pane: Option<&(String, String)>,
+) -> String {
+    let opening = format!(
+        "[agentctl watch-agents] your message to {agent} was filed failed and will not be \
+         retried: {id}, filed {age} min ago, beginning \"{excerpt}\". Why: {error}."
+    );
+    let decision = match reached_pane {
+        Some((answer, evidence)) if answer == "yes" => format!(
+            "It reached {agent}'s pane: {evidence}. Do not send it again: a second copy would \
+             duplicate it. `agentctl receipt {agent} {id}` shows it."
+        ),
+        Some((_, evidence)) => format!(
+            "It did not reach {agent}'s pane: {evidence}. Send it again: its exact text is kept \
+             in {} (raw_text, else text).",
+            path.display()
+        ),
+        None => format!(
+            "This filing does not record whether it reached {agent}'s pane: read that pane or \
+             its transcript before sending it again. `agentctl receipt {agent} {id}` shows it."
+        ),
+    };
+    format!("{opening} {decision}")
+}
+
 /// Tell, once per recipient, about every prompt a drain filed in `failed/` because its text can
 /// never be typed or its delivery attempts ran out (#2804 agentctl-queue-undeliverable-head-blocks).
 /// Such a prompt is never retried, and its sender's send may have returned before the drain met
@@ -6277,6 +6554,14 @@ fn report_undelivered(
         })
     });
     let registered = probe.registered_names().unwrap_or_default();
+    let notices_since = *state.delivery_notices.notices_since.get_or_insert(now);
+    // A possibly-submitted notice lasts as long as its filing stays in failed/.
+    state.delivery_notices.told.retain(|key, _| {
+        key.strip_prefix(UNDELIVERED_KEY).is_none_or(|rest| {
+            rest.split_once("->")
+                .is_some_and(|(entry, _)| live.contains(entry))
+        })
+    });
     let mut rows = Vec::new();
     for filing in filings {
         let UndeliveredFiling {
@@ -6288,9 +6573,57 @@ fn report_undelivered(
             error,
             sender,
             owner,
+            reached_pane,
         } = &filing;
         let entry = format!("{agent}/{id}");
         let age = ((now - failed_at).max(0.0) / 60.0) as u64;
+        // A delivery that ended possibly submitted (#2874): its sender is told, with whether the
+        // text reached the target pane, so it decides a resend; the coordinator is not, as the
+        // recipient's digest (#903) and the misroute notice already cover it there.
+        if !agent_queue::text::is_undeliverable(error)
+            && !agent_queue::text::is_out_of_attempts(error)
+        {
+            if *failed_at < notices_since
+                || sender == agent
+                || !registered.contains(sender.as_str())
+            {
+                continue;
+            }
+            let key = format!("{UNDELIVERED_KEY}{entry}->{sender}");
+            let mut row = json!({"agent": agent, "id": id, "path": path, "sender": sender,
+                                 "error": error, "reached_pane": reached_pane, "told": []});
+            let told_before = state.delivery_notices.told.contains_key(&key);
+            if told_before {
+                row["told"] = json!([sender]);
+            } else if options.check_only {
+                row["due"] = json!([sender]);
+            } else {
+                let text = possibly_submitted_notice(
+                    agent,
+                    id,
+                    age,
+                    excerpt,
+                    error,
+                    path,
+                    reached_pane.as_ref(),
+                );
+                let message_id = format!(
+                    "agent-watch-undelivered-{:016x}-{sender}",
+                    stable_hash(&entry)
+                );
+                match notifier.notify_urgent(sender, &text, &message_id) {
+                    Ok(_) => {
+                        state.delivery_notices.told.insert(key, *failed_at);
+                        row["told"] = json!([sender]);
+                    }
+                    Err(error) => {
+                        row["errors"] = json!([{"to": sender, "error": error.to_string()}]);
+                    }
+                }
+            }
+            rows.push(row);
+            continue;
+        }
         let what = if agent_queue::text::is_out_of_attempts(error) {
             format!(
                 "ran out of delivery attempts and will not be retried: {id}, filed {age} min ago, \
@@ -6391,15 +6724,22 @@ fn state_paths(options: &WatchAgentsOptions) -> Option<(PathBuf, PathBuf)> {
 }
 
 fn load_state(path: &Path) -> WatchState {
-    let mut text = String::new();
-    if File::open(path)
-        .ok()
-        .and_then(|file| file.take(1 << 20).read_to_string(&mut text).ok())
-        .is_none()
-    {
-        return WatchState::default();
-    }
-    serde_json::from_str(&text).unwrap_or_default()
+    let read = |path: &Path| -> Option<String> {
+        let mut text = String::new();
+        File::open(path)
+            .ok()?
+            .take(1 << 20)
+            .read_to_string(&mut text)
+            .ok()?;
+        Some(text)
+    };
+    let mut state: WatchState = read(path)
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    state.delivery_notices = read(&path.with_file_name(DELIVERY_NOTICES_FILE))
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    state
 }
 
 // What this watch thread has spent publishing JSON files, for the watch
@@ -6736,7 +7076,10 @@ fn rest(
 fn save_state(state: &mut WatchState, path: &Path) -> Result<()> {
     state.inflight = state.batches.first().cloned();
     let value = serde_json::to_value(&*state).map_err(|error| fail(error.to_string()))?;
-    write_json_file(path, &value)
+    write_json_file(path, &value)?;
+    let notices =
+        serde_json::to_value(&state.delivery_notices).map_err(|error| fail(error.to_string()))?;
+    write_json_file(&path.with_file_name(DELIVERY_NOTICES_FILE), &notices)
 }
 
 /// Log each send in a pass's `notice` row (with its `more`) and `child_done` rows that failed,
@@ -7333,15 +7676,12 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                 let Ok(Value::Object(meta)) = crate::agent::read_private_json(&sidecar) else {
                     continue;
                 };
+                // Every filing: a possibly-submitted one is never retried either, and its
+                // sender is told too (#2874); the report decides who hears of which.
                 let error = meta
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
-                if !agent_queue::text::is_undeliverable(error)
-                    && !agent_queue::text::is_out_of_attempts(error)
-                {
-                    continue;
-                }
                 let path = failed.join(artifact);
                 let document = match crate::agent::read_private_json(&path) {
                     Ok(Value::Object(document)) => document,
@@ -7357,6 +7697,7 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                     excerpt: message_excerpt(text),
                     error: error.chars().take(400).collect(),
                     sender: crate::failed_digest::sender_of(&document, text),
+                    reached_pane: recorded_reach(&document),
                     path,
                 });
             }
@@ -7400,12 +7741,91 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
                         .and_then(Value::as_str)
                         .unwrap_or("no error was recorded")
                         .to_owned(),
+                    reached_pane: recorded_reach(&document),
                     path,
                 });
             }
         }
         found.sort_by(|left, right| left.failed_at.total_cmp(&right.failed_at));
         found
+    }
+
+    fn sender_states(&mut self) -> Option<Vec<SenderState>> {
+        let manager = ManagedAgents::new(self.client, &self.registry).ok()?;
+        let names = agent_queue::registry::names(&self.registry).ok()?;
+        let mut found = Vec::new();
+        for agent in names {
+            let Ok(directory) = agent_queue::registry::directory(&self.registry, &agent) else {
+                continue;
+            };
+            // Headless queues are their wrappers' journal; the pending bound and these notices
+            // are for interactive queues.
+            let headless = crate::agent::read_private_json(&directory.join("agent.json"))
+                .ok()
+                .is_some_and(|record| record["mode"] == "headless");
+            if headless {
+                continue;
+            }
+            let queue = directory.join("queue");
+            let directories = agent_queue::queue::QueueDirectories::new(&queue);
+            let hold = manager.generation_hold(&agent);
+            let mut read = |path: &Path,
+                            kind: &dyn Fn(
+                &serde_json::Map<String, Value>,
+            ) -> Option<SenderStateKind>| {
+                let Ok(Value::Object(document)) = crate::agent::read_private_json(path) else {
+                    return;
+                };
+                let Some(kind) = kind(&document) else {
+                    return;
+                };
+                let text = agent_queue::text::original(&document).unwrap_or_default();
+                found.push(SenderState {
+                    agent: agent.clone(),
+                    id: record_id(path, &document),
+                    path: path.to_path_buf(),
+                    sender: crate::failed_digest::sender_of(&document, text),
+                    excerpt: message_excerpt(text),
+                    queued_at: document
+                        .get("queued_at")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    kind,
+                });
+            };
+            for lane in [&directories.inbox, &directories.inbox_v2] {
+                for (path, _) in queue_records(lane) {
+                    read(&path, &|document| {
+                        Some(match &hold {
+                            Some(reason) => SenderStateKind::Held(reason.clone()),
+                            None => SenderStateKind::Pending(
+                                document
+                                    .get("delivery_error")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned),
+                            ),
+                        })
+                    });
+                }
+            }
+            for (path, _) in queue_records(&directories.cancelled) {
+                read(&path, &|document| {
+                    let detail = document.get("cancel_detail").and_then(Value::as_str)?;
+                    (document.get("cancel_reason").and_then(Value::as_str) == Some("expired")
+                        && detail.starts_with("pending_expiry:"))
+                    .then(|| {
+                        SenderStateKind::Expired(
+                            document
+                                .get("cancelled_at")
+                                .and_then(Value::as_f64)
+                                .unwrap_or(0.0),
+                            detail.to_owned(),
+                        )
+                    })
+                });
+            }
+        }
+        Some(found)
     }
 
     fn team_declaration_flags(&mut self) -> Vec<Value> {
@@ -8145,6 +8565,8 @@ mod scale_tests;
 
 #[cfg(test)]
 mod tests {
+    // #2874: senders told about their possibly-submitted filings.
+    mod sender_notices;
 
     #[test]
     fn a_coordinator_that_sent_the_filed_message_gets_one_notice() {
@@ -8196,6 +8618,7 @@ mod tests {
             error: error.to_owned(),
             sender: "cl-sender".to_owned(),
             owner: false,
+            reached_pane: None,
         }
     }
 
@@ -9891,6 +10314,7 @@ mod tests {
             excerpt: "release the lock".to_owned(),
             error: "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it".to_owned(),
             owner,
+            reached_pane: None,
         };
         let now = 100_000.0;
         let mut probe = DeliveryProbe {
@@ -9957,6 +10381,7 @@ mod tests {
                         quarantined without a note"
                     .to_owned(),
                 owner: false,
+                reached_pane: None,
             }],
             ..DeliveryProbe::default()
         };

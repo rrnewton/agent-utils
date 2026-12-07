@@ -1065,7 +1065,9 @@ fn restore_reports_queued_delivered_and_archived_counts_per_agent() {
         .unwrap();
     agent::atomic_json(
         &queue_root.join("inbox/queued-1.json"),
-        &json!({"id": "queued-1", "text": "first queued", "queued_at": 100.0}),
+        // Queued moments ago: inside the registry's pending bound (#2874).
+        &json!({"id": "queued-1", "text": "first queued",
+                "queued_at": agent_queue::queue::unix_seconds() - 10.0}),
     )
     .unwrap();
     agent::atomic_json(

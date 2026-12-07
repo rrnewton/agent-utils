@@ -2054,9 +2054,10 @@ class _WorkspaceClient:
         printed the prompt, or newly shows it where typed input lands, received it whatever
         the peers show (#704 misroute-shared-text), and a target that newly shows its
         fingerprint outside tool output received it over peers that are only
-        ``uncertain`` (#1427 agentctl-misroute-false-positive). Otherwise a prompt in several peers, or
-        a peer whose full window cannot rule out a new occurrence: quarantined without a
-        note. A prompt the target never
+        ``uncertain`` (#1427 agentctl-misroute-false-positive). Otherwise a prompt newly in
+        several peers, or newly in a peer while the target also shows it: quarantined without
+        a note. A peer that only held the text before the send (``uncertain``) is no misroute
+        evidence (#2875 agentctl-misroute-quarantine-busy-target). A prompt the target never
         shows is unproven and quarantined, whatever confirmed the submission.
         """
         try:
@@ -2108,20 +2109,32 @@ class _WorkspaceClient:
                     pane_id, text, "attributed",
                     {"in_target": True, "typed_in_target": False, "peers": states})
                 return
-        if fresh or uncertain:
+        # Only a peer that NEWLY shows the prompt is evidence that this paste went astray. A
+        # peer that held the same text before the send (``uncertain``), as the earlier
+        # recipient of a copy sent to several agents does, is none (#2875
+        # agentctl-misroute-quarantine-busy-target): the write went to this pane, whose
+        # program was verified before and after it, so with no fresh peer the prompt reached
+        # the target and at most its submission is unproven.
+        if fresh:
             self._log_readback(pane_id, text, "ambiguous", {"in_target": in_target, "peers": states})
             raise ProbableMisroute(
                 f"prompt for agent {self.record.name!r} cannot be attributed: target "
                 f"{'shows' if in_target else 'does not show'} it, other panes {states}; "
                 "quarantined without a note"
             )
-        if in_target:
+        # An uncertain peer still keeps words the target shows only in a tool's output from
+        # counting as delivery (#704 misroute-shared-text): such a send is unproven.
+        if in_target and not uncertain:
             return
         # A confirmation without target evidence proves nothing about the recipient.
-        logged = self._log_readback(pane_id, text, "not-seen", {"receipt": receipt is not None})
+        logged = self._log_readback(pane_id, text, "not-seen",
+                                    {"receipt": receipt is not None, "peers": states})
+        held_before = (
+            f"; pane(s) {', '.join(uncertain)} held the same text before this send and show "
+            "nothing new, which is no sign of a misroute" if uncertain else "")
         raise AgentDeliveryError(
             f"prompt for agent {self.record.name!r} was submitted but never showed in pane "
-            f"{pane_id} within {self._readback_seconds():g}s; delivery is unproven"
+            f"{pane_id} within {self._readback_seconds():g}s; delivery is unproven{held_before}"
             + ("" if logged else " (the read-back log could not be written)")
         )
 

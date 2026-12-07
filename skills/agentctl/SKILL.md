@@ -51,7 +51,10 @@ Use the installed command as the authority:
   durable in the queue and is delivered when the target is ready, and your own turn never runs a
   blocking send that the harness can move to its background and leave counted as running after it
   has ended (#2045 agentctl-muse-phantom-background-send). Use the blocking form above when you
-  need delivery proof in this turn.
+  need delivery proof in this turn. Its JSON names the recipient (`agent`, `pane`) and the
+  `receipt` command; `agentctl receipt NAME ID` later says delivered, pending, failed (with
+  `reached_pane`: `yes` never resend, `no` resend) or set aside, and the watcher tells you once if
+  it is filed failed (#2874 agentctl-send-pending-no-recipient).
 - `agentctl send --to-manager --file PROMPT` / `agentctl send --to-children --file PROMPT`
   (relationship addressing: `--to-manager` delivers to your recorded
   `managed_by` without naming it — with no manager, to the designated coordinator, said so in the

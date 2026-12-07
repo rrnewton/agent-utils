@@ -2781,7 +2781,14 @@ Slash commands still wait for idle or done.
 A message that must never block its sender on a busy agent — a coordinator's
 notice, a restore's catch-up — goes with `send --queue-only`: the prompt is
 durable in the target's queue and the command returns at once with outcome
-`pending` and the prompt's ID. It is not parked: the running `agentctl watch`
+`pending`, the prompt's ID, its recipient (`agent` and `pane`), and `receipt`,
+the `agentctl receipt NAME ID` command that later says where the prompt ended:
+delivered (to which pane), still pending, filed failed (with `reached_pane`,
+whether its text reached the target pane: `yes` never resend, `no` resending is
+safe), or set aside (#2874 agentctl-send-pending-no-recipient). Every send that
+does not end delivered prints the same `receipt`, and the running
+`watch-agents` tells a registered sender once about each of its prompts filed
+failed, with the same `reached_pane` answer. It is not parked: the running `agentctl watch`
 types it on its next pass (every `--interval`, 60 seconds by default) — at
 once for an idle agent, at the next tool boundary for a working Muse or
 Claude Code agent — and any later send or `agentctl drain` types it too. A
@@ -3100,6 +3107,41 @@ pending to be tried again, never set aside as possibly submitted.
 ```json
 {"send_deadline_seconds": 300}
 ```
+
+The deadline never cuts a prompt already being typed: the paste and its
+verification finish first, bounded by the delivery's own timeouts, so a
+deadline cannot leave a prompt half-typed and filed possibly submitted.
+
+Every send ends in a definite state its sender can read (#2874
+agentctl-send-pending-no-recipient). `agentctl receipt NAME ID` says
+delivered (with the pane), pending, held, inflight, failed (with
+`reached_pane`) or cancelled. Two more `settings.json` keys bound the states
+that still wait for an ending:
+
+- `pending_expiry_seconds` (default 21600, six hours; at most seven days): a
+  prompt that waited this long after `queued_at` without ever being typed is
+  set aside in `cancelled/` as `expired` by the next drain or watch pass, even
+  behind a blocked head or in a held queue, and its registered sender is told
+  it was never typed, so sending it again is safe. A prompt's own `--ttl` wins
+  when set. A prompt an earlier pass typed (stranded in the composer) is never
+  set aside this way.
+- `queue_stale_seconds` (default 600): a prompt still pending this long is a
+  watch finding, and its registered sender is told once that it is still
+  pending, not typed, and why its last attempt stopped.
+  `watch-agents --queue-stale-minutes` overrides it.
+
+A queued prompt is HELD, never typed, while its recipient's generation is
+unsure: an incomplete rename or revive journal reserves the agent's name, and
+every load refuses until it completes. The receipt says `held` and why, and the
+watcher tells each registered sender at once, by name. A rename whose token
+matches carries the queue under the new name, and the old name reaches the same
+agent while its alias lives.
+
+`safe_to_retry` in a send's failure JSON is true only when nothing was queued
+or typed (a send that gave up before queueing). A pending prompt still in its
+queue reports `safe_to_retry: false` and `still_queued: true`: a later drain
+types it, so resending it under a new id would deliver it twice. `resend` says
+the decision in words, and the `receipt` command follows the prompt.
 
 agentctl binaries older than these directories never read `inbox.v2/` and
 never honour tombstones: until every drainer of a queue (a pinned chat bridge or

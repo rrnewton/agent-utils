@@ -1514,9 +1514,13 @@ fn a_peer_window_moving_past_an_old_match_does_not_block_a_prompt_the_target_sho
 }
 
 #[test]
-fn a_prompt_the_target_never_shows_with_an_uncertain_peer_is_still_quarantined() {
-    // #704 misroute-shared-text: without the target's own evidence an uncertain peer still
-    // makes the prompt unattributable.
+fn a_prompt_the_target_never_shows_with_only_an_uncertain_peer_is_unproven_not_a_misroute() {
+    // #2875 agentctl-misroute-quarantine-busy-target: the same text sent to the peer earlier (a
+    // copy to several agents) is still on the peer's screen, and the busy target has not drawn
+    // this prompt. No pane NEWLY shows it, so nothing says it went astray: it is filed unproven,
+    // not as a PROBABLE MISROUTE, and the filing says it reached the target pane. (Before, the
+    // uncertain peer made it "cannot be attributed", and its sender heard only that it "may
+    // have been delivered".)
     TEST_READBACK.with(|limit| limit.set(Some(Duration::from_millis(250))));
     let fixture = Fixture::new();
     fixture.start(None);
@@ -1528,12 +1532,28 @@ fn a_prompt_the_target_never_shows_with_an_uncertain_peer_is_still_quarantined()
         .lock()
         .unwrap()
         .insert("peer".to_owned(), vec![typed(LONG)]);
-    let error = send(&fixture, "worker", LONG).expect_err("quarantined");
-    assert!(
-        error.to_string().contains("cannot be attributed"),
+    let error = send(&fixture, "worker", LONG).expect_err("unproven");
+    assert_eq!(
+        error.outcome(),
+        Some(agent::QueueOutcome::PossiblySubmitted),
         "{error}"
     );
-    assert_eq!(failed_documents(&fixture, "worker").len(), 1);
+    let message = error.to_string();
+    assert!(message.contains("delivery is unproven"), "{message}");
+    assert!(!message.contains("cannot be attributed"), "{message}");
+    assert!(
+        message.contains("held the same text before this send"),
+        "{message}"
+    );
+    let failed = failed_documents(&fixture, "worker");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0].get("probable_misroute").is_none(),
+        "{}",
+        failed[0]
+    );
+    assert_eq!(failed[0]["reached_pane"], "yes", "{}", failed[0]);
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1558,11 +1578,13 @@ fn a_target_showing_the_prompt_only_in_tool_output_does_not_outweigh_a_peer() {
             format!("  ⎿  {LONG}"),
         ],
     ));
-    let error = send(&fixture, "worker", LONG).expect_err("quarantined");
-    assert!(
-        error.to_string().contains("cannot be attributed"),
-        "{error}"
-    );
+    let error = send(&fixture, "worker", LONG).expect_err("not attributed");
+    // Not delivered on tool output, and not a misroute either: no pane newly shows it (#2875).
+    let message = error.to_string();
+    assert!(message.contains("delivery is unproven"), "{message}");
+    assert!(failed_documents(&fixture, "worker")[0]
+        .get("probable_misroute")
+        .is_none());
 }
 
 #[test]

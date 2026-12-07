@@ -1466,7 +1466,9 @@ def test_stop_refusal_empty_errors_keep_all_exit_statuses_and_queue_outcomes(
     if isinstance(error, (AgentPending, AgentPossiblySubmitted)):
         outcome = json.loads(captured.out)
         assert outcome["outcome"] == error.outcome
-        assert outcome["safe_to_retry"] is isinstance(error, AgentPending)
+        # #2874: a pending prompt still in its queue is not safe to resend under a new id.
+        assert outcome["safe_to_retry"] is (isinstance(error, AgentPending) and not error.still_queued)
+        assert outcome["still_queued"] is (isinstance(error, AgentPending) and error.still_queued)
     else:
         assert captured.out == ""
     assert not registry.exists()

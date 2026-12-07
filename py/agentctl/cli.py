@@ -17,7 +17,9 @@ if __package__ in (None, ""):
 from agentctl import __version__, registry_layout, sender_header
 from agentctl.agent import _shown_error
 from agentctl.client import HerdrClient
-from agentctl.errors import AgentPending, AgentPossiblySubmitted, HerdrRunError
+from agentctl.errors import (
+    AgentPending, AgentPossiblySubmitted, HerdrRunError, resend_decision, safe_to_retry, still_queued,
+)
 from agentctl.legacy_cli import _ascii_float, _bounded_uint
 from agentctl.profiles import (
     AGENTCLOUD_HARNESS,
@@ -460,6 +462,9 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
+        ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
+         "with whether it reached the pane, or set aside (Rust edition only; this edition refuses).",
+         "agentctl receipt reviewer 01796601875304671607-3287431"),
     ):
         command(rust_only, purpose, example)
     for name, purpose in (
@@ -566,7 +571,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "set",
-              "purpose", "tree", "progress", "services", "set-model", "team")
+              "purpose", "tree", "progress", "services", "set-model", "team", "receipt")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.
@@ -971,7 +976,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
         print(json.dumps(_shown({"outcome": exc.outcome, "message_id": exc.message_id,
-            "artifact": exc.artifact, "error": str(exc), "safe_to_retry": isinstance(exc, AgentPending)}, args), sort_keys=True))
+            "artifact": exc.artifact, "error": str(exc), "safe_to_retry": safe_to_retry(exc),
+            "still_queued": still_queued(exc), "resend": resend_decision(exc)}, args), sort_keys=True))
         if args.command == "stop":
             print(stop_refusal_message(
                 exc, prefix="agentctl", registry=args.registry, herdr_bin=args.herdr_bin,

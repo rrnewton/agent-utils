@@ -1794,6 +1794,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             ),
             message_id: id.clone(),
             artifact: queue_root.clone(),
+            still_queued: true,
         };
         match result.outcome {
             // Success means the model started the input: its entry is in `processed/`. An input
