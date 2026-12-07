@@ -24,6 +24,27 @@ fn start<'f>(fixture: &'f Fixture, harness: &str) -> ManagedAgents<'f, Fake> {
     manager
 }
 
+/// A fake monotonic clock: time passes only when code sleeps on it, so a
+/// deadline test neither races the host nor really waits (#2683 d6 MUST 2).
+#[derive(Default)]
+struct FakeClock(Mutex<Duration>);
+
+impl FakeClock {
+    fn at(at: Duration) -> Self {
+        Self(Mutex::new(at))
+    }
+}
+
+impl agent::AgentRuntime for FakeClock {
+    fn monotonic(&self) -> Duration {
+        *self.0.lock().unwrap()
+    }
+
+    fn sleep(&self, duration: Duration) {
+        *self.0.lock().unwrap() += duration;
+    }
+}
+
 fn show(fixture: &Fixture, status: &str, screen: &str) {
     *fixture.client.status.lock().unwrap() = Some(status.to_owned());
     *fixture.client.screen.lock().unwrap() = Some(screen.to_owned());
@@ -687,19 +708,19 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
     let file = |lane: &str| queue.join(lane).join("judge-p.json");
     agent::enqueue(&queue, "judge me", Some("judge-p")).unwrap();
     assert!(manager
-        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .judge_urgent_exit(&queue, "judge-p", false, false, "checking")
         .is_none());
     fs::create_dir_all(queue.join("processed")).unwrap();
     fs::rename(file("inbox"), file("processed")).unwrap();
     let delivered = manager
-        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .judge_urgent_exit(&queue, "judge-p", false, false, "checking")
         .unwrap()
         .unwrap();
     assert_eq!(delivered["outcome"], "delivered", "{delivered}");
     fs::create_dir_all(queue.join("failed")).unwrap();
     fs::rename(file("processed"), file("failed")).unwrap();
     let failed = manager
-        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .judge_urgent_exit(&queue, "judge-p", false, false, "checking")
         .unwrap()
         .unwrap_err();
     assert!(
@@ -717,7 +738,7 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
     fs::create_dir_all(queue.join("inflight")).unwrap();
     fs::rename(file("failed"), file("inflight")).unwrap();
     let inflight = manager
-        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .judge_urgent_exit(&queue, "judge-p", false, false, "checking")
         .unwrap()
         .unwrap_err();
     assert!(
@@ -742,13 +763,13 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
     cancelled_doc["cancel_detail"] = json!("ttl passed");
     agent::atomic_json(&file("cancelled"), &cancelled_doc).unwrap();
     let cancelled = manager
-        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .judge_urgent_exit(&queue, "judge-p", false, false, "checking")
         .unwrap()
         .unwrap_err();
     assert!(cancelled.to_string().contains("set aside"), "{cancelled}");
     fs::remove_file(file("cancelled")).unwrap();
     let gone = manager
-        .judge_urgent_exit(&queue, "judge-p", false, "checking")
+        .judge_urgent_exit(&queue, "judge-p", false, false, "checking")
         .unwrap()
         .unwrap_err();
     assert!(
@@ -792,8 +813,9 @@ fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
             "worker",
             &pending,
             DrainOptions::default(),
-            std::time::Instant::now(),
+            Duration::ZERO,
             Duration::from_secs(30),
+            &FakeClock::default(),
         )
         .unwrap();
     assert_eq!(result["outcome"], "delivered", "{result}");
@@ -841,11 +863,16 @@ fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
         artifact: queue.join("inbox/urgent-lockwait.json"),
     };
     let total = Duration::from_secs(3);
-    let started = std::time::Instant::now()
-        .checked_sub(total)
-        .expect("instant arithmetic");
+    let clock = FakeClock::at(total);
     let error = manager
-        .interrupt_then_deliver("worker", &pending, DrainOptions::default(), started, total)
+        .interrupt_then_deliver(
+            "worker",
+            &pending,
+            DrainOptions::default(),
+            Duration::ZERO,
+            total,
+            &clock,
+        )
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert!(
@@ -896,7 +923,9 @@ fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
     assert!(
-        error.to_string().contains("not interrupting a blocked pane"),
+        error
+            .to_string()
+            .contains("not interrupting a blocked pane"),
         "{error}"
     );
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
@@ -904,9 +933,11 @@ fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
 
 #[test]
 fn an_urgent_send_with_only_a_sliver_of_time_presses_no_escape() {
-    // #2683 delta review 4: nonzero time, but not enough to interrupt AND
-    // type (the 2 s typing budget): deleting that guard lets Escape kill
-    // the turn and type nothing, so this goes red.
+    // #2683 delta reviews 5-6: nonzero time, but not enough to interrupt
+    // AND type (the typing budget). Driven on a fake clock directly, so
+    // no probe sits inside the window and the host cannot race it. The
+    // outer guard's own words are asserted: mutating it to a zero check
+    // falls through to the under-lock guard, whose words differ.
     let fixture = Fixture::new();
     fixture.use_pane("urgent-sliver-2683");
     let manager = start(&fixture, "codex");
@@ -915,28 +946,27 @@ fn an_urgent_send_with_only_a_sliver_of_time_presses_no_escape() {
         "working",
         "$ sleep 3600\nsome shell output\nesc to interrupt\n",
     );
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: sliver", Some("urgent-sliver")).unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "pane did not become idle/done within 0s; last status=working".to_owned(),
+        message_id: "urgent-sliver".to_owned(),
+        artifact: queue.join("inbox/urgent-sliver.json"),
+    };
     let error = manager
-        .send_urgent(
+        .interrupt_then_deliver(
             "worker",
-            "urgent: sliver",
-            DrainOptions {
-                ready_timeout: Duration::from_secs(300),
-                working_timeout: Duration::from_millis(50),
-                deadline: Some(Duration::from_millis(1500)),
-                ..DrainOptions::default()
-            },
-            Some("urgent-sliver"),
+            &pending,
+            DrainOptions::default(),
             Duration::ZERO,
+            Duration::from_millis(1500),
+            &FakeClock::default(),
         )
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
-    // The outer (pre-lock) guard's own words: mutating it to a zero check
-    // falls through to the under-lock guard, whose words differ.
     assert!(
-        error
-            .to_string()
-            .contains("still type before interrupting"),
+        error.to_string().contains("still type before interrupting"),
         "{error}"
     );
     assert!(!fixture
@@ -950,9 +980,11 @@ fn an_urgent_send_with_only_a_sliver_of_time_presses_no_escape() {
 
 #[test]
 fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
-    // #2683 delta review 4: Escape was pressed and the turn kept running:
-    // the report says pressed, within the caller's remaining time, not a
-    // bare "interrupted=false" after a full settle.
+    // #2683 delta reviews 4-6: Escape was pressed and the turn kept
+    // running. On a fake clock the settle stops at deadline minus the
+    // typing budget (500 ms of fake time), the report admits the press,
+    // and reverting the settle bound to the whole remaining time runs
+    // the clock to 2.5 s and goes red.
     let fixture = Fixture::new();
     fixture.use_pane("urgent-pressed-2683");
     let manager = start(&fixture, "codex");
@@ -967,23 +999,26 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         .client
         .escape_keeps_working
         .store(true, Ordering::SeqCst);
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: unstoppable", Some("urgent-pressed")).unwrap();
     fixture.client.keys_sent.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "pane did not become idle/done within 0s; last status=working".to_owned(),
+        message_id: "urgent-pressed".to_owned(),
+        artifact: queue.join("inbox/urgent-pressed.json"),
+    };
+    let clock = FakeClock::default();
     let error = manager
-        .send_urgent(
+        .interrupt_then_deliver(
             "worker",
-            "urgent: unstoppable",
-            DrainOptions {
-                ready_timeout: Duration::from_secs(300),
-                working_timeout: Duration::from_millis(50),
-                deadline: Some(Duration::from_secs(3)),
-                ..DrainOptions::default()
-            },
-            Some("urgent-pressed"),
+            &pending,
+            DrainOptions::default(),
             Duration::ZERO,
+            Duration::from_millis(2500),
+            &clock,
         )
         .unwrap_err();
     assert!(matches!(error, AgentError::Pending(_)), "{error}");
-    // The prefix must admit the press: "interrupted=true", not false.
     assert!(
         error.to_string().contains("urgent interrupted=true"),
         "{error}"
@@ -996,6 +1031,112 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         .unwrap()
         .iter()
         .any(|(_, key)| key == "Escape"));
+    assert!(
+        clock.monotonic() <= Duration::from_millis(750),
+        "the settle ran past deadline minus the typing budget: {:?}",
+        clock.monotonic()
+    );
+}
+
+#[test]
+fn a_steer_that_meets_an_approval_after_typing_stays_delivered() {
+    // #2683 delta review 6 MUST 1: the prompt was typed and confirmed;
+    // the steer tail then meets an approval prompt. The outcome stays
+    // Delivered with an urgent object, never exit 75 "safe to retry".
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-steer-approval-2683");
+    let manager = start(&fixture, "codex");
+    let approval = CODEX_LONG.replace(
+        "» Ask Codex to do anything",
+        "Would you like to run the following command?\n  $ rm -rf target\n› 1. Yes",
+    );
+    // First read: the harness still queues the typed prompt. Second read
+    // (inside the interrupt): the approval prompt.
+    fixture
+        .client
+        .screens
+        .lock()
+        .unwrap()
+        .extend([CODEX_LONG.to_owned(), approval]);
+    show(&fixture, "working", CODEX_LONG);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let value = json!({
+        "outcome": "delivered",
+        "message_id": "steer-1",
+        "delivered": ["steer-1"],
+        "quarantined": [],
+        "pending": [],
+        "cancelled": [],
+        "blocked": null,
+    });
+    let result = manager
+        .steer_after_delivery(
+            "worker",
+            value,
+            Duration::ZERO,
+            Duration::from_secs(30),
+            Duration::ZERO,
+            &FakeClock::default(),
+        )
+        .unwrap();
+    assert_eq!(result["outcome"], "delivered", "{result}");
+    assert_eq!(result["urgent"]["interrupted"], false, "{result}");
+    assert!(
+        result["urgent"]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("approval"),
+        "{result}"
+    );
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_steer_behind_a_held_lock_returns_by_its_deadline() {
+    // #2683 delta review 6 MUST 1: another holder keeps the lifecycle
+    // lock; the steer interrupt's wait is bounded by the remaining
+    // deadline on the fake clock, and the Delivered outcome stands.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-steer-lock-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "working", CODEX_LONG);
+    let holder = manager.lock("worker").expect("first lock is free");
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let value = json!({
+        "outcome": "delivered",
+        "message_id": "steer-2",
+        "delivered": ["steer-2"],
+        "quarantined": [],
+        "pending": [],
+        "cancelled": [],
+        "blocked": null,
+    });
+    let clock = FakeClock::default();
+    let result = manager
+        .steer_after_delivery(
+            "worker",
+            value,
+            Duration::ZERO,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            &clock,
+        )
+        .unwrap();
+    drop(holder);
+    assert_eq!(result["outcome"], "delivered", "{result}");
+    assert!(
+        result["urgent"]["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("did not proceed"),
+        "{result}"
+    );
+    assert!(
+        clock.monotonic() <= Duration::from_millis(5100),
+        "the lock wait ran past the deadline: {:?}",
+        clock.monotonic()
+    );
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1027,8 +1168,7 @@ fn an_urgent_send_refuses_to_interrupt_over_a_stranded_or_stalled_paste() {
         agent::atomic_json(&path, &document).unwrap();
         fixture.client.keys_sent.lock().unwrap().clear();
         let pending = agent::UndeliveredMessage {
-            message: "pane did not become idle/done within 0s; last status=working"
-                .to_owned(),
+            message: "pane did not become idle/done within 0s; last status=working".to_owned(),
             message_id: id.to_owned(),
             artifact: path.clone(),
         };
@@ -1037,8 +1177,9 @@ fn an_urgent_send_refuses_to_interrupt_over_a_stranded_or_stalled_paste() {
                 "worker",
                 &pending,
                 DrainOptions::default(),
-                std::time::Instant::now(),
+                Duration::ZERO,
                 Duration::from_secs(30),
+                &FakeClock::default(),
             )
             .unwrap_err();
         assert!(matches!(error, AgentError::Pending(_)), "{id}: {error}");
@@ -1052,9 +1193,10 @@ fn an_urgent_send_refuses_to_interrupt_over_a_stranded_or_stalled_paste() {
 
 #[test]
 fn a_watcher_drain_and_an_urgent_send_share_one_ready_pane() {
-    // #2683 delta review 5: the real contender pair — the watcher's drain
-    // and an urgent send racing one ready pane. Both prompts land exactly
-    // once; neither holder types over the other.
+    // Smoke test (#2683 delta review 6): the watcher's drain and an
+    // urgent send racing one ready pane land both prompts exactly once.
+    // Lock exclusion itself is pinned by the yield test below; this only
+    // proves the pair does not lose or duplicate a prompt end to end.
     let fixture = Fixture::new();
     fixture.use_pane("watcher-urgent-2683");
     let manager = start(&fixture, "codex");
