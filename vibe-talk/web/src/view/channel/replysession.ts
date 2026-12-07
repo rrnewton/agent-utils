@@ -66,7 +66,13 @@ export interface ReplySessionDependencies {
   setHiddenIfChanged(node: HTMLElement, hidden: boolean): void;
   replyDrafts: ReplyDraftStoreLike;
   draftLedger: { has(kind: string, key: string): boolean; touch(kind: string, key: string, channel: string): void; drop(kind: string, key: string): void; save(): void };
-  draftQueries: { draftsHere(): { kind: string; key: string; channel?: string }[]; draftHeld(draft: { kind: string; key: string }): boolean; draftLive(draft: { kind: string; key: string }): unknown };
+  draftQueries: {
+    draftsHere(): { kind: string; key: string; channel?: string }[];
+    /** `#2884`: every channel's live drafts, newest first. */
+    draftsEverywhere(): { kind: string; key: string; channel?: string; at?: number }[];
+    draftHeld(draft: { kind: string; key: string }): boolean;
+    draftLive(draft: { kind: string; key: string }): unknown;
+  };
   draftRound: { next(drafts: { kind: string; key: string }[], channel: string, offScreen: (draft: { kind: string; key: string }) => boolean): { kind: string; key: string } | null };
   replySight: { keep(seen: boolean): void; crossed(now: boolean): boolean };
   quoteOwner(): {
@@ -102,12 +108,22 @@ export interface ReplySessionDependencies {
   renderOutgoingMessages(): void;
   outbox: { storageOkay(): boolean; values(): Iterable<{ inPlace?: unknown }> };
   closeThread(): void;
-  /** `#2815`: the link jump, with a link tap's side effects off; resolves whether the jump stands. */
-  jumpToMessageLink(ref: unknown): Promise<boolean>;
+  /**
+   * `#2815`: the link jump, with a link tap's side effects off; resolves whether the jump stands.
+   * `opts.drafts` (`#2884`): taken from the Drafts list, so its Back reopens the list.
+   */
+  jumpToMessageLink(ref: unknown, opts?: DraftJumpOptions): Promise<boolean>;
   /** `#2815`: the held-message jump in the column worked on; resolves whether the jump stands. */
-  jumpToDrawnMessage(ref: unknown): Promise<boolean>;
+  jumpToDrawnMessage(ref: unknown, opts?: DraftJumpOptions): Promise<boolean>;
   /** `#2815`: the `:thread:` jump into a thread; resolves whether the jump stands. */
-  jumpToThread(channel: string, thread: string): Promise<boolean>;
+  jumpToThread(channel: string, thread: string, opts?: DraftJumpOptions): Promise<boolean>;
+  /**
+   * `#2884`: the channel link's jump to another channel (no message, no thread), for a main box's
+   * draft there; resolves whether the jump stands. Same-channel main boxes stay `#2819`'s.
+   */
+  jumpToChannel(channel: string, opts?: DraftJumpOptions): Promise<boolean>;
+  /** `#2884`: open the Drafts list, the chip's answer when it offers more than one draft. */
+  openDraftsList(): void;
   /** `#2864`: the page's one jump, staying in the view on screen where that view can show the message. */
   jumpToMessageInPlace(ref: { service: string; channel: string; message: string; thread: null }): Promise<unknown>;
   /** `#2864`: open the folded read run `row` stands in, in place. */
@@ -139,6 +155,20 @@ export interface ReplySessionDependencies {
   rowIn(list: HTMLElement, id: string): HTMLElement | null;
 }
 
+/** `#2884 vibe-talk-scheduled-send-and-drafts-list`: how a Draft jump was asked for. */
+export interface DraftJumpOptions {
+  /** Taken from the Drafts list: the jump's Back puts the reader back and reopens the list. */
+  readonly drafts?: boolean;
+}
+
+/** One draft the chip or the Drafts list offers. */
+export interface OfferedDraft {
+  readonly kind: string;
+  readonly key: string;
+  readonly channel?: string;
+  readonly at?: number;
+}
+
 /** The reply session, as the page calls it. */
 export interface ReplySession {
   readonly replyState: ReplyState<ReplyColumnLike, ReplyMessageLike>;
@@ -155,6 +185,10 @@ export interface ReplySession {
   /** `#2864`: whether message `id`'s row stands on screen to open a reply on now. */
   sentenceRowShown(id: string): boolean;
   pressDraftChip(): Promise<void>;
+  /** `#2884`: the drafts the chip offers now (every channel's, box off screen), newest first. */
+  draftsOffScreen(): OfferedDraft[];
+  /** Go to `draft` and open it, focused (`#2815`); `opts.drafts` when the Drafts list asked (`#2884`). */
+  openDraft(draft: OfferedDraft, opts?: DraftJumpOptions): Promise<void>;
   cancelQuickReply(): void;
   answerQuickReplyDiscard(discard: boolean): void;
   quickReplyToStream(row: HTMLElement, message: ReplyMessageLike, text: string, opts?: { toMain?: boolean; focus?: boolean }): void;
@@ -419,9 +453,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     return deps.quoteOwner().quickReplyOpenKey() === draft.key;
   }
 
-  /** The channel on screen's drafts whose box is not on screen, newest first: what the chip jumps to. */
-  function draftsOffScreen(): { kind: string; key: string }[] {
-    return deps.draftQueries.draftsHere().filter((draft) => !draftOnScreen(draft));
+  /**
+   * Every channel's drafts whose box is not on screen, newest first: what the chip offers
+   * (`#2884 vibe-talk-scheduled-send-and-drafts-list`; the channel on screen's alone before).
+   */
+  function draftsOffScreen(): OfferedDraft[] {
+    return deps.draftQueries.draftsEverywhere().filter((draft) => !draftOnScreen(draft));
   }
 
   /**
@@ -433,8 +470,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    */
 
   /**
-   * The chip: up while the channel on screen holds a draft whose box is off screen, saying how many where
-   * there are several (`#846 draft-chip-honest`).
+   * The chip: up while any channel holds a draft whose box is off screen, saying how many where there are
+   * several (`#846 draft-chip-honest`; every channel's since `#2884`, whose list opens for several).
    */
   function renderDraftChip(): void {
     deps.replySight.keep(Boolean(replyState.docked) && inSight(deps.el("reply-text"), replyPane().scroller()));
@@ -444,8 +481,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (chip.hidden !== hidden) chip.hidden = hidden;
     deps.setTextIfChanged(deps.leftEl("draft-chip-label"), count > 1 ? `Drafts (${count})` : "Draft");
     const title = count > 1
-      ? `${count} replies or messages you started here and have not sent. Tap for the newest; tap again for the next.`
-      : "A reply or message you started here and have not sent. Tap to open it.";
+      ? `${count} replies or messages you started and have not sent. Tap for the list.`
+      : "A reply or message you started and have not sent. Tap to open it.";
     if (chip.getAttribute("title") !== title) chip.setAttribute("title", title);
   }
 
@@ -495,7 +532,9 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    *
    * @param {import("./src/core/outbox/index.ts").DraftEntry} draft
    */
-  async function openDraft(draft: { kind: string; key: string; channel?: string }): Promise<void> {
+  async function openDraft(draft: OfferedDraft, opts: DraftJumpOptions = {}): Promise<void> {
+    const jumpOpts: DraftJumpOptions = opts.drafts ? { drafts: true } : {};
+    const here = String(deps.selectedChannelId() || "");
     if (draft.kind === "composer") {
       let thread = null;
       try {
@@ -506,9 +545,19 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       const shows = () => [deps.columns.main, ...(deps.sideShowing() ? [deps.columns.side] : [])].find((column) => column.composer.key === draft.key) || null;
       let column = shows();
       if (!column && thread) {
-        const stands = await deps.jumpToThread(String(draft.channel || deps.selectedChannelId() || ""), String(thread));
+        const stands = await deps.jumpToThread(String(draft.channel || here), String(thread), jumpOpts);
         if (!stands) return;
         column = shows();
+      } else if (!column && draft.channel && draft.channel !== here) {
+        // `#2884`: a main box's draft in another channel, by the channel link's own jump; arrived on a
+        // thread there, the thread is left for the main box as on this channel.
+        const stands = await deps.jumpToChannel(draft.channel, jumpOpts);
+        if (!stands) return;
+        column = shows();
+        if (!column) {
+          await deps.closeThread();
+          column = shows();
+        }
       } else if (!column) {
         await deps.closeThread();
         column = shows();
@@ -519,11 +568,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
       return;
     }
     const id = draft.kind === "reply" ? draft.key : deps.quoteOwner().quickDraftMessage(draft.key);
-    const channel = String(draft.channel || deps.selectedChannelId() || "");
-    const drawn = draftRow(id);
+    const channel = String(draft.channel || here);
+    // A row drawn here is the draft's only where the draft is this channel's: ids are per channel.
+    const drawn = channel === here ? draftRow(id) : null;
     const stands = drawn
-      ? await deps.inColumn(drawn.column, () => deps.jumpToDrawnMessage(draftRef(id, channel)))
-      : await deps.jumpToMessageLink(draftRef(id, channel));
+      ? await deps.inColumn(drawn.column, () => deps.jumpToDrawnMessage(draftRef(id, channel), jumpOpts))
+      : await deps.jumpToMessageLink(draftRef(id, channel), jumpOpts);
     if (!stands) return;
     const found = draftRow(id);
     if (!found) {
@@ -603,14 +653,20 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * what it settles on is kept as the draft, as typing is.
    */
 
-  /** A tap on the chip: the newest draft, or the one after the last it went to. */
+  /**
+   * A tap on the chip: with several drafts off screen, the Drafts list (`#2884
+   * vibe-talk-scheduled-send-and-drafts-list`); with one, that draft, opened as `#2815` opens it.
+   */
   async function pressDraftChip(): Promise<void> {
     // A quick reply open is put away, its words kept as its draft (not put down into the stream as a tap
-    // elsewhere would): the chip goes on from it to the next.
+    // elsewhere would): the chip goes on from it.
     if (deps.quoteOwner().quickReplyOpen()) deps.quoteOwner().closeQuickReply();
-    // `#846 draft-chip-honest`. Only the drafts off screen, in their round among them all: the one just opened,
-    // on screen now, is passed over, and the next tap goes on from it rather than back to the newest.
-    const next = deps.draftRound.next(deps.draftQueries.draftsHere(), String(deps.selectedChannelId() || ""), (draft) => !draftOnScreen(draft));
+    if (draftsOffScreen().length > 1) {
+      deps.openDraftsList();
+      return;
+    }
+    // `#846 draft-chip-honest`. Only the drafts off screen: the one just opened, on screen now, is passed over.
+    const next = deps.draftRound.next(deps.draftQueries.draftsEverywhere(), String(deps.selectedChannelId() || ""), (draft) => !draftOnScreen(draft));
     if (!next) {
       renderDraftChip();
       return;
@@ -1622,7 +1678,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
 
   return {
     replyState, replyRoute, replyBoundForThread, rememberDraft, draftMarker, renderDraftMarkers,
-    noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, cancelQuickReply, placeRowsInPlaceAgain,
+    noteDraft, inSight, renderDraftChip, openSentenceReply, sentenceRowShown, pressDraftChip, draftsOffScreen, openDraft, cancelQuickReply, placeRowsInPlaceAgain,
     answerQuickReplyDiscard, quickReplyToStream, floatDockedReply, openReply, renderReplyDestination, closeReply,
     cancelReply, answerReplyDiscard, sendReply, replyPane, replyKeysHere, placeInlineReply,
     fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,

@@ -5540,6 +5540,13 @@ const TUNING_BANDS = {
   // enough that ordinary agent names stand whole, narrow enough that the marker never
   // crowds the replies chip off a phone card (names cap at 32 chars by the registry rule).
   BINDING_TEXT_CHARS: [16, 28, "characters of binding marker text a card shows before middle-truncating"],
+  // `#2884 vibe-talk-scheduled-send-and-drafts-list`. The Drafts list's place line names the start of
+  // the message a draft answers or quotes: enough words to tell two threads apart, never so many that
+  // the place crowds out the draft's own words on a phone's one line.
+  PLACE_QUOTE_MAX: [16, 120, "characters of a quoted message or quote a Drafts list row's place names"],
+  // ...and its accessible name carries the start of the draft's words: enough to know the draft by
+  // ear, short enough that a screen reader does not read a whole message for one row.
+  LABEL_WORDS_MAX: [40, 300, "characters of a draft's words a Drafts list row's accessible name carries"],
   // `#1840 vibe-talk-draft-sync-across-devices`. Typing idle before a draft syncs:
   // long enough that a pause to think is one write, short enough that picking
   // up another device a moment later finds the words there.

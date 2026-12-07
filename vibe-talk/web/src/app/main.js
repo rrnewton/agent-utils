@@ -99,6 +99,7 @@ import {briefAge, fullLocalAt, stamp} from "../present/time/index.ts";
 import {doneReadWords, failureWords, localReadWords, messagesWords, reachBackWords, reachClause, readableCause, refusalSentence, refusalWords, searchMomentWords, serviceReadWords} from "../present/notices/index.ts";
 import {LINK_KINDS_KEY, READ_MODE_KEY, READ_MODE_SAID, THREADS_UNPACKED_KEY, THREAD_CARD_STATES_KEY, THREAD_ORDERS, THREAD_ORDER_KEY, THREAD_ORDER_NAMES, cardGapWords, combinedContent, countOf, createCardPacking, createLinkKinds, createReadMode, editedDrawn, gapWords, inThreadOrder, isNoise, mainRunsAmong, messageLook, quoteBlock, rawTextOf, reactionsDrawn, renderedHtmlOf, savedReadMode, undoLabel, undoName, upstreamUrlOf} from "../present/rows/index.ts";
 import {PULL_WAIT_MS, REPLY_LANDING_GAP_PX, anchorOfRow, authorPasses, createCardFlight, createCardPlaces, createColumnSplitter, createColumnReplies, createColumnWork, createColumnStateAccess, createColumns, createElementLookup, createFootRooms, createLayoutShown, createJumpAnchor, createTargetLanding, expandLandedRow, createLinkedMark, createPackSlides, screenMotionMs, createPullToRefresh, createQuoting, createReadingColumn, createReplyArrows, createSentRead, createReplyGathering, createReplySession, createChannelViews, createChannelScope, createChannelLoading, createDayTap, createMessageDetails, createNoiseActs, createRichHeaders, createStartsRead, createFilterPlace, createFreshRead, createHeldDone, createReadState, createPendingSends, createPendingReplies, createOlderPages, createOpeningView, createPlacing, createReplyCounts, createDoneAct, createLiveState, createSideCards, createThreadEntry, createTwoColumns, createRowDrawing, createRowGestures, createScrollKeeping, createAnchorDebug, createUnderLists, createUnpackWatch, FOLLOW_REST_PX, fillCardText, freshenDayTitle, freshComposerState, freshEntryState, freshDoneState, freshLoadState, freshOlderPages, freshPinsView, freshScrollPlace, freshScrollTools, freshSelection, freshTimelineRows, freshFilterState, freshGatherState, freshListState, freshReplyArrows, fromGatheredThread, idsOf, markCardLayout, messageTop, mountChannelViewControls, mountColumnSplitterControls, mountTextSelection, createLabelsFilter, mountFilterChips, mountKeptSends, mountListControls, mountListGestures, mountListKeepers, mountListWatch, mountReadingJumps, mountReplyBox, mountSideControls, mountSideListControls, notNoiseButtonOf, quoteLabelFits, renderedText, rowIn, rowMessages, rowShown, rowTimeTabStop, sameCardPlace, shownRowFor, createChannelHead,
+  createDraftsList,
   createSearchOpenControl,
   createSearchDates,
   createServiceWords,
@@ -1090,6 +1091,9 @@ function readAloudOwner() {
 const BACK_SESSION = `${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 10)}`;
 
 /** @type {import("../view/shell/index.ts").PageNavigation} */
+/** `#2884`: the Drafts list, made after the reply session; navigation reads it late. */
+/** @type {import("../view/channel/index.ts").DraftsList | null} */
+let draftsListRef = null;
 const shellNavigation = createPageNavigation({
   createBackStack, createVisits, createDeepLinks, createLinkJumps, visitKey, deepLinkQuery,
   clock: clockOnUse(),
@@ -1133,6 +1137,13 @@ const shellNavigation = createPageNavigation({
   // `#2233 vibe-talk-glossary-popup`: read from the element, which exists before the glossary view does.
   glossaryOpen: () => !el("glossary-panel").hidden,
   closeGlossary: () => glossaryView.closePanel(),
+  // `#2884 vibe-talk-scheduled-send-and-drafts-list`: the Drafts list's `menu:drafts` level, and its
+  // return after a jump taken from it is undone. Made after the reply session, so read late.
+  draftsListOpen: () => Boolean(draftsListRef?.isOpen()),
+  closeDraftsList: () => Boolean(draftsListRef?.close(true)),
+  reopenDraftsList: () => {
+    if (screens.screen() === "main" && screens.view() === "discord") draftsListRef?.reopen();
+  },
   closeDocument: () => documentsView.showList(),
   threadListBack: () => threadListBack(),
   leaveThread: () => leaveThread(),
@@ -7004,6 +7015,7 @@ const replySession = createReplySession({
   draftLedger,
   draftQueries: {
     draftsHere: () => draftQueries.draftsHere(),
+    draftsEverywhere: () => draftQueries.draftsEverywhere(),
     draftHeld: (draft) => draftQueries.draftHeld(/** @type {any} */ (draft)),
     draftLive: (draft) => draftQueries.draftLive(/** @type {any} */ (draft)),
   },
@@ -7034,9 +7046,15 @@ const replySession = createReplySession({
   renderOutgoingMessages: () => renderOutgoingMessages(),
   outbox,
   closeThread: () => closeThread(),
-  jumpToMessageLink: (ref) => jumpToMessageLink(/** @type {any} */ (ref), null, { readStart: false, linked: false }),
-  jumpToDrawnMessage: (ref) => shellNavigation.jumpToDrawnMessage(/** @type {any} */ (ref)),
-  jumpToThread: (channel, thread) => shellNavigation.jumpToThread(channel, thread),
+  jumpToMessageLink: (ref, opts) => jumpToMessageLink(/** @type {any} */ (ref), null, { readStart: false, linked: false, drafts: opts?.drafts === true }),
+  jumpToDrawnMessage: (ref, opts) => shellNavigation.jumpToDrawnMessage(/** @type {any} */ (ref), { drafts: opts?.drafts === true }),
+  jumpToThread: (channel, thread, opts) => shellNavigation.jumpToThread(channel, thread, { drafts: opts?.drafts === true }),
+  jumpToChannel: (channel, opts) => shellNavigation.jumpToChannel(channel, { drafts: opts?.drafts === true }),
+  // `#2884`: the chip's answer to several drafts; a second tap on the chip puts the list away.
+  openDraftsList: () => {
+    if (draftsListRef?.isOpen()) draftsListRef.close(true);
+    else draftsListRef?.open();
+  },
   // `#2864 vibe-talk-react-keeps-reading`: React brings back a message no list draws now, in the view on screen.
   jumpToMessageInPlace: (ref) => shellNavigation.jumpToMessageInPlace(/** @type {any} */ (ref)),
   openReadRun: (row) => openReadRun(/** @type {any} */ (row)),
@@ -7075,6 +7093,36 @@ const {
   fitInlineRoom, reopenPendingReply, noteReplyFocusLeaving, putDockedReplyAway, replyingTo,
   markReplying, followReplyStore, anchorUnder, replySight,
 } = replySession;
+/**
+ * `#2884 vibe-talk-scheduled-send-and-drafts-list`: the Drafts list the chip opens for several drafts
+ * (web/src/view/channel/draftslist.ts). The drafts and their jump are the reply session's.
+ */
+const draftsList = createDraftsList({
+  byId: (id) => el(id),
+  offered: () => replySession.draftsOffScreen(),
+  openDraft: (draft, opts) => replySession.openDraft(draft, opts),
+  channelLabel: (channel) => channelLabel(channel),
+  words: (draft) => String((draft.kind === "composer" ? channelDrafts.get(draft.key)
+    : draft.kind === "reply" ? replyDrafts.get(draft.key) : quickDrafts.get(draft.key)) || ""),
+  heldStart: (channel, id) => {
+    const store = channelStore.current();
+    if (String(store.channel) !== channel) return "";
+    const held = store.messages.find((message) => String(message.id) === id);
+    return held ? messageText(/** @type {any} */ (held)) : "";
+  },
+  narrow: () => document.documentElement.clientWidth < 700,
+  visibleViewport: () => {
+    const view = window.visualViewport;
+    return view
+      ? { top: view.offsetTop, height: view.height, width: view.width }
+      : { top: 0, height: window.innerHeight, width: document.documentElement.clientWidth };
+  },
+  changed: () => scheduleBackSync(),
+  guard: (run) => { void guardQuietly(run)(); },
+});
+draftsListRef = draftsList;
+// The keyboard opening or closing moves what the list may cover: place it again.
+window.visualViewport?.addEventListener("resize", () => draftsList.refresh());
 // Which kept drafts were left with "Start a new thread" ticked is the reply drafts' (`startsThread`).
 
 const dictation = createDictation({
@@ -10581,6 +10629,8 @@ const postFactoLabels = mountPostFactoLabels({
 });
 postFactoLabelsRef = postFactoLabels;
 application.track(postFactoLabels.picker);
+// `#2884`: the Drafts list, made before the application; tracked here, where it exists.
+application.track(draftsList);
 // The keyboard opening or closing moves what the picker may cover: place it again.
 window.visualViewport?.addEventListener("resize", () => { if (postFactoLabels.picker.isOpen()) postFactoLabels.picker.refresh(); });
 

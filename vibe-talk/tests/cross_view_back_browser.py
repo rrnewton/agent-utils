@@ -37,6 +37,11 @@ the real UI first, as the owner writes them):
   t2t-draft           thread A -> Draft -> a thread B reply's draft, in thread B's view
                       (on the pre-fix page this lands in All, and its Back already
                       returns: the lock half of the case);
+  t2t-draft-list      thread A, two drafts (thread B's composer and a thread B reply)
+                      -> Drafts -> the Drafts list (`#2884 vibe-talk-scheduled-send-and-
+                      drafts-list`) -> the composer's row -> thread B's composer; the first
+                      Back puts thread A back AND the list over it, the composer's row
+                      focused, and a second Back closes the list on the same spot;
 
 each followed by Back by three means: the browser's Back (`page.go_back`), the
 system Back (`history.back()`, the traversal a phone's back gesture makes), and the
@@ -91,7 +96,7 @@ EPOCH = datetime(2026, 8, 17, 9, 0, tzinfo=timezone.utc)
 BACK_TOLERANCE_PX = 0.5
 BACK_WATCH_FRAMES = 45
 CASES = ("t2a", "a2t", "t2t", "a2a",
-         "t2t-draft-composer", "a2t-draft-composer", "a2a-draft-drawn", "t2t-draft")
+         "t2t-draft-composer", "a2t-draft-composer", "a2a-draft-drawn", "t2t-draft", "t2t-draft-list")
 MEANS = ("browser", "system", "keys")
 Json = dict[str, object]
 
@@ -198,6 +203,19 @@ class Case:
         self.name = name
         self.draft = ""
         self.backs = 1
+        if name == "t2t-draft-list":
+            # `#2884`: two drafts, so the chip opens the list; its composer row is the one taken.
+            self.draft = "list"
+            self.start = "thread"
+            self.prior = False
+            self.linker = fx.a_linker
+            self.thread = THREAD_B
+            self.short = False
+            self.target = fx.b_root
+            self.lands = f"thread:{THREAD_B}"
+            self.view = f"thread:{THREAD_A}"
+            self.backs = 1
+            return
         if name in ("t2t-draft-composer", "a2t-draft-composer", "a2a-draft-drawn", "t2t-draft"):
             self.draft = "composer" if name.endswith("composer") else "reply"
             self.start = "thread" if name.startswith("t2t") else "all"
@@ -220,6 +238,16 @@ class Case:
         self.lands = "flat" if name in ("t2a", "a2a") else f"thread:{THREAD_B}"
         self.view = f"thread:{THREAD_A}" if self.start == "thread" else "flat"
 
+
+# `#2884`: the Drafts list as the walk reads it: open, its rows, and the focused row's words.
+LIST_JS = """() => {
+  const list = document.getElementById('drafts-list');
+  const focused = document.activeElement;
+  const words = focused && focused.closest && focused.closest('#drafts-list-rows')
+    ? (focused.querySelector('.drafts-list-words')?.textContent || '') : null;
+  return {open: !list.hidden, rows: document.querySelectorAll('#drafts-list-rows .drafts-list-open').length,
+          focusedWords: words};
+}"""
 
 ROW_JS = """(id) => {
   const row = [...document.querySelectorAll('#discord-log li')]
@@ -346,6 +374,10 @@ class Walk:
             dressed["content_html"] = link_html(case.target, case.thread, text, case.short)
         if case.prior and mid == fx.prior_linker:
             dressed["content_html"] = link_html(fx.prior_target, "", "the earlier note", False)
+        if case.draft and mid == fx.all_linker and mid != case.linker:
+            # `#2884`: a Draft case's seed reaches thread B by this All row's link into it, as a reader
+            # would (and as a2t does); the case's own linking row keeps its own link.
+            dressed["content_html"] = link_html(fx.b_replies[-1], THREAD_B, "the thread B note", False)
         self.messages[mid] = dressed
         return dressed
 
@@ -494,6 +526,24 @@ class Walk:
         self.until(f"() => document.getElementById('thread-select')?.value === 'thread:{THREAD_A}'"
                    f" && ({ROW_JS})('{fx.a_linker}') !== null", "thread A open with its linking reply")
 
+    def into_thread_b(self) -> None:
+        """Thread B, as a reader reaches it: the All row's link into one of its replies (`#2884`). The
+        page knows thread B only from that link: its root is older than All's first window, so neither
+        the picker nor the thread list names it, and a seed that chose it there waited for nothing."""
+        fx = self.fx
+        self.pick("flat")
+        self.until(f"() => ({ROW_JS})('{fx.all_linker}') !== null", "the All row linking into thread B drawn")
+        self.page.evaluate(PLACE_JS, [fx.all_linker, 0.4])
+        self.stable(fx.all_linker)
+        self.tap_link(fx.all_linker)
+        self.until(f"() => document.getElementById('thread-select')?.value === 'thread:{THREAD_B}'",
+                   "thread B open by the link to its reply")
+
+    def leave_thread_b(self) -> None:
+        """Undo the seed's jump into thread B, so the case starts with no jump of the seed's standing."""
+        self.page.go_back(wait_until="commit")
+        self.until("() => document.getElementById('thread-select')?.value === 'flat'", "the seed's jump undone")
+
     def prior_jump(self) -> None:
         """An unrelated earlier jump, taken and never gone back from."""
         fx = self.fx
@@ -535,19 +585,61 @@ class Walk:
         else:
             self.page.mouse.click(x, y)
 
+    def tap_selector(self, selector: str) -> None:
+        """A finger on a phone, the mouse on a desk, at the centre of what `selector` draws."""
+        box = self.page.locator(selector).first.bounding_box()
+        check(box is not None, f"{self.label}: {selector} has no box on screen")
+        assert box is not None
+        x, y = box["x"] + box["width"] / 2, box["y"] + box["height"] / 2
+        if self.phone:
+            self.page.touchscreen.tap(x, y)
+        else:
+            self.page.mouse.click(x, y)
+
+    def put_reply_down(self) -> None:
+        """Put the open reply down with its words kept as its draft, as the owner does on a phone: Back
+        (`#2815`: the reply is a level of its own, and its Back keeps the words). Esc in the box, which the
+        seed used before, no longer puts it down, and Esc on Cancel's question does nothing in a thread."""
+        self.page.go_back(wait_until="commit")
+        try:
+            self.until("() => document.getElementById('column-reply')?.hidden === true", "the reply put down, draft kept")
+        except AssertionError as error:
+            seen: object = self.page.evaluate("""() => ({
+              focus: document.activeElement?.id || document.activeElement?.tagName,
+              discard: document.getElementById('reply-discard')?.hidden,
+              reply: document.getElementById('column-reply')?.hidden,
+              view: document.getElementById('thread-select')?.value,
+              words: document.getElementById('reply-text')?.value,
+            })""")
+            raise AssertionError(f"{error}; on screen: {seen}") from error
+
     def seed_draft(self) -> None:
         """Write this case's draft through the real UI, as the owner writes it, and leave it unsent."""
         case = self.case
         page = self.page
-        if case.draft == "composer":
-            self.pick(f"thread:{THREAD_B}")
-            self.until(f"() => ({ROW_JS})('{self.fx.b_root}') !== null", "thread B open to write in")
+        if case.draft in ("composer", "list"):
+            self.into_thread_b()
             page.fill("#channel-compose-text", "composer draft for thread B")
             self.until("() => (localStorage.getItem('vibe-talk.channel-drafts') || '').includes('composer draft')",
                        "the composer draft kept")
+            if case.draft == "composer":
+                page.evaluate("() => document.activeElement?.blur()")
+                self.leave_thread_b()
+                return
+            # `#2884`: a second draft, a reply to a thread B message, so two are offered.
+            page.evaluate("() => document.activeElement?.blur()")
+            target = self.fx.b_replies[2]
+            self.until(f"() => ({ROW_JS})('{target}') !== null", "the reply's message drawn in thread B")
+            browser_waits.click_when_clear(page, f"#discord-log li[data-id='{target}'] .reply-button")
+            self.until("() => !(document.getElementById('column-reply')?.hidden ?? true)", "the reply open to write in")
+            page.fill("#reply-text", "reply draft words")
+            self.put_reply_down()
+            self.until("() => (localStorage.getItem('vibe-talk.voice.drafts') || '').includes('reply draft words')",
+                       "the reply draft kept")
+            self.leave_thread_b()
             return
         if case.name == "t2t-draft":
-            self.pick(f"thread:{THREAD_B}")
+            self.into_thread_b()
             self.until(f"() => ({ROW_JS})('{case.target}') !== null", "the draft's message drawn in thread B")
         else:
             self.until(f"() => ({ROW_JS})('{case.target}') !== null", "the draft's message drawn in All")
@@ -556,10 +648,11 @@ class Walk:
         browser_waits.click_when_clear(page, f"#discord-log li[data-id='{case.target}'] .reply-button")
         self.until("() => !(document.getElementById('column-reply')?.hidden ?? true)", "the reply open to write in")
         page.fill("#reply-text", "reply draft words")
-        page.keyboard.press("Escape")
-        self.until("() => document.getElementById('column-reply')?.hidden === true", "the reply put down, draft kept")
+        self.put_reply_down()
         self.until("() => (localStorage.getItem('vibe-talk.voice.drafts') || '').includes('reply draft words')",
                    "the reply draft kept")
+        if case.name == "t2t-draft":
+            self.leave_thread_b()
 
     def run_draft(self, every: dict[str, Json]) -> Json:
         case = self.case
@@ -583,7 +676,15 @@ class Walk:
         assert expected is not None
         self.shot("1-before-tap")
         self.tap_chip()
-        if case.draft == "composer":
+        listed: Json = {}
+        if case.draft == "list":
+            self.until("() => !document.getElementById('drafts-list').hidden"
+                       " && document.querySelectorAll('#drafts-list-rows .drafts-list-open').length === 2",
+                       "the Drafts list open with both drafts")
+            listed = self.page.evaluate(LIST_JS)
+            self.shot("1b-list-open")
+            self.tap_selector("#drafts-list-rows .drafts-list-open:has(.drafts-list-words:has-text('composer draft for thread B'))")
+        if case.draft in ("composer", "list"):
             self.until(f"() => document.getElementById('thread-select')?.value === '{case.lands}'"
                        " && document.getElementById('channel-compose-text')?.value === 'composer draft for thread B'",
                        "the Draft jump landing on thread B's composer")
@@ -599,7 +700,7 @@ class Walk:
 
         self.page.evaluate(BACK_TRACE_START, case.linker)
         self.page.evaluate(MARKS_JS)
-        if case.draft == "composer":
+        if case.draft in ("composer", "list"):
             # The keyboard press Android spends first is not emulated: the box is blurred,
             # as a tap on the list puts the keyboard down, and Back then traverses.
             self.page.evaluate("() => document.activeElement?.blur()")
@@ -655,6 +756,27 @@ class Walk:
             problems.append("the reply stayed open over the restored spot")
         if after_draft.get("chipHidden"):
             problems.append("the chip does not offer the draft again after Back")
+        reopened: Json = {}
+        closed_top: float | None = None
+        if case.draft == "list":
+            # `#2884`: the first Back brought the list back over the spot, on the row taken.
+            reopened = self.page.evaluate(LIST_JS)
+            if not reopened.get("open"):
+                problems.append("the first Back did not bring the Drafts list back")
+            elif "composer draft for thread B" not in str(reopened.get("focusedWords")):
+                problems.append(f"the list came back focused on {reopened.get('focusedWords')!r}, not the row taken")
+            if not listed.get("open") or listed.get("rows") != 2:
+                problems.append(f"the chip's list was not the two drafts: {listed}")
+            self.back()
+            self.until("() => document.getElementById('drafts-list').hidden", "the second Back closing the list")
+            self.stable(case.linker, 30)
+            closed = self.row(case.linker)
+            closed_top = number(closed["top"]) if closed else None
+            if self.view()["view"] != case.view:
+                problems.append(f"the second Back left the reader in {self.view()['view']}")
+            if closed_top is None or abs(closed_top - expected) > BACK_TOLERANCE_PX:
+                problems.append(f"closing the list moved the anchor row to {closed_top}, not {expected:.2f}")
+            self.shot("4-list-closed")
         if self.errors:
             problems.append(f"the page threw: {self.errors}")
         result: Json = {
@@ -663,6 +785,7 @@ class Walk:
             "max_drift_px": round(worst, 3), "frames_after_back": (total - back_at) if back_at is not None else 0,
             "before_view": before_view, "landed_view": landed_view, "after_view": after_view,
             "landed_draft": landed, "after_draft": after_draft, "backs": case.backs,
+            "list_open": listed, "list_after_back": reopened, "after_close_top": closed_top,
         }
         if self.shots is not None:
             (self.shots / f"{self.label}-sidecar.json").write_text(json.dumps(result, indent=1))

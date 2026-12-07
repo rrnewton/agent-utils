@@ -2663,7 +2663,7 @@ test("`#624 voice-page-modularity`: the reply session routes, words the destinat
     setTextIfChanged() {}, setHiddenIfChanged() {},
     replyDrafts: { get: () => "", set() {}, delete() {}, has: () => false, ids: () => [], startsThread: () => false, setStartsThread() {}, save: () => true, load() {} },
     draftLedger: { has: () => false, touch() {}, drop() {}, save() {} },
-    draftQueries: { draftsHere: () => [], draftHeld: () => false, draftLive: () => null },
+    draftQueries: { draftsHere: () => [], draftsEverywhere: () => [], draftHeld: () => false, draftLive: () => null },
     draftRound: { next: () => null }, replySight: { keep() {}, crossed: () => false },
     quoteOwner: () => ({ quickDraftMessage: () => "", quickReplyOpenKey: () => null, quickReplyOpen: () => false, openQuickDraft() {}, openSentenceReply() {}, closeQuickReply() {} }),
     dictation: { stop() {}, quietKeyboard() {}, start() {}, showKeyboard() {} },
@@ -6014,4 +6014,33 @@ test("`#2564 read-start-follow-half-pixel-margin`: a hold at the list's foot lan
   assert.equal(keep.footRoom(area), 0, "the reader's next scroll left the hold's room past the foot");
   assert.equal(log.style.paddingBottom, "", "the list kept the hold's padding after the reader's scroll");
   assert.equal(keep.holdsRoom(area), false, "a room or floor stayed under the list after the reader's scroll");
+});
+
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list`: a Drafts list row names the draft's place, its words on one line and its age, with an accessible name of all three", () => {
+  const { draftPlace, draftsListRows, draftsListIdentity } = CHANNEL_VIEW;
+  const held = new Map([["c1\nroot", "The root of the thread, long enough to be cut where the row says it"], ["c1\nm1", "a question"]]);
+  const describe = {
+    channelLabel: (channel) => ({ c1: "lead team", c2: "build noise" })[channel] || "",
+    words: (draft) => ({ composer: "  box\nwords  ", reply: "reply words", quick: "quick words" })[draft.kind],
+    heldStart: (channel, id) => held.get(`${channel}\n${id}`) || "",
+  };
+  assert.equal(draftPlace({ kind: "composer", key: '["c2",null]', channel: "c2" }, describe), "#build noise");
+  assert.equal(draftPlace({ kind: "composer", key: '["c1","root"]', channel: "c1" }, describe),
+    "#lead team · in thread “The root of the thread, long enough to be cut w…”", "a thread's start is not named and cut at 48 characters");
+  assert.equal(draftPlace({ kind: "composer", key: '["c2","t9"]', channel: "c2" }, describe), "#build noise · in a thread");
+  assert.equal(draftPlace({ kind: "reply", key: "m1", channel: "c1" }, describe), "#lead team · reply to “a question”");
+  assert.equal(draftPlace({ kind: "reply", key: "m8", channel: "c2" }, describe), "#build noise · reply");
+  assert.equal(draftPlace({ kind: "quick", key: "c1\nm1\nthe quoted words", channel: "c1" }, describe), "#lead team · quoting “the quoted words”");
+  assert.equal(draftPlace({ kind: "composer", key: '["c9",null]', channel: "c9" }, describe), "#c9", "an unknown channel is not named by its id");
+
+  const [box, reply] = draftsListRows([
+    { kind: "composer", key: '["c2",null]', channel: "c2", at: Date.now() - 5 * 60_000 },
+    { kind: "reply", key: "m8", channel: "c2", at: 0 },
+  ], describe);
+  assert.equal(box.words, "box words", "the words are not put on one line");
+  assert.equal(box.age, "5m");
+  assert.equal(box.label, "Draft in #build noise, 5m ago, box words");
+  assert.equal(reply.age, "", "a draft with no time written says an age");
+  assert.equal(reply.label, "Draft in #build noise · reply, reply words");
+  assert.equal(draftsListIdentity(reply.draft), "reply\nm8");
 });

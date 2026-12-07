@@ -7,14 +7,14 @@ import assert from "node:assert/strict";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
-import { CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
+import { CHANNEL, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
   cssBlock, cssRules, doneButton, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
   replyInStream, rowMore,
   rowMoreButton, rowMoreMenu, rowState, rowWithId, search, showDiscord, showLinks, sideIds, sideRow, signIn,
   sourceConstant, startTalking, statusText, storedPin, tapKind, tapPin, test, threadBadge, threadData, twoColumns,
-  turnTodoOn, unfiltered, untilDeepLink, upstreamReadButton, togglePinned } from "./fixture.mjs";
+  turnTodoOn, unfiltered, untilDeepLink, upstreamReadButton, togglePinned, serveByChannel } from "./fixture.mjs";
 
 // --- `#543 in-app-message-links` ----------------------------------------------------------------------
 //
@@ -699,6 +699,213 @@ test("`#2815 vibe-talk-draft-jump-pushes-back` S-d: a Back while the Draft jump 
     "the ended Draft walk landed on the draft's message anyway");
   assert.doesNotMatch(statusText(page), /Here is the linked message/);
   assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 5001/, "the ended walk lost the draft");
+});
+
+// --- `#2884 vibe-talk-scheduled-send-and-drafts-list`: the Drafts list -------------------------------
+//
+// Owner, 2026-12-07: "Drafts (when there is more than one) should bring me to a list of the drafts where I
+// can see them and jump to one in-situ to see the context." With several drafts off screen (in any channel)
+// the chip opens a list: each row the draft's place, its words and its age, newest first; a row opens its
+// draft by `#2815`'s jump, marked as taken from the list, so Back puts the reader back AND reopens the list
+// with that row focused, and a second Back closes it. One draft still jumps straight to it.
+
+/** Every store and the ledger for `drafts`: `{kind, key, channel, at, words}` each. */
+const draftsStored = (drafts) => {
+  const stores = { composer: {}, reply: {}, quick: {} };
+  for (const draft of drafts) stores[draft.kind][draft.key] = draft.words;
+  return new Map([
+    ["vibe-talk.channel-drafts", JSON.stringify(stores.composer)],
+    ["vibe-talk.voice.drafts", JSON.stringify(stores.reply)],
+    ["vibe-talk.quick-reply-drafts", JSON.stringify(stores.quick)],
+    ["vibe-talk.draft-ledger", JSON.stringify(drafts.map(({ kind, key, channel, at }) => ({ kind, key, channel, at })))],
+  ]);
+};
+
+const COMPOSER_B = JSON.stringify([CHANNEL.id, THREAD_B]);
+
+/** The page's clock at load (the fixture's `clockMs` start); draft times are set against it. */
+const PAGE_EPOCH = Date.UTC(2026, 7, 19, 14, 5, 0);
+
+/** Thread B's box (newer) and a reply to `204` (older), both off screen from thread A. */
+const twoDrafts = () => draftsStored([
+  { kind: "composer", key: COMPOSER_B, channel: CHANNEL.id, at: PAGE_EPOCH - 5 * 60_000, words: "composer draft for B" },
+  { kind: "reply", key: "204", channel: CHANNEL.id, at: PAGE_EPOCH - 3 * 3_600_000, words: "draft words for 204" },
+]);
+
+/** The Drafts list's row buttons, in order. */
+const draftRows = (page) => page.el("drafts-list-rows").children.map((item) => item.children[0]);
+
+/** The text of a list row's part (`place`, `words` or `age`). */
+const rowPart = (row, part) => {
+  const find = (node) => {
+    if (!node || !node.children) return null;
+    for (const child of node.children) {
+      if (String(child.className || "").split(" ").includes(`drafts-list-${part}`)) return child;
+      const deeper = find(child);
+      if (deeper) return deeper;
+    }
+    return null;
+  };
+  return find(row)?.textContent ?? "";
+};
+
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list` D1: with two drafts off screen the chip opens the Drafts list — place, words and age, newest first — as a menu level that Esc and Back close", async () => {
+  const page = await threadAPage({ stored: twoDrafts() });
+  assert.equal(page.el("draft-chip-label").textContent, "Drafts (2)", "fixture: the chip does not count both drafts");
+  assert.match(page.el("draft-chip").getAttribute("title"), /Tap for the list/, "the chip's title still promises a round");
+  await tapDraftChip(page);
+  assert.equal(page.el("drafts-list").hidden, false, "the chip did not open the Drafts list");
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_A}`, "the chip jumped instead of listing");
+  const rows = draftRows(page);
+  assert.equal(rows.length, 2, "the list does not hold both drafts");
+  assert.equal(rows[0].getAttribute("data-draft"), `composer\n${COMPOSER_B}`, "the newest draft is not first");
+  // Thread B's root is not held while thread A is read, so its row names a thread without its words.
+  assert.equal(rowPart(rows[0], "place"), `#${CHANNEL.label} · in a thread`, "the box's row does not say it is in a thread");
+  assert.equal(rowPart(rows[0], "words"), "composer draft for B");
+  // Ages as `briefAge` gives them on the page's own clock (it moves as the fixture passes time).
+  const minutes = (at) => Math.floor((page.clock() - at) / 60_000);
+  assert.equal(rowPart(rows[0], "age"), `${minutes(PAGE_EPOCH - 5 * 60_000)}m`, "the box's row does not say how long ago");
+  assert.match(rowPart(rows[1], "place"), /^#.* · reply/, "the reply's row does not say it is a reply");
+  assert.equal(rowPart(rows[1], "words"), "draft words for 204");
+  assert.equal(rowPart(rows[1], "age"), `${Math.floor(minutes(PAGE_EPOCH - 3 * 3_600_000) / 60)}h`);
+  assert.equal(rows[0].getAttribute("aria-label"),
+    `Draft in #${CHANNEL.label} · in a thread, ${rowPart(rows[0], "age")} ago, composer draft for B`,
+    "the row has no accessible name of place, age and words");
+  assert.equal(focused(page), rows[0], "the list did not take the focus to its first row");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "menu:drafts" }, "the list is not a level over thread A");
+
+  await press(page, rows[0], "ArrowDown");
+  assert.equal(focused(page), draftRows(page)[1], "ArrowDown did not move to the next row");
+  await press(page, focused(page), "Escape");
+  // The page goes back through the list's entry; the browser lands that in a task of its own.
+  await page.traverse();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, true, "Esc left the list up");
+  assert.equal(focused(page)?.id, "draft-chip", "Esc did not give the focus back to the chip");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" }, "closing the list left its entry standing");
+
+  await tapDraftChip(page);
+  assert.equal(page.el("drafts-list").hidden, false, "the chip did not open the list again");
+  await page.browserBack();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, true, "Back left the list up");
+  assert.equal(page.left, false, "Back on the list left the app");
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_A}`, "Back on the list moved the reader");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" });
+
+  // NEGATIVE CONTROL: without the list branch, the chip steps to a draft as before (`#2815`).
+  const round = await threadAPage({ stored: twoDrafts(),
+    script: await brokenModule([{ file: "src/view/channel/replysession.ts",
+      find: "    if (draftsOffScreen().length > 1) {\n      deps.openDraftsList();\n      return;\n    }\n", replace: "" }]) });
+  await tapDraftChip(round);
+  await untilDeepLink(round, () => round.el("channel-compose-text").value === "composer draft for B");
+  assert.equal(round.el("drafts-list").hidden, true, "the control without the list branch opened a list");
+});
+
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list` D2: a row opens its draft in place as ONE jump in the list's place; Back puts the reader back and brings the list back on that row; Back again closes it on the spot", async () => {
+  const page = await threadAPage({ stored: twoDrafts() });
+  const before = rowWithId(page, "202").getBoundingClientRect().top;
+  await tapDraftChip(page);
+  draftRows(page)[0].click();
+  // The box shows its words as it comes up; the jump focuses it once it stands.
+  await untilDeepLink(page, () => page.el("channel-compose-text").value === "composer draft for B" &&
+    focused(page)?.id === "channel-compose-text");
+  assert.equal(page.el("drafts-list").hidden, true, "the row left the list up over its draft");
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_B}`, "the row did not open thread B");
+  assert.equal(focused(page)?.id, "channel-compose-text", "the row did not focus the draft's box");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "jump" }, "the row's jump did not take the list's entry");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => !page.el("drafts-list").hidden);
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_A}`, "Back did not put thread A back under the list");
+  assert.equal(focused(page)?.getAttribute("data-draft"), `composer\n${COMPOSER_B}`, "the list came back without its row focused");
+  assert.deepStrictEqual(backFacts(page), { depth: 2, tag: "menu:drafts" }, "the list came back without its own entry");
+  assert.ok(Math.abs(rowWithId(page, "202").getBoundingClientRect().top - before) <= 1,
+    `Back put thread A's message at ${rowWithId(page, "202").getBoundingClientRect().top}, not ${before}`);
+
+  await page.browserBack();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, true, "the second Back left the list up");
+  assert.equal(page.left, false, "the second Back left the app");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" }, "the second Back did not leave thread A's own entry");
+  assert.ok(Math.abs(rowWithId(page, "202").getBoundingClientRect().top - before) <= 1, "closing the list moved the reader");
+  assert.match(page.storage.get("vibe-talk.channel-drafts"), /composer draft for B/, "the walk lost thread B's draft");
+
+  // NEGATIVE CONTROL: without the list's return, Back puts the reader back with no list.
+  const deaf = await threadAPage({ stored: twoDrafts(),
+    script: await brokenModule([{ file: "src/view/shell/navigation.ts",
+      find: "        deps.reopenDraftsList?.();\n", replace: "" }]) });
+  await tapDraftChip(deaf);
+  draftRows(deaf)[0].click();
+  await untilDeepLink(deaf, () => deaf.el("channel-compose-text").value === "composer draft for B");
+  await deaf.browserBack();
+  await untilDeepLink(deaf, () => statusText(deaf) === "Back where you were.");
+  await deaf.settle();
+  assert.equal(deaf.el("drafts-list").hidden, true, "the control without a return brought the list back");
+});
+
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list` D3: a reply row opens the reply on its message; Back puts the reply down, Back again returns to the list, and Back once more to the spot", async () => {
+  const page = await threadAPage({ stored: twoDrafts() });
+  await tapDraftChip(page);
+  draftRows(page)[1].click();
+  await untilDeepLink(page, () => replyInStream(page) && page.el("reply-text").value === "draft words for 204");
+  assert.deepStrictEqual(backFacts(page), { depth: 3, tag: "reply" }, "the reply row is not a jump with the reply over it");
+  await page.browserBack();
+  await untilDeepLink(page, () => !replyInStream(page));
+  assert.equal(page.el("drafts-list").hidden, true, "putting the reply down brought the list back early");
+  await page.browserBack();
+  await untilDeepLink(page, () => !page.el("drafts-list").hidden);
+  assert.equal(page.el("thread-select").value, `thread:${THREAD_A}`);
+  assert.equal(focused(page)?.getAttribute("data-draft"), "reply\n204", "the list came back on another row");
+  await page.browserBack();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, true);
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "thread" });
+  assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 204/, "the walk lost the reply draft");
+});
+
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list` D4: the chip counts drafts in other channels too; a main box's draft there opens that channel's box by the channel's jump, and Back returns to the list here", async () => {
+  const other = message({ id: "3100000000000000002", channel_id: OTHER_CHANNEL.id, content: "elsewhere" });
+  const stored = draftsStored([
+    { kind: "composer", key: JSON.stringify([OTHER_CHANNEL.id, null]), channel: OTHER_CHANNEL.id, at: PAGE_EPOCH - 60_000, words: "main draft over there" },
+    { kind: "reply", key: "204", channel: CHANNEL.id, at: PAGE_EPOCH - 3_600_000, words: "draft words for 204" },
+  ]);
+  const makePage = async (script = SCRIPT) => {
+    const page = newPage(stored, script, (p) => p.enableHistory());
+    const data = linkedThreadData();
+    page.threadingSupported = true;
+    page.threads = data.threads;
+    page.channels = [{ ...CHANNEL }, { ...OTHER_CHANNEL }];
+    serveByChannel(page, { [CHANNEL.id]: data.messages, [OTHER_CHANNEL.id]: [other] });
+    await signIn(page);
+    await showDiscord(page, []);
+    await page.settle();
+    await pickThread(page, "main");
+    return page;
+  };
+  const page = await makePage();
+  assert.equal(page.el("draft-chip-label").textContent, "Drafts (2)", "the chip does not count the other channel's draft");
+  await tapDraftChip(page);
+  const rows = draftRows(page);
+  assert.equal(rowPart(rows[0], "place"), `#${OTHER_CHANNEL.label}`, "the other channel's row does not name its channel");
+  rows[0].click();
+  await untilDeepLink(page, () => page.el("channel-compose-text").value === "main draft over there" &&
+    focused(page)?.id === "channel-compose-text");
+  assert.equal(page.el("discord-channel").value, OTHER_CHANNEL.id, "the row did not take the reader to its channel");
+  assert.equal(focused(page)?.id, "channel-compose-text", "the other channel's box did not take the focus");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the channel's jump is not one jump level");
+  assert.notEqual(statusText(page), `Here is #${OTHER_CHANNEL.label}.`, "a Draft jump spoke as a channel link");
+  await page.browserBack();
+  await untilDeepLink(page, () => !page.el("drafts-list").hidden);
+  assert.equal(page.el("discord-channel").value, CHANNEL.id, "Back did not return to this channel");
+  assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "menu:drafts" });
+  assert.match(page.storage.get("vibe-talk.channel-drafts"), /main draft over there/, "the walk lost the other channel's draft");
+
+  // NEGATIVE CONTROL: counting the channel on screen alone (as before), one draft is offered and no list opens.
+  const here = await makePage(await brokenModule([{ file: "src/view/channel/replysession.ts",
+    find: "    return deps.draftQueries.draftsEverywhere().filter((draft) => !draftOnScreen(draft));\n",
+    replace: "    return deps.draftQueries.draftsHere().filter((draft) => !draftOnScreen(draft));\n" }]));
+  assert.equal(here.el("draft-chip-label").textContent, "Draft", "the control counting this channel alone counted two");
 });
 
 test("mark read through here targets the newest part without archiving the row", async () => {

@@ -2694,9 +2694,11 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
     .replace(/#discuss-latest > \.discuss-qa > summary\s*\{[^}]*position:\s*sticky[^}]*\}/, " ");
   // The label picker's exception (`#2279 vibe-talk-post-facto-labels`): it stands in the top layer
   // (a popover at the body's level, outside #scroll-area), fixed as the open row menu is, so it
-  // hangs off nothing in the list. Exactly that selector.
+  // hangs off nothing in the list. Exactly that rule, which the Drafts list shares (`#2884
+  // vibe-talk-scheduled-send-and-drafts-list`): a popover in the top layer the same way.
   assert.match(cssBlock("#label-picker"), /position:\s*fixed/, "the label picker is not fixed in the top layer");
-  const withoutPicker = withoutSplit.replace(/#label-picker\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
+  assert.match(cssBlock("#drafts-list"), /position:\s*fixed/, "the Drafts list is not fixed in the top layer");
+  const withoutPicker = withoutSplit.replace(/#label-picker,\s*#drafts-list\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
   // The shortcut hint's exception (`#2107 vibe-talk-shortcut-hover-hints`): it stands on the
   // document element, in the top layer where the browser offers it, fixed as the open row menu
   // is, so it hangs off nothing in the list. Exactly that selector.

@@ -258,6 +258,10 @@ export interface ElementById {
   "draft-sync-offer": HTMLDivElement;
   "draft-sync-offer-text": HTMLParagraphElement;
   "draft-sync-use": HTMLButtonElement;
+  "drafts-list": HTMLDivElement;
+  "drafts-list-close": HTMLButtonElement;
+  "drafts-list-rows": HTMLUListElement;
+  "drafts-list-title": HTMLHeadingElement;
   "empty-line": HTMLParagraphElement;
   "empty-state": HTMLDivElement;
   "enter-sends": HTMLInputElement;

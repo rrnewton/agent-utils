@@ -39,6 +39,11 @@ export interface DraftLedger {
   has(kind: DraftKind, key: string): boolean;
   /** The drafts of channel `channel` that `live` says still hold words, newest first. */
   inChannel(channel: string, live: (entry: DraftEntry) => boolean): DraftEntry[];
+  /**
+   * The drafts of every channel that `live` says still hold words, newest first: the Drafts list
+   * (`#2884 vibe-talk-scheduled-send-and-drafts-list`).
+   */
+  all(live: (entry: DraftEntry) => boolean): DraftEntry[];
   /** Let go of every draft `held` says its store no longer holds, and save what is left. */
   prune(held: (entry: DraftEntry) => boolean): void;
   /** Write it to the device, read back to be sure; whether the device kept it. */
@@ -65,6 +70,9 @@ export function createDraftLedger(deps: DraftLedgerDependencies): DraftLedger {
     has: (kind, key) => entries.has(id(kind, key)),
     inChannel(channel, live) {
       return [...entries.values()].filter((entry) => entry.channel === channel && live(entry)).sort((a, b) => b.at - a.at);
+    },
+    all(live) {
+      return [...entries.values()].filter((entry) => live(entry)).sort((a, b) => b.at - a.at);
     },
     prune(held) {
       let dropped = false;

@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-draft-jump-pushes-back: tapping Draft jumps to another thread with no way back; the jump pushes a back entry like a link jump'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-draftback
@@ -8,7 +8,7 @@ labels:
 - vibe-talk
 - ui
 created_at: 2026-12-05T02:47:00-05:00
-updated_at: 2026-12-05T02:47:00-05:00
+updated_at: 2026-12-07T21:17:49-05:00
 ---
 
 # Description
@@ -35,3 +35,15 @@ Today's behaviour, named so it is replaced and not drifted from. The Draft chip 
 Owner request 2026-12-05 2:40 AM ET via the coordinator; the number was pre-assigned. Fast track: a Step 1 plan with the full code map was sent to the coordinator before this file was committed, and code work follows the coordinator's word on it. The thread back arrow returning in one tap changes the behaviour pinned by the `#543` test in which leaving a jump's thread by its arrow leaves the jump for the gesture; that test is updated with the reason stated, so a link jump gains the same one-tap return the owner asked Draft for.
 
 Related: `#819 voice-page-quoted-reply-and-draft-chip` and `#846 draft-chip-honest` (the chip and its off-screen rule), `#543 in-app-message-links` (the jump chain Draft joins), `#1082 documents-back-chain` (the same record for documents, and the in-page Back pattern), `#2617 vibe-talk-jump-target-stays-put` (the one landing), `#2273 vibe-talk-cross-view-back-lands-wrong` (a landing in place still takes its jump level), `#2623 vibe-talk-autoplay-back-to-previous-message`, `#2630 vibe-talk-reply-to-back-arrow`, `#2654 vibe-talk-search-hit-landing-shared-path`, ui-rules R12/R15/R16/R17.
+
+## Resolution
+
+Delivered with `#2884 vibe-talk-scheduled-send-and-drafts-list` landing 1, in the same push: this issue's commit ("make the Draft chip jump like a link, so Back returns where the reader was"), rebased onto main, then the Drafts list commit that builds on it. The rebase met `#2864 vibe-talk-react-keeps-reading` in `replysession.ts` and `main.js` (both add reply-session deps at the same place); it was resolved as the union, and on main the link jump with its side effects off is used only by the Draft path.
+
+What landed is the Design above: every Draft chip move is a link jump on the one jump record, with no read start, Linked mark or linked status, and Back returns to the reader's spot; a jump return puts the floating quick reply away with its draft kept. The thread back arrow is unchanged (`#543` kept).
+
+Verified at the landed tree:
+- The page cases (R1, R3, R4, R5, L1, L3, S-a to S-d, with their negative controls) pass in the full voice_page suite.
+- The cross-view Back walk passes 108/108 legs. Its four Draft legs were red on this issue's own page because their seeds picked thread B in the picker (which never lists it) and put the reply down by Esc (which no longer does). The landing 1 commit fixes the seeds.
+
+Not verifiable here: the Android keyboard-dismissal press (a local walk cannot emulate it; the walk blurs the box instead, as its docstring says). The main-composer place jump stays with `#2819 vibe-talk-draft-main-composer-place-jump`.
