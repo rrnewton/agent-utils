@@ -331,10 +331,17 @@ def main() -> int:
     fixture.WEB_ROOT = page_sources.served(args.web_root)
     globals()["WEB_ROOT"] = fixture.WEB_ROOT
     report: list[str] = []
+    # Named subsets, so a booked run can take one size or scheme at a time.
+    sizes = os.environ.get("PICKER_WALK_SIZES", "all")
+    schemes = os.environ.get("PICKER_WALK_SCHEMES", "all")
     with sync_playwright() as playwright:
         for label, width, height, touch in (("desk", 1280, 800, False), ("phone", 390, 852, True)):
-            report.append(walk(playwright.chromium, args, label, width, height, touch, "dark", full=True))
-            report.append(walk(playwright.chromium, args, label, width, height, touch, "light", full=False))
+            if sizes not in ("all", label):
+                continue
+            if schemes in ("all", "dark"):
+                report.append(walk(playwright.chromium, args, label, width, height, touch, "dark", full=True))
+            if schemes in ("all", "light"):
+                report.append(walk(playwright.chromium, args, label, width, height, touch, "light", full=False))
     for line in report:
         print(line)
     return 0
