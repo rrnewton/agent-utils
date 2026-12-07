@@ -1250,7 +1250,10 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
     slot = tmp_path / "worktrees" / "slots" / "s3"
     slot.mkdir(parents=True)
     (tmp_path / ".wrkslots.yml").write_text("project\n", encoding="utf-8")
-    _write_slot_box_profiles(tmp_path, {"by_default": True})
+    # configuration_root reads the cwd's own .agentctl (this fixture's
+    # registry is unconventionally named), so the policy file lives in
+    # the slot directory the start runs from.
+    _write_slot_box_profiles(slot, {"by_default": True})
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, slot)))
     monkeypatch.setattr(fake, "enter_slot_sandbox", lambda pane_id, line, *, timeout=30.0: 4242, raising=False)
     assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot), "--effort", "low", "--harness-arg=--yolo"]) == 0
