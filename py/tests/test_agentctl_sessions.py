@@ -1219,9 +1219,20 @@ def test_claude_userns_slot_is_refused_or_coerced_to_the_relay(
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path)))
     project = tmp_path / "project"
     project.mkdir()
-    with pytest.raises(AgentDeliveryError, match="has no boxed form for harness 'claude'"):
+    exact = (
+        "--slot-isolation userns has no boxed form for harness 'claude': "
+        "its launcher fails the setuid step inside a user namespace; "
+        "use root (the relay) or cgroup"
+    )
+    with pytest.raises(AgentDeliveryError, match=re.escape(exact)):
         sessions.start_session(
             "worker", cwd=str(tmp_path), harness="claude", slot="s1",
+            slot_isolation="userns", slot_project=str(project),
+        )
+    assert not (sessions.registry / "agents" / "worker").exists()
+    with pytest.raises(AgentDeliveryError, match=re.escape(exact.replace("'claude'", "'codex'"))):
+        sessions.start_session(
+            "worker", cwd=str(tmp_path), harness="codex", slot="s1",
             slot_isolation="userns", slot_project=str(project),
         )
     assert not (sessions.registry / "agents" / "worker").exists()

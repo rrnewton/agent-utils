@@ -3083,7 +3083,11 @@ name instead of starting unboxed. `--slot-isolation` and `--slot-project`
 without `--slot` box the inferred slot. The per-harness isolation default is
 `userns` for Muse and the `root` relay for Claude Code and Codex, whose
 launchers have no `userns` form: a configured `userns` default becomes `root`
-for them, and an explicit `--slot-isolation userns` refuses by name. A harness
+for them, and an explicit `--slot-isolation userns` refuses by name
+(`--slot-isolation userns has no boxed form for harness 'claude': its
+launcher fails the setuid step inside a user namespace; use root (the
+relay) or cgroup`). This is a behaviour change from pre-#2889 agentctl,
+which accepted the request and let the launch die inside the pane. A harness
 with no boxed form refuses a boxed start; `--no-slot` launches it unboxed.
 
 The boxed launch carries a writable map beyond the slot itself: the lane's
