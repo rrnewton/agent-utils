@@ -1604,6 +1604,14 @@ pub struct SweepReport {
     pub skipped: usize,
     /// Per-run outcomes, oldest journaled debt first.
     pub entries: Vec<SweepEntry>,
+    /// Whether deletions deferred under a measurement hold
+    /// or an unquiet host (nothing was deleted or written).
+    pub deferred: bool,
+    /// Deferral sources naming why (hold labels, quiet
+    /// command outcome).
+    pub defer_sources: Vec<String>,
+    /// The consulted host-limits path.
+    pub host_limits_path: String,
 }
 
 enum RetireOutcome {
@@ -2437,6 +2445,22 @@ pub fn sweep(
         return Ok(report);
     }
     let layout = Layout::validated(&project.state_dir, !dry_run)?;
+    // Deletions defer while a measurement hold or host quiet
+    // is active on the generic defer surface: nothing is
+    // deleted, terminalized, or written, and the deferral
+    // and its sources are reported. Fail-closed throughout.
+    let sweep_limits = crate::host_limits::load_effective(crate::host_limits::Reader::Sweep, None);
+    report.host_limits_path = sweep_limits.path.display().to_string();
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let (deferred, defer_sources) = crate::host_limits::sweep_deferral(now_epoch);
+    if deferred {
+        report.deferred = true;
+        report.defer_sources = defer_sources;
+        return Ok(report);
+    }
     let lock_admission = |layout: &Layout| -> Result<Option<File>, String> {
         if dry_run && !layout.admission_lock.exists() {
             return Ok(None);
@@ -3858,6 +3882,24 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
         ));
     }
     let layout = Layout::open(&project.state_dir)?;
+    // Host limits: one read per admission. The hard bounds
+    // (host ceilings over the project request) decide beside
+    // the floor proof below; warnings ride every run's
+    // sidecar, and a missing file warns here too.
+    let host_limits = crate::host_limits::load_effective(
+        crate::host_limits::Reader::Run,
+        crate::host_limits::slot_total_bytes(&project.state_dir),
+    );
+    for warning in &host_limits.warnings {
+        eprintln!("local-ci-hub: warning: {warning}");
+    }
+    let bounds = crate::host_limits::admission_bounds(
+        project.admission_slots,
+        project.cleanup_pending_max,
+        project.disk_floor_bytes,
+        &host_limits,
+    );
+    let gate = crate::host_limits::count_gate_runs();
     let host = short_hostname();
     let started_at = now_rfc3339();
     let log = layout.logs.join(format!("{run_id}.log"));
@@ -3872,7 +3914,7 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
         outcome: None,
         exit_code: None,
         started_at: Some(started_at.clone()),
-        host_limits_path: None,
+        host_limits_path: Some(host_limits.path.display().to_string()),
     };
     // Claim the run id under the admission lock BEFORE writing
     // anything else: a reused id refuses without touching the
@@ -3948,32 +3990,17 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
         .lock_exclusive()
         .map_err(|e| format!("admission lock: {e}"))?;
     let (live, pending) = count_runs(&layout, Some(&run_id));
-    if live >= project.admission_slots {
+    if let Some(reason) = crate::host_limits::bounds_refusal(
+        &bounds,
+        live,
+        pending,
+        free_bytes(&project.state_dir),
+    ) {
         return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,
             RunState::Refused,
-            "admission-slots-full",
-            None,
-            log,
-        )?));
-    }
-    if matches!(project.cleanup_pending_max, Some(max) if pending > max) {
-        return Ok(AdmitOutcome::Finished(no_row_finish(
-            &layout,
-            &mut handle,
-            RunState::Refused,
-            "admission-cleanup-debt",
-            None,
-            log,
-        )?));
-    }
-    if project.disk_floor_bytes > 0 && free_bytes(&project.state_dir) < project.disk_floor_bytes {
-        return Ok(AdmitOutcome::Finished(no_row_finish(
-            &layout,
-            &mut handle,
-            RunState::Refused,
-            "admission-disk-floor",
+            reason,
             None,
             log,
         )?));
@@ -4067,6 +4094,7 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
                 "fetched": fetch && project.validate_remote.is_some(),
             },
             "submodules": "not-initialized",
+            "host_limits": host_limits.sidecar_json(&bounds, &gate),
             "live_at_admission": live,
             "cleanup_pending_at_admission": pending,
     });
@@ -4731,6 +4759,151 @@ fn supervise_admitted(
             log,
         }),
     }
+}
+
+/// `run doctor`: the host-limits report (the Python doctor's
+/// host section): consulted path and file checks, every
+/// effective value with its source, unknown keys and
+/// fallbacks, charged versus parsed-not-enforced keys, the
+/// resolved state root and any divergence, the read-only
+/// gate count, free bytes against the floor, and the sweep
+/// deferral state. Live headroom sampling is not evaluated
+/// in v1 (no sampler lands with the hard bounds). Returns
+/// the report JSON and whether every check passed; a missing
+/// host file is an error here and only here.
+pub fn doctor(project: &ProjectConfig) -> (serde_json::Value, bool) {
+    let eff = crate::host_limits::load_effective(
+        crate::host_limits::Reader::Doctor,
+        crate::host_limits::slot_total_bytes(&project.state_dir),
+    );
+    let bounds = crate::host_limits::admission_bounds(
+        project.admission_slots,
+        project.cleanup_pending_max,
+        project.disk_floor_bytes,
+        &eff,
+    );
+    let (live, pending) = if project.state_dir.exists() {
+        match Layout::validated(&project.state_dir, false) {
+            Ok(layout) => count_runs(&layout, None),
+            Err(_) => (0, 0),
+        }
+    } else {
+        (0, 0)
+    };
+    let measure_root = if project.state_dir.exists() {
+        &project.state_dir
+    } else {
+        &project.root
+    };
+    let (free, free_components) = crate::host_limits::measure_free_bytes(measure_root);
+    let gate = crate::host_limits::count_gate_runs();
+    let now_epoch = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0);
+    let (deferred, defer_sources) = crate::host_limits::sweep_deferral(now_epoch);
+    let mem_total = crate::host_limits::mem_total_bytes();
+    let mut sanity: Vec<String> = Vec::new();
+    if mem_total > 0 && eff.memory_max_bytes > mem_total {
+        sanity.push("run_scope.memory_max_bytes exceeds MemTotal".to_owned());
+    }
+    let host_runs = eff.state_root.join("runs");
+    let project_runs = project.state_dir.join("runs");
+    let same_root = host_runs.canonicalize().ok() == project_runs.canonicalize().ok()
+        && host_runs.canonicalize().is_ok();
+    let other_handles = if !same_root && project_runs.is_dir() {
+        std::fs::read_dir(&project_runs)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| {
+                        e.file_name()
+                            .to_str()
+                            .map(|name| name.ends_with(".json"))
+                            .unwrap_or(false)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let git_ok = Command::new("git")
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    let mut host_section = serde_json::json!({
+        "limits": eff.as_json(),
+        "headroom": {
+            "signal": "not-evaluated",
+            "note": "no live sampling in v1; admission charges hard bounds only",
+        },
+        "live": {
+            "v": live,
+            "p": pending,
+            "cleanup_pending_max": eff.cleanup_pending_max,
+        },
+        "bounds": {
+            "slots": bounds.slots,
+            "slots_bound_by": bounds.slots_bound_by,
+            "cleanup_threshold": bounds.cleanup_threshold,
+            "disk_floor_bytes": bounds.disk_floor_bytes,
+        },
+        "charged_keys": [
+            "admission.max_concurrent_validation_runs",
+            "admission.cleanup_pending_max",
+            "admission.slot_fs_min_free_bytes",
+            "paths.state_root",
+        ],
+        "parsed_not_enforced_keys": [
+            "run_scope.cpu_quota_cpus",
+            "run_scope.memory_max_bytes",
+            "run_scope.pids_max",
+        ],
+        "free": {
+            "bytes": free,
+            "floor": eff.slot_fs_min_free_bytes,
+            "components": free_components,
+        },
+        "gate": {
+            "g": match gate.runs { Some(n) => serde_json::json!(n), None => serde_json::json!("unknown") },
+            "g_cap": gate.cap,
+            "note": gate.note,
+            "reads_host_limits": false,
+        },
+        "sweep_deferral": {"deferred": deferred, "sources": defer_sources},
+        "other_root_handles": other_handles,
+        "state_dir_explicit": project.state_dir_explicit,
+        "mem_total_bytes": mem_total,
+        "sanity_errors": sanity,
+        "unknown_key_errors": eff.unknown_keys,
+        "state_root_problems": crate::host_limits::check_state_root(&eff.state_root),
+    });
+    if other_handles > 0 {
+        host_section["other_root_error"] = serde_json::json!(format!(
+            "run handles exist under another root {}; \
+             cleanup debt there stays visible until swept or retired",
+            project_runs.display()
+        ));
+    }
+    let ok = git_ok && eff.errors.is_empty() && sanity.is_empty() && other_handles == 0;
+    let report = serde_json::json!({
+        "schema": "local-ci-hub/doctor/v1",
+        "ok": ok,
+        "checks": {
+            "git": git_ok,
+            "config": project.path.display().to_string(),
+            "validate_command": project.validate_command,
+            "provider": project.provider,
+            "ledger": project.ledger_dir.display().to_string(),
+            "host_limits": host_section,
+        },
+    });
+    (report, ok)
 }
 
 /// Re-prove one row's floor evidence against a repository: the

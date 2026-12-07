@@ -260,6 +260,13 @@ pub struct ProjectConfig {
     pub probes: Vec<toml::Table>,
     /// Resolved `[land] state_dir`.
     pub state_dir: PathBuf,
+    /// Whether `[land] state_dir` was explicit in the file.
+    /// Without one, a loaded config resolves its state root
+    /// from the host-limits file (its `paths.state_root`, or
+    /// the built-in), so retained runs are never silently
+    /// orphaned by a host-file edit: `run doctor` reports the
+    /// divergence when handles sit under another root.
+    pub state_dir_explicit: bool,
     /// The green-hours configuration built from `[metrics]` plus
     /// the shared keys it falls back to.
     pub metrics: crate::green_hours::GreenHoursConfig,
@@ -273,13 +280,6 @@ fn resolve(root: &Path, value: &str) -> PathBuf {
         path
     } else {
         root.join(path)
-    }
-}
-
-fn home_state_dir() -> PathBuf {
-    match std::env::var_os("HOME") {
-        Some(home) if !home.is_empty() => PathBuf::from(home).join(".local/state/local-ci-hub"),
-        _ => PathBuf::from(".local/state/local-ci-hub"),
     }
 }
 
@@ -380,9 +380,14 @@ impl ProjectConfig {
             .clone());
         let ledger_dir_explicit = ledger_explicit.is_some();
         let ledger_raw = ledger_explicit.unwrap_or_else(|| DEFAULT_LEDGER_PATH.to_owned());
+        let state_dir_explicit = raw.land.state_dir.is_some();
         let state_dir = match &raw.land.state_dir {
             Some(value) => resolve(&root, value),
-            None if loaded => home_state_dir(),
+            // A loaded config without an explicit state_dir
+            // resolves through the host-limits file (its
+            // paths.state_root or the built-in), so every
+            // instance on the host shares one state root.
+            None if loaded => crate::host_limits::resolved_state_root(),
             None => root.join("ignored/local-ci-hub"),
         };
         let metrics = {
@@ -562,6 +567,7 @@ impl ProjectConfig {
             green_time,
             metrics,
             state_dir,
+            state_dir_explicit,
         })
     }
 }

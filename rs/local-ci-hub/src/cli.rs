@@ -362,6 +362,13 @@ enum RunAction {
         #[arg(long)]
         runs_dir: Option<PathBuf>,
     },
+    /// Report the host-limits file: consulted path, file
+    /// checks, effective values with sources, fallbacks,
+    /// charged versus parsed-not-enforced keys, the resolved
+    /// state root, the read-only gate count, and sweep
+    /// deferral. Exit 0 every check passed, 1 a check failed
+    /// (a missing host file errors here and only here), 2 usage.
+    Doctor,
     /// Sweep retained runs: terminalize orphans nobody owns and
     /// retire their journaled checkouts, oldest debt first.
     /// Idempotent and safe to run concurrently with itself;
@@ -803,6 +810,7 @@ fn run_run(cli: &Cli, action: &RunAction, mode: &SupervisorExe) -> ! {
             grace_seconds,
             source_repo,
         } => run_stop(cli, run_id, *grace_seconds, source_repo),
+        RunAction::Doctor => run_doctor(cli),
         RunAction::Sweep {
             dry_run,
             source_repo,
@@ -817,6 +825,7 @@ fn run_run(cli: &Cli, action: &RunAction, mode: &SupervisorExe) -> ! {
         | RunAction::Supervise { .. }
         | RunAction::VerifyFloor { .. }
         | RunAction::Stop { .. }
+        | RunAction::Doctor
         | RunAction::Sweep { .. } => {
             unreachable!()
         }
@@ -915,6 +924,7 @@ fn run_run(cli: &Cli, action: &RunAction, mode: &SupervisorExe) -> ! {
         | RunAction::Supervise { .. }
         | RunAction::VerifyFloor { .. }
         | RunAction::Stop { .. }
+        | RunAction::Doctor
         | RunAction::Sweep { .. } => {
             unreachable!()
         }
@@ -2136,6 +2146,74 @@ fn run_stop(cli: &Cli, run_id: &str, grace_seconds: u64, source_repo: &Option<Pa
     }
 }
 
+/// `run doctor`: the host-limits report (see
+/// [`crate::run_engine::doctor`]).
+fn run_doctor(cli: &Cli) -> ! {
+    let fail = |error: String| -> ! {
+        eprintln!("local-ci-hub: {error}");
+        std::process::exit(2);
+    };
+    let (_deployment, project) = match load_configs(cli) {
+        Ok(pair) => pair,
+        Err(error) => fail(error),
+    };
+    let project = project.unwrap_or_else(|| ProjectConfig::defaults(&PathBuf::from(".")));
+    let (report, ok) = crate::run_engine::doctor(&project);
+    if cli.json {
+        println!("{report}");
+    } else {
+        let host = &report["checks"]["host_limits"];
+        let limits = &host["limits"];
+        println!("doctor ok={ok}");
+        println!(
+            "host-limits path={} file_present={}",
+            limits["path"].as_str().unwrap_or_default(),
+            limits["file_present"]
+        );
+        for key in [
+            "admission.max_concurrent_validation_runs",
+            "admission.cleanup_pending_max",
+            "admission.slot_fs_min_free_bytes",
+            "run_scope.cpu_quota_cpus",
+            "run_scope.memory_max_bytes",
+            "run_scope.pids_max",
+            "paths.state_root",
+        ] {
+            println!(
+                "{key}={} source={}",
+                limits[key],
+                limits["sources"][key].as_str().unwrap_or_default()
+            );
+        }
+        println!(
+            "bounds slots={} bound_by={} cleanup_threshold={} disk_floor_bytes={}",
+            host["bounds"]["slots"],
+            host["bounds"]["slots_bound_by"].as_str().unwrap_or_default(),
+            host["bounds"]["cleanup_threshold"],
+            host["bounds"]["disk_floor_bytes"]
+        );
+        println!(
+            "free bytes={} floor={} gate g={} g_cap={} sweep_deferred={}",
+            host["free"]["bytes"],
+            host["free"]["floor"],
+            host["gate"]["g"],
+            host["gate"]["g_cap"],
+            host["sweep_deferral"]["deferred"]
+        );
+        if let Some(warnings) = limits["warnings"].as_array() {
+            for warning in warnings {
+                println!("warning: {}", warning.as_str().unwrap_or_default());
+            }
+        }
+        if let Some(errors) = limits["errors"].as_array() {
+            for error in errors {
+                println!("error: {}", error.as_str().unwrap_or_default());
+            }
+        }
+    }
+    std::process::exit(if ok { 0 } else { 1 });
+}
+
 /// `run sweep`: terminalize orphans and retire journaled
 /// checkout debt (see [`crate::run_engine::sweep`]).
 fn run_sweep(
@@ -2199,6 +2277,9 @@ fn run_sweep(
                     serde_json::json!({
                         "schema_version": 1,
                         "dry_run": report.dry_run,
+                        "deferred": report.deferred,
+                        "defer_sources": report.defer_sources,
+                        "host_limits_path": report.host_limits_path,
                         "scanned": report.scanned,
                         "live": report.live,
                         "terminalized": report.terminalized,
@@ -2215,9 +2296,15 @@ fn run_sweep(
                         entry.run_id, entry.action, entry.reason
                     );
                 }
+                if report.deferred {
+                    for source in &report.defer_sources {
+                        println!("sweep deferred source={source}");
+                    }
+                }
                 println!(
-                    "sweep dry-run={} scanned={} live={} terminalized={} retired={} kept-pending={} skipped={}",
+                    "sweep dry-run={} deferred={} scanned={} live={} terminalized={} retired={} kept-pending={} skipped={}",
                     report.dry_run,
+                    report.deferred,
                     report.scanned,
                     report.live,
                     report.terminalized,
