@@ -14154,6 +14154,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if let Some(purpose) = record.purpose() {
             result[control::PURPOSE] = json!(purpose);
         }
+        let team_roles = record.team_roles();
+        if !team_roles.is_empty() {
+            result[control::TEAM_ROLES] = json!(team_roles);
+        }
         // Declared vs effective (#1396): the record declares, the harness
         // reports what it actually runs; both overrides ride along.
         result["declared_effort"] = json!(record.reasoning_effort);

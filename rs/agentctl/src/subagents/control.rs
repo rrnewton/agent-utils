@@ -45,6 +45,10 @@ pub(crate) const VIEWER_GRACE_SECONDS: f64 = 60.0;
 /// display-only metadata recorded at start. Unlike `goal` it is never sent to
 /// the harness as an instruction.
 pub(crate) const PURPOSE: &str = "purpose";
+/// Team-mode roles this agent holds (#2923): a JSON array drawn from
+/// `liaison`, `coordinator`, `worker`. A who-am-i record field only; no
+/// command enforces it, and one agent may hold both liaison and coordinator.
+pub(crate) const TEAM_ROLES: &str = "team_roles";
 /// Longest purpose line, in characters.
 pub(crate) const PURPOSE_MAX_CHARS: usize = 200;
 
@@ -896,6 +900,49 @@ impl AgentRecord {
                     self.extra.remove(PURPOSE);
                 }
             },
+        }
+    }
+
+    /// The team-mode roles recorded for this agent (#2923), in stored
+    /// order; empty when none are recorded. Unknown names a newer build
+    /// wrote are kept as stored, so display never silently drops them.
+    pub(super) fn team_roles(&self) -> Vec<String> {
+        let value = match &self.nested {
+            Some(nested) => nested.extensions().get(TEAM_ROLES),
+            None => self.extra.get(TEAM_ROLES),
+        };
+        value
+            .and_then(Value::as_array)
+            .map(|roles| {
+                roles
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Record this agent's team-mode roles, or clear them; a record with
+    /// no roles carries no field. Display-only: nothing here prompts the
+    /// agent, and no command enforces a role.
+    pub(super) fn set_team_roles(&mut self, roles: &[String]) {
+        match &mut self.nested {
+            Some(nested) => {
+                let map = nested.extensions_mut();
+                if roles.is_empty() {
+                    map.remove(TEAM_ROLES);
+                } else {
+                    map.insert(TEAM_ROLES.to_owned(), json!(roles));
+                }
+            }
+            None => {
+                if roles.is_empty() {
+                    self.extra.remove(TEAM_ROLES);
+                } else {
+                    self.extra.insert(TEAM_ROLES.to_owned(), json!(roles));
+                }
+            }
         }
     }
 
@@ -2743,6 +2790,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         self.load(agent_name).ok()?.purpose()
     }
 
+    /// Record `agent_name`'s team-mode roles (#2923), or clear them with an
+    /// empty list. Display-only: no command enforces a role, and setting one
+    /// never prompts the agent.
+    pub fn set_team_roles(&self, agent_name: &str, roles: Vec<String>) -> Result<Value> {
+        let _lock = self.lock(agent_name)?;
+        let mut record = self.load(agent_name)?;
+        let previous = record.team_roles();
+        if previous != roles {
+            record.set_team_roles(&roles);
+            self.save(&record)?;
+        }
+        Ok(json!({
+            "name": record.name,
+            "team_roles": roles,
+            "previous": previous,
+        }))
+    }
+
     /// Mark `agent_name` standing or not (#901 watch-standing-agents): `watch-agents` then
     /// reports no idle-without-verdict episode for it, and every other notice stays. The flag is
     /// part of the record, so it follows the agent through rename, restore and revive.
@@ -3346,6 +3411,18 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let restore_agents = restore_agent_names(&self.registry);
+        // Team mode (#2923): the live-direct-report count the cap is judged
+        // on, per manager. Live-only, unlike `children_count`.
+        let team = crate::team_mode::load(&self.registry);
+        let live_children: BTreeMap<String, usize> = nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.name.clone(),
+                    direct_children(&nodes, Path::new(&registry), &node.name, true).len(),
+                )
+            })
+            .collect();
         fn build(
             name: &str,
             records: &[AgentRecord],
@@ -3354,6 +3431,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             designated: Option<&str>,
             boot: Option<&str>,
             restore_agents: &BTreeSet<String>,
+            live_children: &BTreeMap<String, usize>,
+            team_cap: Option<usize>,
         ) -> Value {
             let record = records.iter().find(|record| record.name == name);
             let children: Vec<Value> = parents
@@ -3368,13 +3447,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         designated,
                         boot,
                         restore_agents,
+                        live_children,
+                        team_cap,
                     )
                 })
                 .collect();
             let (pinned, pinned_source) = record.map_or((false, "none"), |record| {
                 pinned_classification(record, designated, restore_agents, !children.is_empty())
             });
-            json!({
+            let live = live_children.get(name).copied().unwrap_or(0);
+            let mut node = json!({
                 "name": name,
                 "token": record.map(|record| record.token.clone()),
                 "lifecycle": record.map(|record| record.lifecycle.clone()),
@@ -3383,12 +3465,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "control": if Some(name) == designated { "designated-coordinator" } else { notes.get(name).copied().unwrap_or("unmanaged") },
                 "created_by": record.and_then(|record| record.edge(CREATED_BY)),
                 "managed_by": record.and_then(|record| record.edge(MANAGED_BY)),
+                // Whom this agent reports to in the tree: its resolved
+                // parent, with the coordinator fallback applied; null for
+                // a root. `control` says whether that parent is a recorded
+                // manager or the fallback.
+                "reports_to": parents.get(name).cloned().flatten(),
+                "team_roles": record.map(|record| record.team_roles()).unwrap_or_default(),
+                "live_children": live,
                 "harness_pid": record.and_then(|record| record.current_harness_pid(boot)),
                 "pinned": pinned,
                 "pinned_source": pinned_source,
                 "children": children,
-            })
+            });
+            if let Some(cap) = team_cap {
+                node["over_cap"] = json!(live > cap);
+            }
+            node
         }
+        let team_cap = team.enabled().then_some(team.config.direct_report_cap);
         let roots: Vec<Value> = parents
             .iter()
             .filter(|(_, parent)| parent.is_none())
@@ -3401,6 +3495,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     designated.as_deref(),
                     boot.as_deref(),
                     &restore_agents,
+                    &live_children,
+                    team_cap,
                 )
             })
             .collect();
@@ -3413,6 +3509,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "resolved": current.is_some(),
             })),
             "agents": records.len(),
+            "team_mode": {
+                "enabled": team.enabled(),
+                "direct_report_cap": team.config.direct_report_cap,
+                "config_error": team.error,
+            },
             "roots": roots,
         }))
     }
@@ -3427,6 +3528,17 @@ pub fn render_tree(tree: &Value) -> String {
         }
         if node["pinned"] == true {
             facts.push("pinned".to_owned());
+        }
+        if let Some(roles) = node["team_roles"].as_array() {
+            for role in roles.iter().filter_map(Value::as_str) {
+                facts.push(format!("[{role}]"));
+            }
+        }
+        if node["over_cap"] == true {
+            facts.push(format!(
+                "over cap: {} live direct reports",
+                node["live_children"].as_u64().unwrap_or(0)
+            ));
         }
         match node["control"].as_str() {
             Some("unmanaged") if !top => facts.push("no manager recorded".to_owned()),
@@ -3550,6 +3662,38 @@ mod tests {
         assert_eq!(to(&nodes, "lieutenant").as_deref(), Some("coord"));
         let undesignated = controller_of(&nodes, registry, None, "orphan");
         assert_eq!(undesignated, None);
+    }
+
+    #[test]
+    fn tree_render_marks_team_roles_and_over_cap() {
+        let tree = json!({
+            "coordinator": "coord",
+            "roots": [{
+                "name": "coord",
+                "lifecycle": "running",
+                "coordinator": true,
+                "pinned": false,
+                "control": "designated-coordinator",
+                "team_roles": ["liaison", "coordinator"],
+                "live_children": 6,
+                "over_cap": true,
+                "children": [{
+                    "name": "lane-a",
+                    "lifecycle": "running",
+                    "coordinator": false,
+                    "pinned": false,
+                    "control": "managed",
+                    "team_roles": ["worker"],
+                    "live_children": 0,
+                    "children": [],
+                }],
+            }],
+        });
+        let rendered = render_tree(&tree);
+        assert!(rendered.contains("[liaison]"), "{rendered}");
+        assert!(rendered.contains("[coordinator]"), "{rendered}");
+        assert!(rendered.contains("over cap: 6 live direct reports"), "{rendered}");
+        assert!(rendered.contains("[worker]"), "{rendered}");
     }
 
     #[test]

@@ -520,7 +520,7 @@ struct Manage {
 }
 
 #[derive(Args)]
-#[command(group(clap::ArgGroup::new("setting").required(true).args(["standing", "no_standing", "viewer_tab", "no_viewer_tab", "args", "add_arg", "remove_arg", "clear_args"])))]
+#[command(group(clap::ArgGroup::new("setting").required(true).args(["standing", "no_standing", "viewer_tab", "no_viewer_tab", "team_role", "no_team_role", "args", "add_arg", "remove_arg", "clear_args"])))]
 struct SetArgs {
     #[command(flatten)]
     agent: Named,
@@ -536,6 +536,12 @@ struct SetArgs {
     /// Clear the agent's named viewer tab, restoring the default unmanaged ranking for it
     #[arg(long)]
     no_viewer_tab: bool,
+    /// Record the agent's team-mode roles as a comma-separated list drawn from liaison, coordinator, worker (#2923): a who-am-i record field shown by list, status and tree; one agent may hold both liaison and coordinator; no command enforces a role. Example: set NAME --team-role liaison,coordinator
+    #[arg(long, value_name = "ROLES")]
+    team_role: Option<String>,
+    /// Clear the agent's recorded team-mode roles (#2923)
+    #[arg(long)]
+    no_team_role: bool,
     /// Replace the agent's launch arguments (everything after the program), given after a `--` separator, e.g. set NAME --args -- --strict-mcp-config --mcp-config /path/empty.json; takes effect at the next launch or restart, never forces one (#2558)
     #[arg(long, value_name = "ARG", num_args = 1.., allow_hyphen_values = true)]
     args: Option<Vec<String>>,
@@ -6542,6 +6548,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             | "--no-standing"
                             | "--viewer-tab"
                             | "--no-viewer-tab"
+                            | "--team-role"
+                            | "--no-team-role"
                             | "--allow-coordinator"
                             | "--registry"
                     )
@@ -6574,6 +6582,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 )?
             } else if value.viewer_tab.is_some() || value.no_viewer_tab {
                 manager.set_viewer_tab(&value.agent.name, value.viewer_tab)?
+            } else if value.team_role.is_some() || value.no_team_role {
+                let roles = match &value.team_role {
+                    Some(text) => crate::team_mode::parse_team_roles(text)
+                        .map_err(Failure::Usage)?,
+                    None => Vec::new(),
+                };
+                manager.set_team_roles(&value.agent.name, roles)?
             } else {
                 manager.set_standing(&value.agent.name, value.standing && !value.no_standing)?
             }
