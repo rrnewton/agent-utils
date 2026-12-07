@@ -89,7 +89,7 @@ fn foreground_argv0(process: &Map<String, Value>) -> Result<Option<&str>> {
 
 /// The session one harness argument vector resumes, or `None` when it does
 /// not name exactly one: Muse `... resume <id>`, Claude `--resume <id>` (or
-/// `--resume=<id>`), Codex leading `resume <id>` (#947).
+/// `--resume=<id>`), agy `--conversation <id>`, Codex leading `resume <id>` (#947).
 pub(crate) fn argv_session(harness: &str, argv: &[String]) -> Option<String> {
     let usable = |value: &str| !value.is_empty() && !value.starts_with('-');
     let found: Vec<&str> = match harness {
@@ -108,6 +108,22 @@ pub(crate) fn argv_session(harness: &str, argv: &[String]) -> Option<String> {
                         .filter(|v| usable(v))
                 } else {
                     value.strip_prefix("--resume=").filter(|v| usable(v))
+                }
+            })
+            .collect(),
+        "agy" => argv
+            .iter()
+            .enumerate()
+            .filter_map(|(index, value)| {
+                if matches!(value.as_str(), "--conversation" | "--resume" | "-r") {
+                    argv.get(index + 1)
+                        .map(String::as_str)
+                        .filter(|v| usable(v))
+                } else {
+                    value
+                        .strip_prefix("--conversation=")
+                        .or_else(|| value.strip_prefix("--resume="))
+                        .filter(|v| usable(v))
                 }
             })
             .collect(),

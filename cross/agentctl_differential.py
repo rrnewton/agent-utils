@@ -377,7 +377,10 @@ def _orientation(harness: Harness, report: Report) -> None:
     for edition, outcome in zip(("python", "rust"), harness.invoke(case, ("capabilities",)), strict=True):
         value = _json(outcome)
         report.require(f"primary/capabilities/{edition}", outcome.returncode == 0 and isinstance(value, dict)
-                       and value.get("interactive") == {"backends": ["herdr"], "harnesses": ["codex", "claude", "muse"]}
+                       and value.get("interactive") == {"backends": ["herdr"], "harnesses": (
+                           # The Rust edition alone has the interactive agy harness.
+                           ["codex", "claude", "muse", "agy"] if edition == "rust"
+                           else ["codex", "claude", "muse"])}
                        and value.get("registry") == ".agentctl",
                        f"shared adapter metadata differs: {outcome!r}")
     _pair(harness, report, case, "primary/empty-list", ("list", *_COMMON))

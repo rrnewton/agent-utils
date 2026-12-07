@@ -8,6 +8,7 @@
 //! writes its transcript. Those facts live here, behind [`HarnessAdapter`], with one module per
 //! harness:
 //!
+//! * [`agy`], Antigravity CLI;
 //! * [`claude`], Claude Code;
 //! * [`codex`], Codex;
 //! * [`muse`], Muse;
@@ -31,6 +32,7 @@ use std::sync::OnceLock;
 
 pub mod agentcloud;
 pub mod agentterm;
+pub mod agy;
 pub mod claude;
 pub mod codex;
 pub mod muse;
@@ -128,6 +130,12 @@ pub trait HarnessAdapter: Sync {
     /// knows it before the harness starts.
     fn assigns_session_id(&self) -> bool {
         false
+    }
+    /// Arguments that let a launch in `cwd` skip the harness's own folder-trust screen for this
+    /// session only, given the arguments it already has; empty when the harness needs none or
+    /// the caller already set what these would.
+    fn workspace_trust_arguments(&self, _cwd: &std::path::Path, _argv: &[String]) -> Vec<String> {
+        Vec::new()
     }
     /// Why a launch failed, read from the pane screen it left behind, when the screen proves
     /// a known cause with a remedy the caller can act on; `None` keeps the generic launch
@@ -252,12 +260,13 @@ pub trait HarnessAdapter: Sync {
 }
 
 /// Every adapter, in the order the cross-harness tables list their phrases.
-pub fn all() -> [&'static dyn HarnessAdapter; 4] {
+pub fn all() -> [&'static dyn HarnessAdapter; 5] {
     [
         &claude::ClaudeCode,
         &codex::Codex,
         &muse::Muse,
         &agentcloud::AgentCloud,
+        &agy::Agy,
     ]
 }
 
@@ -379,7 +388,7 @@ mod tests {
         for harness in all() {
             assert_eq!(adapter(harness.name()).unwrap().name(), harness.name());
         }
-        assert!(adapter("agy").is_none());
+        assert!(adapter("gemini").is_none());
         assert!(adapter_for(None).is_none());
     }
 
@@ -407,6 +416,7 @@ mod tests {
             "trust this workspace",
             "do you trust",
             "workspace trust",
+            "do you trust the contents of this project",
         ];
         expected.sort_unstable();
         assert_eq!(approval, expected);
@@ -444,6 +454,7 @@ mod tests {
             "Use /skills to list available skills",
             "Press up to edit queued messages",
             "Type your message",
+            "Auto mode: edits & safe commands auto-approved",
         ];
         expected.sort_unstable();
         assert_eq!(placeholders, expected);

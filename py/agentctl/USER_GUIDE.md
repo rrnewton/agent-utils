@@ -628,7 +628,7 @@ agentctl profiles --cwd .
 agentctl start reviewer --cwd . --profile preferred-reviewer
 ```
 
-To resume a saved local interactive Claude, Codex, or Muse conversation with
+To resume a saved local interactive Claude, Codex, Muse, or agy conversation with
 a project profile's launch settings, combine `--profile` with `--resume`:
 
 ```sh
@@ -639,6 +639,29 @@ The profile still selects the harness, model, effort, arguments, and environment
 Its raw arguments cannot repeat the resume selector. A conversation already
 registered under another agent name is refused. Headless and agentcloud profiles
 do not accept `--resume`.
+
+**Antigravity CLI (`agy`), Rust edition.** An interactive `agy` profile needs
+`--dangerously-skip-permissions` in its argv and a `model`. Every agy model id
+carries its reasoning effort as a suffix (`gemini-4-neon-high`), and agy refuses
+`--effort` beside it, so the profile's `reasoning_effort` must name that suffix:
+agentctl checks the two agree and passes no effort flag.
+
+```json
+"agy-neon-high": {
+  "harness": "agy",
+  "mode": "interactive",
+  "model": "gemini-4-neon-high",
+  "reasoning_effort": "high",
+  "argv": ["--dangerously-skip-permissions"]
+}
+```
+
+agentctl adds session-only settings that trust the launch directory
+(`--settings {"trustedWorkspaces":[CWD]}`, never written to agy's settings
+file), unless the argv already passes `--settings`. agy mints each new
+conversation's id itself; agentctl reads it from the conversation files the
+running process holds, so `--resume`, `restart` and `revive` replay it with
+`--conversation ID`.
 
 `agentctl skill install` installs the bundled `agentctl` skill for Codex,
 Claude, and Muse. A byte-identical installation is left unchanged. Divergent

@@ -233,7 +233,7 @@ fn split(harness: &str, argv: &[String]) -> Result<(Vec<String>, Vec<String>)> {
         .and_then(|adapter| adapter.split_conversation(argv))
         .unwrap_or_else(|| {
             Err(format!(
-                "launch specs replay Claude, Codex and Muse conversations, not {harness:?}"
+                "launch specs replay Claude, Codex, Muse and agy conversations, not {harness:?}"
             ))
         })
         .map_err(fail)
@@ -269,6 +269,7 @@ pub(super) fn resumed_session(
         && match harness {
             "muse" => actual[actual.len() - 2] == "resume",
             "claude" => actual[actual.len() - 2] == "--resume",
+            "agy" => actual[actual.len() - 2] == "--conversation",
             _ => false,
         };
     if !tail || !valid_metadata_text(&id) {
@@ -488,7 +489,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )));
             }
         }
-        let selected = if matches!(record.harness.as_str(), "claude" | "codex" | "muse") {
+        let selected = if matches!(record.harness.as_str(), "claude" | "codex" | "muse" | "agy") {
             argv_conversation(&record.harness, &argv[1..]).unwrap_or(None)
         } else {
             None
