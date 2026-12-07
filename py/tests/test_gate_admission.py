@@ -1775,6 +1775,18 @@ def test_contained_command_applies_the_cpu_cap_and_nice_10(
     assert any(word.endswith("nice") for word in wrapped) and "10" in wrapped
 
 
+def test_contained_command_nests_under_the_slot_slice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2889: inside a wrkslots box the gate scope nests under the slot
+    slice named by $WRKSLOTS_SLOT_SLICE; an operator slice still wins."""
+    gate = _gate_module()
+    monkeypatch.delenv("GATE_CPU_CONTAINMENT", raising=False)
+    monkeypatch.setenv("WRKSLOTS_SLOT_SLICE", "app-wrkslots-s1.slice")
+    wrapped, contained = gate._contained_command(["echo", "hi"], "2889-test", 4)
+    assert contained and "--slice=app-wrkslots-s1.slice" in wrapped
+    wrapped, _contained = gate._contained_command(["echo", "hi"], "2889-test", 4, "operator.slice")
+    assert "--slice=operator.slice" in wrapped and "--slice=app-wrkslots-s1.slice" not in wrapped
+
+
 #: Arguments systemd-run would rewrite if it expanded the environment (#2316).
 _EXPANSION_PAYLOAD = ["A:${PROBE}", "B:$$", "C:${x%% *}", "$PROBE", "D:$PROBE"]
 

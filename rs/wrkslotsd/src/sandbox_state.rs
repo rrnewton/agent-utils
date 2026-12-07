@@ -1983,6 +1983,7 @@ pub(crate) fn child_environment(
         "WRKSLOTS_SLOT_TYPE",
         "WRKSLOTS_SLOT_PATH",
         "WRKSLOTS_SLOT_REPRESENTATION",
+        "WRKSLOTS_SLOT_SLICE",
     ] {
         environment.retain(|(name, _)| name != key);
     }
@@ -2001,6 +2002,16 @@ pub(crate) fn child_environment(
                 .map(|root| root.to_string_lossy().into_owned())
                 .unwrap_or_default(),
         );
+        env_set(
+            &mut environment,
+            "WRKSLOTS_SLOT_SLICE",
+            slice_name(
+                &view.slot_type,
+                &view.slot,
+                None,
+                std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
+            ),
+        );
     } else {
         env_set(&mut environment, "WRKSLOTS_SLOT", view.slot.clone());
         env_set(
@@ -2017,6 +2028,18 @@ pub(crate) fn child_environment(
             &mut environment,
             "WRKSLOTS_SLOT_REPRESENTATION",
             view.representation.clone(),
+        );
+        // The slice this box runs in (#2889): gate wrappers nest their
+        // scopes under it, so the slot's limits stay total.
+        env_set(
+            &mut environment,
+            "WRKSLOTS_SLOT_SLICE",
+            slice_name(
+                &view.slot_type,
+                &view.slot,
+                None,
+                std::fs::read_to_string("/proc/self/cgroup").ok().as_deref(),
+            ),
         );
     }
     for (key, value) in &settings.env {

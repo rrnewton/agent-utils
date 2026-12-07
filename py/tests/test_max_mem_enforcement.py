@@ -27,6 +27,30 @@ from dagrun import cgroup as cg
 from dagrun import cli
 
 
+def test_reexec_nests_the_run_scope_under_the_slot_slice(monkeypatch: pytest.MonkeyPatch) -> None:
+    """#2889: $WRKSLOTS_SLOT_SLICE nests the run scope under the slot
+    slice instead of the shared aggregate slice."""
+    captured: dict[str, object] = {}
+
+    def fake_execvp(program: str, cmd: list[str]) -> None:
+        captured["program"] = program
+        captured["cmd"] = cmd
+        raise SystemExit(0)
+
+    monkeypatch.setenv("WRKSLOTS_SLOT_SLICE", "app-wrkslots-s1.slice")
+    monkeypatch.delenv(cg.DEFAULT_NAMING.env_in_scope, raising=False)
+    monkeypatch.setattr(cg, "policy_skip_reason", lambda *, skip_in_ci: None)
+    monkeypatch.setattr(cg, "systemd_scope_available", lambda naming: True)
+    monkeypatch.setattr(cg, "ensure_aggregate_slice", lambda *, naming: pytest.fail("aggregate slice must not be ensured"))
+    monkeypatch.setattr(cg.os, "execvp", fake_execvp)
+    with pytest.raises(SystemExit):
+        cg.reexec_in_scope(["dagrun", "run"], memory_max=1024**3)
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert "--slice=app-wrkslots-s1.slice" in cmd
+    assert f"--slice={cg.DEFAULT_NAMING.slice_name}" not in cmd
+
+
 def test_a_max_mem_spec_becomes_a_positive_byte_ceiling() -> None:
     assert cli._requested_max_mem_bytes("20G") == 20 * 1024**3
     assert cli._requested_max_mem_bytes("1024") == 1024

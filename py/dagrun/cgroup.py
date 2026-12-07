@@ -1438,7 +1438,16 @@ def reexec_in_scope(
     # across however many runs execute concurrently — bounding the AGGREGATE, not
     # each one. Best-effort: without the slice we run unconstrained (as before).
     slice_args: list[str] = []
-    if use_aggregate_slice and ensure_aggregate_slice(naming=naming):
+    slot_slice = os.environ.get("WRKSLOTS_SLOT_SLICE")
+    if slot_slice:
+        # #2889: inside a wrkslots box the run scope nests under the slot
+        # slice, so the slot's limits stay total and a stop can target
+        # the slice. The slot's own CPUQuota replaces the shared
+        # aggregate cap for this run.
+        slice_args = [f"--slice={slot_slice}"]
+        print(f"{naming.log_prefix} CPU cap: slot slice {slot_slice} "
+              "(boxed run; the slot's limits bound this run).")
+    elif use_aggregate_slice and ensure_aggregate_slice(naming=naming):
         slice_args = [f"--slice={naming.slice_name}"]
         quota = cpu_quota_percent()
         print(f"{naming.log_prefix} CPU cap: shared {naming.slice_name} CPUQuota={quota}% "

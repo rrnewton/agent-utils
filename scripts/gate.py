@@ -882,6 +882,11 @@ def _contained_command(
         systemd_run, "--user", "--scope", "--quiet", f"--unit={unit}",
         "-p", f"CPUQuota={quota_cpus * 100}%",
     ]
+    if slice_name is None:
+        # #2889: inside a wrkslots box the gate's scope nests under the
+        # slot slice, so the slot's limits stay total and a stop can
+        # target the slice. An operator-named slice still wins.
+        slice_name = os.environ.get("WRKSLOTS_SLOT_SLICE") or None
     if slice_name:
         # The operator named the slice (ci-hub policy): this gate's
         # scope lives under it; absent, it stays under the user slice.

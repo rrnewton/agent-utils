@@ -937,8 +937,8 @@ def forwarded_environment(environ: Mapping[str, str], *, private_tmp: bool) -> d
     }
 
 
-_COORDINATOR_ENV_KEYS = ("WRKSLOTS_BOX", "WRKSLOTS_BOX_WRITABLE", "WRKSLOTS_PROJECT_ROOT")
-_SLOT_ENV_KEYS = ("WRKSLOTS_SLOT", "WRKSLOTS_SLOT_TYPE", "WRKSLOTS_SLOT_PATH", "WRKSLOTS_SLOT_REPRESENTATION")
+_COORDINATOR_ENV_KEYS = ("WRKSLOTS_BOX", "WRKSLOTS_BOX_WRITABLE", "WRKSLOTS_PROJECT_ROOT", "WRKSLOTS_SLOT_SLICE")
+_SLOT_ENV_KEYS = ("WRKSLOTS_SLOT", "WRKSLOTS_SLOT_TYPE", "WRKSLOTS_SLOT_PATH", "WRKSLOTS_SLOT_REPRESENTATION", "WRKSLOTS_SLOT_SLICE")
 
 
 def child_environment(view: SlotView, settings: SandboxSettings, environ: Mapping[str, str]) -> dict[str, str]:
@@ -962,6 +962,7 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
                 "WRKSLOTS_BOX": view.slot,
                 "WRKSLOTS_BOX_WRITABLE": view.representation,
                 "WRKSLOTS_PROJECT_ROOT": str(view.project_root or ""),
+                "WRKSLOTS_SLOT_SLICE": slice_name(view.slot_type, view.slot),
             }
         )
     else:
@@ -971,6 +972,10 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
                 "WRKSLOTS_SLOT_TYPE": view.slot_type,
                 "WRKSLOTS_SLOT_PATH": str(view.slot_path),
                 "WRKSLOTS_SLOT_REPRESENTATION": view.representation,
+                # The slice this box runs in (#2889): gate wrappers nest
+                # their scopes under it, so the slot's limits stay total
+                # and a stop can target the slice.
+                "WRKSLOTS_SLOT_SLICE": slice_name(view.slot_type, view.slot),
             }
         )
     for key, value in settings.env:

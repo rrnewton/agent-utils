@@ -1610,6 +1610,16 @@ pub fn parse_systemd_duration_secs(raw: &str) -> Option<i64> {
 /// LARGER than the runner's own in-process run budget, so the ordering is
 /// per-step < in-process run budget < scope RuntimeMaxSec < whatever the CI provider does. Each
 /// level exists to stop the next one from being the thing that fires.
+/// The wrkslots slot slice a boxed run nests under (#2889), when the
+/// box named one in the environment.
+fn slot_slice_from_env() -> Option<String> {
+    slot_slice_from(std::env::var("WRKSLOTS_SLOT_SLICE").ok())
+}
+
+fn slot_slice_from(value: Option<String>) -> Option<String> {
+    value.filter(|value| !value.is_empty())
+}
+
 fn attempt_scope_reexec_inner(
     memory_max: Option<i64>,
     cpu_count: Option<i64>,
@@ -1709,6 +1719,15 @@ fn attempt_scope_reexec_inner(
         // live under it instead of the shared aggregate slice.
         args.push(format!("--slice={name}"));
         eprintln!("{LOG_PREFIX} outer slice: {name} (operator-named).");
+    } else if let Some(slot_slice) = slot_slice_from_env() {
+        // #2889: inside a wrkslots box the run scope nests under the slot
+        // slice, so the slot's limits stay total and a stop can target
+        // the slice. The slot's own CPUQuota replaces the shared
+        // aggregate cap for this run.
+        args.push(format!("--slice={slot_slice}"));
+        eprintln!(
+            "{LOG_PREFIX} CPU cap: slot slice {slot_slice} (boxed run; the slot's limits bound this run)."
+        );
     } else if ensure_aggregate_slice(DEFAULT_CPU_BUDGET_FRACTION) {
         args.push(format!("--slice={SLICE_NAME}"));
         eprintln!(
@@ -3981,6 +4000,18 @@ mod tests {
                 shmem_bytes: Some(2),
             })
         );
+    }
+
+    #[test]
+    fn slot_slice_env_names_the_box_slice() {
+        // #2889: a boxed run nests under its slot slice; an absent or
+        // empty value leaves the aggregate slice in charge.
+        assert_eq!(
+            slot_slice_from(Some("app-wrkslots-s1.slice".to_owned())).as_deref(),
+            Some("app-wrkslots-s1.slice")
+        );
+        assert_eq!(slot_slice_from(Some(String::new())), None);
+        assert_eq!(slot_slice_from(None), None);
     }
 
     #[test]
