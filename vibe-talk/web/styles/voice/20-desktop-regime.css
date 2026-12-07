@@ -1837,17 +1837,33 @@ li.discord-message[data-root-continuation] .thread-replies {
 }
 
 /* `#2691`: the "N unread" of the way in is its own press while the cards unpack: it stands
-   every unread message open under the card. Quiet, in the chip's own words and size, with a
-   full touch target round them (R9). */
+   every unread message open under the card. The way in is then a pair of quiet buttons in
+   the chip's clothes (a button cannot hold a button): the replies count opens the thread,
+   the unread unpacks at the unreads. */
+.side-card-open-pair {
+  display: inline-flex;
+  align-items: center;
+  padding: 0;
+}
+
+.side-card-open-count,
 .side-card-unread-press {
   min-height: 1.75rem;
-  margin: -0.25rem -0.35rem;
-  padding: 0.25rem 0.35rem;
+  padding: 0.15rem 0.3rem;
   background: transparent;
   border: none;
   border-radius: 999px;
+  color: inherit;
   font: inherit;
   cursor: pointer;
+}
+
+.side-card-open-count {
+  padding-inline-start: 0.6rem;
+}
+
+.side-card-unread-press {
+  padding-inline-end: 0.6rem;
 }
 
 /* Found by the search in the thread's replies rather than the card's own words: said quietly. */

@@ -9969,9 +9969,11 @@ function cardRow(page, id) {
 }
 
 /**
- * The way into a card's thread, its "N replies · M unread": in the card's row, by its class —
- * "side-card-open" on the right, "thread-card-open" on the Threads list (where it sits in
- * the card's foot since `#2812`, so the search is deep, as the page's own `childByClass` is).
+ * The way into a card's thread, its "N replies · M unread": the button that opens it — in the
+ * card's row, by its class ("side-card-open" on the right, "thread-card-open" on the Threads
+ * list, where it sits in the card's foot since `#2812`, so the search is deep, as the page's
+ * own `childByClass` is) — or, where the unread is its own press (`#2691`), the count button
+ * inside the open pair. What a press on it does is open the thread, in either drawing.
  */
 function openerOf(row, name = "side-card-open") {
   if (!row) return null;
@@ -9983,7 +9985,9 @@ function openerOf(row, name = "side-card-open") {
     }
     return null;
   };
-  return walk(row);
+  const pair = walk(row);
+  if (!pair) return null;
+  return pair.descendants().find((node) => node.hasClass(`${name}-count`)) || pair;
 }
 
 /** The threads whose cards are drawn highlighted in `list`: the right column's cards, or "thread-list". */

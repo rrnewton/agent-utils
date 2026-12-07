@@ -5416,7 +5416,7 @@ test("`#410 inline-reply-editor`: a reply open under a row unpacked among the ca
   await page.el("reply-text").setValue("about the unpacked row");
   await page.el("reply-text").dispatch("input", {});
   const card = page.el("side-cards").children.find((li) => li.hasAttribute("data-card"));
-  await card.descendants().find((node) => node.hasClass("side-card-open")).click();
+  await (card.descendants().find((node) => node.hasClass("side-card-open-count")) || card.descendants().find((node) => node.hasClass("side-card-open"))).click();
   await page.settle();
   assert.equal(replyBoxAt(page), "closed", "the reply was left open among the hidden cards");
   assert.deepStrictEqual([page.el("channel-composer").hidden, page.el("side-composer").hidden], [false, false],

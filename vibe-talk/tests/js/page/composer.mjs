@@ -1278,6 +1278,7 @@ test("`#422 composer-key-stay`: a reply open among the cards is the box the chor
       await page.el("reply-cancel").click();
       await page.el("side-main").click();
       await page.el("side-unpack").click();
+      await page.el("side-unpack-all").click();
       await page.settle();
       const unpacked = page.el("side-cards").children.find((li) => !li.hasAttribute("data-card") && !li.hasAttribute("data-main-row") && !li.hidden);
       assert.ok(unpacked, "the premise is an unpacked row under a card");

@@ -5159,7 +5159,7 @@ test("`#532 shift-o-latency`: four Shift+O and four e in an unpacked Threads vie
     [["9532101"], ["9532102"], ["9532103"], ["9532104"]], "e did not mark four messages Done, stepping down");
   assert.deepStrictEqual(unpackRows(page, other).map((li) => li.getAttribute("data-archived")),
     ["true", "true", "true", "true", "false"], "the Done rows are not drawn read");
-  const counted = () => card.children.find((node) => node.className === "side-card-open").getAttribute("aria-label");
+  const counted = () => card.descendants().find((node) => node.hasClass("side-card-open-count") || node.hasClass("side-card-open")).getAttribute("aria-label");
   assert.match(counted(), /· 1 unread$/, `the card did not count the Dones: ${counted()}`);
   assertPressCpu("e", dones);
   // z puts back the last, on the row drawn, and the card counts it.
