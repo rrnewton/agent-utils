@@ -1380,14 +1380,15 @@ fn recorded_supervisor_alive(sidecar: &serde_json::Value) -> Option<bool> {
     recorded_identity_alive(sidecar.get("supervisor")?, "pid")
 }
 
-// pidfd syscalls (x86_64 / asm-generic numbers; the host
-// kernel is far past their introduction). A pidfd pins the
-// process it was opened for: the number can be reused by a
-// stranger afterwards without the fd ever naming it, which
-// is what makes check-then-signal race-free.
-const SYS_PIDFD_SEND_SIGNAL: libc::c_long = 424;
-const SYS_PIDFD_OPEN: libc::c_long = 434;
+// A pidfd pins the process it was opened for: the number
+// can be reused by a stranger afterwards without the fd
+// ever naming it, which is what makes check-then-signal
+// race-free. Syscall numbers come from libc, never literals.
+const SYS_PIDFD_SEND_SIGNAL: libc::c_long = libc::SYS_pidfd_send_signal;
+const SYS_PIDFD_OPEN: libc::c_long = libc::SYS_pidfd_open;
 /// pidfd_send_signal flag: signal the whole process group.
+/// Kernels older than 6.9 refuse it with EINVAL; the caller
+/// treats that as an escalation failure, never as success.
 const PIDFD_SIGNAL_PROCESS_GROUP: libc::c_uint = 1 << 2;
 
 /// A kill target pinned by pidfd: the fd names exactly the
@@ -1444,14 +1445,26 @@ fn pidfd_target(identity: &serde_json::Value, pid_key: &str, group: bool) -> Kil
     }
 }
 
+/// Map one pidfd_send_signal result to stop's verdict: 0 and
+/// ESRCH (already gone) are success; anything else (EINVAL
+/// for the group flag on a pre-6.9 kernel, EPERM, ...) is a
+/// failure the caller must journal and refuse on, never a
+/// silently skipped kill.
+fn pidfd_kill_result(raw: libc::c_long, errno: Option<i32>) -> Result<(), i32> {
+    if raw == 0 || errno == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(errno.unwrap_or(libc::EIO))
+    }
+}
+
 /// SIGKILL one pinned target, or its whole process group.
-/// ESRCH (already gone) is success for stop's purposes.
-fn pidfd_kill(target: &VerifiedPid, group: bool) {
+fn pidfd_kill(target: &VerifiedPid, group: bool) -> Result<(), i32> {
     use std::os::unix::io::AsRawFd;
     let flags = if group { PIDFD_SIGNAL_PROCESS_GROUP } else { 0 };
     // SAFETY: pidfd_send_signal on our own pinned fd with a
     // null siginfo (kernel fills si_pid/si_uid).
-    unsafe {
+    let raw = unsafe {
         libc::syscall(
             SYS_PIDFD_SEND_SIGNAL,
             target.fd.as_raw_fd(),
@@ -1460,6 +1473,12 @@ fn pidfd_kill(target: &VerifiedPid, group: bool) {
             flags,
         )
     };
+    let errno = if raw < 0 {
+        std::io::Error::last_os_error().raw_os_error()
+    } else {
+        None
+    };
+    pidfd_kill_result(raw, errno)
 }
 
 /// What a non-reaping peek at the validator leader found.
@@ -3415,11 +3434,34 @@ pub fn stop_run(
                 }),
             );
         }
+        let mut kill_failed: Option<(&str, i32)> = None;
         if let Some(KillTarget::Pinned(target)) = &validator_target {
-            pidfd_kill(target, true);
+            if let Err(errno) = pidfd_kill(target, true) {
+                kill_failed = Some(("validator-group", errno));
+            }
         }
-        if let Some(KillTarget::Pinned(target)) = &supervisor_target {
-            pidfd_kill(target, false);
+        if kill_failed.is_none() {
+            if let Some(KillTarget::Pinned(target)) = &supervisor_target {
+                if let Err(errno) = pidfd_kill(target, false) {
+                    kill_failed = Some(("supervisor", errno));
+                }
+            }
+        }
+        if let Some((which, errno)) = kill_failed {
+            // The journal already says `escalated`; record
+            // that the signal did not land and refuse rather
+            // than terminalize over processes that may live.
+            append_stop_event(
+                &layout,
+                run_id,
+                serde_json::json!({
+                    "event": "escalation-failed",
+                    "at": now_rfc3339(),
+                    "target": which,
+                    "errno": errno,
+                }),
+            );
+            return Ok(stop_refusal(run_id, Some(&handle), "escalation-failed"));
         }
     }
     // Settle: the owner may still write the verdict (the sync
@@ -5750,8 +5792,11 @@ mod tests {
         let KillTarget::Pinned(target) = pidfd_target(&identity, "pid", false) else {
             panic!("sleeper identity must pin");
         };
-        pidfd_kill(&target, false);
+        pidfd_kill(&target, false).expect("single kill lands");
+        // A second signal on the same pinned fd after the
+        // reap is ESRCH, which is success for stop.
         let status = sleeper.0.wait().expect("sleeper reaped");
+        pidfd_kill(&target, false).expect("ESRCH counts as killed");
         assert!(status.code().is_none(), "sleeper died by signal: {status}");
         // Group kill: leader in its own group with a grandchild.
         let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -5807,7 +5852,7 @@ mod tests {
         let KillTarget::Pinned(target) = pidfd_target(&identity, "pgid", true) else {
             panic!("leader identity must pin");
         };
-        pidfd_kill(&target, true);
+        pidfd_kill(&target, true).expect("group kill lands");
         let status = leader.0.wait().expect("leader reaped");
         assert!(status.code().is_none(), "leader died by signal: {status}");
         let backstop = Instant::now() + Duration::from_secs(120);
@@ -5819,6 +5864,17 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pidfd_kill_result_maps_only_success_and_esrch_to_ok() {
+        // The pre-6.9 group-flag failure (EINVAL) and every
+        // other errno must refuse, never read as a landed kill.
+        assert_eq!(pidfd_kill_result(0, None), Ok(()));
+        assert_eq!(pidfd_kill_result(-1, Some(libc::ESRCH)), Ok(()));
+        assert_eq!(pidfd_kill_result(-1, Some(libc::EINVAL)), Err(libc::EINVAL));
+        assert_eq!(pidfd_kill_result(-1, Some(libc::EPERM)), Err(libc::EPERM));
+        assert_eq!(pidfd_kill_result(-1, None), Err(libc::EIO));
     }
 
     #[test]
