@@ -177,6 +177,12 @@ def walk_through(walk: Walk) -> None:
     page.wait_for_selector("#search-toggle", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
     walk.until("() => document.querySelectorAll('#discord-log > li[data-id]').length === 9",
                "the channel did not open with its nine messages")
+    # The pins arrive on a read of their own, after the rows: a row read before its pin is drawn
+    # computes an unpinned depth (0.42, not 0.68), which is a hot host's timing, not the page's
+    # answer. So every pinned message is drawn pinned first (`#2885`, found in its package runs).
+    walk.until("() => [" + ", ".join(f"'{pid}'" for pid in PINNED) + "].every((id) => "
+               "document.querySelector(`#discord-log > li[data-id=\"${id}\"]`)?.getAttribute('data-pinned') === 'true')",
+               "the pinned messages were never drawn pinned")
     # No fixed settle (owner rule 346): wait until no row has a running animation or
     # transition, so a hot host never reads a row mid-fade.
     walk.until("() => [...document.querySelectorAll('#discord-log > li[data-id]')]"
