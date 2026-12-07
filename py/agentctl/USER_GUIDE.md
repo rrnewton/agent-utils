@@ -3073,7 +3073,40 @@ agentctl start implementer --harness codex --cwd /work/project --slot slot07 \
 ```
 
 `--slot SLOT` (interactive Herdr sessions only) runs the agent inside a wrkslots
-slot's box (see the wrkslots user guide). agentctl asks
+slot's box (see the wrkslots user guide). Boxing resolves in one order
+(#2889): `--slot` (or `--no-slot`, the visible unboxed exception) wins, then
+the launch profile's `write_sandbox`, then the team policy
+`slot_box.by_default` in `profiles.json`, then today's opt-in. With boxing on
+and no `--slot`, the slot is inferred from `--cwd` (the nearest ancestor whose
+parent is named `slots`); a boxed start whose `--cwd` names no slot refuses by
+name instead of starting unboxed. `--slot-isolation` and `--slot-project`
+without `--slot` box the inferred slot. The per-harness isolation default is
+`userns` for Muse and the `root` relay for Claude Code and Codex, whose
+launchers have no `userns` form: a configured `userns` default becomes `root`
+for them, and an explicit `--slot-isolation userns` refuses by name. A harness
+with no boxed form refuses a boxed start; `--no-slot` launches it unboxed.
+
+The boxed launch carries a writable map beyond the slot itself: the lane's
+scratch directory (`<scratch_root>/<name>`, default `~/agent_scratch/<name>`,
+created by agentctl), the handoffs directory (`<scratch_root>/handoffs`), the
+agentctl registry, and the team `slot_box` additions (`home_shared`,
+`home_private`, `read_write`, `scratch_root`, `handoffs_dir` in
+`profiles.json`). Paths under the home directory travel as `home_shared`
+binds, the rest as absolute `read_write` binds, passed to
+`wrkslots shell-command` per launch and recorded as `slot_view` so revive
+replays the same map. Credentials stay hidden by the box's `home_hidden`
+masks, so network Git goes through `herdr-run` rather than a direct push.
+
+`agentctl status` and `agentctl list` report `boxed` for every lane:
+`{"kind": "slot", "slot": …, "isolation": …, "source": "flag"|"profile"|"team-default", "verified": …}`
+(or `kind: "project-box"`), and `boxed: null` with an `unboxed_reason`
+(`explicit-opt-out`, `not-configured`, `headless`, `remote`, `adopted`, or
+`legacy-record` for records written before this field existed). A live probe
+verifies the box by reading the pane shell's cgroup: `verified: true` means
+the shell sits in the slot's wrkslots slice; a record-only row leaves
+`verified` null rather than claiming a box it did not observe.
+
+agentctl asks
 `wrkslots shell-command SLOT --format json` for an exec-only command line (from
 `AGENTCTL_WRKSLOTS_BIN`, else `wrkslots` on `PATH`, run in `--slot-project DIR`
 or `--cwd`), runs it in the new pane, and waits until the pane's own shell PID
@@ -3081,8 +3114,8 @@ is once more the sole foreground process, is a shell, and sits in a wrkslots
 slice. Only then does it start the harness. The agent's recorded working
 directory is the slot directory. The box is the same whether the slot is plain
 worktrees or a disk image: per-slot limits, and a file-system view in which
-only the slot, its Git directories, the project's blessed outputs, and the
-shared harness state are writable.
+only the slot, its Git directories, the project's blessed outputs, the
+shared harness state, and the launch's writable map above are writable.
 
 `--slot-isolation userns|cgroup|root` overrides the project's
 `configuration.sandbox.isolation` for this agent: `userns` builds the view in an

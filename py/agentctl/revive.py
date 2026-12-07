@@ -547,14 +547,15 @@ def _policy(manager: ManagedAgents, record: AgentRecord) -> _LaunchPolicy:
             if discovered is not None:
                 project, explicit, healed_slot_project = record.cwd, False, discovered
         slot_command, cwd, isolation = _slot_shell_command(record.slot, isolation=record.slot_isolation,
-            project=project, explicit_project=explicit, registry=manager.registry)
+            project=project, explicit_project=explicit, registry=manager.registry,
+            view=record.slot_view)
         if str(Path(cwd).resolve()) != record.cwd or isolation != record.slot_isolation:
             raise AgentDeliveryError("recorded slot mapping or isolation changed")
         if isolation == "root":
             executable = manager.client._harness_executable(record.harness)
             relay_command, relay_cwd, relay_isolation = _slot_shell_command(record.slot, isolation=isolation,
                 project=project, explicit_project=explicit, command=(executable, *arguments),
-                registry=manager.registry)
+                registry=manager.registry, view=record.slot_view)
             if str(Path(relay_cwd).resolve()) != record.cwd or relay_isolation != isolation:
                 raise AgentDeliveryError("recorded slot relay policy changed")
             slot_command, relay_executable = None, executable
@@ -974,6 +975,8 @@ def _new_candidate(old: AgentRecord, token: str, policy: _LaunchPolicy) -> Agent
         executable=policy.relay_executable, argv=policy.arguments, cwd=old.cwd, profile=old.profile,
         environment_names=candidate.environment_names, slot=old.slot, slot_project=slot_project,
         slot_isolation=old.slot_isolation,
+        boxed_source=old.boxed_source if old.slot else None, unboxed_reason=old.unboxed_reason,
+        slot_view=old.slot_view,
         workspace_label=None if previous is None else cast("str | None", previous["workspace_label"]),
         native_session=(conversation, "asserted"),
     )

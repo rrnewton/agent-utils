@@ -96,6 +96,8 @@ class Sessions(ManagedAgents):
                       max_attempts: int = 3, slot: str | None = None,
                       slot_isolation: str | None = None,
                       slot_project: str | None = None,
+                      boxed_source: str | None = None,
+                      unboxed_reason: str | None = None,
                       profile: str | None = None,
                       deliver_while_working: bool = False) -> dict[str, object]:
         """Create a native interactive terminal or a persistent headless runner."""
@@ -113,7 +115,8 @@ class Sessions(ManagedAgents):
                 workspace_id=workspace_id, startup_timeout=startup_timeout,
                 ready_timeout=ready_timeout, working_timeout=working_timeout,
                 max_attempts=max_attempts, slot=slot, slot_isolation=slot_isolation,
-                slot_project=slot_project,
+                slot_project=slot_project, boxed_source=boxed_source,
+                unboxed_reason=unboxed_reason,
                 profile=profile, deliver_while_working=deliver_while_working,
             )
         if deliver_while_working:

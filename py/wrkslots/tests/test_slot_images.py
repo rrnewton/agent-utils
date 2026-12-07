@@ -927,6 +927,20 @@ def test_wrkslots_run_boxes_a_plain_worktree_slot(box_base: Path) -> None:
     document = json.loads(harness.stdout)
     assert document["isolation"] == "root"
     assert document["command"].endswith("--isolation root -- /bin/echo 'a b'")
+    # #2889: per-launch view additions forward into the printed line and
+    # the JSON view; a bad addition refuses before any pane exists.
+    viewed = wrkslots(
+        "shell-command", slot, "--home-shared", "agent_scratch/lane",
+        "--read-write", "/tmp/extra", "--format", "json",
+    )
+    assert viewed.returncode == 0, viewed.stderr
+    document = json.loads(viewed.stdout)
+    assert document["view"] == {
+        "home_shared": ["agent_scratch/lane"], "home_private": [], "read_write": ["/tmp/extra"],
+    }
+    assert "--home-shared agent_scratch/lane --read-write /tmp/extra" in document["command"]
+    bad = wrkslots("shell-command", slot, "--home-shared", "../escape", "--format", "json")
+    assert bad.returncode != 0 and "home_shared" in bad.stderr, bad.stderr
     probe = _PROBE + r"""
 report representation '[ "$WRKSLOTS_SLOT_REPRESENTATION" = worktree ]'
 report checkout_commit 'cd "$WRKSLOTS_SLOT_PATH"/src && echo w > w && git add w && git -c user.name=t -c user.email=t@e commit -qm w'
@@ -1449,6 +1463,8 @@ def test_a_box_describes_only_itself_in_its_environment(tmp_path: Path) -> None:
     slot_env = sandbox.child_environment(_view(tmp_path), sandbox.SandboxSettings(isolation="userns"), parent)
     assert "WRKSLOTS_BOX" not in slot_env and "WRKSLOTS_BOX_WRITABLE" not in slot_env
     assert slot_env["WRKSLOTS_SLOT"] == "s1"
+    # #2889: the box names its slice so gate scopes can nest under it.
+    assert slot_env["WRKSLOTS_SLOT_SLICE"] == sandbox.slice_name("agent", "s1")
     coordinator = dataclasses.replace(_view(tmp_path), coordinator=True)
     box_env = sandbox.child_environment(coordinator, sandbox.SandboxSettings(isolation="userns"), parent)
     assert "WRKSLOTS_SLOT" not in box_env and box_env["WRKSLOTS_BOX"] == "s1"

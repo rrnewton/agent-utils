@@ -76,6 +76,13 @@ while keeping their terminals available for direct inspection.
    (a profile's own `required_env` list adds more); a launch missing one is
    refused and names the variable and a profile that sets it.
 
+   An optional top-level `"slot_box": {"by_default": true}` setting boxes
+   every interactive start into the wrkslots slot its `--cwd` sits in, with
+   the lane's scratch and handoffs directories and the registry writable and
+   credentials hidden; `--no-slot` launches one lane unboxed, and `status`
+   shows `boxed` or the `unboxed_reason` for every lane. See "Boxing an
+   agent to a wrkslots slot" in the user guide.
+
    An optional top-level `"workspace": "project-agents"` setting makes that
    Herdr workspace label authoritative for starts and automated input. Status
    and stop remain available for diagnosis and retirement.

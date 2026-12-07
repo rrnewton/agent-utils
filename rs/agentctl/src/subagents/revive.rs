@@ -2666,6 +2666,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         .ok_or_else(|| fail("recorded slot project is unknown"))?,
                 )),
                 executable: slot_executable.clone(),
+                source: record.boxed_source.clone(),
+                view: record.slot_view.clone(),
                 ..SlotLaunch::default()
             })
         } else if let Some(boxed) = record.extra.get("project_box") {
@@ -2699,6 +2701,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 box_cwd: Some(cwd.clone()),
                 executable: slot_executable,
                 write_sandbox: false,
+                source: object
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| record.boxed_source.clone()),
+                view: object
+                    .get("view")
+                    .and_then(|view| serde_json::from_value(view.clone()).ok())
+                    .or_else(|| record.slot_view.clone()),
             })
         } else {
             None
@@ -5233,6 +5244,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: candidate.slot.as_deref(),
             slot_project: candidate.slot_project.as_deref(),
             slot_isolation: candidate.slot_isolation.as_deref(),
+            boxed_source: candidate.slot.as_deref().and(candidate.boxed_source.as_deref()),
+            unboxed_reason: candidate.unboxed_reason.as_deref(),
+            slot_view: candidate.slot_view.as_ref(),
             workspace_label: previous_label.as_deref(),
             native_session: Some((&plan.native.value, "asserted")),
         })?);
@@ -6384,6 +6398,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: refreshed.slot.as_deref(),
             slot_project: refreshed.slot_project.as_deref(),
             slot_isolation: refreshed.slot_isolation.as_deref(),
+            boxed_source: refreshed.slot.as_deref().and(refreshed.boxed_source.as_deref()),
+            unboxed_reason: refreshed.unboxed_reason.as_deref(),
+            slot_view: refreshed.slot_view.as_ref(),
             workspace_label: label,
             native_session: session.as_deref().map(|value| (value, "asserted")),
         })?);
@@ -6966,6 +6983,9 @@ mod discovery_tests {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            boxed_source: None,
+            unboxed_reason: None,
+            slot_view: None,
             masked_paths: Vec::new(),
             masked_paths_override: None,
             reasoning_effort: None,

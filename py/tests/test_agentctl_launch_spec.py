@@ -64,6 +64,41 @@ def kill(fake: FakeManagedClient, monkeypatch: pytest.MonkeyPatch, record: Agent
                                          session_agent=None, session_value=None)
 
 
+def test_launch_spec_carries_boxed_provenance_and_view() -> None:
+    # #2889: boxed_source, unboxed_reason, and slot_view validate and
+    # round-trip; contradictory combinations refuse.
+    spec = launch_spec.build(
+        source="start", captured_at=1.0, harness="muse", executable="/bin/muse",
+        argv=["--trust-workspace"], cwd="/slots/s1", slot="s1",
+        slot_project="/project", slot_isolation="userns",
+        boxed_source="team-default",
+        slot_view={"home_shared": ["agent_scratch/lane"], "home_private": [], "read_write": ["/reg"]},
+    )
+    assert spec["boxed_source"] == "team-default"
+    assert spec["slot_view"]["home_shared"] == ["agent_scratch/lane"]
+    plain = launch_spec.build(
+        source="start", captured_at=1.0, harness="muse", executable=None,
+        argv=[], cwd="/p", unboxed_reason="explicit-opt-out",
+    )
+    assert plain["unboxed_reason"] == "explicit-opt-out"
+    assert "boxed_source" not in plain and "slot_view" not in plain
+    for bad in (
+        {"boxed_source": "guess"},
+        {"boxed_source": "flag"},
+        {"unboxed_reason": "shrug"},
+        {"slot_view": {"home_shared": ["x"]}},
+        {"slot_view": {"bogus": []}, "slot": "s1"},
+        {"unboxed_reason": "adopted", "slot": "s1"},
+    ):
+        fields: dict[str, object] = {
+            "source": "start", "captured_at": 1.0, "harness": "muse",
+            "executable": None, "argv": [], "cwd": "/p",
+        }
+        fields.update(bad)
+        with pytest.raises(AgentDeliveryError):
+            launch_spec.build(**fields)  # type: ignore[arg-type]
+
+
 def test_start_records_the_exact_launch_before_herdr_reports_back(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

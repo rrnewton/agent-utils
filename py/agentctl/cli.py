@@ -21,14 +21,14 @@ from agentctl.legacy_cli import _ascii_float, _bounded_uint
 from agentctl.profiles import (
     AGENTCLOUD_HARNESS,
     configuration_root, effort_levels, load_configuration, load_profiles,
-    permission_bypass_flag,
+    permission_bypass_flag, slot_box_config,
     validate_raw_harness_arguments,
 )
 from agentctl.killpid import SIGNALS as _KILL_SIGNALS
 from agentctl.sessions import Sessions
 from agentctl.skill_install import install_skill
 from agentctl.stop_recovery import StopRecoveryParser, stop_refusal_message
-from agentctl.subagents import environment_entries
+from agentctl.subagents import environment_entries, slot_from_cwd
 
 
 def guide(document: str) -> int:
@@ -211,6 +211,10 @@ def parser() -> argparse.ArgumentParser:
              "configuration.sandbox.isolation, else userns)")
     start.add_argument("--slot-project", metavar="DIR",
         help="with --slot: wrkslots project root (default: --cwd, searched upward for .wrkslots.yml)")
+    start.add_argument("--no-slot", action="store_true",
+        help="launch unboxed, overriding a profile's write_sandbox and the team slot_box.by_default; "
+             "the record carries unboxed_reason explicit-opt-out, shown by status (default: boxing "
+             "resolves from --slot, then the profile, then slot_box.by_default)")
     start.add_argument("--startup-timeout", type=_ascii_float, default=30.0, metavar="SECONDS",
         help="interactive startup deadline, greater than 0 and at most 300 (default: 30)")
     _delivery(start)
@@ -699,8 +703,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     profile = available[args.profile]
                 except KeyError as exc:
                     raise ValueError(f"unknown profile {args.profile!r}; run agentctl profiles --cwd {args.cwd}") from exc
-            if args.slot is None and (args.slot_isolation is not None or args.slot_project is not None):
-                raise ValueError("--slot-isolation and --slot-project need --slot")
+            if args.no_slot and (args.slot is not None or args.slot_isolation is not None or args.slot_project is not None):
+                raise ValueError("--no-slot conflicts with --slot, --slot-isolation and --slot-project")
             harness = profile.harness if profile else (args.harness or "codex")
             if harness == AGENTCLOUD_HARNESS:
                 selected = f"profile {profile.name!r}" if profile else "--harness agentcloud"
@@ -780,6 +784,52 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "without it the harness can park on a permission prompt with nobody answering)"
                     )
             brief = Path(args.file).read_text(encoding="utf-8") if args.file else args.brief
+            # #2889: boxing resolution, in one order: --slot/--no-slot, the
+            # profile's write_sandbox, then the team slot_box.by_default.
+            # A boxed start whose cwd names no slot refuses by name; it
+            # never starts unboxed by accident.
+            slot, slot_isolation = args.slot, args.slot_isolation
+            boxed_source: str | None = None
+            unboxed_reason: str | None = None
+            if mode == "interactive":
+                if args.no_slot:
+                    unboxed_reason = "explicit-opt-out"
+                elif slot is not None:
+                    boxed_source = "flag"
+                    if slot_isolation is None and profile is not None:
+                        slot_isolation = profile.slot_isolation
+                elif slot_isolation is not None or args.slot_project is not None:
+                    slot = slot_from_cwd(args.cwd)
+                    if slot is None:
+                        raise ValueError(
+                            "--slot-isolation and --slot-project need a slot: pass --slot, "
+                            "or pass --cwd inside a slot (worktrees/slots/<name>)"
+                        )
+                    boxed_source = "flag"
+                elif profile is not None and profile.write_sandbox:
+                    slot = slot_from_cwd(args.cwd)
+                    if slot is None:
+                        raise ValueError(
+                            f"profile {profile.name!r} has write_sandbox: pass --cwd inside a slot "
+                            "(worktrees/slots/<name>) or drop the flag"
+                        )
+                    slot_isolation = profile.slot_isolation
+                    boxed_source = "profile"
+                elif slot_box_config(args.cwd, args.registry).by_default:
+                    slot = slot_from_cwd(args.cwd)
+                    if slot is None:
+                        raise ValueError(
+                            "slot_box.by_default is on: pass --cwd inside a slot "
+                            "(worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
+                        )
+                    boxed_source = "team-default"
+                else:
+                    unboxed_reason = "not-configured"
+                if slot is not None and harness not in ("claude", "codex", "muse"):
+                    raise ValueError(
+                        f"boxed launch supports claude, codex, muse, not {harness!r}; "
+                        "pass --no-slot to launch unboxed"
+                    )
             result = sessions.start_session(name, cwd=args.cwd, mode=mode, backend=args.backend,
                 harness=harness, model=model, brief=brief, purpose=args.purpose, resume=args.resume,
                 reasoning_effort=reasoning_effort, harness_args=harness_args,
@@ -787,8 +837,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 workspace_id=args.workspace_id,
                 startup_timeout=args.startup_timeout, ready_timeout=args.ready_timeout,
                 working_timeout=args.working_timeout, max_attempts=args.max_attempts,
-                slot=args.slot, slot_isolation=args.slot_isolation,
-                slot_project=args.slot_project, profile=args.profile,
+                slot=slot, slot_isolation=slot_isolation,
+                slot_project=args.slot_project, boxed_source=boxed_source,
+                unboxed_reason=unboxed_reason, profile=args.profile,
                 deliver_while_working=args.deliver_while_working)
         elif args.command == "adopt":
             result = sessions.adopt(name, pane_id=args.pane,

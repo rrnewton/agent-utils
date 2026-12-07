@@ -89,6 +89,7 @@ Every cell names its code path. Paths are relative to this repository;
 | Goal commands | supported | supported | supported | none | partial |
 | Skill installation | supported | supported | supported | none | n/a |
 | Boxed launch (`--slot`, userns) | none | none | supported | none | n/a |
+| Boxed by default + `boxed` status (#2889) | supported (root relay) | supported (root relay) | supported (userns) | none (refused by name) | n/a (unboxed, reason recorded) |
 | Masked paths (`masked_paths`, #2163) | none | none | supported | none | partial (Muse only) |
 | No MCP servers (`no_mcp_servers`, #2163) | supported | partial | none | none | partial (Claude only) |
 | Coordinator-lean launch (`coordinator_lean`, #2322) | supported | none | none | none | partial (Claude only) |
@@ -1080,6 +1081,18 @@ harness without that step — the box is the sandbox.
   failing boxed command takes its exec'd pane with it; the relay
   launch now names that instead of a bare pane refusal.
 - **Unknown TUI**: none — no boxed form is declared.
+- **Boxed by default (#2889)**: with `slot_box.by_default` (or a profile's
+  `write_sandbox`), an interactive start boxes the slot its `--cwd` sits
+  in, with the per-harness isolation defaults above (Muse `userns`;
+  Claude Code and Codex the root relay; a configured `userns` default
+  becomes `root` for them, an explicit `userns` request refuses by name).
+  `--no-slot` is the recorded unboxed exception. Every launch carries its
+  writable map (lane scratch, handoffs, registry, team `slot_box`
+  additions) as `slot_view`, replayed by revive. `status`/`list` report
+  `boxed` (kind, slot or box name, isolation, source, live slice
+  verification) or `unboxed_reason`; headless and remote lanes report
+  unboxed with their reason. Both editions implement the same
+  resolution, record fields, and status shape.
 
 ### Masked paths (`masked_paths`, #2163)
 

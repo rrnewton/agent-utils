@@ -2345,6 +2345,15 @@ struct AgentRecord {
     slot_project: Option<String>,
     #[serde(default)]
     slot_isolation: Option<String>,
+    /// Which resolution step boxed this launch (#2889).
+    #[serde(default)]
+    boxed_source: Option<String>,
+    /// Why this launch is unboxed (#2889); absent on boxed and legacy records.
+    #[serde(default)]
+    unboxed_reason: Option<String>,
+    /// Per-launch view additions the box was launched with (#2889).
+    #[serde(default)]
+    slot_view: Option<SlotView>,
     /// Requested structured effort, separate from a harness's effective fallback.
     #[serde(default)]
     reasoning_effort: Option<String>,
@@ -2746,6 +2755,21 @@ impl AgentRecord {
                 .slot_isolation
                 .as_deref()
                 .is_some_and(|value| !SLOT_ISOLATIONS.contains(&value))
+            || self
+                .boxed_source
+                .as_deref()
+                .is_some_and(|value| !["flag", "profile", "team-default"].contains(&value))
+            || self.unboxed_reason.as_deref().is_some_and(|value| {
+                ![
+                    "explicit-opt-out",
+                    "not-configured",
+                    "headless",
+                    "remote",
+                    "adopted",
+                ]
+                .contains(&value)
+            })
+            || self.slot_view.as_ref().is_some_and(|view| !view.valid())
             || self.reasoning_effort.as_deref().is_some_and(|value| {
                 !matches!(
                     value,
@@ -7062,6 +7086,8 @@ pub struct StartOptions {
     pub cloud: Option<CloudLaunch>,
     /// Box the interactive agent to one wrkslots slot before the harness starts.
     pub slot: Option<SlotLaunch>,
+    /// Why this launch is unboxed (#2889), recorded when `slot` is `None`.
+    pub unboxed_reason: Option<String>,
     /// Record `created_by` and `managed_by` edges naming the calling agent, when the caller can
     /// be proved to be one (`agentctl start --no-edges` turns this off).
     pub record_edges: bool,
@@ -7080,6 +7106,30 @@ pub struct StartOptions {
     /// the harness's MCP/build chain in the caller's cgroup). The
     /// in-pane dialog answer (#1932) remains the fallback.
     pub skip_pretrust: bool,
+}
+
+/// Per-launch view additions for a slot box (#2889): paths bound
+/// writable beyond the slot itself, passed to `wrkslots shell-command`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SlotView {
+    /// `$HOME`-relative paths bound read-write onto themselves.
+    #[serde(default)]
+    pub home_shared: Vec<String>,
+    /// `$HOME`-relative per-slot writable directories.
+    #[serde(default)]
+    pub home_private: Vec<String>,
+    /// Absolute or `~/` paths left writable.
+    #[serde(default)]
+    pub read_write: Vec<String>,
+}
+
+impl SlotView {
+    fn valid(&self) -> bool {
+        [&self.home_shared, &self.home_private, &self.read_write]
+            .iter()
+            .all(|entries| entries.len() <= 64 && entries.iter().all(|item| valid_metadata_text(item)))
+    }
+
 }
 
 /// The wrkslots slot an interactive agent is boxed to (`agentctl start --slot`).
@@ -7103,30 +7153,56 @@ pub struct SlotLaunch {
     /// The launch came from a profile's opt-in `write_sandbox` (#1205): a `root`
     /// effective isolation is coerced to `userns` for a harness with no root relay.
     pub write_sandbox: bool,
+    /// Which resolution step boxed this launch (#2889): `flag`, `profile`,
+    /// or `team-default`; recorded on the agent record.
+    pub source: Option<String>,
+    /// Per-launch view additions (#2889); `None` computes the launch's
+    /// dynamic map (lane scratch, handoffs, registry, team additions).
+    pub view: Option<SlotView>,
 }
 
-/// The slot a `--cwd` inside a flat slot directory names: the directory itself
-/// when its parent is named `slots` (`<project>/worktrees/slots/<name>`).
+/// The slot a `--cwd` inside a flat slot directory names (#2889): the
+/// nearest ancestor whose parent is named `slots`
+/// (`<project>/worktrees/slots/<name>`); the slot manager still refuses
+/// an unregistered name at shell-command time.
 pub(crate) fn slot_from_cwd(cwd: &Path) -> Option<String> {
-    let parent = cwd.parent()?.file_name()?.to_str()?;
-    if parent != "slots" {
-        return None;
-    }
-    cwd.file_name()?.to_str().map(str::to_owned)
+    let canonical = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    canonical
+        .ancestors()
+        .find(|candidate| {
+            candidate.parent().and_then(Path::file_name).and_then(|name| name.to_str())
+                == Some("slots")
+        })
+        .and_then(|candidate| candidate.file_name())
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
 }
 
 /// The isolation a boxed launch may use, given the effective isolation the slot
-/// manager reported. Muse has no root relay, so an opt-in `write_sandbox`
-/// launch whose project config says `root` runs under `userns` instead; an
-/// explicit root request for Muse is still refused, as before.
+/// manager reported (#2889). Claude Code and Codex have no `userns` form
+/// (their launchers fail the setuid step a user namespace does not map), so
+/// a configured `userns` default becomes the root relay and an explicit
+/// `userns` request refuses by name. Muse's default is the sandbox
+/// default (`userns`, whose boxed form receives sends); a configured
+/// `root` still relays it, as before.
 pub(crate) fn resolve_box_isolation(
     harness: &str,
     effective: &str,
-    explicit_root: bool,
-    write_sandbox: bool,
+    explicit: Option<&str>,
+    _write_sandbox: bool,
 ) -> Result<String> {
+    if matches!(harness, "claude" | "codex") && effective == "userns" {
+        if explicit == Some("userns") {
+            return Err(fail(format!(
+                "--slot-isolation userns has no boxed form for harness {harness:?}: \
+                 its launcher fails the setuid step inside a user namespace; \
+                 use root (the relay) or cgroup"
+            )));
+        }
+        return Ok("root".to_owned());
+    }
     if effective == "root" && !RELAY_HARNESSES.contains(&harness) {
-        if write_sandbox && !explicit_root {
+        if _write_sandbox && explicit != Some("root") {
             return Ok("userns".to_owned());
         }
         return Err(fail(format!(
@@ -7186,6 +7262,131 @@ fn wrkslots_executable() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// One boxed launch's writable map beyond the slot itself (#2889): the
+/// lane's scratch directory and the handoffs directory (created here,
+/// because a missing bind source is skipped by the box), the agentctl
+/// registry the launch itself uses, and the team `slot_box` additions.
+/// Paths under the home directory travel as `home_shared` entries; the
+/// rest as absolute `read_write` binds.
+pub(crate) fn slot_view_additions(
+    name: &str,
+    registry: &Path,
+    cwd: &Path,
+) -> Result<SlotView> {
+    let config = crate::profiles::slot_box_config(cwd, registry)?;
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .and_then(|home| fs::canonicalize(home).ok())
+        .ok_or_else(|| fail("slot box needs a home directory"))?;
+    let expand = |raw: &str| -> PathBuf {
+        let expanded = if raw == "~" {
+            home.clone()
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            home.join(rest)
+        } else {
+            PathBuf::from(raw)
+        };
+        fs::canonicalize(&expanded).unwrap_or(expanded)
+    };
+    let scratch_root = expand(&config.scratch_root);
+    let handoffs = config
+        .handoffs_dir
+        .as_deref()
+        .map(expand)
+        .unwrap_or_else(|| scratch_root.join("handoffs"));
+    let lane_scratch = scratch_root.join(name);
+    for directory in [&lane_scratch, &handoffs] {
+        if fs::symlink_metadata(directory).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return Err(fail(format!(
+                "slot box directory {} is a symbolic link; refusing to bind it writable",
+                directory.display()
+            )));
+        }
+        fs::create_dir_all(directory).map_err(|error| {
+            fail(format!(
+                "cannot create slot box directory {}: {error}",
+                directory.display()
+            ))
+        })?;
+        if !directory.is_dir() {
+            return Err(fail(format!(
+                "slot box directory {} is not a directory",
+                directory.display()
+            )));
+        }
+    }
+    let lane_scratch = fs::canonicalize(&lane_scratch).unwrap_or(lane_scratch);
+    let handoffs = fs::canonicalize(&handoffs).unwrap_or(handoffs);
+    let mut view = SlotView {
+        home_shared: config.home_shared.clone(),
+        home_private: config.home_private.clone(),
+        read_write: config.read_write.clone(),
+    };
+    let add_writable = |path: &Path, view: &mut SlotView| {
+        if let Ok(relative) = path.strip_prefix(&home) {
+            let entry = relative.to_string_lossy().replace('\\', "/");
+            if !view.home_shared.contains(&entry) {
+                view.home_shared.push(entry);
+            }
+        } else {
+            let entry = path.to_string_lossy().into_owned();
+            if !view.read_write.contains(&entry) {
+                view.read_write.push(entry);
+            }
+        }
+    };
+    add_writable(&lane_scratch, &mut view);
+    add_writable(&handoffs, &mut view);
+    let registry = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
+    add_writable(&registry, &mut view);
+    Ok(view)
+}
+
+/// The record's boxed state (#2889), before live verification.
+fn boxed_status(record: &AgentRecord) -> Option<Value> {
+    if let Some(slot) = record.slot.as_deref() {
+        return Some(json!({
+            "kind": "slot",
+            "slot": slot,
+            "isolation": record.slot_isolation,
+            "source": record.boxed_source.as_deref().unwrap_or("legacy"),
+            "verified": Value::Null,
+        }));
+    }
+    let boxed = record.extra.get("project_box")?.as_object()?;
+    Some(json!({
+        "kind": "project-box",
+        "name": boxed.get("name"),
+        "isolation": boxed.get("isolation"),
+        "writable": boxed.get("writable"),
+        "source": boxed
+            .get("source")
+            .and_then(Value::as_str)
+            .or(record.boxed_source.as_deref())
+            .unwrap_or("legacy"),
+        "verified": Value::Null,
+    }))
+}
+
+/// Whether a pane shell's cgroup sits in the record's wrkslots slice (#2889).
+fn boxed_verified(record: &AgentRecord, cgroup: &str) -> bool {
+    if !cgroup.contains("wrkslots") {
+        return false;
+    }
+    let Some(boxed) = boxed_status(record) else {
+        return false;
+    };
+    let name = boxed
+        .get("slot")
+        .or_else(|| boxed.get("name"))
+        .and_then(Value::as_str);
+    let Some(name) = name.filter(|name| !name.is_empty()) else {
+        return false;
+    };
+    let escaped = name.replace('-', "\\x2d").replace(':', "\\x3a");
+    cgroup.replace('-', "\\x2d").contains(&escaped)
+}
+
 /// Ask the slot manager for the exec-only command line that boxes a pane shell.
 ///
 /// Returns the command line, the slot directory (the agent's working directory), and the
@@ -7243,6 +7444,17 @@ pub fn slot_shell_command(
     }
     if let Some(isolation) = launch.isolation.as_deref() {
         command.args(["--isolation", isolation]);
+    }
+    if let Some(view) = launch.view.as_ref() {
+        for (flag, values) in [
+            ("--home-shared", &view.home_shared),
+            ("--home-private", &view.home_private),
+            ("--read-write", &view.read_write),
+        ] {
+            for value in values {
+                command.args([flag, value]);
+            }
+        }
     }
     command.args(["--format", "json"]);
     if !command_argv.is_empty() {
@@ -7345,6 +7557,7 @@ impl Default for StartOptions {
             delivery: DrainOptions::default(),
             cloud: None,
             slot: None,
+            unboxed_reason: None,
             record_edges: true,
             pinned: None,
             masked_paths_override: None,
@@ -9856,6 +10069,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
+            unboxed_reason: record.unboxed_reason.as_deref(),
+            slot_view: record.slot_view.as_ref(),
             workspace_label: label.as_deref(),
             native_session: Some((&id, "argv")),
         })?;
@@ -10107,6 +10323,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
+            unboxed_reason: record.unboxed_reason.as_deref(),
+            slot_view: record.slot_view.as_ref(),
             workspace_label: label.as_deref(),
             native_session: Some((session, if names_session { "argv" } else { "asserted" })),
         })?);
@@ -11787,6 +12006,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // as the slot's owner; a coordinator box is not a wrkslots slot row.
         let mut slot_owner_target: Option<(PathBuf, PathBuf, String)> = None;
         let mut launch_extra = BTreeMap::new();
+        let mut launch_view: Option<SlotView> = None;
+        let mut boxed_source: Option<String> = None;
         if options.slot.is_some() && self.client.record_backend() != "herdr" {
             return Err(fail(
                 "--slot boxing requires Herdr; the tmux terminal backend does not support slot launches",
@@ -11808,6 +12029,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 if launch.executable.is_none() {
                     launch.executable = revive::configured_wrkslots(&self.registry)?;
                 }
+                // #2889: the per-launch writable map beyond the slot itself.
+                // A revive replays its recorded map; a fresh start computes
+                // the lane's scratch and handoffs directories, the registry,
+                // and the team slot_box additions.
+                if launch.view.is_none() {
+                    launch.view = Some(slot_view_additions(agent_name, &self.registry, &cwd)?);
+                }
                 if launch.project_box && launch.box_cwd.is_none() {
                     // A coordinator box starts where the agent was asked to work.
                     launch.box_cwd = Some(cwd.clone());
@@ -11816,21 +12044,22 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 let (line, slot_path, isolation) = slot_shell_command(launch, &project, &[])?;
                 // #1205: an opt-in write-sandbox Muse launch whose project config
                 // says root runs under userns (Muse has no root relay).
-                let (line, isolation) = match resolve_box_isolation(
+                let (line, isolation, launch) = match resolve_box_isolation(
                     &options.harness,
                     &isolation,
-                    launch.isolation.as_deref() == Some("root"),
+                    launch.isolation.as_deref(),
                     launch.write_sandbox,
                 ) {
                     Ok(resolved) if resolved != isolation => {
                         let mut coerced = launch.clone();
                         coerced.isolation = Some(resolved.clone());
                         let (line, _path, _iso) = slot_shell_command(&coerced, &project, &[])?;
-                        (line, resolved)
+                        (line, resolved, coerced)
                     }
-                    Ok(resolved) => (line, resolved),
+                    Ok(resolved) => (line, resolved, launch.clone()),
                     Err(error) => return Err(error),
                 };
+                let launch = &launch;
                 let slot_path = fs::canonicalize(&slot_path).map_err(|_| {
                     fail(format!(
                         "slot directory is not a directory: {}",
@@ -11856,6 +12085,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                         slot_path.display()
                     )));
                 }
+                launch_view = launch.view.clone();
+                boxed_source = launch.source.clone().or_else(|| Some("flag".to_owned()));
                 if launch.project_box {
                     launch_extra.insert(
                         "project_box".to_owned(),
@@ -11865,6 +12096,8 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                             "isolation": isolation,
                             "writable": launch.box_writable,
                             "cwd": launch.box_cwd,
+                            "source": launch.source,
+                            "view": launch.view,
                         }),
                     );
                 } else {
@@ -11964,6 +12197,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 .map(|launch| launch.slot.clone()),
             slot_project,
             slot_isolation,
+            boxed_source: if options.slot.is_some() {
+                boxed_source.clone()
+            } else {
+                None
+            },
+            unboxed_reason: if options.slot.is_some() {
+                None
+            } else {
+                options
+                    .unboxed_reason
+                    .clone()
+                    .or_else(|| Some("not-configured".to_owned()))
+            },
+            slot_view: launch_view.clone(),
             masked_paths: Vec::new(),
             masked_paths_override: options.masked_paths_override.clone(),
             reasoning_effort: reasoning_effort.map(str::to_owned),
@@ -12029,6 +12276,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
+            unboxed_reason: record.unboxed_reason.as_deref(),
+            slot_view: record.slot_view.as_ref(),
             workspace_label: project_workspace.as_deref(),
             native_session: record
                 .native_session
@@ -12622,6 +12872,9 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            boxed_source: None,
+            unboxed_reason: Some("adopted".to_owned()),
+            slot_view: None,
             masked_paths: Vec::new(),
             masked_paths_override: None,
             reasoning_effort: None,
@@ -14214,6 +14467,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             "record"
         });
         result["masked_paths_override"] = json!(record.masked_paths_override);
+        // #2889: boxed or unboxed, as a fact with its provenance. A live
+        // probe upgrades `verified`; a record-only row leaves it null.
+        result["boxed"] = json!(boxed_status(record));
+        if result["boxed"].is_null() {
+            result["unboxed_reason"] =
+                json!(record.unboxed_reason.as_deref().unwrap_or("legacy-record"));
+        }
         result["queue"] = json!(self.queue(agent_name)?);
         result["output"] = json!(self.directory(agent_name)?.join("output.json"));
         result["goal_source"] = if record.goal.is_some() {
@@ -14328,6 +14588,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     result["status_disagreement"] = json!(true);
                 }
                 result["probe_error"] = Value::Null;
+                // #2889: verify the recorded box against the live pane: its
+                // shell process must sit in the slot's wrkslots slice. A
+                // probe that cannot read the cgroup leaves `verified`
+                // null, never a guessed true.
+                if result.get("boxed").is_some_and(|boxed| boxed.is_object()) {
+                    if let Ok(identity) = self.client.pane_shell_identity(&pane) {
+                        if let Ok(cgroup) =
+                            fs::read_to_string(format!("/proc/{}/cgroup", identity.pid))
+                        {
+                            result["boxed"]["verified"] =
+                                json!(boxed_verified(record, &cgroup));
+                        }
+                    }
+                }
                 // An open blank-working episode (`agentctl health
                 // --blank-working`), when the passes recorded one: when the
                 // blank stretch was first seen and how long they have seen
@@ -21837,6 +22111,7 @@ pub(crate) mod tests {
     #[test]
     fn launch_env_is_refused_under_root_slot_isolation() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let project = fixture.root.join("project");
         fs::create_dir_all(&project).unwrap();
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
@@ -21877,6 +22152,7 @@ pub(crate) mod tests {
     #[test]
     fn root_slot_starts_the_harness_behind_the_relay() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         // The fake Herdr reports every pane at the fixture root, so the slot is there.
         let project = fixture.root.join("project");
         fs::create_dir_all(&project).unwrap();
@@ -21964,6 +22240,7 @@ pub(crate) mod tests {
     #[test]
     fn root_slot_start_binds_the_relayed_program_as_the_slot_owner() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
         let status = start_in_slot(&fixture, executable, None);
         assert_eq!(status["lifecycle"], "running");
@@ -21992,6 +22269,7 @@ pub(crate) mod tests {
     #[test]
     fn boxed_shell_slot_start_binds_the_harness_anchor_as_the_slot_owner() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "ok");
         let status = start_in_slot(&fixture, executable, Some("cgroup"));
         let pid = status["harness_identity"]["pid"]
@@ -22013,6 +22291,7 @@ pub(crate) mod tests {
         // #1583: a userns-boxed Muse launch records the boxed arguments (its
         // shell sandbox off; the box is the sandbox), so revive replays them.
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "ok");
         let project = fixture.root.join("project");
         fs::create_dir_all(&project).unwrap();
@@ -22050,6 +22329,7 @@ pub(crate) mod tests {
     #[test]
     fn a_refused_owner_binding_keeps_the_launch_and_reports_why() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         fs::write(fixture.root.join("owner-refuse"), b"").unwrap();
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
         let status = start_in_slot(&fixture, executable, None);
@@ -22065,6 +22345,7 @@ pub(crate) mod tests {
     #[test]
     fn a_project_box_start_binds_no_slot_owner() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
         let status = fixture
             .manager()
@@ -22167,6 +22448,7 @@ fi
     fn discovered_slot_project_finds_the_holding_root_never_the_slot_itself() {
         // #1140: discovery skips the slot directory's own config copy.
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let project = fixture.root.join("project");
         let slot = project.join("worktrees/slots/s1");
         fs::create_dir_all(&slot).unwrap();
@@ -22186,6 +22468,7 @@ fi
         // root and double-nested. No holding root is discoverable above
         // the fixture root, so the start must refuse and name the flag.
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let slot_path = fixture.root.clone();
         let executable = fake_wrkslots(&fixture.root, &slot_path, "ok");
         let error = fixture
@@ -22215,9 +22498,35 @@ fi
         assert!(fixture.manager().load("worker").is_err());
     }
 
+    /// Point the fixture's slot-box scratch root inside the fixture (#2889),
+    /// so boxed starts stay hermetic instead of writing under $HOME.
+    fn write_slot_box_config(root: &Path) {
+        // The profile loader requires the config to be git-ignored.
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(root)
+            .status()
+            .unwrap();
+        fs::write(root.join(".gitignore"), ".agentctl/\n").unwrap();
+        let directory = root.join(".agentctl");
+        fs::create_dir_all(&directory).unwrap();
+        fs::set_permissions(&directory, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = directory.join("profiles.json");
+        fs::write(
+            &config,
+            format!(
+                "{{\"schema\": \"agentctl-profiles/v1\", \"profiles\": {{}}, \"slot_box\": {{\"scratch_root\": \"{}\"}}}}",
+                root.join("scratch").display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
     #[test]
     fn slot_start_boxes_the_pane_and_works_in_the_slot() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         // The fake Herdr reports every pane at the fixture root, so the slot is there.
         let slot_path = fixture.root.clone();
         let project = fixture.root.join("project");
@@ -22253,6 +22562,30 @@ fi
             fs::canonicalize(&project).unwrap().display().to_string()
         );
         assert_eq!(status["slot_isolation"], "cgroup");
+        // The fake pane shell is this test process: readable cgroup, no
+        // wrkslots slice, so the recorded box verifies false, not null.
+        assert_eq!(
+            status["boxed"],
+            json!({
+                "kind": "slot", "slot": "s1", "isolation": "cgroup",
+                "source": "flag", "verified": false,
+            })
+        );
+        let scratch = fixture.root.join("scratch");
+        let registry = fs::canonicalize(fixture.root.join("registry")).unwrap();
+        assert_eq!(
+            status["slot_view"],
+            json!({
+                "home_shared": [],
+                "home_private": [],
+                "read_write": [
+                    scratch.join("worker").display().to_string(),
+                    scratch.join("handoffs").display().to_string(),
+                    registry.display().to_string(),
+                ],
+            })
+        );
+        assert!(scratch.join("worker").is_dir() && scratch.join("handoffs").is_dir());
         let argv = fs::read_to_string(fixture.root.join("argv-ok")).unwrap();
         let lines: Vec<&str> = argv.lines().collect();
         assert_eq!(
@@ -22264,6 +22597,12 @@ fi
                 "s1",
                 "--isolation",
                 "cgroup",
+                "--read-write",
+                scratch.join("worker").to_str().unwrap(),
+                "--read-write",
+                scratch.join("handoffs").to_str().unwrap(),
+                "--read-write",
+                registry.to_str().unwrap(),
                 "--format",
                 "json"
             ]
@@ -22277,6 +22616,7 @@ fi
     #[test]
     fn project_box_start_asks_for_a_coordinator_box_in_the_agent_cwd() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         // The fake Herdr reports every pane at the fixture root: the box cwd is there.
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "ok");
         let status = fixture
@@ -22311,6 +22651,11 @@ fi
         );
         assert_eq!(status["project_box"]["isolation"], "userns");
         assert_eq!(status["project_box"]["writable"], "project");
+        assert_eq!(status["boxed"]["kind"], "project-box");
+        assert_eq!(status["boxed"]["name"], "planner");
+        assert_eq!(status["boxed"]["source"], "flag");
+        let scratch = fixture.root.join("scratch");
+        let registry = fs::canonicalize(fixture.root.join("registry")).unwrap();
         let argv = fs::read_to_string(fixture.root.join("argv-ok")).unwrap();
         assert_eq!(
             argv.lines().skip(1).collect::<Vec<_>>(),
@@ -22325,6 +22670,12 @@ fi
                 "project",
                 "--isolation",
                 "userns",
+                "--read-write",
+                scratch.join("planner").to_str().unwrap(),
+                "--read-write",
+                scratch.join("handoffs").to_str().unwrap(),
+                "--read-write",
+                registry.to_str().unwrap(),
                 "--format",
                 "json"
             ]
@@ -22334,6 +22685,7 @@ fi
     #[test]
     fn root_project_box_runs_the_harness_behind_the_relay() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let executable = fake_wrkslots(&fixture.root, &fixture.root, "root");
         let status = fixture
             .manager()
@@ -22377,6 +22729,7 @@ fi
     #[test]
     fn slot_start_defaults_to_configured_isolation_and_the_agent_cwd() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let slot_path = fixture.root.join("slots/s2");
         fs::create_dir_all(&slot_path).unwrap();
         let executable = fake_wrkslots(&fixture.root, &slot_path, "ok");
@@ -22409,25 +22762,44 @@ fi
         );
         assert_eq!(slot_from_cwd(Path::new("/p/worktrees/sandbox")), None);
         assert_eq!(slot_from_cwd(Path::new("/p")), None);
+        // #2889: a cwd below the slot directory still names the slot.
+        assert_eq!(
+            slot_from_cwd(Path::new("/p/worktrees/slots/sandbox/sub/dir")).as_deref(),
+            Some("sandbox")
+        );
+        // Claude Code and Codex have no userns form: a configured userns
+        // default becomes the root relay; an explicit request refuses.
+        assert_eq!(
+            resolve_box_isolation("claude", "userns", None, false).unwrap(),
+            "root"
+        );
+        assert_eq!(
+            resolve_box_isolation("codex", "userns", None, false).unwrap(),
+            "root"
+        );
+        assert!(resolve_box_isolation("claude", "userns", Some("userns"), false)
+            .unwrap_err()
+            .to_string()
+            .contains("has no boxed form"));
         // Muse is a relay harness (#1583): root stays root for it too.
         assert_eq!(
-            resolve_box_isolation("muse", "root", false, true).unwrap(),
+            resolve_box_isolation("muse", "root", None, true).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("muse", "root", true, true).unwrap(),
+            resolve_box_isolation("muse", "root", Some("root"), true).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("muse", "root", false, false).unwrap(),
+            resolve_box_isolation("muse", "root", None, false).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("claude", "root", false, true).unwrap(),
+            resolve_box_isolation("claude", "root", None, true).unwrap(),
             "root"
         );
         assert_eq!(
-            resolve_box_isolation("muse", "userns", false, false).unwrap(),
+            resolve_box_isolation("muse", "userns", None, false).unwrap(),
             "userns"
         );
     }
@@ -22435,6 +22807,7 @@ fi
     #[test]
     fn slot_failures_are_refused_before_registry_or_tab_creation() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let slot_path = fixture.root.join("slots/s9");
         fs::create_dir_all(&slot_path).unwrap();
         let cases = [
@@ -22512,6 +22885,7 @@ fi
     #[test]
     fn interactive_muse_refuses_raw_duplicate_structured_options_before_allocation() {
         let fixture = Fixture::new();
+        write_slot_box_config(&fixture.root);
         let model_error = fixture
             .manager()
             .start(

@@ -188,6 +188,9 @@ pub(crate) struct PublicProfile {
     environment: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     write_sandbox: bool,
+    /// The boxed launch isolation the profile asks for (#2889), when set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    slot_isolation: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     agentcloud: Option<CloudLaunch>,
     /// Agentcloud profiles are launchable only by this edition; the other edition lists them too.
@@ -223,6 +226,7 @@ impl LaunchProfile {
             model: self.model.clone(),
             reasoning_effort: self.reasoning_effort.clone(),
             write_sandbox: self.write_sandbox,
+            slot_isolation: self.slot_isolation.clone(),
             argv_count: self.argv.len(),
             environment: self
                 .environment
@@ -268,6 +272,9 @@ struct Document {
     permission_deny_after_s: Option<Value>,
     #[serde(default)]
     approval_timeout_s: Option<Value>,
+    /// #2889 team slot-box policy; see [`slot_box_value`].
+    #[serde(default)]
+    slot_box: Option<Value>,
     profiles: UniqueMap<RawProfile>,
     #[serde(flatten)]
     unknown: UnknownKeys,
@@ -1481,6 +1488,7 @@ pub(crate) fn load_configuration(
         "registry default",
     )?;
     approval_timeout_setting(document.approval_timeout_s.as_ref(), "registry default")?;
+    slot_box_value(document.slot_box.as_ref())?;
     // Only a file that loads is warned about, so a refusal reads the same in both editions.
     if let Some(warning) = unknown_paths_warning(&path, unknown) {
         static WARNED: std::sync::Once = std::sync::Once::new();
@@ -1817,6 +1825,140 @@ pub(crate) fn backend_for_registry(
         Some(object) => backend_value(object.get("term_backend")),
         None => Ok(None),
     }
+}
+
+/// Team slot-box policy from the top-level `slot_box` key (#2889).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SlotBoxConfig {
+    pub(crate) by_default: bool,
+    pub(crate) scratch_root: String,
+    pub(crate) handoffs_dir: Option<String>,
+    pub(crate) home_shared: Vec<String>,
+    pub(crate) home_private: Vec<String>,
+    pub(crate) read_write: Vec<String>,
+}
+
+impl Default for SlotBoxConfig {
+    fn default() -> Self {
+        Self {
+            by_default: false,
+            scratch_root: "~/agent_scratch".to_owned(),
+            handoffs_dir: None,
+            home_shared: Vec::new(),
+            home_private: Vec::new(),
+            read_write: Vec::new(),
+        }
+    }
+}
+
+fn slot_box_path(value: &Value, key: &str) -> Result<String, AgentError> {
+    match value.as_str() {
+        Some(path)
+            if !path.is_empty()
+                && !path.contains('\0')
+                && (Path::new(path).is_absolute() || path == "~" || path.starts_with("~/")) =>
+        {
+            Ok(path.to_owned())
+        }
+        _ => Err(fail(format!(
+            "profile config slot_box.{key} must be an absolute or ~/ path"
+        ))),
+    }
+}
+
+fn slot_box_list(value: Option<&Value>, key: &str) -> Result<Vec<String>, AgentError> {
+    match value {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => {
+            let mut result: Vec<String> = Vec::new();
+            for item in items {
+                match item.as_str() {
+                    Some(path) if !path.is_empty() && !path.contains('\0') => {
+                        if !result.iter().any(|seen| seen == path) {
+                            result.push(path.to_owned());
+                        }
+                    }
+                    _ => {
+                        return Err(fail(format!(
+                            "profile config slot_box.{key} must be an array of paths"
+                        )))
+                    }
+                }
+            }
+            Ok(result)
+        }
+        Some(_) => Err(fail(format!(
+            "profile config slot_box.{key} must be an array of paths"
+        ))),
+    }
+}
+
+/// The optional `slot_box` key: team slot-box policy (#2889).
+pub(crate) fn slot_box_value(value: Option<&Value>) -> Result<SlotBoxConfig, AgentError> {
+    let object = match value {
+        None | Some(Value::Null) => return Ok(SlotBoxConfig::default()),
+        Some(Value::Object(object)) => object,
+        Some(_) => return Err(fail("profile config slot_box must be an object")),
+    };
+    let unknown: Vec<&String> = object
+        .keys()
+        .filter(|key| {
+            !matches!(
+                key.as_str(),
+                "by_default" | "scratch_root" | "handoffs_dir" | "home_shared" | "home_private"
+                    | "read_write"
+            )
+        })
+        .collect();
+    if !unknown.is_empty() {
+        let names: Vec<&str> = unknown.iter().map(|key| key.as_str()).collect();
+        return Err(fail(format!(
+            "profile config slot_box has unknown keys: {}",
+            names.join(", ")
+        )));
+    }
+    let by_default = match object.get("by_default") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            return Err(fail(
+                "profile config slot_box.by_default must be true or false",
+            ))
+        }
+    };
+    let scratch_root = match object.get("scratch_root") {
+        None | Some(Value::Null) => "~/agent_scratch".to_owned(),
+        Some(value) => slot_box_path(value, "scratch_root")?,
+    };
+    let handoffs_dir = match object.get("handoffs_dir") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(slot_box_path(value, "handoffs_dir")?),
+    };
+    Ok(SlotBoxConfig {
+        by_default,
+        scratch_root,
+        handoffs_dir,
+        home_shared: slot_box_list(object.get("home_shared"), "home_shared")?,
+        home_private: slot_box_list(object.get("home_private"), "home_private")?,
+        read_write: slot_box_list(object.get("read_write"), "read_write")?,
+    })
+}
+
+/// Read only the team slot-box policy for a conventional project registry (#2889).
+pub(crate) fn slot_box_for_registry(registry: &Path) -> Result<SlotBoxConfig, AgentError> {
+    match registry_policy(registry)? {
+        Some(object) => slot_box_value(object.get("slot_box")),
+        None => Ok(SlotBoxConfig::default()),
+    }
+}
+
+/// The slot-box policy governing a start in `cwd` (#2889): the same
+/// configuration root profile selection uses, validated whole. A start
+/// with no profile file anywhere gets the default policy (boxing off).
+pub(crate) fn slot_box_config(cwd: &Path, registry: &Path) -> Result<SlotBoxConfig, AgentError> {
+    let root = configuration_root(cwd, registry, true)?;
+    load_configuration(&root, true)?;
+    slot_box_for_registry(&root.join(".agentctl"))
 }
 
 /// Read only the configured wrkslots command for a conventional project registry.
@@ -2689,6 +2831,32 @@ mod tests {
             );
         }
         fs::remove_dir_all(&registry).unwrap();
+    }
+
+    #[test]
+    fn slot_box_policy_parses_and_refuses_bad_shapes() {
+        // #2889: the team slot-box policy defaults off and validates.
+        assert_eq!(slot_box_value(None).unwrap(), SlotBoxConfig::default());
+        let parsed = slot_box_value(Some(&serde_json::json!({
+            "by_default": true,
+            "scratch_root": "~/scratch",
+            "read_write": ["/data/bookings-in", "/data/bookings-in"],
+            "home_shared": [".local/state/agent-utils"],
+        })))
+        .unwrap();
+        assert!(parsed.by_default);
+        assert_eq!(parsed.scratch_root, "~/scratch");
+        assert_eq!(parsed.read_write, ["/data/bookings-in"]);
+        assert_eq!(parsed.home_shared, [".local/state/agent-utils"]);
+        for bad in [
+            serde_json::json!({"by_default": "yes"}),
+            serde_json::json!({"scratch_root": "relative"}),
+            serde_json::json!({"read_write": "/data"}),
+            serde_json::json!({"bogus": true}),
+            serde_json::json!([]),
+        ] {
+            assert!(slot_box_value(Some(&bad)).is_err(), "{bad}");
+        }
     }
 
     #[test]

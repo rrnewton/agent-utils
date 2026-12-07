@@ -4230,11 +4230,19 @@ Per-run options override it: `--isolation`, `--home`, `--tmp-size`, `--env NAME=
 
 ### Starting an agent in a slot
 
-`wrkslots shell-command SLOT [--isolation MODE] [--format json] [-- COMMAND...]` prints one
+`wrkslots shell-command SLOT [--isolation MODE] [--home-shared REL]... [--home-private REL]...
+[--read-write PATH]... [--format json] [-- COMMAND...]` prints one
 exec-only command line that replaces an interactive shell with `wrkslots run SLOT -- $SHELL -i`
 (or, with a COMMAND, with that program boxed; the pane then closes when it exits). It uses
-absolute interpreter paths and adds nothing to the shell's environment. With `--format json` it
-also prints the slot directory and the effective isolation. An agent launcher runs it in a fresh terminal pane,
+absolute interpreter paths and adds nothing to the shell's environment. The view options are
+per-launch additions to `configuration.sandbox` (#2889): they are validated against the
+configured settings before the line is printed, forwarded into the printed `run` line, and
+reported in the JSON answer's `view` object, so a launcher's complete writable map for one
+launch is visible before any pane exists. With `--format json` it
+also prints the slot directory and the effective isolation. Inside the box, the environment
+names the box's slice as `WRKSLOTS_SLOT_SLICE`; the validation gate and dagrun nest their
+scopes under it when present, so a boxed gate's limits stay inside the slot's and a stop can
+target the slice. An agent launcher runs it in a fresh terminal pane,
 waits until the pane's own shell PID is again the foreground shell inside a wrkslots slice,
 registers the slot directory as the agent's working directory, and then starts the harness. The
 agent and everything it runs stay in the slot's box. Under `root` isolation the launcher instead

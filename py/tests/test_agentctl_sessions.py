@@ -1107,6 +1107,7 @@ def test_slot_start_boxes_the_pane_before_the_harness(tmp_path: Path, monkeypatc
     monkeypatch.setattr(fake, "enter_slot_sandbox", enter, raising=False)
     project = tmp_path / "project"
     project.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path)))
     status = sessions.start_session(
         "worker", cwd=str(tmp_path), slot="s1", slot_isolation="cgroup", slot_project=str(project)
@@ -1117,9 +1118,30 @@ def test_slot_start_boxes_the_pane_before_the_harness(tmp_path: Path, monkeypatc
     assert status["slot_project"] == str(project.resolve())
     argv = (tmp_path / "argv-ok").read_text(encoding="utf-8").splitlines()
     assert Path(argv[0]).resolve() == project.resolve()
+    # #2889: the launch carries its writable map: the lane scratch and
+    # handoffs directories shared under the home view, the registry bound
+    # read-write by absolute path.
     assert argv[1:] == [
-        "--project-root", str(project), "shell-command", "s1", "--isolation", "cgroup", "--format", "json",
+        "--project-root", str(project), "shell-command", "s1", "--isolation", "cgroup",
+        "--home-shared", "agent_scratch/worker",
+        "--home-shared", "agent_scratch/handoffs",
+        "--read-write", str((tmp_path / "registry").resolve()),
+        "--format", "json",
     ]
+    assert (tmp_path / "home" / "agent_scratch" / "worker").is_dir()
+    assert (tmp_path / "home" / "agent_scratch" / "handoffs").is_dir()
+    assert status["boxed"] == {
+        "kind": "slot", "slot": "s1", "isolation": "cgroup", "source": "flag", "verified": None,
+    }
+    assert status["slot_view"] == {
+        "home_shared": ["agent_scratch/worker", "agent_scratch/handoffs"],
+        "home_private": [],
+        "read_write": [str((tmp_path / "registry").resolve())],
+    }
+    record = sessions.get("worker")
+    assert record.boxed_source == "flag" and record.unboxed_reason is None
+    assert record.launch_spec["boxed_source"] == "flag"
+    assert record.launch_spec["slot_view"] == status["slot_view"]
     # The fake anchors the harness at pid 300; that process becomes the slot's owner.
     anchor = status["harness_identity"]
     assert isinstance(anchor, dict) and anchor["pid"] == 300
@@ -1128,6 +1150,105 @@ def test_slot_start_boxes_the_pane_before_the_harness(tmp_path: Path, monkeypatc
     assert len(calls) == 2 and calls[1].endswith(
         "transfer-owner s1 --agent slot-agent --owner-pid 300 --expected-generation 3"
     ), calls
+
+
+def _write_slot_box_profiles(root: Path, slot_box: dict[str, object]) -> None:
+    subprocess.run(["/usr/bin/git", "init", "-q", str(root)], check=True)
+    (root / ".gitignore").write_text(".agentctl/\n", encoding="utf-8")
+    directory = root / ".agentctl"
+    directory.mkdir(mode=0o700, exist_ok=True)
+    config = directory / "profiles.json"
+    config.write_text(json.dumps({
+        "schema": "agentctl-profiles/v1", "profiles": {}, "slot_box": slot_box,
+    }), encoding="utf-8")
+    config.chmod(0o600)
+
+
+def test_slot_view_additions_build_the_writable_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # #2889: lane scratch + handoffs under home travel as home_shared; a
+    # registry outside home travels as an absolute read_write bind; team
+    # slot_box additions join both lists.
+    from agentctl.subagents import _slot_view_additions, slot_from_cwd
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    registry = tmp_path / "registry"
+    registry.mkdir()
+    _write_slot_box_profiles(tmp_path, {
+        "read_write": ["/data/bookings-in"], "home_shared": [".local/state/agent-utils"],
+    })
+    view = _slot_view_additions("lane-1", registry=registry, cwd=str(tmp_path))
+    assert view == {
+        "home_shared": [".local/state/agent-utils", "agent_scratch/lane-1", "agent_scratch/handoffs"],
+        "home_private": [],
+        "read_write": ["/data/bookings-in", str(registry.resolve())],
+    }
+    assert (home / "agent_scratch" / "lane-1").is_dir()
+    assert slot_from_cwd(tmp_path / "worktrees" / "slots" / "s7" / "sub") == "s7"
+    assert slot_from_cwd(tmp_path / "worktrees" / "s7") is None
+
+
+def test_boxed_status_reports_unboxed_reasons(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # #2889: status says boxed or unboxed with a reason, record-only rows
+    # leave verification null, and a live probe verifies by slice.
+    from agentctl.subagents import _boxed_verified
+
+    sessions, _fake, _calls = setup(tmp_path, monkeypatch)
+    status = sessions.start_session("plain", cwd=str(tmp_path), unboxed_reason="explicit-opt-out")
+    assert status["boxed"] is None and status["unboxed_reason"] == "explicit-opt-out"
+    record = sessions.get("plain")
+    assert record.unboxed_reason == "explicit-opt-out"
+    assert record.launch_spec["unboxed_reason"] == "explicit-opt-out"
+    boxed = AgentRecord(
+        name="b", token="t", harness="muse", cwd=str(tmp_path), created_at=1.0,
+        lifecycle="running", slot="at-9", slot_isolation="userns", boxed_source="team-default",
+    )
+    assert _boxed_verified(boxed, "0::/user.slice/user-1000.slice/app.slice/app-wrkslots\x2dat\x2d9.slice/run.scope")
+    assert not _boxed_verified(boxed, "0::/user.slice/user-1000.slice/app.slice/run.scope")
+    assert not _boxed_verified(record, "0::/user.slice/app-wrkslots\x2dat\x2d9.slice/run.scope")
+
+
+def test_claude_userns_slot_is_refused_or_coerced_to_the_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2889: Claude Code has no userns boxed form; an explicit userns
+    # request refuses by name, a configured userns default becomes root.
+    sessions, _fake, _calls = setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, tmp_path)))
+    project = tmp_path / "project"
+    project.mkdir()
+    with pytest.raises(AgentDeliveryError, match="has no boxed form for harness 'claude'"):
+        sessions.start_session(
+            "worker", cwd=str(tmp_path), harness="claude", slot="s1",
+            slot_isolation="userns", slot_project=str(project),
+        )
+    assert not (sessions.registry / "agents" / "worker").exists()
+
+
+def test_cli_boxing_resolution_team_default_and_no_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2889: slot_box.by_default boxes a start whose cwd sits in a slot;
+    # --no-slot is the visible exception; a boxed start outside a slot
+    # refuses instead of starting unboxed.
+    sessions, fake, _calls = setup(tmp_path, monkeypatch)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    slot = tmp_path / "worktrees" / "slots" / "s3"
+    slot.mkdir(parents=True)
+    _write_slot_box_profiles(tmp_path, {"by_default": True})
+    monkeypatch.setenv("AGENTCTL_WRKSLOTS_BIN", str(_fake_wrkslots(tmp_path, slot)))
+    monkeypatch.setattr(fake, "enter_slot_sandbox", lambda pane_id, line, *, timeout=30.0: 4242, raising=False)
+    assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot)]) == 0
+    record = sessions.get("boxed")
+    assert record.slot == "s3" and record.boxed_source == "team-default"
+    assert cli.main(["--registry", str(sessions.registry), "start", "plain", "--cwd", str(slot), "--no-slot"]) == 0
+    record = sessions.get("plain")
+    assert record.slot is None and record.unboxed_reason == "explicit-opt-out"
+    assert cli.main(["--registry", str(sessions.registry), "start", "lost", "--cwd", str(tmp_path)]) != 0
+    assert cli.main(["--registry", str(sessions.registry), "start", "bad", "--cwd", str(slot),
+                     "--no-slot", "--slot", "s3"]) != 0
 
 
 def test_discovered_slot_project_finds_the_holding_root_never_the_slot_itself(tmp_path: Path) -> None:

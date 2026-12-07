@@ -170,6 +170,10 @@ class LaunchProfile:
     #: MCP config a Claude launch is pinned to (#2558); parsed here so a
     #: shared profiles file loads in both editions.
     strict_mcp_config: str | None = None
+    #: Box the lane into the slot its cwd sits in (#1205, #2889).
+    write_sandbox: bool = False
+    #: Isolation a boxed launch from this profile asks for (#2889).
+    slot_isolation: str | None = None
 
     def public(self) -> dict[str, object]:
         """Return discovery metadata without argument or environment values."""
@@ -194,6 +198,10 @@ class LaunchProfile:
         if self.coordinator_lean:
             result["coordinator_lean"] = True
             result["requires_edition"] = "rust"
+        if self.write_sandbox:
+            result["write_sandbox"] = True
+        if self.slot_isolation is not None:
+            result["slot_isolation"] = self.slot_isolation
         if self.agentcloud is not None:
             result["agentcloud"] = dict(self.agentcloud)
             result["requires_edition"] = "rust"
@@ -733,10 +741,18 @@ def _profile(name: str, raw: object) -> LaunchProfile:
         raise AgentDeliveryError(f"profile {name!r} strict_mcp_config must be an absolute path")
     if strict_mcp is not None and (bool(no_mcp) or bool(lean)):
         raise AgentDeliveryError(f"profile {name!r} strict_mcp_config cannot combine with no_mcp_servers or coordinator_lean")
+    write_sandbox = raw.get("write_sandbox")
+    if write_sandbox is not None and not isinstance(write_sandbox, bool):
+        raise AgentDeliveryError(f"profile {name!r} write_sandbox must be true or false")
+    if write_sandbox and harness == "agentcloud":
+        raise AgentDeliveryError(f"profile {name!r} write_sandbox does not apply to agentcloud agents")
+    slot_isolation = raw.get("slot_isolation")
+    if slot_isolation is not None and slot_isolation not in ("userns", "cgroup", "root"):
+        raise AgentDeliveryError(f"profile {name!r} slot_isolation must be userns, cgroup, or root, not {slot_isolation!r}")
     return LaunchProfile(
         name, harness, mode, model, effort, argv, tuple(environment), agentcloud,
         required, hooks_trust, tuple(masked or ()), tuple(unset or ()), bool(no_mcp) or bool(lean),
-        bool(lean), strict_mcp,
+        bool(lean), strict_mcp, bool(write_sandbox), slot_isolation,
     )
 
 
@@ -776,6 +792,60 @@ def _wrkslots(value: object) -> str | None:
     if not isinstance(value, str) or not value or "\0" in value or not os.path.isabs(value):
         raise AgentDeliveryError("profile config wrkslots must be an absolute path to the wrkslots command")
     return value
+
+
+@dataclass(frozen=True)
+class SlotBoxConfig:
+    """Team slot-box policy from the top-level ``slot_box`` key (#2889)."""
+
+    by_default: bool = False
+    scratch_root: str = "~/agent_scratch"
+    handoffs_dir: str | None = None
+    home_shared: tuple[str, ...] = ()
+    home_private: tuple[str, ...] = ()
+    read_write: tuple[str, ...] = ()
+
+
+def _slot_box_path(value: object, key: str) -> str:
+    if (
+        not isinstance(value, str) or not value or "\0" in value
+        or not (os.path.isabs(value) or value == "~" or value.startswith("~/"))
+    ):
+        raise AgentDeliveryError(f"profile config slot_box.{key} must be an absolute or ~/ path")
+    return value
+
+
+def _slot_box_list(value: object, key: str) -> tuple[str, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item or "\0" in item for item in value
+    ):
+        raise AgentDeliveryError(f"profile config slot_box.{key} must be an array of paths")
+    return tuple(dict.fromkeys(value))
+
+
+def _slot_box(value: object) -> SlotBoxConfig:
+    if value is None:
+        return SlotBoxConfig()
+    if not isinstance(value, dict):
+        raise AgentDeliveryError("profile config slot_box must be an object")
+    unknown = sorted(set(value) - {"by_default", "scratch_root", "handoffs_dir", "home_shared", "home_private", "read_write"})
+    if unknown:
+        raise AgentDeliveryError(f"profile config slot_box has unknown keys: {', '.join(unknown)}")
+    by_default = value.get("by_default")
+    if by_default is not None and not isinstance(by_default, bool):
+        raise AgentDeliveryError("profile config slot_box.by_default must be true or false")
+    scratch_root = value.get("scratch_root")
+    handoffs_dir = value.get("handoffs_dir")
+    return SlotBoxConfig(
+        by_default=bool(by_default),
+        scratch_root="~/agent_scratch" if scratch_root is None else _slot_box_path(scratch_root, "scratch_root"),
+        handoffs_dir=None if handoffs_dir is None else _slot_box_path(handoffs_dir, "handoffs_dir"),
+        home_shared=_slot_box_list(value.get("home_shared"), "home_shared"),
+        home_private=_slot_box_list(value.get("home_private"), "home_private"),
+        read_write=_slot_box_list(value.get("read_write"), "read_write"),
+    )
 
 
 _MAX_PATH_PREPEND = 16
@@ -957,12 +1027,12 @@ def hooks_trust_policy(
 # agentctl adds never breaks an older one reading the same file. Keys inside a profile stay strict.
 _KNOWN_TOP_LEVEL_KEYS = frozenset({
     "schema", "profiles", "workspace", "wrkslots", "term_backend", "launch_env", "required_env", "muse_hooks_trust",
-    "permission_prompts", "permission_deny_after_s", "approval_timeout_s",
+    "permission_prompts", "permission_deny_after_s", "approval_timeout_s", "slot_box",
 })
 _PROFILE_FIELDS = frozenset({
     "harness", "mode", "model", "reasoning_effort", "argv", "env", "agentcloud", "record_edges",
     "role", "protocol", "required_env", "muse_hooks_trust", "masked_paths", "unset_env",
-    "no_mcp_servers", "coordinator_lean", "strict_mcp_config",
+    "no_mcp_servers", "coordinator_lean", "strict_mcp_config", "write_sandbox", "slot_isolation",
     "permission_prompts", "permission_deny_after_s", "approval_timeout_s",
 })
 _ROLES = ("coordinator", "liaison", "coordinator-hands", "worker")
@@ -1039,6 +1109,7 @@ def load_configuration(
     profiles = {name: _profile(name, value) for name, value in cast(dict[str, object], raw["profiles"]).items()}
     registry_required_env(raw.get("required_env"))
     _wrkslots(raw.get("wrkslots"))
+    _slot_box(raw.get("slot_box"))
     _term_backend(raw.get("term_backend"))
     _launch_env(raw.get("launch_env"))
     _hooks_trust_setting(raw.get("muse_hooks_trust"), "registry default")
@@ -1109,6 +1180,45 @@ def wrkslots_for_registry(registry: str | Path) -> str | None:
     """Read only the configured wrkslots command for a conventional project registry."""
     raw = _registry_policy(registry)
     return None if raw is None else _wrkslots(raw.get("wrkslots"))
+
+
+def slot_box_for_registry(registry: str | Path) -> SlotBoxConfig:
+    """Read only the team slot-box policy for a conventional project registry (#2889)."""
+    raw = _registry_policy(registry)
+    return SlotBoxConfig() if raw is None else _slot_box(raw.get("slot_box"))
+
+
+def slot_box_config(cwd: str | Path, registry: str | Path) -> SlotBoxConfig:
+    """The slot-box policy governing a start in *cwd* (#2889).
+
+    Reads the same configuration root profile selection uses. A start
+    with no profile file anywhere gets the default policy (boxing off),
+    so an unconfigured project never changes behaviour.
+    """
+    root = configuration_root(cwd, registry, absent_ok=True)
+    # Validate the whole file first, so a malformed slot_box refuses
+    # here with the same text a profiled start would produce.
+    load_configuration(root, absent_ok=True)
+    path = profile_path(root)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return SlotBoxConfig()
+    descriptor = _open_private_regular_file(path)
+    try:
+        _require_ignored(root, path)
+        data = os.read(descriptor, _MAX_CONFIG_BYTES + 1)
+    finally:
+        os.close(descriptor)
+    if len(data) > _MAX_CONFIG_BYTES:
+        raise AgentDeliveryError(f"profile config exceeds {_MAX_CONFIG_BYTES} bytes: {path}")
+    try:
+        parsed: object = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object)
+    except (UnicodeError, json.JSONDecodeError, RecursionError, _DuplicateKey) as exc:
+        raise AgentDeliveryError(f"cannot read profile config {path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise AgentDeliveryError("profile config must contain schema and profiles")
+    return _slot_box(parsed.get("slot_box"))
 
 
 def launch_env_for_registry(registry: str | Path) -> LaunchEnv | None:

@@ -108,6 +108,33 @@ def test_shell_command_with_command_matches_python(tmp_path: Path) -> None:
     assert str(python_document["command"]).endswith("--isolation root -- /bin/echo 'a b'")
 
 
+def test_shell_command_view_additions_match_python(tmp_path: Path) -> None:
+    root = _root(tmp_path)
+    _upstream(tmp_path)
+    _fixture(root)
+    args = (
+        "slot-a", "--home-shared", "agent_scratch/lane", "--home-private", ".cache2",
+        "--read-write", "/tmp/extra", "--format", "json",
+    )
+    python_result, rust_result = _both(root, *args)
+    if python_result.returncode != 0:
+        return
+    assert rust_result.returncode == 0, rust_result.stderr
+    python_document = cast(dict[str, object], json.loads(python_result.stdout))
+    rust_document = cast(dict[str, object], json.loads(rust_result.stdout))
+    assert rust_document == python_document
+    assert python_document["view"] == {
+        "home_shared": ["agent_scratch/lane"], "home_private": [".cache2"], "read_write": ["/tmp/extra"],
+    }
+    assert "--home-shared agent_scratch/lane" in str(python_document["command"])
+    bad = ("slot-a", "--home-shared", "../escape", "--format", "json")
+    python_result = _python(root, *bad)
+    rust_result = _rust(root, *bad)
+    assert python_result.returncode != 0 and rust_result.returncode != 0
+    core = python_result.stderr.splitlines()[0].removeprefix("REFUSED: ")
+    assert core.split(" (")[0] in rust_result.stderr, rust_result.stderr
+
+
 def test_shell_command_box_matches_python(tmp_path: Path) -> None:
     root = _root(tmp_path)
     _upstream(tmp_path)

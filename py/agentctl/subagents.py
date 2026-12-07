@@ -76,6 +76,7 @@ from agentctl.profiles import (
     validate_structured_harness_argument_conflicts,
     LaunchEnv,
     launch_env_for_registry,
+    slot_box_config,
     workspace_for_registry,
     wrkslots_for_registry,
 )
@@ -285,7 +286,8 @@ _NESTED_COMMON_FIELDS = frozenset({
     "schema", "name", "token", "created_at", "lifecycle", "launch",
     "workspace_id", "tab_id", "pane_id", "startup_warning",
     "effective_reasoning_effort", "resolved_model", "model_override", "args_override", "user_args",
-    "masked_paths", "masked_paths_override", "error", "paused",
+    "masked_paths", "masked_paths_override", "boxed_source", "unboxed_reason", "slot_view",
+    "error", "paused",
     "pane_reported_by_agentctl", "foreign_shell_identity",
     "runner_identity", "extensions",
 })
@@ -693,6 +695,12 @@ class AgentRecord:
     slot: str | None = None
     slot_project: str | None = None
     slot_isolation: str | None = None
+    #: Which resolution step boxed this launch (#2889): flag, profile, or team-default.
+    boxed_source: str | None = None
+    #: Why this launch is unboxed (#2889); absent on boxed and legacy records.
+    unboxed_reason: str | None = None
+    #: Per-launch view additions the box was launched with (#2889).
+    slot_view: dict[str, list[str]] | None = None
     #: Names only; environment values stay in the owner's private profile.
     environment_names: list[str] = field(default_factory=list)
 
@@ -832,6 +840,12 @@ class AgentRecord:
             document["masked_paths"] = list(self.masked_paths)
         if self.masked_paths_override is not None:
             document["masked_paths_override"] = list(self.masked_paths_override)
+        if self.boxed_source is not None:
+            document["boxed_source"] = self.boxed_source
+        if self.unboxed_reason is not None:
+            document["unboxed_reason"] = self.unboxed_reason
+        if self.slot_view is not None:
+            document["slot_view"] = {key: list(values) for key, values in self.slot_view.items()}
         custom_identity = (
             None if self.custom_process_identity is None
             else asdict(self.custom_process_identity)
@@ -908,7 +922,7 @@ class AgentRecord:
         for key in ("name", "token", "harness", "cwd", "lifecycle"):
             if not isinstance(document.get(key), str) or not document[key]:
                 raise AgentDeliveryError(f"invalid agent record field {key}: {path}")
-        for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation"):
+        for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation", "boxed_source", "unboxed_reason"):
             if document.get(key) is not None and not isinstance(document[key], str):
                 raise AgentDeliveryError(f"invalid agent record field {key}: {path}")
         created = document.get("created_at")
@@ -1046,6 +1060,23 @@ class AgentRecord:
             raise AgentDeliveryError(f"invalid slot project in {path}")
         if document.get("slot_isolation") not in (None, "userns", "cgroup", "root"):
             raise AgentDeliveryError(f"invalid slot isolation in {path}")
+        if document.get("boxed_source") not in (None, "flag", "profile", "team-default"):
+            raise AgentDeliveryError(f"invalid boxed source in {path}")
+        if document.get("unboxed_reason") not in (
+            None, "explicit-opt-out", "not-configured", "headless", "remote", "adopted",
+        ):
+            raise AgentDeliveryError(f"invalid unboxed reason in {path}")
+        slot_view = document.get("slot_view")
+        if slot_view is not None and (
+            not isinstance(slot_view, dict)
+            or set(slot_view) - {"home_shared", "home_private", "read_write"}
+            or any(
+                not isinstance(entries, list) or len(entries) > 64
+                or any(not isinstance(item, str) or not item or "\0" in item for item in entries)
+                for entries in slot_view.values()
+            )
+        ):
+            raise AgentDeliveryError(f"invalid slot view in {path}")
         if document.get("reasoning_effort") not in (None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
             raise AgentDeliveryError(f"invalid reasoning effort in {path}")
         names = document.get("environment_names", [])
@@ -1114,7 +1145,7 @@ class AgentRecord:
         }
         # `resolved_model` (#1340) is the one common key a row written before
         # it may lack; every other common key is required as before.
-        if not (expected - {"resolved_model", "model_override", "args_override", "user_args", "masked_paths", "masked_paths_override"}) <= set(document) or second_authority:
+        if not (expected - {"resolved_model", "model_override", "args_override", "user_args", "masked_paths", "masked_paths_override", "boxed_source", "unboxed_reason", "slot_view"}) <= set(document) or second_authority:
             raise AgentDeliveryError(f"invalid agent record {schema} fields: {path}")
         launch_value = document.get("launch")
         if not isinstance(launch_value, dict):
@@ -3842,6 +3873,8 @@ class ManagedAgents:
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
             environment_names=record.environment_names, slot=record.slot,
             slot_project=record.slot_project, slot_isolation=record.slot_isolation,
+            boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
+            slot_view=record.slot_view,
             workspace_label=workspace_label, native_session=native,
         )
 
@@ -4087,6 +4120,8 @@ class ManagedAgents:
         working_timeout: float = 30.0, max_attempts: int = 3,
         slot: str | None = None, slot_isolation: str | None = None,
         slot_project: str | None = None,
+        boxed_source: str | None = None, unboxed_reason: str | None = None,
+        slot_view: dict[str, list[str]] | None = None,
         profile: str | None = None,
         deliver_while_working: bool = False,
     ) -> dict[str, object]:
@@ -4184,15 +4219,41 @@ class ManagedAgents:
         relay_executable: str | None = None
         launch_project: str | None = None
         effective_isolation: str | None = None
+        launch_view: dict[str, list[str]] | None = None
         if slot is not None:
             # The agent works in the slot: its record and pane cwd are the slot
             # directory, which is where the boxed shell starts.
             project = slot_project or root
             launch_project = str(Path(project).expanduser().resolve())
+            # #2889: the per-launch writable map beyond the slot itself: the
+            # lane's scratch and handoffs directories and the registry, plus
+            # the team slot_box additions. A revive replays its recorded map.
+            launch_view = slot_view if slot_view is not None else _slot_view_additions(
+                name, registry=self.registry, cwd=root,
+            )
             slot_command, root, effective_isolation = _slot_shell_command(
                 slot, isolation=slot_isolation, project=project,
                 explicit_project=slot_project is not None, registry=self.registry,
+                view=launch_view,
             )
+            # #2889: per-harness isolation defaults. Claude Code and Codex
+            # have no userns form (their launchers fail the setuid step a
+            # user namespace does not map), so a configured userns default
+            # becomes the root relay; an explicit userns request refuses by
+            # name instead of dying in the pane.
+            if harness in ("claude", "codex") and effective_isolation == "userns":
+                if slot_isolation == "userns":
+                    raise AgentDeliveryError(
+                        f"--slot-isolation userns has no boxed form for harness {harness!r}: "
+                        "its launcher fails the setuid step inside a user namespace; "
+                        "use root (the relay) or cgroup"
+                    )
+                slot_command, root, effective_isolation = _slot_shell_command(
+                    slot, isolation="root", project=project,
+                    explicit_project=slot_project is not None, registry=self.registry,
+                    view=launch_view,
+                )
+                slot_isolation = "root"
             # The recorded project must be the root holding the slot, never
             # the slot directory itself (#1140): revive forces the recorded
             # root, so a self-referential record reads the slot's own config
@@ -4223,6 +4284,7 @@ class ManagedAgents:
                     slot, isolation=slot_isolation, project=project,
                     explicit_project=slot_project is not None,
                     command=(executable, *arguments), registry=self.registry,
+                    view=launch_view,
                 )
                 relay_executable = executable
                 slot_command = None
@@ -4252,6 +4314,9 @@ class ManagedAgents:
                                      profile=profile, reasoning_effort=reasoning_effort,
                                      slot=slot, slot_project=launch_project,
                                      slot_isolation=effective_isolation,
+                                     boxed_source=(boxed_source or "flag") if slot is not None else None,
+                                     unboxed_reason=None if slot is not None else (unboxed_reason or "not-configured"),
+                                     slot_view=launch_view,
                                      environment_names=sorted({entry.partition("=")[0] for entry in environment}),
                                      adapter="herdr-relay" if relay_command is not None
                                      else "herdr-pane" if harness == "muse" else "herdr")
@@ -4268,6 +4333,8 @@ class ManagedAgents:
                     executable=relay_executable, argv=arguments, cwd=root, profile=profile,
                     environment_names=record.environment_names, slot=slot,
                     slot_project=launch_project, slot_isolation=effective_isolation,
+                    boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
+                    slot_view=launch_view,
                     workspace_label=project_workspace,
                     native_session=None if conversation is None else (conversation, "asserted"),
                 ))
@@ -4753,6 +4820,7 @@ class ManagedAgents:
             session_value=info.session_value,
             native_session=None if info.session_value is None else _native_session(harness, info.session_value, "observed"),
             adapter="herdr-foreign", mode="interactive", backend="herdr",
+            unboxed_reason="adopted",
             foreign_shell_identity=shell_identity,
             terminal_id=info.terminal_id, harness_identity=harness_identity,
             anchor_rule=ANCHOR_RULE if harness_identity is not None else None,
@@ -5456,6 +5524,11 @@ class ManagedAgents:
             else "none" if not record.masked_paths else "record"
         )
         result["masked_paths_override"] = record.masked_paths_override
+        # #2889: boxed or unboxed, as a fact with its provenance. A live
+        # probe upgrades `verified`; a record-only row leaves it null.
+        result["boxed"] = _boxed_status(record)
+        if result["boxed"] is None:
+            result["unboxed_reason"] = record.unboxed_reason or "legacy-record"
         return result
 
     def _status_record(self, record: AgentRecord, *, show_argv: bool = False,
@@ -5499,6 +5572,19 @@ class ManagedAgents:
             if result.get("herdr_agent_status") not in (None, result.get("agent_status")):
                 result["status_disagreement"] = True
             result["probe_error"] = None
+            # #2889: verify the recorded box against the live pane: its
+            # shell process must sit in the slot's wrkslots slice. A probe
+            # that cannot read the cgroup leaves `verified` null, never a
+            # guessed true.
+            boxed = result.get("boxed")
+            if isinstance(boxed, dict) and record.pane_id:
+                try:
+                    info = self.client.process_info(record.pane_id)
+                    with open(f"/proc/{info.shell_pid}/cgroup", encoding="utf-8") as stream:
+                        cgroup = stream.read(4097)
+                    boxed["verified"] = _boxed_verified(record, cgroup)
+                except (HerdrRunError, OSError, AttributeError):
+                    pass
         except HerdrRunError as exc:
             result["agent_status"], result["probe_error"] = "unknown", str(exc)
         problem = self._queue_binding_problem(record)
@@ -7801,6 +7887,8 @@ class ManagedAgents:
             executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
             environment_names=record.environment_names, slot=record.slot,
             slot_project=record.slot_project, slot_isolation=record.slot_isolation,
+            boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
+            slot_view=record.slot_view,
             workspace_label=label, native_session=(value, "argv"),
         )
         previous = {"terminal_id": record.terminal_id, "harness_pid": old.pid}
@@ -7940,6 +8028,8 @@ class ManagedAgents:
                     executable=argv[0], argv=argv[1:], cwd=record.cwd, profile=record.profile,
                     environment_names=record.environment_names, slot=record.slot,
                     slot_project=record.slot_project, slot_isolation=record.slot_isolation,
+                    boxed_source=record.boxed_source if record.slot else None, unboxed_reason=record.unboxed_reason,
+                    slot_view=record.slot_view,
                     workspace_label=label, native_session=(session, source),
                 ))
                 # Binding first, as a session follow does: an interruption leaves the record
@@ -8772,9 +8862,110 @@ def _bind_launched_slot_owner(
     )
 
 
+def _boxed_status(record: AgentRecord) -> dict[str, object] | None:
+    """The record's boxed state (#2889), before live verification."""
+    if record.slot is not None:
+        return {
+            "kind": "slot",
+            "slot": record.slot,
+            "isolation": record.slot_isolation,
+            "source": record.boxed_source or "legacy",
+            "verified": None,
+        }
+    project_box = record._unknown.get("project_box")
+    if isinstance(project_box, dict):
+        return {
+            "kind": "project-box",
+            "name": project_box.get("name"),
+            "isolation": project_box.get("isolation"),
+            "writable": project_box.get("writable"),
+            "source": project_box.get("source") or record.boxed_source or "legacy",
+            "verified": None,
+        }
+    return None
+
+
+def _boxed_verified(record: AgentRecord, cgroup: str) -> bool:
+    """Whether a pane shell's cgroup sits in the record's wrkslots slice (#2889)."""
+    if "wrkslots" not in cgroup:
+        return False
+    boxed = _boxed_status(record)
+    if boxed is None:
+        return False
+    name = boxed.get("slot") or boxed.get("name")
+    if not isinstance(name, str) or not name:
+        return False
+    escaped = name.replace("-", "\\x2d").replace(":", "\\x3a")
+    return escaped in cgroup.replace("-", "\\x2d")
+
+
+def slot_from_cwd(cwd: str | Path) -> str | None:
+    """The slot a cwd inside a flat slot directory names (#2889).
+
+    The nearest ancestor whose parent is named ``slots``
+    (``<project>/worktrees/slots/<name>``) names the slot; the slot
+    manager still refuses an unregistered name at shell-command time.
+    """
+    canonical = Path(cwd).expanduser().resolve()
+    for candidate in (canonical, *canonical.parents):
+        if candidate.parent.name == "slots" and candidate.name:
+            return candidate.name
+    return None
+
+
+def _slot_view_additions(
+    name: str, *, registry: str | Path, cwd: str,
+) -> dict[str, list[str]]:
+    """One boxed launch's writable map beyond the slot itself (#2889).
+
+    The lane's scratch directory and the handoffs directory (created
+    here, because a missing bind source is skipped by the box), the
+    agentctl registry the launch itself uses, and the team ``slot_box``
+    additions. Paths under the home directory travel as ``home_shared``
+    entries; the rest as absolute ``read_write`` binds.
+    """
+    config = slot_box_config(cwd, registry)
+    home = Path.home().resolve()
+    scratch_root = Path(config.scratch_root).expanduser().resolve()
+    handoffs = Path(config.handoffs_dir).expanduser().resolve() if config.handoffs_dir else scratch_root / "handoffs"
+    lane_scratch = scratch_root / name
+    for directory in (lane_scratch, handoffs):
+        if directory.is_symlink():
+            raise AgentDeliveryError(f"slot box directory {directory} is a symbolic link; refusing to bind it writable")
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            raise AgentDeliveryError(f"cannot create slot box directory {directory}: {exc}") from exc
+        if not directory.is_dir():
+            raise AgentDeliveryError(f"slot box directory {directory} is not a directory")
+    view: dict[str, list[str]] = {
+        "home_shared": list(config.home_shared),
+        "home_private": list(config.home_private),
+        "read_write": list(config.read_write),
+    }
+
+    def add_writable(path: Path) -> None:
+        try:
+            relative = path.relative_to(home)
+        except ValueError:
+            entry = str(path)
+            if entry not in view["read_write"]:
+                view["read_write"].append(entry)
+        else:
+            entry = relative.as_posix()
+            if entry not in view["home_shared"]:
+                view["home_shared"].append(entry)
+
+    add_writable(lane_scratch)
+    add_writable(handoffs)
+    add_writable(Path(registry).expanduser().resolve())
+    return view
+
+
 def _slot_shell_command(
     slot: str, *, isolation: str | None, project: str, explicit_project: bool = False,
     command: Sequence[str] = (), registry: str | Path | None = None,
+    view: dict[str, list[str]] | None = None,
 ) -> tuple[str, str, str]:
     """Ask the slot manager for the exec-only line that boxes a pane shell (or ``command``).
 
@@ -8791,6 +8982,13 @@ def _slot_shell_command(
     argv = [executable, "shell-command", slot, "--format", "json"]
     if isolation is not None:
         argv[3:3] = ["--isolation", isolation]
+    if view:
+        additions: list[str] = []
+        for flag, key in (("--home-shared", "home_shared"), ("--home-private", "home_private"), ("--read-write", "read_write")):
+            for value in view.get(key, []):
+                additions += [flag, value]
+        position = 5 if isolation is not None else 3
+        argv[position:position] = additions
     if explicit_project:
         argv[1:1] = ["--project-root", project]
     if command:

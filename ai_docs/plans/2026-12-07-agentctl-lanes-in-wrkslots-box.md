@@ -188,7 +188,7 @@ Read from the tools' code, not from habit:
 2. Else the launch profile may declare `boxed: true|false` and an
    isolation. A profile declaration is part of the reviewed team
    configuration, like its other keys.
-3. Else the team configuration may declare `boxed_by_default: true`
+3. Else the team configuration may declare `slot_box: {by_default: true}`
    in the project agentctl configuration (the same file that already
    carries the wrkslots executable path and launch environment).
    This is the team switch the owner asked for; the code default for
@@ -406,7 +406,7 @@ will stop checking. The recipe repeats this section in short form.
 ## 7. The trial
 
 The trial runs after the launch plumbing lands (slice S1 below),
-before `boxed_by_default` is turned on for the team. Two legs run;
+before `slot_box.by_default` is turned on for the team. Two legs run;
 the third is held.
 
 **Leg A — Muse, `userns`.** Create a trial slot, launch a Muse
@@ -452,7 +452,7 @@ incomplete step has a named breakage; the writable map in section 3
 matches the probe results exactly (no writable path unlisted, no
 listed path unwritable); status reports both lanes boxed and
 verified; the push target shows the trial commits; bookings are all
-ended. Only then does `boxed_by_default` turn on.
+ended. Only then does `slot_box.by_default` turn on.
 
 ## 8. The recipe, in outline
 
@@ -461,7 +461,7 @@ The shipped recipe is a short document a coordinator copies:
 1. Configuration: the `configuration.sandbox` additions (gate state
    in `home_shared`; spool, booking intake and claims in
    `read_write`; `GIT_TERMINAL_PROMPT=0` in `env`), and
-   `boxed_by_default: true` in the project agentctl configuration.
+   `slot_box: {by_default: true}` in the project agentctl configuration.
 2. Launch: `agentctl start NAME --cwd SLOTDIR` and nothing else;
    `--slot` for an explicit slot, `--no-slot` for the visible
    exception, `--slot-isolation` to override the per-harness
@@ -493,7 +493,7 @@ The shipped recipe is a short document a coordinator copies:
   the disk-floor stop learns the slice route. Tests: a boxed gate's
   scopes sit under the slot slice; a stop leaves zero descendants.
 - **S4 — trial and documents.** Run the trial (section 7), fix or
-  record breakages, turn on `boxed_by_default` for the team, write
+  record breakages, turn on `slot_box.by_default` for the team, write
   the recipe, and update the wrkslots and agentctl user guides and
   quickstarts in the same commits as the code they describe.
 

@@ -182,6 +182,9 @@ pub(crate) fn shell_command_cli(
     cwd: Option<&Path>,
     isolation: Option<&str>,
     shell: Option<&str>,
+    home_shared: &[String],
+    home_private: &[String],
+    read_write: &[String],
     format_json: bool,
     command: &[String],
     after_separator: &[String],
@@ -255,6 +258,34 @@ pub(crate) fn shell_command_cli(
                 .to_owned(),
         );
     }
+    // Per-launch view additions (#2889): validated against the configured
+    // settings here, as Python does, so a bad path refuses before a pane
+    // is created instead of failing inside it.
+    let view = json!({
+        "home_shared": home_shared,
+        "home_private": home_private,
+        "read_write": read_write,
+    });
+    if !home_shared.is_empty() || !home_private.is_empty() || !read_write.is_empty() {
+        let config = crate::config_validate::load_config(root, machine_override)?;
+        let raw = config.get("sandbox").cloned().unwrap_or_else(|| json!({}));
+        let settings = crate::sandbox_state::settings_from_obj(&raw)?;
+        let mut merged = crate::sandbox_state::settings_to_obj(&settings);
+        for (key, extra) in [
+            ("home_shared", home_shared),
+            ("home_private", home_private),
+            ("read_write", read_write),
+        ] {
+            if !extra.is_empty() {
+                let current = merged
+                    .get_mut(key)
+                    .and_then(Value::as_array_mut)
+                    .ok_or_else(|| format!("configuration.sandbox.{key} must be a list"))?;
+                current.extend(extra.iter().map(|value| Value::String(value.clone())));
+            }
+        }
+        crate::sandbox_state::settings_from_obj(&merged)?;
+    }
     let shell_name = shell
         .map(str::to_owned)
         .or_else(|| {
@@ -298,6 +329,16 @@ pub(crate) fn shell_command_cli(
         argv.push("--isolation".to_owned());
         argv.push(value.to_owned());
     }
+    for (flag, values) in [
+        ("--home-shared", home_shared),
+        ("--home-private", home_private),
+        ("--read-write", read_write),
+    ] {
+        for value in values {
+            argv.push(flag.to_owned());
+            argv.push(value.clone());
+        }
+    }
     if effective_command.is_empty() {
         let resolved = which(&shell_name)
             .map(|path| realpath(&path))
@@ -331,6 +372,7 @@ pub(crate) fn shell_command_cli(
             "slot_path": box_cwd.as_deref().unwrap_or(&cfg.root).to_string_lossy(),
             "isolation": isolation_out,
             "box": name,
+            "view": view,
         })
     } else {
         let slot_path = slot_directory(&cfg, slot.unwrap_or_default(), slot_type)?;
@@ -338,6 +380,7 @@ pub(crate) fn shell_command_cli(
             "command": line,
             "slot_path": slot_path.to_string_lossy(),
             "isolation": isolation_out,
+            "view": view,
         })
     };
     Ok(format!(

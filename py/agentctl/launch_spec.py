@@ -118,6 +118,32 @@ def validate(value: object, *, harness: str, label: str) -> dict[str, object]:
         raise refuse("slot isolation")
     if slot is None and (project is not None or isolation is not None):
         raise refuse("slot policy without a slot")
+    # #2889: boxed provenance and the per-launch view additions ride the
+    # spec so revive replays the same box. Absent in older specs.
+    boxed_source = spec.get("boxed_source")
+    if boxed_source is not None and boxed_source not in ("flag", "profile", "team-default"):
+        raise refuse("boxed source")
+    if boxed_source is not None and slot is None:
+        raise refuse("boxed source without a slot")
+    unboxed_reason = spec.get("unboxed_reason")
+    if unboxed_reason is not None and unboxed_reason not in (
+        "explicit-opt-out", "not-configured", "headless", "remote", "adopted",
+    ):
+        raise refuse("unboxed reason")
+    if unboxed_reason is not None and slot is not None:
+        raise refuse("unboxed reason with a slot")
+    slot_view = spec.get("slot_view")
+    if slot_view is not None:
+        if not isinstance(slot_view, dict) or set(slot_view) - {"home_shared", "home_private", "read_write"}:
+            raise refuse("slot view")
+        for entries in slot_view.values():
+            if (
+                not isinstance(entries, list) or len(entries) > 64
+                or any(not _text(item) for item in entries)
+            ):
+                raise refuse("slot view")
+        if slot is None:
+            raise refuse("slot view without a slot")
     workspace = spec["workspace_label"]
     if workspace is not None and (not _text(workspace) or len(cast(str, workspace).encode("utf-8", "replace")) > 128):
         raise refuse("workspace label")
@@ -136,6 +162,8 @@ def build(
     environment_names: Sequence[str] = (), slot: str | None = None,
     slot_project: str | None = None, slot_isolation: str | None = None,
     workspace_label: str | None = None, native_session: tuple[str, str] | None = None,
+    boxed_source: str | None = None, unboxed_reason: str | None = None,
+    slot_view: dict[str, Sequence[str]] | None = None,
 ) -> dict[str, object]:
     """Build one validated spec; ``native_session`` is ``(value, source)``."""
     spec: dict[str, object] = {
@@ -148,6 +176,12 @@ def build(
             "agent": harness, "value": native_session[0], "source": native_session[1],
         },
     }
+    if boxed_source is not None:
+        spec["boxed_source"] = boxed_source
+    if unboxed_reason is not None:
+        spec["unboxed_reason"] = unboxed_reason
+    if slot_view is not None:
+        spec["slot_view"] = {key: list(values) for key, values in slot_view.items()}
     return validate(spec, harness=harness, label="a new launch spec")
 
 

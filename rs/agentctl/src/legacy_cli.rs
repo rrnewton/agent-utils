@@ -511,6 +511,7 @@ fn run_managed(args: Args) -> Result<i32, CliError> {
                 None => args.brief.clone(),
             };
             let options = StartOptions {
+                unboxed_reason: None,
                 workspace_id: args.workspace_id.clone(),
                 reuse_pane: None,
                 profile: None,

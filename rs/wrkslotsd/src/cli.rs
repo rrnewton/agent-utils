@@ -520,7 +520,16 @@ pub(crate) enum Readers {
         /// Interactive shell (default: $SHELL, else /bin/bash)
         #[arg(long, value_name = "PATH")]
         shell: Option<String>,
-        /// Output format: text prints the command line; json prints {command, slot_path, isolation}
+        /// Passed to run: $HOME-relative path bound read-write onto itself (repeatable)
+        #[arg(long = "home-shared", value_name = "REL")]
+        home_shared: Vec<String>,
+        /// Passed to run: $HOME-relative per-slot writable directory (repeatable)
+        #[arg(long = "home-private", value_name = "REL")]
+        home_private: Vec<String>,
+        /// Passed to run: extra absolute or ~/ path left writable (repeatable)
+        #[arg(long = "read-write", value_name = "PATH")]
+        read_write: Vec<String>,
+        /// Output format: text prints the command line; json prints {command, slot_path, isolation, view}
         #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "json"])]
         format: String,
         /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
@@ -2781,6 +2790,9 @@ pub fn run() -> u8 {
                 cwd,
                 isolation,
                 shell,
+                home_shared,
+                home_private,
+                read_write,
                 format,
                 root,
                 machine,
@@ -2796,6 +2808,9 @@ pub fn run() -> u8 {
                 cwd.as_deref(),
                 isolation.as_deref(),
                 shell.as_deref(),
+                &home_shared,
+                &home_private,
+                &read_write,
                 format == "json",
                 &command,
                 &after_separator(),

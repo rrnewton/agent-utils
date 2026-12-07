@@ -2091,14 +2091,17 @@ struct Start {
     #[arg(long, value_name = "ID")]
     workspace_id: Option<String>,
     /// Interactive only: box the agent to this wrkslots slot (plain-worktree or image-backed); the pane shell is replaced by the line `wrkslots shell-command SLOT` prints (per-slot slice limits and, except with cgroup isolation, a confined file-system view) before the harness starts, and the agent's cwd is the slot directory. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted)
-    #[arg(long, value_name = "SLOT")]
+    #[arg(long, value_name = "SLOT", conflicts_with = "no_slot")]
     slot: Option<String>,
-    /// With --slot: userns = limits plus the file-system view in a user namespace; root = the same view built through sudo -n, for harness launchers that need a setuid step (claude and codex only: the boxed harness runs behind sudo's terminal relay, so agentctl launches it itself, reads its state from Herdr's screen rules, and types prompts with screen verification; goals are unavailable); cgroup = limits only (default: the project's configuration.sandbox.isolation, else userns)
-    #[arg(long, value_name = "MODE", value_parser = ["userns", "cgroup", "root"], requires = "slot")]
+    /// With --slot (or a slot inferred from --cwd): userns = limits plus the file-system view in a user namespace; root = the same view built through sudo -n, for harness launchers that need a setuid step (claude and codex only: the boxed harness runs behind sudo's terminal relay, so agentctl launches it itself, reads its state from Herdr's screen rules, and types prompts with screen verification; goals are unavailable); cgroup = limits only (default: the project's configuration.sandbox.isolation, else userns)
+    #[arg(long, value_name = "MODE", value_parser = ["userns", "cgroup", "root"], conflicts_with = "no_slot")]
     slot_isolation: Option<String>,
-    /// With --slot: wrkslots project root (default: the nearest .wrkslots.yml root holding the slot, discovered upward from the slot directory; the slot directory itself is refused)
-    #[arg(long, value_name = "DIR", requires = "slot")]
+    /// With --slot (or a slot inferred from --cwd): wrkslots project root (default: the nearest .wrkslots.yml root holding the slot, discovered upward from the slot directory; the slot directory itself is refused)
+    #[arg(long, value_name = "DIR", conflicts_with = "no_slot")]
     slot_project: Option<PathBuf>,
+    /// Launch unboxed, overriding a profile's write_sandbox and the team slot_box.by_default; the record carries unboxed_reason explicit-opt-out, shown by status (default: boxing resolves from --slot, then the profile, then slot_box.by_default)
+    #[arg(long, conflicts_with_all = ["slot", "slot_isolation", "slot_project", "project_box"])]
+    no_slot: bool,
     /// Interactive only: run the agent as a (sub)coordinator in a wrkslots coordinator box (`wrkslots shell-command --box`): the same limits and file-system view as --slot, but with no slot, starting in --cwd, with every slot, the wrkslots registry, the slots' Git directories, and the agentctl registry in --cwd writable (or the whole project root with --box-writable project), so it can create slots and launch its own subagents into them. Subagents it launches start outside its box and box themselves into their own slot. Conflicts with --slot. Needs a wrkslots executable: AGENTCTL_WRKSLOTS_BIN, profiles.json "wrkslots", or the team folder's bin/wrkslots (PATH is never consulted)
     #[arg(long, conflicts_with = "slot")]
     project_box: bool,
@@ -6400,6 +6403,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     ),
                     None => value.brief,
                 };
+                // #2889: boxing resolution, in one order: --slot/--no-slot,
+                // the profile's write_sandbox, then the team
+                // slot_box.by_default. A boxed start whose cwd names no slot
+                // refuses by name; it never starts unboxed by accident.
+                let mut unboxed_reason: Option<String> = None;
                 let slot = if value.project_box {
                     Some(SlotLaunch {
                         slot: value
@@ -6411,8 +6419,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         project_box: true,
                         box_writable: value.box_writable.clone(),
                         write_sandbox: profile_write_sandbox,
+                        source: Some("flag".to_owned()),
                         ..SlotLaunch::default()
                     })
+                } else if value.no_slot {
+                    unboxed_reason = Some("explicit-opt-out".to_owned());
+                    None
                 } else if let Some(slot) = value.slot.clone() {
                     Some(SlotLaunch {
                         slot,
@@ -6422,6 +6434,22 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                             .or_else(|| profile_slot_isolation.clone()),
                         project: value.slot_project.clone(),
                         write_sandbox: profile_write_sandbox,
+                        source: Some("flag".to_owned()),
+                        ..SlotLaunch::default()
+                    })
+                } else if value.slot_isolation.is_some() || value.slot_project.is_some() {
+                    let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+                        Failure::Usage(
+                            "--slot-isolation and --slot-project need a slot: pass --slot, or pass --cwd inside a slot (worktrees/slots/<name>)"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some(SlotLaunch {
+                        slot,
+                        isolation: value.slot_isolation.clone(),
+                        project: value.slot_project.clone(),
+                        write_sandbox: profile_write_sandbox,
+                        source: Some("flag".to_owned()),
                         ..SlotLaunch::default()
                     })
                 } else if profile_write_sandbox {
@@ -6437,11 +6465,33 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         slot,
                         isolation: profile_slot_isolation.clone(),
                         write_sandbox: true,
+                        source: Some("profile".to_owned()),
+                        ..SlotLaunch::default()
+                    })
+                } else if crate::profiles::slot_box_config(&value.cwd, manager.registry())?
+                    .by_default
+                {
+                    let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+                        Failure::Usage(
+                            "slot_box.by_default is on: pass --cwd inside a slot (worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
+                                .to_owned(),
+                        )
+                    })?;
+                    Some(SlotLaunch {
+                        slot,
+                        isolation: profile_slot_isolation.clone(),
+                        source: Some("team-default".to_owned()),
                         ..SlotLaunch::default()
                     })
                 } else {
+                    unboxed_reason = Some("not-configured".to_owned());
                     None
                 };
+                if slot.is_some() && !matches!(harness.as_str(), "claude" | "codex" | "muse") {
+                    return Err(Failure::Usage(format!(
+                        "boxed launch supports claude, codex, muse, not {harness:?}; pass --no-slot to launch unboxed"
+                    )));
+                }
                 let options = StartOptions {
                     workspace_id: value.workspace_id,
                     reuse_pane: None,
@@ -6457,6 +6507,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     delivery: value.delivery.options(),
                     cloud,
                     slot,
+                    unboxed_reason,
                     record_edges,
                     masked_paths_override: masked_override,
                     no_mcp_servers: profile_no_mcp_servers,
@@ -10658,9 +10709,17 @@ mod tests {
         assert_eq!(start.slot.as_deref(), Some("s1"));
         assert_eq!(start.slot_isolation.as_deref(), Some("root"));
         assert_eq!(start.slot_project, Some(PathBuf::from("/p")));
+        // #2889: --slot-isolation/--slot-project alone now parse (the slot
+        // is inferred from --cwd at run time); --no-slot conflicts refuse
+        // at parse time.
         for arguments in [
             vec!["agentctl", "start", "worker", "--slot-isolation", "userns"],
             vec!["agentctl", "start", "worker", "--slot-project", "/p"],
+            vec!["agentctl", "start", "worker", "--no-slot"],
+        ] {
+            assert!(Cli::try_parse_from(arguments.clone()).is_ok(), "{arguments:?}");
+        }
+        for arguments in [
             vec![
                 "agentctl",
                 "start",
@@ -10670,8 +10729,10 @@ mod tests {
                 "--slot-isolation",
                 "namespace",
             ],
+            vec!["agentctl", "start", "worker", "--no-slot", "--slot", "s1"],
+            vec!["agentctl", "start", "worker", "--no-slot", "--project-box"],
         ] {
-            assert!(Cli::try_parse_from(arguments).is_err());
+            assert!(Cli::try_parse_from(arguments.clone()).is_err(), "{arguments:?}");
         }
         let parsed = Cli::try_parse_from([
             "agentctl",

@@ -66,6 +66,7 @@ fn profile_resume_preserves_loaded_policy_and_literal_conversation_for_each_loca
             project: Some(project.clone()),
             isolation: Some("cgroup".to_owned()),
             executable: Some(fake_wrkslots(&fixture.root, &fixture.root, "ok")),
+            view: Some(crate::subagents::SlotView::default()),
             ..SlotLaunch::default()
         });
         let status = fixture

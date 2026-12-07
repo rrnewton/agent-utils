@@ -753,10 +753,28 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
         help="passed to run: also bind an Eden slot's checkout at this absolute path inside the box (see `wrkslots run --help`)",
     )
     shell_command.add_argument(
+        "--home-shared",
+        action="append",
+        metavar="REL",
+        help="passed to run: $HOME-relative path bound read-write onto itself, shared with the host (repeatable; added to configuration.sandbox.home_shared)",
+    )
+    shell_command.add_argument(
+        "--home-private",
+        action="append",
+        metavar="REL",
+        help="passed to run: $HOME-relative directory replaced by a persistent per-slot writable directory in the slot's layer (repeatable; added to configuration.sandbox.home_private)",
+    )
+    shell_command.add_argument(
+        "--read-write",
+        action="append",
+        metavar="PATH",
+        help="passed to run: extra absolute or ~/ path left writable, skipped if missing; $USER and $HOME are expanded (repeatable; added to configuration.sandbox.read_write)",
+    )
+    shell_command.add_argument(
         "--format",
         choices=("text", "json"),
         default="text",
-        help="text prints the command line; json prints {command, slot_path, isolation}, plus box with --box, where slot_path is the box's working directory (default: text)",
+        help="text prints the command line; json prints {command, slot_path, isolation, view}, plus box with --box, where slot_path is the box's working directory and view names the per-launch --home-shared/--home-private/--read-write additions (default: text)",
     )
     shell_command.add_argument(
         "command",
@@ -2766,6 +2784,25 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
             "shell-command needs the systemd user manager's D-Bus API (busctl --user) so the "
             "boxed shell keeps the pane's process ID; it is unavailable here"
         )
+    # Per-launch view additions (#2889): validated here, against the configured
+    # settings, so a bad path refuses before a pane is created instead of
+    # failing inside it when the printed line runs.
+    view_additions: dict[str, list[str]] = {
+        "home_shared": list(getattr(args, "home_shared", None) or []),
+        "home_private": list(getattr(args, "home_private", None) or []),
+        "read_write": list(getattr(args, "read_write", None) or []),
+    }
+    if any(view_additions.values()):
+        merged = sandbox.settings_to_obj(config.sandbox_settings)
+        for key, extra in view_additions.items():
+            if extra:
+                current = merged[key]
+                assert isinstance(current, list)
+                merged[key] = [*current, *extra]
+        try:
+            sandbox.settings_from_obj(merged)
+        except sandbox.SandboxError as exc:
+            raise _refuse(str(exc)) from exc
     shell = args.shell or os.environ.get("SHELL") or "/bin/bash"
     # The real interpreter (a wrapper script that forks would change the PID)
     # running the entry script in isolated mode: nothing is added to the
@@ -2789,6 +2826,9 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         argv += ["--checkout-alias", args.checkout_alias]
     if args.isolation is not None:
         argv += ["--isolation", args.isolation]
+    for flag, key in (("--home-shared", "home_shared"), ("--home-private", "home_private"), ("--read-write", "read_write")):
+        for value in view_additions[key]:
+            argv += [flag, value]
     if command:
         # A command given after -- replaces the interactive shell: the pane then
         # runs that program boxed, and closes when it exits.
@@ -2800,10 +2840,10 @@ def _cmd_shell_command(args: argparse.Namespace) -> int:
         isolation = args.isolation or config.sandbox_settings.isolation
         if args.box:
             # slot_path is where the pane lands: the box's working directory.
-            payload = {"command": line, "slot_path": str(cwd), "isolation": isolation, "box": args.name}
+            payload = {"command": line, "slot_path": str(cwd), "isolation": isolation, "box": args.name, "view": view_additions}
         else:
             slot_path = cli._slot_directory(config, args.slot, args.slot_type)
-            payload = {"command": line, "slot_path": str(slot_path), "isolation": isolation}
+            payload = {"command": line, "slot_path": str(slot_path), "isolation": isolation, "view": view_additions}
         print(json.dumps(payload))
     else:
         print(line)

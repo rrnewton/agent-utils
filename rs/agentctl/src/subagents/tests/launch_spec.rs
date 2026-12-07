@@ -372,6 +372,7 @@ fn relay_worker_of(harness: &str) -> (Fixture, AgentRecord) {
                     slot: "s1".to_owned(),
                     project: Some(project),
                     executable: Some(executable),
+                    view: Some(crate::subagents::SlotView::default()),
                     ..SlotLaunch::default()
                 }),
                 harness: harness.to_owned(),

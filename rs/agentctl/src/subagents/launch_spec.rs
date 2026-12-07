@@ -60,6 +60,9 @@ pub(super) struct SpecFields<'a> {
     pub slot: Option<&'a str>,
     pub slot_project: Option<&'a str>,
     pub slot_isolation: Option<&'a str>,
+    pub boxed_source: Option<&'a str>,
+    pub unboxed_reason: Option<&'a str>,
+    pub slot_view: Option<&'a SlotView>,
     pub workspace_label: Option<&'a str>,
     pub native_session: Option<(&'a str, &'a str)>,
 }
@@ -169,6 +172,53 @@ pub(super) fn validate(value: &Value, harness: &str, label: &str) -> Result<()> 
     if slot.is_null() && !(spec["slot_project"].is_null() && spec["slot_isolation"].is_null()) {
         return Err(refuse("slot policy without a slot"));
     }
+    // #2889: boxed provenance and the per-launch view additions ride the
+    // spec so revive replays the same box. Absent in older specs.
+    if let Some(source) = spec.get("boxed_source") {
+        if !source
+            .as_str()
+            .is_some_and(|value| ["flag", "profile", "team-default"].contains(&value))
+        {
+            return Err(refuse("boxed source"));
+        }
+        if slot.is_null() {
+            return Err(refuse("boxed source without a slot"));
+        }
+    }
+    if let Some(reason) = spec.get("unboxed_reason") {
+        if !reason.as_str().is_some_and(|value| {
+            [
+                "explicit-opt-out",
+                "not-configured",
+                "headless",
+                "remote",
+                "adopted",
+            ]
+            .contains(&value)
+        }) {
+            return Err(refuse("unboxed reason"));
+        }
+        if !slot.is_null() {
+            return Err(refuse("unboxed reason with a slot"));
+        }
+    }
+    if let Some(view) = spec.get("slot_view") {
+        let valid = view.as_object().is_some_and(|object| {
+            object.keys().all(|key| {
+                ["home_shared", "home_private", "read_write"].contains(&key.as_str())
+            }) && object.values().all(|entries| {
+                entries.as_array().is_some_and(|items| {
+                    items.len() <= 64 && items.iter().all(|item| text(item))
+                })
+            })
+        });
+        if !valid {
+            return Err(refuse("slot view"));
+        }
+        if slot.is_null() {
+            return Err(refuse("slot view without a slot"));
+        }
+    }
     if !(spec["workspace_label"].is_null()
         || spec["workspace_label"]
             .as_str()
@@ -202,7 +252,7 @@ pub(super) fn build(fields: SpecFields<'_>) -> Result<Value> {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let spec = json!({
+    let mut spec = json!({
         "schema": SCHEMA,
         "source": fields.source,
         "captured_at": fields.captured_at,
@@ -222,6 +272,19 @@ pub(super) fn build(fields: SpecFields<'_>) -> Result<Value> {
             "source": source,
         })),
     });
+    if let Some(source) = fields.boxed_source {
+        spec["boxed_source"] = json!(source);
+    }
+    if let Some(reason) = fields.unboxed_reason {
+        spec["unboxed_reason"] = json!(reason);
+    }
+    if let Some(view) = fields.slot_view {
+        spec["slot_view"] = json!({
+            "home_shared": view.home_shared,
+            "home_private": view.home_private,
+            "read_write": view.read_write,
+        });
+    }
     validate(&spec, fields.harness, "a new launch spec")?;
     Ok(spec)
 }
@@ -514,6 +577,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             slot: record.slot.as_deref(),
             slot_project: record.slot_project.as_deref(),
             slot_isolation: record.slot_isolation.as_deref(),
+            boxed_source: record.slot.as_deref().and(record.boxed_source.as_deref()),
+            unboxed_reason: record.unboxed_reason.as_deref(),
+            slot_view: record.slot_view.as_ref(),
             workspace_label,
             native_session: native,
         })
@@ -586,6 +652,68 @@ mod tests {
     }
 
     #[test]
+    fn specs_carry_boxed_provenance_and_view() {
+        // #2889: boxed_source, unboxed_reason, and slot_view validate and
+        // round-trip; contradictory combinations refuse.
+        let view = SlotView {
+            home_shared: strings(&["agent_scratch/lane"]),
+            home_private: Vec::new(),
+            read_write: strings(&["/reg"]),
+        };
+        let spec = build(SpecFields {
+            source: "start",
+            captured_at: 1.0,
+            harness: "muse",
+            executable: Some("/bin/muse"),
+            argv: &[],
+            cwd: "/slots/s1",
+            profile: None,
+            native_session: None,
+            environment_names: &[],
+            slot: Some("s1"),
+            slot_project: Some("/project"),
+            slot_isolation: Some("userns"),
+            boxed_source: Some("team-default"),
+            unboxed_reason: None,
+            slot_view: Some(&view),
+            workspace_label: None,
+        })
+        .unwrap();
+        assert_eq!(spec["boxed_source"], "team-default");
+        assert_eq!(spec["slot_view"]["home_shared"], json!(["agent_scratch/lane"]));
+        let plain = build(SpecFields {
+            source: "start",
+            captured_at: 1.0,
+            harness: "muse",
+            executable: None,
+            argv: &[],
+            cwd: "/p",
+            profile: None,
+            native_session: None,
+            environment_names: &[],
+            slot: None,
+            slot_project: None,
+            slot_isolation: None,
+            boxed_source: None,
+            unboxed_reason: Some("explicit-opt-out"),
+            slot_view: None,
+            workspace_label: None,
+        })
+        .unwrap();
+        assert_eq!(plain["unboxed_reason"], "explicit-opt-out");
+        assert!(plain.get("boxed_source").is_none() && plain.get("slot_view").is_none());
+        let mut bad = spec.clone();
+        bad["boxed_source"] = json!("guess");
+        assert!(validate(&bad, "muse", "test").is_err());
+        let mut bad = plain.clone();
+        bad["slot_view"] = json!({"home_shared": ["x"]});
+        assert!(validate(&bad, "muse", "test").is_err());
+        let mut bad = spec.clone();
+        bad["unboxed_reason"] = json!("adopted");
+        assert!(validate(&bad, "muse", "test").is_err());
+    }
+
+    #[test]
     fn specs_are_checked_and_bounded() {
         let argv = strings(&["--model", "m"]);
         let names = strings(&["B", "A", "A"]);
@@ -601,6 +729,9 @@ mod tests {
             slot: None,
             slot_project: None,
             slot_isolation: None,
+            boxed_source: None,
+            unboxed_reason: None,
+            slot_view: None,
             workspace_label: Some("project"),
             native_session: Some(("conversation", "argv")),
         })
