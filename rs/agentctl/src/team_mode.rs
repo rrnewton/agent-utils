@@ -369,6 +369,162 @@ pub fn report_path(registry: &Path, date: &str, report: &str) -> PathBuf {
         .join(format!("{report}.json"))
 }
 
+// --- daily report rows ---------------------------------------------------------
+
+/// Whether `date` is a well-formed report day (`YYYY-MM-DD`).
+#[must_use]
+pub fn valid_report_date(date: &str) -> bool {
+    NaiveDate::parse_from_str(date, "%Y-%m-%d").is_ok()
+}
+
+/// Validate a row's state and blocker pairing.
+///
+/// # Errors
+/// An unknown state, `blocked` without a blocker, or a blocker named for a
+/// state other than `blocked`.
+pub fn validate_report_state(state: &str, blocked_on: Option<&str>) -> Result<(), String> {
+    if !REPORT_STATES.contains(&state) {
+        return Err(format!(
+            "unknown report state {state:?}; name one of {}",
+            REPORT_STATES.join(", ")
+        ));
+    }
+    match (state, blocked_on) {
+        ("blocked", Some(blocker)) if !blocker.trim().is_empty() => Ok(()),
+        ("blocked", _) => Err(
+            "a blocked row must name whom it is blocked on (--blocked-on NAME)".to_owned(),
+        ),
+        (_, Some(_)) => Err(format!(
+            "state {state:?} takes no --blocked-on; only a blocked row names its blocker"
+        )),
+        (_, None) => Ok(()),
+    }
+}
+
+/// Write one row atomically, replacing the same report's row for that date.
+/// Returns the path written and whether a row was replaced.
+///
+/// # Errors
+/// The date directory cannot be created privately, or the write fails.
+pub fn write_row(registry: &Path, row: &Value) -> Result<(PathBuf, bool), String> {
+    let date = row
+        .get("date")
+        .and_then(Value::as_str)
+        .filter(|date| valid_report_date(date))
+        .ok_or_else(|| "report row has no valid date".to_owned())?;
+    let report = row
+        .get("report")
+        .and_then(Value::as_str)
+        .filter(|name| agent_queue::registry::is_agent_name(name))
+        .ok_or_else(|| "report row has no valid report name".to_owned())?;
+    let directory = agent_queue::registry::reports_directory(registry).join(date);
+    agent_queue::fsio::create_private_directory(
+        &directory,
+        "team-mode report archive",
+        true,
+        true,
+    )
+    .map_err(|error| error.to_string())?;
+    let path = directory.join(format!("{report}.json"));
+    let replaced = path.is_file();
+    agent_queue::fsio::atomic_json(&path, row).map_err(|error| error.to_string())?;
+    Ok((path, replaced))
+}
+
+/// One date's rows from the archive, sorted by report name, plus one error
+/// line per unreadable or malformed row file. A missing date directory is
+/// an empty day, not an error.
+#[must_use]
+pub fn read_rows(registry: &Path, date: &str) -> (Vec<Value>, Vec<String>) {
+    let directory = agent_queue::registry::reports_directory(registry).join(date);
+    let mut rows = Vec::new();
+    let mut errors = Vec::new();
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (rows, errors),
+        Err(error) => {
+            errors.push(format!("cannot read {}: {error}", directory.display()));
+            return (rows, errors);
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    paths.sort();
+    for path in paths {
+        match fs::read_to_string(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<Value>(&text).map_err(|error| error.to_string())
+            }) {
+            Ok(row)
+                if row.get("schema").and_then(Value::as_str) == Some(REPORT_SCHEMA)
+                    && row.get("report").and_then(Value::as_str).is_some() =>
+            {
+                rows.push(row);
+            }
+            Ok(_) => errors.push(format!(
+                "{} is not a {REPORT_SCHEMA} row; skipped",
+                path.display()
+            )),
+            Err(error) => errors.push(format!("cannot read {}: {error}", path.display())),
+        }
+    }
+    rows.sort_by(|a, b| {
+        a.get("report")
+            .and_then(Value::as_str)
+            .cmp(&b.get("report").and_then(Value::as_str))
+    });
+    (rows, errors)
+}
+
+/// Every report day present in the archive, oldest first.
+#[must_use]
+pub fn row_dates(registry: &Path) -> Vec<String> {
+    let directory = agent_queue::registry::reports_directory(registry);
+    let mut dates: Vec<String> = fs::read_dir(&directory)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter(|entry| entry.path().is_dir())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .filter(|name| valid_report_date(name))
+                .collect()
+        })
+        .unwrap_or_default();
+    dates.sort();
+    dates
+}
+
+/// Report days older than the retention window, oldest first: the days
+/// `health.json` lists as prunable.
+#[must_use]
+pub fn prunable_dates(registry: &Path, today: &str, retention_days: i64) -> Vec<String> {
+    row_dates(registry)
+        .into_iter()
+        .filter(|date| {
+            date_diff_days(date, today).is_some_and(|age| age > retention_days)
+        })
+        .collect()
+}
+
+/// Remove one report day's directory. Only `report prune --apply` calls
+/// this; the health duty never deletes.
+///
+/// # Errors
+/// `date` is malformed, or the directory cannot be removed.
+pub fn remove_date(registry: &Path, date: &str) -> Result<(), String> {
+    if !valid_report_date(date) {
+        return Err(format!("{date:?} is not a report day (YYYY-MM-DD)"));
+    }
+    let directory = agent_queue::registry::reports_directory(registry).join(date);
+    fs::remove_dir_all(&directory).map_err(|error| {
+        format!("cannot remove {}: {error}", directory.display())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,6 +601,37 @@ mod tests {
         assert_eq!(format_et(due), "2026-12-07 21:00 ET");
         assert_eq!(date_add_days("2026-12-07", -7).unwrap(), "2026-11-30");
         assert_eq!(date_diff_days("2026-11-30", "2026-12-07"), Some(7));
+    }
+
+    #[test]
+    fn rows_write_replace_list_and_prune() {
+        let registry = scratch("rows");
+        let row = serde_json::json!({
+            "schema": REPORT_SCHEMA,
+            "date": "2026-12-07",
+            "report": "lane-a",
+            "manager": "coord",
+            "state": "productive",
+            "deliverables": ["landed abc1234"],
+            "next_step": "gate the follow-up",
+        });
+        let (path, replaced) = write_row(&registry, &row).unwrap();
+        assert!(!replaced);
+        assert!(path.ends_with("reports/2026-12-07/lane-a.json"));
+        let (_, replaced) = write_row(&registry, &row).unwrap();
+        assert!(replaced, "the same day replaces the row");
+        let (rows, errors) = read_rows(&registry, "2026-12-07");
+        assert_eq!(rows.len(), 1);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(row_dates(&registry), ["2026-12-07"]);
+        assert!(prunable_dates(&registry, "2028-02-01", 400).contains(&"2026-12-07".to_owned()));
+        assert!(prunable_dates(&registry, "2026-12-08", 400).is_empty());
+        remove_date(&registry, "2026-12-07").unwrap();
+        assert!(row_dates(&registry).is_empty());
+        assert!(validate_report_state("blocked", None).is_err());
+        assert!(validate_report_state("blocked", Some("gate")).is_ok());
+        assert!(validate_report_state("idle", Some("gate")).is_err());
+        fs::remove_dir_all(registry).unwrap();
     }
 
     #[test]

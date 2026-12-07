@@ -451,6 +451,8 @@ def parser() -> argparse.ArgumentParser:
          "edition refuses).", "agentctl tree"),
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
+        ("report", "Write, list, or prune team-mode daily report rows (Rust edition only; this edition refuses).",
+         "agentctl report write lane-a --state productive --next 'gate the follow-up'"),
     ):
         command(rust_only, purpose, example)
     for name, purpose in (
@@ -557,7 +559,7 @@ def _goal_command(args: argparse.Namespace) -> list[str] | None:
 
 #: Commands only the Rust edition implements; this edition refuses them with exit status 2.
 _RUST_ONLY = ("restore", "restore-teams", "install-units", "watch", "watch-agents", "tabs", "hold", "coordinator", "manage", "set",
-              "purpose", "tree", "progress", "services", "set-model", "team")
+              "purpose", "tree", "progress", "report", "services", "set-model", "team")
 
 #: Commands that change agents' state, so idle layout-1 agents move to layout 2 first (not before a
 #: dry run). Everything else, reads and the chat services included, leaves the layout alone.

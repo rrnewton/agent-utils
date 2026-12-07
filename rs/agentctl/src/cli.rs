@@ -137,6 +137,11 @@ enum Commands {
         after_help = "Examples:\n  agentctl tree\n  agentctl tree --json\n\nAn agent hangs under the registered agent its managed_by names; one with no manager, a stopped\nmanager, or a manager in another registry hangs under the designated coordinator. created_by is shown\nwhere it differs from managed_by. --json adds tokens, edges and each agent's pinned harness process."
     )]
     Tree(Tree),
+    /// Team-mode daily report rows (#2923): write one row per direct report per Eastern report day, list a day's rows with its missing rows, or prune old report days. Rows are hand-filled by the manager (deliverables it verified, never wired to pushes) and stored at REGISTRY/reports/<date>/<report>.json; with team mode off (no REGISTRY/team-mode.json) report commands still work as plain record-keeping and no health duty or warning fires. Not the `team` recovery family
+    #[command(
+        after_help = "Examples:\\n  agentctl report write lane-a --state productive --deliverable 'landed abc1234' --next 'gate the follow-up'\\n  agentctl report write lane-b --state blocked --blocked-on gate-queue --next 'waive or fix at 09:00 ET'\\n  agentctl report list --manager coord\\n  agentctl report prune --before 2026-01-01 --apply\\n\\nStates are productive, blocked (requires --blocked-on naming the holder), idle and dead. The manager is --manager, else the proved caller when it manages the report, else the report's recorded manager, else the designated coordinator; a cover-write records written_by. list names live direct reports with no row once the day's due time (default 21:00 ET) plus grace has passed. prune is a dry run unless --apply."
+    )]
+    Report(ReportArgs),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
     #[command(after_help = "Example: agentctl move reviewer")]
     Move(Named),
@@ -576,6 +581,72 @@ struct Tree {
     /// Print the tree as JSON instead of indented text
     #[arg(long)]
     json: bool,
+}
+
+#[derive(Args)]
+struct ReportArgs {
+    #[command(subcommand)]
+    action: ReportAction,
+}
+
+#[derive(clap::Subcommand)]
+enum ReportAction {
+    /// Write (or replace) one daily report row for NAME for one Eastern report day
+    Write(ReportWrite),
+    /// List one report day's rows, grouped by manager, with its missing rows
+    List(ReportList),
+    /// List report days past retention (or before --before); remove them only with --apply
+    Prune(ReportPrune),
+}
+
+#[derive(Args)]
+struct ReportWrite {
+    #[command(flatten)]
+    agent: Named,
+    /// The report's state: productive, blocked, idle or dead
+    #[arg(long, value_name = "STATE")]
+    state: String,
+    /// Whom a blocked report is blocked on (the holder who must act next); required for --state blocked, refused for every other state
+    #[arg(long, value_name = "NAME")]
+    blocked_on: Option<String>,
+    /// One deliverable the manager verified (a landed commit, a pull request, a closed issue, a delivered report); repeat for several. Hand-filled on purpose: never collected from pushes or transcripts
+    #[arg(long, value_name = "TEXT")]
+    deliverable: Vec<String>,
+    /// The report's next step, in one line
+    #[arg(long, value_name = "TEXT")]
+    next: String,
+    /// The goal this row reports against (default: the goal recorded for the agent)
+    #[arg(long, value_name = "TEXT")]
+    goal: Option<String>,
+    /// One issue this row reports against, as the team's tracker names it; repeat for several
+    #[arg(long, value_name = "ISSUE")]
+    issue: Vec<String>,
+    /// The manager accountable for this row (default: the proved caller when it manages the report, else its recorded manager, else the designated coordinator)
+    #[arg(long, value_name = "NAME")]
+    manager: Option<String>,
+    /// The Eastern report day to write, YYYY-MM-DD (default: today, Eastern)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    date: Option<String>,
+}
+
+#[derive(Args)]
+struct ReportList {
+    /// The Eastern report day to list, YYYY-MM-DD (default: today, Eastern)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    date: Option<String>,
+    /// Only rows and missing reports under this manager
+    #[arg(long, value_name = "NAME")]
+    manager: Option<String>,
+}
+
+#[derive(Args)]
+struct ReportPrune {
+    /// Prune report days before this Eastern date, YYYY-MM-DD (default: every day past team-mode.json's retention_days, default 400)
+    #[arg(long, value_name = "YYYY-MM-DD")]
+    before: Option<String>,
+    /// Actually remove the listed report days (without it, prune only lists them)
+    #[arg(long)]
+    apply: bool,
 }
 
 #[derive(Args)]
@@ -4555,6 +4626,10 @@ fn writes_registry(command: &Commands) -> bool {
             value.command,
             TeamCommand::Verify(_) | TeamCommand::Manifest(_)
         ),
+        Commands::Report(value) => !matches!(
+            value.action,
+            ReportAction::List(_) | ReportAction::Prune(ReportPrune { apply: false, .. })
+        ),
         Commands::Start(_)
         | Commands::Console(_)
         | Commands::Adopt(_)
@@ -6615,6 +6690,21 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             }
             return Ok(0);
         }
+        Commands::Report(value) => match value.action {
+            ReportAction::Write(write) => manager.report_write(
+                &write.agent.name,
+                &write.state,
+                write.blocked_on,
+                write.deliverable,
+                &write.next,
+                write.goal,
+                write.issue,
+                write.manager,
+                write.date,
+            )?,
+            ReportAction::List(list) => manager.report_list(list.date, list.manager)?,
+            ReportAction::Prune(prune) => manager.report_prune(prune.before, prune.apply)?,
+        },
         Commands::Move(value) => manager.move_to_project_workspace(&value.name)?,
         Commands::Rename(value) => manager.rename_keep_alias(
             &value.agent.name,

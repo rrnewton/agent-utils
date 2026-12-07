@@ -2790,6 +2790,196 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         self.load(agent_name).ok()?.purpose()
     }
 
+    /// Write one daily report row for `report` (#2923), replacing that
+    /// report's row for the date. The manager is `--manager` when named,
+    /// else the proved caller when it manages the report, else the
+    /// report's recorded manager, else the designated coordinator. A
+    /// cover-write (the writer is not the manager) is recorded as such in
+    /// `written_by`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn report_write(
+        &self,
+        report: &str,
+        state: &str,
+        blocked_on: Option<String>,
+        deliverables: Vec<String>,
+        next_step: &str,
+        goal: Option<String>,
+        issues: Vec<String>,
+        manager: Option<String>,
+        date: Option<String>,
+    ) -> Result<Value> {
+        crate::team_mode::validate_report_state(state, blocked_on.as_deref())
+            .map_err(fail)?;
+        if next_step.trim().is_empty() {
+            return Err(fail("a report row needs a next step (--next TEXT)"));
+        }
+        let record = self.load(report)?;
+        let (nodes, designated, registry) = self.control_view()?;
+        let caller = self.proved_caller().ok();
+        let manager = match manager {
+            Some(named) => {
+                self.load(&named)?;
+                named
+            }
+            None => {
+                let recorded = manager_chain(&nodes, &registry, &record.name)
+                    .first()
+                    .cloned();
+                match (caller.clone(), recorded, designated) {
+                    (Some(writer), Some(recorded), _) if writer == recorded => recorded,
+                    (_, Some(recorded), _) => recorded,
+                    (Some(writer), None, _) if writer != record.name => writer,
+                    (_, None, Some(coordinator)) if coordinator != record.name => coordinator,
+                    _ => {
+                        return Err(fail(format!(
+                            "cannot tell who manages {report:?}: no recorded manager and \
+                             no designated coordinator; name one with --manager NAME"
+                        )));
+                    }
+                }
+            }
+        };
+        let now = now_seconds();
+        let date = match date {
+            Some(date) if crate::team_mode::valid_report_date(&date) => date,
+            Some(date) => {
+                return Err(fail(format!(
+                    "{date:?} is not a report day (YYYY-MM-DD, Eastern)"
+                )));
+            }
+            None => crate::team_mode::et_date(now),
+        };
+        let row = json!({
+            "schema": crate::team_mode::REPORT_SCHEMA,
+            "date": date,
+            "report": record.name,
+            "manager": manager,
+            "goal": goal.or_else(|| record.goal.clone()).unwrap_or_default(),
+            "issues": issues,
+            "state": state,
+            "blocked_on": blocked_on,
+            "deliverables": deliverables,
+            "next_step": next_step,
+            "written_at": crate::agent::format_unix(now),
+            "written_by": caller.unwrap_or_else(|| "operator".to_owned()),
+        });
+        let (path, replaced) =
+            crate::team_mode::write_row(&self.registry, &row).map_err(fail)?;
+        Ok(json!({
+            "report": record.name,
+            "date": date,
+            "manager": manager,
+            "state": state,
+            "path": path.to_string_lossy(),
+            "replaced": replaced,
+        }))
+    }
+
+    /// One report day's rows, plus the live direct reports with no row once
+    /// that day's due time (plus grace) has passed. Missing rows are judged
+    /// by the current tree, so a report rehomed after its row was written
+    /// is not reported missing.
+    pub fn report_list(&self, date: Option<String>, manager: Option<String>) -> Result<Value> {
+        let now = now_seconds();
+        let date = match date {
+            Some(date) if crate::team_mode::valid_report_date(&date) => date,
+            Some(date) => {
+                return Err(fail(format!(
+                    "{date:?} is not a report day (YYYY-MM-DD, Eastern)"
+                )));
+            }
+            None => crate::team_mode::et_date(now),
+        };
+        let (mut rows, errors) = crate::team_mode::read_rows(&self.registry, &date);
+        if let Some(manager) = &manager {
+            rows.retain(|row| row.get("manager").and_then(Value::as_str) == Some(manager.as_str()));
+        }
+        let team = crate::team_mode::load(&self.registry);
+        let due = crate::team_mode::et_due_unix(&date, team.config.report_due_et)
+            .map(|due| due + team.config.missing_row_grace_hours * 3600.0);
+        let due_passed = due.is_some_and(|due| now > due);
+        let mut missing: Vec<Value> = Vec::new();
+        if team.enabled() && due_passed {
+            let (nodes, _, registry) = self.control_view()?;
+            let have: BTreeSet<String> = crate::team_mode::read_rows(&self.registry, &date)
+                .0
+                .iter()
+                .filter_map(|row| row.get("report").and_then(Value::as_str))
+                .map(str::to_owned)
+                .collect();
+            for node in &nodes {
+                if !node.reachable {
+                    continue;
+                }
+                let Some(parent) = tree_parent(&nodes, &registry, &node.name, Some(&node.name))
+                else {
+                    continue;
+                };
+                if manager.as_deref().is_some_and(|named| named != parent) {
+                    continue;
+                }
+                if !have.contains(&node.name) {
+                    missing.push(json!({"report": node.name, "manager": parent}));
+                }
+            }
+        }
+        Ok(json!({
+            "date": date,
+            "team_mode_enabled": team.enabled(),
+            "due_passed": due_passed,
+            "rows": rows,
+            "missing": missing,
+            "errors": errors,
+        }))
+    }
+
+    /// List (or, with `apply`, remove) report days before `before`
+    /// (default: every day past the retention window). Dry-run unless
+    /// `apply` is set; only this command deletes report days.
+    pub fn report_prune(&self, before: Option<String>, apply: bool) -> Result<Value> {
+        let team = crate::team_mode::load(&self.registry);
+        let today = crate::team_mode::et_date(now_seconds());
+        let mut dates: Vec<String> = match before {
+            Some(before) => {
+                if !crate::team_mode::valid_report_date(&before) {
+                    return Err(fail(format!(
+                        "{before:?} is not a report day (YYYY-MM-DD, Eastern)"
+                    )));
+                }
+                if before.as_str() > today.as_str() {
+                    return Err(fail(format!(
+                        "--before {before} is after today ({today} ET); refusing to prune \
+                         current or future report days"
+                    )));
+                }
+                crate::team_mode::row_dates(&self.registry)
+                    .into_iter()
+                    .filter(|date| date.as_str() < before.as_str())
+                    .collect()
+            }
+            None => crate::team_mode::prunable_dates(
+                &self.registry,
+                &today,
+                team.config.retention_days,
+            ),
+        };
+        dates.sort();
+        let mut removed: Vec<String> = Vec::new();
+        if apply {
+            for date in &dates {
+                crate::team_mode::remove_date(&self.registry, date).map_err(fail)?;
+                removed.push(date.clone());
+            }
+        }
+        Ok(json!({
+            "prunable": dates,
+            "removed": removed,
+            "applied": apply,
+            "retention_days": team.config.retention_days,
+        }))
+    }
+
     /// Record `agent_name`'s team-mode roles (#2923), or clear them with an
     /// empty list. Display-only: no command enforces a role, and setting one
     /// never prompts the agent.
