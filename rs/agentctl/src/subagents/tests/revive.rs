@@ -3271,10 +3271,13 @@ fn revive_checks_recorded_slot_path_and_isolation_in_read_only_preflight() {
         old.slot = Some("slot_name".to_owned());
         old.slot_project = Some(fixture.root.display().to_string());
         old.slot_isolation = Some("userns".to_owned());
+    old.unboxed_reason = None;
         let spec = old.launch_spec.as_mut().unwrap();
         spec["slot"] = json!(old.slot);
         spec["slot_project"] = json!(old.slot_project);
         spec["slot_isolation"] = json!(old.slot_isolation);
+    // #2889: a slotted record carries no unboxed reason, in record or spec.
+    spec.as_object_mut().unwrap().remove("unboxed_reason");
         fixture.manager().save(&old).unwrap();
         let bin = fixture.root.join("wrkslots-test");
         let output_path = if field == "path" {
@@ -3326,11 +3329,14 @@ fn revive_heals_a_slot_project_recorded_as_the_slot_itself() {
     old.slot = Some("existing_slot".to_owned());
     old.slot_project = Some(slot_dir.display().to_string());
     old.slot_isolation = Some("userns".to_owned());
+    old.unboxed_reason = None;
     let spec = old.launch_spec.as_mut().unwrap();
     spec["cwd"] = json!(old.cwd);
     spec["slot"] = json!(old.slot);
     spec["slot_project"] = json!(old.slot_project);
     spec["slot_isolation"] = json!(old.slot_isolation);
+    // #2889: a slotted record carries no unboxed reason, in record or spec.
+    spec.as_object_mut().unwrap().remove("unboxed_reason");
     fixture.manager().save(&old).unwrap();
     // The recorded pane is gone (a reboot took it), so the recovery proof
     // is the missing-pane one and never compares the fake pane's cwd.
@@ -3374,10 +3380,13 @@ fn revive_reuses_the_recorded_slot_without_allocation_or_rebinding() {
     old.slot = Some("existing_slot".to_owned());
     old.slot_project = Some(fixture.root.display().to_string());
     old.slot_isolation = Some("userns".to_owned());
+    old.unboxed_reason = None;
     let spec = old.launch_spec.as_mut().unwrap();
     spec["slot"] = json!(old.slot);
     spec["slot_project"] = json!(old.slot_project);
     spec["slot_isolation"] = json!(old.slot_isolation);
+    // #2889: a slotted record carries no unboxed reason, in record or spec.
+    spec.as_object_mut().unwrap().remove("unboxed_reason");
     fixture.manager().save(&old).unwrap();
     let output = json!({"command":"exec preserved-owner-policy", "slot_path":fixture.root, "isolation":"userns"}).to_string();
     let bin = fixture.root.join("wrkslots-test");
@@ -3422,10 +3431,13 @@ fn record_existing_slot(fixture: &Fixture, old: &mut AgentRecord) {
     old.slot = Some("existing_slot".to_owned());
     old.slot_project = Some(fixture.root.display().to_string());
     old.slot_isolation = Some("userns".to_owned());
+    old.unboxed_reason = None;
     let spec = old.launch_spec.as_mut().unwrap();
     spec["slot"] = json!(old.slot);
     spec["slot_project"] = json!(old.slot_project);
     spec["slot_isolation"] = json!(old.slot_isolation);
+    // #2889: a slotted record carries no unboxed reason, in record or spec.
+    spec.as_object_mut().unwrap().remove("unboxed_reason");
     fixture.manager().save(old).unwrap();
 }
 

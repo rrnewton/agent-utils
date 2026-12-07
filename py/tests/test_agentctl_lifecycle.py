@@ -2501,9 +2501,10 @@ def test_revive_rechecks_slot_mapping_and_reuses_recorded_boxing(
     from agentctl import revive as recovery
     manager, fake, old = prepare_revive(tmp_path, monkeypatch)
     old.slot, old.slot_project, old.slot_isolation = "worker-slot", str(tmp_path), "userns"
+    old.unboxed_reason = None
     spec = old.launch_spec
     assert spec is not None
-    old.set_launch_spec({**spec, "slot": old.slot, "slot_project": old.slot_project, "slot_isolation": old.slot_isolation})
+    old.set_launch_spec({**{k: v for k, v in spec.items() if k != "unboxed_reason"}, "slot": old.slot, "slot_project": old.slot_project, "slot_isolation": old.slot_isolation})
     manager._save(old)
     calls: list[tuple[str, str]] = []
     monkeypatch.setattr(recovery, "_slot_shell_command",
@@ -2537,9 +2538,10 @@ def _prepare_slotted_revive(
     from agentctl import revive as recovery
     manager, fake, old = prepare_revive(tmp_path, monkeypatch)
     old.slot, old.slot_project, old.slot_isolation = "worker-slot", str(tmp_path), "userns"
+    old.unboxed_reason = None
     spec = old.launch_spec
     assert spec is not None
-    old.set_launch_spec({**spec, "slot": old.slot, "slot_project": old.slot_project,
+    old.set_launch_spec({**{k: v for k, v in spec.items() if k != "unboxed_reason"}, "slot": old.slot, "slot_project": old.slot_project,
                          "slot_isolation": old.slot_isolation})
     manager._save(old)
     monkeypatch.setattr(recovery, "_slot_shell_command",
@@ -2587,9 +2589,10 @@ def test_live_slotted_revive_plan_reports_ownership_without_transferring(
     # rebind remedy, and never calls transfer-owner over a live harness.
     manager, fake, old = prepare_revive(tmp_path, monkeypatch)
     old.slot, old.slot_project, old.slot_isolation = "worker-slot", str(tmp_path), "userns"
+    old.unboxed_reason = None
     spec = old.launch_spec
     assert spec is not None
-    old.set_launch_spec({**spec, "slot": old.slot, "slot_project": old.slot_project,
+    old.set_launch_spec({**{k: v for k, v in spec.items() if k != "unboxed_reason"}, "slot": old.slot, "slot_project": old.slot_project,
                          "slot_isolation": old.slot_isolation})
     manager._save(old)
     monkeypatch.setattr(fake, "process_liveness", lambda _identity: "alive", raising=False)
@@ -2651,9 +2654,10 @@ def test_revive_heals_a_slot_project_recorded_as_the_slot_itself(
     slot_dir = slot_dir.resolve()
     old.cwd = str(slot_dir)
     old.slot, old.slot_project, old.slot_isolation = "worker-slot", str(slot_dir), "userns"
+    old.unboxed_reason = None
     spec = old.launch_spec
     assert spec is not None
-    old.set_launch_spec({**spec, "cwd": old.cwd, "slot": old.slot,
+    old.set_launch_spec({**{k: v for k, v in spec.items() if k != "unboxed_reason"}, "cwd": old.cwd, "slot": old.slot,
                          "slot_project": old.slot_project, "slot_isolation": old.slot_isolation})
     manager._save(old)
     seen: list[bool] = []
