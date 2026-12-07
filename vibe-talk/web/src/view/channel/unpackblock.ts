@@ -22,8 +22,8 @@ export interface UnpackBlockDependencies {
   answeredBy(rows: unknown, viewing: unknown): unknown;
   readRunPlan(rows: unknown, key: string, joins: unknown, idsFor?: unknown, forcedIds?: Set<string>): Map<Element, { role: string; count: number; unread?: number }>;
   placeInReadRun(row: Element, role: string, count: number, pinned?: number, unread?: number, peelMin?: number): void;
-  /** Unpacked's scope and K (`#2691`): "all", or "lastk" with the reader's K. */
-  unpackScope(): { scope: string; lastK: number };
+  /** Thread `id`'s block scope and K (`#2691`): "all", "lastk" (the newest K), or "unreads". */
+  unpackScope(id: string): { scope: string; lastK: number };
   foldedOneIds(key: string): Set<string>;
   unpackFilter: UnpackFilter;
   unpackHeldMessages(canon: unknown, choice: UnpackChoice, current: boolean): Message[];
@@ -120,9 +120,10 @@ function placeUnpackRuns(choice: UnpackChoice, rows: HTMLElement[]): void {
   const forced = foldedOneIds(key);
   // `#2691`: under Last K the block's older messages fold behind the one fold line at its
   // head: every held message past the newest K, the root under its card never among them.
-  // They fold as a forced run, so the shared line and its First 5 / Last 5 peels (kept in
-  // the same run store) reveal them five at a time without opening the whole thread.
-  const { scope, lastK } = deps.unpackScope();
+  // At the thread's unreads, every read message folds and every unread stands open. They
+  // fold as a forced run, so the shared line and its First 5 / Last 5 peels (kept in the
+  // same run store) reveal them five at a time without opening the whole thread.
+  const { scope, lastK } = deps.unpackScope(choice.id);
   const tail = new Set<string>();
   if (scope === "lastk") {
     let kept = 0;
@@ -131,6 +132,11 @@ function placeUnpackRuns(choice: UnpackChoice, rows: HTMLElement[]): void {
       const ids = idsOf(row);
       if (kept >= lastK) for (const id of ids) tail.add(id);
       else kept += ids.length;
+    }
+  } else if (scope === "unreads") {
+    for (const row of rows) {
+      if (row.hasAttribute("data-root-child")) continue;
+      if (rowIsRead(row)) for (const id of idsOf(row)) tail.add(id);
     }
   }
   const folded = new Set<string>([...forced, ...tail]);
@@ -170,7 +176,7 @@ function redrawUnpackBlock(choice: UnpackChoice, drawn: HTMLElement[], tally: Re
 /** What one block would draw, as a signature, so a pass that changes nothing rebuilds nothing. */
 
 function unpackSignature(choice: UnpackChoice & { count?: number; root?: Message | null }, held: readonly Message[]): string {
-  const scopeNow = deps.unpackScope();
+  const scopeNow = deps.unpackScope(choice.id);
   const opened = readRuns.opened(viewKey("thread", choice.id));
   const cover = channelStore.current().views.get(viewKey("thread", choice.id));
   const view = cardView(choice);

@@ -33,7 +33,7 @@ export interface PackControlsDependencies {
   cardView(choice: CardChoice): { mode: string; cut: { head: number } | null; body(): Node | null };
   cardsCycle(): boolean;
   keepingCardPlace(change: () => void, still?: boolean): void;
-  cardOpener(kind: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null): HTMLElement;
+  cardOpener(kind: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null, onUnread?: () => void): HTMLElement;
   bindingMarker(prefix: string, binding: CardBinding): HTMLSpanElement;
   paintBindingMarker(marker: HTMLSpanElement, binding: CardBinding): void;
   searchable(row: Element, text: string, name: string, root: unknown): void;
@@ -71,6 +71,10 @@ export interface PackControls {
   setUnpackScope(scope: string): void;
   setUnpackLastK(k: number): void;
   setCardState(id: string, state: string): void;
+  /** Thread `id` unpacked at its unread messages, from its card's "N unread" (`#2691`). */
+  unpackUnreads(id: string): void;
+  /** How thread `id`'s block folds: its own choice's scope, or the global one (`#2691`). */
+  blockScope(id: string): { scope: string; lastK: number };
   cycleCardState(choice: CardChoice, row: Element | null): void;
   packThread(id: string): void;
   packFromKeyboard(target?: unknown): boolean;
@@ -342,17 +346,41 @@ function cardRow(id: string): HTMLElement | null {
 
 /**
  * A press on the Threads view's card `row` of thread `choice`, or Enter or o on it: its next state, round
- * collapsed, whole and unpacked; a summarized card, the same whole and collapsed, round two.
+ * collapsed, whole and unpacked at the last K (`#2691`: a card press unpacks incrementally, the
+ * latest few, whatever the global scope says); a summarized card, the same whole and collapsed,
+ * round two. A thread standing unpacked any other way (everything open, or its unreads) packs.
  */
 
 function cycleCardState(choice: CardChoice, row: Element | null): void {
   // `#528`: and a card waiting for its summary, which says no more whole; a clamped card still opens to K lines.
-  const order = ["summary", "pending"].includes(cardView(choice).mode) ? ["collapsed", "unpacked"] : CARD_STATES;
+  const order = ["summary", "pending"].includes(cardView(choice).mode) ? ["collapsed", "lastk"] : ["collapsed", "expanded", "lastk"];
   const now = String((row as Element).getAttribute("data-card-state") || "collapsed");
   const at = order.indexOf(now);
-  const next = at < 0 ? "unpacked" : (order[(at + 1) % order.length] as string);
+  const next = at < 0 ? "collapsed" : (order[(at + 1) % order.length] as string);
   setCardState(choice.id, next);
-  setStatus(next === "unpacked" ? "Thread unpacked under its card." : next === "expanded" ? "Card shown whole." : "Thread packed.");
+  setStatus(next === "lastk" ? `Thread unpacked under its card, last ${cardPacking.lastK()} showing.` : next === "expanded" ? "Card shown whole." : "Thread packed.");
+}
+
+/**
+ * Thread `id` unpacked at its unread messages (`#2691`): the card's "N unread" press. The
+ * thread's own choice, like a card press's, with its card held where it is (rule 370).
+ */
+function unpackUnreads(id: string): void {
+  setCardState(id, "unreads");
+  setStatus("Thread unpacked at its unread messages.");
+}
+
+/**
+ * How thread `id`'s unpacked block folds (`#2691`): a thread unpacked by its own card shows
+ * the last K; one unpacked at its unreads shows every unread; one the global toggle unpacked
+ * follows the global scope and K.
+ */
+function blockScope(id: string): { scope: string; lastK: number } {
+  const own = cardPacking.choiceOf(String(selectedChannelId()), id);
+  if (own === "lastk") return { scope: "lastk", lastK: cardPacking.lastK() };
+  if (own === "unreads") return { scope: "unreads", lastK: cardPacking.lastK() };
+  if (own === "unpacked") return { scope: "all", lastK: cardPacking.lastK() };
+  return { scope: cardPacking.scope(), lastK: cardPacking.lastK() };
 }
 
 /**
@@ -453,7 +481,9 @@ function sideCard({ choice, view = cardView(choice), text, summarized, root, age
   if (unread) row.setAttribute("data-unread", "");
   // `#432 read-mode-unify`. Read: every message of its thread, root and replies, as the read modes see it.
   if (read) row.setAttribute("data-thread-read", "");
-  const open = cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(now().id, now().summary, row))(), choice.binding || null);
+  const open = cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(now().id, now().summary, row))(), choice.binding || null,
+    // `#2691`: where the cards unpack, "N unread" stands every unread open under the card.
+    cardsCycle() ? () => unpackUnreads(now().id) : undefined);
   row.append(button, facts, open);
   // A press on the card's facts, or on its edge round the buttons, is a press on the card. Its two
   // buttons answer their own.
@@ -510,7 +540,8 @@ function countSideCard(row: HTMLElement, { choice, age, replies, unread, read, s
   if (row.hasAttribute("data-unread") !== Boolean(unread)) row.toggleAttribute("data-unread", Boolean(unread));
   if (row.hasAttribute("data-thread-read") !== Boolean(read)) row.toggleAttribute("data-thread-read", Boolean(read));
   const was = childByClass(row, "side-card-open");
-  if (was) was.replaceWith(cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(choice.id, choice.summary, row))(), choice.binding || null));
+  if (was) was.replaceWith(cardOpener("side-card", replies, unread, () => guardQuietly(() => enterCard(choice.id, choice.summary, row))(), choice.binding || null,
+    cardsCycle() ? () => unpackUnreads(choice.id) : undefined));
   (row as HTMLLIElement & { cardMessages?: number }).cardMessages = size ? size.messages : 1;
   (row as HTMLLIElement & { cardMessagesExact?: boolean }).cardMessagesExact = size ? size.exact : false;
 }
@@ -552,7 +583,7 @@ function countSideCard(row: HTMLElement, { choice, age, replies, unread, read, s
  */
 
   return {
-    renderUnpackToggle, setUnpackMode, renderUnpackScope, setUnpackScope, setUnpackLastK, setCardState, cycleCardState, packThread,
+    renderUnpackToggle, setUnpackMode, renderUnpackScope, setUnpackScope, setUnpackLastK, setCardState, unpackUnreads, blockScope, cycleCardState, packThread,
     packFromKeyboard, unpackFromKeyboard, cardRow, sideCard, countSideCard, cardState, packButton,
     dispose() { disposed = true; },
   };

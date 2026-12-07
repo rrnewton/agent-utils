@@ -294,7 +294,7 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
     const parts = { card: JSON.stringify([choice.id, view.mode, text, summarized, root, state, deps.threadName(choice, Infinity),
       view.cut ? [view.cut.head, view.cut.whole] : null, choice.root ? renderedHtmlOf(choice.root) || rawTextOf(choice.root) : ""]),
       counts: JSON.stringify([age, replies, unread, read, size.messages, size.exact, bindingKey(choice.binding || null)]), block: "", read: "", fold: "" };
-    if (state !== "unpacked") return parts;
+    if (!["unpacked", "lastk", "unreads"].includes(state)) return parts;
     const held = deps.unpackHeldMessages(deps.channelCanon(), choice, deps.channelCanon().channel === String(deps.selectedChannelId()));
     return { ...parts, block: deps.unpackSignature(choice, held), read: deps.unpackReadSignature(held, deps.channelCanon().dismissed, deps.unpackFilter()),
       fold: [...deps.foldedOneIds(deps.viewKey("thread", choice.id))].sort().join(",") };
@@ -377,7 +377,7 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
     })).map((card) => ({ ...card, read: threadIsRead(card.choice, card.unread) }))
       // `#440 thread-card-pack-toggle`. Each thread's card, collapsed, whole or unpacked (`cardState`).
       .map((card) => ({ ...card, state: deps.cardState(card.choice, card.read) }));
-    const unpacked = cards.some((card) => card.state === "unpacked");
+    const unpacked = cards.some((card) => ["unpacked", "lastk", "unreads"].includes(card.state));
     // `#419 threads-view-main-messages`. And the main channel's messages that are not threads, among them.
     const main = deps.mainRowsOnScreen() ? deps.mainRowMessages(new Set(cards.map(({ choice }) => choice.id))) : [];
     // `#532 shift-o-latency`. What the whole list is drawn under, then each thread's card and block, then
@@ -411,13 +411,13 @@ export function createSideCards(deps: SideCardsDependencies): SideCards {
         // the keys and the mouse move them in (`sidePane`), its read state brought into line with the
         // store's for every message drawn, as each thread's own would be: a key acting on a row asks it.
         const blocks = unpacked ? deps.inColumn(deps.sideColumn(), () => {
-          const shown = cards.filter((card) => card.state === "unpacked")
+          const shown = cards.filter((card) => ["unpacked", "lastk", "unreads"].includes(card.state))
             .flatMap((card) => deps.unpackHeldMessages(deps.channelCanon(), card.choice, deps.channelCanon().channel === String(deps.selectedChannelId())).map((message) => String(message.id)));
           deps.setDoneArchived(deps.caughtUpDone(deps.doneArchived(), shown));
           return cards.map((card, at) => {
             const was = kept[at];
             const now = parts[at] as CardParts;
-            if (card.state !== "unpacked") return [];
+            if (!["unpacked", "lastk", "unreads"].includes(card.state)) return [];
             if (!was || was.parts.block === "" || was.parts.block !== now.block) return deps.unpackBlock(card.choice, tally);
             // The same block, but for its messages' read state or what was folded away one by one: its rows
             // dressed again and their runs placed again where they are, in the frame of the act.

@@ -2827,10 +2827,10 @@ const SUM = "spaces/A/threads/sum";
 /** Card `id`'s state as drawn, and how many rows stand unpacked under it. */
 const cardSays = (page, id) => [cardRow(page, id).getAttribute("data-card-state"), unpackRows(page, id).length > 0];
 
-test("`#440 thread-card-pack-toggle`: a click or Enter on a card goes collapsed, whole, unpacked and back; a summarized card, the same whole and collapsed, goes two ways; nothing is highlighted or dimmed", async () => {
+test("`#440 thread-card-pack-toggle`: a click or Enter on a card goes collapsed, whole, unpacked at the last K and back (`#2691`: a card press unpacks incrementally); a summarized card, the same whole and collapsed, goes two ways; nothing is highlighted or dimmed", async () => {
   const { page } = await unpackPage();
   assert.deepStrictEqual(cardSays(page, RAW), ["collapsed", false], "the premise is Pack all");
-  for (const want of [["expanded", false], ["unpacked", true], ["collapsed", false]]) {
+  for (const want of [["expanded", false], ["lastk", true], ["collapsed", false]]) {
     await cardOf(page, RAW).click();
     await page.settle();
     assert.deepStrictEqual(cardSays(page, RAW), want, `a click did not take the raw card to ${want[0]}`);
@@ -2841,14 +2841,14 @@ test("`#440 thread-card-pack-toggle`: a click or Enter on a card goes collapsed,
   await press(page, cardRow(page, RAW), "Enter");
   assert.deepStrictEqual(cardSays(page, RAW), ["expanded", false], "Enter did not go on to the card whole");
   assert.equal(focused(page), cardRow(page, RAW), `after Enter the keys are on ${focusName(page)}, not the card drawn anew`);
-  // The summarized card: packed, unpacked, packed.
-  for (const want of [["unpacked", true], ["collapsed", false]]) {
+  // The summarized card: packed, unpacked at the last K, packed.
+  for (const want of [["lastk", true], ["collapsed", false]]) {
     await cardOf(page, SUM).click();
     await page.settle();
     assert.deepStrictEqual(cardSays(page, SUM), want, `a click did not take the summarized card to ${want[0]}`);
   }
   // A card shown whole is drawn whole: the stylesheet lifts the three-line clamp for both open states.
-  for (const state of ["expanded", "unpacked"]) {
+  for (const state of ["expanded", "unpacked", "lastk", "unreads"]) {
     assert.match(cssBlock(`.side-card-row[data-card-state="${state}"] > .side-card > .side-card-text`), /-webkit-line-clamp:\s*none/,
       `a card ${state} is still held to three lines`);
   }
@@ -2944,6 +2944,62 @@ test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: Last K stands the newest
   await page.settle();
   assert.equal(rows().length, 0, "Packed left the thread's messages under its card");
   assert.equal(page.el("side-unpack-scope").hidden, true, "the scope controls are offered while Packed");
+});
+
+test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: a card press unpacks only the last K even while the global scope is All, and the card's N unread stands every unread open; neither press moves the card", async () => {
+  // One thread of a root and twelve replies: 900 read, 901-908 unread, 909-911 read, 912 unread.
+  const thread = { id: "spaces/A/threads/long", root_message_id: "900", is_root: true, reply_count: 12, reply_count_exact: true };
+  const messages = [message({ id: "900", content: "long root", thread }),
+    ...Array.from({ length: 12 }, (_, at) => message({ id: String(901 + at), content: `reply ${901 + at}`, thread: { ...thread, is_root: false } }))];
+  const page = newPage(new Map([[UNPACK_STORAGE, "unpacked"]]));
+  page.threadingSupported = true;
+  page.threads = [{ id: thread.id, root: messages[0], title: "Thread", reply_count: 12, reply_count_exact: true, updated_at: messages[12].timestamp }];
+  page.messages = messages;
+  forwardTimeline(page);
+  for (const id of ["900", "909", "910", "911"]) page.dealtWith.add(id);
+  await signIn(page);
+  await showDiscord(page, messages);
+  await pickThread(page, "threads");
+  await page.settle();
+  const rows = () => unpackRows(page, thread.id);
+  const lineOf = (row) => row.descendants().find((node) => node.className === "read-run");
+  const shownIds = () => rows().filter((row) => row.getAttribute("data-read-run") !== "member" && !row.hidden)
+    .map((row) => row.getAttribute("data-id"));
+  const cardTop = () => cardRow(page, thread.id).getBoundingClientRect().top;
+  // Packed by the toggle, then unpacked by its own card (whole, then last K): only the
+  // newest three replies stand open even though the global scope is All, the card unmoved.
+  await page.el("side-unpack").click();
+  await page.settle();
+  assert.equal(rows().length, 0, "the premise: the thread is packed");
+  const topBefore = cardTop();
+  await cardOf(page, thread.id).click();
+  await page.settle();
+  await cardOf(page, thread.id).click();
+  await page.settle();
+  assert.deepStrictEqual(cardSays(page, thread.id), ["lastk", true], "a card press did not unpack at the last K");
+  assert.deepStrictEqual(shownIds(), ["901", "910", "911", "912"], "a card press unpacked more than the last 3");
+  assert.match(lineOf(rows().find((row) => row.getAttribute("data-read-run") === "head")).textContent,
+    /9 folded messages, 8 unread/, "the fold line does not count the folded replies and their unread");
+  assert.equal(cardTop(), topBefore, "unpacking by the card moved the card");
+  // Packed again, then the card's "9 unread": every unread stands open (901-908 and 912),
+  // the three read replies folded behind the line, the card unmoved.
+  await cardOf(page, thread.id).click();
+  await page.settle();
+  assert.equal(rows().length, 0, "the premise: the thread packed again");
+  const unreadPress = cardRow(page, thread.id).descendants().find((node) => node.className === "side-card-unread-press");
+  assert.ok(unreadPress, "the card's N unread is not its own press");
+  await unreadPress.click();
+  await page.settle();
+  assert.deepStrictEqual(cardSays(page, thread.id), ["unreads", true], "the N unread press did not unpack at the unreads");
+  assert.deepStrictEqual(shownIds(), ["901", "901", "902", "903", "904", "905", "906", "907", "908", "912"],
+    "the N unread press did not stand every unread open");
+  assert.match(lineOf(rows().find((row) => row.getAttribute("data-read-run") === "head")).textContent,
+    /3 folded messages …/, "the read replies are not folded behind the line");
+  assert.equal(cardTop(), topBefore, "unpacking at the unreads moved the card");
+  // A card press now packs (the cycle passes through no unpacked state twice).
+  await cardOf(page, thread.id).click();
+  await page.settle();
+  assert.deepStrictEqual(cardSays(page, thread.id), ["collapsed", false], "a card press on an unreads-unpacked thread did not pack it");
 });
 
 test("`#483 thread-card-read-style`: a fully read thread's card recedes by the read rows' amounts, an unread one does not, and being on the card brings it back", async () => {

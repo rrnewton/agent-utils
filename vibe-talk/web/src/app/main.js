@@ -5283,7 +5283,7 @@ const threadList = createThreadList({
   sideCardReplies,
   sideCardUnread,
   threadIsRead,
-  cardOpener: (prefix, replies, unread, open, binding) => cardOpener(prefix, replies, unread, open, binding),
+  cardOpener: (prefix, replies, unread, open, binding, onUnread) => cardOpener(prefix, replies, unread, open, binding, onUnread),
   bindingMarker: (prefix, binding) => bindingMarker(prefix, binding),
   toggleLitCard: (id, row) => toggleLitCard(id, row),
   paintLitCard: (row, id) => paintLitCard(row, id),
@@ -8253,7 +8253,7 @@ const unpackBlockOwner = createUnpackBlock({
   hidingRead, readRunsOpened: (key) => readRuns.opened(key),
   readAloudNow: () => { const owner = readAloudOwner(); return { id: owner.nowPlaying ? owner.nowPlaying.id : null, pending: owner.pendingRead }; },
   unpackReadQueue, unpackWatch: (row, id) => unpackWatch.watch(row, id),
-  unpackScope: () => ({ scope: cardPacking.scope(), lastK: cardPacking.lastK() }),
+  unpackScope: (id) => packControls.blockScope(id),
   threadHue, bridgePiece,
   packButton: (id) => packControls.packButton(id),
 });

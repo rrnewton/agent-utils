@@ -1710,7 +1710,9 @@ li.discord-message[data-root-continuation] .thread-replies {
 .side-card-row[data-highlighted] > .side-card > .side-card-text,
 .side-card-row[data-summarised-card] > .side-card > .side-card-text,
 .side-card-row[data-card-state="expanded"] > .side-card > .side-card-text,
-.side-card-row[data-card-state="unpacked"] > .side-card > .side-card-text {
+.side-card-row[data-card-state="unpacked"] > .side-card > .side-card-text,
+.side-card-row[data-card-state="lastk"] > .side-card > .side-card-text,
+.side-card-row[data-card-state="unreads"] > .side-card > .side-card-text {
   display: block;
   -webkit-line-clamp: none;
   line-clamp: none;
@@ -1753,7 +1755,9 @@ li.discord-message[data-root-continuation] .thread-replies {
  */
 .side-card-row[data-card-clamp][data-highlighted] > .side-card > .side-card-text,
 .side-card-row[data-card-clamp][data-card-state="expanded"] > .side-card > .side-card-text,
-.side-card-row[data-card-clamp][data-card-state="unpacked"] > .side-card > .side-card-text {
+.side-card-row[data-card-clamp][data-card-state="unpacked"] > .side-card > .side-card-text,
+.side-card-row[data-card-clamp][data-card-state="lastk"] > .side-card > .side-card-text,
+.side-card-row[data-card-clamp][data-card-state="unreads"] > .side-card > .side-card-text {
   display: -webkit-box;
   -webkit-box-orient: vertical;
   -webkit-line-clamp: var(--card-max-lines, 5);
@@ -1830,6 +1834,20 @@ li.discord-message[data-root-continuation] .thread-replies {
 .side-card-unread {
   color: var(--accent);
   font-weight: 600;
+}
+
+/* `#2691`: the "N unread" of the way in is its own press while the cards unpack: it stands
+   every unread message open under the card. Quiet, in the chip's own words and size, with a
+   full touch target round them (R9). */
+.side-card-unread-press {
+  min-height: 1.75rem;
+  margin: -0.25rem -0.35rem;
+  padding: 0.25rem 0.35rem;
+  background: transparent;
+  border: none;
+  border-radius: 999px;
+  font: inherit;
+  cursor: pointer;
 }
 
 /* Found by the search in the thread's replies rather than the card's own words: said quietly. */

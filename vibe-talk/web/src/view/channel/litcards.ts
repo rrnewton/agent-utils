@@ -59,7 +59,7 @@ export interface LitCards {
   paintLitCards(): void;
   syncLitFlags(): void;
   toggleLitCard(id: string, row: HTMLElement): void;
-  cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null): HTMLButtonElement;
+  cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding?: CardBinding | null, onUnread?: () => void): HTMLButtonElement;
   cardCountParts(prefix: string, replies: string, unread: string, empty?: string): Node[];
   bindingMarker(prefix: string, binding: CardBinding): HTMLSpanElement;
   paintBindingMarker(marker: HTMLSpanElement, binding: CardBinding): void;
@@ -164,17 +164,34 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
    * "side-card" on the right, "thread-card" in the Threads list. With no count and nothing unread it says
    * "Open thread". A screen reader hears what it does, in the words it shows.
    */
-  function cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding: CardBinding | null = null): HTMLButtonElement {
+  function cardOpener(prefix: string, replies: string, unread: string, open: () => void, binding: CardBinding | null = null, onUnread?: () => void): HTMLButtonElement {
     const button = document.createElement("button") as HTMLButtonElement;
     button.className = `${prefix}-open`;
     button.setAttribute("type", "button");
-    button.append(...cardCountParts(prefix, replies, unread, "Open thread"));
+    const parts = cardCountParts(prefix, replies, unread, "Open thread");
+    button.append(...parts);
     const said = [replies, unread].filter(Boolean).join(" · ");
     const bound = binding ? `, ${bindingSentence(binding)}` : "";
     button.setAttribute("aria-label", said ? `Open this thread, ${said}${bound}` : `Open thread${bound}`);
     button.setAttribute("title", "Open this thread");
     deps.sayRowShortcut(button, `${prefix}-open`);
     button.addEventListener("click", open);
+    // `#2691`: the card's "N unread" is its own press where the cards unpack — it stands
+    // every unread message open under the card, as a card press stands the last K. The
+    // replies count beside it opens the thread as before.
+    if (onUnread && unread) {
+      const fresh = parts.find((node) => node instanceof HTMLElement && node.classList.contains(`${prefix}-unread`)) as HTMLElement | undefined;
+      if (fresh) {
+        const chip = document.createElement("button") as HTMLButtonElement;
+        chip.className = `${prefix}-unread-press`;
+        chip.setAttribute("type", "button");
+        chip.setAttribute("aria-label", `Unpack ${unread}`);
+        chip.setAttribute("title", "Unpack this thread's unread messages");
+        chip.addEventListener("click", (event) => { event.stopPropagation(); onUnread(); });
+        fresh.replaceWith(chip);
+        chip.append(fresh);
+      }
+    }
     return button;
   }
 

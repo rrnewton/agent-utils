@@ -33,8 +33,14 @@ const UNPACK_SCOPE_NAMES: Readonly<Record<string, string>> = Object.freeze({ all
 /** How many of a thread's messages Unpack Last K stands open until the reader says otherwise. */
 const UNPACK_LAST_K_DEFAULT = 3;
 
-/** A thread's card, three ways, in the order a press goes round them. */
-const CARD_STATES: readonly string[] = Object.freeze(["collapsed", "expanded", "unpacked"]);
+/**
+ * A thread's card, in the order a press goes round them: packed, the card whole, unpacked at
+ * the last K (`#2691`: a card press unpacks incrementally — the latest few, the rest behind
+ * the fold line), packed. "unpacked" (everything standing open, the global All scope's own)
+ * and "unreads" (every unread message standing open, the card's "N unread" press) are states
+ * a thread can hold without the press cycle passing through them.
+ */
+const CARD_STATES: readonly string[] = Object.freeze(["collapsed", "expanded", "lastk", "unpacked", "unreads"]);
 
 /** Unpack's state on the device, kept on the server for every device. */
 const THREADS_UNPACKED_KEY = "vibe-talk.voice.threads-unpacked";
@@ -193,7 +199,7 @@ export function createCardPacking(deps: CardPackingDependencies): CardPacking {
       choices.set(key, state);
       keepChoices();
     },
-    unpackedIn: (channel) => [...choices].some(([key, state]) => state === "unpacked" && key.startsWith(`${channel}\n`)),
+    unpackedIn: (channel) => [...choices].some(([key, state]) => state !== "collapsed" && state !== "expanded" && key.startsWith(`${channel}\n`)),
     reloadMode() {
       mode = storedMode();
       scope = storedScope();
