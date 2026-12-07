@@ -23,9 +23,11 @@ At a 1280x800 desk with a mouse, in the dark scheme and the light, in All:
   colour, and by its pixels — on a read row too -> every row's words right of the hit box, at the same
   inset whether the row has a strip or not -> a resting mouse: a pointer, and the bar wider -> the keys:
   a ring on the strip -> a click on the summarised thread's strip: nothing scrolls, no row moves by a
-  pixel, still All; the rows of other threads and of none recede to 0.3 and drain, their strips grey
-  by pixels; the thread's own at full strength, their strips its colour -> a live reply of the thread
-  arrives at full strength, a live message of no thread dimmed -> the strip again lets go; Esc lets go;
+  pixel, still All; the rows of other threads and of none recede, their strips grey by pixels, each
+  keeping its read state's look (`#2885`: unread at 0.55 in its colour, read at 0.3 and drained); the
+  thread's own keep their read state's amounts (its Done replies at 0.42 and drained, the rest at full
+  strength), their strips its colour -> a live reply of the thread arrives at full strength, a live
+  message of no thread receded in its colour -> the strip again lets go; Esc lets go;
   another thread's strip moves the selection; t on a message selects its thread and t again lets go ->
   Thread(N) opens the thread, and Back finds All with the thread still selected -> the first reply to
   the thread nobody had answered, live: its root gets a strip, and its words do not move.
@@ -35,6 +37,19 @@ bar -> a tap selects the thread -> a finger drawn sideways from a strip archives
 details and writes nothing: no Done, put-back or read-cursor POST, counted where the page issues it and
 waited for by events, not a clock (`#2400`; the page's own telemetry, such as a hot host's freeze
 report, is not a swipe's write) -> no horizontal overflow.
+
+`#2885 vibe-talk-dim-follows-read-state`, at the same four sizes, over a channel of its own (invented
+messages): a thread whose root is unread, a message in its middle archived, the owner's read reply under
+it and an unread newest reply; outside it, unread messages, an automatic placeholder (noise, read by the
+server's verdict), a pinned archived and a pinned unread message, and archived ones. A row looks read
+(drained, at its read depth) exactly when the page counts it read, which is what Fold read folds:
+
+  in Main, in All, in All with the thread selected and in the thread itself, each row computes the depth
+  and the drain its read state gives it there (unread 1; archived 0.42; pinned archived 0.68; noise 0.32;
+  out of a selected thread unread 0.55 in its colour, read 0.3 drained, pinned archived 0.42) -> a row the
+  reader is on comes back to full strength -> Fold read: in every one of those views, a row is folded into
+  a read run exactly when it is drawn read. The old forced full strength of a selected thread's own rows
+  and its drained 0.3 over every other row fail the walk in All with the thread selected.
 
 No page error at any step. Pass --screenshots DIR to keep a PNG of each state for review; --web-root
 DIR to run the same walk against another copy of the page.
@@ -57,7 +72,7 @@ from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlsplit
 
 import offline_cache_browser as fixture
-from offline_cache_browser import TOKEN, Json, check, handler_for, said, thread_of
+from offline_cache_browser import OWNER_ID, TOKEN, FakeApi, Json, check, handler_for, said, thread_of
 from thread_card_focus_browser import COLOURED, COLOURED_PIXEL, GREY, PIXELS_JS, chroma
 from two_column_browser import CANARY, REPLICA, RUNNER, ColumnsApi, Desk
 import page_sources
@@ -191,13 +206,23 @@ ROWS_JS = """() => {
         // the page's colour over it, as opaque as the row would have been transparent.
         const after = getComputedStyle(li, '::after');
         const veil = String(after.backgroundColor).match(/[0-9.]+/g) || [];
-        const alpha = after.content === 'none' ? 0 : veil.length >= 4 ? Number(veil[3]) : veil.length === 3 ? 1 : 0;
+        // A veil covers the row; the pin's gold edge (`#206`), a narrow bar on the same pseudo-element of a
+        // plain row, is no veil (`#2885`).
+        const covers = after.content !== 'none' && parseFloat(after.width) >= li.getBoundingClientRect().width / 2;
+        const alpha = !covers ? 0 : veil.length >= 4 ? Number(veil[3]) : veil.length === 3 ? 1 : 0;
         return {
             drawn: parseFloat(style.opacity) * (1 - alpha),
             id: li.getAttribute('data-id'), box: box(li), meta: box(li.querySelector(':scope > .meta')),
             border: parseFloat(style.borderLeftWidth), opacity: parseFloat(style.opacity),
             rowOpacity: style.getPropertyValue('--row-opacity').trim(), rowFilter: style.getPropertyValue('--row-filter').trim(),
             within: li.hasAttribute('data-thread-in'),
+            // `#2885`: the row's read state, and whether the reader is on it, for the depth it should draw.
+            archived: li.getAttribute('data-archived') === 'true', noise: li.getAttribute('data-noise') === 'true',
+            pinned: li.getAttribute('data-pinned') === 'true', rowGrey: style.getPropertyValue('--row-grey').trim(),
+            on: li.getAttribute('data-selected') === 'true' || li.matches(':focus-within')
+                || li.getAttribute('data-reading') === 'true' || li.getAttribute('data-pending') === 'true'
+                || li.hasAttribute('data-replying') || li.getAttribute('data-landed') === 'true'
+                || li.getAttribute('data-linked') === 'true',
             strip: shown ? {box: box(strip), bar: parseFloat(bar.width), colour: rgb(bar.backgroundColor),
                             cursor: getComputedStyle(strip).cursor, pressed: strip.getAttribute('aria-pressed'),
                             label: strip.getAttribute('aria-label')} : null,
@@ -228,6 +253,12 @@ def arguments() -> argparse.Namespace:
         type=Path,
         help="directory to write one PNG per state into (default: none are kept)",
     )
+    parser.add_argument(
+        "--walk",
+        choices=("all", "strips", "read-state"),
+        default="all",
+        help="which walks to run at each size: the strips' (#299), the read state's (#2885), or both (default: all)",
+    )
     return parser.parse_args()
 
 
@@ -246,7 +277,10 @@ def main() -> int:
     report: list[str] = []
     with sync_playwright() as playwright:
         for label, width, height, scheme, touch in SIZES:
-            report.append(walk(playwright.chromium, args, label, width, height, scheme, touch))
+            if args.walk in ("all", "strips"):
+                report.append(walk(playwright.chromium, args, label, width, height, scheme, touch))
+            if args.walk in ("all", "read-state"):
+                report.append(read_state_walk(playwright.chromium, args, label, width, height, scheme, touch))
     for line in report:
         print(line)
     return 0
@@ -520,22 +554,53 @@ def check_strips(desk: Desk, api: StripApi, found: Json, touch: bool) -> str:
             f"{len(shown)} strips drawn in their colour, the read replies' too")
 
 
+def read_look(row: Json, selected: bool) -> tuple[float, bool]:
+    """The depth `row` draws at and whether it is drained, from its read state (`#2885
+    vibe-talk-dim-follows-read-state`). `selected` is whether a thread is selected in All, and the row's
+    own `within` whether it is that thread's.
+
+    Read is what Fold read folds and Hide read hides (`stillToDo`): archived here, or noise, the server's
+    verdict on an automatic placeholder. The chat service's own read marker makes no row read here. A row
+    the reader is on (selected, holding the focus, read aloud, asked for, answered, just landed on, the
+    linked message) comes all the way back, wherever it is."""
+    if row["on"]:
+        return 1.0, False
+    archived, noise, pinned = bool(row["archived"]), bool(row["noise"]), bool(row["pinned"])
+    if selected and not row["within"]:
+        if archived and pinned:
+            return 0.42, True
+        return (0.3, True) if archived or noise else (0.55, False)
+    if archived:
+        return (0.68 if pinned else 0.42), True
+    return (0.32, True) if noise else (1.0, False)
+
+
+def look_mismatches(found: Json, where: str, selected: bool) -> list[str]:
+    """Every row of `found` whose depth or drain is not its read state's (`read_look`)."""
+    wrong: list[str] = []
+    for row in rows_of(found):
+        depth, drained = read_look(row, selected)
+        state = ("archived" if row["archived"] else "noise" if row["noise"] else "unread") + (" pinned" if row["pinned"] else "")
+        place = "" if not selected else " in the thread" if row["within"] else " out of the thread"
+        if abs(number(row, "drawn") - depth) >= 0.02 or (row["rowGrey"] == "1") != drained:
+            wrong.append(f"{row['id']} ({state}{place}{', the reader on it' if row['on'] else ''}) is drawn at "
+                         f"{number(row, 'drawn'):.2f}, --row-grey {row['rowGrey'] or 'unset'}; its read state says "
+                         f"{depth} {'drained' if drained else 'in its colour'}")
+    return [f"{where}: {one}" for one in wrong]
+
+
 def check_selected(desk: Desk, api: StripApi, found: Json, thread_id: str, where: str) -> None:
-    """Thread `thread_id` selected: its rows at full strength and their strips in its colour; every other
-    row at 0.3 and drained, the strips of other threads grey."""
+    """Thread `thread_id` selected: its rows keep their read state's look and their strips its colour; every
+    other row recedes, its read state's look kept (`#2885`), and the strips of other threads go grey."""
     threaded = threads_of(api)
     desk.check(found["focus"] == thread_id and found["view"] == "flat", f"{where}: selected {found['focus']} in {found['view']}")
     rows = rows_of(found)
     for row in rows:
         mine = threaded.get(str(row["id"])) == thread_id
         desk.check(bool(row["within"]) == mine, f"{where}: {row['id']} in the thread is {row['within']}")
-        if mine:
-            desk.check(row["rowOpacity"] == "1" and abs(number(row, "drawn") - 1) < 0.01,
-                       f"{where}: {row['id']} of the thread is drawn at {row['drawn']}")
-        else:
-            desk.check(row["rowOpacity"] == "0.3" and row["rowFilter"] == "grayscale(1)",
-                       f"{where}: {row['id']} out of the thread is at {row['rowOpacity']} {row['rowFilter']}")
-            desk.check(abs(number(row, "drawn") - 0.3) < 0.02, f"{where}: {row['id']} out of the thread is drawn at {row['drawn']}")
+    desk.check(any(row["within"] and row["archived"] for row in rows), f"{where}: no Done reply of the thread is drawn, so this proves nothing")
+    wrong = look_mismatches(found, where, selected=True)
+    desk.check(not wrong, "the read look does not follow the read state:\n  " + "\n  ".join(wrong))
     shown = [row for row in rows if row["strip"] and in_view(desk, row)]
     ours = [row for row in shown if threaded.get(str(row["id"])) == thread_id]
     theirs = [row for row in shown if threaded.get(str(row["id"])) != thread_id]
@@ -587,8 +652,9 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
     desk.check(not moved, f"selecting a thread moved rows {moved}")
     check_selected(desk, api, after, RUNNER, "selected by its strip")
     desk.shot("c1-selected")
-    desk.notes.append("a click on a strip selected its thread in All: nothing scrolled or moved, the rest at 0.3 and drained "
-                      "with grey strips, the thread's own rows and strips at full strength")
+    desk.notes.append("a click on a strip selected its thread in All: nothing scrolled or moved, the rest receded with grey "
+                      "strips, unread in their colour and read drained, the thread's own rows at their read state's "
+                      "depth (its Done replies at 0.42) and its strips in its colour")
 
     # Live: a reply of the thread arrives in it, a message of no thread out of it.
     reply = api.add("A reply arriving live in the selected thread.", RUNNER)
@@ -598,8 +664,13 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
     push_live(desk, api, other, f"() => {within} && !!document.querySelector(\"#discord-log > li[data-id='{other['id']}']\")",
               "the live message did not arrive, or the reply before it did not stay")
     live = state(desk)
-    desk.check(row_by_id(live, str(other["id"]))["rowOpacity"] == "0.3", "a live message of no thread arrived undimmed")
-    desk.check(row_by_id(live, str(reply["id"]))["rowOpacity"] == "1", "a live reply of the thread arrived dimmed")
+    arrived = row_by_id(live, str(other["id"]))
+    desk.check(abs(number(arrived, "drawn") - 0.55) < 0.02 and arrived["rowGrey"] == "0",
+               f"a live unread message of no thread arrived at {arrived['drawn']}, --row-grey {arrived['rowGrey']}, "
+               "not receded in its colour")
+    answer = row_by_id(live, str(reply["id"]))
+    desk.check(abs(number(answer, "drawn") - 1) < 0.01 and answer["rowGrey"] != "1",
+               f"a live unread reply of the thread arrived at {answer['drawn']}, --row-grey {answer['rowGrey']}")
 
     # Again: let go. Esc: let go. Another thread's strip: moved. t: selects, and again lets go.
     page.evaluate(f"() => document.querySelector(\"#discord-log > li[data-id='{PIVOT}']\").scrollIntoView({{block: 'start'}})")
@@ -645,7 +716,7 @@ def desk_walk(desk: Desk, api: StripApi) -> None:
                   "Back from the thread did not find All with the thread still selected")
     page.keyboard.press("Escape")
     desk.wait_for("() => !document.getElementById('discord-log').hasAttribute('data-focus-thread')", "Esc did not let go")
-    desk.notes.append("a live reply of the thread arrived at full strength and a live message of no thread dimmed; a second "
+    desk.notes.append("a live reply of the thread arrived at full strength and a live message of no thread receded in its colour; a second "
                       "click, Esc, another strip and t each let go or moved it; Thread(N) and Back kept it")
 
     # The first reply to the thread nobody had answered, live: its root gets a strip, its words unmoved.
@@ -708,8 +779,285 @@ def phone_walk(desk: Desk, api: StripApi, context: BrowserContext) -> None:
                f"a swipe from the strip wrote: {wrote} issued, {swipe_writes(api) - received} received "
                "(dismiss, restore or upstream-read)")
     desk.check(number(state(desk), "overflow") <= 0, "the page scrolls sideways")
-    desk.notes.append("a tap on a strip selected its thread, the rest at 0.3 with grey strips; a finger drawn sideways "
+    desk.notes.append("a tap on a strip selected its thread, the rest receded in their read state's look with grey strips; "
+                      "a finger drawn sideways "
                       "from a strip archived nothing and opened nothing")
+
+
+# --- `#2885 vibe-talk-dim-follows-read-state`: the read look is the read state's, in every view ---------
+
+READ_THREAD = "spaces/A/threads/readstate"
+# 201 heads READ_THREAD; 202, archived, is in its middle; 203, the owner's reply under it, is read; 204,
+# its newest reply, is unread. Outside it: 200 and 210 unread, 205 noise, 206 pinned and archived, 207
+# pinned and unread, 208 and 209 archived. Every read row stands next to another read row in each view
+# (All, Main, the thread), so Fold read has a run to fold it into wherever it is drawn read.
+READ_IN_THREAD = ("201", "202", "203", "204")
+READ_DONE = ("202", "203", "206", "208", "209")
+READ_PINS = ("206", "207")
+
+
+class ReadStateApi(FakeApi):
+    """One thread and the messages around it, in every read state the page draws."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        root = {"id": READ_THREAD, "root_message_id": "201", "is_root": True,
+                "reply_count": 3, "reply_count_exact": True}
+        reply = {**root, "is_root": False}
+        self.messages = [
+            said(0, "An unread message posted to the channel itself.", "human"),
+            {**said(1, "The question that heads the thread, still unread.", "human"), "thread": root},
+            {**said(2, "An answer in the middle of the thread, archived.", "human"), "thread": reply},
+            {**said(3, "The owner's reply under it, read.", "me"), "thread": reply},
+            {**said(4, "The thread's newest answer, unread.", "coder"), "thread": reply},
+            {**said(5, "_Working…_", "coder"), "noise": True},
+            said(6, "A pinned message, archived.", "coder"),
+            said(7, "A pinned message, unread.", "human"),
+            said(8, "A message posted to the channel, archived.", "coder"),
+            said(9, "The owner's own message, read.", "me"),
+            said(10, "The newest message, unread.", "coder"),
+        ]
+        self.threads = [{
+            "id": READ_THREAD, "root": self.messages[1], "title": "the read-state thread",
+            "reply_count": 3, "reply_count_exact": True, "updated_at": self.messages[4]["timestamp"],
+        }]
+        self.serve_pins_revision = True
+        for pid in READ_PINS:
+            held = self.messages[int(pid) - 200]
+            self.pins[pid] = {
+                "message_id": pid, "author": held["author"], "author_id": held["author_id"],
+                "author_is_bot": held["author_is_bot"], "content": held["content"],
+                "timestamp": held["timestamp"], "thread_id": None, "thread_root": False,
+                "truncated": False, "pinned_at_ms": 1_790_000_000_000,
+            }
+        self.pins_revision = 1
+
+    def client_config(self, scope: str) -> Json:
+        return {**super().client_config(scope), "owner_author_id": OWNER_ID}
+
+    def timeline(self, query: dict[str, list[str]]) -> Json:
+        answer = super().timeline(query)
+        ids = {str(m["id"]) for m in answer["messages"]} if isinstance(answer["messages"], list) else set()
+        return {**answer, "dismissed": [one for one in READ_DONE if one in ids]}
+
+
+# Every message row in the list, drawn or folded: its read run under Fold read, as well as `ROWS_JS`'s look.
+RUNS_JS = """() => [...document.getElementById('discord-log').children].filter((li) => li.matches('li[data-id]'))
+    .map((li) => ({id: li.getAttribute('data-id'), run: li.getAttribute('data-read-run'),
+                   archived: li.getAttribute('data-archived') === 'true', noise: li.getAttribute('data-noise') === 'true',
+                   unreadReplies: li.hasAttribute('data-unread-replies')}))"""
+
+# No row mid-animation and none lit by a landing, so what is read is the row's resting look.
+AT_REST_JS = """() => [...document.querySelectorAll('#discord-log > li[data-id]')]
+    .every((li) => li.getAnimations().length === 0 && li.getAttribute('data-landed') !== 'true')"""
+
+
+def read_mode(desk: Desk, mode: str) -> None:
+    """Turn the read mode to `mode` with the menu's own button, which steps through the modes."""
+    page = desk.page
+    for _ in range(4):
+        if page.evaluate(f"() => document.getElementById('todo-filter').dataset.readMode === '{mode}'"):
+            break
+        page.evaluate("() => document.getElementById('action-menu-open').click()")
+        desk.wait_for("() => { const b = document.getElementById('todo-filter'); const r = b.getBoundingClientRect();"
+                      " return r.width > 0 && r.height > 0; }", "the read-mode button did not appear in the menu")
+        before = page.evaluate("() => document.getElementById('todo-filter').dataset.readMode")
+        page.evaluate("() => document.getElementById('todo-filter').click()")
+        desk.wait_for(f"() => document.getElementById('todo-filter').dataset.readMode !== '{before}'",
+                      "the read-mode button did not step")
+        if page.evaluate("() => { const b = document.getElementById('todo-filter'); const r = b.getBoundingClientRect();"
+                         " return r.width > 0 && r.height > 0; }"):
+            page.evaluate("() => document.getElementById('action-menu-open').click()")
+    desk.wait_for(f"() => document.getElementById('todo-filter').dataset.readMode === '{mode}'", f"the read mode never became {mode}")
+
+
+def in_list(script: str, list_id: str) -> str:
+    """`script`, which reads Main's list, reading the list `list_id` instead (the right column's, `side-log`)."""
+    return script.replace("'discord-log'", f"'{list_id}'").replace("#discord-log", f"#{list_id}")
+
+
+# The pins load on their own read: every pinned message drawn says so before a row's look is read.
+PINS_DRAWN_JS = ("() => " + " && ".join(
+    f"(!document.querySelector(\"#discord-log > li[data-id='{pid}']\")"
+    f" || document.querySelector(\"#discord-log > li[data-id='{pid}']\").getAttribute('data-pinned') === 'true')"
+    for pid in READ_PINS))
+
+
+def look_now(desk: Desk, list_id: str = "discord-log") -> Json:
+    """`ROWS_JS` over `list_id` once its rows are at rest and its pins drawn."""
+    desk.wait_for(in_list(PINS_DRAWN_JS, list_id), "the pinned messages were never drawn pinned")
+    desk.wait_for(in_list(AT_REST_JS, list_id), "the rows never came to rest")
+    desk.settled()
+    found: Json = desk.page.evaluate(in_list(ROWS_JS, list_id))
+    return found
+
+
+def check_look(desk: Desk, found: Json, where: str, selected: bool, want: tuple[str, ...]) -> dict[str, bool]:
+    """Every row of `want` drawn, each at its read state's look; answers which are drawn read, the reader's
+    own row left out (it is back at full strength whatever it is)."""
+    drawn = sorted(str(row["id"]) for row in rows_of(found))
+    desk.check(drawn == sorted(want), f"{where}: the rows drawn are {drawn}, not {sorted(want)}")
+    wrong = look_mismatches(found, where, selected)
+    desk.check(not wrong, "the read look does not follow the read state:\n  " + "\n  ".join(wrong))
+    return {str(row["id"]): row["rowGrey"] == "1" for row in rows_of(found) if not row["on"]}
+
+
+def check_fold_agrees(desk: Desk, looks: dict[str, bool], where: str, list_id: str = "discord-log") -> int:
+    """Under Fold read, a row is folded into a read run exactly when it was drawn read; answers the runs."""
+    read_mode(desk, "fold")
+    desk.wait_for(in_list(AT_REST_JS, list_id), f"{where}: the rows never came to rest under Fold read")
+    runs: list[Json] = desk.page.evaluate(in_list(RUNS_JS, list_id))
+    wrong: list[str] = []
+    for row in runs:
+        rid = str(row["id"])
+        if rid not in looks:
+            continue
+        folded = row["run"] in ("head", "member")
+        if folded != looks[rid]:
+            wrong.append(f"{rid} is {'folded' if folded else 'not folded'} but drawn {'read' if looks[rid] else 'unread'}"
+                         f" (archived {row['archived']}, noise {row['noise']})")
+    desk.check(not wrong, f"{where}: Fold read and the read look disagree:\n  " + "\n  ".join(wrong))
+    heads = sum(1 for row in runs if row["run"] == "head")
+    read_mode(desk, "show")
+    return heads
+
+
+def shoot_from_top(desk: Desk, name: str, list_id: str = "discord-log") -> None:
+    """A still of `list_id` from its first row, where the thread's rows are, for review."""
+    desk.page.evaluate(f"() => document.querySelector('#{list_id} > li[data-id]').scrollIntoView({{block: 'start'}})")
+    desk.settled()
+    desk.shot(name)
+
+
+def pick_view(desk: Desk, view: str, count: int) -> None:
+    page = desk.page
+    if page.evaluate("() => document.getElementById('thread-select').value") != view:
+        page.select_option("#thread-select", view)
+    desk.wait_for(f"() => document.getElementById('discord-log').getAttribute('data-view') === '{view}'"
+                  f" && document.querySelectorAll('#discord-log > li[data-id]').length === {count}", f"{view} did not open")
+
+
+def read_state_walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int, height: int, scheme: str,
+                    touch: bool) -> str:
+    """`#2885`: in Main, All, All with the thread selected and the thread itself, every row looks read exactly
+    when it is read, and Fold read folds exactly the rows drawn read."""
+    api = ReadStateApi()
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    everyone = tuple(str(m["id"]) for m in api.messages)
+    main_rows = tuple(one for one in everyone if one not in READ_IN_THREAD[1:])
+    try:
+        with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-readstate-") as profile:
+            if touch:
+                context = chromium.launch_persistent_context(
+                    profile, headless=True, executable_path=args.browser_executable,
+                    viewport={"width": width, "height": height}, color_scheme="light" if scheme == "light" else "dark",
+                    device_scale_factor=2.625, is_mobile=True, has_touch=True,
+                )
+            else:
+                context = chromium.launch_persistent_context(
+                    profile, headless=True, executable_path=args.browser_executable,
+                    viewport={"width": width, "height": height}, color_scheme="light" if scheme == "light" else "dark",
+                )
+            browser_waits.hot_host_timeouts(context)
+            version = context.browser.version if context.browser else "Chromium"
+            page = context.pages[0]
+            errors: list[str] = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            desk = Desk(page, args.screenshots, f"{label}-read-state", width, height)
+            page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
+            browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page), ready="#search-toggle")
+            desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length > 0", "the channel did not open")
+            if not touch:
+                page.mouse.move(5, height - 5)
+            read_mode(desk, "show")
+
+            pick_view(desk, "main", len(main_rows))
+            main_looks = check_look(desk, look_now(desk), "Main", False, main_rows)
+            shoot_from_top(desk, "r1-main")
+            pick_view(desk, "flat", len(everyone))
+            all_looks = check_look(desk, look_now(desk), "All", False, everyone)
+            shoot_from_top(desk, "r2-all")
+
+            # The thread selected by the strip of its newest reply (unread, so the focus the press leaves on it
+            # changes nothing), the pointer off the rows: its archived message and the owner's read reply are
+            # read as they rest.
+            strip = page.locator(f"#discord-log > li[data-id='{READ_IN_THREAD[3]}'] > .thread-strip")
+            strip.scroll_into_view_if_needed()
+            if touch:
+                strip.tap()
+            else:
+                strip.click()
+                page.mouse.move(5, height - 5)
+            desk.wait_for(f"() => document.getElementById('discord-log').getAttribute('data-focus-thread') === '{READ_THREAD}'",
+                          "the strip did not select its thread")
+            found = look_now(desk)
+            within = sorted(str(row["id"]) for row in rows_of(found) if row["within"])
+            desk.check(within == sorted(READ_IN_THREAD), f"the selected thread's rows are {within}")
+            selected_looks = check_look(desk, found, "All with the thread selected", True, everyone)
+            shoot_from_top(desk, "r3-all-thread-selected")
+            selected_runs = check_fold_agrees(desk, selected_looks, "All with the thread selected")
+            # The strip again lets go (Esc does too: the strips' walk checks it).
+            if touch:
+                strip.tap()
+            else:
+                strip.click()
+                page.mouse.move(5, height - 5)
+            desk.wait_for("() => !document.getElementById('discord-log').hasAttribute('data-focus-thread')",
+                          "the strip again did not let go")
+            all_runs = check_fold_agrees(desk, all_looks, "All")
+
+            # The thread itself, by its Thread(N).
+            page.locator(f"#discord-log > li[data-id='{READ_IN_THREAD[0]}'] .thread-badge").click()
+            desk.wait_for("() => !document.getElementById('thread-heading').hidden"
+                          f" && document.getElementById('thread-card').getAttribute('data-thread') === '{READ_THREAD}'"
+                          f" && document.querySelectorAll('#discord-log > li[data-id]').length === {len(READ_IN_THREAD)}",
+                          "Thread(N) did not open the thread")
+            if not touch:
+                page.mouse.move(5, height - 5)
+            thread_looks = check_look(desk, look_now(desk), "the thread", False, READ_IN_THREAD)
+            shoot_from_top(desk, "r4-thread")
+            thread_runs = check_fold_agrees(desk, thread_looks, "the thread")
+            page.click("#thread-back")
+            desk.wait_for("() => document.getElementById('thread-select').value === 'flat'", "Back did not come to All")
+            pick_view(desk, "main", len(main_rows))
+            main_runs = check_fold_agrees(desk, main_looks, "Main")
+            walks = "Main, All, All with the thread selected and the thread"
+            runs = f"{main_runs}, {all_runs}, {selected_runs} and {thread_runs} runs"
+
+            # At a desk, the thread in the right column of two (`#229 desktop-two-column`), opened from its card.
+            if not touch:
+                page.keyboard.press("Control+4")
+                desk.wait_for("() => document.getElementById('thread-select').value === 'columns'"
+                              " && document.getElementById('side-column').getClientRects().length > 0"
+                              f" && !!document.querySelector(\"#side-cards > li[data-id='{READ_THREAD}'] .side-card-open\")",
+                              "a real Ctrl+4 did not bring two columns")
+                page.click(f"#side-cards > li[data-id='{READ_THREAD}'] .side-card-open")
+                desk.wait_for("() => document.querySelectorAll('#side-log > li[data-id]').length >= 3",
+                              "the card did not open its thread in the right column")
+                page.mouse.move(5, height - 5)
+                side = look_now(desk, "side-log")
+                drawn = tuple(str(row["id"]) for row in rows_of(side))
+                desk.check(set(READ_IN_THREAD[1:]) <= set(drawn) <= set(READ_IN_THREAD),
+                           f"the right column is not the thread: {drawn}")
+                side_looks = check_look(desk, side, "the right column's thread", False, drawn)
+                shoot_from_top(desk, "r5-right-column-thread", "side-log")
+                side_runs = check_fold_agrees(desk, side_looks, "the right column's thread", "side-log")
+                walks += " and the right column's thread"
+                runs += f", {side_runs} in the right column"
+
+            check(not errors, f"{label}: the page threw: {errors}")
+            context.close()
+            read = sorted(rid for rid, drained in all_looks.items() if drained)
+            return (f"{version} at {width}x{height}, {scheme}, read state: rows {read} drawn read and every other row "
+                    f"unread, in {walks}; Fold read folds exactly those ({runs})")
+    finally:
+        api.stopping.set()
+        server.shutdown()
+        server.server_close()
+        thread.join()
 
 
 if __name__ == "__main__":

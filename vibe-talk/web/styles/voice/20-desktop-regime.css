@@ -2335,11 +2335,17 @@ li.discord-message[data-root-continuation] .thread-replies {
  *     tag and its card are edged in: five times a border (six under a finger), widening under a
  *     resting mouse, and ringed in the accent for the keys. Over the read row's veil, and in no filter
  *     (above): a read message's strip is its thread's colour too.
- *   * SELECTED, the rows not in the thread recede further than a read row and lose their colour, and
- *     their strips go grey; the thread's own come to full strength, a read one keeping its drained
- *     tint. Only amounts are changed, never a size, so nothing moves; and with no transition, so a row
- *     arriving dimmed does not flash. A row the keys or the mouse are on, the focus is in, or that is
- *     being read aloud, answered or asked for comes back, as a read row does.
+ *   * SELECTED, the rows not in the thread recede and their strips go grey; the thread's own keep their
+ *     strips' colour. Which rows are READ stays the read state's alone (`#2885
+ *     vibe-talk-dim-follows-read-state`): the owner, 2026-12-07, found an archived message of the selected
+ *     thread, and the owner's reply under it, drawn at full strength, and an unread message out of it drawn
+ *     as read, so neither the archive nor Fold read looked as if it worked. So the thread's own rows keep
+ *     their read state's amounts (unread 1; archived 0.42 and drained; pinned archived 0.68; noise 0.32),
+ *     and a row out of the thread recedes by depth with the look of its read state: unread at 0.55 in its
+ *     own colour, read (archived or noise) at 0.3 and drained, pinned archived at 0.42. Only amounts are
+ *     changed, never a size, so nothing moves; and with no transition, so a row arriving receded does not
+ *     flash. A row the keys or the mouse are on, the focus is in, or that is being read aloud, answered or
+ *     asked for comes back, as a read row does.
  */
 :root {
   --strip-hit: 16px;
@@ -2401,23 +2407,40 @@ li.discord-message[data-root-continuation] .thread-replies {
   outline-offset: -2px;
 }
 
-/* A thread selected: the rest recede and drain, and their strips go grey (a resting mouse still shows
-   a strip's own colour, the way to select its thread instead: in the pointer's block, above). */
+/* A thread selected: the rest recede, and their strips go grey (a resting mouse still shows a strip's own
+   colour, the way to select its thread instead: in the pointer's block, above). `#2885`: by depth, each
+   in its read state's look. Unread, in its own colour: receded, never drawn as read. Each rule states all
+   three amounts at the selection's weight, which is over every read state's rule in 05-inbox-view.css; the
+   thread's own rows are named by no rule here, so they keep their read state's amounts. */
 #discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who]:not([data-thread-in]) {
+  --row-opacity: 0.55;
+  --row-filter: none;
+  --row-grey: 0;
+}
+
+/* Read, archived or noise: further, and drained, as before `#2885`. */
+#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who][data-archived="true"]:not([data-thread-in]),
+#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who][data-noise="true"]:not([data-thread-in]) {
   --row-opacity: 0.3;
   --row-filter: grayscale(1);
   --row-grey: 1;
 }
 
-#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who][data-thread-in] {
-  --row-opacity: 1;
+/* Pinned and archived: drained, and less deep, as a pinned archived row is beside an archived one (`#2613`). */
+#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who][data-pinned="true"][data-archived="true"]:not([data-thread-in]) {
+  --row-opacity: 0.42;
+  --row-filter: grayscale(1);
+  --row-grey: 1;
 }
 
 #discord-log[data-view="flat"][data-focus-thread] > li.discord-message:not([data-thread-in]) > .thread-strip::before {
   background: var(--thread-grey);
 }
 
-#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who]:not([data-thread-in]):is([data-selected="true"], :focus-within, [data-reading="true"], [data-replying], [data-pending="true"]) {
+/* The reader on a row out of the thread brings it back; the second selector weighs over the pinned archived
+   rule above. */
+#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who]:not([data-thread-in]):is([data-selected="true"], :focus-within, [data-reading="true"], [data-replying], [data-pending="true"]),
+#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who][data-pinned="true"][data-archived="true"]:not([data-thread-in]):is([data-selected="true"], :focus-within, [data-reading="true"], [data-replying], [data-pending="true"]) {
   --row-opacity: 1;
   --row-filter: none;
   --row-grey: 0;

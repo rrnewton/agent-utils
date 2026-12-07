@@ -1670,7 +1670,7 @@ const focusOf = (page) => ({
 
 const NO_FOCUS = { thread: null, rows: [], pressed: [] };
 
-test("`#299 all-thread-strip`: the stylesheet — a strip a hit area wide over the row's left border, its bar five times a border in its thread's colour, the lane kept on every row of All, the rest dimmed and drained around a selected thread, and a read row keeping its strip's colour", () => {
+test("`#299 all-thread-strip`: the stylesheet — a strip a hit area wide over the row's left border, its bar five times a border in its thread's colour, the lane kept on every row of All, the rest receding around a selected thread with the read look kept the read state's (`#2885`), and a read row keeping its strip's colour", () => {
   // The sizes: a hit area 16px wide, a bar of 5px, and under a finger 22px and 6px.
   const root = cssRules(CSS_UNCONDITIONAL, ":root").join("\n");
   assert.match(root, /--strip-hit:\s*16px/);
@@ -1710,17 +1710,38 @@ test("`#299 all-thread-strip`: the stylesheet — a strip a hit area wide over t
   for (const part of parts.filter((one) => !one.includes("data-read-run"))) {
     assert.match(part, /> :not\(\.thread-strip\)/, `${part.trim()} greys the strip with its row`);
   }
-  // Selected: the rest at 0.3 and drained, their strips grey; the thread's own at full strength; a row
-  // the keys, the mouse, the focus, the voice or a reply is on comes back. Amounts only: no size, no transition.
-  const rest = cssBlock('#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who]:not([data-thread-in])');
-  assert.equal(declaredIn(rest, "--row-opacity"), "0.3");
-  assert.equal(declaredIn(rest, "--row-filter"), "grayscale(1)");
-  assert.equal(declaredIn(rest, "--row-grey"), "1");
-  assert.equal(declaredIn(cssBlock('#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who][data-thread-in]'), "--row-opacity"), "1");
+  // Selected (`#2885 vibe-talk-dim-follows-read-state`): the rest recede, their strips grey, but the read
+  // look stays the read state's. An unread row out of the thread recedes by depth alone and keeps its
+  // colour (0.55); a read one, archived or noise, recedes further and drained (0.3), a pinned archived
+  // one less (0.42, `#2613`). The thread's own keep their read state's amounts: no rule over a row of the
+  // selected thread names a depth, so an archived reply there stays at 0.42 and an unread one at 1 (the
+  // forced 1 that stood here drew the owner's archived reply at full strength). A row the keys, the
+  // mouse, the focus, the voice or a reply is on comes back. Amounts only: no size, no transition.
+  const focused = '#discord-log[data-view="flat"][data-focus-thread] > li.discord-message[data-who]';
+  const rest = cssBlock(`${focused}:not([data-thread-in])`);
+  assert.equal(declaredIn(rest, "--row-opacity"), "0.55");
+  assert.equal(declaredIn(rest, "--row-filter"), "none");
+  assert.equal(declaredIn(rest, "--row-grey"), "0");
+  for (const state of ['[data-archived="true"]', '[data-noise="true"]']) {
+    const read = cssBlock(`${focused}${state}:not([data-thread-in])`);
+    assert.equal(declaredIn(read, "--row-opacity"), "0.3", `${state} out of the thread`);
+    assert.equal(declaredIn(read, "--row-filter"), "grayscale(1)", `${state} out of the thread`);
+    assert.equal(declaredIn(read, "--row-grey"), "1", `${state} out of the thread`);
+  }
+  const pinnedRead = cssBlock(`${focused}[data-pinned="true"][data-archived="true"]:not([data-thread-in])`);
+  assert.equal(declaredIn(pinnedRead, "--row-opacity"), "0.42");
+  assert.equal(declaredIn(pinnedRead, "--row-filter"), "grayscale(1)");
+  assert.equal(declaredIn(pinnedRead, "--row-grey"), "1");
+  for (const rule of CSS_CODE.match(/[^{}]*\[data-thread-in\][^{}]*\{[^{}]*\}/g) || []) {
+    const selectors = rule.slice(0, rule.indexOf("{")).split(/,(?![^(]*\))/).map((one) => one.trim());
+    if (selectors.some((one) => /\[data-thread-in\](?!\))/.test(one) && !one.includes(":not([data-thread-in])"))) {
+      assert.doesNotMatch(rule, /--row-(?:opacity|filter|grey)\s*:/, `a rule over the selected thread's own rows sets their read look: ${rule.trim()}`);
+    }
+  }
   assert.equal(declaredIn(cssBlock('#discord-log[data-view="flat"][data-focus-thread] > li.discord-message:not([data-thread-in]) > .thread-strip::before'), "background"),
     "var(--thread-grey)");
-  assert.match(CSS_CODE, /\[data-focus-thread\] > li\.discord-message\[data-who\]:not\(\[data-thread-in\]\):is\(\[data-selected="true"\], :focus-within, \[data-reading="true"\], \[data-replying\], \[data-pending="true"\]\) \{\s*--row-opacity: 1;\s*--row-filter: none;\s*--row-grey: 0;\s*\}/,
-    "a row the reader is on stays dimmed out of the selected thread");
+  assert.match(CSS_CODE, /\[data-focus-thread\] > li\.discord-message\[data-who\]:not\(\[data-thread-in\]\):is\(\[data-selected="true"\], :focus-within, \[data-reading="true"\], \[data-replying\], \[data-pending="true"\]\),\s*#discord-log\[data-view="flat"\]\[data-focus-thread\] > li\.discord-message\[data-who\]\[data-pinned="true"\]\[data-archived="true"\]:not\(\[data-thread-in\]\):is\(\[data-selected="true"\], :focus-within, \[data-reading="true"\], \[data-replying\], \[data-pending="true"\]\) \{\s*--row-opacity: 1;\s*--row-filter: none;\s*--row-grey: 0;\s*\}/,
+    "a row the reader is on stays dimmed out of the selected thread, a pinned archived one included");
   for (const block of CSS_CODE.match(/[^{}]*data-focus-thread[^{}]*\{[^{}]*\}/g) || []) {
     assert.doesNotMatch(block, /transition|font-size|padding|margin|height|width/, `the selection changes more than paint: ${block.trim()}`);
   }
