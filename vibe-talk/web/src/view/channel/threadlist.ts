@@ -15,8 +15,19 @@ import { noteRowBuilt } from "./rows.ts";
 
 /** How long a background read of one channel's thread list is reused by the selector. */
 export const THREAD_DIRECTORY_REFRESH_MS = 60000;
-/** How many threads the selector lists, newest activity first. */
+/** How many threads one picker page lists, newest activity first (`#2919
+ * thread-picker-pinned-paging`: the shortlist is a page now, not a cap). */
 export const THREAD_SELECT_LIMIT = 8;
+
+/** One answer of the pinned-threads route (`#2919 thread-picker-pinned-paging`). */
+export interface PinnedThreadsPayload {
+  threads: Array<{ id: unknown; hue?: unknown }>;
+  has_more: boolean;
+  next_before: string | null;
+  total: number;
+  revision: number;
+  notice?: string;
+}
 /** Longest name the selector shows, in characters. */
 export const THREAD_TITLE_CHARS = 28;
 
@@ -104,6 +115,9 @@ export interface ThreadListDependencies {
   readThreadPins?(channel: string): Promise<{ records: Array<{ thread_id: string; pinned: boolean }> }>;
   /** Set one thread's pin on the server (`#1550 thread-list-pins`). Optional, as above. */
   setThreadPin?(channel: string, threadId: string, pinned: boolean): Promise<unknown>;
+  /** One page of the channel's pinned threads from the server's copy (`#2919
+   * thread-picker-pinned-paging`). Optional: without it the Pinned filter is not offered. */
+  readPinnedThreads?(channel: string, before: string | null, limit: number): Promise<PinnedThreadsPayload>;
 }
 
 /** The thread list's commands and questions. */
@@ -291,6 +305,8 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     void readThreadPins(channel).then((payload) => {
       pinRecords = new Map((payload.records || []).map((r) => [String(r.thread_id), Boolean(r.pinned)]));
       pinChannel = channel;
+      // `#2919`: the records moved (or first landed): fetched pinned pages are stale.
+      invalidatePinnedPages();
       renderThreadSelect();
     }).catch(() => {
       // No list: defaults alone (bang-bound pinned) still order the picker.
@@ -305,8 +321,12 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const next = !threadIsPinned(choice);
     pinRecords.set(choice.id, next);
     renderThreadSelect();
-    void writeThreadPin(channel, choice.id, next).catch(() => {
+    void writeThreadPin(channel, choice.id, next).then(() => {
+      // `#2919`: the server's pinned set moved; the filtered pages refetch.
+      invalidatePinnedPages();
+    }).catch(() => {
       pinRecords.delete(choice.id);
+      invalidatePinnedPages();
       renderThreadSelect();
     });
   }
@@ -318,6 +338,239 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       ...choices.filter((choice) => threadIsPinned(choice)),
       ...choices.filter((choice) => !threadIsPinned(choice)),
     ];
+  }
+
+  // Picker paging and the Pinned filter (`#2919 thread-picker-pinned-paging`).
+  // The shortlist is pages of the history in the stable order `threadChoices`
+  // keeps (activity, then id, both descending). Each mode keeps its own page;
+  // the place — filter and page — survives close and reopen, per channel, for
+  // the life of the page. Pinned pages come from the server's cache-only
+  // pinned-threads route and are held here, never folded into the store.
+  interface PinnedPageData { choices: ThreadChoice[]; nextBefore: string | null }
+  interface PickerState {
+    pinnedOnly: boolean;
+    pageAll: number;
+    pagePinned: number;
+    pinnedPages: Map<number, PinnedPageData>;
+    pinnedById: Map<string, unknown>;
+    pinnedTotal: number | null;
+    loading: string;
+    failure: string;
+  }
+  const pickerStates = new Map<string, PickerState>();
+  // Where the next draw lands the pane after a page turn: Back (older) at its
+  // bottom, Forward (newer) at its top — the rows either side of the boundary
+  // are neighbours, so the reader continues across it.
+  let pickerScrollIntent: "bottom" | "top" | null = null;
+
+  function pickerState(): PickerState {
+    const channel = String(deps.selectedChannelId());
+    let state = pickerStates.get(channel);
+    if (!state) {
+      state = { pinnedOnly: false, pageAll: 1, pagePinned: 1,
+        pinnedPages: new Map(), pinnedById: new Map(), pinnedTotal: null,
+        loading: "", failure: "" };
+      pickerStates.set(channel, state);
+    }
+    return state;
+  }
+
+  function pickerFiltered(state: PickerState): boolean {
+    return state.pinnedOnly && typeof deps.readPinnedThreads === "function";
+  }
+
+  /** The held choices of the unfiltered page the state stands on, newest first. */
+  function unfilteredPageChoices(state: PickerState): ThreadChoice[] {
+    const held = threadChoices();
+    const lastHeld = Math.max(1, Math.ceil(held.length / THREAD_SELECT_LIMIT));
+    if (state.pageAll > lastHeld && !olderThreadsToRead()) state.pageAll = lastHeld;
+    if (state.pageAll < 1) state.pageAll = 1;
+    return held.slice((state.pageAll - 1) * THREAD_SELECT_LIMIT, state.pageAll * THREAD_SELECT_LIMIT);
+  }
+
+  /** How many unfiltered pages there are, once the walk has ended; else null. */
+  function unfilteredPageCount(): number | null {
+    const channel = String(deps.selectedChannelId());
+    if (!threadListLandedAt.has(channel) || olderThreadsToRead()) return null;
+    return Math.max(1, Math.ceil(threadChoices().length / THREAD_SELECT_LIMIT));
+  }
+
+  interface PickerPageView {
+    choices: ThreadChoice[];
+    label: string;
+    canBack: boolean;
+    canForward: boolean;
+    showPager: boolean;
+    loading: string;
+    failure: string;
+    emptyText: string;
+  }
+
+  function pickerPageView(state: PickerState): PickerPageView {
+    if (pickerFiltered(state)) {
+      const page = state.pinnedPages.get(state.pagePinned);
+      const choices = page ? page.choices : [];
+      const pages = state.pinnedTotal === null ? null
+        : Math.max(1, Math.ceil(state.pinnedTotal / THREAD_SELECT_LIMIT));
+      return {
+        choices,
+        label: pages === null ? `Page ${state.pagePinned}` : `Page ${state.pagePinned} of ${pages}`,
+        canBack: Boolean(page && page.nextBefore) || state.pinnedPages.has(state.pagePinned + 1),
+        canForward: state.pagePinned > 1,
+        showPager: (pages !== null && pages > 1) || state.pagePinned > 1,
+        loading: state.loading,
+        failure: state.failure,
+        emptyText: !state.loading && !state.failure && choices.length === 0 ? "No pinned threads" : "",
+      };
+    }
+    const choices = unfilteredPageChoices(state);
+    const held = threadChoices().length;
+    const pages = unfilteredPageCount();
+    const canBack = state.pageAll * THREAD_SELECT_LIMIT < held || olderThreadsToRead();
+    return {
+      choices,
+      label: pages === null ? `Page ${state.pageAll}` : `Page ${state.pageAll} of ${pages}`,
+      canBack,
+      canForward: state.pageAll > 1,
+      showPager: canBack || state.pageAll > 1 || (pages !== null && pages > 1),
+      loading: state.loading,
+      failure: state.failure,
+      emptyText: "",
+    };
+  }
+
+  /** Fetch pinned pages up to `target`, walking the route's keyset cursors. */
+  async function loadPinnedPage(state: PickerState, target: number, refresh = false): Promise<void> {
+    if (!deps.readPinnedThreads) return;
+    const channel = String(deps.selectedChannelId());
+    state.loading = "pinned";
+    state.failure = "";
+    renderThreadSelect();
+    try {
+      for (let page = 1; page <= target; page++) {
+        if (!refresh && state.pinnedPages.has(page)) continue;
+        const before = page === 1 ? null : state.pinnedPages.get(page - 1)?.nextBefore ?? null;
+        if (page > 1 && !before) break;
+        const payload = await deps.readPinnedThreads(channel, before, THREAD_SELECT_LIMIT);
+        if (String(deps.selectedChannelId()) !== channel) return;
+        if (refresh) {
+          for (const held of [...state.pinnedPages.keys()]) {
+            if (held > page) state.pinnedPages.delete(held);
+          }
+        }
+        const summaries = Array.isArray(payload.threads) ? payload.threads : [];
+        const choices = summaries.map((summary) => {
+          const id = String((summary as { id: unknown }).id);
+          state.pinnedById.set(id, summary);
+          return threadChoice(id, summary as never);
+        }).sort((a, b) =>
+          (Number.isFinite(b.at) ? b.at : 0) - (Number.isFinite(a.at) ? a.at : 0)
+          || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+        state.pinnedPages.set(page, {
+          choices,
+          nextBefore: typeof payload.next_before === "string" ? payload.next_before : null,
+        });
+        state.pinnedTotal = typeof payload.total === "number" ? payload.total : choices.length;
+      }
+      while (state.pagePinned > 1 && !(state.pinnedPages.get(state.pagePinned)?.choices.length)) {
+        state.pagePinned -= 1;
+      }
+    } catch (error) {
+      const detail = ((error as { detail?: string; message?: string })?.detail
+        || (error as { message?: string })?.message) || "the server did not answer";
+      state.failure = `Could not load pinned threads: ${detail.replace(/[.\s]+$/, "")}.`;
+    } finally {
+      if (String(deps.selectedChannelId()) === channel) {
+        state.loading = "";
+        renderThreadSelect();
+      }
+    }
+  }
+
+  /** Forget the fetched pinned pages; refetch the kept page while the filter stands open. */
+  function invalidatePinnedPages(): void {
+    const state = pickerState();
+    state.pinnedPages.clear();
+    if (pickerFiltered(state) && pickerPopup && !pickerPopup.hidden) {
+      void loadPinnedPage(state, state.pagePinned);
+    }
+  }
+
+  /** Back: further back in the history — fill a short page first, then turn. */
+  async function pickerBack(): Promise<void> {
+    const state = pickerState();
+    if (state.loading) return;
+    state.failure = "";
+    if (pickerFiltered(state)) {
+      const next = state.pagePinned + 1;
+      if (!state.pinnedPages.has(next)) await loadPinnedPage(state, next);
+      if (state.pinnedPages.get(next)?.choices.length) {
+        state.pagePinned = next;
+        pickerScrollIntent = "bottom";
+        renderThreadSelect();
+      }
+      return;
+    }
+    let view = pickerPageView(state);
+    if (!view.canBack) return;
+    const wasShort = view.choices.length < THREAD_SELECT_LIMIT;
+    if (!wasShort && state.pageAll * THREAD_SELECT_LIMIT < threadChoices().length) {
+      state.pageAll += 1;
+      pickerScrollIntent = "bottom";
+      renderThreadSelect();
+      return;
+    }
+    // The standing page is short, or full at the held end: read older pages
+    // until it fills (a short page fills where it stands) or the next page
+    // exists to turn to (a full page turns), or the walk ends.
+    state.loading = "older";
+    renderThreadSelect();
+    for (;;) {
+      const heldBefore = threadChoices().length;
+      await loadOlderThreads();
+      if (olderThreadsFailure()) {
+        state.loading = "";
+        state.failure = olderThreadsFailure();
+        renderThreadSelect();
+        return;
+      }
+      view = pickerPageView(state);
+      const done = wasShort
+        ? view.choices.length >= THREAD_SELECT_LIMIT
+        : state.pageAll * THREAD_SELECT_LIMIT < threadChoices().length;
+      if (done || !olderThreadsToRead() || threadChoices().length === heldBefore) break;
+    }
+    state.loading = "";
+    if (!wasShort && state.pageAll * THREAD_SELECT_LIMIT < threadChoices().length) {
+      state.pageAll += 1;
+    }
+    pickerScrollIntent = "bottom";
+    renderThreadSelect();
+  }
+
+  /** Forward: toward the newest page. Never reads — every page walked is held. */
+  function pickerForward(): void {
+    const state = pickerState();
+    if (state.loading) return;
+    state.failure = "";
+    if (pickerFiltered(state)) {
+      if (state.pagePinned <= 1) return;
+      state.pagePinned -= 1;
+    } else {
+      if (state.pageAll <= 1) return;
+      state.pageAll -= 1;
+    }
+    pickerScrollIntent = "top";
+    renderThreadSelect();
+  }
+
+  function togglePinnedFilter(): void {
+    const state = pickerState();
+    state.pinnedOnly = !state.pinnedOnly;
+    state.failure = "";
+    pickerScrollIntent = "bottom";
+    renderThreadSelect();
+    if (pickerFiltered(state)) void loadPinnedPage(state, state.pagePinned);
   }
 
   function threadIndex(): Map<string, ThreadChoice> {
@@ -367,7 +620,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
 
   function threadChoices(): ThreadChoice[] {
     const when = (choice: ThreadChoice): number => (Number.isFinite(choice.at) ? choice.at : 0);
-    return [...threadIndex().values()].sort((a, b) => when(b) - when(a));
+    // `#2919 thread-picker-pinned-paging`: the id tie-break makes the order total —
+    // the server copy's own order — so two draws of one store always agree on pages.
+    return [...threadIndex().values()].sort((a, b) =>
+      when(b) - when(a) || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
   }
 
   function openThreadChoice(): ThreadChoice | null {
@@ -423,8 +679,14 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       // before the threads — and only where the service has threads for
       // traces to sit in.
       options.push(["transcripts", "Transcripts"]);
-      const choices = orderedThreadChoices();
-      const shown = choices.slice(0, THREAD_SELECT_LIMIT);
+      // `#2919 thread-picker-pinned-paging`: the options mirror the pop-up's
+      // current page, so a thread chosen from any page is a real option value.
+      // Within the page the native menu keeps its pinned-first order.
+      const state = pickerState();
+      const shown = pickerFiltered(state)
+        ? pickerPageView(state).choices
+        : orderedThreadChoices().filter((choice) =>
+            unfilteredPageChoices(state).some((held) => held.id === choice.id));
       for (const choice of shown) options.push([`thread:${choice.id}`, threadLabel(choice, Infinity)]);
       const open = openThreadChoice();
       if (open && !shown.some((choice) => choice.id === open.id)) {
@@ -473,11 +735,8 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
   // the reader taps to close it.
   let pickerAbove = false;
 
-  function pinButton(choice: ThreadChoice, unread = ""): HTMLButtonElement {
-    const pinned = threadIsPinned(choice);
-    const button = document.createElement("button");
-    button.setAttribute("type", "button");
-    button.className = "thread-pin";
+  /** The push-pin glyph the pin buttons and the Pinned toggle wear. */
+  function pinIcon(): SVGSVGElement {
     const anySvg = typeof document.querySelector === "function" ? document.querySelector("svg") : null;
     const ns = anySvg ? anySvg.namespaceURI : null;
     const svg = (ns ? document.createElementNS(ns, "svg") : document.createElement("svg")) as unknown as SVGSVGElement;
@@ -488,7 +747,15 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const path = (ns ? document.createElementNS(ns, "path") : document.createElement("path")) as unknown as SVGPathElement;
     path.setAttribute("d", "M16 9V4h1c.55 0 1-.45 1-1s-.45-1-1-1H7c-.55 0-1 .45-1 1s.45 1 1 1h1v5c0 1.66-1.34 3-3 3H4c-.55 0-1 .45-1 1s.45 1 1 1h7v6c0 .55.45 1 1 1s1-.45 1-1v-6h7c.55 0 1-.45 1-1s-.45-1-1-1h-1c-1.66 0-3-1.34-3-3z");
     svg.append(path);
-    button.append(svg);
+    return svg;
+  }
+
+  function pinButton(choice: ThreadChoice, unread = ""): HTMLButtonElement {
+    const pinned = threadIsPinned(choice);
+    const button = document.createElement("button");
+    button.setAttribute("type", "button");
+    button.className = "thread-pin";
+    button.append(pinIcon());
     button.setAttribute("aria-pressed", String(pinned));
     const label = bangAgent(choice) ? `@${bangAgent(choice)}` : threadName(choice, Infinity);
     button.setAttribute("aria-label", pinned ? `Unpin ${label}` : `Pin ${label}`);
@@ -535,26 +802,35 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // it read the same values, so a pin or an unread change still redraws.
     interface DrawnChoice { choice: ThreadChoice; pinned: boolean; unread: string; read: boolean; facts: string; slug: string; title: string; hue: string; label: string }
     const drawn: DrawnChoice[] = [];
+    const state = pickerState();
+    const view = pickerPageView(state);
     if (deps.threading()) {
-      const choices = orderedThreadChoices();
-      const shown = choices.slice(0, THREAD_SELECT_LIMIT);
-      const open = openThreadChoice();
-      const listed = open && !shown.some((choice) => choice.id === open.id) ? [...shown, open] : shown;
+      // `#2919 thread-picker-pinned-paging`: the current page's threads. The open
+      // thread rides along off-page only unfiltered — under the Pinned filter an
+      // unpinned open thread must not appear.
+      const open = pickerFiltered(state) ? null : openThreadChoice();
+      const listed = open && !view.choices.some((choice) => choice.id === open.id)
+        ? [...view.choices, open] : view.choices;
       // Chronological, oldest at the top: the most recently modified thread
       // stands at the bottom of the pane, next to the fixed options. A pin
       // still marks its thread (and still toggles); it no longer reorders.
       const chronological = [...listed].sort((a, b) =>
-        (Number.isFinite(a.at) ? a.at : 0) - (Number.isFinite(b.at) ? b.at : 0));
+        (Number.isFinite(a.at) ? a.at : 0) - (Number.isFinite(b.at) ? b.at : 0)
+        || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
       const tally = deps.replyTally();
       for (const choice of chronological) {
         const unread = deps.sideCardUnread(choice, tally);
+        const serverHue = (choice.summary as { hue?: unknown } | null)?.hue;
         drawn.push({ choice, pinned: threadIsPinned(choice), unread,
           read: deps.threadIsRead(choice, unread), facts: threadFacts(choice as never) as string,
-          slug: threadSlug(choice), title: threadTitle(choice), hue: deps.threadHue(choice.id),
+          slug: threadSlug(choice), title: threadTitle(choice),
+          hue: typeof serverHue === "number" ? String(serverHue) : deps.threadHue(choice.id),
           label: threadLabel(choice, Infinity) });
       }
     }
-    const signature = JSON.stringify([current, fixed, drawn.map((d) =>
+    const signature = JSON.stringify([current, fixed, state.pinnedOnly, view.label, view.canBack,
+      view.canForward, view.showPager, view.loading, view.failure, view.emptyText,
+      typeof deps.readPinnedThreads === "function", drawn.map((d) =>
       [d.choice.id, d.pinned, d.unread, d.read, d.facts, d.slug, d.title, d.hue, d.label])]);
     if (signature === pickerDrawnSignature && pickerThreadsPane.childElementCount > 0) return;
     pickerDrawnSignature = signature;
@@ -574,14 +850,63 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     }));
     const rows: HTMLElement[] = [];
     if (deps.threading()) {
+      // `#2919 thread-picker-pinned-paging`: the THREADS heading carries the
+      // Pinned filter beside it and the pager under it, sticky with the heading
+      // so both stay reachable while the pane scrolls.
       const heading = document.createElement("div");
       heading.className = "thread-picker-group";
-      heading.textContent = "Threads";
+      const groupRow = document.createElement("div");
+      groupRow.className = "thread-picker-grouprow";
+      const groupLabel = document.createElement("span");
+      groupLabel.className = "thread-picker-grouplabel";
+      groupLabel.textContent = "Threads";
+      groupRow.append(groupLabel);
+      if (typeof deps.readPinnedThreads === "function") {
+        const toggle = document.createElement("button");
+        toggle.setAttribute("type", "button");
+        toggle.className = "thread-picker-pinned-toggle";
+        toggle.setAttribute("aria-pressed", String(state.pinnedOnly));
+        toggle.setAttribute("aria-label", state.pinnedOnly ? "Show all threads" : "Show only pinned threads");
+        const toggleText = document.createElement("span");
+        toggleText.className = "thread-picker-pinned-text";
+        toggleText.textContent = state.pinnedOnly && state.pinnedTotal !== null
+          ? `Pinned · ${state.pinnedTotal}` : "Pinned";
+        toggle.append(pinIcon(), toggleText);
+        toggle.addEventListener("click", () => togglePinnedFilter());
+        groupRow.append(toggle);
+      }
+      heading.append(groupRow);
+      if (view.showPager) {
+        const pager = document.createElement("div");
+        pager.className = "thread-picker-pager";
+        const backButton = document.createElement("button");
+        backButton.setAttribute("type", "button");
+        backButton.className = "thread-picker-pagebutton";
+        backButton.setAttribute("aria-label", "Older threads");
+        backButton.textContent = "‹ Back";
+        backButton.disabled = !view.canBack || Boolean(view.loading);
+        if (view.loading) backButton.setAttribute("aria-busy", "true");
+        backButton.addEventListener("click", () => { void pickerBack(); });
+        const pageLabel = document.createElement("span");
+        pageLabel.className = "thread-picker-pagelabel";
+        pageLabel.setAttribute("role", "status");
+        pageLabel.textContent = view.label;
+        const forwardButton = document.createElement("button");
+        forwardButton.setAttribute("type", "button");
+        forwardButton.className = "thread-picker-pagebutton";
+        forwardButton.setAttribute("aria-label", "Newer threads");
+        forwardButton.textContent = "Forward ›";
+        forwardButton.disabled = !view.canForward || Boolean(view.loading);
+        forwardButton.addEventListener("click", () => pickerForward());
+        pager.append(backButton, pageLabel, forwardButton);
+        heading.append(pager);
+      }
       rows.push(heading);
       for (const { choice, pinned, unread, read, facts, slug, title, hue, label } of drawn) {
         const row = document.createElement("div");
         row.className = "thread-picker-row thread-picker-thread";
         row.setAttribute("role", "option");
+        row.setAttribute("data-value", `thread:${choice.id}`);
         row.style.setProperty("--thread-hue", hue);
         if (pinned) row.setAttribute("data-pinned", "");
         if (`thread:${choice.id}` === current) {
@@ -625,6 +950,33 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         }
         rows.push(row);
       }
+      // `#2919`: the pane's own word for a page still loading, a read that
+      // failed (the standing rows stay, with a way to retry), or a filter with
+      // nothing in it.
+      const noteText = view.failure
+        || (view.loading
+          ? (view.loading === "pinned" ? "Loading pinned threads…" : "Loading older threads…")
+          : view.emptyText);
+      if (noteText) {
+        const note = document.createElement("div");
+        note.className = "thread-picker-note";
+        const words = document.createElement("span");
+        words.textContent = noteText;
+        note.append(words);
+        if (view.failure) {
+          const retry = document.createElement("button");
+          retry.setAttribute("type", "button");
+          retry.className = "thread-picker-retry";
+          retry.textContent = "Retry";
+          retry.addEventListener("click", () => {
+            state.failure = "";
+            if (pickerFiltered(state)) void loadPinnedPage(state, state.pagePinned, true);
+            else void pickerBack();
+          });
+          note.append(retry);
+        }
+        rows.push(note);
+      }
     }
     // A redraw while the popup stands (a pin toggled, a directory read
     // landed) keeps the reader's place in the pane: at the bottom it stays
@@ -638,7 +990,15 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const atBottom = hold + pickerThreadsPane.clientHeight >= pickerThreadsPane.scrollHeight - 2;
     pickerThreadsPane.replaceChildren(...rows);
     const max = Math.max(0, pickerThreadsPane.scrollHeight - pickerThreadsPane.clientHeight);
-    pickerThreadsPane.scrollTop = atBottom ? max : Math.min(hold, max);
+    // `#2919`: a page turn lands where reading continues across the boundary —
+    // Back at the new page's bottom, Forward at its top. Any other redraw
+    // keeps the reader's place as it always has.
+    if (pickerScrollIntent) {
+      pickerThreadsPane.scrollTop = pickerScrollIntent === "bottom" ? max : 0;
+      pickerScrollIntent = null;
+    } else {
+      pickerThreadsPane.scrollTop = atBottom ? max : Math.min(hold, max);
+    }
     if (!pickerPopup.hidden && pickerAbove) {
       const rect = select.getBoundingClientRect();
       pickerPopup.style.top = `${Math.max(8, rect.top - pickerPopup.offsetHeight - 4) + window.scrollY}px`;
@@ -703,6 +1063,11 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       }
       ensureThreadPins();
       drawThreadPickerPopup(select);
+      // `#2919`: reopening with the filter kept on draws the kept page at once
+      // and refetches it behind the draw, so pins changed on another device
+      // show without a blank pane.
+      const state = pickerState();
+      if (pickerFiltered(state)) void loadPinnedPage(state, state.pagePinned, true);
       const rect = select.getBoundingClientRect();
       popup.hidden = false;
       popup.style.width = "min(560px, calc(100vw - 16px))";
@@ -763,7 +1128,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     if (!value.startsWith("thread:")) return undefined;
     const id = value.slice("thread:".length);
     if (!deps.layoutColumns() && !deps.layoutThreadList() && deps.selection().view === "thread" && String(deps.selection().threadId) === id) return undefined;
-    const summary = deps.currentCanon().threads.find((held) => String((held as { id: unknown }).id) === id) || null;
+    // `#2919`: a pinned thread the store does not hold opens with the summary
+    // the pinned route fetched for it.
+    const summary = deps.currentCanon().threads.find((held) => String((held as { id: unknown }).id) === id)
+      || pickerState().pinnedById.get(id) || null;
     if (deps.layoutThreadList()) return deps.openThreadFromList(id, summary);
     const opened = openThread(id, summary);
     renderThreadSelect();

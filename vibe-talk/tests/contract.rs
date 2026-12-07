@@ -25,7 +25,8 @@ use vibe_talk::contract::{
     MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost, PendingPostResponse,
     PinChangeResponse, PinsResponse, ProposalSettled, ProviderDescription, ReplayUnavailable,
     ReplyDismissals, SearchResponse, SearchScope, ThreadLayoutEntry, ThreadLayoutFlags,
-    ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse, TimelineAround,
+    PinnedThreadsResponse, ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse,
+    TimelineAround,
     TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo, TranscriptsResponse,
     UpstreamClearAttemptView, UpstreamClearNowOutcome, UpstreamClearNowResponse,
     UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame, VoicePostPrefix,
@@ -957,6 +958,31 @@ fn samples() -> Value {
                 headline: None,
             }),
         ],
+        // `#2919 thread-picker-pinned-paging`: a full page with its continuation and
+        // notice, and an empty answer.
+        "PinnedThreadsResponse": [
+            to(&PinnedThreadsResponse {
+                channel: channel(),
+                threads: vec![ThreadSummary {
+                    pinned: Some(true),
+                    ..thread_summary(Some(plain.clone()))
+                }],
+                has_more: true,
+                next_before: Some("1790000000000:t1".into()),
+                total: 9,
+                revision: 1_790_000_000_000,
+                notice: Some("Some pinned threads may be missing from this server's copy.".into()),
+            }),
+            to(&PinnedThreadsResponse {
+                channel: channel(),
+                threads: Vec::new(),
+                has_more: false,
+                next_before: None,
+                total: 0,
+                revision: 0,
+                notice: None,
+            }),
+        ],
         "MessageLabelsResponse": [
             to(&MessageLabelsResponse {
                 channel_id: vibe_talk::model::ChannelId("100".into()),
@@ -1154,8 +1180,8 @@ fn samples() -> Value {
             to(&ThreadPinsResponse {
                 channel: channel(),
                 records: vec![
-                    vibe_talk::store::ThreadPinRecord { thread_id: "300".into(), pinned: true },
-                    vibe_talk::store::ThreadPinRecord { thread_id: "301".into(), pinned: false },
+                    vibe_talk::store::ThreadPinRecord { thread_id: "300".into(), pinned: true, updated_ms: 1_790_000_000_000 },
+                    vibe_talk::store::ThreadPinRecord { thread_id: "301".into(), pinned: false, updated_ms: 1_790_000_100_000 },
                 ],
                 revision: 1_790_000_000_000,
             }),

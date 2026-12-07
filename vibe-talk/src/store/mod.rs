@@ -1432,6 +1432,10 @@ pub struct ThreadPinRecord {
     pub thread_id: String,
     /// Whether the owner pinned it (`false` records an unpin of a default).
     pub pinned: bool,
+    /// When the owner last set this state, Unix milliseconds. `#2919
+    /// thread-picker-pinned-paging`: the only activity a pinned thread the
+    /// server's copy has never seen can be listed by.
+    pub updated_ms: i64,
 }
 
 /// A channel's explicit thread-pin records, and the revision they are at.

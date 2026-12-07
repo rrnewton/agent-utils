@@ -8655,8 +8655,10 @@ const pickerPageButton = (page, label) => page.documentElement.querySelectorAll(
   .find((button) => button.getAttribute("aria-label") === label) || null;
 const pickerPinnedToggle = (page) =>
   page.documentElement.querySelectorAll(".thread-picker-pinned-toggle")[0] || null;
-const pickerNote = (page) =>
-  (page.documentElement.querySelectorAll(".thread-picker-note")[0] || {}).textContent || "";
+const pickerNote = (page) => {
+  const note = page.documentElement.querySelectorAll(".thread-picker-note")[0];
+  return note ? [note, ...note.descendants()].map((node) => node.textContent).join("").trim() : "";
+};
 const pickerRetry = (page) =>
   page.documentElement.querySelectorAll(".thread-picker-retry")[0] || null;
 /** Open the picker's pop-up the way a finger does, and let its reads land. */

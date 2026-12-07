@@ -5156,6 +5156,24 @@ function createThreadList(deps) {
       if (!response.ok) throw new Error(`thread pins: ${response.status}`);
       return JSON.parse(await response.text());
     }),
+    // `#2919 thread-picker-pinned-paging`: one page of pinned threads from the
+    // server's copy. A failure carries the server's own words for the pane.
+    readPinnedThreads: deps.readPinnedThreads ?? (async (channel, before, limit) => {
+      const query = new URLSearchParams({ limit: String(limit) });
+      if (before) query.set("before", before);
+      const response = await ports.http.fetch(
+        `/api/v1/channels/${encodeURIComponent(channel)}/pinned-threads?${query}`,
+        { method: "GET", headers: { authorization: `Bearer ${keptToken()}` } },
+      );
+      if (!response.ok) {
+        let detail = "";
+        try {
+          detail = String(JSON.parse(await response.text()).detail || "");
+        } catch (_error) { /* the status alone still says it failed */ }
+        throw Object.assign(new Error(detail || `pinned threads: ${response.status}`), { detail });
+      }
+      return JSON.parse(await response.text());
+    }),
     setThreadPin: deps.setThreadPin ?? (async (channel, threadId, pinned) => {
       const response = await ports.http.fetch(
         `/api/v1/channels/${encodeURIComponent(channel)}/thread-pins/${encodeURIComponent(threadId)}`,

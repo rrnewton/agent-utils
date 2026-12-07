@@ -551,6 +551,97 @@
   width: 18px;
   height: 18px;
 }
+/* `#2919 thread-picker-pinned-paging`: the heading's Pinned filter and pager.
+   Targets stand at least 48px tall with 8px between them (UI rules R9/R10);
+   the toggle wears its rows' pin dress, gold when the filter is on. */
+.thread-picker-grouprow {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+}
+.thread-picker-pinned-toggle {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  min-height: 48px;
+  padding: 0.4rem 0.8rem;
+  background: var(--panel, Canvas);
+  color: var(--ink, CanvasText);
+  border: 1px solid var(--edge, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  cursor: pointer;
+}
+.thread-picker-pinned-toggle[aria-pressed="true"] {
+  background: var(--pin-bg);
+  color: var(--pin-ink);
+  border-color: var(--pin-edge);
+}
+.thread-picker-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  padding-top: 0.4rem;
+}
+.thread-picker-pagebutton {
+  flex: none;
+  min-height: 48px;
+  padding: 0.4rem 0.8rem;
+  background: var(--panel, Canvas);
+  color: var(--ink, CanvasText);
+  border: 1px solid var(--edge, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.95rem;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  cursor: pointer;
+}
+.thread-picker-pagebutton:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.thread-picker-pagelabel {
+  flex: none;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ink, CanvasText) 8%, transparent);
+  color: var(--ink, CanvasText);
+  font-size: 0.85rem;
+  font-weight: 600;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: nowrap;
+}
+.thread-picker-note {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.3rem 0;
+  padding: 0.5rem 0.6rem;
+  color: var(--muted, CanvasText);
+  font-size: 0.95rem;
+}
+.thread-picker-retry {
+  flex: none;
+  min-height: 48px;
+  padding: 0.4rem 0.8rem;
+  background: var(--panel, Canvas);
+  color: var(--ink, CanvasText);
+  border: 1px solid var(--edge, currentColor);
+  border-radius: 999px;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
 
 /* style.css dresses `select` and `input` but not `textarea`, so the prompt fields on the settings
    screen would otherwise be unstyled system boxes sitting between two that are not. */

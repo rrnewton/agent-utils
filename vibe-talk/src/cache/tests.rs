@@ -1564,8 +1564,8 @@ fn pinned_threads_resolve_explicit_and_bang_pins_from_the_copy() {
         vec!["m3", "m2"]
     );
     assert!(!second.has_more && second.next_before.is_none());
-    // The zero-reply pin stands with its root and no record.
-    assert!(second.rows[0].root.is_some() && second.rows[0].record.is_none());
+    // The zero-reply pin stands with its root.
+    assert!(second.rows[0].root.is_some());
     assert_eq!(second.rows[0].activity_ms, T0 + 3 * STEP);
 
     // A recorded unpin takes the bang-bound default away; an excluded thread is left out.

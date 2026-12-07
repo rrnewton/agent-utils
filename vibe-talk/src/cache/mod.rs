@@ -513,6 +513,47 @@ pub struct ThreadList {
     pub main_checked_ms: Option<i64>,
 }
 
+/// One effectively pinned thread as the file holds it ([`MessageCache::pinned_threads`]).
+/// `#2919 thread-picker-pinned-paging`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedThreadRow {
+    /// The thread.
+    pub thread_id: String,
+    /// Its thread record, when the file holds one.
+    pub record: Option<ThreadRecord>,
+    /// Its root as the file holds it; `None` when the root is not held, or held only
+    /// in part (a partial text is never handed out).
+    pub root: Option<CachedMessage>,
+    /// Latest activity the file can name for it, provider milliseconds: its record's,
+    /// its held messages', else the pin's own time.
+    pub activity_ms: i64,
+    /// When the owner pinned it (an explicit record's time; a bang-bound default's
+    /// root time), Unix milliseconds.
+    pub pin_ms: i64,
+}
+
+/// One keyset page of a channel's effectively pinned threads, newest activity first
+/// ([`MessageCache::pinned_threads`]). `#2919 thread-picker-pinned-paging`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PinnedThreads {
+    /// The page's threads, newest activity first (id descending on a tie).
+    pub rows: Vec<PinnedThreadRow>,
+    /// How many effectively pinned threads the answer's set holds.
+    pub total: u64,
+    /// Whether an older page exists.
+    pub has_more: bool,
+    /// The keyset continuation for the older page, when one exists.
+    pub next_before: Option<String>,
+    /// Whether the set may be short of the truth (a bang scan cut short, a partial
+    /// root, a blocked scope, a channel the file does not hold).
+    pub complete: bool,
+}
+
+/// The most `!@` roots one pinned-threads read examines for bang-bound defaults
+/// (`#2919`): the SQL prefilter bounds the scan to roots that can pin, and past this
+/// many the answer says it may be short rather than silently omitting one.
+pub const MAX_PINNED_BANG_CANDIDATES: usize = 4096;
+
 /// Where the full-history walk of one channel stands: the `backfill` table's row
 /// (`#595 cache-full-history`, schema 4). Times are local unless they say provider time.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -2905,6 +2946,34 @@ impl MessageCache {
                 !self.scope_blocked(chan, &Scope::Thread(record.thread_id.clone()).key())
             });
             list
+        })
+    }
+
+    /// One keyset page of `chan`'s effectively pinned threads, newest activity first:
+    /// explicit pin records (`explicit`, as `(thread_id, pinned, updated_ms)`) plus
+    /// bang-bound defaults resolved against held roots, minus recorded unpins and
+    /// `excluded` (transcript-classed threads, whose home is elsewhere). Every pin
+    /// is listed at the best level the file supports — record and root, root only,
+    /// record only, or bare by its pin time — and `complete` says when the set may
+    /// be short. Blocked while Main is; a thread whose own scope is blocked is left
+    /// out and the answer marked incomplete. `#2919 thread-picker-pinned-paging`.
+    #[must_use]
+    pub fn pinned_threads(
+        &self,
+        chan: &ChanKey,
+        explicit: &[(String, bool, i64)],
+        excluded: &std::collections::HashSet<String>,
+        limit: usize,
+        before: Option<(i64, &str)>,
+    ) -> Read<PinnedThreads> {
+        let blocked: std::collections::HashSet<String> = lock(&self.shared.blocks)
+            .scopes
+            .iter()
+            .filter(|(held, _)| held == chan)
+            .filter_map(|(_, key)| key.strip_prefix("thread:").map(str::to_owned))
+            .collect();
+        self.read_scope(chan, &Scope::Main.key(), |connection| {
+            reader::pinned_threads(connection, chan, explicit, excluded, &blocked, limit, before)
         })
     }
 

@@ -1030,6 +1030,294 @@ pub(crate) fn thread_list(
     })
 }
 
+/// One keyset page of `chan`'s effectively pinned threads ([`super::MessageCache::pinned_threads`]),
+/// in ONE read transaction. Bang-bound defaults are found exactly, not through the bounded
+/// binding scan: SQL prefilters to roots that can pin (`!@` first, top-level), Rust validates
+/// the agent name with the same rule the page derives a default pin by, and past
+/// [`super::MAX_PINNED_BANG_CANDIDATES`] examined roots the answer is marked incomplete.
+pub(crate) fn pinned_threads(
+    connection: &Connection,
+    chan: &ChanKey,
+    explicit: &[(String, bool, i64)],
+    excluded: &std::collections::HashSet<String>,
+    blocked: &std::collections::HashSet<String>,
+    limit: usize,
+    before: Option<(i64, &str)>,
+) -> rusqlite::Result<super::PinnedThreads> {
+    use std::collections::{BTreeMap, HashMap};
+
+    // The effective set before the file is consulted: explicit pins by their pin time.
+    let mut pin_ms: BTreeMap<String, i64> = BTreeMap::new();
+    let mut unpinned: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (id, pinned, updated_ms) in explicit {
+        if *pinned {
+            pin_ms.insert(id.clone(), *updated_ms);
+        } else {
+            unpinned.insert(id.as_str());
+        }
+    }
+    let page_of = |rows: Vec<super::PinnedThreadRow>, complete: bool| {
+        let total = u64::try_from(rows.len()).unwrap_or(u64::MAX);
+        let rest: Vec<super::PinnedThreadRow> = match before {
+            Some((ms, id)) => rows
+                .into_iter()
+                .filter(|row| {
+                    row.activity_ms < ms
+                        || (row.activity_ms == ms && row.thread_id.as_str() < id)
+                })
+                .collect(),
+            None => rows,
+        };
+        let has_more = rest.len() > limit;
+        let page: Vec<super::PinnedThreadRow> = rest.into_iter().take(limit).collect();
+        let next_before = if has_more {
+            page.last()
+                .map(|row| format!("{}:{}", row.activity_ms, row.thread_id))
+        } else {
+            None
+        };
+        super::PinnedThreads {
+            rows: page,
+            total,
+            has_more,
+            next_before,
+            complete,
+        }
+    };
+    let snapshot = connection.unchecked_transaction()?;
+    let Some(chan_id) = chan_id(&snapshot, chan)? else {
+        // The file does not hold this channel: the explicit pins stand bare, and the
+        // answer says it may be short (bang-bound defaults are unknowable here).
+        let mut rows: Vec<super::PinnedThreadRow> = pin_ms
+            .into_iter()
+            .filter(|(id, _)| !excluded.contains(id) && !blocked.contains(id))
+            .map(|(thread_id, pin_ms)| super::PinnedThreadRow {
+                thread_id,
+                record: None,
+                root: None,
+                activity_ms: pin_ms,
+                pin_ms,
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            b.activity_ms
+                .cmp(&a.activity_ms)
+                .then_with(|| b.thread_id.cmp(&a.thread_id))
+        });
+        snapshot.finish()?;
+        return Ok(page_of(rows, false));
+    };
+    let mut complete = true;
+    // Bang-bound defaults: roots that can pin, newest first, exact within the cap.
+    let mut bang_roots: HashMap<String, String> = HashMap::new();
+    {
+        let mut statement = snapshot.prepare(
+            "SELECT message_id, created_ms, thread_id, content, extra
+             FROM message
+             WHERE chan = ?1 AND (is_root = 1 OR thread_id IS NULL)
+               AND substr(content, 1, 2) = '!@'
+             ORDER BY created_ms DESC, numeric_id DESC LIMIT ?2",
+        )?;
+        let rows = statement.query_map(
+            params![
+                chan_id,
+                i64::try_from(super::MAX_PINNED_BANG_CANDIDATES + 1).unwrap_or(i64::MAX)
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                ))
+            },
+        )?;
+        let mut examined = 0_usize;
+        for row in rows {
+            let (message_id, created_ms, thread_id, content, extra) = row?;
+            examined += 1;
+            if examined > super::MAX_PINNED_BANG_CANDIDATES {
+                complete = false;
+                break;
+            }
+            if crate::threads::bang_agent_of(&content).is_none() {
+                continue;
+            }
+            let thread_id = thread_id
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    serde_json::from_str::<serde_json::Value>(&extra)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("thread")
+                                .and_then(|thread| thread.get("id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                })
+                .unwrap_or_else(|| message_id.clone());
+            pin_ms.entry(thread_id.clone()).or_insert(created_ms);
+            bang_roots.entry(thread_id).or_insert(message_id);
+        }
+    }
+    for id in &unpinned {
+        pin_ms.remove(*id);
+    }
+    let mut candidates: Vec<String> = pin_ms
+        .keys()
+        .filter(|id| {
+            if excluded.contains(*id) {
+                return false;
+            }
+            if blocked.contains(*id) {
+                complete = false;
+                return false;
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    candidates.sort();
+    // Records, roots and held activity for the candidates, in chunks.
+    let mut records: HashMap<String, ThreadRecord> = HashMap::new();
+    let mut roots: HashMap<String, CachedMessage> = HashMap::new();
+    let mut activity: HashMap<String, i64> = HashMap::new();
+    for chunk in candidates.chunks(500) {
+        let marks = chunk.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        {
+            let mut statement = snapshot.prepare(&format!(
+                "SELECT thread_id, root_id, reply_count, reply_count_exact, last_activity_ms
+                 FROM thread WHERE chan = ? AND thread_id IN ({marks})"
+            ))?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&chan_id];
+            binds.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
+            let rows = statement.query_map(binds.as_slice(), |row| {
+                Ok(ThreadRecord {
+                    thread_id: row.get(0)?,
+                    root_id: row.get::<_, Option<String>>(1)?.map(MessageId),
+                    reply_count: row
+                        .get::<_, Option<i64>>(2)?
+                        .and_then(|n| u64::try_from(n).ok()),
+                    reply_count_exact: row.get(3)?,
+                    last_activity_ms: row.get(4)?,
+                })
+            })?;
+            for row in rows {
+                let record = row?;
+                records.insert(record.thread_id.clone(), record);
+            }
+        }
+        {
+            let mut statement = snapshot.prepare(&format!(
+                "SELECT thread_id, MAX(created_ms) FROM message
+                 WHERE chan = ? AND thread_id IN ({marks}) GROUP BY thread_id"
+            ))?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&chan_id];
+            binds.extend(chunk.iter().map(|id| id as &dyn rusqlite::ToSql));
+            let rows = statement.query_map(binds.as_slice(), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            for row in rows {
+                let (id, newest) = row?;
+                activity.insert(id, newest);
+            }
+        }
+        // Roots by thread (a held root names its thread), then by record root id and
+        // by bang root id, for roots whose row names no thread.
+        let mut root_ids: Vec<(String, String)> = chunk
+            .iter()
+            .filter_map(|id| {
+                records
+                    .get(id)
+                    .and_then(|record| record.root_id.as_ref().map(|root| root.0.clone()))
+                    .or_else(|| bang_roots.get(id).cloned())
+                    .map(|root_id| (id.clone(), root_id))
+            })
+            .collect();
+        root_ids.sort();
+        root_ids.dedup();
+        let by_message: Vec<String> = root_ids.iter().map(|(_, root_id)| root_id.clone()).collect();
+        for (sql, keys) in [
+            (
+                format!(
+                    "SELECT {MESSAGE_COLUMNS}, m.thread_id FROM message m
+                     WHERE m.chan = ? AND m.is_root = 1 AND m.thread_id IN ({marks})"
+                ),
+                chunk.to_vec(),
+            ),
+            (
+                format!(
+                    "SELECT {MESSAGE_COLUMNS}, m.message_id FROM message m
+                     WHERE m.chan = ? AND m.message_id IN ({})",
+                    by_message.iter().map(|_| "?").collect::<Vec<_>>().join(",")
+                ),
+                by_message.clone(),
+            ),
+        ] {
+            if keys.is_empty() {
+                continue;
+            }
+            let mut statement = snapshot.prepare(&sql)?;
+            let mut binds: Vec<&dyn rusqlite::ToSql> = vec![&chan_id];
+            binds.extend(keys.iter().map(|id| id as &dyn rusqlite::ToSql));
+            let rows = statement.query_map(binds.as_slice(), |row| {
+                Ok((cached(&chan.channel_id, row)?, row.get::<_, String>(10)?))
+            })?;
+            for row in rows {
+                let (root, key) = row?;
+                let thread_id = root_ids
+                    .iter()
+                    .find(|(_, root_id)| root_id == &key)
+                    .map(|(id, _)| id.clone())
+                    .unwrap_or(key);
+                if candidates.contains(&thread_id) {
+                    roots.entry(thread_id).or_insert(root);
+                }
+            }
+        }
+    }
+    let mut rows: Vec<super::PinnedThreadRow> = candidates
+        .into_iter()
+        .map(|thread_id| {
+            let pin = pin_ms.get(&thread_id).copied().unwrap_or(0);
+            let record = records.remove(&thread_id);
+            let root = roots.remove(&thread_id).and_then(|root| {
+                if root.content_partial {
+                    complete = false;
+                    None
+                } else {
+                    Some(root)
+                }
+            });
+            let newest = [
+                record.as_ref().map(|record| record.last_activity_ms),
+                activity.get(&thread_id).copied(),
+                root.as_ref().map(|root| root.created_ms),
+            ]
+            .into_iter()
+            .flatten()
+            .max()
+            .unwrap_or(pin);
+            super::PinnedThreadRow {
+                thread_id,
+                record,
+                root,
+                activity_ms: newest,
+                pin_ms: pin,
+            }
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.activity_ms
+            .cmp(&a.activity_ms)
+            .then_with(|| b.thread_id.cmp(&a.thread_id))
+    });
+    snapshot.finish()?;
+    Ok(page_of(rows, complete))
+}
+
 /// How many threads the file holds for `chan`, and the latest activity among them, in ONE
 /// aggregate read: the channel-wide half of a serve-time channel summary (`#1986
 /// vibe-talk-one-page-complete-rows`). `(0, None)` for a channel the file does not hold.

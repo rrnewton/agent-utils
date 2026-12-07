@@ -3060,6 +3060,61 @@ impl Sink {
             .flatten()
     }
 
+    /// One keyset page of `channel`'s effectively pinned threads from the copy
+    /// ([`super::MessageCache::pinned_threads`]): the pinned-threads route's read,
+    /// cache-only — no upstream call on or behind it, and no refresh scheduled by
+    /// it. `None` when the channel has no verified route or no cache is open, and
+    /// the caller answers from the pin records alone. A channel narrowed to one
+    /// conversation has no thread list and answers empty. The route is rechecked
+    /// after the read, as the serve-time fact reads recheck theirs. `#2919
+    /// thread-picker-pinned-paging`.
+    pub async fn pinned_threads(
+        &self,
+        channel: &ChannelId,
+        explicit: Vec<(String, bool, i64)>,
+        excluded: std::collections::HashSet<String>,
+        limit: usize,
+        before: Option<(i64, String)>,
+    ) -> Option<super::PinnedThreads> {
+        let (key, account, shape) = {
+            let routes = self.state.routes();
+            let route = routes
+                .fills
+                .get(channel)
+                .filter(|route| self.verification(&route.key) == Verification::Verified)?;
+            (
+                route.key.clone(),
+                route.provider_account.clone(),
+                route.shape,
+            )
+        };
+        if shape == Shape::SlackThread {
+            return Some(super::PinnedThreads {
+                complete: true,
+                ..super::PinnedThreads::default()
+            });
+        }
+        let cache = self.cache()?;
+        let chan = ChanKey::new(key.clone(), channel.as_str());
+        let page = tokio::task::spawn_blocking(move || {
+            cache
+                .pinned_threads(
+                    &chan,
+                    &explicit,
+                    &excluded,
+                    limit,
+                    before.as_ref().map(|(ms, id)| (*ms, id.as_str())),
+                )
+                .served()
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let routes = self.state.routes();
+        let route = routes.fills.get(channel)?;
+        (route.key == key && route.provider_account == account).then_some(page)
+    }
+
     /// The cache and its key for `channel`, while the channel has a verified route and a cache
     /// is open: the serve-time fact reads' one door (`#1986
     /// vibe-talk-one-page-complete-rows`).

@@ -1333,6 +1333,37 @@ pub struct ThreadPinChangeResponse {
     pub revision: i64,
 }
 
+/// One keyset page of a channel's pinned threads:
+/// `GET /api/v1/channels/{id}/pinned-threads`. `#2919 thread-picker-pinned-paging`.
+///
+/// Answered from this server's own records and copy only, never by a read of the
+/// chat service: effective pins are the explicit records plus bang-bound defaults
+/// resolved against held roots, minus recorded unpins. Every pinned thread is
+/// listed at the best level the copy supports — with its root, rootless, or bare
+/// by its pin time — so a pinned thread gone quiet is always findable. Transcript-classed
+/// threads are excluded; their home is Transcripts.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PinnedThreadsResponse {
+    /// The channel, as configured here.
+    pub channel: ChannelInfo,
+    /// The page's summaries, oldest activity first within the page, as the
+    /// threads view orders its pages. Each carries the serve-time facts a
+    /// timeline threads page carries.
+    pub threads: Vec<crate::threads::ThreadSummary>,
+    /// Whether an older page exists.
+    pub has_more: bool,
+    /// The continuation for the older page, present exactly when one exists.
+    /// Opaque: pass it back as `before` unchanged.
+    pub next_before: Option<String>,
+    /// How many effectively pinned threads the answer's set holds.
+    pub total: u64,
+    /// The channel's thread-pin revision this answer is at.
+    pub revision: i64,
+    /// Present when the list may be incomplete: one short sentence for the reader.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
+}
+
 /// One thread's layout, before its bodies: `GET
 /// /api/v1/channels/{id}/threads/{thread_id}/layout`. `#2385 vibe-talk-thread-open-layout-first`.
 ///
@@ -2525,6 +2556,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<ChannelLayoutResponse>(),
         // `#2722 vibe-talk-summaries-health-live-push`. Appended, for the same reason.
         generator.subschema_for::<LiveSummariesHealthEvent>(),
+        // `#2919 thread-picker-pinned-paging`. Appended, for the same reason.
+        generator.subschema_for::<PinnedThreadsResponse>(),
     ]
 }
 

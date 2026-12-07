@@ -324,7 +324,8 @@ test("`#2919 thread-picker-pinned-paging`: the Pinned filter finds a pinned thre
   assert.deepStrictEqual(pickerRowIds(page), [all[11].id, all[10].id],
     "the filter did not list exactly the explicit pin and the bang-bound default, oldest first");
   assert.ok(pickerRows(page).every((row) => row.pinned), "a filtered row wears no pin");
-  assert.equal(pickerPageLabel(page), "Page 1 of 1");
+  assert.equal(pickerPageLabel(page), "", "a one-page filter still stands a pager up");
+  assert.equal(pickerPageButton(page, "Older threads"), null, "a one-page filter still offers Back");
   assert.equal(page.pinnedThreadsCalls.length, 1, "the filter read the pinned route more than once");
   const row = pickerRows(page).find((one) => one.value === `thread:${all[11].id}`).row;
   await row.descendants().find((node) => node.className === "thread-picker-open").click();
@@ -348,7 +349,8 @@ test("`#2919 thread-picker-pinned-paging`: unpinning in the filter empties it ho
   assert.ok(threadOptions(page).some(([value]) => value === `thread:${all[2].id}`),
     "the select lost the open thread's option under the filter");
   const row = pickerRows(page)[0].row;
-  await row.descendants().find((node) => node.className === "thread-pin").click();
+  await row.descendants().find((node) => node.className === "thread-pin")
+    .dispatch("click", { stopPropagation() {} });
   await page.settle();
   assert.deepStrictEqual(page.threadPinCalls, [{ method: "DELETE", id: all[11].id }], "the unpin was not written");
   assert.deepStrictEqual(pickerRowIds(page), [], "the unpinned row stayed in the filtered list");

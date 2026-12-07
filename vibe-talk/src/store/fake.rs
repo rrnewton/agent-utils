@@ -116,8 +116,9 @@ struct State {
     /// Menu-added labels, oldest first, and their revision. `#2279`.
     message_labels: Vec<super::MessageLabelRow>,
     message_label_revision: i64,
-    /// `(channel, thread)` to its explicit thread-pin state. `#1550 thread-list-pins`.
-    thread_pins: BTreeMap<(String, String), bool>,
+    /// `(channel, thread)` to its explicit thread-pin state and pin time. `#1550
+    /// thread-list-pins`, `#2919 thread-picker-pinned-paging`.
+    thread_pins: BTreeMap<(String, String), (bool, i64)>,
     /// Channel to its thread-pin revision.
     thread_pin_revisions: BTreeMap<String, i64>,
     /// Channel to its upstream-clear setting. `#232 upstream-mark-read`.
@@ -1522,9 +1523,10 @@ impl StateStore for FakeStore {
             .thread_pins
             .iter()
             .filter(|((held, _), _)| held == channel.as_str())
-            .map(|((_, thread), pinned)| ThreadPinRecord {
+            .map(|((_, thread), (pinned, updated_ms))| ThreadPinRecord {
                 thread_id: thread.clone(),
                 pinned: *pinned,
+                updated_ms: *updated_ms,
             })
             .collect();
         let revision = state
@@ -1559,9 +1561,9 @@ impl StateStore for FakeStore {
         let mut state = self.lock();
         armed(&mut state)?;
         let slot = (channel.as_str().to_owned(), thread_id.to_owned());
-        let changed = state.thread_pins.get(&slot) != Some(&pinned);
+        let changed = state.thread_pins.get(&slot).map(|(held, _)| held) != Some(&pinned);
         if changed {
-            state.thread_pins.insert(slot, pinned);
+            state.thread_pins.insert(slot, (pinned, now_ms()));
             let next = super::next_pin_revision(
                 state
                     .thread_pin_revisions

@@ -8993,6 +8993,89 @@ pub async fn pin_thread(
     })))
 }
 
+/// The pinned-threads read's query: a page size and the route's own keyset
+/// continuation. `#2919 thread-picker-pinned-paging`.
+#[derive(Debug, Deserialize)]
+pub struct PinnedThreadsQuery {
+    /// How many pinned threads to return. Defaults to the configured fetch limit.
+    pub limit: Option<u16>,
+    /// The `next_before` an earlier answer handed back, unchanged.
+    pub before: Option<String>,
+}
+
+/// The channel's pinned threads as summaries, one keyset page: read scope, answered
+/// from this server's own records and copy with no upstream call. `#2919
+/// thread-picker-pinned-paging`.
+///
+/// The summaries pass through the timeline route's serve-time pipeline in its order
+/// — transcript classes, hues, rendering, filed names, thread facts — so a pinned
+/// row agrees with the same thread's card everywhere else.
+pub async fn pinned_threads(
+    State(state): State<AppState>,
+    ReadScope(caller): ReadScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<PinnedThreadsQuery>,
+) -> Result<Response, ApiError> {
+    let before = match &query.before {
+        None => None,
+        Some(raw) => {
+            let parsed = raw.split_once(':').and_then(|(ms, id)| {
+                let ms: i64 = ms.parse().ok()?;
+                (ms >= 0
+                    && !id.is_empty()
+                    && id.len() <= 1024
+                    && !id.chars().any(char::is_control))
+                .then(|| (ms, id.to_owned()))
+            });
+            match parsed {
+                Some(before) => Some(before),
+                None => {
+                    return Err(ApiError::bad_request(
+                        "before must be a continuation returned by this route",
+                    ))
+                }
+            }
+        }
+    };
+    let limit = state.effective_limit(query.limit).min(ops::MAX_PAGE);
+    let (channel, mut answered) =
+        ops::pinned_threads(&state, &channel_id, usize::from(limit), before).await?;
+    let page = &mut answered.page;
+    attach_transcript_classes(&state, &channel.id, page, caller != Scope::TestRead).await;
+    exclude_transcripts(page, crate::threads::TimelineView::Threads);
+    ops::attach_page_hues(&state, caller, &channel.id, page).await;
+    if caller == Scope::TestRead {
+        crate::render::fill_page_readonly(&state.config, &state.headings, &channel, page);
+    } else {
+        crate::render::fill_page(&state.config, &state.headings, &channel, page);
+    }
+    let request = crate::threads::TimelineRequest {
+        view: crate::threads::TimelineView::Threads,
+        limit,
+        ..crate::threads::TimelineRequest::default()
+    };
+    state
+        .thread_names
+        .annotate(
+            &crate::summarize::threads::ThreadDeps::from_state(&state),
+            &channel.id,
+            &request,
+            page,
+            caller >= crate::auth::Scope::Write,
+        )
+        .await;
+    let thread_facts = ops::attach_thread_facts(&state, &channel.id, page).await;
+    Ok(no_store(Json(crate::contract::PinnedThreadsResponse {
+        channel,
+        threads: std::mem::take(&mut answered.page.threads),
+        has_more: answered.page.has_more,
+        next_before: answered.page.next_before.take(),
+        total: answered.total,
+        revision: thread_facts.revision,
+        notice: answered.notice,
+    })))
+}
+
 /// `DELETE /api/v1/channels/{channel_id}/thread-pins/{thread_id}` — unpin a thread.
 /// Idempotent, and RECORDS the unpin: a bang-bound thread (pinned by default)
 /// stays unpinned until it is pinned again.

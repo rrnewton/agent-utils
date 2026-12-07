@@ -9671,6 +9671,191 @@ pub async fn set_thread_pin(
     Ok((channel, change))
 }
 
+/// One keyset page of a channel's effectively pinned threads, as summaries on a
+/// threads page, with its paging. `#2919 thread-picker-pinned-paging`.
+pub struct PinnedThreadsPage {
+    /// The page's summaries, oldest activity first, ready for the serve-time
+    /// pipeline the timeline route applies (classes, hues, rendering, names,
+    /// facts).
+    pub page: TimelinePage,
+    /// How many effectively pinned threads the answer's set holds.
+    pub total: u64,
+    /// Present when the list may be incomplete: one short sentence for the reader.
+    pub notice: Option<String>,
+}
+
+/// The pinned threads of one channel, answered from this server's own records and
+/// copy. Read scope. `#2919 thread-picker-pinned-paging`.
+///
+/// Cache-only: this reads the store's pin records and the message cache, and it
+/// never calls the chat service — not on the answer's path and not behind it, and
+/// no refresh is scheduled by it. Effective pins are the explicit records plus
+/// bang-bound defaults resolved against held roots, minus recorded unpins;
+/// transcript-classed threads are excluded (their home is Transcripts). When the
+/// copy cannot be read (no verified route, no cache), the explicit pins answer
+/// bare by their pin times and the notice says the list may be short.
+pub async fn pinned_threads(
+    state: &AppState,
+    channel_id: &str,
+    limit: usize,
+    before: Option<(i64, String)>,
+) -> Result<(ChannelInfo, PinnedThreadsPage), OpError> {
+    let channel = allowed(state, channel_id).await?;
+    let pins = state.store.thread_pins(&channel.id).await?;
+    let explicit: Vec<(String, bool, i64)> = pins
+        .records
+        .iter()
+        .map(|record| {
+            (
+                record.thread_id.clone(),
+                record.pinned,
+                record.updated_ms,
+            )
+        })
+        .collect();
+    let excluded: std::collections::HashSet<String> = match state.store.transcript_threads().await {
+        Ok(rows) => rows
+            .into_iter()
+            .filter(|row| row.channel == channel.id)
+            .map(|row| row.thread_id)
+            .collect(),
+        Err(_) => std::collections::HashSet::new(),
+    };
+    let from_copy = state
+        .message_cache
+        .pinned_threads(&channel.id, explicit.clone(), excluded.clone(), limit, before.clone())
+        .await;
+    let (rows, total, has_more, next_before, notice) = match from_copy {
+        Some(page) => {
+            let notice = (!page.complete).then(|| {
+                "Some pinned threads may be missing from this server's copy.".to_owned()
+            });
+            (page.rows, page.total, page.has_more, page.next_before, notice)
+        }
+        None => {
+            // The store half stands alone: explicit pins bare by their pin times.
+            let mut bare: Vec<crate::cache::PinnedThreadRow> = explicit
+                .iter()
+                .filter(|(id, pinned, _)| *pinned && !excluded.contains(id))
+                .map(|(id, _, updated_ms)| crate::cache::PinnedThreadRow {
+                    thread_id: id.clone(),
+                    record: None,
+                    root: None,
+                    activity_ms: *updated_ms,
+                    pin_ms: *updated_ms,
+                })
+                .collect();
+            bare.sort_by(|a, b| {
+                b.activity_ms
+                    .cmp(&a.activity_ms)
+                    .then_with(|| b.thread_id.cmp(&a.thread_id))
+            });
+            let total = u64::try_from(bare.len()).unwrap_or(u64::MAX);
+            let rest: Vec<crate::cache::PinnedThreadRow> = match &before {
+                Some((ms, id)) => bare
+                    .into_iter()
+                    .filter(|row| {
+                        row.activity_ms < *ms
+                            || (row.activity_ms == *ms && row.thread_id.as_str() < id.as_str())
+                    })
+                    .collect(),
+                None => bare,
+            };
+            let has_more = rest.len() > limit;
+            let page: Vec<crate::cache::PinnedThreadRow> = rest.into_iter().take(limit).collect();
+            let next_before = if has_more {
+                page.last()
+                    .map(|row| format!("{}:{}", row.activity_ms, row.thread_id))
+            } else {
+                None
+            };
+            (
+                page,
+                total,
+                has_more,
+                next_before,
+                Some(
+                    "Pinned threads are listed from pin records only; this server's copy \
+                     could not be read."
+                        .to_owned(),
+                ),
+            )
+        }
+    };
+    let mut threads: Vec<ThreadSummary> = rows
+        .into_iter()
+        .map(|row| {
+            let (title, reply_count, reply_count_exact, root) = match (row.root, &row.record) {
+                (Some(root), record) => {
+                    let mut message = root.message;
+                    message.observed_ms = Some(root.observed_ms);
+                    let counted = message
+                        .thread
+                        .as_ref()
+                        .and_then(|thread| thread.reply_count);
+                    (
+                        crate::threads::root_title(&message),
+                        record
+                            .as_ref()
+                            .and_then(|record| record.reply_count)
+                            .or(counted),
+                        record.is_some_and(|record| {
+                            record.reply_count.is_some() && record.reply_count_exact
+                        }),
+                        Some(message),
+                    )
+                }
+                (None, Some(record)) => (
+                    "Thread".to_owned(),
+                    record.reply_count,
+                    record.reply_count.is_some() && record.reply_count_exact,
+                    None,
+                ),
+                (None, None) => ("Thread".to_owned(), None, false, None),
+            };
+            ThreadSummary {
+                class: None,
+                id: row.thread_id,
+                title,
+                reply_count,
+                reply_count_exact,
+                updated_at: crate::clock::iso_from_ms(row.activity_ms),
+                root,
+                display_name: None,
+                summary: None,
+                hue: None,
+                unread_count: None,
+                unread_exact: false,
+                last_reply_at: None,
+                last_reply_author: None,
+                last_reply_author_id: None,
+                last_reply_excerpt: None,
+                participants: Vec::new(),
+                participants_more: 0,
+                pinned: None,
+                root_done: None,
+                replies_done: None,
+                binding: None,
+            }
+        })
+        .collect();
+    threads.reverse();
+    Ok((
+        channel,
+        PinnedThreadsPage {
+            page: TimelinePage {
+                threads,
+                has_threads: total > 0,
+                has_more,
+                next_before,
+                ..TimelinePage::default()
+            },
+            total,
+            notice,
+        },
+    ))
+}
+
 /// Every hashtag label in the loaded history, counted, with the groups
 /// (`#1825`). Read scope. Counts aggregate the server's held copy across every
 /// channel it answers for; grouped spellings fold into their display.

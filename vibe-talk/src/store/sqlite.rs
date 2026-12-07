@@ -3473,7 +3473,7 @@ impl StateStore for SqliteStore {
         self.with_connection(move |connection| {
             let mut statement = connection
                 .prepare(
-                    "SELECT thread_id, pinned FROM thread_pins WHERE channel_id = ?1 \
+                    "SELECT thread_id, pinned, updated_ms FROM thread_pins WHERE channel_id = ?1 \
                      ORDER BY thread_id ASC",
                 )
                 .map_err(backend)?;
@@ -3482,6 +3482,7 @@ impl StateStore for SqliteStore {
                     Ok(ThreadPinRecord {
                         thread_id: row.get::<_, String>(0)?,
                         pinned: row.get::<_, i64>(1)? != 0,
+                        updated_ms: row.get::<_, i64>(2)?,
                     })
                 })
                 .map_err(backend)?;

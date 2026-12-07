@@ -612,6 +612,13 @@ fn routes(state: AppState) -> Router {
             "/api/v1/channels/{channel_id}/thread-pins/{thread_id}",
             axum::routing::put(api::pin_thread).delete(api::unpin_thread),
         )
+        // `#2919 thread-picker-pinned-paging`. The pinned threads as summaries,
+        // one keyset page: READ scope, answered from this server's own copy
+        // with no upstream call, and NO MCP TOOL, for the same reason.
+        .route(
+            "/api/v1/channels/{channel_id}/pinned-threads",
+            get(api::pinned_threads),
+        )
         // `#1825 vibe-talk-hashtag-labels`. READ to browse labels, WRITE to
         // combine/edit/dissolve groups, and NO MCP TOOL, for the pins' reason.
         .route("/api/v1/labels", get(api::labels))

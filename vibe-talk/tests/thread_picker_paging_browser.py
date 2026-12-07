@@ -404,9 +404,14 @@ def picker_walk(desk: Desk, api: PagingApi, full: bool) -> None:
     desk.shot("1-page1")
     if not full:
         page.click(".thread-picker-pinned-toggle")
-        state = expect_label(desk, "Page 1 of 1")
-        desk.check(row_ids(state) == [thread_id(20), thread_id(19)],
-                   f"the filter did not find both pinned threads: {row_ids(state)}")
+        desk.wait_for(
+            "() => [...document.querySelectorAll('.thread-picker-thread')]"
+            ".map((row) => row.getAttribute('data-value')).join(',')"
+            f" === 'thread:{thread_id(20)},thread:{thread_id(19)}'",
+            "the filter did not find both pinned threads", seconds=120)
+        desk.settled()
+        state = picker_state(desk)
+        desk.check(state["label"] is None, f"a one-page filter still stands a pager up: {state['label']}")
         desk.shot("2-filter")
         desk.notes.append("stills pass: page 1 and the Pinned filter")
         return
@@ -436,9 +441,13 @@ def picker_walk(desk: Desk, api: PagingApi, full: bool) -> None:
     desk.notes.append("paging both ways on the server's cursor; the reading row never moved")
 
     page.click(".thread-picker-pinned-toggle")
-    state = expect_label(desk, "Page 1 of 1")
-    desk.check(row_ids(state) == [thread_id(20), thread_id(19)],
-               f"the filter did not find the pinned threads off page 1: {row_ids(state)}")
+    desk.wait_for(
+        "() => [...document.querySelectorAll('.thread-picker-thread')]"
+        ".map((row) => row.getAttribute('data-value')).join(',')"
+        f" === 'thread:{thread_id(20)},thread:{thread_id(19)}'",
+        "the filter did not find the pinned threads off page 1", seconds=120)
+    desk.settled()
+    state = picker_state(desk)
     rows = state["rows"]
     assert isinstance(rows, list)
     desk.check(all(isinstance(row, dict) and row["pinned"] is True for row in rows),
@@ -455,9 +464,13 @@ def picker_walk(desk: Desk, api: PagingApi, full: bool) -> None:
     desk.wait_for("() => document.querySelector('.thread-picker-popup').hidden",
                   "Escape did not close the pop-up", seconds=120)
     page.click("#thread-select")
-    state = expect_label(desk, "Page 1 of 1")
-    desk.check(row_ids(state) == [thread_id(20), thread_id(19)],
-               "reopening lost the filtered place")
+    desk.wait_for(
+        "() => [...document.querySelectorAll('.thread-picker-thread')]"
+        ".map((row) => row.getAttribute('data-value')).join(',')"
+        f" === 'thread:{thread_id(20)},thread:{thread_id(19)}'",
+        "reopening lost the filtered place", seconds=120)
+    desk.settled()
+    state = picker_state(desk)
     desk.notes.append("the filtered place survives close and reopen")
 
     page.click(f".thread-picker-thread[data-value='thread:{thread_id(20)}'] .thread-picker-open")
