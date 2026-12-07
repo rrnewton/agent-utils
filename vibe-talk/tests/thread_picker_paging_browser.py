@@ -81,11 +81,30 @@ class PagingApi(PinApi):
                 "updated_at": reply_msg["timestamp"]})
         self.threads.sort(key=lambda t: str(t["updated_at"]), reverse=True)
         self.pin_times: dict[str, int] = {thread_id(20): 1_790_000_000_000}
+        # Fifty-five newer channel messages stand between the reader and every
+        # thread root, so Main's newest page (fifty) holds no root: the picker
+        # knows threads only from the directory walk, as on a busy channel.
+        for i in range(55):
+            filler = message(index, f"Channel chatter {i} about the release train")
+            index += 1
+            at = datetime(2026, 11, 20, 9, 0, tzinfo=timezone.utc) + timedelta(minutes=i)
+            filler["timestamp"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.messages.append(filler)
 
     def timeline(self, query: dict[str, list[str]]) -> Json:
         answer = super().timeline(query)
         answer["thread_pins_revision"] = self.thread_pins_revision
-        if query.get("view", ["main"])[0] != "threads":
+        view = query.get("view", ["main"])[0]
+        if view in ("main", "flat"):
+            rows = answer["messages"]
+            assert isinstance(rows, list)
+            limit = int(query.get("limit", ["50"])[0])
+            answer["messages"] = rows[-limit:]
+            answer["has_more"] = len(rows) > limit
+            answer["next_before"] = "older-main" if len(rows) > limit else None
+            answer["returned"] = len(answer["messages"])
+            return answer
+        if view != "threads":
             return answer
         before = query.get("before", [None])[0]
         rows = self.threads[10:] if before == CURSOR else self.threads[:10]
