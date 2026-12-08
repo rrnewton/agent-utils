@@ -48,6 +48,7 @@ mod catchup;
 
 #[path = "glossary_lookup.rs"]
 mod glossary_lookup;
+mod goto_refs;
 
 #[path = "route_health.rs"]
 mod route_health;

@@ -2848,6 +2848,16 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     pinnedThreadsCalls: [],
     /** `{status, error, detail}` for pinned-threads reads to answer with instead, or null. */
     pinnedThreadsFailure: null,
+    /**
+     * `#2927 goto-message`: the short references this fake server resolves, as the
+     * bridge's tables would: `"message:1863"` → `{channel, message, thread}`,
+     * `"thread:60"` → `{channel, thread}`, `"slug:runner-wedged"` →
+     * `{channel, thread}`. A number absent here is refused in the server's
+     * words, as the real route refuses it.
+     */
+    shortRefs: new Map(),
+    /** Every short-refs/resolve read's path, in order. */
+    gotoResolveCalls: [],
     /** Drop every request, as a lost connection does (`#2730`). */
     networkDown: false,
     /**
@@ -4430,6 +4440,43 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           threads: pageRows.map((row) => row.summary).reverse(),
           has_more: hasMore, next_before: hasMore && last ? `${last.at}:${last.id}` : null,
           total: all.length, revision: page.threadPinsRevision });
+      }
+      // `#2927 goto-message`. The resolve route, with the server's strictness: a
+      // number resolves only in the channel the read names, and every
+      // refusal carries plain words for the modal.
+      const gotoRoute = /^\/api\/v1\/channels\/([^/?]+)\/short-refs\/resolve(?:\?([^#]*))?$/.exec(String(path));
+      if (gotoRoute) {
+        page.gotoResolveCalls.push(String(path));
+        const channelId = decodeURIComponent(gotoRoute[1]);
+        const query = new URLSearchParams(gotoRoute[2] || "");
+        const answer = (kind, found) => json(200, { channel: page.channels[0], service: "discord",
+          kind, message: found.message ?? null, thread: found.thread ?? null });
+        const url = query.get("url");
+        if (url) {
+          const link = /^https:\/\/(?:[a-z]+\.)?discord\.com\/channels\/[^/]+\/([^/]+)\/([^/?#]+)$/.exec(url);
+          if (!link) return json(404, { error: "unresolved_ref", detail: "That link is not a message link this server recognises." });
+          if (link[1] !== channelId) return json(404, { error: "unresolved_ref", detail: "That link names a channel this server does not read." });
+          return answer("message", { message: link[2], thread: null });
+        }
+        const slug = query.get("slug");
+        if (slug) {
+          const found = page.shortRefs.get(`slug:${slug}`);
+          if (!found || String(found.channel) !== channelId) {
+            return json(404, { error: "unresolved_ref", detail: `No thread in this channel is called ${slug}.` });
+          }
+          return answer("thread", found);
+        }
+        const kind = query.get("kind");
+        const n = query.get("n");
+        if (!["message", "thread"].includes(kind) || !/^\d+$/.test(n || "")) {
+          return json(400, { error: "bad_request", detail: "kind must be message or thread, with its number n" });
+        }
+        const found = page.shortRefs.get(`${kind}:${n}`);
+        if (!found || String(found.channel) !== channelId) {
+          return json(404, { error: "unresolved_ref",
+            detail: kind === "thread" ? `No thread ${n} in this channel.` : `No message ${n} in this channel.` });
+        }
+        return answer(kind, found);
       }
       // `#240 reading-bookmark`. One bookmark, kept by the server's rule.
       const bookmarkRoute = /^\/api\/v1\/channels\/([^/?]+)\/bookmark(?:\?if_revision=(-?\d+))?$/.exec(String(path));
