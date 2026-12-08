@@ -23,6 +23,11 @@ def stop_refusal_message(
     reason = error.stop_reason if isinstance(error, AgentCtlError) else None
     if reason is None:
         reason = str(error)
+    # Defence in depth (#2743 r7): the reason can embed a stored
+    # record error; mask it through the shared scan like other stderr.
+    from agentctl.agent import display_token_shapes
+
+    reason = display_token_shapes(reason)
     if not reason.strip():
         reason = "stop refused without a reason"
     action = error.recovery_action if isinstance(error, AgentCtlError) else None

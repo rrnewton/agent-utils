@@ -168,6 +168,8 @@ def _collect_tokens(value: object, parent: str, tokens: list[str], ids: list[str
             elif "token" in _normalized_key(key):
                 if isinstance(item, str) and _loader_valid(item):
                     tokens.append(item)
+                if isinstance(item, list):
+                    tokens.extend(v for v in item if isinstance(v, str) and _loader_valid(v))
             if key in _ID_KEYS and isinstance(item, str) and len(item) >= 8:
                 ids.append(item)
             _collect_tokens(item, key, tokens, ids)
@@ -176,11 +178,35 @@ def _collect_tokens(value: object, parent: str, tokens: list[str], ids: list[str
             _collect_tokens(item, parent, tokens, ids)
 
 
+def _replace_known(text: str, token: str) -> str:
+    """Replace boundary-delimited occurrences of a known token (#2743 r7).
+
+    Whatever its length: a short generation like 200-2 is a token
+    when the document carries it. Boundaries keep substring
+    collisions (x200-2) readable.
+    """
+    if not token or token not in text:
+        return text
+    out = ""
+    rest = text
+    while True:
+        at = rest.find(token)
+        if at < 0:
+            return out + rest
+        before = rest[at - 1] if at > 0 else ""
+        after = rest[at + len(token)] if at + len(token) < len(rest) else ""
+        out += rest[:at]
+        if before not in "abcdefghijklmnopqrstuvwxyz0123456789-" and after not in "abcdefghijklmnopqrstuvwxyz0123456789-":
+            out += token_marker(token)
+        else:
+            out += token
+        rest = rest[at + len(token):]
+
+
 def _scrub_string(text: str, tokens: list[str], name: object) -> str:
     out = text
     for token in tokens:
-        if len(token) >= 8 and token in out:
-            out = out.replace(token, token_marker(token))
+        out = _replace_known(out, token)
     # An archive component NAME-<token> in archive context (a path
     # through archive/, a registry-relative archive/ row, or an
     # "archived as" evidence entry): the segment after the agent's
@@ -237,7 +263,7 @@ def redact_token_values(value: object) -> object:
             for key, sub in item.items():
                 if _is_token_key(key) and isinstance(sub, str) and sub:
                     out[key] = token_marker(sub)
-                elif (_is_token_list_key(key) or key == "chain") and isinstance(sub, list):
+                elif (_is_token_list_key(key) or key == "chain" or "token" in _normalized_key(key)) and isinstance(sub, list):
                     out[key] = [
                         token_marker(v) if isinstance(v, str) and (_is_token_list_key(key) or _loader_valid(v))
                         else walk(v, key, own)

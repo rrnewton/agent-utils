@@ -337,7 +337,11 @@ def test_json_classifies_tokens_by_meaning_not_enumeration() -> None:
         "token_value": FAKE_TOKEN,
         "recordToken": FAKE_TOKEN,
         "tokens": [FAKE_TOKEN],
+        "token_list": ["abc123xy"],
+        "tokensList": [FAKE_TOKEN],
         "headless": {"takeover": {"token": FAKE_TOKEN}},
+        "short": {"token": "200-2", "note": "generation 200-2 was replaced; x200-2 is a word"},
+        "dashed": {"name": "my-worker", "archive": f"/r/archive/my-worker-{FAKE_TOKEN}"},
         "error": f"generation {FAKE_TOKEN} was replaced; see .revives/abc123xy/new/agent.json",
         "message_id": FAKE_TOKEN,
         "token_env": "AGENT_TOKEN",
@@ -350,6 +354,13 @@ def test_json_classifies_tokens_by_meaning_not_enumeration() -> None:
     assert shown["token_value"] == marker
     assert shown["recordToken"] == marker
     assert shown["tokens"] == [marker]
+    assert shown["token_list"] == [token_marker("abc123xy")]
+    assert shown["tokensList"] == [marker]
+    assert shown["short"] == {
+        "token": token_marker("200-2"),
+        "note": f"generation {token_marker('200-2')} was replaced; x200-2 is a word",
+    }
+    assert shown["dashed"] == {"name": "my-worker", "archive": f"/r/archive/my-worker-{marker}"}
     assert shown["headless"] == {"takeover": {"token": marker}}
     error = shown["error"]
     assert isinstance(error, str)
