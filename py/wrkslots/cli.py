@@ -115369,7 +115369,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     from wrkslots import relay as _relay
     from wrkslots import slotimage as _slotimage
 
-    if args.command in _relay.RELAY_VERBS and _slotimage.box_kind() == "slot":
+    if (
+        isinstance(args.command, str)
+        and args.command in _relay.RELAY_VERBS
+        and _slotimage.box_kind() == "slot"
+    ):
         return _relay.shim(args)
     try:
         if getattr(args, "scan_seconds", None) is not None:

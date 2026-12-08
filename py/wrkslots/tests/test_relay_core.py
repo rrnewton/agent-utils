@@ -311,6 +311,16 @@ def test_traversal_slot_creates_nothing(tmp_path: Path) -> None:
     assert not (tmp_path / "evil").exists()
 
 
+def test_list_command_never_relays(tmp_path: Path) -> None:
+    # The run verb stores its command words as a list; the relay
+    # intercept must ignore non-string commands instead of crashing.
+    root = _fixture(tmp_path)
+    code = wrkslots_cli.main(
+        ["--project-root", str(root), "run", "slot-a", "--closed-set", "--", "true"]
+    )
+    assert code != 0
+
+
 def test_stale_pipe_replay_refuses() -> None:
     read_fd, write_fd = os.pipe()
     holder = subprocess.Popen(
