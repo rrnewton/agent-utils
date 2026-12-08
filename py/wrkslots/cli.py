@@ -30472,6 +30472,13 @@ def _read_process_parent(
 
 
 def _assert_caller_process(identity: ProcessIdentity, label: str) -> None:
+    if label == "owner":
+        from wrkslots import relay
+
+        proof = relay.current_proof()
+        if proof is not None and identity == proof.owner:
+            relay.assert_holder_current(proof)
+            return
     current: int | None = os.getpid()
     seen: set[int] = set()
     for _ in range(256):
@@ -54546,6 +54553,21 @@ def _assert_owner_auth(
             f"recorded owner is {state}: {detail}"
         )
     _assert_caller_process(supplied, "owner")
+    from wrkslots import relay
+
+    proof = relay.current_proof()
+    if proof is not None and supplied == proof.owner:
+        if not _cgroup_in_slot_box(
+            proof.holder.cgroup_path, record.slot_type, record.slot
+        ):
+            raise Refusal(
+                "relay proof holder is outside the slot slice; "
+                "the relayed command was not run"
+            )
+        if proof.slot != record.slot:
+            raise Refusal(
+                "relay proof names a different slot; the relayed command was not run"
+            )
     return supplied
 
 
@@ -54627,6 +54649,17 @@ def _cmd_adopt(args: argparse.Namespace) -> int:
         if confirmed_owner != owner:
             raise Refusal("owner process generation changed during adopt")
         _assert_caller_process(confirmed_owner, "owner")
+        from wrkslots import relay as _relay
+
+        _proof = _relay.current_proof()
+        if _proof is not None and confirmed_owner == _proof.owner:
+            if _proof.slot != record.slot or not _cgroup_in_slot_box(
+                _proof.holder.cgroup_path, record.slot_type, record.slot
+            ):
+                raise Refusal(
+                    "relay proof holder is outside the slot slice; "
+                    "the relayed adopt was not run"
+                )
         if task_scope is not None:
             _verify_task_scope_invocation(task_scope)
         # Every adopt precondition has passed; only now may the seal be
@@ -55262,6 +55295,30 @@ def _cmd_transfer_owner(args: argparse.Namespace) -> int:
                 f"a {previous_state} owner: {detail}; transfer-owner rebinds a task scope "
                 "only when its owner is provably dead"
             )
+        from wrkslots import relay as _relay
+
+        _proof = _relay.current_proof()
+        if _proof is not None:
+            if successor != _proof.owner or _proof.slot != record.slot:
+                raise Refusal(
+                    "relay proof does not bind this transfer successor; "
+                    "the relayed command was not run"
+                )
+            _relay.assert_holder_current(_proof)
+            if not _cgroup_in_slot_box(
+                _proof.holder.cgroup_path, record.slot_type, record.slot
+            ):
+                raise Refusal(
+                    "relay proof holder is outside the slot slice; "
+                    "the relayed command was not run"
+                )
+            basis = "slot-box"
+            if _read_process_identity(successor.pid) != successor:
+                raise Refusal("owner process generation changed during transfer-owner")
+            relay_ignored: tuple[tuple[str, bytes], ...] = ()
+            if rename:
+                relay_ignored = _assert_clean_tree_for_rebind(config, record)
+            return (rename, previous_state, released, basis, False, relay_ignored)
         try:
             _assert_caller_process(successor, "owner")
             basis = "caller-ancestry"
@@ -57999,18 +58056,26 @@ def _cmd_write_handoff(args: argparse.Namespace) -> int:
             "write-handoff --supersede-own-checkpoint requires a non-empty --reason"
         )
     owner = _capture_caller_process(args.owner_pid, "owner")
-    requested_source = Path(args.from_file).absolute()
-    contents, _source_identity = _read_regular_file_identity(
-        requested_source, "handoff input", HANDOFF_BYTES_LIMIT
-    )
-    try:
-        contents.decode("utf-8")
-    except UnicodeError as exc:
-        raise Refusal(f"handoff input is not UTF-8: {requested_source}: {exc}") from exc
-    source = _canonical_handoff_source(
-        requested_source, contents, _source_identity, "handoff input"
-    )
-    _assert_external_handoff_source(source)
+    from wrkslots import relay as _relay
+
+    _relay_handoff = _relay.current_handoff()
+    if _relay_handoff is not None:
+        contents = _relay_handoff.contents
+        _source_identity = _relay_handoff.identity
+        source = Path(_relay_handoff.source_path)
+    else:
+        requested_source = Path(args.from_file).absolute()
+        contents, _source_identity = _read_regular_file_identity(
+            requested_source, "handoff input", HANDOFF_BYTES_LIMIT
+        )
+        try:
+            contents.decode("utf-8")
+        except UnicodeError as exc:
+            raise Refusal(f"handoff input is not UTF-8: {requested_source}: {exc}") from exc
+        source = _canonical_handoff_source(
+            requested_source, contents, _source_identity, "handoff input"
+        )
+        _assert_external_handoff_source(source)
     # Queues without the configuration locks (#2000): the sidecar is built only from
     # the re-judged record and the supplied contents.
     with _mutation_locks(config, args.wait_lock, release_config_after_check=True):
@@ -112738,7 +112803,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         description=(
             "Bind the exact live process generation that will own a newly created slot. This is "
             "only valid for a slot created without --owner-pid and does not transfer an existing "
-            "owner."
+            "owner. In a slot box, adopt relays to the host."
         ),
         formatter_class=_HelpFormatter,
     )
@@ -112780,7 +112845,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "generation is not transferred plainly: a coordinator may rebind it with "
             "--reopen --coordinator-authorized --coordinator-pid <pid> --reason <why>, which "
             "starts a new generation, may rename the agent, and records who authorized it. "
-            "Otherwise generation, checkouts, holds and handoffs stay as they were."
+            "Otherwise generation, checkouts, holds and handoffs stay as they were. In a slot box, transfer-owner relays to the host; coordinator --reopen claims never relay."
         ),
         formatter_class=_HelpFormatter,
     )
@@ -112996,7 +113061,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "The caller must be the recorded owner process itself or its descendant: a heartbeat "
             "from a non-owner process is refused (\"owner PID not in the invoking process "
             "ancestry\"), so a lane whose sub-agent holds the slot must heartbeat from that "
-            "sub-agent, not from its coordinator or parent shell."
+            "sub-agent, not from its coordinator or parent shell. In a slot box, heartbeat relays to the host."
         ),
         formatter_class=_HelpFormatter,
     )
@@ -113171,7 +113236,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "remove refuses while any process -- the owner included -- has its working directory,\n"
             "an open file, or a mapping inside the slot, Git work is salvaged before deletion, and\n"
             "a hold keeps the slot. A held slot cannot be released. This command never removes,\n"
-            "salvages, or changes a checkout."
+            "salvages, or changes a checkout. In a slot box, release relays to the host."
         ),
         epilog=(
             "Example:\n"
@@ -113247,7 +113312,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "--supersede-own-checkpoint --reason TEXT, which advances the generation "
             "and leaves the superseded sidecar on disk as audit evidence; any other "
             "second or different sidecar refuses. This does not read, enqueue, "
-            "finish, or remove the slot."
+            "finish, or remove the slot. In a slot box, write-handoff relays to the host."
         ),
         help="write a generation-bound handoff outside the checkout",
         formatter_class=_HelpFormatter,
@@ -115252,6 +115317,10 @@ _PARENT_DEATH_COMMANDS = frozenset(
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command-line interface and return its process exit status."""
 
+    if os.environ.pop("WRKSLOTS_RELAY_HOST", None):
+        from wrkslots import relay
+
+        return relay.host_entry()
     held_config_lock = _take_held_config_lock_variable()
     parser = _build_parser()
     values = list(sys.argv[1:] if argv is None else argv)
@@ -115297,6 +115366,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if handler is None:
         parser.print_help()
         return 0
+    from wrkslots import relay as _relay
+    from wrkslots import slotimage as _slotimage
+
+    if args.command in _relay.RELAY_VERBS and _slotimage.box_kind() == "slot":
+        return _relay.shim(args)
     try:
         if getattr(args, "scan_seconds", None) is not None:
             _resolve_scan_seconds(args.scan_seconds)

@@ -4221,6 +4221,23 @@ The box stops accidents, not a process that sets out to leave it:
   census treat it; that is outside what the box guards against. Real use of a slot (a working
   directory or an open file inside it) is still found either way.
 
+### Owner verbs inside a slot box: the host relay
+
+The control directory is read-only inside a slot box, so the owner verbs
+cannot write their events there directly. Five verbs relay to the host
+instead: `adopt`, `heartbeat`, `write-handoff`, `release`, and
+`transfer-owner`. Inside a slot box each of them runs on the host through
+the user manager, with the same arguments, output, and exit status as a
+direct run. The host proves the caller from the relay pipe itself: a live
+holder process descended from the slot's recorded owner inside the slot's
+own cgroup slice, rechecked under the control locks. A relay for another
+slot, a forged owner, or a coordinator claim (`transfer-owner --reopen`)
+refuses. Every relay is logged with slot, argv, and verdict in
+`<control>/relay-log/<machine>.jsonl` (rotated at 1 MiB). When the user
+manager is unreachable the verb refuses and names the remediation: run it
+from the coordinator or restore the user manager. Other verbs keep their
+direct behavior, and a coordinator box never relays.
+
 ### Configuring the box
 
 `init` writes the full `sandbox` section, every default spelled out, into a new project's

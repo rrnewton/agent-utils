@@ -562,6 +562,8 @@
         "py/wrkslots/tests/test_recover_parent_death.py",
         "py/wrkslots/tests/test_recover_unbound_write_rust.py",
         "py/wrkslots/tests/test_recover_validate_write_rust.py",
+        "py/wrkslots/tests/test_relay_core.py",
+        "py/wrkslots/tests/test_relay_core_rust.py",
         "py/wrkslots/tests/test_release_frozen_rust.py",
         "py/wrkslots/tests/test_release_write_rust.py",
         "py/wrkslots/tests/test_remote_ssh.py",
