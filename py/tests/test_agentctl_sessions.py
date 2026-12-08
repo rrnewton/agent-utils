@@ -1259,6 +1259,19 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
     # Codex boxes behind the root relay, which resolves the harness
     # executable through the client before asking for the relay line.
     monkeypatch.setattr(fake, "_harness_executable", lambda harness: f"/bin/{harness}", raising=False)
+
+    def start_relay_agent(kind: str, pane_id: str, command_line: str, *, timeout: float = 30.0,
+                          on_observed: object = None, hooks_trust: object = None,
+                          on_hooks_trust: object = None, on_hooks_trust_refused: object = None) -> object:
+        # Mirror start_pane_agent: pin the relayed program and report the
+        # pane as the harness kind at idle.
+        if callable(on_observed):
+            on_observed(fake.custom_identity)
+        fake.infos[pane_id] = replace(fake.infos[pane_id], agent=kind, status="idle")
+        fake.custom_running = True
+        return fake.custom_identity
+
+    monkeypatch.setattr(fake, "start_relay_agent", start_relay_agent, raising=False)
     assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot), "--effort", "low", "--harness-arg=--yolo"]) == 0
     record = sessions.get("boxed")
     assert record.slot == "s3" and record.boxed_source == "team-default"
