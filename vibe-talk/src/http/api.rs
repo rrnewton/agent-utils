@@ -9117,11 +9117,7 @@ pub async fn resolve_short_ref(
             let kind: &'static str = match kind.as_str() {
                 "message" => "message",
                 "thread" => "thread",
-                _ => {
-                    return Err(ApiError::bad_request(
-                        "kind must be message or thread",
-                    ))
-                }
+                _ => return Err(ApiError::bad_request("kind must be message or thread")),
             };
             let number: u64 = n
                 .parse()
@@ -9130,11 +9126,7 @@ pub async fn resolve_short_ref(
                 .ok_or_else(|| ApiError::bad_request("n must be a whole number"))?;
             ops::RefQuery::Number { kind, n: number }
         }
-        _ => {
-            return Err(ApiError::bad_request(
-                "give kind and n, a slug, or a url",
-            ))
-        }
+        _ => return Err(ApiError::bad_request("give kind and n, a slug, or a url")),
     };
     let (channel, resolved) = ops::resolve_short_ref(&state, &channel_id, &asked).await?;
     Ok(no_store(Json(crate::contract::ShortRefResponse {

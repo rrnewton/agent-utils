@@ -46,7 +46,12 @@ impl Harness {
         }
     }
 
-    async fn resolve(&self, channel: &str, query: &str, token: Option<&str>) -> (StatusCode, Value) {
+    async fn resolve(
+        &self,
+        channel: &str,
+        query: &str,
+        token: Option<&str>,
+    ) -> (StatusCode, Value) {
         let uri = format!("/api/v1/channels/{channel}/short-refs/resolve?{query}");
         let mut builder = Request::builder().method("GET").uri(uri);
         if let Some(token) = token {
@@ -165,7 +170,9 @@ async fn a_pasted_chat_link_resolves_to_its_message() {
         READ_CHANNEL
     );
     let query = format!("url={}", urlencoding(&url));
-    let (status, body) = harness.resolve(READ_CHANNEL, &query, Some(READ_TOKEN)).await;
+    let (status, body) = harness
+        .resolve(READ_CHANNEL, &query, Some(READ_TOKEN))
+        .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["channel"]["id"], READ_CHANNEL);
     assert_eq!(body["message"], "9001");
@@ -177,7 +184,9 @@ async fn a_link_to_an_unread_channel_says_so() {
     let harness = Harness::new();
     let url = "https://discord.com/channels/100000000000000009/3333333333/9001";
     let query = format!("url={}", urlencoding(url));
-    let (status, body) = harness.resolve(READ_CHANNEL, &query, Some(READ_TOKEN)).await;
+    let (status, body) = harness
+        .resolve(READ_CHANNEL, &query, Some(READ_TOKEN))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(
         body["detail"]
@@ -192,7 +201,9 @@ async fn a_link_to_an_unread_channel_says_so() {
 async fn a_link_that_names_no_message_says_so() {
     let harness = Harness::new();
     let query = format!("url={}", urlencoding("https://example.invalid/some/page"));
-    let (status, body) = harness.resolve(READ_CHANNEL, &query, Some(READ_TOKEN)).await;
+    let (status, body) = harness
+        .resolve(READ_CHANNEL, &query, Some(READ_TOKEN))
+        .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
 }
 

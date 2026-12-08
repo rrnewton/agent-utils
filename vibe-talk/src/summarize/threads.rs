@@ -1094,10 +1094,7 @@ impl ThreadNames {
             .known
             .iter()
             .filter(|((held_channel, _), record)| {
-                held_channel == channel
-                    && record
-                        .as_ref()
-                        .is_some_and(|record| record.name == slug)
+                held_channel == channel && record.as_ref().is_some_and(|record| record.name == slug)
             })
             .map(|((_, thread), _)| thread.clone())
             .collect()
