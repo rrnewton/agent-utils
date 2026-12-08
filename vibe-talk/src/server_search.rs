@@ -358,6 +358,11 @@ fn scope_of(
                 top_level_only: searched.view == SearchView::All,
                 whole,
                 expanding: frontier.is_some_and(|f| f.cursor.is_some()),
+                stuck_reason: crate::backfill::stuck_reason(
+                    frontier,
+                    frontier.map_or(0, |f| f.effective_progress_ms()),
+                    now_ms,
+                ),
                 capped: count(outcome.capped),
                 partial: count(outcome.partial),
                 withheld: count(outcome.withheld),

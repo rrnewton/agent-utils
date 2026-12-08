@@ -430,7 +430,7 @@ fn a_file_of_schema_four_rebuilds_its_index_without_positions_and_keeps_its_rows
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(version, 5);
+    assert_eq!(version, 6, "the file migrated to the latest schema");
 }
 
 /// A head written before cache schema 3 does not say where the read that set it began listing, and

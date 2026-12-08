@@ -2024,6 +2024,14 @@ export interface MessageCacheHistory {
    * is under way.
    */
   reached?: string | null;
+  /**
+   * Of those channels, how many have a full-history walk that counts as stuck:
+   * ended with gaps still open, complete too long ago to count, or under way
+   * without proving a page for longer than a walk may go unproven. Counts
+   * only, as `channels` says: no channel is named. Absent from an older
+   * server, read as none.
+   */
+  stuck: number;
 }
 
 /**
@@ -3042,6 +3050,14 @@ export interface SearchScope {
    * `searched`, or `not_searched`, when `reason` says why.
    */
   state: string;
+  /**
+   * Why that walk counts as stuck, when it does: `no_progress` (under way, but
+   * no page proved for longer than a walk may go unproven), `gaps_open` (ended
+   * with gaps still open), or `complete_stale` (its completion is too old to
+   * count). A string rather than a closed set, as `reason` is. Absent when the
+   * walk does not count as stuck, and from an older server.
+   */
+  stuck_reason?: string | null;
   /**
    * Whether `held_from_ms` speaks for top-level messages only: in a channel with threads, no
    * claim says every reply of every thread is held.

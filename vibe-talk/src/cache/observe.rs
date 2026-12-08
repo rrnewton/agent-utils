@@ -928,6 +928,7 @@ mod tests {
                         .join(",")
                 ),
                 Observation::Frontier(frontier) => format!("frontier {:?}", frontier.cursor),
+                Observation::Progress { ms } => format!("progress {ms}"),
                 Observation::Threads { threads, .. } => format!(
                     "threads {}",
                     threads
@@ -964,6 +965,7 @@ mod tests {
                 | Observation::Threads { observed_ms, .. }
                 | Observation::Push { observed_ms, .. } => *observed_ms,
                 Observation::Frontier(frontier) => frontier.updated_ms,
+                Observation::Progress { ms } => *ms,
             };
             assert_eq!(observed, at);
         }

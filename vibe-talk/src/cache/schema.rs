@@ -261,6 +261,18 @@ CREATE TRIGGER message_fts_au AFTER UPDATE OF search_text ON message BEGIN
 END;
 ";
 
+/// Cache schema 6: when the full-history walk last proved a page, kept apart from when its
+/// record was last written (`#2855`).
+///
+/// - `backfill.last_progress_ms`: local time the walk last proved a page or thread page;
+///   `0` when none is recorded, as on a row written before this step.
+///
+/// Its compat is 3: code of schema 5 ignores the column, and its frontier writes leave it
+/// standing (an additive column with a default).
+const V6: &str = "
+ALTER TABLE backfill ADD COLUMN last_progress_ms INTEGER NOT NULL DEFAULT 0;
+";
+
 /// Every step this code knows, in order. Step `n` (from 1) brings a file to `user_version = n`.
 pub const STEPS: &[Step] = &[
     Step { sql: V1, compat: 1 },
@@ -268,6 +280,7 @@ pub const STEPS: &[Step] = &[
     Step { sql: V3, compat: 3 },
     Step { sql: V4, compat: 3 },
     Step { sql: V5, compat: 3 },
+    Step { sql: V6, compat: 3 },
 ];
 
 /// Why a file cannot be used.
@@ -612,5 +625,142 @@ mod tests {
         for (name, strict) in tables {
             assert_eq!(strict, 1, "{name} is not STRICT");
         }
+    }
+
+    #[test]
+    fn v6_frontier_file_opens_under_deployed_reader_b6a3a233() {
+        assert_eq!(STEPS[5].compat, 3);
+        let connection = Connection::open_in_memory().expect("memory");
+        for step in &STEPS[..5] {
+            connection.execute_batch(step.sql).expect("schema 5");
+        }
+        connection
+            .execute(
+                "INSERT INTO channel (provider_key, channel_id) VALUES ('slack', 'C1')",
+                [],
+            )
+            .expect("channel");
+        let chan_id: i64 = connection
+            .query_row("SELECT chan FROM channel", [], |row| row.get(0))
+            .expect("chan");
+        // The deployed (schema 5) frontier write: ten named columns, `chan` included.
+        let deployed_insert = "INSERT INTO backfill (chan, cursor, below_ms, cycle_started_ms,
+                                   cycle_pages, cycle_gaps, complete_ms, complete_started_ms,
+                                   complete_pages, updated_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?10, ?6, ?7, ?8, ?9)
+             ON CONFLICT (chan) DO UPDATE SET
+                cursor = excluded.cursor, below_ms = excluded.below_ms,
+                cycle_started_ms = excluded.cycle_started_ms, cycle_pages = excluded.cycle_pages,
+                cycle_gaps = excluded.cycle_gaps,
+                complete_ms = excluded.complete_ms,
+                complete_started_ms = excluded.complete_started_ms,
+                complete_pages = excluded.complete_pages, updated_ms = excluded.updated_ms";
+        connection
+            .execute(
+                deployed_insert,
+                rusqlite::params![
+                    chan_id,
+                    Some("c1"),
+                    1_000_i64,
+                    2_000_i64,
+                    3_i64,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>,
+                    5_000_i64,
+                    1_i64
+                ],
+            )
+            .expect("deployed frontier write");
+        connection.execute_batch(V6).expect("schema 6");
+        let chan = super::super::ChanKey::new("slack", "C1");
+        let frontier = super::super::reader::frontier(&connection, &chan)
+            .expect("read")
+            .expect("frontier");
+        assert_eq!(frontier.updated_ms, 5_000);
+        assert_eq!(frontier.last_progress_ms, 0);
+        assert_eq!(frontier.effective_progress_ms(), frontier.updated_ms);
+        // The new progress note: an update only, never an insert.
+        connection
+            .execute(
+                "UPDATE backfill SET last_progress_ms = MAX(last_progress_ms, ?1) WHERE chan = ?2",
+                rusqlite::params![9_000_i64, chan_id],
+            )
+            .expect("progress note");
+        // The deployed reader's nine columns still read the position as written.
+        type DeployedRow = (
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            Option<i64>,
+            Option<i64>,
+            Option<i64>,
+            i64,
+            i64,
+        );
+        let deployed: DeployedRow = connection
+            .query_row(
+                "SELECT cursor, below_ms, cycle_started_ms, cycle_pages, complete_ms,
+                        complete_started_ms, complete_pages, updated_ms, cycle_gaps
+                 FROM backfill WHERE chan = ?1",
+                [chan_id],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ))
+                },
+            )
+            .expect("deployed frontier read");
+        assert_eq!(
+            deployed,
+            (
+                Some("c1".to_owned()),
+                1_000,
+                2_000,
+                3,
+                None,
+                None,
+                None,
+                5_000,
+                1
+            )
+        );
+        // A deployed write on the schema 6 file moves the position and leaves the
+        // progress it does not know standing.
+        connection
+            .execute(
+                deployed_insert,
+                rusqlite::params![
+                    chan_id,
+                    Some("c2"),
+                    900_i64,
+                    2_000_i64,
+                    4_i64,
+                    None::<i64>,
+                    None::<i64>,
+                    None::<i64>,
+                    6_000_i64,
+                    1_i64
+                ],
+            )
+            .expect("deployed frontier rewrite");
+        let frontier = super::super::reader::frontier(&connection, &chan)
+            .expect("read")
+            .expect("frontier");
+        assert_eq!(frontier.cursor.as_deref(), Some("c2"));
+        assert_eq!(frontier.below_ms, 900);
+        assert_eq!(frontier.cycle_pages, 4);
+        assert_eq!(frontier.updated_ms, 6_000);
+        assert_eq!(frontier.last_progress_ms, 9_000);
+        assert_eq!(frontier.effective_progress_ms(), 9_000);
     }
 }

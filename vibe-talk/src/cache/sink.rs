@@ -664,7 +664,7 @@ fn fold_documents(
                 index.remove_message(channel_id.as_str(), id.as_str());
             }
         },
-        Observation::Threads { .. } | Observation::Frontier(_) => {}
+        Observation::Threads { .. } | Observation::Frontier(_) | Observation::Progress { .. } => {}
     }
 }
 
@@ -782,6 +782,12 @@ impl Fill {
     /// rests on: begin this fill before that read. `#595 cache-full-history`.
     pub fn offer_frontier(self, frontier: super::Frontier) -> bool {
         self.offer(vec![Observation::Frontier(frontier)])
+    }
+
+    /// Record when the full-history walk last proved a page, under the stamp of the read
+    /// it rests on: begin this fill before that read. `#2855`.
+    pub fn offer_progress(self, ms: i64) -> bool {
+        self.offer(vec![Observation::Progress { ms }])
     }
 
     /// Offer a read of the channel's most recent messages through `fetch_recent_dated`, which a

@@ -587,6 +587,13 @@ pub struct MessageCacheHistory {
     pub channels: u64,
     /// See `channels`.
     pub complete: u64,
+    /// Of those channels, how many have a full-history walk that counts as stuck:
+    /// ended with gaps still open, complete too long ago to count, or under way
+    /// without proving a page for longer than a walk may go unproven. Counts
+    /// only, as `channels` says: no channel is named. Absent from an older
+    /// server, read as none.
+    #[serde(default)]
+    pub stuck: u64,
     /// The oldest message a full walk still under way has reached, RFC 3339 UTC. Absent when none
     /// is under way.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -718,6 +725,13 @@ pub struct SearchScope {
     /// Whether the server's walk of the channel's history is under way, so `held_from_ms` is
     /// still moving back.
     pub expanding: bool,
+    /// Why that walk counts as stuck, when it does: `no_progress` (under way, but
+    /// no page proved for longer than a walk may go unproven), `gaps_open` (ended
+    /// with gaps still open), or `complete_stale` (its completion is too old to
+    /// count). A string rather than a closed set, as `reason` is. Absent when the
+    /// walk does not count as stuck, and from an older server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stuck_reason: Option<&'static str>,
     /// Messages tested whose index text was cut at its cap: a term only past it is not found.
     pub capped: u64,
     /// Messages held only as a live event brought them, matched on that text and never handed
@@ -756,6 +770,7 @@ impl SearchScope {
             top_level_only: false,
             whole: false,
             expanding: false,
+            stuck_reason: None,
             capped: 0,
             partial: 0,
             withheld: 0,

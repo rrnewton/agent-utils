@@ -1464,13 +1464,27 @@ pub(crate) fn frontier(
     let Some(id) = chan_id(connection, chan)? else {
         return Ok(None);
     };
+    // A file from before schema 6 has no progress column: its `updated_ms` is the
+    // progress such a record can vouch for.
+    let has_progress: bool = connection.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('backfill')
+                        WHERE name = 'last_progress_ms')",
+        [],
+        |row| row.get(0),
+    )?;
+    let columns = if has_progress {
+        "cursor, below_ms, cycle_started_ms, cycle_pages, complete_ms,
+         complete_started_ms, complete_pages, updated_ms, cycle_gaps, last_progress_ms"
+    } else {
+        "cursor, below_ms, cycle_started_ms, cycle_pages, complete_ms,
+         complete_started_ms, complete_pages, updated_ms, cycle_gaps"
+    };
     connection
         .query_row(
-            "SELECT cursor, below_ms, cycle_started_ms, cycle_pages, complete_ms,
-                    complete_started_ms, complete_pages, updated_ms, cycle_gaps
-             FROM backfill WHERE chan = ?1",
+            &format!("SELECT {columns} FROM backfill WHERE chan = ?1"),
             [id],
             |row| {
+                let updated_ms: i64 = row.get(7)?;
                 Ok(super::Frontier {
                     cursor: row.get(0)?,
                     below_ms: row.get(1)?,
@@ -1479,8 +1493,13 @@ pub(crate) fn frontier(
                     complete_ms: row.get(4)?,
                     complete_started_ms: row.get(5)?,
                     complete_pages: row.get(6)?,
-                    updated_ms: row.get(7)?,
+                    updated_ms,
                     cycle_gaps: row.get(8)?,
+                    last_progress_ms: if has_progress {
+                        row.get(9)?
+                    } else {
+                        updated_ms
+                    },
                 })
             },
         )

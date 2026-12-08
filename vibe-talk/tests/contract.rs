@@ -411,6 +411,7 @@ fn message_cache_status(open: bool) -> MessageCacheStatus {
             mode: "full",
             channels: 3,
             complete: 1,
+            stuck: 1,
             reached: Some("2025-03-02T10:00:00Z".into()),
             paused: None,
         }),
@@ -1736,6 +1737,7 @@ fn samples() -> Value {
                         as_of_ms: Some(1_790_000_000_000),
                         top_level_only: true,
                         expanding: true,
+                        stuck_reason: Some("no_progress"),
                         partial: 1,
                         resume_below_ms: Some(1_758_801_600_000),
                         ..SearchScope::empty(channel())

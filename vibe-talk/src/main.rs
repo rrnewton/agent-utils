@@ -1457,7 +1457,8 @@ fn cache_stats(mut args: impl Iterator<Item = String>) -> anyhow::Result<()> {
         (Some(path), None) => PathBuf::from(path),
         _ => anyhow::bail!("usage: vibe-talk cache-stats PATH"),
     };
-    let stats = vibe_talk::cache::stats::measure(&path).map_err(anyhow::Error::msg)?;
+    let stats = vibe_talk::cache::stats::measure(&path, jiff::Timestamp::now().as_millisecond())
+        .map_err(anyhow::Error::msg)?;
     println!("{}", serde_json::to_string_pretty(&stats)?);
     Ok(())
 }

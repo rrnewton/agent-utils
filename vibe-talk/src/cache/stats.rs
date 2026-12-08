@@ -75,6 +75,13 @@ pub struct ChannelFileStats {
     pub messages_per_day: Option<f64>,
     /// Where the full-history walk stands, when the file records one (schema 4).
     pub frontier: Option<super::Frontier>,
+    /// Local time the walk last proved a page, its record's `updated_ms` standing in on
+    /// a file from before schema 6. Absent when no walk records any progress.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_progress_ms: Option<i64>,
+    /// Why the walk is stuck, when it is: a code naming the stall. Absent otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuck_reason: Option<&'static str>,
 }
 
 fn size(path: &Path, suffix: &str) -> u64 {
@@ -92,7 +99,7 @@ fn count(value: i64) -> u64 {
 /// # Errors
 ///
 /// A sentence when the file cannot be opened or read as a cache file.
-pub fn measure(path: &Path) -> Result<FileStats, String> {
+pub fn measure(path: &Path, now_ms: i64) -> Result<FileStats, String> {
     let connection = Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -179,6 +186,12 @@ pub fn measure(path: &Path) -> Result<FileStats, String> {
             } else {
                 None
             };
+            let effective = frontier
+                .as_ref()
+                .map(|frontier| frontier.effective_progress_ms())
+                .filter(|effective| *effective != 0);
+            let stuck_reason =
+                crate::backfill::stuck_reason(frontier.as_ref(), effective.unwrap_or(0), now_ms);
             #[allow(clippy::cast_precision_loss)]
             channels.push(ChannelFileStats {
                 provider,
@@ -192,6 +205,8 @@ pub fn measure(path: &Path) -> Result<FileStats, String> {
                 days: days.map(|d| (d * 10.0).round() / 10.0),
                 messages_per_day: days.map(|d| (messages as f64 / d * 10.0).round() / 10.0),
                 frontier,
+                last_progress_ms: effective,
+                stuck_reason,
             });
         }
         channels

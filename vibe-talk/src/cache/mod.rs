@@ -577,6 +577,18 @@ pub struct Frontier {
     pub complete_pages: Option<i64>,
     /// When this record was written.
     pub updated_ms: i64,
+    /// Local time the walk last proved a page or thread page; `0` when none is recorded
+    /// (a row written before schema 6).
+    pub last_progress_ms: i64,
+}
+
+impl Frontier {
+    /// The walk's last proven progress: `last_progress_ms`, or `updated_ms` for a record
+    /// written before progress was kept apart.
+    #[must_use]
+    pub fn effective_progress_ms(&self) -> i64 {
+        self.last_progress_ms.max(self.updated_ms)
+    }
 }
 
 /// What the file holds of one channel. `#595 cache-full-history`.
@@ -655,6 +667,12 @@ pub enum Observation {
     /// they began drops it with them. Nothing an account could have read: times, a count and the
     /// provider's own continuation.
     Frontier(Frontier),
+    /// The walk's last proven-page time (local), offered under the stamp of the read that
+    /// proved it, as [`Observation::Frontier`] is: an erase since that read began drops it.
+    Progress {
+        /// Local time the walk last proved a page or thread page.
+        ms: i64,
+    },
 }
 
 impl Observation {
@@ -719,6 +737,7 @@ impl Observation {
             },
             Self::Threads { threads, .. } => 128 + threads.len() * 128,
             Self::Frontier(frontier) => 128 + frontier.cursor.as_ref().map_or(0, String::len),
+            Self::Progress { .. } => 128,
         }
     }
 }

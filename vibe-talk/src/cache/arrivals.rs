@@ -115,7 +115,9 @@ impl Arrivals {
                     .map(|id| (id.as_str().to_owned(), at, false))
                     .collect()
             }
-            Observation::Threads { .. } | Observation::Frontier(_) => Vec::new(),
+            Observation::Threads { .. }
+            | Observation::Frontier(_)
+            | Observation::Progress { .. } => Vec::new(),
         };
         Noted { ids }
     }

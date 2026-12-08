@@ -1531,7 +1531,18 @@ impl Writer<'_> {
                 Ok(())
             }
             Observation::Frontier(frontier) => self.store_frontier(chan_id, frontier),
+            Observation::Progress { ms } => self.note_progress(chan_id, *ms),
         }
+    }
+
+    /// Note when the full-history walk last proved a page, on the frontier record it
+    /// already has: a channel with none gets none from a progress note alone. `#2855`.
+    fn note_progress(&self, chan_id: i64, ms: i64) -> rusqlite::Result<()> {
+        self.conn.execute(
+            "UPDATE backfill SET last_progress_ms = MAX(last_progress_ms, ?1) WHERE chan = ?2",
+            params![ms, chan_id],
+        )?;
+        Ok(())
     }
 
     /// Record where the full-history walk of a channel stands. `#595 cache-full-history`.
@@ -1539,15 +1550,16 @@ impl Writer<'_> {
         self.conn.execute(
             "INSERT INTO backfill (chan, cursor, below_ms, cycle_started_ms, cycle_pages,
                                    cycle_gaps, complete_ms, complete_started_ms, complete_pages,
-                                   updated_ms)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?10, ?6, ?7, ?8, ?9)
+                                   updated_ms, last_progress_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?10, ?6, ?7, ?8, ?9, ?11)
              ON CONFLICT (chan) DO UPDATE SET
                 cursor = excluded.cursor, below_ms = excluded.below_ms,
                 cycle_started_ms = excluded.cycle_started_ms, cycle_pages = excluded.cycle_pages,
                 cycle_gaps = excluded.cycle_gaps,
                 complete_ms = excluded.complete_ms,
                 complete_started_ms = excluded.complete_started_ms,
-                complete_pages = excluded.complete_pages, updated_ms = excluded.updated_ms",
+                complete_pages = excluded.complete_pages, updated_ms = excluded.updated_ms,
+                last_progress_ms = MAX(backfill.last_progress_ms, excluded.last_progress_ms)",
             params![
                 chan_id,
                 frontier.cursor,
@@ -1558,7 +1570,8 @@ impl Writer<'_> {
                 frontier.complete_started_ms,
                 frontier.complete_pages,
                 frontier.updated_ms,
-                frontier.cycle_gaps
+                frontier.cycle_gaps,
+                frontier.last_progress_ms
             ],
         )?;
         Ok(())

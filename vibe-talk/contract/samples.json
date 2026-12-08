@@ -555,7 +555,8 @@
           "channels": 3,
           "complete": 1,
           "mode": "full",
-          "reached": "2025-03-02T10:00:00Z"
+          "reached": "2025-03-02T10:00:00Z",
+          "stuck": 1
         },
         "max_days": 14,
         "max_megabytes": 256,
@@ -1244,7 +1245,8 @@
         "channels": 3,
         "complete": 1,
         "mode": "full",
-        "reached": "2025-03-02T10:00:00Z"
+        "reached": "2025-03-02T10:00:00Z",
+        "stuck": 1
       },
       "max_days": 14,
       "max_megabytes": 256,
@@ -1863,6 +1865,7 @@
           "searched_back_to_ms": 1758801600000,
           "stale": 0,
           "state": "searched",
+          "stuck_reason": "no_progress",
           "top_level_only": true,
           "whole": false,
           "withheld": 0
