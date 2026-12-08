@@ -90,6 +90,32 @@ impl Harness {
     }
 }
 
+/// `#2951 vibe-talk-goto-refs-seed-race`: the seed configures a process-global
+/// reader, so one harness finishing must not empty the table under another
+/// still running. Seeded per test from a temporary directory, the finishing
+/// harness's drop deleted the seed file and the running one's next resolve
+/// reloaded an empty table.
+#[tokio::test]
+async fn a_finished_harness_does_not_empty_the_table_for_a_running_one() {
+    let running = Harness::new();
+    let (status, body) = running
+        .resolve(READ_CHANNEL, "kind=message&n=1863", Some(READ_TOKEN))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    {
+        let finished = Harness::new();
+        let (status, body) = finished
+            .resolve(READ_CHANNEL, "kind=message&n=1863", Some(READ_TOKEN))
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, body) = running
+        .resolve(READ_CHANNEL, "kind=message&n=1863", Some(READ_TOKEN))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["message"], "9001");
+}
+
 #[tokio::test]
 async fn a_message_number_resolves_in_its_channel() {
     let harness = Harness::new();
