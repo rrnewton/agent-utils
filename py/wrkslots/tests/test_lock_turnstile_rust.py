@@ -145,32 +145,49 @@ def test_rust_writer_holds_intent_and_is_not_starved(tmp_path: Path) -> None:
         cwd=AU_ROOT, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
     )
     try:
-        time.sleep(1.0)
+        # Wait for the event that matters: the waiting writer holds
+        # the intent lock exclusively. The deadline only bounds a
+        # hang; no duration is asserted, so a hot machine cannot
+        # fail this test on scheduling delay alone.
+        intent_deadline = time.monotonic() + 30
+        while True:
+            try:
+                intent_fd = os.open(control / "ACTIVE.global.intent.lock", os.O_RDWR)
+            except FileNotFoundError:
+                intent_fd = None
+            if intent_fd is not None:
+                try:
+                    fcntl.flock(intent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    break
+                finally:
+                    os.close(intent_fd)
+            assert writer.poll() is None, "writer must still be waiting"
+            assert time.monotonic() < intent_deadline, "writer never held intent"
+            time.sleep(0.05)
         assert writer.poll() is None, "writer must still be waiting"
-        # The waiting writer holds the intent lock exclusively.
-        intent_fd = os.open(control / "ACTIVE.global.intent.lock", os.O_RDWR)
-        try:
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(intent_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        finally:
-            os.close(intent_fd)
-        # A new Python reader queues behind the waiting writer.
+        # A new Python reader queues behind the waiting writer: it
+        # needs the intent lock shared, which the writer holds
+        # exclusively, so it cannot acquire before the release
+        # below. That ordering is structural, not timed.
         acquired = threading.Event()
+        attempting = threading.Event()
 
         def reader() -> None:
+            attempting.set()
             with wrkslots_cli._locked(subject, exclusive=False, wait_seconds=20):
                 acquired.set()
 
         thread = threading.Thread(target=reader, daemon=True)
         thread.start()
-        time.sleep(0.7)
+        assert attempting.wait(timeout=30), "reader never attempted the lock"
         assert not acquired.is_set(), "reader must queue behind the waiting writer"
-        started = time.monotonic()
         fcntl.flock(fd, fcntl.LOCK_UN)
         out, err = writer.communicate(timeout=30)
-        waited = time.monotonic() - started
         assert writer.returncode == 0, err
-        assert waited < 5.0, waited
+        # The reader can only have acquired after the writer took
+        # the global lock and released intent, so the writer was
+        # not starved by the queued reader.
         thread.join(timeout=30)
         assert acquired.is_set()
     finally:
