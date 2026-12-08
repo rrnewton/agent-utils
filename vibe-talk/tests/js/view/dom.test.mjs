@@ -436,6 +436,12 @@ test("chords: Ctrl and Cmd alike, letters by place only off ASCII, digits and br
   assert.equal(chordMatches({ key: "k", mod: true }, key({ key: "k", ctrlKey: true })), true);
   assert.equal(chordMatches({ key: "k", mod: true }, key({ key: "k", metaKey: true })), true, "Cmd is Ctrl");
   assert.equal(chordMatches({ key: "k" }, key({ key: "k", ctrlKey: true })), false, "a held Ctrl is another chord");
+  // `#2927 goto-message`: Ctrl+Cmd together, and neither alone nor with Alt.
+  assert.equal(chordMatches({ key: "m", mod: true, ctrlMeta: true }, key({ key: "m", ctrlKey: true, metaKey: true })), true);
+  assert.equal(chordMatches({ key: "m", mod: true, ctrlMeta: true }, key({ key: "m", metaKey: true })), false, "Cmd alone is the browser's");
+  assert.equal(chordMatches({ key: "m", mod: true, ctrlMeta: true }, key({ key: "m", ctrlKey: true })), false);
+  assert.equal(chordMatches({ key: "m", mod: true, ctrlMeta: true }, key({ key: "m", ctrlKey: true, metaKey: true, altKey: true })), false);
+  assert.equal(chordMatches({ key: "m", mod: true, alt: true }, key({ key: "µ", code: "KeyM", ctrlKey: true, altKey: true })), true, "AltGr's µ is read by place");
   assert.equal(chordMatches({ key: "e" }, key({ key: "у", code: "KeyE" })), true, "a layout for another script is read by place");
   assert.equal(chordMatches({ key: "z" }, key({ key: ";", code: "KeyZ" })), false, "ASCII punctuation is that character, not z");
   assert.equal(chordMatches({ key: "e", shift: true }, key({ key: "E", shiftKey: true })), true);
