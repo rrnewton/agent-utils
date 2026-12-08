@@ -1436,11 +1436,10 @@ async fn discovery_keeps_slacks_listing_for_searches_that_follow() {
     ask().await.expect("page");
     // `#2949 vibe-talk-channel-add-slow-slack-timeout`: past its keep, the listing is
     // answered from the kept pages while the refresh runs behind the answer, so the
-    // listing count rises a moment later rather than on the searching person's wait.
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while listings() < before + 4 && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    // listing count rises when the refresh runs rather than on the searching
+    // person's wait. (The route spawns the refresh; here it is run directly.)
+    assert_eq!(listings(), before + 3, "the stale answer waited on Slack");
+    brief.refresh_channel_directory().await;
     assert_eq!(listings(), before + 4, "the stale listing was never refreshed");
 }
 
@@ -1670,7 +1669,8 @@ async fn the_add_check_probe_spends_the_whole_history_ceiling() {
         matches!(diagnosis, Diagnosis::Readable { .. }),
         "{diagnosis:?}"
     );
-    // The ceiling is spent now: a budgeted check answers in time, not after the window.
+    // The ceiling is spent now: a budgeted check answers in time, not after the
+    // window — refused at once by the budget, or timed out by its own.
     let began = Instant::now();
     let (diagnosis, _) = probe_channel_with_wait(
         &client,
@@ -1679,7 +1679,10 @@ async fn the_add_check_probe_spends_the_whole_history_ceiling() {
     )
     .await;
     assert!(
-        matches!(diagnosis, Diagnosis::TimedOut(_)),
+        matches!(
+            diagnosis,
+            Diagnosis::TimedOut(_) | Diagnosis::RateLimited
+        ),
         "{diagnosis:?}"
     );
     assert!(

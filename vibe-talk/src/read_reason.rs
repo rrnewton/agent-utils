@@ -176,6 +176,18 @@ pub enum ReadReason {
     /// `users.info` that names it). `#1847 vibe-talk-slack-communication-audit`:
     /// these ran untagged, so the tally could not say what they were for.
     Identity,
+    /// The server: the one read that checks a channel being added can be read, while
+    /// the person waits on the add. A person's read in Slack's shared budget, unlike
+    /// the startup probe nobody waits on. `#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`.
+    AddCheck,
+    /// The server: listing the channels a person is browsing to add one. `#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`.
+    Directory,
+    /// The server: re-listing the channel directory behind an answer already given
+    /// from the kept listing, so the next search is warm. Background work in Slack's
+    /// shared budget. `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+    DirectoryRefresh,
     /// A reason was given, but it is not one the page sends.
     Other,
     /// No reason was given at all.
@@ -183,7 +195,7 @@ pub enum ReadReason {
 }
 
 /// Every reason, in declaration order. For tests and documentation.
-pub const ALL: [ReadReason; 34] = [
+pub const ALL: [ReadReason; 37] = [
     ReadReason::Enter,
     ReadReason::Poll,
     ReadReason::Live,
@@ -216,6 +228,9 @@ pub const ALL: [ReadReason; 34] = [
     ReadReason::Refresh,
     ReadReason::OlderWalk,
     ReadReason::Identity,
+    ReadReason::AddCheck,
+    ReadReason::Directory,
+    ReadReason::DirectoryRefresh,
     ReadReason::Other,
     ReadReason::Untagged,
 ];
@@ -257,6 +272,9 @@ impl ReadReason {
             Self::Refresh => "refresh",
             Self::OlderWalk => "older-walk",
             Self::Identity => "identity",
+            Self::AddCheck => "add-check",
+            Self::Directory => "directory",
+            Self::DirectoryRefresh => "directory-refresh",
             Self::Other => "other",
             Self::Untagged => "untagged",
         }

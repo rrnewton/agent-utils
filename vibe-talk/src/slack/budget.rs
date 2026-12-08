@@ -263,6 +263,9 @@ impl Priority {
             | ReadReason::Probe
             | ReadReason::ReplyMark
             | ReadReason::LivePoll => Self::Live,
+            // `#2949 vibe-talk-channel-add-slow-slack-timeout`: the listing re-read
+            // behind the channel browser yields like naming work.
+            ReadReason::DirectoryRefresh => Self::Background,
             ReadReason::Refresh => Self::Refresh,
             _ => Self::Interactive,
         }

@@ -10673,6 +10673,19 @@ pub async fn channel_directory(
         None => state.chat.discover_channels(&request).await,
     }
     .map_err(directory_error)?;
+    // The listing this answer may have left stale or part-warmed is re-listed behind
+    // it, so the next search walks kept pages (`#2949
+    // vibe-talk-channel-add-slow-slack-timeout`).
+    {
+        let state = state.clone();
+        let key = scope.map(|entry| entry.key.clone());
+        tokio::spawn(async move {
+            match key {
+                Some(key) => state.providers.refresh_channel_directory_of(&key).await,
+                None => state.chat.refresh_channel_directory().await,
+            }
+        });
+    }
     // Each listed channel and the service it is read through.
     let local: std::collections::BTreeMap<String, Option<String>> = state
         .all_channels()
@@ -10921,11 +10934,11 @@ pub async fn add_channel(
     // under the lock: so nothing that takes the lock waits on this wait, and the second attempt
     // answers from the list as it is then, whatever another add or removal did meanwhile.
     let started = tokio::time::Instant::now();
-    match add_channel_once(&state, &request, Some(started)).await? {
+    match add_channel_once(&state, &request, started, true).await? {
         AddAttempt::Answered(response) => Ok(response),
         AddAttempt::WaitThenAgain(wait, _) => {
             tokio::time::sleep(wait).await;
-            match add_channel_once(&state, &request, None).await? {
+            match add_channel_once(&state, &request, started, false).await? {
                 AddAttempt::Answered(response) => Ok(response),
                 // Not offered a wait, the second attempt never asks for one; were it to, its own
                 // refusal is the answer.
@@ -10945,12 +10958,13 @@ enum AddAttempt {
 }
 
 /// One attempt at [`add_channel`], whole: registration, the check, the store, under the
-/// lifecycle lock. `waiting_since` is when the person began waiting, when this attempt may still
-/// ask for the one wait; `None` on the attempt after it.
+/// lifecycle lock. `started` is when the person began waiting, which the check's budget
+/// and the one wait are both measured from; `may_wait` on the first attempt only.
 async fn add_channel_once(
     state: &AppState,
     request: &AddChannelRequest,
-    waiting_since: Option<tokio::time::Instant>,
+    started: tokio::time::Instant,
+    may_wait: bool,
 ) -> Result<AddAttempt, ApiError> {
     let label = request.label.trim();
     if label.is_empty() {
@@ -11087,9 +11101,9 @@ async fn add_channel_once(
                 let Some(asked) = error.retry_after() else {
                     return Err(ApiError::from(error));
                 };
-                let refusal = channel_check_rate_limited(service, Some(asked));
+                let refusal = channel_check_unchecked(service, false, Some(asked));
                 if let Some(wait) =
-                    waiting_since.and_then(|since| add_check_wait(since.elapsed(), Some(asked)))
+                    may_wait.then(|| add_check_wait(started.elapsed(), Some(asked))).flatten()
                 {
                     return Ok(AddAttempt::WaitThenAgain(wait, refusal));
                 }
@@ -11265,19 +11279,37 @@ async fn add_channel_once(
                 })?;
         }
     }
-    // The same read the startup check makes, against the one channel being added.
-    let (diagnosis, asked) =
-        crate::probe::probe_channel_with_wait(state.chat.as_ref(), &candidate).await;
-    if diagnosis == crate::probe::Diagnosis::RateLimited {
+    // The same read the startup check makes, against the one channel being added, as
+    // the waiting person's own read and inside what is left of their patience: a check
+    // queued behind the service's rate-limit budget must not hold them past it
+    // (`#2949 vibe-talk-channel-add-slow-slack-timeout`).
+    let check_budget = ADD_CHECK_PATIENCE
+        .saturating_sub(ADD_CHECK_ANSWER_MARGIN)
+        .saturating_sub(started.elapsed());
+    let (diagnosis, asked) = crate::probe::probe_channel_with_wait(
+        state.chat.as_ref(),
+        &candidate,
+        Some(check_budget),
+    )
+    .await;
+    if matches!(
+        diagnosis,
+        crate::probe::Diagnosis::RateLimited | crate::probe::Diagnosis::TimedOut(_)
+    ) {
         // `#2797 vibe-talk-channel-add-state`. A rate limit proves nothing about the channel, and
         // the startup check's remedy for it is advice for an operator. The check is a one-try read
         // (the startup probe's priority), so a limit ends it at once, however short. Undone either
         // way; a short limit, on the first attempt, is waited out once by [`add_channel`] with
         // this attempt's lock released; a longer one is answered at once with its wait, and the
-        // page asks again then.
+        // page asks again then. A check that ran out of the person's patience proves as
+        // little, and is answered the same way (`#2949`).
         rollback_registration(state, rollback_if_failed).await;
-        let refusal = channel_check_rate_limited(service, asked);
-        if let Some(wait) = waiting_since.and_then(|since| add_check_wait(since.elapsed(), asked)) {
+        let refusal = channel_check_unchecked(
+            service,
+            matches!(diagnosis, crate::probe::Diagnosis::TimedOut(_)),
+            asked,
+        );
+        if let Some(wait) = may_wait.then(|| add_check_wait(started.elapsed(), asked)).flatten() {
             return Ok(AddAttempt::WaitThenAgain(wait, refusal));
         }
         return Err(refusal);
@@ -11357,16 +11389,30 @@ fn add_check_wait(
     (elapsed + wait + ADD_CHECK_ANSWER_MARGIN <= ADD_CHECK_PATIENCE).then_some(wait)
 }
 
-/// The refusal of an add whose check the chat service rate-limited: 503, with the wait the service
-/// asked for as `Retry-After` when it named one. `#2797 vibe-talk-channel-add-state`.
-fn channel_check_rate_limited(service: &str, wait: Option<std::time::Duration>) -> ApiError {
+/// The refusal of an add whose check could not be made: 503, with the wait the service
+/// asked for as `Retry-After` when it named one. One code for a rate limit and for a
+/// check that ran out of the person's patience, because the page's one retry keys on
+/// it and both prove nothing about the channel; the words say which it was. `#2797
+/// vibe-talk-channel-add-state`, `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+fn channel_check_unchecked(
+    service: &str,
+    timed_out: bool,
+    wait: Option<std::time::Duration>,
+) -> ApiError {
     let error = ApiError::new(
         StatusCode::SERVICE_UNAVAILABLE,
         "channel_check_rate_limited",
-        format!(
-            "{service} is limiting how fast this app can read right now, so the channel could not \
-             be checked. It was not added; try again in a moment."
-        ),
+        if timed_out {
+            format!(
+                "{service} did not answer in time, so the channel could not be checked. \
+                 It was not added; try again in a moment."
+            )
+        } else {
+            format!(
+                "{service} is limiting how fast this app can read right now, so the channel could not \
+                 be checked. It was not added; try again in a moment."
+            )
+        },
     );
     match wait {
         Some(wait) => error.with_retry_after(wait),

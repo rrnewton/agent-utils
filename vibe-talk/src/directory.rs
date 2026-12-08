@@ -118,6 +118,25 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
         (at.elapsed() < self.keep).then(|| value.clone())
     }
 
+    /// The answer kept for `key` and how old it is, fresh or not: a caller that can
+    /// answer from a stale page while refreshing it behind the answer (`#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`) judges the age itself. `None` when
+    /// nothing is kept, including when keeping is off.
+    pub fn get_kept(&self, key: &K) -> Option<(V, Duration)> {
+        if self.keep.is_zero() {
+            return None;
+        }
+        let answers = self.answers.lock().ok()?;
+        let (at, value) = answers.get(key)?;
+        Some((value.clone(), at.elapsed()))
+    }
+
+    /// How long answers are kept.
+    #[must_use]
+    pub fn keep(&self) -> Duration {
+        self.keep
+    }
+
     /// Keep `value` as the answer for `key`, dropping any that have gone stale.
     pub fn put(&self, key: K, value: V) {
         if self.keep.is_zero() {

@@ -62,8 +62,22 @@ const FLAT_REMEMBERED_MAX: usize = 256;
 pub const ROOTS_KEEP: std::time::Duration = std::time::Duration::from_secs(2 * 60);
 /// Pages of `users.conversations` one discovery request may read while filtering.
 pub const DISCOVERY_PAGES: usize = 10;
-/// The page size asked of `users.conversations`.
-const DISCOVERY_PAGE_LIMIT: u16 = 100;
+/// The page size asked of `users.conversations`: the most it gives, so a listing
+/// walk is half the calls the hundred-wide page made it. `#2949
+/// vibe-talk-channel-add-slow-slack-timeout`.
+const DISCOVERY_PAGE_LIMIT: u16 = 200;
+/// How old a kept listing page may be and still be served while its refresh runs
+/// behind the answer: past its keep (`DIRECTORY_KEEP`), a search answers from the
+/// kept pages at once rather than waiting on Slack to re-list, and the refresh
+/// replaces them. Bounded, so a listing nobody refreshes is never served ancient.
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+const DIRECTORY_STALE_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+/// Pages one background listing refresh may fetch while warming the kept pages.
+const DIRECTORY_REFRESH_PAGES: usize = 25;
+/// How many directory entries name themselves at once (a group DM's members, a
+/// DM's person): naming serialized behind one another made a first search pay
+/// every lookup end to end. `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+const DIRECTORY_NAMING_CONCURRENCY: usize = 8;
 /// The longest one timeline request may take, all of its requests together. For a timeline read
 /// it is the budget ([`super::budget::within`]): past it, no request waits for room and a Flat
 /// read starts no costly thread read, and the read answers with what it has. `#2433`.
@@ -1860,6 +1874,11 @@ impl HttpSlackClient {
             .map(|query| query.to_lowercase());
         let limit = usize::from(request.limit.max(1));
         let mut entries = Vec::new();
+        // Whether this answer leaves the listing wanting its background refresh: a
+        // stale page served, or fresh pages fetched with more of the listing still
+        // unkept behind them. `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+        let mut want_refresh = false;
+        let mut fetched_fresh = false;
         for _ in 0..DISCOVERY_PAGES {
             let mut params = vec![
                 ("types", DISCOVERY_TYPES.to_owned()),
@@ -1869,10 +1888,15 @@ impl HttpSlackClient {
             if !position.c.is_empty() {
                 params.push(("cursor", position.c.clone()));
             }
-            let (value, fresh) = match self.directory_pages.get(&position.c) {
-                Some(kept) => (kept, false),
-                None => (self.call("users.conversations", &params).await?, true),
+            let (value, fresh) = match self.directory_pages.get_kept(&position.c) {
+                Some((kept, age)) if age < self.directory_pages.keep() => (kept, false),
+                Some((kept, age)) if age < DIRECTORY_STALE_MAX => {
+                    want_refresh = true;
+                    (kept, false)
+                }
+                _ => (self.call("users.conversations", &params).await?, true),
             };
+            fetched_fresh |= fresh;
             let channels = value
                 .get("channels")
                 .and_then(Value::as_array)
@@ -1887,8 +1911,21 @@ impl HttpSlackClient {
                 .and_then(Value::as_str)
                 .filter(|cursor| !cursor.is_empty())
                 .map(str::to_owned);
-            for (index, channel) in channels.iter().enumerate().skip(position.o) {
-                let Some(entry) = self.directory_entry(channel).await else {
+            // Named concurrently, applied in order: a page of group DMs names its
+            // members in parallel, and the resume index below is still the first
+            // entry past the one that filled the answer.
+            let naming: Vec<_> = channels
+                .iter()
+                .skip(position.o)
+                .map(|channel| self.directory_entry(channel))
+                .collect();
+            let named: Vec<Option<DirectoryEntry>> = stream::iter(naming)
+                .buffered(DIRECTORY_NAMING_CONCURRENCY)
+                .collect()
+                .await;
+            for (offset, entry) in named.into_iter().enumerate() {
+                let index = position.o + offset;
+                let Some(entry) = entry else {
                     continue;
                 };
                 if query
@@ -1908,6 +1945,9 @@ impl HttpSlackClient {
                     } else {
                         next.map(|c| DirectoryCursor { c, o: 0 })
                     };
+                    if want_refresh || (fetched_fresh && resume.is_some()) {
+                        self.want_directory_refresh();
+                    }
                     return Ok(DirectoryPage {
                         entries,
                         next_cursor: resume.map(|cursor| encode_directory(&cursor)).transpose()?,
@@ -1919,19 +1959,86 @@ impl HttpSlackClient {
                 Some(c) if c != position.c => position = DirectoryCursor { c, o: 0 },
                 Some(_) => return Err(shape("a paging cursor did not advance")),
                 None => {
+                    if want_refresh {
+                        self.want_directory_refresh();
+                    }
                     return Ok(DirectoryPage {
                         entries,
                         next_cursor: None,
                         truncated: false,
-                    })
+                    });
                 }
             }
+        }
+        if want_refresh || fetched_fresh {
+            self.want_directory_refresh();
         }
         Ok(DirectoryPage {
             entries,
             next_cursor: Some(encode_directory(&position)?),
             truncated: false,
         })
+    }
+
+    /// Note that a directory answer left the listing wanting its background refresh.
+    fn want_directory_refresh(&self) {
+        self.directory_refresh_wanted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Walk the listing's cursor chain once, fetching only pages missing or stale,
+    /// and keep what was fetched: the refresh behind a directory answer, so the
+    /// next search walks kept pages instead of Slack. Pages are put only while
+    /// `generation` is still the listing's (a forget ends the puts). `#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`.
+    pub(super) async fn refresh_directory_pages(
+        &self,
+        generation: u64,
+    ) -> Result<(), ChatError> {
+        use std::sync::atomic::Ordering;
+        let mut cursor = String::new();
+        let mut fetched: Vec<(String, Value)> = Vec::new();
+        for _ in 0..DIRECTORY_REFRESH_PAGES {
+            if self.directory_generation.load(Ordering::SeqCst) != generation {
+                return Ok(());
+            }
+            let value = match self.directory_pages.get(&cursor) {
+                Some(kept) => kept,
+                None => {
+                    let mut params = vec![
+                        ("types", DISCOVERY_TYPES.to_owned()),
+                        ("limit", DISCOVERY_PAGE_LIMIT.to_string()),
+                        ("exclude_archived", "true".to_owned()),
+                    ];
+                    if !cursor.is_empty() {
+                        params.push(("cursor", cursor.clone()));
+                    }
+                    let value = self.call("users.conversations", &params).await?;
+                    if value.get("channels").and_then(Value::as_array).is_none() {
+                        return Err(shape("users.conversations answer has no \"channels\" array"));
+                    }
+                    fetched.push((cursor.clone(), value.clone()));
+                    value
+                }
+            };
+            let next = value
+                .get("response_metadata")
+                .and_then(|metadata| metadata.get("next_cursor"))
+                .and_then(Value::as_str)
+                .filter(|next| !next.is_empty())
+                .map(str::to_owned);
+            match next {
+                Some(next) if next != cursor => cursor = next,
+                Some(_) => return Err(shape("a paging cursor did not advance")),
+                None => break,
+            }
+        }
+        if self.directory_generation.load(Ordering::SeqCst) == generation {
+            for (cursor, value) in fetched {
+                self.directory_pages.put(cursor, value);
+            }
+        }
+        Ok(())
     }
 
     /// One `users.conversations` entry as a directory entry; `None` when it has no usable id.

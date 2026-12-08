@@ -421,6 +421,15 @@ impl ChatRouter {
         self.discover_page(index, inner, request).await
     }
 
+    /// Refresh the listing of the provider under `key`, when its last directory
+    /// answer left it wanting one. `#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`.
+    pub async fn refresh_channel_directory_of(&self, key: &str) {
+        if let Some(index) = self.position(key) {
+            self.entries[index].client.refresh_channel_directory().await;
+        }
+    }
+
     /// One page from the provider at `index`, its entries' sources as registration should be
     /// handed them, and a cursor for its next page, or none after its last.
     async fn discover_page(
@@ -1147,6 +1156,12 @@ impl ChatClient for ChatRouter {
         }
     }
 
+    async fn refresh_channel_directory(&self) {
+        for entry in &self.entries {
+            entry.client.refresh_channel_directory().await;
+        }
+    }
+
     /// One provider's own policy; among several there is no one policy, and each channel is
     /// asked of its own provider (`state::added_channel_info`).
     fn added_channels_writable(&self) -> Option<bool> {
@@ -1498,6 +1513,9 @@ mod tests {
             request: &DirectoryRequest,
         ) -> Result<crate::directory::DirectoryPage, ChatError> {
             self.inner.discover_channels(request).await
+        }
+        async fn refresh_channel_directory(&self) {
+            self.inner.refresh_channel_directory().await
         }
         async fn identity(&self) -> Result<ChatIdentity, ChatError> {
             self.inner.identity().await

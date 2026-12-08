@@ -698,7 +698,8 @@ async fn probe_round(
     let mut asked = Vec::with_capacity(channels.len());
     let mut aborted = false;
     for channel in channels {
-        let (diagnosis, retry_after) = probe_one(chat, channel, budget).await;
+        let (diagnosis, retry_after) =
+            probe_one(chat, channel, budget, crate::read_reason::ReadReason::Probe).await;
         let is_token_failure = diagnosis == Diagnosis::InvalidToken;
         outcomes.push(ChannelProbe {
             channel: channel.clone(),
@@ -713,17 +714,23 @@ async fn probe_round(
     (ProbeReport { outcomes, aborted }, asked)
 }
 
-/// Probe one channel, with how long the provider asked to be left alone when the answer was a
-/// rate limit and it named a time.
+/// Probe one channel for a caller answering someone waiting on it, such as the route
+/// that adds a channel, with how long the provider asked to be left alone when the
+/// answer was a rate limit and it named a time.
 ///
-/// For a caller that answers someone waiting on this one channel, such as the route that adds a
-/// channel: a rate limit there is told to the caller with the wait, so it can ask again then,
-/// instead of reading as a channel that cannot be read.
+/// The read is the waiting person's ([`crate::read_reason::ReadReason::AddCheck`]),
+/// not the startup probe's: in Slack's shared budget it spends the whole ceiling
+/// rather than waiting behind live work's held-back share. `budget` bounds the whole
+/// read, queueing included: past it the answer is [`Diagnosis::TimedOut`], as a
+/// rate limit is told to the caller with its wait, so it can ask again instead of
+/// reading as a channel that cannot be read. `#2949
+/// vibe-talk-channel-add-slow-slack-timeout`.
 pub async fn probe_channel_with_wait(
     chat: &dyn ChatClient,
     channel: &ChannelInfo,
+    budget: Option<Duration>,
 ) -> (Diagnosis, Option<Duration>) {
-    probe_one(chat, channel, None).await
+    probe_one(chat, channel, budget, crate::read_reason::ReadReason::AddCheck).await
 }
 
 /// Read one channel's newest message and classify the answer, with how long the provider asked
@@ -732,9 +739,9 @@ async fn probe_one(
     chat: &dyn ChatClient,
     channel: &ChannelInfo,
     budget: Option<Duration>,
+    reason: crate::read_reason::ReadReason,
 ) -> (Diagnosis, Option<Duration>) {
-    let read =
-        crate::read_reason::ReadReason::Probe.scope(chat.probe_channel(&channel.id, PROBE_LIMIT));
+    let read = reason.scope(chat.probe_channel(&channel.id, PROBE_LIMIT));
     let answered = match budget {
         Some(budget) => match tokio::time::timeout(budget, read).await {
             Ok(answered) => answered,
@@ -1126,7 +1133,11 @@ pub async fn startup_check_patiently(
         for &index in &limited {
             let channel = report.outcomes[index].channel.clone();
             let (diagnosis, retry_after) =
-                crate::read_reason::hurry(hurried, probe_one(chat, &channel, None)).await;
+                crate::read_reason::hurry(
+                    hurried,
+                    probe_one(chat, &channel, None, crate::read_reason::ReadReason::Probe),
+                )
+                .await;
             let is_token_failure = diagnosis == Diagnosis::InvalidToken;
             report.outcomes[index].diagnosis = diagnosis;
             asked[index] = retry_after;

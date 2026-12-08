@@ -1068,6 +1068,13 @@ pub trait ChatClient: Send + Sync {
     /// a provider that keeps nothing has nothing to forget.
     fn forget_channel_directory(&self) {}
 
+    /// Re-list the channel directory behind an answer already given, when that answer
+    /// left the listing wanting one (a stale page served, pages still unkept), so the
+    /// next search walks the kept listing. Nothing by default: a provider that keeps
+    /// no listing has nothing to refresh. `#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`.
+    async fn refresh_channel_directory(&self) {}
+
     /// Whether this provider can move its own read cursor forward.
     ///
     /// False by default so existing providers and test doubles do not acquire a write capability
