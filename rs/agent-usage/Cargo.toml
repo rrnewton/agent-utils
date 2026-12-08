@@ -1,7 +1,7 @@
 [package]
 name = "agent-usage"
 version = "0.1.0"
-description = "Cheap plan-usage, reset-time and burn-rate readings for the Claude Code and Codex CLIs"
+description = "Cheap plan-usage, reset-time and burn-rate readings for the Claude Code, Codex and Antigravity CLIs"
 publish = false
 edition.workspace = true
 rust-version.workspace = true

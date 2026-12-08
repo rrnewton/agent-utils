@@ -18,7 +18,7 @@ impl Sandbox {
         let root =
             std::env::temp_dir().join(format!("agent-usage-cli-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for d in ["home", "claude", "codex", "cache", "bin"] {
+        for d in ["home", "claude", "codex", "agy", "cache", "bin"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
         Sandbox { root }
@@ -76,6 +76,7 @@ impl Sandbox {
             .env("HOME", self.path("home"))
             .env("CLAUDE_CONFIG_DIR", self.path("claude"))
             .env("CODEX_HOME", self.path("codex"))
+            .env("AGY_CONFIG_DIR", self.path("agy"))
             .env("AGENT_USAGE_DIR", self.path("cache"))
             .env("AGENT_USAGE_CURL", self.path("bin/curl"))
             .env("AGENT_USAGE_SQLITE3", self.path("bin/sqlite3"))
@@ -275,6 +276,61 @@ fn codex_app_server_and_thread_totals() {
 }
 
 #[test]
+fn agy_usage_cli_reads_meters_and_skips_without_login() {
+    let sb = Sandbox::new("agy");
+    std::fs::write(sb.path("agy/antigravity-oauth-token"), "oauth-token-bytes").unwrap();
+    let fake = sb.script(
+        "agy",
+        &format!(
+            "[ \"$1\" = usage ] && [ \"$2\" = --json ] || exit 2\ncat {FIXTURES}/agy-usage.json"
+        ),
+    );
+    let fake = fake.to_str().unwrap();
+    let r = sb.status_json(&["--provider", "agy"], &[("AGENT_USAGE_AGY_BIN", fake)]);
+    let p = provider(&r, "agy");
+    assert_eq!(p["status"], "ok", "{p}");
+    assert_eq!(p["source"], "agy-usage");
+    let ids: Vec<_> = p["meters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["agy:5h", "agy:weekly", "3p:5h", "3p:weekly"]);
+    assert_eq!(p["meters"][1]["used_pct"], 13.87);
+    assert!((p["meters"][1]["remaining_pct"].as_f64().unwrap() - 86.13).abs() < 1e-6);
+    assert!(p["meters"][2]["resets_at"].is_null());
+
+    // `--provider gemini` aliases `agy`.
+    let r = sb.status_json(
+        &["--provider", "gemini", "--cached"],
+        &[("AGENT_USAGE_AGY_BIN", fake)],
+    );
+    assert_eq!(provider(&r, "agy")["status"], "ok");
+
+    // Sign-in prompt from `agy usage --json` reports `unavailable`, not `error`.
+    sb.script(
+        "agy",
+        "echo 'Error: Please sign in to view account usage.' >&2\nexit 1",
+    );
+    let r = sb.status_json(
+        &["--provider", "agy", "--max-age", "0"],
+        &[("AGENT_USAGE_AGY_BIN", fake)],
+    );
+    assert_eq!(provider(&r, "agy")["status"], "unavailable");
+
+    // No local OAuth token file: the CLI is not started at all.
+    std::fs::remove_file(sb.path("agy/antigravity-oauth-token")).unwrap();
+    sb.script("agy", "touch \"$0.ran\"");
+    let r = sb.status_json(
+        &["--provider", "agy", "--max-age", "0"],
+        &[("AGENT_USAGE_AGY_BIN", fake)],
+    );
+    assert_eq!(provider(&r, "agy")["status"], "unavailable");
+    assert!(!Path::new(&format!("{fake}.ran")).exists());
+}
+
+#[test]
 fn burn_rates_from_seeded_history() {
     let sb = Sandbox::new("burn");
     let now = now_secs();
@@ -334,7 +390,7 @@ fn daemon_once_status_and_usage_errors() {
     let (_, out, _) = sb.run(&["daemon", "status", "--json"], &[]);
     let v: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(v["running"], false);
-    assert_eq!(v["samples"], 2);
+    assert_eq!(v["samples"], 3);
     let (code, _, _) = sb.run(&["--provider", "nope"], &[]);
     assert_eq!(code, 64);
     let (code, out, _) = sb.run(&["--help"], &[]);

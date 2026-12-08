@@ -2,7 +2,7 @@
 
 `agent-usage` tells an agent (or a person) how much of each coding-agent subscription's plan
 windows is used, when each window resets, how fast it is being spent, and how many tokens this
-host has used recently. It covers the Claude Code and Codex CLIs.
+host has used recently. It covers the Claude Code, Codex and Antigravity (`agy`) CLIs.
 
 ## Which hosts get percentages
 
@@ -16,6 +16,8 @@ burn only, and the report says why instead of showing an error.
 | Claude Code on an API key, Bedrock, Vertex, Foundry or a gateway | no (`unavailable`; there are no plan limits) | yes |
 | Codex, ChatGPT login | yes: 5-hour and weekly windows, extra buckets | yes (thread totals) |
 | Codex on an API key or a gateway | no (`unavailable`) | yes |
+| Antigravity (`agy`), signed-in OAuth login | yes: 5-hour and weekly windows per model group | no |
+| Antigravity (`agy`), not signed in | no (`unavailable`) | no |
 
 In practice: personal machines logged in to claude.ai or ChatGPT get percentages; shared
 development servers whose harnesses run through a provider gateway get local burn only.
@@ -52,7 +54,7 @@ agent-usage quickstart | userguide | help | --version
 - `history` prints stored samples from the last `--since` (default 24 h).
 - `path` prints the cache directory.
 
-`--provider` takes `claude`, `codex` or `all` (default) and may be repeated. Durations are
+`--provider` takes `claude`, `codex`, `agy` (alias `gemini`) or `all` (default) and may be repeated. Durations are
 seconds, or a number followed by `s`, `m`, `h` or `d`.
 
 ## Sources
@@ -102,6 +104,19 @@ tokens or `config.toml` keeps credentials in a keyring. With an API key or a gat
 there are no plan windows, and the status is `unavailable` without starting a process. Set
 `AGENT_USAGE_CODEX_PROBE=always` to start it anyway; the server's "authentication required"
 reply is also reported as `unavailable`.
+
+### Antigravity (`agy`)
+
+Plan windows come from `agy usage --json`, which queries the signed-in account's quota buckets
+without running a model turn. Each model group reports 5-hour and weekly buckets with a
+`remaining_fraction` (`0.0..=1.0`, converted to `used_pct` rounded to two decimal places) and an
+RFC 3339 `reset_time`. Untouched buckets report the Unix epoch (`1970-01-01T00:00:00Z`), which is
+normalized to no reset timestamp (`null`). Primary Gemini buckets become meters `agy:5h` and
+`agy:weekly`; third-party model buckets become `3p:5h` and `3p:weekly`.
+
+The CLI is invoked only when `$AGY_CONFIG_DIR/antigravity-oauth-token` (default
+`~/.gemini/antigravity-cli`) exists and is non-empty, unless `AGENT_USAGE_AGY_PROBE=always`.
+When the CLI asks the user to sign in, the status is `unavailable`.
 
 ### Local tokens
 
@@ -233,13 +248,13 @@ with no sample (`--cached` with an empty history) is left out.
 | `codex-logs.json` | Codex's retried requests of the last 24 hours and the highest log row read. Safe to delete. |
 | `lock` | Serialises polls and index updates, so concurrent callers do not all poll. |
 | `daemon.lock`, `daemon.pid`, `daemon.log` | The daemon's single-instance lock, pid and log. |
-| `CLAUDE_CONFIG_DIR`, `CODEX_HOME` | Harness homes, as the CLIs themselves use them. |
+| `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_CONFIG_DIR` | Harness homes, as the CLIs themselves use them (`AGY_CONFIG_DIR` defaults to `~/.gemini/antigravity-cli`). |
 | `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX`, `CLAUDE_CODE_USE_FOUNDRY`, `ANTHROPIC_API_KEY` | Only used to explain why Claude has no plan limits. |
 | `AGENT_USAGE_CLAUDE_USAGE_URL` | Override the usage endpoint (tests). |
-| `AGENT_USAGE_CURL`, `AGENT_USAGE_SQLITE3`, `AGENT_USAGE_CODEX_BIN` | Override the `curl`, `sqlite3` and `codex` commands (tests, unusual installs). |
-| `AGENT_USAGE_CODEX_PROBE=always` | Start the Codex app-server even without a ChatGPT login. |
+| `AGENT_USAGE_CURL`, `AGENT_USAGE_SQLITE3`, `AGENT_USAGE_CODEX_BIN`, `AGENT_USAGE_AGY_BIN` | Override the `curl`, `sqlite3`, `codex` and `agy` commands (tests, unusual installs). |
+| `AGENT_USAGE_CODEX_PROBE=always`, `AGENT_USAGE_AGY_PROBE=always` | Probe Codex or Antigravity even without the local login file on disk. |
 | `AGENT_USAGE_CLAUDE_MIN_INTERVAL` | Seconds between requests to the Claude usage endpoint (default 300). |
-| `AGENT_USAGE_RAW_DIR` | Write each raw provider reply there (`claude-usage-<ts>.json`, `codex-ratelimits-<ts>.json`), to record real replies as test fixtures. Replies carry usage figures, not credentials. |
+| `AGENT_USAGE_RAW_DIR` | Write each raw provider reply there (`claude-usage-<ts>.json`, `codex-ratelimits-<ts>.json`, `agy-usage-<ts>.json`), to record real replies as test fixtures. Replies carry usage figures, not credentials. |
 
 ## Exit status
 

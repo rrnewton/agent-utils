@@ -1,12 +1,14 @@
-//! Cheap plan-usage, reset-time and burn-rate readings for the Claude Code and Codex CLIs.
+//! Cheap plan-usage, reset-time and burn-rate readings for the Claude Code, Codex and
+//! Antigravity (`agy`) CLIs.
 //!
-//! The readers use the structured sources the CLIs' own `/status` screens use, so a reading
-//! costs no model call: Claude's claude.ai usage endpoint ([`claude`]) and Codex's app-server
-//! `account/rateLimits/read` request ([`codex`]). Samples go to an append-only history
-//! ([`history`]); [`burn`] derives burn rates and projections from it; [`transcripts`] keeps an
-//! incremental index of local Claude Code token use; [`report`] renders it all; [`daemon`] polls
-//! on an interval.
+//! The readers use the structured sources the CLIs' own status commands use, so a reading
+//! costs no model call: Claude's claude.ai usage endpoint ([`claude`]), Codex's app-server
+//! `account/rateLimits/read` request ([`codex`]) and Antigravity's `agy usage --json` command
+//! ([`agy`]). Samples go to an append-only history ([`history`]); [`burn`] derives burn rates
+//! and projections from it; [`transcripts`] keeps an incremental index of local Claude Code
+//! token use; [`report`] renders it all; [`daemon`] polls on an interval.
 
+pub mod agy;
 pub mod burn;
 pub mod claude;
 pub mod cli;

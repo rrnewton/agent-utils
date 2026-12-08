@@ -20,15 +20,16 @@ pub const EXIT_BUSY: i32 = 75;
 pub const DEFAULT_MAX_AGE: i64 = 120;
 
 const HELP: &str = "\
-agent-usage: plan usage, reset times and burn rate for the Claude Code and Codex CLIs
+agent-usage: plan usage, reset times and burn rate for the Claude Code, Codex and Antigravity CLIs
 
 Reads how much of each subscription's plan windows (Claude's 5-hour session and weekly
-windows, Codex's 5-hour and weekly windows) is used and when each resets, from the same
-structured sources the CLIs' own /status screens use. No model call, no session, no tokens.
-Every reading is appended to a history file, and each report adds burn rates over the last
-15 minutes, 1 hour, 3 hours and 24 hours, plus a projection of when a window would fill.
-Local token use is reported too, from Claude Code transcripts and Codex's thread totals,
-including on hosts that have no plan limits (API keys, cloud providers, gateways).
+windows, Codex's 5-hour and weekly windows, Antigravity's 5-hour and weekly windows) is used
+and when each resets, from the same structured sources the CLIs' own status commands use. No
+model call, no session, no tokens. Every reading is appended to a history file, and each report
+adds burn rates over the last 15 minutes, 1 hour, 3 hours and 24 hours, plus a projection of
+when a window would fill. Local token use is reported too, from Claude Code transcripts and
+Codex's thread totals, including on hosts that have no plan limits (API keys, cloud providers,
+gateways).
 
 USAGE
   agent-usage [status] [--json | --line] [--provider P] [--max-age DUR | --cached] [--no-tokens]
@@ -53,7 +54,7 @@ OPTIONS
   --json          Machine-readable output (status, poll, history, daemon status).
   --line          status: one line (meters, burn per hour, reset, 1 h tokens), for status
                   lines and agents that want the gist in few tokens.
-  --provider P    claude, codex or all (default all). Repeatable.
+  --provider P    claude, codex, agy (alias: gemini) or all (default all). Repeatable.
   --max-age DUR   status: reuse a sample younger than DUR instead of polling. Default 120s.
                   0 always polls.
   --cached        status: never poll; report from the history only.
@@ -69,7 +70,8 @@ FILES
   Cache directory: $AGENT_USAGE_DIR, else $XDG_CACHE_HOME/agent-usage, else
   ~/.cache/agent-usage. history.jsonl (samples), claude-transcripts.json (transcript index),
   daemon.pid, daemon.log. Claude's login: $CLAUDE_CONFIG_DIR/.credentials.json (default
-  ~/.claude). Codex's home: $CODEX_HOME (default ~/.codex).
+  ~/.claude). Codex's home: $CODEX_HOME (default ~/.codex). Antigravity's config dir:
+  $AGY_CONFIG_DIR (default ~/.gemini/antigravity-cli).
 
 EXIT STATUS
   0 report printed (even when a provider's usage is unknown: read the status field), 64 bad
@@ -129,7 +131,12 @@ fn parse(args: Vec<String>) -> Result<Args, String> {
                     "all" => out.providers.extend(PROVIDERS),
                     "claude" => out.providers.push("claude"),
                     "codex" => out.providers.push("codex"),
-                    _ => return Err(format!("unknown provider {v:?} (claude, codex or all)")),
+                    "agy" | "gemini" => out.providers.push("agy"),
+                    _ => {
+                        return Err(format!(
+                            "unknown provider {v:?} (claude, codex, agy or all)"
+                        ))
+                    }
                 }
             }
             "--max-age" => {
@@ -440,6 +447,10 @@ mod tests {
         assert_eq!(a.sub.as_deref(), Some("stop"));
         let a = p(&["history", "--since", "3h"]).unwrap();
         assert_eq!(a.since, 10_800);
+        let a = p(&["--provider", "agy"]).unwrap();
+        assert_eq!(a.providers, ["agy"]);
+        let a = p(&["--provider", "gemini", "--provider", "agy"]).unwrap();
+        assert_eq!(a.providers, ["agy"]);
         assert_eq!(p(&["--help"]).unwrap().command, "help");
         assert_eq!(p(&["daemon", "--help"]).unwrap().command, "help");
         assert_eq!(p(&["help", "status"]).unwrap().command, "help");
@@ -447,7 +458,7 @@ mod tests {
 
     #[test]
     fn rejects_bad_input() {
-        assert!(p(&["--provider", "gemini"]).is_err());
+        assert!(p(&["--provider", "nope"]).is_err());
         assert!(p(&["--interval", "10s", "daemon"]).is_err());
         assert!(p(&["--max-age"]).is_err());
         assert!(p(&["--frobnicate"]).is_err());

@@ -138,7 +138,7 @@ fn codex_limits(retries: &[(i64, u16, String)], now: i64) -> LimitsReport {
 /// Everything known about one provider.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProviderReport {
-    /// `claude` or `codex`.
+    /// `claude`, `codex` or `agy`.
     pub provider: String,
     /// Status of the newest plan reading.
     pub status: Status,
@@ -199,7 +199,7 @@ fn meter_report(samples: &[Sample], latest: &Sample, now: i64) -> Vec<MeterRepor
                 id: m.id.clone(),
                 label: m.label.clone(),
                 used_pct: m.used_pct,
-                remaining_pct: (100.0 - m.used_pct).max(0.0),
+                remaining_pct: ((100.0 - m.used_pct).max(0.0) * 10_000.0).round() / 10_000.0,
                 resets_at: m.resets_at,
                 resets_at_iso: m.resets_at.map(rfc3339_utc),
                 resets_in_secs: m.resets_at.map(|r| r - now),
@@ -680,6 +680,9 @@ mod tests {
             short_id("codex", "codex_other:weekly"),
             "codex_other:weekly"
         );
+        assert_eq!(short_id("agy", "agy:5h"), "5h");
+        assert_eq!(short_id("agy", "agy:weekly"), "wk");
+        assert_eq!(short_id("agy", "3p:weekly"), "3p:weekly");
     }
 
     #[test]
