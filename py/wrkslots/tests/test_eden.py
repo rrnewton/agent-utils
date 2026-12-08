@@ -1472,7 +1472,7 @@ def _eden_agent_row(
         coordinator_recovery_note=None,
         handoff=wrkslots_cli.Handoff(
             recorded_at="2026-11-15T00:00:00Z",
-            validation=(),
+            validation=("eden remove focused tests",),
             limitations=(),
             continuation="done",
         ),
