@@ -218,3 +218,13 @@ def test_parallel_gate_scope_reaps_every_gate_on_sigterm(tmp_path: Path) -> None
             process.wait(timeout=3)
         for pidfd in pidfds:
             _kill_pinned_process(pidfd)
+
+
+def test_gate_timeout_keeps_complete_stdout_lines_only() -> None:
+    result = SubprocessGateRunner(timeout=1).run(
+        "printf 'finding=alpha\\nfinding=beta\\nfinding=gamma-truncated'; sleep 5"
+    )
+    assert result.ok is False
+    assert result.returncode == -1
+    assert result.error == "timed out after 1s"
+    assert result.stdout == "finding=alpha\nfinding=beta\n"

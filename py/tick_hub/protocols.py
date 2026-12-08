@@ -19,7 +19,7 @@ class GateResult:
 
     #: Exit code of the command (``-1`` when no completed process result exists).
     returncode: int
-    #: Captured standard output.
+    #: Captured standard output (on timeout, complete newline-terminated lines only).
     stdout: str
     #: True iff the command ran to completion (False on launch failure or timeout).
     ok: bool

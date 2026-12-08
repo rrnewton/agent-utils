@@ -77,12 +77,9 @@ impl GateRunner for SubprocessGateRunner {
                     }
                     if !stdout_reader.is_finished() || !stderr_reader.is_finished() {
                         terminate(&mut child);
-                        let _ = stdout_reader.join();
+                        let stdout = stdout_reader.join().unwrap_or_default();
                         let _ = stderr_reader.join();
-                        return GateResult::failed(format!(
-                            "timed out after {}s",
-                            effective.as_secs()
-                        ));
+                        return timed_out(effective, &stdout);
                     }
                     let stdout = stdout_reader.join().unwrap_or_default();
                     let _ = stderr_reader.join();
@@ -94,9 +91,9 @@ impl GateRunner for SubprocessGateRunner {
                 }
                 Ok(None) => {
                     terminate(&mut child);
-                    let _ = stdout_reader.join();
+                    let stdout = stdout_reader.join().unwrap_or_default();
                     let _ = stderr_reader.join();
-                    return GateResult::failed(format!("timed out after {}s", effective.as_secs()));
+                    return timed_out(effective, &stdout);
                 }
                 Err(error) => {
                     terminate(&mut child);
@@ -106,6 +103,21 @@ impl GateRunner for SubprocessGateRunner {
                 }
             }
         }
+    }
+}
+
+/// A timeout keeps complete newline-terminated stdout only: anything
+/// after the last newline may be cut off mid-write and is discarded.
+fn timed_out(effective: Duration, stdout: &[u8]) -> GateResult {
+    let complete = match stdout.iter().rposition(|byte| *byte == b'\n') {
+        Some(end) => &stdout[..=end],
+        None => &[],
+    };
+    GateResult {
+        returncode: -1,
+        stdout: String::from_utf8_lossy(complete).into_owned(),
+        ok: false,
+        error: Some(format!("timed out after {}s", effective.as_secs())),
     }
 }
 
@@ -310,5 +322,17 @@ mod tests {
         let result = runner.run("sleep 2; printf 'done\n'", Some(10));
         assert!(result.ok, "{:?}", result.error);
         assert_eq!(result.stdout, "done\n");
+    }
+
+    #[test]
+    fn gate_timeout_keeps_complete_stdout_lines_only() {
+        let result = SubprocessGateRunner::new(1).run(
+            "printf 'finding=alpha\\nfinding=beta\\nfinding=gamma-truncated'; sleep 5",
+            None,
+        );
+        assert!(!result.ok);
+        assert_eq!(result.returncode, -1);
+        assert_eq!(result.error.as_deref(), Some("timed out after 1s"));
+        assert_eq!(result.stdout, "finding=alpha\nfinding=beta\n");
     }
 }

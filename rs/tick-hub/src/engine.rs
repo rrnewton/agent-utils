@@ -54,22 +54,32 @@ impl fmt::Display for UnresolvedPlaceholderError {
 
 impl Error for UnresolvedPlaceholderError {}
 
+fn kv_record(raw_line: &str) -> Option<(String, String)> {
+    let line = trim(raw_line);
+    if line.is_empty() || line.starts_with('#') {
+        return None;
+    }
+    let (raw_key, raw_value) = line.split_once('=')?;
+    let key = trim(raw_key);
+    (!key.is_empty()).then(|| (key.to_string(), trim(raw_value).to_string()))
+}
+
 /// Parse non-comment `key=value` lines, retaining insertion order.
 pub fn parse_kv_lines(text: &str) -> IndexMap<String, String> {
-    let mut out = IndexMap::new();
-    for raw_line in split_lines(text) {
-        let line = trim(raw_line);
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some((raw_key, raw_value)) = line.split_once('=') {
-            let key = trim(raw_key);
-            if !key.is_empty() {
-                out.insert(key.to_string(), trim(raw_value).to_string());
-            }
-        }
-    }
-    out
+    split_lines(text).filter_map(kv_record).collect()
+}
+
+/// Complete newline-terminated records only, duplicates in order (#2938 tick-hub-timeout-partial-evidence).
+///
+/// A trailing segment with no newline may have been cut off mid-write, so
+/// it is refused even when it spells `key=value`. The runner already
+/// truncates there; repeating the rule here keeps fakes and other runners
+/// to the same contract.
+fn complete_records(text: &str) -> Vec<(String, String)> {
+    let Some(end) = text.rfind('\n') else {
+        return Vec::new();
+    };
+    text[..=end].split('\n').filter_map(kv_record).collect()
 }
 
 /// Evaluate one freshness check.
@@ -113,6 +123,16 @@ struct ReminderEvaluation<'a> {
     outcome: GateOutcome,
     captured: IndexMap<String, String>,
     error: Option<String>,
+    partial_records: Vec<(String, String)>,
+}
+
+/// One gate execution: a verdict, or an error with any complete records it
+/// published first. Partial records are evidence, never a verdict.
+struct GateEvaluation {
+    outcome: GateOutcome,
+    captured: IndexMap<String, String>,
+    error: Option<String>,
+    partial_records: Vec<(String, String)>,
 }
 
 /// A flag-suppressed reminder's records in a pending report: its header, then `SUPPRESSED:`.
@@ -142,12 +162,14 @@ fn gate_fires(when: GateWhen, returncode: i32, stdout: &str) -> bool {
     }
 }
 
-fn eval_gate(
-    gate: Option<&Gate>,
-    runner: &dyn GateRunner,
-) -> Result<(GateOutcome, IndexMap<String, String>), String> {
+fn eval_gate(gate: Option<&Gate>, runner: &dyn GateRunner) -> GateEvaluation {
     let Some(gate) = gate else {
-        return Ok((GateOutcome::Fire, IndexMap::new()));
+        return GateEvaluation {
+            outcome: GateOutcome::Fire,
+            captured: IndexMap::new(),
+            error: None,
+            partial_records: Vec::new(),
+        };
     };
     let result = runner.run(
         &gate.cmd,
@@ -156,16 +178,22 @@ fn eval_gate(
     interpret_gate_result(gate, result)
 }
 
-fn interpret_gate_result(
-    gate: &Gate,
-    result: crate::protocols::GateResult,
-) -> Result<(GateOutcome, IndexMap<String, String>), String> {
+fn interpret_gate_result(gate: &Gate, result: crate::protocols::GateResult) -> GateEvaluation {
     if !result.ok {
-        return Err(format!(
-            "gate command could not run ({}): {}",
-            string_repr(&gate.cmd),
-            result.error.as_deref().unwrap_or("None")
-        ));
+        return GateEvaluation {
+            outcome: GateOutcome::Quiet,
+            captured: IndexMap::new(),
+            error: Some(format!(
+                "gate command could not run ({}): {}",
+                string_repr(&gate.cmd),
+                result.error.as_deref().unwrap_or("None")
+            )),
+            partial_records: if gate.capture {
+                complete_records(&result.stdout)
+            } else {
+                Vec::new()
+            },
+        };
     }
     let captured = if gate.capture {
         parse_kv_lines(&result.stdout)
@@ -177,15 +205,19 @@ fn interpret_gate_result(
     // 75 would otherwise read as an ordinary failure verdict; under
     // `when: success` it would read as a clean pass, which is the exact
     // silence-means-healthy collapse this exists to remove.
-    if result.returncode == NO_RESULT_EXIT {
-        return Ok((GateOutcome::NoResult, captured));
-    }
-    let outcome = if gate_fires(gate.when, result.returncode, &result.stdout) {
+    let outcome = if result.returncode == NO_RESULT_EXIT {
+        GateOutcome::NoResult
+    } else if gate_fires(gate.when, result.returncode, &result.stdout) {
         GateOutcome::Fire
     } else {
         GateOutcome::Quiet
     };
-    Ok((outcome, captured))
+    GateEvaluation {
+        outcome,
+        captured,
+        error: None,
+        partial_records: Vec::new(),
+    }
 }
 
 fn placeholder_names(placeholders: &[String]) -> String {
@@ -199,6 +231,37 @@ fn placeholder_names(placeholders: &[String]) -> String {
         })
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// One complete record from an incomplete gate (#2938 tick-hub-timeout-partial-evidence).
+///
+/// Static literal configured fields keep routing context; a field holding
+/// braces is a template we cannot honestly fill from one record, so it is
+/// omitted. The typed partial fields are written last and win collisions.
+fn partial_action(reminder: &crate::model::Reminder, key: &str, value: &str) -> String {
+    let mut fields: IndexMap<String, String> = reminder
+        .emit
+        .fields
+        .iter()
+        .filter(|(_, field)| !field.contains('{') && !field.contains('}'))
+        .map(|(name, field)| (name.clone(), field.clone()))
+        .collect();
+    fields.insert("outcome".into(), "PARTIAL".into());
+    fields.insert("gate".into(), reminder.name.clone());
+    fields.insert("key".into(), key.to_string());
+    fields.insert("value".into(), value.to_string());
+    format_action(
+        if reminder.emit.skill.is_empty() {
+            "tick-hub-partial"
+        } else {
+            &reminder.emit.skill
+        },
+        &fields,
+        &format!(
+            "PARTIAL gate={}: incomplete gate record {key}={value}",
+            reminder.name
+        ),
+    )
 }
 
 fn no_signal_action(
@@ -503,6 +566,12 @@ fn render_evaluation(
     if let Some(error) = &evaluation.error {
         clear_render_failure_state(new_fired, &reminder.name);
         record_line(lines, emit, reminder_header(reminder))?;
+        // Complete records published first, as partial actions; they do
+        // not soften the coverage verdict. The ERROR and counted
+        // NO-SIGNAL follow, and cadence stays unconsumed.
+        for (key, value) in &evaluation.partial_records {
+            record_line(lines, emit, partial_action(reminder, key, value))?;
+        }
         record_line(
             lines,
             emit,
@@ -513,7 +582,7 @@ fn render_evaluation(
             emit,
             no_signal_action(reminder, "gate-execution-error", error, &[]),
         )?;
-        return Ok(1);
+        return Ok(1 + evaluation.partial_records.len());
     }
     if evaluation.outcome == GateOutcome::NoResult {
         clear_render_failure_state(new_fired, &reminder.name);
@@ -615,11 +684,13 @@ fn render_after_dependency_pass(
     emit: &mut EmitLine<'_>,
     report_pending: bool,
 ) -> io::Result<usize> {
+    // An execution error is unavailable too: partial evidence is not a
+    // verdict, so a quiet dependent must not read clean off it.
     let mut unavailable: BTreeSet<String> = reports
         .iter()
         .filter_map(|report| match report {
             ReminderReport::Evaluated(evaluation)
-                if evaluation.error.is_none() && evaluation.outcome == GateOutcome::NoResult =>
+                if evaluation.error.is_some() || evaluation.outcome == GateOutcome::NoResult =>
             {
                 Some(evaluation.reminder.name.clone())
             }
@@ -905,15 +976,12 @@ fn run_tick_inner(
                     remaining_budget = Some(remaining - bound);
                 }
                 let evaluated = eval_gate(reminder.gate.as_ref(), gate_runner);
-                let (outcome, captured, error) = match evaluated {
-                    Ok((outcome, captured)) => (outcome, captured, None),
-                    Err(error) => (GateOutcome::Quiet, IndexMap::new(), Some(error)),
-                };
                 let evaluation = ReminderEvaluation {
                     reminder,
-                    outcome,
-                    captured,
-                    error,
+                    outcome: evaluated.outcome,
+                    captured: evaluated.captured,
+                    error: evaluated.error,
+                    partial_records: evaluated.partial_records,
                 };
                 succeeded_by_name.insert(reminder.name.clone(), succeeded(&evaluation));
                 precomputed.insert(index, ReminderReport::Evaluated(evaluation));
@@ -961,8 +1029,11 @@ fn run_tick_inner(
                         PlannedReminder::Runnable(reminder) => {
                             let evaluated = match parallel.remove(&index) {
                                 Some(handle) => {
-                                    let result = handle.join().unwrap_or_else(|_| {
-                                        Err("parallel gate worker panicked".into())
+                                    let result = handle.join().unwrap_or_else(|_| GateEvaluation {
+                                        outcome: GateOutcome::Quiet,
+                                        captured: IndexMap::new(),
+                                        error: Some("parallel gate worker panicked".into()),
+                                        partial_records: Vec::new(),
                                     });
                                     if let Some(next_index) = parallel_indexes.get(next_parallel) {
                                         let PlannedReminder::Runnable(next_reminder) =
@@ -985,15 +1056,12 @@ fn run_tick_inner(
                                 }
                                 None => eval_gate(reminder.gate.as_ref(), gate_runner),
                             };
-                            let (outcome, captured, error) = match evaluated {
-                                Ok((outcome, captured)) => (outcome, captured, None),
-                                Err(error) => (GateOutcome::Quiet, IndexMap::new(), Some(error)),
-                            };
                             ReminderReport::Evaluated(ReminderEvaluation {
                                 reminder,
-                                outcome,
-                                captured,
-                                error,
+                                outcome: evaluated.outcome,
+                                captured: evaluated.captured,
+                                error: evaluated.error,
+                                partial_records: evaluated.partial_records,
                             })
                         }
                     }
@@ -1496,6 +1564,158 @@ mod tests {
             .any(|line| line.contains("reason=gate-execution-error")));
         assert_eq!(result.actions_emitted, 1);
         assert!(!result.fired.contains_key("x"));
+    }
+
+    fn partial_scan(capture: bool) -> Reminder {
+        let mut emit = Emit::action("triage", "scan {finding}");
+        emit.fields.insert("component".into(), "inventory".into());
+        emit.fields.insert("outcome".into(), "stale".into());
+        emit.fields.insert("detail".into(), "{finding}".into());
+        let mut reminder = Reminder::new("scan", emit);
+        reminder.cadence_secs = 3600;
+        let mut gate = Gate::new("scan-cmd");
+        gate.when = GateWhen::Always;
+        gate.capture = capture;
+        reminder.gate = Some(gate);
+        reminder
+    }
+
+    fn incomplete(stdout: &str) -> GateResult {
+        GateResult {
+            returncode: -1,
+            stdout: stdout.into(),
+            ok: false,
+            error: Some("timed out after 1s".into()),
+        }
+    }
+
+    fn pending(config: &TickConfig, gate: &FakeGate) -> TickResult {
+        run_tick_inner(
+            config,
+            &OpsState::default(),
+            100,
+            &BTreeMap::new(),
+            gate,
+            &FakeProbe(BTreeMap::new()),
+            None,
+            true,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn timed_out_capture_keeps_complete_records_only() {
+        let config = TickConfig {
+            reminders: vec![partial_scan(true)],
+            ..TickConfig::default()
+        };
+        let gate = FakeGate {
+            outcomes: BTreeMap::from([(
+                "scan-cmd".into(),
+                incomplete("finding=alpha\nfinding=beta\nfinding=gamma-truncated"),
+            )]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let result = pending(&config, &gate);
+        let partial: Vec<String> = result
+            .lines
+            .iter()
+            .filter(|line| line.contains("outcome=PARTIAL"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            partial,
+            vec![
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=finding value=alpha title=\"PARTIAL gate=scan: incomplete gate record finding=alpha\"",
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=finding value=beta title=\"PARTIAL gate=scan: incomplete gate record finding=beta\"",
+            ]
+        );
+        assert!(!result
+            .lines
+            .iter()
+            .any(|line| line.contains("gamma") || line.contains("{finding}")));
+        assert!(!result.lines.iter().any(|line| line.starts_with("CLEAN:")));
+        let position = |needle: &str| {
+            result
+                .lines
+                .iter()
+                .position(|line| line.contains(needle))
+                .unwrap()
+        };
+        assert!(position("[tick-hub: scan") < position("value=alpha"));
+        assert!(position("value=beta") < position("ERROR: reminder scan:"));
+        assert!(position("ERROR: reminder scan:") < position("outcome=NO-SIGNAL"));
+        assert!(result.lines[position("ERROR: reminder scan:")].contains("timed out after 1s"));
+        assert!(!result.fired.contains_key("scan"));
+        assert_eq!(result.actions_emitted, 3);
+    }
+
+    #[test]
+    fn incomplete_gate_without_complete_capture_emits_no_partial() {
+        for (reminder, stdout) in [
+            (
+                partial_scan(true),
+                "# finding=hidden\nplain text\nfinding=gamma-truncated",
+            ),
+            (partial_scan(false), "finding=alpha\n"),
+        ] {
+            let config = TickConfig {
+                reminders: vec![reminder],
+                ..TickConfig::default()
+            };
+            let gate = FakeGate {
+                outcomes: BTreeMap::from([("scan-cmd".into(), incomplete(stdout))]),
+                calls: Mutex::new(Vec::new()),
+            };
+            let result = pending(&config, &gate);
+            assert!(!result
+                .lines
+                .iter()
+                .any(|line| line.contains("outcome=PARTIAL")));
+            assert!(result
+                .lines
+                .iter()
+                .any(|line| line.contains("outcome=NO-SIGNAL")));
+            assert!(!result.lines.iter().any(|line| line.starts_with("CLEAN:")));
+            assert!(!result.fired.contains_key("scan"));
+            assert_eq!(result.actions_emitted, 1);
+        }
+    }
+
+    #[test]
+    fn quiet_dependent_of_incomplete_gate_is_unevaluable() {
+        let mut dependent = Reminder::new(
+            "dependent",
+            Emit::action("warn", "dependent found a problem"),
+        );
+        let mut dependent_gate = Gate::new("dependent");
+        dependent_gate.when = GateWhen::Failure;
+        dependent.gate = Some(dependent_gate);
+        dependent.depends_on = vec!["scan".into()];
+        let config = TickConfig {
+            reminders: vec![partial_scan(true), dependent],
+            ..TickConfig::default()
+        };
+        let gate = FakeGate {
+            outcomes: BTreeMap::from([
+                ("scan-cmd".into(), incomplete("finding=alpha\n")),
+                ("dependent".into(), GateResult::completed(0, "")),
+            ]),
+            calls: Mutex::new(Vec::new()),
+        };
+        let result = pending(&config, &gate);
+        assert!(result
+            .lines
+            .iter()
+            .any(|line| line.contains("outcome=PARTIAL")));
+        assert!(result
+            .lines
+            .iter()
+            .any(|line| line
+                .starts_with("NO_RESULT: dependent is unevaluable because dependency scan")));
+        assert!(!result.lines.iter().any(|line| line.starts_with("CLEAN:")));
+        assert!(result.fired.is_empty());
     }
 
     // --- COULD-NOT-DETERMINE, BOTH DIRECTIONS ---------------------------------

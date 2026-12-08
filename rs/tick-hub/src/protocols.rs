@@ -5,7 +5,7 @@
 pub struct GateResult {
     /// Process exit code, or `-1` when no process result exists.
     pub returncode: i32,
-    /// Captured standard output.
+    /// Captured standard output (on timeout, complete newline-terminated lines only).
     pub stdout: String,
     /// Whether the command actually ran to completion.
     pub ok: bool,

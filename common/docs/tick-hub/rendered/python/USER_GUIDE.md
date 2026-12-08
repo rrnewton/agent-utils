@@ -76,12 +76,12 @@ mapping keys, and duplicate mapping keys are errors.
 
 `depends_on` names other reminders in the same configuration. Unknown,
 duplicate, self-referential, or cyclic dependency edges are errors. Every due
-gate still runs. If a dependency exits 75 (`NO_RESULT`) and the dependent gate
-is otherwise quiet, the dependent emits its own `NO_RESULT` as unevaluable and
+gate still runs. If a dependency exits 75 (`NO_RESULT`) or fails to complete
+and the dependent gate is otherwise quiet, the dependent emits its own `NO_RESULT` as unevaluable and
 does not consume cadence. A dependent that finds a real problem still emits it
 verbatim; dependency metadata never suppresses a finding. Empty output or an
 intentional zero selection does not imply `NO_RESULT`: only exit 75 carries
-that meaning.
+that meaning, and an execution error is incomplete coverage, never a pass.
 
 A tick may declare a whole-tick budget with the top-level `deadline_secs`,
 accounted in declared bounds rather than measured wall time. Each reminder
@@ -219,9 +219,16 @@ value is literal data, copied as written even when it contains braces.
     title: drain {count} queued items
 ```
 
-Captured values override same-named configured fields. A failed-to-start or
-timed-out gate emits `ERROR:` and does not consume the reminder's cadence.
-Gate commands execute through `bash` and should be treated as trusted config.
+Captured values override same-named configured fields. A failed-to-start gate
+emits `ERROR:` and does not consume the reminder's cadence. A timed-out
+`capture: true` gate first emits one partial `ACTION:` (`outcome=PARTIAL`,
+with `gate`, `key`, and `value`) per complete newline-terminated `key=value`
+record it published, duplicates included, refusing any truncated trailing line
+and keeping static literal configured fields; the `ERROR:` and `NO-SIGNAL`
+records still follow, coverage is incomplete (never `CLEAN:`, cadence
+unconsumed, a quiet dependent unevaluable), and `capture: false` emits no
+partial records. Gate commands execute through `bash` and should be treated as
+trusted config.
 
 Gates run one at a time unless at least two due gates explicitly set
 `parallel: true`. The production runner starts those permitted gates together

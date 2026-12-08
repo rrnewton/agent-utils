@@ -180,7 +180,7 @@ pub struct Reminder {
     pub requires_flags: Vec<String>,
     /// Optional shell gate.
     pub gate: Option<Gate>,
-    /// Reminders whose explicit no-result makes this reminder's silence unevaluable.
+    /// Reminders whose no-result or incomplete execution makes this silence unevaluable.
     /// Dependencies never prevent this reminder's gate from running or suppress a real emission.
     pub depends_on: Vec<String>,
     /// Optional phase for `cadence_secs`, in seconds past each cadence boundary. When set,

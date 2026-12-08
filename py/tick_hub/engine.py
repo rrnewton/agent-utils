@@ -79,19 +79,38 @@ _UNRESOLVED_PLACEHOLDER = re.compile(
 )
 
 
+def _kv_record(line: str) -> tuple[str, str] | None:
+    line = line.strip()
+    if not line or line.startswith("#") or "=" not in line:
+        return None
+    key, _, value = line.partition("=")
+    key = key.strip()
+    return (key, value.strip()) if key else None
+
+
 def parse_kv_lines(text: str) -> dict[str, str]:
     """Parse a gate command's stdout ``key=value`` lines (blank / ``#`` lines ignored)."""
     out: dict[str, str] = {}
     for line in text.splitlines():
-        line = line.strip()
-        if not line or line.startswith("#"):
-            continue
-        if "=" in line:
-            key, _, value = line.partition("=")
-            key = key.strip()
-            if key:
-                out[key] = value.strip()
+        record = _kv_record(line)
+        if record is not None:
+            out[record[0]] = record[1]
     return out
+
+
+def _complete_records(text: str) -> tuple[tuple[str, str], ...]:
+    """Complete newline-terminated records only, duplicates in order (#2938 tick-hub-timeout-partial-evidence).
+
+    A trailing segment with no newline may have been cut off mid-write, so
+    it is refused even when it spells ``key=value``. The runner already
+    truncates there; repeating the rule here keeps fakes and other runners
+    to the same contract.
+    """
+    end = text.rfind("\n")
+    if end < 0:
+        return ()
+    records = (_kv_record(line) for line in text[: end + 1].split("\n"))
+    return tuple(record for record in records if record is not None)
 
 
 def evaluate_health(hc: HealthCheck, probe: FileAgeProbe, now: int) -> str:
@@ -152,6 +171,7 @@ class _ReminderEvaluation:
     outcome: GateOutcome
     captured: dict[str, str]
     error: str | None
+    partial_records: tuple[tuple[str, str], ...] = ()
 
 
 def _gate_fires(when: GateWhen, returncode: int, stdout: str) -> bool:
@@ -166,10 +186,14 @@ def _gate_fires(when: GateWhen, returncode: int, stdout: str) -> bool:
 
 def _eval_gate(
     gate: Gate | None, runner: GateRunner
-) -> tuple[GateOutcome, dict[str, str], str | None]:
-    """Return (outcome, captured_fields, error). ``error`` non-None means the gate could not run."""
+) -> tuple[GateOutcome, dict[str, str], str | None, tuple[tuple[str, str], ...]]:
+    """Return (outcome, captured, error, partial records).
+
+    ``error`` non-None means coverage is incomplete; partial records are
+    evidence only and never turn that into a verdict.
+    """
     if gate is None:
-        return GateOutcome.FIRE, {}, None
+        return GateOutcome.FIRE, {}, None, ()
     # Preserve compatibility with simple runners that implement the original
     # one-argument protocol unless this gate explicitly opts into an override.
     result = (
@@ -182,10 +206,16 @@ def _eval_gate(
 
 def _interpret_gate_result(
     gate: Gate, result: GateResult
-) -> tuple[GateOutcome, dict[str, str], str | None]:
-    """Interpret one already-completed gate process result."""
+) -> tuple[GateOutcome, dict[str, str], str | None, tuple[tuple[str, str], ...]]:
+    """Interpret one gate process result, complete or incomplete."""
     if not result.ok:
-        return GateOutcome.QUIET, {}, f"gate command could not run ({gate.cmd!r}): {result.error}"
+        partial = _complete_records(result.stdout) if gate.capture else ()
+        return (
+            GateOutcome.QUIET,
+            {},
+            f"gate command could not run ({gate.cmd!r}): {result.error}",
+            partial,
+        )
     captured = parse_kv_lines(result.stdout) if gate.capture else {}
     # Checked BEFORE ``when``, so a gate that cannot determine its condition is
     # never reinterpreted through a fire/quiet rule. Under ``when: failure`` a 75
@@ -193,9 +223,9 @@ def _interpret_gate_result(
     # it would read as a CLEAN PASS, which is the silence-means-healthy collapse
     # this exists to remove.
     if result.returncode == NO_RESULT_EXIT:
-        return GateOutcome.NO_RESULT, captured, None
+        return GateOutcome.NO_RESULT, captured, None, ()
     fires = _gate_fires(gate.when, result.returncode, result.stdout)
-    return (GateOutcome.FIRE if fires else GateOutcome.QUIET), captured, None
+    return (GateOutcome.FIRE if fires else GateOutcome.QUIET), captured, None, ()
 
 
 def _render_template(
@@ -256,6 +286,28 @@ def render_emit(emit: Emit, captured: Mapping[str, str]) -> str:
     if emit.kind is EmitKind.NOTE:
         return format_note(title)
     return format_action(emit.skill, merged, title)
+
+
+def _partial_action(reminder: Reminder, key: str, value: str) -> str:
+    """One complete record from an incomplete gate (#2938 tick-hub-timeout-partial-evidence).
+
+    Static literal configured fields keep routing context; a field holding
+    braces is a template we cannot honestly fill from one record, so it is
+    omitted. The typed partial fields are written last and win collisions.
+    """
+    fields = {
+        name: field
+        for name, field in reminder.emit.fields.items()
+        if "{" not in field and "}" not in field
+    }
+    fields.update(
+        {"outcome": "PARTIAL", "gate": reminder.name, "key": key, "value": value}
+    )
+    return format_action(
+        reminder.emit.skill or "tick-hub-partial",
+        fields,
+        f"PARTIAL gate={reminder.name}: incomplete gate record {key}={value}",
+    )
 
 
 def _no_signal_action(
@@ -530,8 +582,8 @@ def run_tick(
         reports: list[_ReminderEvaluation | _Suppressed | _Skipped] = []
 
         def evaluate(reminder: Reminder) -> _ReminderEvaluation:
-            outcome, captured, error = _eval_gate(reminder.gate, gate_runner)
-            return _ReminderEvaluation(reminder, outcome, captured, error)
+            outcome, captured, error, partial = _eval_gate(reminder.gate, gate_runner)
+            return _ReminderEvaluation(reminder, outcome, captured, error, partial)
 
         precomputed: dict[int, _ReminderEvaluation | _Skipped] = {}
         if ordered_mode:
@@ -688,11 +740,13 @@ def _render_after_dependency_pass(
     )
     # Evaluate every due gate before interpreting dependency edges. A
     # dependency never decides whether another gate runs, and config order
-    # therefore cannot turn a forward reference into a false clean.
+    # therefore cannot turn a forward reference into a false clean. An
+    # execution error is unavailable too: partial evidence is not a verdict,
+    # so a quiet dependent must not read clean off an incomplete gate.
     unavailable = {
         evaluation.reminder.name
         for evaluation in evaluations
-        if evaluation.error is None and evaluation.outcome is GateOutcome.NO_RESULT
+        if evaluation.error is not None or evaluation.outcome is GateOutcome.NO_RESULT
     }
     changed = True
     while changed:
@@ -752,13 +806,17 @@ def _render_evaluation(
     if error is not None:
         _clear_render_failure_state(new_fired, rem.name)
         record(_reminder_header(rem))
-        # The check did not complete. Keep the ERROR for full diagnostic
-        # readers and emit a counted NO-SIGNAL action because production
-        # consumers may intentionally forward ACTION lines only. Retry
-        # next tick by leaving the cadence unconsumed.
+        # The check did not complete. Complete records it published go
+        # first, as partial actions; they do not soften the coverage
+        # verdict. Keep the ERROR for full diagnostic readers and emit a
+        # counted NO-SIGNAL action because production consumers may
+        # intentionally forward ACTION lines only. Retry next tick by
+        # leaving the cadence unconsumed.
+        for key, value in evaluation.partial_records:
+            record(_partial_action(rem, key, value))
         record(format_error(f"reminder {rem.name}: {error}"))
         record(_no_signal_action(rem, "gate-execution-error", detail=error))
-        return actions + 1
+        return actions + 1 + len(evaluation.partial_records)
     if outcome is GateOutcome.NO_RESULT:
         _clear_render_failure_state(new_fired, rem.name)
         # A legitimate verdict, not a reporting fault: the gate ran and

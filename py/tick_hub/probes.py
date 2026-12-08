@@ -175,7 +175,8 @@ class SubprocessGateRunner:
     """Run a gate command with ``bash -c`` under a timeout, capturing stdout.
 
     A command that cannot be launched, times out, or otherwise fails to execute returns
-    ``ok=False`` with a reason (No Silent Failure): the engine surfaces that as an ``ERROR:`` line
+    ``ok=False`` with a reason (No Silent Failure); a timeout keeps stdout up to its last
+    newline, and the engine surfaces the failure as an ``ERROR:`` line
     rather than pretending the gate passed or failed. On POSIX, when ``run`` is called from the
     Python main thread, cancellation kills the gate's independently sessioned process group,
     bounded-waits to reap the direct gate process, closes its capture pipes, restores the original
@@ -222,10 +223,9 @@ class SubprocessGateRunner:
                     cancellation,
                 )
             except subprocess.TimeoutExpired:
-                _terminate(proc)
                 return GateResult(
                     returncode=-1,
-                    stdout="",
+                    stdout=_timed_out_stdout(proc),
                     ok=False,
                     error=f"timed out after {effective_timeout}s",
                 )
@@ -254,6 +254,30 @@ def _communicate_with_cancellation(
             cancellation.checkpoint()
             if time.monotonic() >= deadline:
                 raise
+
+
+def _timed_out_stdout(proc: subprocess.Popen[str]) -> str:
+    """Kill the gate group, collect its pipes, keep complete lines only.
+
+    ``communicate`` is bounded: a descendant that escaped the group and
+    holds a pipe must not hang the tick, and whatever it had already
+    published is in the timeout's output. Anything after the last newline
+    may be cut off mid-write and is discarded.
+    """
+    _kill_process_group(proc)
+    stdout: str | bytes
+    try:
+        stdout, _stderr = proc.communicate(timeout=TERMINATE_WAIT_SECS)
+    except subprocess.TimeoutExpired as exc:
+        stdout = exc.output or ""
+        _terminate(proc)
+    except OSError:
+        _terminate(proc)
+        return ""
+    if isinstance(stdout, bytes):
+        stdout = stdout.decode(errors="replace")
+    end = stdout.rfind("\n")
+    return stdout[: end + 1] if end >= 0 else ""
 
 
 def _terminate(proc: subprocess.Popen[str]) -> None:

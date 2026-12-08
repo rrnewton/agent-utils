@@ -339,6 +339,113 @@ def test_gate_run_failure_emits_no_signal_and_no_fired_stamp() -> None:
     assert result.actions_emitted == 1
 
 
+def _partial_scan(*, capture: bool = True) -> Reminder:
+    return Reminder(
+        "scan",
+        Emit(
+            EmitKind.ACTION,
+            title="scan {finding}",
+            skill="triage",
+            fields={"component": "inventory", "outcome": "stale", "detail": "{finding}"},
+        ),
+        cadence_secs=3600,
+        gate=Gate(cmd="scan-cmd", when=GateWhen.ALWAYS, capture=capture),
+    )
+
+
+def test_timed_out_capture_keeps_complete_records_only() -> None:
+    result = run_tick(
+        TickConfig(reminders=(_partial_scan(),)),
+        OpsState.default(),
+        now=100,
+        fired={},
+        gate_runner=FakeGate(
+            {
+                "scan-cmd": GateResult(
+                    -1,
+                    "finding=alpha\nfinding=beta\nfinding=gamma-truncated",
+                    False,
+                    error="timed out after 1s",
+                )
+            }
+        ),
+        age_probe=FakeProbe({}),
+        report_pending=True,
+    )
+    lines = result.lines
+    partial = [line for line in lines if "outcome=PARTIAL" in line]
+    assert partial == [
+        "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=finding "
+        'value=alpha title="PARTIAL gate=scan: incomplete gate record finding=alpha"',
+        "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=finding "
+        'value=beta title="PARTIAL gate=scan: incomplete gate record finding=beta"',
+    ]
+    assert not any("gamma" in line or "{finding}" in line for line in lines)
+    assert not any(line.startswith("CLEAN:") for line in lines)
+    header = lines.index("[tick-hub: scan · every 3600s]")
+    error = next(i for i, line in enumerate(lines) if line.startswith("ERROR: reminder scan:"))
+    signal = next(i for i, line in enumerate(lines) if "outcome=NO-SIGNAL" in line)
+    assert header < lines.index(partial[0]) < lines.index(partial[1]) < error < signal
+    assert "timed out after 1s" in lines[error]
+    assert "scan" not in result.fired
+    assert result.actions_emitted == 3
+
+
+def test_incomplete_gate_without_complete_capture_emits_no_partial() -> None:
+    for reminder, stdout in [
+        (_partial_scan(), "# finding=hidden\nplain text\nfinding=gamma-truncated"),
+        (_partial_scan(capture=False), "finding=alpha\n"),
+    ]:
+        result = run_tick(
+            TickConfig(reminders=(reminder,)),
+            OpsState.default(),
+            now=100,
+            fired={},
+            gate_runner=FakeGate(
+                {"scan-cmd": GateResult(-1, stdout, False, error="timed out after 1s")}
+            ),
+            age_probe=FakeProbe({}),
+            report_pending=True,
+        )
+        assert not any("outcome=PARTIAL" in line for line in result.lines)
+        assert any("outcome=NO-SIGNAL" in line for line in result.lines)
+        assert not any(line.startswith("CLEAN:") for line in result.lines)
+        assert "scan" not in result.fired
+        assert result.actions_emitted == 1
+
+
+def test_quiet_dependent_of_incomplete_gate_is_unevaluable() -> None:
+    dependent = Reminder(
+        "dependent",
+        Emit(EmitKind.ACTION, title="dependent found a problem", skill="warn"),
+        gate=Gate(cmd="dependent", when=GateWhen.FAILURE),
+        depends_on=("scan",),
+    )
+    result = run_tick(
+        TickConfig(reminders=(_partial_scan(), dependent)),
+        OpsState.default(),
+        now=100,
+        fired={},
+        gate_runner=FakeGate(
+            {
+                "scan-cmd": GateResult(
+                    -1, "finding=alpha\n", False, error="timed out after 1s"
+                ),
+                "dependent": GateResult(0, "", True),
+            }
+        ),
+        age_probe=FakeProbe({}),
+        report_pending=True,
+    )
+    assert any("outcome=PARTIAL" in line for line in result.lines)
+    assert any(
+        line.startswith("NO_RESULT: dependent is unevaluable because dependency scan")
+        for line in result.lines
+    )
+    assert not any(line.startswith("CLEAN:") for line in result.lines)
+    assert result.fired == {}
+
+
 def test_requires_flags_gating() -> None:
     rem = Reminder(
         "bench",
