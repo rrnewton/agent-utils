@@ -10880,17 +10880,30 @@ SCENES: tuple[Scene, ...] = (
                 "&& document.getElementById('scroll-area').scrollTop === window.__beforeTop",
             ),
             (
-                # THE claim: the thread's own rows at full strength, every other row at about 0.3.
-                "the thread's rows are drawn at full strength and every other row at about 0.3",
+                # THE claim (`#2885 vibe-talk-dim-follows-read-state`): the thread's own rows keep
+                # their read look, and every other row recedes by its look — unread 0.55 keeping its
+                # colour, archived and noise 0.3 drained, pinned-archived 0.42, the row the reader
+                # is on back at full strength. Either the row's opacity or its veil carries the
+                # depth, so the drawn strength is the depth itself.
+                "the thread's rows keep their read look and every other row recedes by its look (unread 0.55, archived 0.3)",
                 "(() => { const drawn = (li) => { const after = getComputedStyle(li, '::after'); "
                 "const v = String(after.backgroundColor).match(/[0-9.]+/g) || []; "
                 "const alpha = after.content === 'none' ? 0 : v.length >= 4 ? Number(v[3]) : v.length === 3 ? 1 : 0; "
                 "return parseFloat(getComputedStyle(li).opacity) * (1 - alpha); }; "
+                "const depth = (li) => { const arch = li.getAttribute('data-archived') === 'true'; "
+                "const noise = li.getAttribute('data-noise') === 'true'; "
+                "const pinned = li.getAttribute('data-pinned') === 'true'; "
+                "const lit = li.getAttribute('data-selected') === 'true' || li.matches(':focus-within') "
+                "|| li.getAttribute('data-reading') === 'true' || li.hasAttribute('data-replying') "
+                "|| li.getAttribute('data-pending') === 'true'; "
+                "const base = lit ? 1 : pinned && arch ? 0.68 : arch ? 0.42 : noise ? 0.32 : 1; "
+                "if (li.hasAttribute('data-thread-in') || !li.hasAttribute('data-who')) return base; "
+                "return lit ? 1 : pinned && arch ? 0.42 : arch || noise ? 0.3 : 0.55; }; "
                 "const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]"
                 ".filter((li) => li.getClientRects().length > 0 && li.getAttribute('data-read-run') !== 'head'); "
                 "const mine = rows.filter((li) => li.hasAttribute('data-thread-in')); "
                 "return mine.length > 0 && mine.length < rows.length "
-                "&& rows.every((li) => Math.abs(drawn(li) - (li.hasAttribute('data-thread-in') ? 1 : 0.3)) < 0.02); })()",
+                "&& rows.every((li) => Math.abs(drawn(li) - depth(li)) < 0.02); })()",
             ),
         ),
     ),
@@ -13708,9 +13721,10 @@ def check_state_controls() -> list[str]:
         # list (`l.top`), with no line drawn (`column-links`) and a thumb's X (`44`).
         "56-thread-card-header-list": ("__cardText", "l.top", "column-links", "44"),
         # Pinned to a strip on exactly the coloured threads' rows, its bar's width and colour (`::before`),
-        # and, selected, the drawn strength of every row (`data-thread-in`, 0.3) with nothing scrolled.
+        # and, selected, the drawn strength of every row by its read look (`data-thread-in`, 0.3, 0.55)
+        # with nothing scrolled.
         "58-all-thread-strip": ("thread-strip", "::before", "data-thread-state"),
-        "59-all-thread-selected": ("data-thread-in", "0.3", "__beforeTop"),
+        "59-all-thread-selected": ("data-thread-in", "0.3", "0.55", "__beforeTop"),
         # Pinned to the three in a row in Voice agent (`at[0] < at[1]`), to the old names being gone
         # with the server's arm in Help (`help-speech-prep`), to Arriving messages during a call
         # drawing its inline label and drop-down (`drawn.length === 2`, `#1815`), to the link under
