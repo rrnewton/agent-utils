@@ -142,8 +142,10 @@ export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
 
   function bindingWords(binding: SaidBinding, onlyLive = false, hint = false): string {
     const mod = deps.modKeyName();
-    const words = binding.chords.filter((chord) => !onlyLive || live(chord))
-      .map((chord) => chordWords(chord, mod, hint ? HINT_KEY_WORDS : KEY_WORDS));
+    // Said once where two chords share the reader's words (`#2927
+    // goto-message`: off a Mac both its chords are Ctrl+Alt+M).
+    const words = [...new Set(binding.chords.filter((chord) => !onlyLive || live(chord))
+      .map((chord) => chordWords(chord, mod, hint ? HINT_KEY_WORDS : KEY_WORDS)))];
     return words.length === 2 ? words.join(" or ") : words.join(", ");
   }
 
@@ -153,7 +155,7 @@ export function createKeyHints(deps: KeyHintsDependencies): KeyHints {
     for (const binding of deps.keymap()) {
       for (const name of binding[field] || []) {
         const said = binding.chords.filter(live).flatMap(chordShortcuts);
-        out.set(name, [...(out.get(name) || []), ...said]);
+        out.set(name, [...new Set([...(out.get(name) || []), ...said])]);
       }
     }
     return out;

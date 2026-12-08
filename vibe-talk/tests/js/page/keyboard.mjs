@@ -3971,7 +3971,11 @@ test("THE LIST OF KEYS IS THE KEYMAP: every binding's words and meaning, in the 
       `${platform}: the list of keys does not say what became of the bare digits`);
     assert.ok(list.includes("a browser that keeps them for its tabs switches tabs instead"),
       `${platform}: the list of keys does not say a browser may keep the chords`);
-    assert.ok(!list.includes(`${other}+`), `${platform}: the list of keys names ${other}`);
+    // `#2927 goto-message`: on a Mac the one chord that names Ctrl beside Cmd is Go to
+    // message's Ctrl+Cmd+M; every other naming of the other modifier is still drift.
+    assert.ok(!list.replaceAll("Ctrl+Cmd+M", "").includes(`${other}+`), `${platform}: the list of keys names ${other}`);
+    assert.ok(list.includes(platform === "MacIntel" ? "Ctrl+Cmd+M" : "Ctrl+Alt+M"),
+      `${platform}: the list of keys does not name the Go to message chord`);
     // `#248 composer-key`. The chord left the search for the message box, and its tooltip with it;
     // `#344 search-shortcut` gave it ${mod}+/, and the list says where that chord went from Help.
     // `#2107`: the title is its base again; the hover hint adds the words at show time (below).
@@ -4184,6 +4188,7 @@ test("aria-keyshortcuts names each control's key, from the same table, and drops
   const row = page.el("discord-log").children[3];
   const expected = new Map([
     [page.el("search-toggle"), "/ Control+/ Meta+/"],
+    [page.el("goto-message-open"), "Control+Meta+M Control+Alt+M Meta+Alt+M"],
     [page.el("help-link-keyboard"), "? Control+? Meta+?"],
     [page.el("channel-compose-text"), "M Control+S Meta+S"],
     [page.el("reply-text"), "M Control+S Meta+S"],
