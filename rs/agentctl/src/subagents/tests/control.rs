@@ -990,7 +990,7 @@ fn a_subcoord_tab_moves_to_its_canonical_index() {
         &socket,
         "w1",
         &["lead-tab", "worker-1-tab", "sub-tab", "leaf-tab"],
-        2,
+        3,
     );
     let moved = fixture
         .manager()
@@ -1004,6 +1004,64 @@ fn a_subcoord_tab_moves_to_its_canonical_index() {
     assert_eq!(requests[1]["method"], "tab.move");
     assert_eq!(
         requests[1]["params"],
+        json!({"tab_id": "sub-tab", "insert_index": 1})
+    );
+    // Bring-forward canonicalises the workspace, so the worker that
+    // sat between the subcoord and its report also moves behind it.
+    assert_eq!(
+        requests[2]["params"],
+        json!({"tab_id": "leaf-tab", "insert_index": 2})
+    );
+}
+
+#[test]
+fn a_stale_claimant_cannot_downgrade_a_tabs_key_in_bring_forward() {
+    // #2950 agentctl-tab-ordering-policy: duplicate tab claims in
+    // bring-forward count only as hygiene counts them — verified
+    // claims only, a verified seat claim over a viewer claim, and
+    // the strongest verified key of one kind — so neither a stale
+    // seat duplicate nor a viewer claim on the lead's tab can
+    // downgrade the lead tab to a worker's key.
+    let fixture = Fixture::new();
+    register_in(&fixture, "lead", 81, None);
+    register_in(&fixture, "sub", 82, None);
+    register_in(&fixture, "leaf", 83, None);
+    register_in(&fixture, "aa-stale", 84, None);
+    register_in(&fixture, "zz-stale", 85, None);
+    let manager = fixture.manager();
+    manager.coordinator_set("lead").unwrap();
+    manager
+        .manage("leaf", ManageAction::By("sub".to_owned()))
+        .unwrap();
+    // `aa-stale` seat-claims the lead's tab; `zz-stale` viewer-claims it.
+    let mut stale = manager.load("aa-stale").unwrap();
+    stale.tab_id = Some("lead-tab".to_owned());
+    manager.save(&stale).unwrap();
+    manager
+        .set_viewer_tab("zz-stale", Some("lead-tab".to_owned()))
+        .unwrap();
+    let socket = fixture.root.join("herdr.sock");
+    let (requests, server) = fake_herdr_socket(
+        &socket,
+        "w1",
+        &["zz-stale-tab", "lead-tab", "sub-tab", "leaf-tab"],
+        4,
+    );
+    let moved = fixture
+        .manager()
+        .bring_coordinator_tab_forward_through("sub", &socket)
+        .unwrap();
+    server.join().unwrap();
+    // The lead tab keeps the lead key, so the subcoord's canonical
+    // index is 1, behind it — not 0, ahead of a downgraded tab.
+    assert_eq!(moved, Some(1));
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests[1]["params"],
+        json!({"tab_id": "lead-tab", "insert_index": 0})
+    );
+    assert_eq!(
+        requests[2]["params"],
         json!({"tab_id": "sub-tab", "insert_index": 1})
     );
 }
@@ -1181,6 +1239,40 @@ fn tree_children_order_coordinators_before_workers() {
         .map(|child| child["name"].as_str().unwrap())
         .collect();
     assert_eq!(children, ["sub", "aardvark"]);
+}
+
+#[test]
+fn an_invalid_designation_designates_nobody_and_keeps_children_counts() {
+    // #2950: a designation whose schema the Rust validation rejects
+    // designates nobody for ordering, and children counts — which
+    // read edges only — stay true instead of zeroing.
+    let fixture = Fixture::new();
+    register(&fixture, "lead", 81);
+    register(&fixture, "sub", 82);
+    register(&fixture, "leaf", 83);
+    let manager = fixture.manager();
+    manager.coordinator_set("lead").unwrap();
+    manager
+        .manage("sub", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    manager
+        .manage("leaf", ManageAction::By("sub".to_owned()))
+        .unwrap();
+    let path = registry(&fixture).join("coordinator.json");
+    let mut designation: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    designation["schema"] = json!("agentctl-coordinator/v2");
+    agent::atomic_json(&path, &designation).unwrap();
+    let manager = fixture.manager();
+    assert_eq!(manager.ordering_facts().designated, None);
+    assert_eq!(manager.children_count("lead"), 1);
+    assert_eq!(
+        manager.children_counts(),
+        BTreeMap::from([
+            ("lead".to_owned(), 1),
+            ("leaf".to_owned(), 0),
+            ("sub".to_owned(), 1),
+        ])
+    );
 }
 
 #[test]

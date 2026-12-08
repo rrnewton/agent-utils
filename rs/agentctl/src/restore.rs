@@ -7072,9 +7072,10 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
 /// [`crate::tab_order::OrderKey`]): the lead (the designated coordinator
 /// and liaison seats), then coordinators by transitive report count,
 /// then thread-pinned workers, then other workers, then unmanaged tabs.
-/// Bridge targets and thread bindings come from the bridges registered
-/// for discovery ([`crate::chat_lookup::candidates`]), the same facts
-/// `list` orders by, with this config's coordinator as the lead.
+/// Bridge targets and thread bindings come from the bridges serving
+/// this registry ([`crate::chat_lookup::candidates_for_registry`]),
+/// the same facts `list` orders by, with this config's coordinator as
+/// the lead.
 #[allow(clippy::too_many_arguments)]
 fn hygiene_pass<A: ManagedApi + ?Sized>(
     client: &A,

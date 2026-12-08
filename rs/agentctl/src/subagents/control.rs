@@ -1586,23 +1586,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// How many direct children `agent` has in this registry, for the
-    /// `children_count` of `list` and `status` rows (#1904).
+    /// `children_count` of `list` and `status` rows (#1904). Counts
+    /// read the records' edges only, never the designation, so an
+    /// invalid designation does not zero every count.
     pub(crate) fn children_count(&self, agent: &str) -> usize {
-        let Ok((nodes, _, registry)) = self.control_view() else {
+        let Ok(records) = self.readable_records() else {
             return 0;
         };
+        let nodes = Self::control_nodes(&records);
+        let registry = PathBuf::from(self.registry_text());
         direct_children(&nodes, &registry, agent, false).len()
     }
 
-    /// Every agent's direct-children count from ONE control view, for a
+    /// Every agent's direct-children count from ONE records pass, for a
     /// fleet listing (#2573 agentctl-list-fast): the per-agent
     /// [`Self::children_count`] re-read every record per agent, which made
     /// `list` quadratic in the registry size. An unreadable registry
     /// answers no counts, exactly as the per-agent call answers 0.
     pub(crate) fn children_counts(&self) -> BTreeMap<String, usize> {
-        let Ok((nodes, _, registry)) = self.control_view() else {
+        let Ok(records) = self.readable_records() else {
             return BTreeMap::new();
         };
+        let nodes = Self::control_nodes(&records);
+        let registry = PathBuf::from(self.registry_text());
         nodes
             .iter()
             .map(|node| {
@@ -1627,8 +1633,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// resolved from the designation by token: the live `managed_by`
     /// tree's resolved parents, liaison seats from bridge targets and
     /// explicit marks, and workers pinned to a live chat thread.
-    /// Bridges are discovered as tab hygiene discovers them
-    /// ([`crate::chat_lookup::candidates`]), so tab sync and list agree.
+    /// Bridges are the ones serving this registry
+    /// ([`crate::chat_lookup::candidates_for_registry`]), so tab sync
+    /// and list agree and a bridge serving another registry cannot
+    /// mark or pin a same-named local agent.
     /// Best-effort: an unreadable registry yields empty facts (every
     /// agent ranks as a worker by name) rather than failing a listing.
     pub(crate) fn ordering_facts(&self) -> crate::tab_order::OrderFacts {
@@ -1689,7 +1697,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             })
             .map(|record| record.name.clone())
             .collect();
-        let candidates = crate::chat_lookup::candidates(&self.registry);
+        let candidates = crate::chat_lookup::candidates_for_registry(&self.registry);
         let bridge_targets = candidates
             .iter()
             .map(|candidate| candidate.agent.clone())
@@ -2038,29 +2046,52 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (Some(workspace), Some(tab)) = (workspace, tab) else {
             return Ok(None);
         };
-        // The ordering key of every tab this registry's records claim in
-        // the workspace (seat and viewer tabs alike rank as their
-        // agent); tabs no record claims rank unmanaged in
-        // `target_index`.
-        let mut keys: BTreeMap<String, crate::tab_order::OrderKey> = BTreeMap::new();
-        for other in &records {
-            let claims_here = other.workspace_id.as_deref() == Some(workspace)
-                || other
-                    .viewer_tab()
-                    .as_deref()
-                    .and_then(|tab| tab.split(':').next())
-                    == Some(workspace);
-            if !claims_here {
-                continue;
+        // The ordering key of every tab this registry's records claim
+        // in the workspace (seat and viewer tabs alike rank as their
+        // agent); tabs no verified claim covers rank unmanaged in
+        // `bring_forward`. Only verified claims count, as in hygiene
+        // (`crate::tabs::claim_verified`): a seat claim is verified
+        // when the record's workspace is this workspace and its pane,
+        // when it names one by workspace prefix, is this workspace's;
+        // a viewer claim when the record's workspace is this workspace
+        // or unrecorded with the viewer tab naming this workspace. A
+        // verified seat claim outranks a viewer claim on the same tab,
+        // and among verified claims of one kind the strongest key
+        // counts, so a stale claimant cannot downgrade a tab's key.
+        let mut seat_keys: BTreeMap<String, crate::tab_order::OrderKey> = BTreeMap::new();
+        let mut viewer_keys: BTreeMap<String, crate::tab_order::OrderKey> = BTreeMap::new();
+        let keep_strongest = |keys: &mut BTreeMap<String, crate::tab_order::OrderKey>,
+                              tab: &str,
+                              key: crate::tab_order::OrderKey| {
+            match keys.get(tab) {
+                Some(held) if *held <= key => {}
+                _ => {
+                    keys.insert(tab.to_owned(), key);
+                }
             }
+        };
+        for other in &records {
             let key = facts.key_for(&other.name, &counts);
-            if let Some(seat) = &other.tab_id {
-                keys.insert(seat.clone(), key.clone());
+            let seat_verified = other.workspace_id.as_deref() == Some(workspace)
+                && other.pane_id.as_deref().is_some_and(|pane| {
+                    pane.split(':').next() == Some(workspace) || !pane.contains(':')
+                });
+            if seat_verified {
+                if let Some(seat) = &other.tab_id {
+                    keep_strongest(&mut seat_keys, seat, key.clone());
+                }
             }
             if let Some(viewer) = other.viewer_tab() {
-                keys.insert(viewer, key);
+                let viewer_verified = other.workspace_id.as_deref() == Some(workspace)
+                    || (other.workspace_id.is_none()
+                        && viewer.split(':').next() == Some(workspace));
+                if viewer_verified {
+                    keep_strongest(&mut viewer_keys, &viewer, key);
+                }
             }
         }
+        let mut keys = viewer_keys;
+        keys.extend(seat_keys);
         crate::tab_order::bring_forward(socket, workspace, tab, &keys)
     }
 

@@ -165,10 +165,14 @@ pub(crate) struct BangAgent {
     pub harness: String,
     pub model: String,
     pub profile: Option<String>,
+    /// The record's `role` mark, when it carries one (a liaison seat
+    /// under the ordering policy, #2950).
+    pub record_role: Option<String>,
     pub cwd: Option<String>,
     pub pane_id: Option<String>,
     pub created_at: Option<f64>,
-    pub managed_by: Option<(String, String)>,
+    /// The `managed_by` edge: (agent, token, registry).
+    pub managed_by: Option<(String, String, String)>,
     pub created_by: Option<String>,
     pub former_tokens: Vec<String>,
     pub pinned: bool,
@@ -182,9 +186,15 @@ pub(crate) struct BangAgent {
 /// The registry as one `!who` answer sees it.
 #[derive(Clone, Debug)]
 pub(crate) struct BangSnapshot {
+    /// The designated coordinator's current name, resolved from the
+    /// designation by token as `agentctl tree` resolves it.
     pub coordinator: Option<String>,
     pub host: String,
     pub agents: Vec<BangAgent>,
+    /// The owner ordering facts (#2950 agentctl-tab-ordering-policy)
+    /// `!who` orders roots and children by, so the chat tree agrees
+    /// with `tree()` sibling order.
+    pub facts: crate::tab_order::OrderFacts,
 }
 
 fn text(value: &Value, key: &str) -> Option<String> {
@@ -195,9 +205,71 @@ fn text(value: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn edge_agent_token(value: &Value, key: &str) -> Option<(String, String)> {
-    let edge = value.get(key)?;
-    Some((text(edge, "agent")?, text(edge, "token")?))
+/// A record field from the flat record or a nested row's extensions.
+fn field<'v>(record: &'v Value, key: &str) -> Option<&'v Value> {
+    record.get(key).or_else(|| {
+        record
+            .get("extensions")
+            .and_then(|extensions| extensions.get(key))
+    })
+}
+
+/// The edge stored under `key` (flat or in extensions): (agent, token,
+/// registry). A value that is not a well-formed edge — an invalid agent
+/// name or an empty token — reads as absent, as the control tree reads
+/// it; a missing registry reads as empty and resolves to no parent.
+fn edge_of(record: &Value, key: &str) -> Option<(String, String, String)> {
+    let edge = field(record, key)?;
+    let agent = text(edge, "agent")?;
+    let token = text(edge, "token")?;
+    if !agent_queue::registry::is_agent_name(&agent) {
+        return None;
+    }
+    Some((agent, token, text(edge, "registry").unwrap_or_default()))
+}
+
+/// `registry` canonicalised, as edges record it; a path that cannot be
+/// canonicalised compares as given.
+fn canonical_registry(registry: &Path) -> std::path::PathBuf {
+    std::fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf())
+}
+
+/// Whether `agent` answers to `token`: its own token or a former one.
+fn answers_to(agent: &BangAgent, token: &str) -> bool {
+    !token.is_empty()
+        && (agent.token == token || agent.former_tokens.iter().any(|former| former == token))
+}
+
+/// The designated coordinator's current name in `registry`, resolved
+/// from `coordinator.json` by token as the control tree resolves it:
+/// the designation must carry schema `agentctl-coordinator/v1`, a valid
+/// agent name, a token and a numeric `set_at` (and a well-formed
+/// `set_by` edge when present); the live agent answering to its token
+/// — the named one first — is the coordinator. Anything else designates
+/// nobody.
+fn designated_name(registry: &Path, agents: &[BangAgent]) -> Option<String> {
+    let document: Value = std::fs::read_to_string(registry.join("coordinator.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())?;
+    if document.get("schema").and_then(Value::as_str) != Some("agentctl-coordinator/v1") {
+        return None;
+    }
+    let name = text(&document, "name").filter(|name| agent_queue::registry::is_agent_name(name))?;
+    let token = document.get("token").and_then(Value::as_str)?;
+    document.get("set_at").and_then(Value::as_f64)?;
+    if let Some(set_by) = document.get("set_by").filter(|value| !value.is_null()) {
+        let well_formed = ["agent", "registry", "token", "proof"]
+            .iter()
+            .all(|key| set_by.get(key).is_some_and(Value::is_string));
+        if !well_formed {
+            return None;
+        }
+    }
+    agents
+        .iter()
+        .find(|agent| agent.name == name && answers_to(agent, token))
+        .or_else(|| agents.iter().find(|agent| answers_to(agent, token)))
+        .map(|agent| agent.name.clone())
 }
 
 /// Read the registry at `registry` for a `!who` answer. Unreadable records are skipped,
@@ -206,10 +278,9 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
     let host = crate::subagents::local_hostname()
         .map(|name| name.split('.').next().unwrap_or(&name).to_owned())
         .unwrap_or_else(|| "this host".to_owned());
-    let coordinator = std::fs::read_to_string(registry.join("coordinator.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|document| text(&document, "name"));
+    // The coordinator is resolved by token from the designation once
+    // the agents are read (see `designated_name`), as `tree` resolves
+    // it — never by the designation's name alone.
     let profiles: BTreeMap<String, Option<String>> =
         std::fs::read_to_string(registry.join("profiles.json"))
             .ok()
@@ -236,7 +307,11 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
         let Ok(record) = serde_json::from_slice::<Value>(&bytes) else {
             continue;
         };
-        let profile = text(&record, "profile");
+        let profile = text(&record, "profile").or_else(|| {
+            record
+                .get("launch")
+                .and_then(|launch| text(launch, "profile"))
+        });
         let resolved_model = text(&record, "resolved_model");
         // Declared first, then what the harness itself recorded (shown as the
         // default it is, #1340), then the profile, then unknown.
@@ -259,13 +334,15 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
             harness: text(&record, "harness").unwrap_or_else(|| "unknown".to_owned()),
             model,
             profile,
+            record_role: field(&record, "role")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             cwd: text(&record, "cwd"),
             pane_id: text(&record, "pane_id"),
             created_at: record.get("created_at").and_then(Value::as_f64),
-            managed_by: edge_agent_token(&record, "managed_by"),
-            created_by: edge_agent_token(&record, "created_by").map(|(agent, _)| agent),
-            former_tokens: record
-                .get("former_tokens")
+            managed_by: edge_of(&record, "managed_by"),
+            created_by: edge_of(&record, "created_by").map(|(agent, _, _)| agent),
+            former_tokens: field(&record, "former_tokens")
                 .and_then(Value::as_array)
                 .map(|tokens| {
                     tokens
@@ -277,7 +354,7 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
                 .unwrap_or_default(),
             pinned: false,
             pinned_source: "none".to_owned(),
-            pinned_explicit: record.get("pinned").and_then(Value::as_bool),
+            pinned_explicit: field(&record, "pinned").and_then(Value::as_bool),
             parent: None,
             purpose: text(&record, "purpose").or_else(|| {
                 record
@@ -286,27 +363,33 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
             }),
         });
     }
-    // Parents resolve by token, so a rename or revive keeps the edge (as in control::tree).
-    let by_token: BTreeMap<String, String> = agents
+    // Parents resolve as the control tree resolves edges: the edge's
+    // registry must be this one, then the named agent answering to its
+    // token, else any agent answering to it — so a rename or revive
+    // keeps the edge.
+    let registry_path = canonical_registry(registry);
+    let resolved_parent = |agent: &BangAgent, agents: &[BangAgent]| -> Option<String> {
+        let (named, token, edge_registry) = agent.managed_by.as_ref()?;
+        if Path::new(edge_registry) != registry_path {
+            return None;
+        }
+        agents
+            .iter()
+            .find(|candidate| &candidate.name == named && answers_to(candidate, token))
+            .or_else(|| agents.iter().find(|candidate| answers_to(candidate, token)))
+            .map(|candidate| candidate.name.clone())
+            .filter(|parent| parent != &agent.name)
+    };
+    let parents: BTreeMap<String, String> = agents
         .iter()
-        .flat_map(|agent| {
-            std::iter::once((agent.token.clone(), agent.name.clone())).chain(
-                agent
-                    .former_tokens
-                    .iter()
-                    .map(|token| (token.clone(), agent.name.clone())),
-            )
+        .filter_map(|agent| {
+            resolved_parent(agent, &agents).map(|parent| (agent.name.clone(), parent))
         })
-        .filter(|(token, _)| !token.is_empty())
         .collect();
     for agent in &mut agents {
-        let parent = agent
-            .managed_by
-            .as_ref()
-            .and_then(|(_, token)| by_token.get(token).cloned())
-            .filter(|parent| parent != &agent.name);
-        agent.parent = parent;
+        agent.parent = parents.get(&agent.name).cloned();
     }
+    let coordinator = designated_name(registry, &agents);
     if let Some(root) = coordinator.clone() {
         for agent in &mut agents {
             if agent.parent.is_none() && agent.name != root {
@@ -333,16 +416,67 @@ pub(crate) fn snapshot(registry: &Path) -> BangSnapshot {
         agent.pinned = pinned;
         agent.pinned_source = source.to_owned();
     }
+    // The ordering facts (#2950): the same key `tree` sorts siblings
+    // by — token-resolved designated, liaison seats from this
+    // registry's bridges and explicit marks, report counts from the
+    // resolved `managed_by` parents (before the coordinator fill
+    // above), and thread-pinned workers from this registry's bridges.
+    let roles = crate::tab_order::profile_roles(registry);
+    let candidates = crate::chat_lookup::candidates_for_registry(registry);
+    let bridge_targets = candidates
+        .iter()
+        .map(|candidate| candidate.agent.clone())
+        .collect();
+    let states: Vec<std::path::PathBuf> = candidates
+        .into_iter()
+        .map(|candidate| candidate.state)
+        .collect();
+    let identities: Vec<(String, String, Vec<String>)> = agents
+        .iter()
+        .map(|agent| {
+            (
+                agent.name.clone(),
+                agent.token.clone(),
+                agent.former_tokens.clone(),
+            )
+        })
+        .collect();
+    let facts = crate::tab_order::OrderFacts {
+        designated: coordinator.clone(),
+        bridge_targets,
+        liaison_marked: agents
+            .iter()
+            .filter(|agent| {
+                crate::tab_order::liaison_marked(
+                    agent.profile.as_deref(),
+                    agent
+                        .profile
+                        .as_deref()
+                        .and_then(|profile| roles.get(profile))
+                        .map(String::as_str),
+                    agent.record_role.as_deref(),
+                )
+            })
+            .map(|agent| agent.name.clone())
+            .collect(),
+        parents,
+        thread_pinned: crate::tab_order::thread_pinned_agents(&states, &identities),
+    };
     BangSnapshot {
         coordinator,
         host,
         agents,
+        facts,
     }
 }
 
 const MAX_WHO_AGENTS: usize = 50;
 
 /// Render `!who`: the managed-by tree under the designated coordinator, Pinned first.
+/// Roots and every node's children order by the shared ordering key
+/// (#2950 agentctl-tab-ordering-policy) — lead, coordinators by
+/// transitive report count, thread-pinned workers, then workers, name
+/// ascending last — so the chat tree agrees with `tree()` sibling order.
 pub(crate) fn render_who(snapshot: &BangSnapshot) -> String {
     let mut out = String::new();
     let root_name = snapshot
@@ -358,6 +492,7 @@ pub(crate) fn render_who(snapshot: &BangSnapshot) -> String {
         out.push_str("(no agents registered)\n");
         return out;
     }
+    let counts = snapshot.facts.counts();
     let children: BTreeMap<String, Vec<String>> = {
         let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for agent in &snapshot.agents {
@@ -368,7 +503,12 @@ pub(crate) fn render_who(snapshot: &BangSnapshot) -> String {
             }
         }
         for list in map.values_mut() {
-            list.sort();
+            list.sort_by(|left, right| {
+                snapshot
+                    .facts
+                    .key_for(left, &counts)
+                    .cmp(&snapshot.facts.key_for(right, &counts))
+            });
         }
         map
     };
@@ -418,10 +558,12 @@ pub(crate) fn render_who(snapshot: &BangSnapshot) -> String {
             agent.parent.is_none() || snapshot.coordinator.as_deref() == Some(agent.name.as_str())
         })
         .collect();
-    ordered_roots.sort_by_key(|agent| agent.name.clone());
-    if let Some(root) = &snapshot.coordinator {
-        ordered_roots.sort_by_key(|agent| agent.name != *root);
-    }
+    ordered_roots.sort_by(|left, right| {
+        snapshot
+            .facts
+            .key_for(&left.name, &counts)
+            .cmp(&snapshot.facts.key_for(&right.name, &counts))
+    });
     let mut pinned_lines: Vec<String> = Vec::new();
     let mut ephemeral_lines: Vec<String> = Vec::new();
     for root in &ordered_roots {
@@ -448,7 +590,12 @@ pub(crate) fn render_who(snapshot: &BangSnapshot) -> String {
         .iter()
         .filter(|agent| !seen.contains(&agent.name))
         .collect();
-    rest.sort_by_key(|agent| agent.name.clone());
+    rest.sort_by(|left, right| {
+        snapshot
+            .facts
+            .key_for(&left.name, &counts)
+            .cmp(&snapshot.facts.key_for(&right.name, &counts))
+    });
     for agent in rest {
         if shown >= MAX_WHO_AGENTS {
             break;
@@ -521,7 +668,7 @@ pub(crate) fn render_who_one(snapshot: &BangSnapshot, name: &str) -> String {
         if agent.pinned { "yes" } else { "no" },
         agent.pinned_source
     ));
-    if let Some((manager, _)) = &agent.managed_by {
+    if let Some((manager, _, _)) = &agent.managed_by {
         out.push_str(&format!("- managed by: {manager}\n"));
     } else if let Some(parent) = &agent.parent {
         out.push_str(&format!(
@@ -632,10 +779,11 @@ mod tests {
             harness: "claude".to_owned(),
             model: "opus".to_owned(),
             profile: None,
+            record_role: None,
             cwd: None,
             pane_id: None,
             created_at: None,
-            managed_by: parent.map(|p| (p.to_owned(), format!("t-{p}"))),
+            managed_by: parent.map(|p| (p.to_owned(), format!("t-{p}"), String::new())),
             created_by: None,
             former_tokens: Vec::new(),
             pinned,
@@ -652,6 +800,14 @@ mod tests {
                 agent("lieutenant", Some("coordb"), true),
                 agent("worker", Some("lieutenant"), false),
             ],
+            facts: crate::tab_order::OrderFacts {
+                designated: Some("coordb".to_owned()),
+                parents: BTreeMap::from([
+                    ("lieutenant".to_owned(), "coordb".to_owned()),
+                    ("worker".to_owned(), "lieutenant".to_owned()),
+                ]),
+                ..Default::default()
+            },
         };
         let who = render_who(&snapshot);
         assert!(who.contains("**Pinned (persistent lanes):**"), "{who}");
@@ -726,6 +882,187 @@ mod tests {
         assert_eq!(model("w-bare"), "unknown");
         assert!(render_who(&snapshot).contains("claude/default (resolved-1)"));
         std::fs::remove_dir_all(&registry).unwrap();
+    }
+
+    #[test]
+    fn who_orders_roots_and_children_by_the_shared_ordering_key() {
+        // #2950 agentctl-tab-ordering-policy: `!who` orders by the
+        // shared key, not by name — lead, coordinators by transitive
+        // report count, thread-pinned workers, then workers — on a
+        // fixture where name order differs from key order at every
+        // level. The designated coordinator resolves by token: the
+        // designation names an old name no live agent carries.
+        let registry = std::env::temp_dir().join(format!("bang-who-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&registry);
+        std::fs::create_dir_all(&registry).unwrap();
+        let registry_text = registry.display().to_string();
+        let write_agent = |name: &str, token: &str, parent: Option<(&str, &str)>| {
+            let directory = registry.join("agents").join(name);
+            std::fs::create_dir_all(&directory).unwrap();
+            let mut record = serde_json::json!({
+                "name": name, "token": token, "lifecycle": "running",
+                "harness": "claude", "model": "opus",
+            });
+            if let Some((parent_name, parent_token)) = parent {
+                record["managed_by"] = serde_json::json!({
+                    "agent": parent_name, "registry": registry_text,
+                    "token": parent_token, "proof": "assigned",
+                });
+            }
+            std::fs::write(directory.join("agent.json"), record.to_string()).unwrap();
+        };
+        write_agent("mm-lead", "t-lead", None);
+        write_agent("zz-liaison", "t-liaison", Some(("mm-lead", "t-lead")));
+        write_agent("mm-sub-big", "t-sub-big", Some(("mm-lead", "t-lead")));
+        write_agent("zz-leaf1", "t-leaf1", Some(("mm-sub-big", "t-sub-big")));
+        write_agent("zz-leaf2", "t-leaf2", Some(("mm-sub-big", "t-sub-big")));
+        write_agent("aa-sub-small", "t-sub-small", Some(("mm-lead", "t-lead")));
+        write_agent(
+            "aa-leaf-small",
+            "t-leaf-small",
+            Some(("aa-sub-small", "t-sub-small")),
+        );
+        write_agent("zz-pinned", "t-pinned", Some(("mm-lead", "t-lead")));
+        write_agent("aa-ended", "t-ended", Some(("mm-lead", "t-lead")));
+        write_agent("aa-worker", "t-worker", Some(("mm-lead", "t-lead")));
+        // The designation names the lead's old name; its token resolves
+        // to `mm-lead`.
+        std::fs::write(
+            registry.join("coordinator.json"),
+            serde_json::json!({
+                "schema": "agentctl-coordinator/v1", "name": "zz-old-lead",
+                "token": "t-lead", "set_at": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        // One bridge of this registry targeting the liaison, pinning
+        // `zz-pinned` with an active binding; the ended binding pins
+        // nobody.
+        let mut config = crate::chat_runtime::tests::config();
+        config.agent_name = "zz-liaison".to_owned();
+        let state = crate::chat_runtime::BridgeState::initialize(
+            &registry.join("bridges").join("slack"),
+            config,
+        )
+        .unwrap();
+        let binding = |thread: &str, name: &str, token: &str, state_name: &str| ThreadBinding {
+            channel_id: "c1".to_owned(),
+            thread_id: thread.to_owned(),
+            agent_name: name.to_owned(),
+            agent_token: token.to_owned(),
+            root_message_id: format!("m-{thread}"),
+            opened_at_millis: 1,
+            state: state_name.to_owned(),
+            ended_reason: (state_name == "ended").then(|| "agent-stopped".to_owned()),
+            parent_notice_id: format!("chat-bind-{thread}"),
+            parent_notified: true,
+        };
+        state
+            .save_thread_bindings(&[
+                binding("t1", "zz-pinned", "t-pinned", "active"),
+                binding("t2", "aa-ended", "t-ended", "ended"),
+            ])
+            .unwrap();
+
+        let snap = snapshot(&registry);
+        assert_eq!(snap.coordinator.as_deref(), Some("mm-lead"));
+        let who = render_who(&snap);
+        assert!(who.contains("Sub-agents of mm-lead"), "{who}");
+        let shown: Vec<&str> = who
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .filter(|rest| rest.contains(" — "))
+            .map(|rest| rest.split(" — ").next().unwrap())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "mm-lead",
+                "zz-liaison",
+                "mm-sub-big",
+                "zz-leaf1",
+                "zz-leaf2",
+                "aa-sub-small",
+                "aa-leaf-small",
+                "zz-pinned",
+                "aa-ended",
+                "aa-worker",
+            ],
+            "{who}"
+        );
+        // An invalid designation schema designates nobody.
+        std::fs::write(
+            registry.join("coordinator.json"),
+            serde_json::json!({
+                "schema": "agentctl-coordinator/v2", "name": "mm-lead",
+                "token": "t-lead", "set_at": 0,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(snapshot(&registry).coordinator, None);
+        std::fs::remove_dir_all(&registry).unwrap();
+    }
+
+    #[test]
+    fn who_roots_order_by_the_shared_ordering_key() {
+        // #2950: with no designated coordinator, roots order by the
+        // shared key too — a coordinator root (reports in the
+        // `managed_by` tree) before a thread-pinned root before a
+        // worker root — not by name.
+        let agent = |name: &str, parent: Option<&str>| BangAgent {
+            name: name.to_owned(),
+            token: format!("t-{name}"),
+            lifecycle: "running".to_owned(),
+            harness: "claude".to_owned(),
+            model: "opus".to_owned(),
+            profile: None,
+            record_role: None,
+            cwd: None,
+            pane_id: None,
+            created_at: None,
+            managed_by: parent.map(|p| (p.to_owned(), format!("t-{p}"), String::new())),
+            created_by: None,
+            former_tokens: Vec::new(),
+            pinned: true,
+            pinned_source: "explicit".to_owned(),
+            pinned_explicit: Some(true),
+            parent: parent.map(str::to_owned),
+            purpose: None,
+        };
+        let snapshot = BangSnapshot {
+            coordinator: None,
+            host: "devbig014".to_owned(),
+            agents: vec![
+                agent("mm-worker-root", None),
+                agent("aa-pinned-root", None),
+                agent("aa-leaf", Some("zz-coord-root")),
+                agent("zz-coord-root", None),
+            ],
+            facts: crate::tab_order::OrderFacts {
+                parents: BTreeMap::from([("aa-leaf".to_owned(), "zz-coord-root".to_owned())]),
+                thread_pinned: BTreeSet::from(["aa-pinned-root".to_owned()]),
+                ..Default::default()
+            },
+        };
+        let who = render_who(&snapshot);
+        let shown: Vec<&str> = who
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("- "))
+            .filter(|rest| rest.contains(" — "))
+            .map(|rest| rest.split(" — ").next().unwrap())
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "zz-coord-root",
+                "aa-leaf",
+                "aa-pinned-root",
+                "mm-worker-root"
+            ],
+            "{who}"
+        );
     }
 
     #[test]

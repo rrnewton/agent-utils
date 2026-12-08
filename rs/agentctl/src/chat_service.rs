@@ -6811,7 +6811,7 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
             .agents
             .iter()
             .find(|agent| agent.name == binding.agent_name)
-            .and_then(|agent| agent.managed_by.as_ref().map(|(name, _)| name.clone()))
+            .and_then(|agent| agent.managed_by.as_ref().map(|(name, _, _)| name.clone()))
             .or_else(|| snapshot.coordinator.clone());
         let Some(parent) = parent else { continue };
         if parent == binding.agent_name {

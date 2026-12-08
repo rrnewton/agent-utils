@@ -390,13 +390,15 @@ def _orientation(harness: Harness, report: Report) -> None:
 
 
 def _ordering(harness: Harness, report: Report) -> None:
-    """#2948 agentctl-tab-ordering-policy: both editions list agents in
+    """#2950 agentctl-tab-ordering-policy: both editions list agents in
     the owner order — lead, liaison seat, subcoord by transitive
     count, thread-pinned worker, then workers by name — and an ended
-    binding does not pin. The fixture Herdr models one pane, so the
-    fleet beyond the started lead is cloned from its record (distinct
-    tokens, panes and tabs) and the shared order is pinned through
-    the record-only listing, which reads no pane."""
+    binding does not pin. Loose-permission bridge state and an
+    invalid designation schema order nobody in either edition. The
+    fixture Herdr models one pane, so the fleet beyond the started
+    lead is cloned from its record (distinct tokens, panes and tabs)
+    and the shared order is pinned through the record-only listing,
+    which reads no pane."""
     case = harness.case(
         "primary-ordering",
         state={"empty_environment": ["AGENTCTL_CHAT_BRIDGE_INDEX"]})
@@ -495,21 +497,58 @@ def _ordering(harness: Harness, report: Report) -> None:
     # case's subject (the Rust record row carries `capabilities`, the
     # Python one does not), so the shared surface pinned here is the
     # order and the children counts, edition by edition.
-    python, rust = harness.invoke(case, ("list", "--no-probe", *_COMMON))
     counts_want = {"lead": 1, "sub": 1}
-    for edition, outcome in (("python", python), ("rust", rust)):
-        rows = _json(outcome)
-        listed = [row.get("name") for row in rows] if isinstance(rows, list) else []
-        counts = {
-            row.get("name"): row.get("children_count")
-            for row in rows if isinstance(rows, list) and isinstance(row, dict)
-        } if isinstance(rows, list) else {}
-        report.require(
-            f"ordering/list-no-probe/{edition}-order",
-            outcome.returncode == 0 and listed == want
-            and all(counts.get(name, 0) == counts_want.get(name, 0) for name in want),
-            f"expected owner order {want} with counts {counts_want}, "
-            f"got {listed} with counts {counts}: {outcome!r}")
+
+    def check_order(label: str, expected: list[str]) -> None:
+        python, rust = harness.invoke(case, ("list", "--no-probe", *_COMMON))
+        for edition, outcome in (("python", python), ("rust", rust)):
+            rows = _json(outcome)
+            listed = [row.get("name") for row in rows] if isinstance(rows, list) else []
+            counts = {
+                row.get("name"): row.get("children_count")
+                for row in rows if isinstance(rows, list) and isinstance(row, dict)
+            } if isinstance(rows, list) else {}
+            report.require(
+                f"ordering/{label}/{edition}-order",
+                outcome.returncode == 0 and listed == expected
+                and all(counts.get(name, 0) == counts_want.get(name, 0) for name in expected),
+                f"expected owner order {expected} with counts {counts_want}, "
+                f"got {listed} with counts {counts}: {outcome!r}")
+
+    check_order("list-no-probe", want)
+    # A bridge state with loose permissions is rejected by the Rust
+    # inspection, so neither edition marks its target lead or pins
+    # its bindings: the liaison and the pinned worker rank as plain
+    # workers by name.
+    for root in (case.python_root, case.rust_root):
+        os.chmod(root / "registry/bridges/slack", 0o750)
+    check_order(
+        "loose-bridge",
+        ["lead", "sub", "aardvark", "ended-one", "leaf", "liaison", "pinned-one"])
+    for root in (case.python_root, case.rust_root):
+        os.chmod(root / "registry/bridges/slack", 0o700)
+    check_order("bridge-restored", want)
+    # A designation with an invalid schema designates nobody in
+    # either edition: the liaison alone holds the lead class and the
+    # former lead ranks as a coordinator by its report count.
+    for root in (case.python_root, case.rust_root):
+        designation = root / "registry/coordinator.json"
+        designation.write_text(json.dumps({
+            "schema": "agentctl-coordinator/v2", "name": "lead",
+            "token": record(root, "lead")["token"], "set_at": 0,
+        }), encoding="utf-8")
+        os.chmod(designation, 0o600)
+    check_order(
+        "invalid-designation",
+        ["liaison", "lead", "sub", "pinned-one", "aardvark", "ended-one", "leaf"])
+    for root in (case.python_root, case.rust_root):
+        designation = root / "registry/coordinator.json"
+        designation.write_text(json.dumps({
+            "schema": "agentctl-coordinator/v1", "name": "lead",
+            "token": record(root, "lead")["token"], "set_at": 0,
+        }), encoding="utf-8")
+        os.chmod(designation, 0o600)
+    check_order("designation-restored", want)
     _pair(harness, report, case, "ordering/status-lead", ("status", "lead", *_COMMON))
 
 

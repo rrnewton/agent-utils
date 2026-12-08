@@ -5,7 +5,8 @@
 //! One shared key orders every surface that lists agents or tabs for the
 //! owner: the canonical Herdr tab order the watch hygiene pass keeps, the
 //! bring-forward move when a coordinator or liaison starts, revives, is
-//! adopted or is designated, the `tabs` listing, and `list` display order.
+//! adopted or is designated, the `tabs` listing, `list` display order,
+//! the control tree, and the chat bridge's `!who` tree.
 //! Classes, highest first: the lead (the designated coordinator and liaison
 //! seats), coordinators (agents with direct reports in the live
 //! `managed_by` tree, by transitive report count descending), workers
@@ -85,41 +86,32 @@ fn is_compiled(program: &Path) -> bool {
         .is_ok_and(|()| magic == *b"\x7fELF")
 }
 
-/// Where `tab` should move in a workspace whose tabs are `order`, front
-/// first, under the ordering keys in `keys` (tabs absent from `keys` rank
-/// unmanaged): just after the last tab that must precede it — a tab whose
-/// key is smaller, or an equal-key tab already ahead of it (the stable
-/// tie-break for one agent's seat and viewer tabs). Tabs the moved tab
-/// outranks but that sit before that point stay for the hygiene pass to
-/// canonicalise; one move places this tab at its canonical slot relative
-/// to everything that outranks it. `None` when it is already there, when
-/// it has no key, or when it is not in the workspace at all.
+/// The canonical index of `tab` in a workspace whose tabs are `order`,
+/// front first, under the ordering keys in `keys` (tabs absent from
+/// `keys` rank unmanaged): its position in [`canonical_tabs`] of the
+/// workspace's entries. `None` when it has no key or is not in the
+/// workspace at all.
 #[must_use]
-pub fn target_index(
+pub fn canonical_index(
     order: &[String],
     tab: &str,
     keys: &BTreeMap<String, OrderKey>,
 ) -> Option<usize> {
-    let position = order.iter().position(|candidate| candidate == tab)?;
-    let mine = keys.get(tab)?;
-    let key_of = |candidate: &str| {
-        keys.get(candidate)
-            .cloned()
-            .unwrap_or_else(|| unmanaged_key(""))
-    };
-    let mut target = 0_usize;
-    let mut without = 0_usize;
-    for (index, candidate) in order.iter().enumerate() {
-        if candidate == tab {
-            continue;
-        }
-        let key = key_of(candidate);
-        if key < *mine || (key == *mine && index < position) {
-            target = without + 1;
-        }
-        without += 1;
-    }
-    (target != position).then_some(target)
+    keys.get(tab)?;
+    let entries: Vec<(String, OrderKey)> = order
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.clone(),
+                keys.get(candidate)
+                    .cloned()
+                    .unwrap_or_else(|| unmanaged_key("")),
+            )
+        })
+        .collect();
+    canonical_tabs(&entries)
+        .iter()
+        .position(|candidate| candidate == tab)
 }
 
 /// Send one request to the Herdr socket at `socket` and return its `result`.
@@ -439,8 +431,11 @@ pub fn profile_roles(registry: &Path) -> BTreeMap<String, String> {
 /// `chat_lookup::candidates`), every active binding in its
 /// `thread-bindings.json` names one agent. A binding resolves by token
 /// through rename/revive edges as the bridge resolves it: the live agent
-/// whose token or former tokens hold the binding's `agent_token`, else
-/// the agent still named `agent_name`. Ended bindings do not pin, and a
+/// whose token or former tokens hold the binding's `agent_token`. The
+/// name fallback applies only to a binding with an empty token: a
+/// binding whose token no live agent answers to belongs to an archived
+/// generation, and the bridge does not route it to a new agent that
+/// reused the name, so it pins nobody. Ended bindings do not pin, and a
 /// state with no readable bindings file pins nobody. `agents` is
 /// `(name, token, former_tokens)` per live record; archived generations
 /// are absent, so they pin nobody.
@@ -470,12 +465,13 @@ pub fn thread_pinned_agents(
             ) else {
                 continue;
             };
-            let resolved = agents
-                .iter()
-                .find(|(_, token, former)| {
+            let resolved = if agent_token.is_empty() {
+                agents.iter().find(|(name, _, _)| name == agent_name)
+            } else {
+                agents.iter().find(|(_, token, former)| {
                     token == agent_token || former.iter().any(|former| former == agent_token)
                 })
-                .or_else(|| agents.iter().find(|(name, _, _)| name == agent_name));
+            };
             if let Some((name, _, _)) = resolved {
                 pinned.insert(name.clone());
             }
@@ -527,14 +523,21 @@ pub fn move_tab(socket: &Path, tab: &str, index: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Move `tab` of `workspace` to its canonical index under the ordering
-/// keys in `keys` ([`target_index`]), through the Herdr socket at
-/// `socket`. Returns the index it moved to, or `None` when it was
-/// already in place.
+/// Canonicalise `workspace`'s tab order under the ordering keys in
+/// `keys` (tabs absent from `keys` rank unmanaged) through the Herdr
+/// socket at `socket`, so `tab` ends at its true canonical index
+/// ([`canonical_index`]): one `tab.list`, then the hygiene move loop
+/// over the canonical order — each misplaced tab moves once, tracked
+/// locally, with no re-read. A single move of `tab` alone cannot reach
+/// the canonical index when a tab it outranks sits before a tab that
+/// outranks it, so bring-forward canonicalises the workspace, as the
+/// hygiene pass does. Returns the index `tab` ends at when its place
+/// changed, or `None` when it has no key, is not in the workspace, or
+/// was already at its canonical index.
 ///
 /// # Errors
 ///
-/// The socket cannot be reached or Herdr refused a request; nothing was moved.
+/// The socket cannot be reached or Herdr refused a request.
 pub fn bring_forward(
     socket: &Path,
     workspace: &str,
@@ -551,15 +554,44 @@ pub fn bring_forward(
         .filter(|entry| entry["workspace_id"] == json!(workspace))
         .filter_map(|entry| Some(entry["tab_id"].as_str()?.to_owned()))
         .collect();
-    let Some(index) = target_index(&order, tab, keys) else {
+    let Some(index) = canonical_index(&order, tab, keys) else {
         return Ok(None);
     };
-    request(
-        socket,
-        "tab.move",
-        json!({"tab_id": tab, "insert_index": index}),
-    )?;
-    Ok(Some(index))
+    let entries: Vec<(String, OrderKey)> = order
+        .iter()
+        .map(|candidate| {
+            (
+                candidate.clone(),
+                keys.get(candidate)
+                    .cloned()
+                    .unwrap_or_else(|| unmanaged_key("")),
+            )
+        })
+        .collect();
+    let desired = canonical_tabs(&entries);
+    let shown_at = order
+        .iter()
+        .position(|candidate| candidate == tab)
+        .expect("a tab with a canonical index is in the shown order");
+    let mut current = order;
+    let mut tab_moved = false;
+    for (place, candidate) in desired.iter().enumerate() {
+        if current.get(place) != Some(candidate) {
+            request(
+                socket,
+                "tab.move",
+                json!({"tab_id": candidate, "insert_index": place}),
+            )?;
+            tab_moved |= candidate == tab;
+            let at = current
+                .iter()
+                .position(|shown| shown == candidate)
+                .expect("a desired tab is in the shown order");
+            let candidate = current.remove(at);
+            current.insert(place, candidate);
+        }
+    }
+    Ok((tab_moved || shown_at != index).then_some(index))
 }
 
 #[cfg(test)]
@@ -913,6 +945,14 @@ mod tests {
                  "agent_token": "t-gone", "root_message_id": "m3",
                  "opened_at_millis": 3, "state": "active",
                  "parent_notice_id": "chat-bind-3", "parent_notified": true},
+                {"channel_id": "c1", "thread_id": "t4", "agent_name": "reused",
+                 "agent_token": "t-archived-generation", "root_message_id": "m4",
+                 "opened_at_millis": 4, "state": "active",
+                 "parent_notice_id": "chat-bind-4", "parent_notified": true},
+                {"channel_id": "c1", "thread_id": "t5", "agent_name": "plain",
+                 "agent_token": "", "root_message_id": "m5",
+                 "opened_at_millis": 5, "state": "active",
+                 "parent_notice_id": "chat-bind-5", "parent_notified": true},
             ]})
             .to_string(),
         )
@@ -925,11 +965,24 @@ mod tests {
             ),
             ("ended-one".to_owned(), "t-ended".to_owned(), Vec::new()),
             ("plain".to_owned(), "t-plain".to_owned(), Vec::new()),
+            // A new generation reusing an archived agent's name: the
+            // archived generation's binding must not pin it.
+            (
+                "reused".to_owned(),
+                "t-new-generation".to_owned(),
+                Vec::new(),
+            ),
         ];
         let pinned = thread_pinned_agents(std::slice::from_ref(&state), &agents);
         // The active binding follows the rename by token; the ended
-        // binding pins nobody; the archived agent's binding pins nobody.
-        assert_eq!(pinned, BTreeSet::from(["renamed".to_owned()]));
+        // binding pins nobody; the archived agent's binding pins nobody;
+        // the reused name is not pinned by the archived generation's
+        // binding (its token matches no live agent); only the
+        // empty-token binding resolves by name.
+        assert_eq!(
+            pinned,
+            BTreeSet::from(["plain".to_owned(), "renamed".to_owned()])
+        );
         // A state with no bindings file pins nobody.
         assert!(thread_pinned_agents(&[directory.join("absent")], &agents).is_empty());
         std::fs::remove_dir_all(&directory).unwrap();
@@ -1096,25 +1149,30 @@ mod tests {
         .into_iter()
         .map(|(tab, key)| (tab.to_owned(), key))
         .collect();
-        // After the last tab that must precede it, ahead of the worker.
+        // The true canonical index: its place in the canonical order
+        // c1, c2, me, w1 — even when a worker precedes an outranker
+        // (c2), where no single move of `me` alone reaches it.
         assert_eq!(
-            target_index(&tabs(&["c1", "w1", "me"]), "me", &keys),
+            canonical_index(&tabs(&["c1", "w1", "me"]), "me", &keys),
             Some(1)
         );
-        assert_eq!(target_index(&tabs(&["w1", "me"]), "me", &keys), Some(0));
-        // Behind a tab that outranks it: move after that tab.
-        assert_eq!(target_index(&tabs(&["me", "c1"]), "me", &keys), Some(1));
-        // Already after every tab that must precede it: no move, even
-        // with a misplaced worker earlier (hygiene canonicalises).
+        assert_eq!(canonical_index(&tabs(&["w1", "me"]), "me", &keys), Some(0));
+        assert_eq!(canonical_index(&tabs(&["me", "c1"]), "me", &keys), Some(1));
         assert_eq!(
-            target_index(&tabs(&["c1", "w1", "c2", "me"]), "me", &keys),
+            canonical_index(&tabs(&["c1", "w1", "c2", "me"]), "me", &keys),
+            Some(2)
+        );
+        assert_eq!(canonical_index(&tabs(&["me", "w1"]), "me", &keys), Some(0));
+        assert_eq!(
+            canonical_index(&tabs(&["c1", "c2", "me"]), "me", &keys),
+            Some(2)
+        );
+        // Not in the workspace, or with no key: no index.
+        assert_eq!(canonical_index(&tabs(&["c1", "w1"]), "me", &keys), None);
+        assert_eq!(
+            canonical_index(&tabs(&["c1", "other"]), "other", &keys),
             None
         );
-        assert_eq!(target_index(&tabs(&["me", "w1"]), "me", &keys), None);
-        assert_eq!(target_index(&tabs(&["c1", "c2", "me"]), "me", &keys), None);
-        // Not in the workspace, or with no key: no move.
-        assert_eq!(target_index(&tabs(&["c1", "w1"]), "me", &keys), None);
-        assert_eq!(target_index(&tabs(&["c1", "other"]), "other", &keys), None);
     }
 
     #[test]
@@ -1130,21 +1188,32 @@ mod tests {
             .iter()
             .map(|name| (format!("t-{name}"), by_name[name].clone()))
             .collect();
+        // One list plus three moves canonicalise the workspace (lead,
+        // subcoord, workers by name); a second bring-forward lists and
+        // moves nothing.
         let (order, moves, server) = stateful_herdr(
             &socket,
             "w1",
             &["t-worker-a", "t-sub", "t-lead", "t-leaf"],
-            2,
+            5,
         );
         let moved = bring_forward(&socket, "w1", "t-sub", &keys).unwrap();
+        assert_eq!(moved, Some(1), "the subcoord's canonical index");
+        assert_eq!(
+            bring_forward(&socket, "w1", "t-sub", &keys).unwrap(),
+            None,
+            "already at its canonical index"
+        );
         server.join().unwrap();
-        // The subcoord goes just after the lead, ahead of the workers.
-        assert_eq!(moved, Some(2));
         assert_eq!(
             *order.lock().unwrap(),
-            tabs(&["t-worker-a", "t-lead", "t-sub", "t-leaf"])
+            tabs(&["t-lead", "t-sub", "t-leaf", "t-worker-a"])
         );
-        assert_eq!(moves.lock().unwrap().len(), 1);
+        assert_eq!(
+            moves.lock().unwrap().len(),
+            3,
+            "the second bring-forward moved nothing"
+        );
         std::fs::remove_dir_all(&directory).unwrap();
     }
 }

@@ -230,7 +230,7 @@ def test_report_counts_are_cycle_safe_and_count_descendants_once() -> None:
 def test_list_orders_by_the_owner_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#2948 agentctl-tab-ordering-policy: lead, liaison seat,
+    """#2950 agentctl-tab-ordering-policy: lead, liaison seat,
     subcoord by transitive count, thread-pinned worker, then workers
     by name; an ended binding does not pin."""
     import json as _json
@@ -260,9 +260,12 @@ def test_list_orders_by_the_owner_policy(
         "schema": "agentctl-coordinator/v1", "name": "lead",
         "token": document("lead")["token"], "set_at": 0,
     }))
+    _os.chmod(registry / "coordinator.json", 0o600)
     state = registry / "bridges" / "slack"
     (state / "requests").mkdir(parents=True)
     (state / "replies").mkdir()
+    for directory in (state, state / "requests", state / "replies"):
+        _os.chmod(directory, 0o700)
     (state / "bridge.json").write_text(_json.dumps({
         "version": 1,
         "config": {
@@ -272,8 +275,10 @@ def test_list_orders_by_the_owner_policy(
             "agent_name": "liaison",
             "agent_label": "liaison",
             "outbound_enabled": False,
+            "ack_reaction": None,
         },
     }))
+    _os.chmod(state / "bridge.json", 0o600)
 
     def binding(thread: str, name: str, state_name: str) -> dict[str, object]:
         return {
@@ -295,3 +300,207 @@ def test_list_orders_by_the_owner_policy(
     assert [row["name"] for row in rows] == [
         "lead", "liaison", "sub", "pinned-one", "aardvark", "ended-one", "leaf",
     ]
+
+
+def _ordering_record(registry: Path, name: str) -> dict[str, object]:
+    import json as _json
+
+    return cast("dict[str, object]", _json.loads(
+        (registry / "agents" / name / "agent.json").read_text()))
+
+
+def _ordering_designate(registry: Path, name: str, *, schema: str = "agentctl-coordinator/v1",
+                        token: str | None = None) -> None:
+    import json as _json
+    import os as _os
+
+    (registry / "coordinator.json").write_text(_json.dumps({
+        "schema": schema, "name": name,
+        "token": token if token is not None else _ordering_record(registry, name)["token"],
+        "set_at": 0,
+    }))
+    _os.chmod(registry / "coordinator.json", 0o600)
+
+
+def _ordering_manage(registry: Path, child: str, parent: str) -> None:
+    import json as _json
+    import os as _os
+
+    path = registry / "agents" / child / "agent.json"
+    record = _ordering_record(registry, child)
+    record["managed_by"] = {
+        "agent": parent, "token": _ordering_record(registry, parent)["token"],
+        "registry": _os.path.realpath(registry), "proof": "assigned",
+    }
+    path.write_text(_json.dumps(record))
+
+
+def _ordering_bridge(state: Path, agent_name: str,
+                     bindings: list[dict[str, object]]) -> None:
+    """One private bridge state as the Rust inspection accepts it."""
+    import json as _json
+    import os as _os
+
+    (state / "requests").mkdir(parents=True, exist_ok=True)
+    (state / "replies").mkdir(exist_ok=True)
+    for directory in (state, state / "requests", state / "replies"):
+        _os.chmod(directory, 0o700)
+    (state / "bridge.json").write_text(_json.dumps({
+        "version": 1,
+        "config": {
+            "subscription_plugin": "fixture",
+            "channel_ids": ["spaces/example"],
+            "allowed_senders": ["users/owner"],
+            "agent_name": agent_name,
+            "agent_label": agent_name,
+            "outbound_enabled": False,
+            "ack_reaction": None,
+        },
+    }))
+    _os.chmod(state / "bridge.json", 0o600)
+    (state / "thread-bindings.json").write_text(_json.dumps({
+        "schema": "agentctl-chat-bindings/v1", "bindings": bindings,
+    }))
+
+
+def _ordering_binding(thread: str, name: str, token: str) -> dict[str, object]:
+    return {
+        "channel_id": "c1", "thread_id": thread, "agent_name": name,
+        "agent_token": token, "root_message_id": f"m-{thread}",
+        "opened_at_millis": 1, "state": "active",
+        "parent_notice_id": f"chat-bind-{thread}", "parent_notified": True,
+    }
+
+
+def _listed_names(sessions: Sessions) -> list[object]:
+    return [row["name"] for row in sessions.list(no_probe=True)]
+
+
+def test_loose_permission_bridge_does_not_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950: a bridge state the Rust inspection rejects (a loose
+    state directory) neither marks its target lead nor pins its
+    bindings, in either edition."""
+    import os as _os
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "liaison", "pinned-one", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_designate(registry, "lead")
+    state = registry / "bridges" / "slack"
+    _ordering_bridge(state, "liaison", [
+        _ordering_binding(
+            "t1", "pinned-one", str(_ordering_record(registry, "pinned-one")["token"])),
+    ])
+    # The bridge seat outranks the designated lead at equal (zero)
+    # report counts.
+    assert _listed_names(sessions) == ["liaison", "lead", "pinned-one", "aardvark"]
+    _os.chmod(state, 0o750)
+    assert _listed_names(sessions) == ["lead", "aardvark", "liaison", "pinned-one"]
+    _os.chmod(state, 0o700)
+    _os.chmod(state / "bridge.json", 0o640)
+    assert _listed_names(sessions) == ["lead", "aardvark", "liaison", "pinned-one"]
+
+
+def test_invalid_designation_does_not_lead(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950: a designation the Rust schema validation rejects — a
+    wrong schema, or a token no live record answers to — designates
+    nobody, so the bridge liaison alone holds the lead class."""
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "liaison", "sub", "leaf", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_manage(registry, "sub", "lead")
+    _ordering_manage(registry, "leaf", "sub")
+    _ordering_bridge(registry / "bridges" / "slack", "liaison", [])
+    _ordering_designate(registry, "lead")
+    assert _listed_names(sessions) == ["lead", "liaison", "sub", "aardvark", "leaf"]
+    _ordering_designate(registry, "lead", schema="agentctl-coordinator/v2")
+    assert _listed_names(sessions) == ["liaison", "lead", "sub", "aardvark", "leaf"]
+    _ordering_designate(registry, "lead", token="archived-generation-token")
+    assert _listed_names(sessions) == ["liaison", "lead", "sub", "aardvark", "leaf"]
+
+
+def test_cross_registry_bridge_does_not_mark_or_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950: a bridge serving another registry, found through the
+    index, cannot mark a same-named local agent lead or pin it; the
+    same bridge counts once its index entry names this registry."""
+    import hashlib
+    import json as _json
+    import os as _os
+
+    index = tmp_path / "index"
+    index.mkdir()
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "aardvark", "leaf", "aa-worker"])
+    registry = tmp_path / "registry"
+    _ordering_designate(registry, "lead")
+    state = tmp_path / "other-state"
+    _ordering_bridge(state, "aardvark", [
+        _ordering_binding(
+            "t1", "leaf", str(_ordering_record(registry, "leaf")["token"])),
+    ])
+
+    def register_index(serving: Path) -> None:
+        canonical_state = _os.path.realpath(state)
+        name = hashlib.sha256(canonical_state.encode()).hexdigest()[:16]
+        (index / f"{name}.json").write_text(_json.dumps({
+            "schema": "agentctl-chat-bridge-index/v1",
+            "state": canonical_state,
+            "registry": _os.path.realpath(serving),
+            "updated_at_millis": 1,
+        }))
+
+    register_index(tmp_path / "other-registry")
+    assert _listed_names(sessions) == ["lead", "aa-worker", "aardvark", "leaf"]
+    register_index(registry)
+    assert _listed_names(sessions) == ["aardvark", "lead", "leaf", "aa-worker"]
+
+
+def test_reused_name_binding_does_not_pin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950: an archived generation's binding does not pin the new
+    agent that reused its name; only an empty-token binding resolves
+    by name."""
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["lead", "reused", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_designate(registry, "lead")
+    state = registry / "bridges" / "slack"
+    _ordering_bridge(state, "lead", [
+        _ordering_binding("t1", "reused", "archived-generation-token"),
+    ])
+    assert _listed_names(sessions) == ["lead", "aardvark", "reused"]
+    _ordering_bridge(state, "lead", [_ordering_binding("t1", "reused", "")])
+    assert _listed_names(sessions) == ["lead", "reused", "aardvark"]
+
+
+def test_corrupt_record_orders_nobody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950: a record the Rust readable-records filter excludes (an
+    invalid token) contributes no reports, so its manager ranks as a
+    worker rather than a coordinator."""
+    import json as _json
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "sub", "leaf", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_manage(registry, "sub", "lead")
+    _ordering_manage(registry, "leaf", "sub")
+    _ordering_designate(registry, "lead")
+    assert _listed_names(sessions) == ["lead", "sub", "aardvark", "leaf"]
+    path = registry / "agents" / "leaf" / "agent.json"
+    record = _ordering_record(registry, "leaf")
+    record["token"] = "Bad Token!"
+    path.write_text(_json.dumps(record))
+    assert _listed_names(sessions) == ["lead", "aardvark", "leaf", "sub"]

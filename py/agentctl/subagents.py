@@ -5622,22 +5622,26 @@ class ManagedAgents:
         return extensions.get(key) if isinstance(extensions, dict) else None
 
     def _ordering_documents(self) -> dict[str, dict[str, object]]:
-        """Readable registry records by name, as raw documents."""
+        """Readable registry records by name, as documents: the Rust
+        edition's `readable_records` mirror — a record counts only
+        when its directory is private and the record loads and
+        validates; a corrupt record the Rust edition excludes orders
+        nobody here either."""
         documents: dict[str, dict[str, object]] = {}
         for other in self._registered_names():
             try:
-                document = json.loads(
-                    (self._directory(other) / "agent.json").read_text())
+                directory = self._directory(other)
+                agent._validate_private_directory(str(directory), "agent directory")
+                documents[other] = AgentRecord.load(
+                    directory / "agent.json", other).to_document()
             except Exception:
                 continue
-            if isinstance(document, dict):
-                documents[other] = document
         return documents
 
     @staticmethod
     def _record_tokens(document: dict[str, object]) -> set[str]:
         tokens = {str(document.get("token") or "")}
-        former = document.get("former_tokens")
+        former = ManagedAgents._record_field(document, "former_tokens")
         if isinstance(former, list):
             tokens.update(str(token) for token in former)
         return tokens
@@ -5695,21 +5699,40 @@ class ManagedAgents:
     def _designated_name(
             self, documents: dict[str, dict[str, object]]) -> str | None:
         """The designated coordinator's current name, resolved by token
-        so a rename or revive keeps it."""
+        so a rename or revive keeps it. The designation must pass the
+        Rust edition's `read_designation`: a private file carrying
+        schema `agentctl-coordinator/v1`, a valid agent name, a token
+        string, a numeric `set_at`, and a well-formed `set_by` edge
+        when present; anything else designates nobody."""
         try:
-            designation = json.loads(
-                (self.registry / "coordinator.json").read_text(encoding="utf-8"))
+            designation = agent._read_queue_json(
+                str(self.registry / "coordinator.json"),
+                "coordinator designation", require_private=True)
         except Exception:
             return None
-        if not isinstance(designation, dict):
+        if not isinstance(designation, dict) \
+                or designation.get("schema") != "agentctl-coordinator/v1":
             return None
-        name, token = designation.get("name"), str(designation.get("token") or "")
-        if isinstance(name, str) and name in documents \
-                and token in self._record_tokens(documents[name]):
+        name, token = designation.get("name"), designation.get("token")
+        set_at = designation.get("set_at")
+        if not isinstance(name, str) or _NAME.fullmatch(name) is None \
+                or not isinstance(token, str) \
+                or not isinstance(set_at, (int, float)) \
+                or isinstance(set_at, bool):
+            return None
+        set_by = designation.get("set_by")
+        if set_by is not None and (
+                not isinstance(set_by, dict)
+                or any(not isinstance(set_by.get(key), str)
+                       for key in ("agent", "registry", "token", "proof"))):
+            return None
+        if not token:
+            return None
+        if name in documents and token in self._record_tokens(documents[name]):
             return name
         return next(
             (other for other, target in documents.items()
-             if token and token in self._record_tokens(target)), None)
+             if token in self._record_tokens(target)), None)
 
     def _profile_roles(self) -> dict[str, str]:
         """Each launch profile's role in the registry's profiles.json."""
@@ -5742,55 +5765,376 @@ class ManagedAgents:
             return None
         return state / "agentctl" / "chat-bridges"
 
-    def _bridge_candidates(self) -> list[tuple[Path, str]]:
-        """Discovered bridges as (state directory, target agent): the
-        registry's bridges/ entries, then the per-user index's, each
-        state once, skipping any without a readable bridge.json — the
-        discovery tab hygiene uses in the Rust edition."""
-        found: list[tuple[Path, str]] = []
-        seen: set[str] = set()
+    @staticmethod
+    def _bridge_config_agent(document: object) -> str | None:
+        """The target agent of a `bridge.json` document, when the
+        document passes the Rust edition's `BridgeState::inspect`
+        configuration validation (`BridgeConfiguration::validate`
+        and its subscription request); `None` for anything the Rust
+        edition rejects."""
+        import unicodedata
 
-        def add(state: Path) -> None:
+        def is_u64(value: object) -> bool:
+            return isinstance(value, int) and not isinstance(value, bool) \
+                and 0 <= value <= 2**64 - 1
+
+        def byte_len(value: str) -> int:
+            return len(value.encode("utf-8"))
+
+        def valid_slug(value: object, maximum: int) -> bool:
+            if not isinstance(value, str):
+                return False
+            raw = value.encode("utf-8")
+            return 1 <= len(raw) <= maximum \
+                and 0x61 <= raw[0] <= 0x7A \
+                and all(0x61 <= byte <= 0x7A or 0x30 <= byte <= 0x39
+                        or byte == 0x2D for byte in raw)
+
+        def valid_single_line(value: object, maximum: int) -> bool:
+            if not isinstance(value, str) or not value.strip() \
+                    or byte_len(value) > maximum \
+                    or any(char in value for char in "\n\r\0"):
+                return False
+            return not any(
+                (char < " " and char not in "\t\n\r")
+                or "\x7f" <= char <= "\x9f" for char in value)
+
+        def valid_env_name(value: object) -> bool:
+            return isinstance(value, str) and _ENVIRONMENT_NAME.fullmatch(value) is not None
+
+        def reaction(value: object, present: bool) -> tuple[str, str] | None:
+            """(kind, emoji): kind `inherit`, `disabled` or `emoji`;
+            None rejects."""
+            if not present:
+                return ("inherit", "")
+            if value is None or value is False or value == "":
+                return ("disabled", "")
+            return ("emoji", value) if isinstance(value, str) else None
+
+        if not isinstance(document, dict) \
+                or not is_u64(document.get("version")) \
+                or document.get("version") != 1:
+            return None
+        config = document.get("config")
+        if not isinstance(config, dict):
+            return None
+        if not valid_slug(config.get("subscription_plugin"), 128) \
+                or not valid_slug(config.get("agent_name"), 32) \
+                or not valid_single_line(config.get("agent_label"), 400):
+            return None
+        environment = config.get("subscription_environment", [])
+        if not isinstance(environment, list) or len(environment) > 64 \
+                or any(not valid_env_name(name) or byte_len(name) > 128
+                       for name in environment) \
+                or len(set(environment)) != len(environment):
+            return None
+        max_grant = config.get("max_grant_seconds", 30 * 24 * 60 * 60)
+        if not is_u64(max_grant) or not 1 <= max_grant <= (2**64 - 1) // 1000:
+            return None
+        channels = config.get("channel_ids")
+        senders = config.get("allowed_senders")
+        if not isinstance(channels, list) or not isinstance(senders, list) \
+                or any(not isinstance(item, str) for item in channels) \
+                or any(not isinstance(item, str) for item in senders) \
+                or not 1 <= len(channels) <= 32 \
+                or not 1 <= len(senders) <= 256 \
+                or len(set(channels)) != len(channels) \
+                or len(set(senders)) != len(senders) \
+                or any(not 1 <= byte_len(item) <= 2048 for item in channels) \
+                or any(not 1 <= byte_len(item) <= 256 for item in senders):
+            return None
+        outbound = config.get("outbound_enabled", True)
+        if not isinstance(outbound, bool):
+            return None
+        reactions = {}
+        for key in ("ack_reaction", "receipt_reaction", "reject_reaction"):
+            setting = reaction(config.get(key), key in config)
+            if setting is None:
+                return None
+            if setting[0] == "emoji" and not valid_single_line(setting[1], 64):
+                return None
+            reactions[key] = setting[0]
+        if not outbound and (reactions["ack_reaction"] != "disabled"
+                             or reactions["receipt_reaction"] == "emoji"
+                             or reactions["reject_reaction"] == "emoji"
+                             or config.get("outbound_command") is not None):
+            return None
+        command = config.get("outbound_command")
+        if command is not None:
+            if not isinstance(command, dict) \
+                    or not isinstance(command.get("executable"), str) \
+                    or not Path(command["executable"]).is_absolute():
+                return None
+            arguments = command.get("arguments", [])
+            cmd_environment = command.get("environment", [])
+            timeout = command.get("timeout_millis", 5000)
+            grace = command.get("shutdown_grace_millis", 1000)
+            if not isinstance(arguments, list) or len(arguments) > 128 \
+                    or any(not isinstance(item, str) or not item or "\0" in item
+                           for item in arguments) \
+                    or not isinstance(cmd_environment, list) \
+                    or len(cmd_environment) > 64 \
+                    or any(not valid_env_name(item) for item in cmd_environment) \
+                    or len(set(cmd_environment)) != len(cmd_environment) \
+                    or not is_u64(timeout) or not 1 <= timeout <= 30_000 \
+                    or not is_u64(grace) or grace > 30_000:
+                return None
+        labels = config.get("labels")
+        if labels is not None:
+            if not isinstance(labels, dict):
+                return None
+            label_senders = labels.get("senders", {})
+            label_channels = labels.get("channels", {})
+            if not isinstance(label_senders, dict) \
+                    or not isinstance(label_channels, dict):
+                return None
+            for label in label_senders.values():
+                if not isinstance(label, str) or byte_len(label) > 64 \
+                        or any(unicodedata.category(char) == "Cc" for char in label) \
+                        or not label or " via " in label \
+                        or any(not word or any(char.isspace() or char in "·]"
+                                               for char in word)
+                               for word in label.split(" ")):
+                    return None
+            for label in label_channels.values():
+                if not isinstance(label, str) or not label.strip() \
+                        or label.strip() != label or byte_len(label) > 64 \
+                        or any(unicodedata.category(char) == "Cc" or char in "·]"
+                               for char in label):
+                    return None
+        windows = config.get("reply_windows")
+        if windows is not None:
+            if not isinstance(windows, dict):
+                return None
+            for key in ("answered_quiet_seconds", "unanswered_max_age_seconds",
+                        "pressure_unanswered_age_seconds"):
+                value = windows.get(key)
+                if value is not None and (
+                        not is_u64(value) or not 60 <= value <= 366 * 24 * 60 * 60):
+                    return None
+            high = windows.get("high_water_percent", 90)
+            low = windows.get("low_water_percent", 80)
+            if high is None:
+                high = 90
+            if low is None:
+                low = 80
+            if not is_u64(high) or not is_u64(low) \
+                    or not 1 <= high <= 100 or low >= high:
+                return None
+
+        def workspace_origin(url: object) -> bool:
+            if not isinstance(url, str):
+                return False
+            rest = url.strip()
+            if not rest.startswith("https://"):
+                return False
+            authority = re.split(r"[/?#]", rest[len("https://"):], maxsplit=1)[0]
+            if not authority or byte_len(authority) > 253 \
+                    or any(char.isspace() or unicodedata.category(char) == "Cc"
+                           or char == "@" for char in authority):
+                return False
+            if ":" in authority:
+                host, _sep, port = authority.rpartition(":")
+                if not host or not port or not port.isascii() or not port.isdigit():
+                    return False
+            return True
+
+        workspace_url = config.get("slack_workspace_url")
+        if workspace_url is not None and not workspace_origin(workspace_url):
+            return None
+        template = config.get("issue_url_template")
+        if template is not None and (
+                not isinstance(template, str) or byte_len(template) > 512
+                or not workspace_origin(template)
+                or template.count("{n}") != 1
+                or any(char.isspace() or unicodedata.category(char) == "Cc"
+                       for char in template)
+                or "{" in template.replace("{n}", "")
+                or "}" in template.replace("{n}", "")):
+            return None
+        if config.get("delivery_latency_reaction") is not None \
+                and not isinstance(config.get("delivery_latency_reaction"), bool):
+            return None
+        for key in ("delivery_latency_test_override", "long_markdown_route"):
+            if not isinstance(config.get(key, False), bool):
+                return None
+        slack_format = config.get("slack_format")
+        if slack_format is not None and slack_format not in ("markdown", "converted"):
+            return None
+        by_channel = config.get("slack_format_by_channel", {})
+        if not isinstance(by_channel, dict) or any(
+                value not in ("markdown", "converted")
+                for value in by_channel.values()):
+            return None
+        alias_range = config.get("reply_alias_range")
+        if alias_range is not None and (
+                not isinstance(alias_range, dict)
+                or not is_u64(alias_range.get("first"))
+                or not is_u64(alias_range.get("last"))
+                or not 1 <= alias_range["first"] <= alias_range["last"]):
+            return None
+        backend = config.get("backend_configuration")
+        backend_data: dict[str, object] = {}
+        if backend is not None:
+            if not isinstance(backend, dict) \
+                    or not isinstance(backend.get("schema"), str) \
+                    or not isinstance(backend.get("data"), dict):
+                return None
+            schema = backend["schema"]
+            segments = schema.split(".")
+            if byte_len(schema) > 128 or len(segments) < 2 or any(
+                    not valid_slug(segment, 128) for segment in segments):
+                return None
+            backend_data = backend["data"]
+            nodes = len(backend_data)
+            pending = [(value, 1) for value in backend_data.values()]
+            valid_backend = nodes <= 64 * 1024
+            while valid_backend and pending:
+                value, depth = pending.pop()
+                if depth > 64:
+                    valid_backend = False
+                elif isinstance(value, list):
+                    nodes += len(value)
+                    valid_backend = nodes <= 64 * 1024
+                    pending.extend((item, depth + 1) for item in value)
+                elif isinstance(value, dict):
+                    nodes += len(value)
+                    valid_backend = nodes <= 64 * 1024
+                    pending.extend((item, depth + 1) for item in value.values())
+            if not valid_backend:
+                return None
+            encoded = len(json.dumps(
+                backend_data, separators=(",", ":"), ensure_ascii=False,
+            ).encode("utf-8"))
+            if 21 + byte_len(schema) + encoded > 64 * 1024:
+                return None
+        relays = config.get("relay_channels", [])
+        if not isinstance(relays, list):
+            return None
+        team_by_sender: dict[str, str] = {}
+        relay_senders: set[str] = set()
+        for entry in relays:
+            if not isinstance(entry, dict) \
+                    or not valid_single_line(entry.get("channel"), 400) \
+                    or entry.get("channel") not in channels:
+                return None
+            peers = entry.get("peer_senders", {})
+            relay_command = entry.get("command")
+            if not isinstance(peers, dict) or not peers \
+                    or not isinstance(relay_command, list) or not relay_command \
+                    or any(not isinstance(word, str) or not word
+                           for word in relay_command):
+                return None
+            for sender, team in peers.items():
+                if not valid_single_line(sender, 400) \
+                        or not valid_single_line(team, 400) \
+                        or sender in senders \
+                        or not 1 <= byte_len(sender) <= 256:
+                    return None
+                if team_by_sender.setdefault(sender, cast(str, team)) != team:
+                    return None
+                relay_senders.add(sender)
+        if len(relay_senders) > 256:
+            return None
+        if relays and backend is not None and "relay_channels" not in backend_data:
+            return None
+        backend_relays = backend_data.get("relay_channels")
+        if isinstance(backend_relays, list):
+            for item in backend_relays:
+                channel = item.get("channel") if isinstance(item, dict) else None
+                bridge_peers = {
+                    sender for entry in relays if entry.get("channel") == channel
+                    for sender in entry.get("peer_senders", {})}
+                listed = item.get("peer_senders") if isinstance(item, dict) else None
+                backend_peers = {
+                    peer for peer in listed if isinstance(peer, str)
+                } if isinstance(listed, list) else set()
+                if bridge_peers != backend_peers:
+                    return None
+        return cast(str, config["agent_name"])
+
+    def _bridge_agent(self, state_dir: Path) -> str | None:
+        """One bridge state's target agent under the Rust edition's
+        `BridgeState::inspect`: private state, request and reply
+        directories (and the optional private directories when
+        present), then a private bounded `bridge.json` passing
+        configuration validation."""
+        try:
+            for directory in (state_dir, state_dir / "requests",
+                              state_dir / "replies"):
+                agent._validate_private_directory(str(directory), "chat state directory")
+            for name in ("commit-receipts", "tombstones", "retirements",
+                         "retirement-receipts", "receipt-reactions"):
+                directory = state_dir / name
+                if os.path.lexists(directory):
+                    agent._validate_private_directory(
+                        str(directory), "chat state directory")
+            document = agent._read_queue_json(
+                str(state_dir / "bridge.json"), "bridge configuration",
+                require_private=True, max_artifact_bytes=1 << 20)
+        except Exception:
+            return None
+        return self._bridge_config_agent(document)
+
+    def _bridge_candidates(self) -> list[tuple[Path, str]]:
+        """Discovered bridges serving this registry, as (state
+        directory, target agent): the registry's bridges/ entries,
+        then the per-user index's, each state once, skipping any the
+        Rust edition's inspection rejects — and, as the Rust ordering
+        facts filter, only bridges whose recorded registry is this
+        one (canonical equality), so a bridge serving another
+        registry cannot mark or pin a same-named local agent."""
+        found: list[tuple[Path, str, str]] = []
+
+        def add(state: Path, registry: str) -> None:
             canonical = os.path.realpath(state)
-            if canonical in seen:
+            if any(known == canonical for known, _agent, _reg in found):
                 return
-            seen.add(canonical)
-            state_dir = Path(canonical)
-            if not (state_dir / "requests").is_dir() \
-                    or not (state_dir / "replies").is_dir():
-                return
-            try:
-                document = json.loads(
-                    (state_dir / "bridge.json").read_text(encoding="utf-8"))
-            except Exception:
-                return
-            if not isinstance(document, dict) or document.get("version") != 1:
-                return
-            config = document.get("config")
-            agent_name = config.get("agent_name") if isinstance(config, dict) else None
-            if isinstance(agent_name, str) and agent_name:
-                found.append((state_dir, agent_name))
+            target = self._bridge_agent(Path(canonical))
+            if target is not None:
+                found.append((canonical, target, registry))
 
         bridges = self.registry / "bridges"
         if bridges.is_dir():
             for entry in sorted(bridges.iterdir(), key=lambda path: path.name):
-                add(entry)
+                add(entry, str(self.registry))
         index = self._bridge_index_directory()
         if index is not None and index.is_dir():
-            entries = sorted(
-                (path for path in index.iterdir()
-                 if path.suffix == ".json" and not path.is_symlink()),
-                key=lambda path: str(path))[:256]
-            for path in entries:
+            entries: list[Path] = []
+            for path in index.iterdir():
+                if len(entries) >= 256:
+                    break
+                if path.suffix == ".json":
+                    entries.append(path)
+            for path in sorted(entries, key=lambda candidate: str(candidate)):
                 try:
-                    entry = json.loads(path.read_text(encoding="utf-8"))
+                    descriptor = os.open(
+                        path,
+                        os.O_RDONLY | getattr(os, "O_CLOEXEC", 0)
+                        | getattr(os, "O_NOFOLLOW", 0)
+                        | getattr(os, "O_NONBLOCK", 0))
+                    try:
+                        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+                            continue
+                        raw = os.read(descriptor, 16 * 1024)
+                    finally:
+                        os.close(descriptor)
+                    entry = json.loads(raw.decode("utf-8"))
                 except Exception:
                     continue
                 if isinstance(entry, dict) \
                         and entry.get("schema") == "agentctl-chat-bridge-index/v1" \
-                        and isinstance(entry.get("state"), str):
-                    add(Path(entry["state"]))
-        return found
+                        and isinstance(entry.get("state"), str) \
+                        and isinstance(entry.get("registry"), str) \
+                        and isinstance(entry.get("updated_at_millis"), int) \
+                        and not isinstance(entry.get("updated_at_millis"), bool) \
+                        and entry["updated_at_millis"] >= 0:
+                    add(Path(entry["state"]), entry["registry"])
+        own = os.path.realpath(self.registry)
+        return [
+            (Path(state), target) for state, target, registry in found
+            if os.path.realpath(registry) == own
+        ]
 
     def _thread_pinned_names(
             self, states: list[Path],
@@ -5798,7 +6142,10 @@ class ManagedAgents:
         """Workers pinned to a live chat thread: active bindings in the
         discovered bridges' thread-bindings.json, resolved by token
         through rename/revive edges as the bridge resolves them; ended
-        bindings do not pin."""
+        bindings do not pin. The name fallback applies only to an
+        empty-token binding: a token no live agent answers to belongs
+        to an archived generation and does not pin a new agent that
+        reused its name."""
         pinned: set[str] = set()
         for state in states:
             try:
@@ -5815,11 +6162,12 @@ class ManagedAgents:
                 agent_name, agent_token = binding.get("agent_name"), binding.get("agent_token")
                 if not isinstance(agent_name, str) or not isinstance(agent_token, str):
                     continue
-                resolved = next(
-                    (other for other, target in documents.items()
-                     if agent_token in self._record_tokens(target)), None)
-                if resolved is None and agent_name in documents:
-                    resolved = agent_name
+                if agent_token:
+                    resolved = next(
+                        (other for other, target in documents.items()
+                         if agent_token in self._record_tokens(target)), None)
+                else:
+                    resolved = agent_name if agent_name in documents else None
                 if resolved is not None:
                     pinned.add(resolved)
         return pinned

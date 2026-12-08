@@ -1704,8 +1704,9 @@ same step, and `coordinator clear` removes the designation. `watch-agents` and
 `restore` use it when they are given no coordinator of their own.
 
 Agents and their tabs order by one owner policy everywhere agentctl lists
-them (`list`, the `tabs` listing, the control tree and team reports) and
-wherever it syncs Herdr tabs: first the lead — the designated coordinator
+them (`list`, the `tabs` listing, the control tree, team reports and the
+chat bridge's `!who` tree) and wherever
+it syncs Herdr tabs: first the lead — the designated coordinator
 and the liaison seats (the agent a chat bridge targets, and explicitly
 marked liaisons) — then coordinators, then workers pinned to a live chat
 thread, then other workers, with unmanaged tabs last. A coordinator is an
@@ -1726,9 +1727,11 @@ stored.
 
 After `start`, `revive`, `adopt`, `attach-self` or `coordinator set`, when
 the agent is a coordinator or liaison under this policy, agentctl moves its
-tab to its canonical index in its workspace: just after the last tab that
-must precede it. Herdr's command line cannot move a tab,
-so agentctl asks Herdr's socket (`$HERDR_SOCKET_PATH`, else
+tab to its canonical index in its workspace: bring-forward canonicalises
+the workspace's tab order (one `tab.list`, then each misplaced tab moves
+once), so the tab ends at its true canonical index even when a tab it
+outranks sat before a tab that outranks it. Herdr's command line cannot
+move a tab, so agentctl asks Herdr's socket (`$HERDR_SOCKET_PATH`, else
 `~/.config/herdr/herdr.sock`) with `tab.list` and `tab.move`. It does so only
 when the Herdr program agentctl calls is the one serving that socket (inside a
 Herdr pane, the program `HERDR_BIN_PATH` names; elsewhere, a compiled program

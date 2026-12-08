@@ -333,6 +333,12 @@ pub struct Candidate {
 /// each state directory once (by canonical path), skipping any without a readable `bridge.json`.
 #[must_use]
 pub fn candidates(registry: &Path) -> Vec<Candidate> {
+    candidates_with_index(registry, index_directory().as_deref())
+}
+
+/// [`candidates`] with the index directory given, so tests need not move
+/// the process environment.
+fn candidates_with_index(registry: &Path, index: Option<&Path>) -> Vec<Candidate> {
     let mut found: Vec<Candidate> = Vec::new();
     let mut add = |state: PathBuf, registry: PathBuf, source: &'static str| {
         let Ok(state) = fs::canonicalize(&state) else {
@@ -362,12 +368,38 @@ pub fn candidates(registry: &Path) -> Vec<Candidate> {
             add(path, registry.to_path_buf(), "registry");
         }
     }
-    if let Some(directory) = index_directory() {
-        for (_, entry) in index_entries_in(&directory) {
+    if let Some(directory) = index {
+        for (_, entry) in index_entries_in(directory) {
             add(entry.state, entry.registry, "index");
         }
     }
     found
+}
+
+/// Whether two registry paths name the same registry: canonical
+/// equality, so a symlinked spelling still matches; a path that cannot
+/// be canonicalised compares as given.
+fn same_registry(left: &Path, right: &Path) -> bool {
+    let canonical = |path: &Path| fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    canonical(left) == canonical(right)
+}
+
+/// The discovered bridges that serve `registry`: [`candidates`] filtered
+/// to those whose recorded registry is this one (canonical equality).
+/// Ordering facts read only these, so a bridge serving another registry
+/// cannot mark a same-named local agent as lead or pin it with its
+/// thread bindings (#2950 agentctl-tab-ordering-policy).
+#[must_use]
+pub fn candidates_for_registry(registry: &Path) -> Vec<Candidate> {
+    serving_registry(candidates(registry), registry)
+}
+
+/// The candidates in `found` that serve `registry`.
+fn serving_registry(found: Vec<Candidate>, registry: &Path) -> Vec<Candidate> {
+    found
+        .into_iter()
+        .filter(|candidate| same_registry(&candidate.registry, registry))
+        .collect()
 }
 
 /// What a lookup settled on: the state directory and, when a reply ID was given, the key of the
@@ -1045,6 +1077,44 @@ mod tests {
             PathBuf::from(".agentctl")
         );
         fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn only_bridges_serving_this_registry_count_for_ordering() {
+        // #2950 agentctl-tab-ordering-policy: discovery finds bridges
+        // serving other registries through the index, but ordering
+        // facts read only this registry's bridges, so a foreign bridge
+        // targeting a same-named agent cannot mark or pin the local
+        // one. A symlinked spelling of this registry still counts.
+        let root =
+            std::env::temp_dir().join(format!("agentctl-lookup-serving-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let own = root.join("own/.agentctl");
+        let other = root.join("other/.agentctl");
+        let index = root.join("index");
+        fs::create_dir_all(&own).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let mut config = crate::chat_runtime::tests::config();
+        config.agent_name = "shared".to_owned();
+        let own_state = own.join("bridges/slack");
+        crate::chat_runtime::BridgeState::initialize(&own_state, config.clone()).unwrap();
+        let other_state = root.join("other-state");
+        crate::chat_runtime::BridgeState::initialize(&other_state, config).unwrap();
+        register_in(&index, &other_state, &other).unwrap();
+        let found = candidates_with_index(&own, Some(&index));
+        assert_eq!(found.len(), 2, "discovery finds both bridges: {found:?}");
+        let serving = serving_registry(found.clone(), &own);
+        assert_eq!(serving.len(), 1, "only the own bridge serves: {serving:?}");
+        assert_eq!(serving[0].state, fs::canonicalize(&own_state).unwrap());
+        assert_eq!(serving[0].agent, "shared");
+        // Canonical equality: a symlinked spelling of the registry is
+        // the same registry.
+        let alias = root.join("own-alias");
+        std::os::unix::fs::symlink(&own, &alias).unwrap();
+        assert!(same_registry(&alias, &own));
+        assert!(!same_registry(&other, &own));
+        assert_eq!(serving_registry(found, &alias).len(), 1);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

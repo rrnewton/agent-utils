@@ -9752,6 +9752,7 @@ impl BridgeState {
                                         coordinator: None,
                                         host: "this host".to_owned(),
                                         agents: Vec::new(),
+                                        facts: crate::tab_order::OrderFacts::default(),
                                     },
                                     bang::snapshot,
                                 )
