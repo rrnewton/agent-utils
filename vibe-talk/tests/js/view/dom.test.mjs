@@ -2369,6 +2369,11 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
   answers.pressRowButton = "took";
   // `#1386 discuss-mod8-toggle`. Mod+8 toggles Discuss, from a message box too; no view is chosen.
   assert.deepStrictEqual(press("8", { metaKey: true }, field, { mod: true }), ["discussFromKeyboard did", "discussFromKeyboard"]);
+  // `#2927 goto-message`. Ctrl+Cmd+M (Ctrl+Alt+M off a Mac) opens Go to message, box or no box.
+  const gotoBinding = keymap.find((binding) => binding.run && binding.chords.some((chord) => chord.ctrlMeta));
+  assert.ok(gotoBinding, "no binding holds the Ctrl+Cmd chord");
+  assert.deepStrictEqual((() => { calls.length = 0; const did = gotoBinding.run({ key: "m" }, field); return [did, ...calls.map((call) => call.join(" "))]; })(),
+    ["gotoMessageFromKeyboard did", "gotoMessageFromKeyboard"], "the go-to chord did not open Go to message from a box");
   const view = (key) => press(key, { metaKey: true, repeat: true }, target, { mod: true }).slice(1)[0];
   assert.deepStrictEqual(["1", "2", "3", "4"].map(view), ["viewFromKeyboard main true", "viewFromKeyboard flat true", "viewFromKeyboard threads true", "viewFromKeyboard columns true"]);
   const link = { tagName: "A" };
@@ -2406,7 +2411,7 @@ test("`#624 voice-page-modularity`: the keymap lists every key in a group, hands
   for (const [name] of calls.splice(0)) reached.add(name);
   const expected = ["bookmarkFromKeyboard", "bookmarkJumpFromKeyboard", "collapsedLinesFromKeyboard", "columnFromKeyboard",
     "columnsFromKeyboard", "composeFromKeyboard", "copyChordFromKeyboard", "copyFromKeyboard", "copyLinkFromKeyboard",
-    "deepLinkFromKeyboard", "detailsFromKeyboard", "discussFromKeyboard", "dockFromKeyboard", "docsFromKeyboard", "doneFromKeyboard", "filterFromKeyboard", "foldOneFromKeyboard", "foldStepFromKeyboard", "jumpList",
+    "deepLinkFromKeyboard", "detailsFromKeyboard", "discussFromKeyboard", "dockFromKeyboard", "docsFromKeyboard", "doneFromKeyboard", "filterFromKeyboard", "foldOneFromKeyboard", "foldStepFromKeyboard", "gotoMessageFromKeyboard", "jumpList",
     "keyContext", "keysFromKeyboard", "listEdge", "mainRowsFromKeyboard", "menuFromKeyboard", "newestFromComposer",
     "nextUnreadFromKeyboard", "onEscape", "openFromKeyboard", "orderFromKeyboard", "outlineFromKeyboard", "packFromKeyboard", "pickChannel",
     "placeFromKeyboard", "pressRowButton", "readCollapseFromKeyboard", "readFromKeyboard", "readModeFromKeyboard",
