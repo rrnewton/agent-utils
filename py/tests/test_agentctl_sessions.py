@@ -1272,6 +1272,16 @@ def test_cli_boxing_resolution_team_default_and_no_slot(
         return fake.custom_identity
 
     monkeypatch.setattr(fake, "start_relay_agent", start_relay_agent, raising=False)
+
+    def verify_relay_harness(pane_id: str, expected: object) -> None:
+        if not fake.custom_running or expected != fake.custom_identity:
+            raise HerdrUnavailable(f"the recorded program is not running behind the slot relay in pane {pane_id}")
+
+    def explain_agent(pane_id: str) -> tuple[str, str]:
+        return fake.infos[pane_id].agent, "idle"
+
+    monkeypatch.setattr(fake, "verify_relay_harness", verify_relay_harness, raising=False)
+    monkeypatch.setattr(fake, "explain_agent", explain_agent, raising=False)
     assert cli.main(["--registry", str(sessions.registry), "start", "boxed", "--cwd", str(slot), "--effort", "low", "--harness-arg=--yolo"]) == 0
     record = sessions.get("boxed")
     assert record.slot == "s3" and record.boxed_source == "team-default"
