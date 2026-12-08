@@ -59,6 +59,8 @@ def arguments() -> argparse.Namespace:
         help="directory holding the page to serve",
     )
     parser.add_argument("--screenshots", type=Path, help="directory to write PNGs into")
+    parser.add_argument("--theme", choices=("dark", "light"), default="dark",
+                        help="colour scheme to walk in (default: dark)")
     return parser.parse_args()
 
 
@@ -82,6 +84,7 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str,
                 viewport={"width": width, "height": height},
                 is_mobile=mobile,
                 has_touch=mobile,
+                color_scheme=args.theme,
             )
             browser_waits.hot_host_timeouts(context)
             page = context.pages[0] if context.pages else context.new_page()
@@ -102,11 +105,16 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str,
             text = page.evaluate(
                 "() => document.getElementById('summarizer-health-detail').textContent"
             )
-            check("muse-spark-1.4-internal" in str(text),
-                  f"{label}: banner does not name the model in use: {text!r}")
+            check(str(text) == "Summaries may be incomplete",
+                  f"{label}: banner detail is not the short warning: {text!r}")
+            full = page.evaluate(
+                "() => document.getElementById('summarizer-health-full-text').textContent"
+            )
+            check("muse-spark-1.4-internal" in str(full),
+                  f"{label}: banner does not name the model in use: {full!r}")
             check(not errors, f"{label}: page errors: {errors}")
             if args.screenshots:
-                page.screenshot(path=str(args.screenshots / f"{label}-health-banner.png"))
+                page.screenshot(path=str(args.screenshots / f"{label}-{args.theme}-health-banner.png"))
             context.close()
     finally:
         server.shutdown()
