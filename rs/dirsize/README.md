@@ -1,0 +1,18 @@
+# dirsize
+
+Reports total bytes and the newest and oldest modification times per subtree, so a disk
+audit can tell a live cache from an abandoned one of the same size. The walk is `std`
+threads over a directory queue, with a deterministic merge: symlinks are not followed,
+hard links count once per subtree, directories contribute no bytes or times, and
+unreadable entries are named and mark the row incomplete.
+
+```bash
+cargo build --release --manifest-path rs/Cargo.toml -p dirsize
+dirsize ~/.cache ~/build
+dirsize --json --threads 4 /srv/a /srv/b
+```
+
+The operator documentation is `dirsize quickstart` and `dirsize userguide`, also in
+[`common/docs/dirsize/`](../../common/docs/dirsize/QUICKSTART.md); for comparison with
+dust, dua, diskus, gdu and `du`, see
+[`RELATED_WORK.md`](../../common/docs/dirsize/RELATED_WORK.md).

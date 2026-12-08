@@ -236,6 +236,18 @@
       "note": "Rust-only crate (rs/gh-paced); no Python edition."
     },
     {
+      "name": "dirsize",
+      "primary": "rust",
+      "mirror": {
+        "edition": "python",
+        "state": "absent"
+      },
+      "parity_check": null,
+      "rust_entrypoint": null,
+      "python_entrypoint": null,
+      "note": "Rust-only crate (rs/dirsize); no Python edition."
+    },
+    {
       "name": "local-ci-hub",
       "primary": "python",
       "mirror": {

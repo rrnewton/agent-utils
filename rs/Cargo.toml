@@ -25,6 +25,7 @@ members = [
     "merge-queue",
     "change-classifier",
     "local-ci-hub",
+    "dirsize",
 ]
 
 [workspace.package]

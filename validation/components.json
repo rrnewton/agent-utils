@@ -198,6 +198,14 @@
         "py/tests/test_yaml.py"
       ]
     },
+    "dirsize": {
+      "source_prefixes": [
+        "common/docs/dirsize/",
+        "rs/dirsize/"
+      ],
+      "reverse_dependencies": [],
+      "test_files": []
+    },
     "experiment-runner": {
       "source_prefixes": [
         "common/docs/parallel-experiment-runner/",

@@ -40,6 +40,7 @@ NON_PUBLISHED_RUST_BINARIES = (
     "agentctl-slack-plugin",
     "change-classify",
     "chat-subscription-fake-plugin",
+    "dirsize",
     "gh-paced",
     "local-ci-hub",
     "local-ci-hub-test-seam",

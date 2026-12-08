@@ -77,6 +77,7 @@ EXPECTED_COMPONENTS = frozenset(
         "change-classifier",
         "agent-usage",
         "dagrun",
+        "dirsize",
         "experiment-runner",
         "gh-paced",
         "herdr-run",
@@ -93,7 +94,7 @@ EXPECTED_COMPONENTS = frozenset(
 )
 
 RUST_ONLY_COMPONENTS = frozenset(
-    {"agent-teams", "agent-usage", "change-classifier", "gh-paced", "merge-queue", "planner", "tick-hub"}
+    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "gh-paced", "merge-queue", "planner", "tick-hub"}
 )
 
 

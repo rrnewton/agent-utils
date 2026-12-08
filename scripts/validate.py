@@ -246,6 +246,8 @@ PREFIX_RULES: tuple[tuple[str, frozenset[str]], ...] = (
     ("rs/merge-queue/", frozenset({RUST})),
     ("rs/change-classifier/", frozenset({RUST})),
     ("common/docs/change-classifier/", frozenset({DOCS, RUST})),
+    ("rs/dirsize/", frozenset({RUST})),
+    ("common/docs/dirsize/", frozenset({DOCS, RUST})),
     ("common/docs/merge-queue/", frozenset({DOCS, RUST})),
     ("cross/", frozenset({CROSS})),
     ("common/docs/", frozenset({DOCS})),
@@ -1937,6 +1939,12 @@ def self_test() -> int:
         {RUST},
         "the shared change classifier re-tests itself and the merge queue that embeds it",
         {"change-classifier", "merge-queue"},
+    )
+    expect(
+        ["rs/dirsize/src/lib.rs"],
+        {RUST},
+        "the Rust-only dirsize tool selects the Rust gate and the crate tests, not everything",
+        {"dirsize"},
     )
     expect(
         ["common/docs/merge-queue/USER_GUIDE.md"],
