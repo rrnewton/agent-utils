@@ -73,6 +73,9 @@ mod contract;
 #[path = "diagnostics.rs"]
 mod diagnostics;
 
+#[path = "discord_all_cache_answer.rs"]
+mod discord_all_cache_answer;
+
 #[path = "documents.rs"]
 mod documents;
 
