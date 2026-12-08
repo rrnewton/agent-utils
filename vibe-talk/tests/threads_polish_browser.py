@@ -447,7 +447,7 @@ def back_walk(desk: Desk) -> None:
     desk.wait_for("() => document.getElementById('screen-main').getAttribute('data-columns') === 'list'", "Ctrl+3 did not show the thread list")
     visits.append("threads")
     desk.settled()
-    page.click(f"#side-cards > li[data-id='{CANARY}'] .side-card-open")
+    page.click(f"#side-cards > li[data-id='{CANARY}'] :is(button.side-card-open, .side-card-open-count)")
     desk.wait_for("() => document.getElementById('thread-select').value.startsWith('thread:')", "the card did not open its thread")
     visits.append(str(page.evaluate("() => document.getElementById('thread-select').value")))
     desk.settled()
