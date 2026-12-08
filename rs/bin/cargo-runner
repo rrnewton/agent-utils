@@ -17,9 +17,10 @@
 # (no git, no HEAD, dirty tree, assume-unchanged/skip-worktree index entries, byte-rewriting
 # .gitattributes, stale stamp, changed toolchain, replaced snapshot) falls through to the locked
 # slow path, which re-verifies with the full content fingerprint before building; a wholly
-# absent compiler is not a changed one (#2929, see toolchain_matches_stamp). Git's own stat,
-# fsmonitor, and untracked caches are trusted exactly as `git status` trusts them. The slow path
-# also skips Cargo entirely when that fingerprint, the target hash, and the toolchain token
+# absent or unusable compiler is not a changed one (#2929, #2952, see toolchain_matches_stamp).
+# Git's own stat, fsmonitor, and untracked caches are trusted exactly as `git status` trusts
+# them. The slow path also skips Cargo entirely when that fingerprint, the target hash, and
+# the toolchain token
 # already match the stamp.
 #
 # Caller modes (environment): AGENT_UTILS_RS_ENSURE_ONLY=1 is the install/pin-bump prebuild: it
@@ -45,6 +46,34 @@ unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OB
 for git_env_name in $(compgen -e GIT_CONFIG_KEY_ || true) $(compgen -e GIT_CONFIG_VALUE_ || true); do
   unset "$git_env_name"
 done
+unset git_env_name
+
+# The caller's PATH, and only the caller's PATH (#2952). Bash invents a default PATH when the
+# environment carries none, and leaves it unexported; that default must not resurrect a
+# stripped toolchain, so an unexported PATH records no entries at all. Bare names are then
+# searched in these entries explicitly below, never through the shell hash or current directory.
+CALLER_PATH=""
+if [[ -n "${PATH+x}" && "${PATH@a}" == *x* ]]; then
+  CALLER_PATH="$PATH"
+fi
+
+# Empty build-affecting values are absence, not a choice (#2952): a test or caller exporting
+# RUSTC= (or an empty wrapper, flags, home, or profile value) must not hand cargo an empty
+# compiler to fail on. Unsetting them here makes every reader below -- the toolchain token,
+# the override check, cargo itself -- see one answer. The token's fixed names still read
+# empty, so their stamps match; an empty profile name leaves the token, which costs at
+# most one slow restamp.
+for toolchain_env_name in $(compgen -e); do
+  case "$toolchain_env_name" in
+    RUSTC | RUSTC_* | RUSTDOC | RUSTDOCFLAGS | RUSTFLAGS | RUSTUP_* | CARGO | CARGO_* | \
+      AGENTCTL_SOURCE_FP | CC | CXX | AR | CFLAGS | CXXFLAGS | CPPFLAGS | LDFLAGS)
+      if [[ -z "${!toolchain_env_name:-}" ]]; then
+        unset "$toolchain_env_name"
+      fi
+      ;;
+  esac
+done
+unset toolchain_env_name
 
 case "$TOOL" in
   dagrun|cpuset-alloc)
@@ -89,17 +118,42 @@ case "$TOOL" in
     ;;
 esac
 
+# Resolve a command to an absolute executable path, or fail. A name carrying a slash is that
+# path (checkout-relative, as before). A bare name is searched only in the caller's absolute
+# PATH entries, in order (#2952): no shell hash, no shell default PATH, and no current
+# directory, so an empty or relative entry -- and a stripped PATH -- means absent, however
+# the shell itself would have looked. Cargo present in such a PATH is never a compiler.
 absolute_command_path() {
   local requested="$1"
-  local resolved
-  resolved="$(command -v "$requested" 2>/dev/null)" || return 1
-  if [[ "$resolved" != /* ]]; then
-    resolved="$(cd "$(dirname "$resolved")" && pwd -P)/$(basename "$resolved")"
+  local candidate entry
+  local -a entries=()
+  [[ -n "$requested" ]] || return 1
+  if [[ "$requested" == */* ]]; then
+    candidate="$requested"
+  else
+    if [[ -n "$CALLER_PATH" ]]; then
+      IFS=: read -r -a entries <<<"$CALLER_PATH"
+    fi
+    candidate=""
+    for entry in "${entries[@]}"; do
+      [[ "$entry" == /* ]] || continue
+      while [[ "$entry" == */ ]]; do
+        entry="${entry%/}"
+      done
+      if [[ -f "$entry/$requested" && -x "$entry/$requested" ]]; then
+        candidate="$entry/$requested"
+        break
+      fi
+    done
+    [[ -n "$candidate" ]] || return 1
   fi
-  if [[ ! -f "$resolved" || ! -x "$resolved" ]]; then
+  if [[ ! -f "$candidate" || ! -x "$candidate" ]]; then
     return 1
   fi
-  printf '%s\n' "$resolved"
+  if [[ "$candidate" != /* ]]; then
+    candidate="$(cd "$(dirname "$candidate")" && pwd -P)/$(basename "$candidate")" || return 1
+  fi
+  printf '%s\n' "$candidate"
 }
 
 RUSTC_REQUESTED="${RUSTC:-rustc}"
@@ -114,6 +168,43 @@ if [[ -n "$RUSTC_BIN" && -n "${RUSTC:-}" ]]; then
   RUSTC="$RUSTC_BIN"
   export RUSTC
 fi
+
+# The build-affecting environment the toolchain token stamps, beside the dynamic
+# CARGO_PROFILE_* names. Empty values were unset above, so a set name here is an override.
+BUILD_ENV_NAMES=(RUSTC RUSTUP_TOOLCHAIN RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS
+  CARGO_ENCODED_RUSTFLAGS AGENTCTL_SOURCE_FP)
+
+# Whether the resolved compiler is usable, caching its host target in RUSTC_HOST (#2952).
+# Usable means `rustc -vV`, run from / so no enclosing toolchain file selects a different
+# compiler than cargo will see, succeeds and reports exactly one safe host target. A shim
+# that fails, reports no host, or reports a path in host's clothing is unusable. Probed at
+# most once, and only when a caller needs the answer: a fast launch whose toolchain token
+# still matches never runs the compiler.
+RUSTC_HOST=""
+RUSTC_HOST_PROBED=0
+rustc_host() {
+  if ((RUSTC_HOST_PROBED)); then
+    [[ -n "$RUSTC_HOST" ]]
+    return
+  fi
+  RUSTC_HOST_PROBED=1
+  [[ -n "$RUSTC_BIN" ]] || return 1
+  local version line host=""
+  version="$(cd / && "$RUSTC_BIN" -vV 2>/dev/null)" || return 1
+  while IFS= read -r line; do
+    case "$line" in
+      "host: "*)
+        [[ -z "$host" ]] || return 1
+        host="${line#'host: '}"
+        ;;
+    esac
+  done <<<"$version"
+  if [[ "$host" =~ ^[A-Za-z0-9_.-]+$ && "$host" != *".."* ]]; then
+    RUSTC_HOST="$host"
+    return 0
+  fi
+  return 1
+}
 
 # --- Fast warm path helpers (also used to stamp the slow path) ---
 
@@ -225,8 +316,7 @@ toolchain_token() {
   if ((${#existing[@]})); then
     stats="$(stat -c '%n %s:%Y' -- "${existing[@]}" 2>/dev/null || true)"
   fi
-  for name in RUSTC RUSTUP_TOOLCHAIN RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTFLAGS \
-    CARGO_ENCODED_RUSTFLAGS AGENTCTL_SOURCE_FP; do
+  for name in "${BUILD_ENV_NAMES[@]}"; do
     envs+="$name=${!name:-};"
   done
   local profile_names
@@ -241,25 +331,38 @@ toolchain_token() {
   printf '%s\n' "${digest%% *}"
 }
 
-# Whether the stamp's toolchain token still describes this call (#2929). With
-# a compiler, exact token equality, as before: a present-but-changed toolchain
-# misses. Without one, the compiler's absence cannot change the stamped binary
-# (source, git, and binary hash are checked by the caller), so the snapshot may
-# exec -- unless a build-affecting override is set, which the stamp cannot be
-# shown to include, and which is therefore doubt.
-toolchain_matches_stamp() {
-  if [[ -n "$RUSTC_BIN" ]]; then
-    [[ "$ST_TOOLCHAIN" == "$(toolchain_token)" ]]
-    return
-  fi
+# Whether a build-affecting override is set. Empty values were unset at startup,
+# so any set name here, profile names included, carries a caller's choice.
+build_override_present() {
   local name
-  for name in RUSTC RUSTUP_TOOLCHAIN RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
-    RUSTFLAGS CARGO_ENCODED_RUSTFLAGS AGENTCTL_SOURCE_FP; do
-    [[ -z "${!name:-}" ]] || return 1
+  for name in "${BUILD_ENV_NAMES[@]}" $(compgen -e CARGO_PROFILE_ || true); do
+    [[ -z "${!name:-}" ]] || return 0
   done
-  for name in $(compgen -e CARGO_PROFILE_ || true); do
-    [[ -z "${!name:-}" ]] || return 1
-  done
+  return 1
+}
+
+# Whether the stamp's toolchain token still describes this call (#2929, #2952).
+# Exact token equality always matches, as before, and never runs the compiler.
+# On a mismatch, a usable compiler is a changed toolchain and misses. An absent
+# or unusable one cannot change the stamped binary (source, git, and binary
+# hash are checked by the caller), so the snapshot may exec -- unless a
+# build-affecting override is set, which the stamp cannot be shown to include,
+# and which is therefore doubt. The compiler is probed only on this mismatch,
+# so a warm launch with a matching token pays for no `rustc -vV`, and a broken
+# compiler beside a verified snapshot is answered here, not by cargo.
+toolchain_matches_stamp() {
+  if [[ -n "$RUSTC_BIN" && "$ST_TOOLCHAIN" == "$(toolchain_token)" ]]; then
+    return 0
+  fi
+  if build_override_present; then
+    return 1
+  fi
+  if [[ -z "$RUSTC_BIN" ]]; then
+    return 0
+  fi
+  if rustc_host; then
+    return 1
+  fi
   return 0
 }
 
@@ -409,13 +512,25 @@ if [[ "${AGENT_UTILS_RS_NO_BUILD:-}" == "1" && "${AGENT_UTILS_RS_ENSURE_ONLY:-}"
 fi
 
 # Slow path only from here: it needs the full toolchain, so pay for its discovery now.
+# The compiler is settled first, absent or unusable alike (#2952): cargo present beside
+# either is never invoked to discover the fact, and the refusal is the named 127 a missing
+# tool gets, not a build failure. A fast-path mismatch may already hold the probe's answer.
 if [[ -z "$RUSTC_BIN" ]]; then
   echo "[$TOOL] Rust source launcher requires Rust compiler '$RUSTC_REQUESTED'" >&2
   echo "[$TOOL] install the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
   exit 127
 fi
+if ! rustc_host; then
+  echo "[$TOOL] Rust source launcher requires Rust compiler '$RUSTC_REQUESTED', but '$RUSTC_BIN -vV' failed or reported no safe host target" >&2
+  echo "[$TOOL] install or repair the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
+  exit 127
+fi
+# Match Cargo's neutral configuration/toolchain discovery below. Otherwise an enclosing consumer
+# rust-toolchain.toml could select one compiler for this target path while Cargo, launched from /,
+# selects another. Explicit RUSTC/RUSTUP_TOOLCHAIN environment choices remain authoritative.
+HOST_TARGET="$RUSTC_HOST"
 for required in cargo cp flock mktemp sha256sum; do
-  if ! command -v "$required" >/dev/null 2>&1; then
+  if ! absolute_command_path "$required" >/dev/null; then
     echo "[$TOOL] Rust source launcher requires '$required'" >&2
     if [[ "$required" == "cargo" ]]; then
       echo "[$TOOL] install the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
@@ -428,15 +543,6 @@ CARGO_BIN="$(absolute_command_path cargo)" || {
   echo "[$TOOL] Rust source launcher could not resolve the Cargo executable" >&2
   exit 127
 }
-
-# Match Cargo's neutral configuration/toolchain discovery below. Otherwise an enclosing consumer
-# rust-toolchain.toml could select one compiler for this target path while Cargo, launched from /,
-# selects another. Explicit RUSTC/RUSTUP_TOOLCHAIN environment choices remain authoritative.
-HOST_TARGET="$(cd / && "$RUSTC_BIN" -vV | sed -n 's/^host: //p')"
-if [[ ! "$HOST_TARGET" =~ ^[A-Za-z0-9_.-]+$ ]]; then
-  echo "[$TOOL] could not determine a safe host target from '$RUSTC_BIN -vV'" >&2
-  exit 3
-fi
 
 MANIFEST="$ROOT/rs/Cargo.toml"
 TARGET_ROOT="$ROOT/rs/target"
@@ -490,11 +596,13 @@ run_cargo() {
   # .cargo/config.toml may require a different nightly feature, linker, target, or rustc.  Run the
   # frontend from filesystem root so only system/root and the caller's normal CARGO_HOME settings
   # apply; every workspace and output path below is absolute.  The built utility still starts in
-  # CALLER_CWD, preserving its public cwd behavior.
+  # CALLER_CWD, preserving its public cwd behavior. Cargo gets the resolved compiler
+  # itself (#2952), never an empty or PATH-rediscovered one; the shell environment keeps
+  # the caller's own RUSTC, or none, so the toolchain token still describes the call.
   (
     cd /
     env -u AGENT_UTILS_RS_ENSURE_ONLY -u CARGO_BUILD_TARGET -u CARGO_TARGET_DIR \
-      "$CARGO_BIN" "$@"
+      RUSTC="$RUSTC_BIN" "$CARGO_BIN" "$@"
   )
 }
 

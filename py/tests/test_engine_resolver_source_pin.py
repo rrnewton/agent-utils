@@ -797,10 +797,19 @@ def test_cargo_clean_failure_prints_cargo_reason(tmp_path: Path) -> None:
 
 
 def _run_direct(
-    root: Path, extra_env: dict[str, str]
+    root: Path, extra_env: dict[str, str | None]
 ) -> subprocess.CompletedProcess[str]:
-    """Invoke the tracked Cargo launcher directly (no resolver)."""
-    env = {**os.environ, "CARGO_NET_OFFLINE": "true", **extra_env}
+    """Invoke the tracked Cargo launcher directly (no resolver).
+
+    A None value removes the variable, for cases whose subject is the
+    variable's absence (an unset PATH, not an empty one).
+    """
+    env = {**os.environ, "CARGO_NET_OFFLINE": "true"}
+    for name, value in extra_env.items():
+        if value is None:
+            env.pop(name, None)
+        else:
+            env[name] = value
     return subprocess.run(
         [str(root / "rs" / "bin" / "tick-hub")],
         cwd=root,
@@ -915,8 +924,12 @@ def test_ambient_probe_only_through_resolver_still_runs_the_tool(
     assert result.stdout == "v1\n"
 
 
-def _path_without_rust_toolchain(tmp_path: Path) -> str:
-    """A PATH with the launcher's ordinary tools but no rustc or cargo (#2929)."""
+def _path_without_rust_toolchain(tmp_path: Path) -> Path:
+    """Ordinary launcher tools only, no rustc or cargo (#2929).
+
+    Returns the shim directory, so a case can add back exactly one toolchain
+    piece (a logging cargo, a broken rustc) and no other (#2952).
+    """
     shim = tmp_path / "no-rust-path"
     shim.mkdir(exist_ok=True)
     for name in (
@@ -927,7 +940,39 @@ def _path_without_rust_toolchain(tmp_path: Path) -> str:
         found = shutil.which(name)
         if found is not None and not (shim / name).exists():
             (shim / name).symlink_to(found)
-    return str(shim)
+    return shim
+
+
+def _add_logging_cargo(shim: Path) -> None:
+    """A cargo that records its arguments and toolchain env, then fails.
+
+    The log's path arrives by environment, so the same shim proves both
+    "cargo never ran" (no log) and "this is what cargo would have seen".
+    """
+    cargo = shim / "cargo"
+    lines = [
+        "#!/bin/sh",
+        'printf "%s\\n" "$*" >>"$AGENT_UTILS_TEST_CARGO_LOG"',
+    ]
+    for name in (
+        "RUSTC", "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_HOME", "CARGO_BUILD_TARGET", "CARGO_PROFILE_DEV_DEBUG",
+        "AGENTCTL_SOURCE_FP",
+    ):
+        lines.append(
+            f'printf "{name}=%s\\n" "${{{name}-<unset>}}" '
+            '>>"$AGENT_UTILS_TEST_CARGO_LOG"'
+        )
+    lines.append("exit 99")
+    cargo.write_text("\n".join(lines) + "\n")
+    _chmod_x(cargo)
+
+
+def _add_rustc_shim(shim: Path, body: str) -> None:
+    rustc = shim / "rustc"
+    rustc.write_text("#!/bin/sh\n" + body)
+    _chmod_x(rustc)
 
 
 _NO_BUILD_ENV = {
@@ -941,6 +986,14 @@ _NO_BUILD_ENV = {
 }
 
 
+def _without_build_overrides() -> dict[str, str]:
+    """Empty build-affecting values, profile ones included: no overrides."""
+    return {
+        **_NO_BUILD_ENV,
+        **{name: "" for name in os.environ if name.startswith("CARGO_PROFILE_")},
+    }
+
+
 def test_verified_snapshot_runs_without_rustc(tmp_path: Path) -> None:
     """#2929: a stamped snapshot needs no compiler to exec; only a build does."""
     root = _build_sandbox(tmp_path)
@@ -948,7 +1001,7 @@ def test_verified_snapshot_runs_without_rustc(tmp_path: Path) -> None:
     _git_commit(root, "pin v1")
     assert _run_launcher(root).stdout == "v1\n"
     path = _path_without_rust_toolchain(tmp_path)
-    env = {"PATH": path, **_NO_BUILD_ENV}
+    env = {"PATH": str(path), **_NO_BUILD_ENV}
     warm = _run_direct(root, env)
     assert warm.returncode == 0, warm.stderr
     assert warm.stdout == "v1\n"
@@ -967,7 +1020,7 @@ def test_cold_cache_without_rustc_reports_cold_then_named_refusal(
 ) -> None:
     """#2929: probe/no-build answer on their own terms; the build names rustc."""
     root = _build_sandbox(tmp_path)
-    env = {"PATH": _path_without_rust_toolchain(tmp_path), **_NO_BUILD_ENV}
+    env = {"PATH": str(_path_without_rust_toolchain(tmp_path)), **_NO_BUILD_ENV}
     probe = _run_direct(root, {"AGENT_UTILS_RS_PROBE_ONLY": "1", **env})
     assert probe.returncode == 75, probe.stderr
     refused = _run_direct(root, {"AGENT_UTILS_RS_NO_BUILD": "1", **env})
@@ -976,3 +1029,149 @@ def test_cold_cache_without_rustc_reports_cold_then_named_refusal(
     build = _run_direct(root, env)
     assert build.returncode == 127, build.stderr
     assert "requires Rust compiler" in build.stderr
+
+
+def test_cargo_present_without_rustc_refuses_127_before_cargo(
+    tmp_path: Path,
+) -> None:
+    """#2952: cargo never substitutes for rustc, whatever PATH tricks apply.
+
+    A logging cargo is present and rustc is absent. An executable rustc in
+    the checkout, an empty PATH entry, and a relative PATH entry are not a
+    compiler, and an unset PATH is not the shell's default PATH. Probe and
+    no-build keep their own answers; the build and the ensure prebuild
+    refuse 127 naming rustc, and cargo never runs.
+    """
+    root = _build_sandbox(tmp_path)
+    shim = _path_without_rust_toolchain(tmp_path)
+    _add_logging_cargo(shim)
+    decoy = root / "rustc"
+    decoy.write_text("#!/bin/sh\necho 'host: decoy'\nexit 0\n")
+    _chmod_x(decoy)
+    cargo_log = tmp_path / "cargo-calls.log"
+    env: dict[str, str | None] = {
+        "PATH": os.pathsep.join(["", ".", str(shim)]),
+        "AGENT_UTILS_TEST_CARGO_LOG": str(cargo_log),
+        **_without_build_overrides(),
+    }
+    probe = _run_direct(root, {"AGENT_UTILS_RS_PROBE_ONLY": "1", **env})
+    assert probe.returncode == 75, probe.stderr
+    refused = _run_direct(root, {"AGENT_UTILS_RS_NO_BUILD": "1", **env})
+    assert refused.returncode == 127, refused.stderr
+    assert "AGENT_UTILS_RS_NO_BUILD=1" in refused.stderr
+    for mode in ({}, {"AGENT_UTILS_RS_ENSURE_ONLY": "1"}):
+        build = _run_direct(root, {**mode, **env})
+        assert build.returncode == 127, build.stderr
+        assert build.stdout == ""
+        assert "requires Rust compiler" in build.stderr
+        assert "rustc" in build.stderr
+    unset = _run_direct(root, {**env, "PATH": None})
+    assert unset.returncode == 127, unset.stderr
+    assert "requires Rust compiler" in unset.stderr
+    assert not cargo_log.exists()
+
+
+def test_broken_rustc_refuses_127_before_cargo(tmp_path: Path) -> None:
+    """#2952: an unusable rustc is a named 127, not cargo's rc 3.
+
+    `-vV` failing, reporting no host, and reporting an unusable host are
+    the same refusal, and none of them may invoke cargo first.
+    """
+    root = _build_sandbox(tmp_path)
+    shim = _path_without_rust_toolchain(tmp_path)
+    _add_logging_cargo(shim)
+    cargo_log = tmp_path / "cargo-calls.log"
+    env = {
+        "PATH": str(shim),
+        "AGENT_UTILS_TEST_CARGO_LOG": str(cargo_log),
+        **_without_build_overrides(),
+    }
+    for body in (
+        "echo 'error: no toolchain' >&2\nexit 1\n",
+        "echo 'rustc 0.0.0'\nexit 0\n",
+        "printf 'rustc 0.0.0\\nhost: ..\\n'\nexit 0\n",
+    ):
+        _add_rustc_shim(shim, body)
+        build = _run_direct(root, env)
+        assert build.returncode == 127, build.stderr
+        assert build.stdout == ""
+        assert "requires Rust compiler" in build.stderr
+        assert "rustc" in build.stderr
+        assert "Cargo build failed" not in build.stderr
+        assert not cargo_log.exists()
+
+
+def test_empty_toolchain_env_does_not_reach_cargo(tmp_path: Path) -> None:
+    """#2952: `RUSTC=` and friends are unset, not passed through empty.
+
+    The logging cargo fails at once, so its record is the whole subject:
+    the resolved absolute RUSTC, and no other build-affecting variable the
+    caller set empty.
+    """
+    root = _build_sandbox(tmp_path)
+    real_rustc = shutil.which("rustc")
+    assert real_rustc is not None
+    shim = _path_without_rust_toolchain(tmp_path)
+    _add_logging_cargo(shim)
+    cargo_log = tmp_path / "cargo-calls.log"
+    empty = {
+        **_without_build_overrides(),
+        "RUSTUP_HOME": "",
+        "CARGO_HOME": "",
+        "CARGO_BUILD_TARGET": "",
+        "CARGO_PROFILE_DEV_DEBUG": "",
+    }
+    failed = _run_direct(
+        root,
+        {
+            "PATH": str(shim) + os.pathsep + str(Path(real_rustc).parent),
+            "AGENT_UTILS_TEST_CARGO_LOG": str(cargo_log),
+            **empty,
+        },
+    )
+    assert failed.returncode == 3, failed.stderr
+    recorded = cargo_log.read_text()
+    assert f"RUSTC={real_rustc}\n" in recorded
+    for name in (
+        "RUSTUP_TOOLCHAIN", "RUSTUP_HOME", "RUSTC_WRAPPER",
+        "RUSTC_WORKSPACE_WRAPPER", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS",
+        "CARGO_HOME", "CARGO_BUILD_TARGET", "CARGO_PROFILE_DEV_DEBUG",
+        "AGENTCTL_SOURCE_FP",
+    ):
+        assert empty[name] == ""
+        assert f"{name}=<unset>\n" in recorded, recorded
+
+
+def test_verified_snapshot_runs_with_broken_rustc(tmp_path: Path) -> None:
+    """#2952: an unusable rustc does not block a verified snapshot.
+
+    With no build-affecting override the snapshot execs and probes as it
+    does with no compiler at all. An override is doubt the stamp cannot be
+    shown to include, so that call reaches the slow path and refuses 127
+    naming rustc, still before cargo.
+    """
+    root = _build_sandbox(tmp_path)
+    assert _run_launcher(root).stdout == "v1\n"
+    _git_commit(root, "pin v1")
+    assert _run_launcher(root).stdout == "v1\n"
+    shim = _path_without_rust_toolchain(tmp_path)
+    _add_logging_cargo(shim)
+    _add_rustc_shim(shim, "echo 'error: no toolchain' >&2\nexit 1\n")
+    cargo_log = tmp_path / "cargo-calls.log"
+    env = {
+        "PATH": str(shim),
+        "AGENT_UTILS_TEST_CARGO_LOG": str(cargo_log),
+        **_without_build_overrides(),
+    }
+    warm = _run_direct(root, env)
+    assert warm.returncode == 0, warm.stderr
+    assert warm.stdout == "v1\n"
+    assert "cache=verified" in warm.stderr
+    probe = _run_direct(root, {"AGENT_UTILS_RS_PROBE_ONLY": "1", **env})
+    assert probe.returncode == 0, probe.stderr
+    assert Path(probe.stdout.strip()).name == "tick-hub"
+    doubt = _run_direct(root, {**env, "RUSTFLAGS": "-C opt-level=0"})
+    assert doubt.returncode == 127, doubt.stderr
+    assert "requires Rust compiler" in doubt.stderr
+    assert "v1" not in doubt.stdout
+    assert not cargo_log.exists()
