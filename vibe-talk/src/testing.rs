@@ -824,6 +824,7 @@ impl crate::chat::ChatClient for TimelineChat {
                     pinned: None,
                     root_done: None,
                     replies_done: None,
+                    binding: None,
                 });
             }
             summaries.sort_by(|a, b| {

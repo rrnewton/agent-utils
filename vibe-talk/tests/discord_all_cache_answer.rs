@@ -102,6 +102,7 @@ fn thread_record(root: &MessageId, is_root: bool, count: Option<u64>) -> Message
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     }
 }
 
