@@ -87,15 +87,132 @@ pub fn io_error(action: &str, path: &Path, error: io::Error) -> Error {
     )
 }
 
+fn marker_of(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    format!(
+        "sha256:{:.12}",
+        format!("{:x}", Sha256::digest(token.as_bytes()))
+    )
+}
+
+/// An archive directory segment (`NAME-<token>`) as it may be shown: the
+/// segment after the first `-` is a token by construction, so it masks
+/// regardless of shape — except a `stale-<record sha256>` segment, which
+/// holds a digest, not a token, and stays readable.
+fn mask_archive_segment(segment: &str) -> String {
+    let Some(dash) = segment.find('-') else {
+        return segment.to_owned();
+    };
+    let (head, rest) = (&segment[..dash], &segment[dash + 1..]);
+    if rest.is_empty() || rest.starts_with("sha256:") {
+        return segment.to_owned();
+    }
+    if let Some(digest) = rest.strip_prefix("stale-") {
+        if digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return segment.to_owned();
+        }
+    }
+    let (token, suffix) = match rest.strip_suffix("-adopt-failed") {
+        Some(token) => (token, "-adopt-failed"),
+        None => (rest, ""),
+    };
+    if token.is_empty() {
+        return segment.to_owned();
+    }
+    format!("{head}-{}{suffix}", marker_of(token))
+}
+
+/// One token-bearing path component as it may be shown, failing closed:
+/// the component names a generation by construction, whatever shape
+/// its token has. `bearing` is the directory that makes it so.
+fn mask_bearing_component(component: &str, bearing: &str) -> String {
+    match bearing {
+        ".revives" | ".renames" => {
+            let (stem, suffix) = match component.strip_suffix(".json") {
+                Some(stem) => (stem, ".json"),
+                None => (component, ""),
+            };
+            if stem.is_empty() || stem.starts_with("sha256:") {
+                component.to_owned()
+            } else {
+                format!("{}{suffix}", marker_of(stem))
+            }
+        }
+        "archive" => mask_archive_segment(component),
+        // `.abandoned` entries are `<token>-<pid>` directories.
+        _ => {
+            if component.is_empty() || component.starts_with("sha256:") {
+                component.to_owned()
+            } else {
+                marker_of(component)
+            }
+        }
+    }
+}
+
 /// A name or path as it may be shown: token-shaped segments become their
 /// `sha256:<12 hex>` markers. A token is a `<10+ digits>-<digits>`
 /// generation or exactly 32 lowercase hex; longer hex runs (commit SHAs,
-/// digests) are not tokens and stay readable. This is the one scan both
+/// digests) are not tokens and stay readable. Inside token-bearing
+/// contexts (`archive/`, `.revives/`, `.renames/`, `.abandoned/`,
+/// `archived as `) the segment after the marker is a token by
+/// construction and masks regardless of shape, because loaders accept
+/// unshaped `[a-z0-9-]{1,80}` tokens. This is the one scan both
 /// agentctl editions and this crate share.
 #[must_use]
 pub fn display_token_shapes(text: &str) -> String {
-    use sha2::{Digest, Sha256};
-
+    // Context pass first: mask token-bearing segments fail-closed, then
+    // run the shape scan over what remains.
+    const CONTEXTS: [(&str, &str); 5] = [
+        (".revives/", ".revives"),
+        (".renames/", ".renames"),
+        (".abandoned/", ".abandoned"),
+        ("archive/", "archive"),
+        ("archived as ", "archive"),
+    ];
+    let mut masked = String::with_capacity(text.len());
+    let mut rest = text;
+    loop {
+        let mut found: Option<(usize, usize, &str)> = None;
+        for (needle, bearing) in CONTEXTS {
+            let mut from = 0;
+            while let Some(at) = rest[from..].find(needle) {
+                let at = from + at;
+                let boundary = needle == "archived as "
+                    || at == 0
+                    || !matches!(rest.as_bytes()[at - 1], b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'-');
+                if boundary {
+                    if found.is_none_or(|(best, _, _)| at < best) {
+                        found = Some((at, needle.len(), bearing));
+                    }
+                    break;
+                }
+                from = at + 1;
+            }
+        }
+        let Some((at, needle_len, bearing)) = found else {
+            masked.push_str(rest);
+            break;
+        };
+        let segment_start = at + needle_len;
+        let segment_end = rest[segment_start..]
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '/' | ')' | ']' | '"' | '\'' | ',' | ';')
+            })
+            .map_or(rest.len(), |end| segment_start + end);
+        masked.push_str(&rest[..segment_start]);
+        masked.push_str(&mask_bearing_component(
+            &rest[segment_start..segment_end],
+            bearing,
+        ));
+        rest = &rest[segment_end..];
+    }
+    let text = masked.as_str();
     let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
@@ -119,18 +236,12 @@ pub fn display_token_shapes(text: &str) -> String {
                 while end < bytes.len() && bytes[end].is_ascii_digit() {
                     end += 1;
                 }
-                out.push_str(&format!(
-                    "sha256:{:.12}",
-                    format!("{:x}", Sha256::digest(&text[start..end]))
-                ));
+                out.push_str(&marker_of(&text[start..end]));
                 index = end;
                 continue;
             }
             if run.len() == 32 {
-                out.push_str(&format!(
-                    "sha256:{:.12}",
-                    format!("{:x}", Sha256::digest(run.as_bytes()))
-                ));
+                out.push_str(&marker_of(run));
                 continue;
             }
             out.push_str(run);
@@ -151,14 +262,19 @@ pub fn display_token_shapes(text: &str) -> String {
 #[must_use]
 pub fn display_path(path: &Path) -> String {
     let mut out = String::new();
-    let mut token_bearing = false;
+    let mut bearing: Option<&str> = None;
     for component in path.components() {
         let text = component.as_os_str().to_string_lossy();
         if matches!(
             text.as_ref(),
             "archive" | ".revives" | ".renames" | ".abandoned"
         ) {
-            token_bearing = true;
+            bearing = Some(match text.as_ref() {
+                "archive" => "archive",
+                ".revives" => ".revives",
+                ".renames" => ".renames",
+                _ => ".abandoned",
+            });
             if !out.is_empty() && !out.ends_with('/') {
                 out.push('/');
             }
@@ -168,8 +284,29 @@ pub fn display_path(path: &Path) -> String {
         if !out.is_empty() && !out.ends_with('/') {
             out.push('/');
         }
-        if token_bearing || text.starts_with(".orphan-") {
-            out.push_str(&display_token_shapes(&text));
+        if let Some(bearing_dir) = bearing.take() {
+            // Only the component naming the generation is masked, and
+            // it masks fail-closed; a queue message id deeper in the
+            // path stays readable. A later token-bearing directory
+            // re-arms the masking.
+            out.push_str(&mask_bearing_component(&text, bearing_dir));
+        } else if let Some(rest) = text.strip_prefix(".orphan-") {
+            // `.orphan-<token>-journal<N>` queue journals.
+            let (token, suffix) = match rest.rfind("-journal") {
+                Some(at)
+                    if rest[at + "-journal".len()..]
+                        .bytes()
+                        .all(|b| b.is_ascii_digit()) =>
+                {
+                    (&rest[..at], &rest[at..])
+                }
+                _ => (rest, ""),
+            };
+            if token.is_empty() || token.starts_with("sha256:") {
+                out.push_str(&text);
+            } else {
+                out.push_str(&format!(".orphan-{}{suffix}", marker_of(token)));
+            }
         } else {
             out.push_str(&text);
         }
@@ -231,6 +368,31 @@ mod tests {
         assert_eq!(
             display_path(Path::new("/registry/agents/worker/agent.json")),
             "/registry/agents/worker/agent.json"
+        );
+    }
+
+    #[test]
+    fn display_path_masks_only_the_generation_component() {
+        // #2743 r6: a queue message id deeper under an archive stays
+        // readable; a later token-bearing directory re-arms masking.
+        use sha2::{Digest, Sha256};
+
+        let token = "0123456789abcdef0123456789abcdef";
+        let marker = format!(
+            "sha256:{:.12}",
+            format!("{:x}", Sha256::digest(token.as_bytes()))
+        );
+        assert_eq!(
+            display_path(Path::new(&format!(
+                "/r/archive/worker-{token}/queue/inbox/1796397645818201107-3660124.json"
+            ))),
+            format!("/r/archive/worker-{marker}/queue/inbox/1796397645818201107-3660124.json")
+        );
+        assert_eq!(
+            display_path(Path::new(&format!(
+                "/r/archive/worker-{token}/.renames/{token}.json"
+            ))),
+            format!("/r/archive/worker-{marker}/.renames/{marker}.json")
         );
     }
 }

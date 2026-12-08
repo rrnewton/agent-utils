@@ -16,3 +16,11 @@ e1796397645818201107-3660124	e1796397645818201107-3660124
 worker-ABCDEF0123456789ABCDEF0123456789	worker-ABCDEF0123456789ABCDEF0123456789
 commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	commit-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb	sha256-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+.revives/abc123xy.json	.revives/<marker:abc123xy>.json
+.renames/abc123xy.json	.renames/<marker:abc123xy>.json
+/r/archive/worker-abc123xy	/r/archive/worker-<marker:abc123xy>
+/r/archive/worker-123456789-42	/r/archive/worker-<marker:123456789-42>
+/r/archive/worker-deadbeefcafe	/r/archive/worker-<marker:deadbeefcafe>
+archive/worker-abc123xy/queue/processed/a.json	archive/worker-<marker:abc123xy>/queue/processed/a.json
+/r/archive/worker-stale-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	/r/archive/worker-stale-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+worker (archived as worker-abc123xy)	worker (archived as worker-<marker:abc123xy>)

@@ -352,14 +352,87 @@ def _dirs(root: str) -> tuple[str, str, str, str]:
 _HEX_RUN = re.compile(r"[0-9a-f]+")
 
 
+def _marker_of(token: str) -> str:
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def _mask_archive_segment(segment: str) -> str:
+    """An archive directory segment (``NAME-<token>``) as it may be shown.
+
+    The segment after the first ``-`` is a token by construction and
+    masks regardless of shape, except a ``stale-<record sha256>``
+    segment, which holds a digest and stays readable.
+    """
+    head, dash, rest = segment.partition("-")
+    if not dash or not rest or rest.startswith("sha256:"):
+        return segment
+    if rest.startswith("stale-"):
+        digest = rest[len("stale-"):]
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            return segment
+    token, suffix = (rest[:-len("-adopt-failed")], "-adopt-failed") if rest.endswith("-adopt-failed") else (rest, "")
+    if not token:
+        return segment
+    return f"{head}-{_marker_of(token)}{suffix}"
+
+
+def _mask_bearing_component(component: str, bearing: str) -> str:
+    """One token-bearing path component as it may be shown, failing closed."""
+    if bearing in (".revives", ".renames"):
+        stem, suffix = (component[:-len(".json")], ".json") if component.endswith(".json") else (component, "")
+        if not stem or stem.startswith("sha256:"):
+            return component
+        return _marker_of(stem) + suffix
+    if bearing == "archive":
+        return _mask_archive_segment(component)
+    if not component or component.startswith("sha256:"):
+        return component
+    return _marker_of(component)
+
+
+_CONTEXTS = ((".revives/", ".revives"), (".renames/", ".renames"),
+             (".abandoned/", ".abandoned"), ("archive/", "archive"),
+             ("archived as ", "archive"))
+_SEGMENT_END = re.compile(r"[\s/\)\]\"',;]")
+
+
 def display_token_shapes(name: str) -> str:
     """A path or file name as it may be shown: token-shaped segments become markers.
 
     Maximal lowercase-hex runs are scanned: a ``<digits>-<digits>`` run is
     tested first, then an exactly-32 hex generation (digit-led included;
     longer runs are commits or digests, not tokens) -- the same scan the
-    other edition runs.
+    other edition runs. Inside token-bearing contexts (``archive/``,
+    ``.revives/``, ``.renames/``, ``.abandoned/``, ``archived as ``) the
+    segment after the marker is a token by construction and masks
+    regardless of shape, because loaders accept unshaped tokens.
     """
+    masked: list[str] = []
+    rest = name
+    while True:
+        found: tuple[int, int, str] | None = None
+        for needle, bearing in _CONTEXTS:
+            start = 0
+            while True:
+                at = rest.find(needle, start)
+                if at < 0:
+                    break
+                if needle == "archived as " or at == 0 or rest[at - 1] not in "abcdefghijklmnopqrstuvwxyz0123456789._-":
+                    if found is None or at < found[0]:
+                        found = (at, len(needle), bearing)
+                    break
+                start = at + 1
+        if found is None:
+            masked.append(rest)
+            break
+        at, needle_len, bearing = found
+        segment_start = at + needle_len
+        end_match = _SEGMENT_END.search(rest, segment_start)
+        segment_end = end_match.start() if end_match else len(rest)
+        masked.append(rest[:segment_start])
+        masked.append(_mask_bearing_component(rest[segment_start:segment_end], bearing))
+        rest = rest[segment_end:]
+    name = "".join(masked)
     out: list[str] = []
     index = 0
     while index < len(name):
@@ -395,13 +468,25 @@ def display_path(path: str) -> str:
     path stay readable.
     """
     out: list[str] = []
-    token_bearing = False
+    bearing: str | None = None
     for component in path.split("/"):
         if component in ("archive", ".revives", ".renames", ".abandoned"):
-            token_bearing = True
+            bearing = component
             out.append(component)
-        elif token_bearing or component.startswith(".orphan-"):
-            out.append(display_token_shapes(component))
+        elif bearing is not None:
+            # Only the component naming the generation is masked, and
+            # it masks fail-closed; a queue message id deeper in the
+            # path stays readable.
+            out.append(_mask_bearing_component(component, bearing))
+            bearing = None
+        elif component.startswith(".orphan-"):
+            rest = component[len(".orphan-"):]
+            at = rest.rfind("-journal")
+            token, suffix = (rest[:at], rest[at:]) if at >= 0 and rest[at + len("-journal"):].isdigit() else (rest, "")
+            if not token or token.startswith("sha256:"):
+                out.append(component)
+            else:
+                out.append(f".orphan-{_marker_of(token)}{suffix}")
         else:
             out.append(component)
     return "/".join(out)
