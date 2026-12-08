@@ -38,7 +38,8 @@ use vibe_talk::live::Subscription;
 use vibe_talk::model::{ChannelId, MessageId};
 use vibe_talk::state::AppState;
 use vibe_talk::testing::{
-    self, CountingChat, ManualClock, TempDir, TimelineChat, READ_CHANNEL, READ_TOKEN, WRITE_TOKEN,
+    self, CountingChat, ManualClock, TempDir, TimelineChat, READ_CHANNEL, READ_TOKEN,
+    WRITE_CHANNEL, WRITE_TOKEN,
 };
 use vibe_talk::threads::TimelineView;
 
