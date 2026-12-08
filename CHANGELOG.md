@@ -5,6 +5,11 @@ line names its tracking issue; `#N` is `.minibeads/issues/agent-utils-N.md` in t
 Older changes are in the git history. If your team went down, start with the
 [recovery guide](common/docs/agentctl/recovery.md).
 
+## Week of 2026-12-06 (Dec 6-12)
+
+**agentctl**
+- agentctl 0.2.0: agents and Herdr tabs order by the owner policy — lead coordinator and liaison seats, then coordinators (agents with direct reports) by transitive report count, then workers pinned to a live chat thread, then other workers (#2950 agentctl-tab-ordering-policy).
+
 ## Week of 2026-11-22 (Nov 22-28, in progress)
 
 **docs**
