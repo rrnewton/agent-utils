@@ -6,7 +6,7 @@
 
 import type { Message } from "../../contract/index.ts";
 import type { UnpackChoice } from "../../core/channels/index.ts";
-import { CARD_STATES, UNPACK_MODE_NAMES, UNPACK_MODE_SAID, UNPACK_SCOPE_NAMES } from "../../present/rows/index.ts";
+import { UNPACK_MODE_NAMES, UNPACK_MODE_SAID, UNPACK_SCOPE_NAMES } from "../../present/rows/index.ts";
 import type { CardBinding } from "../../present/rows/index.ts";
 import { rowShown } from "./rows.ts";
 import { childByClass, nodeWithin, setAttributeIfChanged, setTextIfChanged } from "../dom/index.ts";
