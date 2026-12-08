@@ -2307,3 +2307,54 @@ fn a_prompt_printed_without_its_markdown_markup_is_delivered() {
     assert_eq!(runs(&fixture), [brief, later]);
     assert!(failed_documents(&fixture, "worker").is_empty());
 }
+
+#[test]
+fn validation_errors_mask_token_bearing_record_paths() {
+    // #2743 r6: revive validates records read from .revives/<token>/new
+    // and archive paths; the error must carry the marker, not the token.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut document = record(&fixture, "worker");
+    document["terminal_id"] = json!("");
+    let parsed: AgentRecord = serde_json::from_value(document).unwrap();
+    let token = "0123456789abcdef0123456789abcdef";
+    let path = PathBuf::from(format!("/r/.revives/{token}/new/agent.json"));
+    let error = parsed.validate_loaded(&path, "worker").unwrap_err();
+    assert!(error.to_string().contains(&token_marker(token)), "{error}");
+    assert!(!error.to_string().contains(token), "{error}");
+}
+
+#[test]
+fn rename_journal_exists_error_masks_the_journal_token() {
+    // #2743 r6: the journal file is .renames/<token>.json; refusing a
+    // second write must not print that token.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let token = "0123456789abcdef0123456789abcdef";
+    let document = json!({
+        "schema": "agentctl-rename/v1",
+        "token": token,
+        "old": "worker",
+        "new": "reviewer",
+        "adapter": "herdr",
+        "pane_id": "w1:p1",
+        "tab_id": "w1:t1",
+        "terminal_id": null,
+        "workspace_id": "w1",
+        "journal_id": "0123456789abcdef0123456789abcdef",
+        "started_at": 1_760_000_000.25,
+    });
+    let journal = RenameJournal::parse(
+        &document,
+        &PathBuf::from(format!("/registry/.renames/{token}.json")),
+    )
+    .unwrap();
+    fixture.manager().write_rename_journal(&journal).unwrap();
+    let error = fixture
+        .manager()
+        .write_rename_journal(&journal)
+        .unwrap_err();
+    assert!(error.to_string().contains("already exists"), "{error}");
+    assert!(error.to_string().contains(&token_marker(token)), "{error}");
+    assert!(!error.to_string().contains(token), "{error}");
+}

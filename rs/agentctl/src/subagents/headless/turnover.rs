@@ -114,26 +114,37 @@ fn sha256_hex(bytes: &[u8]) -> String {
 fn read_journal(path: &Path) -> Result<Option<Map<String, Value>>> {
     match fs::read(path) {
         Ok(bytes) => {
-            let value: Value = serde_json::from_slice(&bytes)
-                .map_err(|error| fail(format!("unreadable {}: {error}", path.display())))?;
+            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
+                fail(format!(
+                    "unreadable {}: {error}",
+                    agent_queue::error::display_path(path)
+                ))
+            })?;
             match value {
                 Value::Object(journal) if journal.get("schema") == Some(&json!(JOURNAL_SCHEMA)) => {
                     Ok(Some(journal))
                 }
                 _ => Err(fail(format!(
                     "{} is not a turnover journal this build reads",
-                    path.display()
+                    agent_queue::error::display_path(path)
                 ))),
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(fail(format!("read {}: {error}", path.display()))),
+        Err(error) => Err(fail(format!(
+            "read {}: {error}",
+            agent_queue::error::display_path(path)
+        ))),
     }
 }
 
 fn write_journal(path: &Path, journal: &Map<String, Value>) -> Result<()> {
-    agent::atomic_json(path, &Value::Object(journal.clone()))
-        .map_err(|error| fail(format!("write {}: {error}", path.display())))
+    agent::atomic_json(path, &Value::Object(journal.clone())).map_err(|error| {
+        fail(format!(
+            "write {}: {error}",
+            agent_queue::error::display_path(path)
+        ))
+    })
 }
 
 fn field<'a>(journal: &'a Map<String, Value>, key: &str) -> &'a str {
@@ -167,9 +178,18 @@ fn write_new_file(path: &Path, text: &str) -> Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)
-        .map_err(|error| fail(format!("create {}: {error}", path.display())))?;
-    file.write_all(text.as_bytes())
-        .map_err(|error| fail(format!("write {}: {error}", path.display())))
+        .map_err(|error| {
+            fail(format!(
+                "create {}: {error}",
+                agent_queue::error::display_path(path)
+            ))
+        })?;
+    file.write_all(text.as_bytes()).map_err(|error| {
+        fail(format!(
+            "write {}: {error}",
+            agent_queue::error::display_path(path)
+        ))
+    })
 }
 
 fn git_summary(cwd: &str) -> String {
@@ -254,7 +274,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 None => Err(fail(format!("no turnover of {agent_name:?} is in progress"))),
                 Some(journal) if matches!(field(&journal, "phase"), "asking" | "captured") => {
                     fs::remove_file(&journal_path)
-                        .map_err(|error| fail(format!("remove {}: {error}", journal_path.display())))?;
+                        .map_err(|error| fail(format!("remove {}: {error}", agent_queue::error::display_path(&journal_path))))?;
                     Ok(json!({"name": agent_name, "aborted": true,
                               "phase": journal["phase"], "handoff": journal["handoff_path"]}))
                 }
@@ -289,7 +309,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 if field(&journal, "token") != record.token {
                     return Err(fail(format!(
                         "agent {agent_name:?} was replaced since its turnover began; agentctl turnover {agent_name} --abort, or remove {}",
-                        journal_path.display()
+                        agent_queue::error::display_path(&journal_path)
                     )));
                 }
                 journal
@@ -313,8 +333,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         if field(&journal, "phase") == "captured" {
             let path = PathBuf::from(field(&journal, "handoff_path"));
-            let bytes = fs::read(&path)
-                .map_err(|error| fail(format!("read the handoff {}: {error}", path.display())))?;
+            let bytes = fs::read(&path).map_err(|error| {
+                fail(format!(
+                    "read the handoff {}: {error}",
+                    agent_queue::error::display_path(&path)
+                ))
+            })?;
             journal.insert("handoff_sha256".to_owned(), json!(sha256_hex(&bytes)));
             let session = claude::random_uuid().map_err(|error| fail(error.to_string()))?;
             journal.insert("new_session".to_owned(), json!(session));
@@ -326,8 +350,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         }
         if field(&journal, "phase") == "feeding" {
             let path = PathBuf::from(field(&journal, "handoff_path"));
-            let text = fs::read_to_string(&path)
-                .map_err(|error| fail(format!("read the handoff {}: {error}", path.display())))?;
+            let text = fs::read_to_string(&path).map_err(|error| {
+                fail(format!(
+                    "read the handoff {}: {error}",
+                    agent_queue::error::display_path(&path)
+                ))
+            })?;
             let prompt = handoff_prompt(
                 agent_name,
                 field(&journal, "old_session"),
@@ -364,8 +392,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     journal.get("systemd_unit").and_then(Value::as_str),
                 )?
             };
-        fs::remove_file(&journal_path)
-            .map_err(|error| fail(format!("remove {}: {error}", journal_path.display())))?;
+        fs::remove_file(&journal_path).map_err(|error| {
+            fail(format!(
+                "remove {}: {error}",
+                agent_queue::error::display_path(&journal_path)
+            ))
+        })?;
         Ok(json!({
             "name": agent_name,
             "turned_over": true,
@@ -415,8 +447,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             journal.insert(key.to_owned(), value);
         }
         if let Some(source) = &options.handoff_file {
-            let text = fs::read_to_string(source)
-                .map_err(|error| fail(format!("read {}: {error}", source.display())))?;
+            let text = fs::read_to_string(source).map_err(|error| {
+                fail(format!(
+                    "read {}: {error}",
+                    agent_queue::error::display_path(&source)
+                ))
+            })?;
             write_new_file(&path, &text)?;
             journal.insert("handoff_kind".to_owned(), json!("file"));
             journal.insert("phase".to_owned(), json!("captured"));

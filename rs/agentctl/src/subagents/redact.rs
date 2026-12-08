@@ -144,7 +144,12 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     if write.is_err() {
         let _ = fs::remove_file(&temporary);
     }
-    write.map_err(|error| fail(format!("cannot write {}: {error}", path.display())))
+    write.map_err(|error| {
+        fail(format!(
+            "cannot write {}: {error}",
+            agent_queue::error::display_path(path)
+        ))
+    })
 }
 
 struct Planned {
@@ -216,12 +221,16 @@ impl<C: ManagedApi + ?Sized> ManagedAgents<'_, C> {
         let mut left_keys = 0usize;
         let mut left_unparseable = 0usize;
         for path in &targets {
-            let bytes = fs::read(path)
-                .map_err(|error| fail(format!("cannot read {}: {error}", path.display())))?;
+            let bytes = fs::read(path).map_err(|error| {
+                fail(format!(
+                    "cannot read {}: {error}",
+                    agent_queue::error::display_path(path)
+                ))
+            })?;
             let text = String::from_utf8(bytes).map_err(|_| {
                 fail(format!(
                     "cannot redact {}: it is not valid UTF-8",
-                    path.display()
+                    agent_queue::error::display_path(path)
                 ))
             })?;
             if path.extension().is_some_and(|ext| ext == "jsonl") {

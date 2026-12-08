@@ -175,3 +175,26 @@ fn redact_preserves_file_modes() {
         0o640
     );
 }
+
+#[test]
+fn redact_errors_mask_archived_token_paths() {
+    // #2743 r6: an unreadable archived file must not print its
+    // generation token in the refusal.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    seed_history(&fixture);
+    stop_worker(&fixture);
+    let token = "1796397645818201107-3660124";
+    let archived = fixture
+        .root
+        .join(format!("registry/archive/worker-{token}/queue/processed"));
+    fs::create_dir_all(&archived).unwrap();
+    fs::write(archived.join("bad.json"), [0xff, 0xfe]).unwrap();
+    let error = fixture
+        .manager()
+        .redact("worker", SECRET, true, true, false)
+        .unwrap_err();
+    assert!(error.to_string().contains("not valid UTF-8"), "{error}");
+    assert!(error.to_string().contains(&token_marker(token)), "{error}");
+    assert!(!error.to_string().contains(token), "{error}");
+}

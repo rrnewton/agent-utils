@@ -167,9 +167,49 @@ fn one_line(text: &str, limit: usize) -> String {
     cut
 }
 
-/// The first 12 characters of a key or token, for text.
+/// The first 12 characters of a key, for text.
 fn short(value: &str) -> &str {
     value.get(..12).unwrap_or(value)
+}
+
+/// A generation token as text may show it (#2743): its marker by
+/// default, the value itself only under `--show-tokens`.
+fn generation_label(token: &str) -> String {
+    if crate::cli::tokens_shown() {
+        token.to_owned()
+    } else {
+        crate::subagents::token_marker(token)
+    }
+}
+
+/// An archive entry (`NAME-<token>`) as text may show it: the token
+/// part masks fail-closed (a `stale-<record sha256>` entry holds a
+/// digest and stays readable), the value itself only under
+/// `--show-tokens`.
+fn archive_entry_label(name: &str, entry: &str) -> String {
+    if crate::cli::tokens_shown() {
+        return entry.to_owned();
+    }
+    let Some(rest) = entry.strip_prefix(&format!("{name}-")) else {
+        return crate::subagents::display_token_shapes(entry);
+    };
+    if let Some(digest) = rest.strip_prefix("stale-") {
+        if digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return entry.to_owned();
+        }
+    }
+    let (token, suffix) = match rest.strip_suffix("-adopt-failed") {
+        Some(token) => (token, "-adopt-failed"),
+        None => (rest, ""),
+    };
+    if token.is_empty() || token.starts_with("sha256:") {
+        return entry.to_owned();
+    }
+    format!("{name}-{}{suffix}", crate::subagents::token_marker(token))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -318,9 +358,15 @@ impl Generation {
     }
 
     /// Where it is, for text: `NAME (LIFECYCLE)` or `NAME (archived as ENTRY)`.
+    /// The entry names its generation token, so it shows the marker
+    /// form unless `--show-tokens` was given (#2743).
     pub(crate) fn place(&self) -> String {
         match &self.archive_entry {
-            Some(entry) => format!("{} (archived as {entry})", self.name),
+            Some(entry) => format!(
+                "{} (archived as {})",
+                self.name,
+                archive_entry_label(&self.name, entry)
+            ),
             None => format!("{} ({})", self.name, self.lifecycle),
         }
     }
@@ -628,8 +674,8 @@ impl Resolution {
                 current_token,
             } => format!(
                 "{name} is registered to another generation ({}), not the recorded one ({})",
-                short(current_token),
-                short(recorded_token)
+                generation_label(current_token),
+                generation_label(recorded_token)
             ),
             Self::Gone { name } => {
                 format!("{name}: no registered agent answers to the recorded generation")
@@ -961,7 +1007,9 @@ impl Entry {
             "  for: {}{}",
             shown(&self.agent),
             match (&self.request.target_token, self.from_bridge) {
-                (Some(token), _) => format!(" (generation {})", shown(short(token))),
+                (Some(token), _) => {
+                    format!(" (generation {})", generation_label(token))
+                }
                 (None, true) => " (the bridge's own target)".to_owned(),
                 (None, false) => String::new(),
             }
@@ -978,7 +1026,14 @@ impl Entry {
             ));
         }
         if let Some(error) = &self.request.delivery_error {
-            lines.push(format!("  last error: {}", one_line(error, ERROR_CHARS)));
+            // Stored error text can embed a token value; mask it like
+            // printed JSON does, unless --show-tokens was given.
+            let error = if crate::cli::tokens_shown() {
+                error.clone()
+            } else {
+                crate::subagents::display_token_shapes(error)
+            };
+            lines.push(format!("  last error: {}", one_line(&error, ERROR_CHARS)));
         } else if self.request.waiting() {
             lines.push("  last error: none recorded (no delivery attempt yet)".to_owned());
         }

@@ -188,8 +188,13 @@ fn decode_nested(source: &Map<String, Value>, schema: &str, path: &Path) -> Resu
         None
     };
     let normalized = normalize(source, schema, path)?;
-    let mut record: AgentRecord = serde_json::from_value(Value::Object(normalized))
-        .map_err(|error| fail(format!("invalid agent record {}: {error}", path.display())))?;
+    let mut record: AgentRecord =
+        serde_json::from_value(Value::Object(normalized)).map_err(|error| {
+            fail(format!(
+                "invalid agent record {}: {error}",
+                agent_queue::error::display_path(path)
+            ))
+        })?;
     let object = |key: &str| {
         source
             .get(key)

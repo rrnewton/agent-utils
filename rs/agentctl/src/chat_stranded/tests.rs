@@ -273,7 +273,10 @@ fn the_module_names_only_reviewed_read_only_apis() {
             "crate::chat_service::age_text",
             "crate::chat_service::owner_alarm::waiting_on_busy_agent",
             "crate::chat_trace::et_stamp",
+            "crate::cli::tokens_shown",
             "crate::headless::ADAPTER",
+            "crate::subagents::display_token_shapes",
+            "crate::subagents::token_marker",
         ])
     );
     assert_eq!(
@@ -686,7 +689,10 @@ fn the_listing_reads_a_write_protected_tree_and_leaves_it_unchanged() {
         .any(|found| found["state"] == "processed"
             && found["queue"]
                 .as_str()
-                .is_some_and(|queue| queue.contains("archived as rev-200-2"))));
+                .is_some_and(|queue| queue.contains(&format!(
+                    "archived as rev-{}",
+                    crate::subagents::token_marker("200-2")
+                )))));
     let reused_entry = stranded
         .iter()
         .find(|entry| entry["key"] == reused)

@@ -280,13 +280,26 @@ fn canonical_boot(value: &str) -> bool {
 fn current_boot(proc: &Path) -> std::result::Result<String, String> {
     let path = proc.join("sys/kernel/random/boot_id");
     let raw = read_regular(&path, MAX_BOOT_ID_BYTES)
-        .map_err(|error| format!("cannot read the boot identity {}: {error}", path.display()))?
-        .ok_or_else(|| format!("the boot identity {} does not exist", path.display()))?;
+        .map_err(|error| {
+            format!(
+                "cannot read the boot identity {}: {error}",
+                agent_queue::error::display_path(&path)
+            )
+        })?
+        .ok_or_else(|| {
+            format!(
+                "the boot identity {} does not exist",
+                agent_queue::error::display_path(&path)
+            )
+        })?;
     let value = std::str::from_utf8(&raw).unwrap_or("").trim().to_owned();
     if canonical_boot(&value) {
         Ok(value)
     } else {
-        Err(format!("the boot identity {} is malformed", path.display()))
+        Err(format!(
+            "the boot identity {} is malformed",
+            agent_queue::error::display_path(&path)
+        ))
     }
 }
 
@@ -299,7 +312,10 @@ fn recorded_boot(
     match value {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(boot)) if canonical_boot(boot) => Ok(Some(boot.clone())),
-        Some(_) => Err(format!("{} has an invalid {key}", path.display())),
+        Some(_) => Err(format!(
+            "{} has an invalid {key}",
+            agent_queue::error::display_path(&path)
+        )),
     }
 }
 
@@ -390,8 +406,18 @@ fn harness_tree_alive(
         if fs::symlink_metadata(cgroup).is_ok_and(|metadata| metadata.is_dir()) {
             let events_path = cgroup.join("cgroup.events");
             let events = read_regular(&events_path, MAX_RUNTIME_FILE_BYTES)
-                .map_err(|error| format!("cannot read {}: {error}", events_path.display()))?
-                .ok_or_else(|| format!("{} does not exist", events_path.display()))?;
+                .map_err(|error| {
+                    format!(
+                        "cannot read {}: {error}",
+                        agent_queue::error::display_path(&events_path)
+                    )
+                })?
+                .ok_or_else(|| {
+                    format!(
+                        "{} does not exist",
+                        agent_queue::error::display_path(&events_path)
+                    )
+                })?;
             let populated = String::from_utf8_lossy(&events).lines().find_map(|line| {
                 line.strip_prefix("populated ")
                     .map(str::trim)
@@ -401,17 +427,26 @@ fn harness_tree_alive(
                 Some("1") => {
                     return Ok(Some(format!(
                         "its harness cgroup {} still has processes",
-                        cgroup.display()
+                        agent_queue::error::display_path(&cgroup)
                     )))
                 }
                 Some("0") => {}
-                _ => return Err(format!("{} is malformed", events_path.display())),
+                _ => {
+                    return Err(format!(
+                        "{} is malformed",
+                        agent_queue::error::display_path(&events_path)
+                    ))
+                }
             }
         }
     }
     let needle = format!("{GENERATION_ENV}={}", tree.generation);
-    let entries =
-        fs::read_dir(proc).map_err(|error| format!("cannot list {}: {error}", proc.display()))?;
+    let entries = fs::read_dir(proc).map_err(|error| {
+        format!(
+            "cannot list {}: {error}",
+            agent_queue::error::display_path(proc)
+        )
+    })?;
     let mut pids: Vec<i64> = entries
         .filter_map(|entry| entry.ok())
         .filter_map(|entry| {
@@ -454,7 +489,7 @@ fn harness_tree(identity: &Value, path: &Path) -> std::result::Result<Option<Har
     let Some(schema) = identity.get("schema") else {
         return Ok(None);
     };
-    let bad = |detail: &str| format!("{} {detail}", path.display());
+    let bad = |detail: &str| format!("{} {detail}", agent_queue::error::display_path(&path));
     if schema != HARNESS_SCHEMA {
         return Err(bad("has an unsupported schema"));
     }
@@ -539,14 +574,18 @@ fn runner_boot_id(state: &Path, row: &Value, pid: i64, started_at: Option<&str>)
 /// Read `state/NAME/runner.pid`, the PID a runner writes before it records itself.
 fn runner_pid_file(state: &Path) -> std::result::Result<Option<i64>, String> {
     let path = state.join("runner.pid");
-    let raw = read_regular(&path, MAX_RUNTIME_FILE_BYTES)
-        .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+    let raw = read_regular(&path, MAX_RUNTIME_FILE_BYTES).map_err(|error| {
+        format!(
+            "cannot read {}: {error}",
+            agent_queue::error::display_path(&path)
+        )
+    })?;
     raw.map(|raw| {
         std::str::from_utf8(&raw)
             .ok()
             .and_then(|text| text.trim().parse::<i64>().ok())
             .filter(|pid| (1..=MAX_PROCESS_ID).contains(pid))
-            .ok_or_else(|| format!("{} is malformed", path.display()))
+            .ok_or_else(|| format!("{} is malformed", agent_queue::error::display_path(&path)))
     })
     .transpose()
 }
@@ -560,8 +599,12 @@ fn side_processes(state: &Path) -> std::result::Result<Vec<RecordedProcess>, Str
     match fs::read_dir(state) {
         Ok(entries) => {
             for entry in entries {
-                let entry =
-                    entry.map_err(|error| format!("cannot list {}: {error}", state.display()))?;
+                let entry = entry.map_err(|error| {
+                    format!(
+                        "cannot list {}: {error}",
+                        agent_queue::error::display_path(state)
+                    )
+                })?;
                 let name = entry.file_name();
                 let name = name.to_string_lossy();
                 if name.starts_with("MIGRATION_STAGED_") && name.ends_with(".json") {
@@ -570,7 +613,12 @@ fn side_processes(state: &Path) -> std::result::Result<Vec<RecordedProcess>, Str
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(processes),
-        Err(error) => return Err(format!("cannot list {}: {error}", state.display())),
+        Err(error) => {
+            return Err(format!(
+                "cannot list {}: {error}",
+                agent_queue::error::display_path(state)
+            ))
+        }
     }
     staged.sort();
     files.extend(
@@ -579,8 +627,12 @@ fn side_processes(state: &Path) -> std::result::Result<Vec<RecordedProcess>, Str
             .map(|path| (path, "a staged replacement runner".to_owned())),
     );
     for (path, label) in files {
-        let Some(raw) = read_regular(&path, MAX_RUNTIME_FILE_BYTES)
-            .map_err(|error| format!("cannot read {}: {error}", path.display()))?
+        let Some(raw) = read_regular(&path, MAX_RUNTIME_FILE_BYTES).map_err(|error| {
+            format!(
+                "cannot read {}: {error}",
+                agent_queue::error::display_path(&path)
+            )
+        })?
         else {
             continue;
         };

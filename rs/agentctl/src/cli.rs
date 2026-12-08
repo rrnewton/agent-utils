@@ -3936,19 +3936,48 @@ pub(crate) fn set_tokens_shown(shown: bool) {
 /// result's own agent name, so any token shape is covered), and any collected
 /// token embedded in another string such as a runtime home under an archive.
 pub(crate) fn redact_token_value_tree(value: &mut Value) {
-    fn collect(value: &Value, parent: &str, tokens: &mut Vec<String>) {
+    // Classification is by meaning, not by an enumerated key list
+    // (#2743 r6): a key whose normalized form ends in `token` holds a
+    // token, one ending in `tokens` holds a token list, a revive
+    // `chain` list holds generation tokens, and any other key naming
+    // a token holds one when its value has the loader-valid token
+    // charset. The takeover nonce is a token value like any other:
+    // nothing needs it printed.
+    fn normalized(key: &str) -> String {
+        key.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+    fn loader_valid(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 80
+            && !value.starts_with("sha256:")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+    fn is_token_key(key: &str) -> bool {
+        normalized(key).ends_with("token")
+    }
+    fn is_token_list_key(key: &str) -> bool {
+        normalized(key).ends_with("tokens")
+    }
+    fn is_stored_error_key(key: &str) -> bool {
+        matches!(
+            key,
+            "error" | "detail" | "message" | "delivery_error" | "last_error" | "reason" | "warning" | "startup_warning"
+        )
+    }
+    fn collect(value: &Value, parent: &str, tokens: &mut Vec<String>, ids: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
                 for (key, item) in map {
-                    if matches!(
-                        key.as_str(),
-                        "token" | "previous_token" | "designated_token" | "new_token" | "old_token"
-                    ) && parent != "takeover"
-                    {
-                        if let Some(token) = item.as_str() {
+                    if is_token_key(key) {
+                        if let Some(token) = item.as_str().filter(|t| !t.is_empty()) {
                             tokens.push(token.to_owned());
                         }
-                    } else if key == "former_tokens" {
+                    } else if is_token_list_key(key) {
                         if let Some(items) = item.as_array() {
                             for item in items {
                                 if let Some(token) = item.as_str() {
@@ -3956,13 +3985,33 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                                 }
                             }
                         }
+                    } else if key == "chain" {
+                        if let Some(items) = item.as_array() {
+                            for item in items {
+                                if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                                    tokens.push(token.to_owned());
+                                }
+                            }
+                        }
+                    } else if normalized(key).contains("token") {
+                        if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                            tokens.push(token.to_owned());
+                        }
                     }
-                    collect(item, key, tokens);
+                    if matches!(
+                        key.as_str(),
+                        "message_id" | "session" | "session_id" | "request_id" | "goal_message_id"
+                    ) {
+                        if let Some(id) = item.as_str().filter(|v| v.len() >= 8) {
+                            ids.push(id.to_owned());
+                        }
+                    }
+                    collect(item, key, tokens, ids);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    collect(item, parent, tokens);
+                    collect(item, parent, tokens, ids);
                 }
             }
             _ => {}
@@ -3975,7 +4024,12 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 out = out.replace(token.as_str(), &crate::subagents::token_marker(token));
             }
         }
-        // An archive path component NAME-<token>, at the end or mid-path.
+        // An archive component NAME-<token> in archive context (a path
+        // through archive/, a registry-relative archive/ row, or an
+        // "archived as" evidence entry): the segment after the agent's
+        // own name is a token by construction and masks regardless of
+        // shape, except NAME-stale-<record sha256>, which holds a
+        // digest and stays readable.
         if let Some(name) = name {
             if !name.is_empty() {
                 let prefix = format!("{name}-");
@@ -3983,28 +4037,33 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 let mut rest = out.as_str();
                 while let Some(at) = rest.find(&prefix) {
                     let after = &rest[at + prefix.len()..];
-                    let token_len = after.find('/').unwrap_or(after.len());
+                    let token_len = after
+                        .find(|c: char| {
+                            c.is_whitespace() || matches!(c, '/' | ')' | ']' | '"' | '\'')
+                        })
+                        .unwrap_or(after.len());
                     let candidate = &after[..token_len];
-                    let archive_context = rest[..at].ends_with("/archive/");
-                    // Only a token-shaped segment is masked: a name such
-                    // as NAME-stale-<record sha256> holds no token.
-                    let shaped = tokens.iter().any(|token| token == candidate)
-                        || (candidate.split('-').collect::<Vec<_>>().len() == 2
-                            && candidate.split('-').all(|part| {
-                                !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
-                            })
-                            && candidate
-                                .split('-')
-                                .next()
-                                .is_some_and(|part| part.len() >= 10))
-                        || (candidate.len() >= 32
-                            && !candidate.contains('-')
-                            && candidate
+                    let archive_context = &rest[..at] == "archive/"
+                        || rest[..at].ends_with("/archive/")
+                        || rest[..at].ends_with("archived as ");
+                    let stale_digest = candidate.strip_prefix("stale-").is_some_and(|digest| {
+                        digest.len() == 64
+                            && digest
                                 .bytes()
-                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
-                    if archive_context && shaped && !candidate.starts_with("sha256:") {
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    });
+                    let (token, suffix) = match candidate.strip_suffix("-adopt-failed") {
+                        Some(token) => (token, "-adopt-failed"),
+                        None => (candidate, ""),
+                    };
+                    if archive_context
+                        && !stale_digest
+                        && !token.is_empty()
+                        && !token.starts_with("sha256:")
+                    {
                         rebuilt.push_str(&rest[..at + prefix.len()]);
-                        rebuilt.push_str(&crate::subagents::token_marker(candidate));
+                        rebuilt.push_str(&crate::subagents::token_marker(token));
+                        rebuilt.push_str(suffix);
                         rest = &after[token_len..];
                     } else {
                         rebuilt.push_str(&rest[..at + prefix.len()]);
@@ -4015,43 +4074,72 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 out = rebuilt;
             }
         }
+        // Token-bearing path contexts anywhere in the string (stored
+        // error text naming .revives/<token>/new, journal paths, and
+        // the like) mask fail-closed through the shared scan.
+        if [
+            ".revives/",
+            ".renames/",
+            ".abandoned/",
+            "archive/",
+            "archived as ",
+        ]
+        .iter()
+        .any(|needle| out.contains(needle))
+        {
+            out = crate::subagents::display_token_shapes(&out);
+        }
         out
     }
-    fn walk(value: &mut Value, parent: &str, name: Option<String>, tokens: &[String]) {
+    fn walk(
+        value: &mut Value,
+        parent: &str,
+        name: Option<String>,
+        tokens: &[String],
+        ids: &[String],
+    ) {
         match value {
             Value::Object(map) => {
                 let own = map
                     .get("name")
                     .and_then(Value::as_str)
                     .map(str::to_owned)
+                    .or_else(|| map.get("agent").and_then(Value::as_str).map(str::to_owned))
                     .or(name);
                 for (key, item) in map.iter_mut() {
-                    if matches!(
-                        key.as_str(),
-                        "token" | "previous_token" | "designated_token" | "new_token" | "old_token"
-                    ) && parent != "takeover"
-                    {
-                        if let Some(token) = item.as_str() {
+                    if is_token_key(key) {
+                        if let Some(token) = item.as_str().filter(|t| !t.is_empty()) {
                             *item = Value::String(crate::subagents::token_marker(token));
                             continue;
                         }
                     }
-                    if key == "former_tokens" {
+                    if is_token_list_key(key) || key == "chain" {
                         if let Some(items) = item.as_array_mut() {
-                            for entry in items {
-                                if let Some(token) = entry.as_str() {
+                            for entry in items.iter_mut() {
+                                if let Some(token) = entry
+                                    .as_str()
+                                    .filter(|t| is_token_list_key(key) || loader_valid(t))
+                                {
                                     *entry = Value::String(crate::subagents::token_marker(token));
+                                } else {
+                                    walk(entry, key, own.clone(), tokens, ids);
                                 }
                             }
                             continue;
                         }
                     }
-                    walk(item, key, own.clone(), tokens);
+                    if normalized(key).contains("token") {
+                        if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                            *item = Value::String(crate::subagents::token_marker(token));
+                            continue;
+                        }
+                    }
+                    walk(item, key, own.clone(), tokens, ids);
                 }
             }
             Value::Array(items) => {
                 for item in items {
-                    walk(item, parent, name.clone(), tokens);
+                    walk(item, parent, name.clone(), tokens, ids);
                 }
             }
             // Identifier fields are keyed by name, never by value shape:
@@ -4063,17 +4151,38 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                     "message_id" | "session" | "session_id" | "request_id" | "goal_message_id"
                 ) =>
             {
-                *text = scrub_string(text, tokens, name.as_deref());
+                let scrubbed = scrub_string(text, tokens, name.as_deref());
+                // Stored error text can embed a token value in prose;
+                // the shared scan masks token-shaped runs there.
+                // Identifier values from the same document stay exact:
+                // a message id is not a token, whatever its shape.
+                *text = if is_stored_error_key(parent) {
+                    let mut protected = scrubbed;
+                    for (index, id) in ids.iter().enumerate() {
+                        protected =
+                            protected.replace(id.as_str(), &format!("\u{e000}{index}\u{e001}"));
+                    }
+                    let mut scanned = crate::subagents::display_token_shapes(&protected);
+                    for (index, id) in ids.iter().enumerate() {
+                        scanned = scanned.replace(&format!("\u{e000}{index}\u{e001}"), id.as_str());
+                    }
+                    scanned
+                } else {
+                    scrubbed
+                };
             }
             Value::String(_) => {}
             _ => {}
         }
     }
     let mut tokens = Vec::new();
-    collect(value, "", &mut tokens);
+    let mut ids = Vec::new();
+    collect(value, "", &mut tokens, &mut ids);
     tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
     tokens.dedup();
-    walk(value, "", None, &tokens);
+    ids.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+    ids.dedup();
+    walk(value, "", None, &tokens, &ids);
 }
 
 fn write_json(value: &impl Serialize) -> io::Result<()> {
@@ -9242,10 +9351,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains(&crate::subagents::token_marker("1700000000000000000-4242")));
-        // The takeover nonce is not a record token: its holder compares it raw.
+        // The takeover nonce masks like any token value (#2743 r6):
+        // its holder compares from the record, never from printed output.
         assert_eq!(
             parsed["headless"]["takeover"]["token"],
-            json!("takeover-nonce-1")
+            json!(crate::subagents::token_marker("takeover-nonce-1"))
         );
         assert_eq!(
             parsed["abandoned_candidate"]["new_token"],
@@ -9312,6 +9422,100 @@ mod tests {
     }
 
     #[test]
+    fn printed_json_masks_relative_archive_rows_and_stranded_tokens() {
+        // #2743 r6: redact file rows are registry-relative, so a leading
+        // archive/ component masks like /archive/ does; stranded
+        // recorded/current tokens and revive chains mask too, while a
+        // shepherd chain object (no token list) stays exact.
+        let token = "0123456789abcdef0123456789abcdef";
+        let other = "abcdef0123456789abcdef0123456789";
+        let mut parsed = json!({
+            "name": "worker",
+            "files": [
+                {"file": format!("archive/worker-{token}/queue/processed/a.json"), "matches": 1},
+                {"file": format!("archive/worker-{}/queue/processed/b.json", "a".repeat(40)), "matches": 1},
+            ],
+            "recorded_token": token,
+            "current_token": other,
+            "chain": [token, other, "Not A Token!"],
+            "shepherd": {"chain": {"status": "pass"}},
+        });
+        redact_token_value_tree(&mut parsed);
+        let shown = parsed.to_string();
+        assert!(!shown.contains(token), "{shown}");
+        assert!(!shown.contains(other), "{shown}");
+        assert_eq!(
+            parsed["files"][0]["file"],
+            json!(format!(
+                "archive/worker-{}/queue/processed/a.json",
+                crate::subagents::token_marker(token)
+            ))
+        );
+        // Archive segments mask fail-closed: a 40-hex segment is a
+        // loader-valid token there, whatever its shape.
+        assert_eq!(
+            parsed["files"][1]["file"],
+            json!(format!(
+                "archive/worker-{}/queue/processed/b.json",
+                crate::subagents::token_marker(&"a".repeat(40))
+            ))
+        );
+        assert_eq!(
+            parsed["recorded_token"],
+            json!(crate::subagents::token_marker(token))
+        );
+        assert_eq!(
+            parsed["current_token"],
+            json!(crate::subagents::token_marker(other))
+        );
+        assert_eq!(parsed["chain"][2], json!("Not A Token!"));
+        assert_eq!(parsed["shepherd"]["chain"]["status"], json!("pass"));
+    }
+
+    #[test]
+    fn printed_json_classifies_tokens_by_meaning_not_enumeration() {
+        // #2743 r6 B1: synonyms and long forms of token keys mask;
+        // stored error text masks token-shaped runs; identifier keys
+        // and non-token token-named values stay exact.
+        let token = "0123456789abcdef0123456789abcdef";
+        let mut parsed = json!({
+            "record_token": token,
+            "generation_token": token,
+            "token_value": token,
+            "recordToken": token,
+            "tokens": [token],
+            "headless": {"takeover": {"token": token}},
+            "error": format!("generation {token} was replaced; see .revives/abc123xy/new/agent.json"),
+            "message_id": token,
+            "token_env": "AGENT_TOKEN",
+            "token_count": 3,
+        });
+        redact_token_value_tree(&mut parsed);
+        let shown = parsed.to_string();
+        let marker = crate::subagents::token_marker(token);
+        assert_eq!(parsed["record_token"], json!(marker));
+        assert_eq!(parsed["generation_token"], json!(marker));
+        assert_eq!(parsed["token_value"], json!(marker));
+        assert_eq!(parsed["recordToken"], json!(marker));
+        assert_eq!(parsed["tokens"][0], json!(marker));
+        assert_eq!(parsed["headless"]["takeover"]["token"], json!(marker));
+        assert!(
+            parsed["error"].as_str().unwrap().contains(&marker),
+            "{shown}"
+        );
+        assert!(
+            parsed["error"]
+                .as_str()
+                .unwrap()
+                .contains(&crate::subagents::token_marker("abc123xy")),
+            "{shown}"
+        );
+        assert_eq!(parsed["message_id"], json!(token));
+        assert_eq!(parsed["token_env"], json!("AGENT_TOKEN"));
+        assert_eq!(parsed["token_count"], json!(3));
+    }
+
+    #[test]
     fn printed_json_keeps_a_stale_archive_name_readable() {
         // #2743: archive/NAME-stale-<record sha256> holds no token; the
         // shaped split leaves it readable instead of hashing the digest.
@@ -9326,7 +9530,15 @@ mod tests {
             parsed["archive"],
             json!(format!("/r/archive/worker-stale-{digest}"))
         );
-        assert_eq!(parsed["cwd"], json!("/r/archive/worker-stale-place"));
+        // A stale- segment that is not stale-<record sha256> masks
+        // fail-closed: it could be a loader-valid token.
+        assert_eq!(
+            parsed["cwd"],
+            json!(format!(
+                "/r/archive/worker-{}",
+                crate::subagents::token_marker("stale-place")
+            ))
+        );
     }
 
     #[test]

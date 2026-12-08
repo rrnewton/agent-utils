@@ -128,6 +128,33 @@ pub(crate) fn chat_capture_source(info: &AgentPaneInfo) -> &'static str {
     }
 }
 
+/// An archive destination name (`NAME-<token>`) as it may be shown:
+/// the part after the agent's own name is a token by construction
+/// and masks regardless of shape (a `stale-<record sha256>` remains
+/// readable, holding a digest, not a token).
+fn display_archive_destination(source_name: &str, destination_name: &str) -> String {
+    let Some(rest) = destination_name.strip_prefix(&format!("{source_name}-")) else {
+        return display_token_shapes(destination_name);
+    };
+    if let Some(digest) = rest.strip_prefix("stale-") {
+        if digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return destination_name.to_owned();
+        }
+    }
+    let (token, suffix) = match rest.strip_suffix("-adopt-failed") {
+        Some(token) => (token, "-adopt-failed"),
+        None => (rest, ""),
+    };
+    if token.is_empty() || token.starts_with("sha256:") {
+        return destination_name.to_owned();
+    }
+    format!("{source_name}-{}{suffix}", token_marker(token))
+}
+
 fn rename_directory_noreplace_at(
     source_parent: &File,
     source_name: &str,
@@ -154,7 +181,7 @@ fn rename_directory_noreplace_at(
     match error.raw_os_error() {
         Some(libc::EEXIST) => Err(fail(format!(
             "refusing to replace existing agent archive {}",
-            display_token_shapes(destination_name)
+            display_archive_destination(source_name, destination_name)
         ))),
         Some(libc::ENOSYS) | Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) => Err(fail(
             "cannot archive agent: filesystem lacks atomic no-replace rename support",
@@ -162,7 +189,7 @@ fn rename_directory_noreplace_at(
         _ => Err(fail(format!(
             "cannot archive agent {} as {}: {error}",
             display_token_shapes(source_name),
-            display_token_shapes(destination_name)
+            display_archive_destination(source_name, destination_name)
         ))),
     }
 }
@@ -842,7 +869,12 @@ struct AliasRecord {
 
 impl AliasRecord {
     fn parse(value: &Value, path: &Path) -> Result<Self> {
-        let invalid = || fail(format!("invalid alias record: {}", path.display()));
+        let invalid = || {
+            fail(format!(
+                "invalid alias record: {}",
+                agent_queue::error::display_path(path)
+            ))
+        };
         let object = value.as_object().ok_or_else(invalid)?;
         let text = |key: &str| object.get(key).and_then(Value::as_str);
         let number = |key: &str| {
@@ -2631,6 +2663,9 @@ impl AgentRecord {
     }
 
     fn validate_loaded(&self, path: &Path, agent_name: &str) -> Result<()> {
+        // Errors name the record path as it may be shown: revive reads
+        // records from token-bearing paths (.revives/<token>/new, archive).
+        let shown = agent_queue::error::display_path(path);
         if self.name != agent_name
             || self.schema != 1
             || self.token.is_empty()
@@ -2702,31 +2737,28 @@ impl AgentRecord {
                         .is_some_and(|session| !cloud::valid_session_id(session))
             })
         {
-            return Err(fail(format!("invalid agent record: {}", path.display())));
+            return Err(fail(format!("invalid agent record: {shown}")));
         }
         if self.terminal_id.as_deref().is_some_and(|terminal| {
             terminal.is_empty() || terminal.len() > 128 || !terminal.is_ascii()
         }) {
-            return Err(fail(format!("invalid terminal id in {}", path.display())));
+            return Err(fail(format!("invalid terminal id in {shown}")));
         }
         if self
             .harness_identity
             .as_ref()
             .is_some_and(|identity| !identity.valid())
         {
-            return Err(fail(format!(
-                "invalid harness identity in {}",
-                path.display()
-            )));
+            return Err(fail(format!("invalid harness identity in {shown}")));
         }
         if self.former_names.len() > MAX_FORMER_NAMES
             || self.former_names.iter().any(|former| !name_pattern(former))
             || self.former_names.iter().collect::<BTreeSet<_>>().len() != self.former_names.len()
         {
-            return Err(fail(format!("invalid former names in {}", path.display())));
+            return Err(fail(format!("invalid former names in {shown}")));
         }
         if !valid_name_history(&self.name_history) {
-            return Err(fail(format!("invalid name history in {}", path.display())));
+            return Err(fail(format!("invalid name history in {shown}")));
         }
         if self
             .native_session
@@ -2734,8 +2766,7 @@ impl AgentRecord {
             .is_some_and(|native| !native.valid_for(self))
         {
             return Err(fail(format!(
-                "invalid or conflicting native session recovery metadata in {}",
-                path.display()
+                "invalid or conflicting native session recovery metadata in {shown}"
             )));
         }
         if self
@@ -2771,13 +2802,10 @@ impl AgentRecord {
             || self.environment_names.iter().collect::<BTreeSet<_>>().len()
                 != self.environment_names.len()
         {
-            return Err(fail(format!(
-                "invalid launch recovery metadata in {}",
-                path.display()
-            )));
+            return Err(fail(format!("invalid launch recovery metadata in {shown}")));
         }
         if let Some(spec) = self.launch_spec.as_ref() {
-            launch_spec::validate(spec, &self.harness, &path.display().to_string())?;
+            launch_spec::validate(spec, &self.harness, &agent_queue::error::display_path(path))?;
         }
         Ok(())
     }
@@ -7726,7 +7754,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Err(error) => {
                 return Err(fail(format!(
                     "cannot inspect alias {}: {error}",
-                    path.display()
+                    agent_queue::error::display_path(&path)
                 )))
             }
         }
@@ -7743,7 +7771,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Err(error) => {
                 return Err(fail(format!(
                     "cannot remove alias {}: {error}",
-                    path.display()
+                    agent_queue::error::display_path(&path)
                 )))
             }
         }
@@ -7862,7 +7890,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Err(error) => {
                 return Err(fail(format!(
                     "cannot list aliases {}: {error}",
-                    directory.display()
+                    agent_queue::error::display_path(&directory)
                 )))
             }
         };
@@ -7918,7 +7946,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Err(error) => {
                 return Err(fail(format!(
                     "cannot list aliases {}: {error}",
-                    directory.display()
+                    agent_queue::error::display_path(&directory)
                 )))
             }
         };
@@ -8104,7 +8132,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let profile = profiles.get(profile_name).ok_or_else(|| {
             fail(format!(
                 "launch profile {profile_name:?} is not defined in {}",
-                path.display()
+                agent_queue::error::display_path(&path)
             ))
         })?;
         if profile.harness != harness {
@@ -8711,7 +8739,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let before = file.metadata().map_err(|error| {
             fail(format!(
                 "cannot inspect agent record {}: {error}",
-                path.display()
+                agent_queue::error::display_path(&path)
             ))
         })?;
         let uid = unsafe { libc::getuid() };
@@ -8723,7 +8751,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         {
             return Err(fail(format!(
                 "unsafe agent record for recovery: {}",
-                path.display()
+                agent_queue::error::display_path(&path)
             )));
         }
         let mut content = Vec::with_capacity(before.len() as usize);
@@ -8733,13 +8761,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             .map_err(|error| {
                 fail(format!(
                     "cannot read agent record {}: {error}",
-                    path.display()
+                    agent_queue::error::display_path(&path)
                 ))
             })?;
         let after = file.metadata().map_err(|error| {
             fail(format!(
                 "cannot reinspect agent record {}: {error}",
-                path.display()
+                agent_queue::error::display_path(&path)
             ))
         })?;
         if content.len() > MAX_AGENT_RECORD_BYTES
@@ -8757,7 +8785,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         {
             return Err(fail(format!(
                 "agent record changed while reading: {}",
-                path.display()
+                agent_queue::error::display_path(&path)
             )));
         }
         if require_active_name {
@@ -8840,7 +8868,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let record = match nested::decode(&document, &path) {
             Some(record) => record?,
             None => serde_json::from_value(document).map_err(|error| {
-                fail(format!("invalid agent record {}: {error}", path.display()))
+                fail(format!(
+                    "invalid agent record {}: {error}",
+                    agent_queue::error::display_path(&path)
+                ))
             })?,
         };
         record.validate_loaded(&path, agent_name)?;
@@ -8868,7 +8899,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
             Err(error) => Err(fail(format!(
                 "cannot inspect agent record {}: {error}",
-                directory.join("agent.json").display()
+                agent_queue::error::display_path(&directory.join("agent.json"))
             ))),
         }
     }
@@ -8903,19 +8934,26 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let document: Value = serde_json::from_slice(&content).map_err(|error| {
             fail(format!(
                 "cannot inspect legacy agent record {}: {error}",
-                path.display()
+                agent_queue::error::display_path(&path)
             ))
         })?;
-        let object = document
-            .as_object()
-            .ok_or_else(|| fail(format!("invalid legacy agent record: {}", path.display())))?;
+        let object = document.as_object().ok_or_else(|| {
+            fail(format!(
+                "invalid legacy agent record: {}",
+                agent_queue::error::display_path(&path)
+            ))
+        })?;
         if object.contains_key("foreign_shell_identity") {
             return Err(fail(
                 "--recover-legacy-adoption requires foreign_shell_identity to be absent, not null or populated",
             ));
         }
-        let record: AgentRecord = serde_json::from_value(document)
-            .map_err(|error| fail(format!("invalid agent record {}: {error}", path.display())))?;
+        let record: AgentRecord = serde_json::from_value(document).map_err(|error| {
+            fail(format!(
+                "invalid agent record {}: {error}",
+                agent_queue::error::display_path(&path)
+            ))
+        })?;
         record.validate_loaded(&path, &pinned.name)?;
         let digest = format!("{:x}", Sha256::digest(&content));
         if !token_matches(expected_token, &record.token) || digest != expected_digest {
@@ -8943,7 +8981,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let record = match nested::decode_bytes(&content, &path) {
             Some(record) => record?,
             None => serde_json::from_slice(&content).map_err(|error| {
-                fail(format!("invalid agent record {}: {error}", path.display()))
+                fail(format!(
+                    "invalid agent record {}: {error}",
+                    agent_queue::error::display_path(&path)
+                ))
             })?,
         };
         record.validate_loaded(&path, &pinned.name)?;
@@ -8971,7 +9012,10 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         let record = match nested::decode_bytes(&content, &path) {
             Some(record) => record?,
             None => serde_json::from_slice(&content).map_err(|error| {
-                fail(format!("invalid agent record {}: {error}", path.display()))
+                fail(format!(
+                    "invalid agent record {}: {error}",
+                    agent_queue::error::display_path(&path)
+                ))
             })?,
         };
         record.validate_loaded(&path, &pinned.name)?;
@@ -9369,7 +9413,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             if !file_name.ends_with(".json") {
                 return Err(fail(format!(
                     "unexpected entry in rename journal directory: {}",
-                    path.display()
+                    agent_queue::error::display_path(&path)
                 )));
             }
             let value = agent::read_private_json(&path)?;
@@ -9430,7 +9474,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         if fs::symlink_metadata(&path).is_ok() {
             return Err(fail(format!(
                 "a rename journal already exists: {}",
-                path.display()
+                agent_queue::error::display_path(&path)
             )));
         }
         agent::atomic_json(&path, &journal.document())
@@ -10602,11 +10646,15 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         {
             return Err(fail(format!(
                 "agent record {} does not match the rename journal; refusing to guess",
-                path.display()
+                agent_queue::error::display_path(&path)
             )));
         }
-        let record: AgentRecord = serde_json::from_value(raw.clone())
-            .map_err(|error| fail(format!("invalid agent record {}: {error}", path.display())))?;
+        let record: AgentRecord = serde_json::from_value(raw.clone()).map_err(|error| {
+            fail(format!(
+                "invalid agent record {}: {error}",
+                agent_queue::error::display_path(&path)
+            ))
+        })?;
         record.validate_loaded(&path, raw_name)?;
         let _queue_locks = self.queue_locks(current)?;
         let _pane_lock = self.pane_lock(&journal.pane_id)?;
@@ -11669,10 +11717,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                  agentctl adopt NAME --pane ID --harness unknown",
             ));
         }
-        let cwd = fs::canonicalize(cwd)
-            .map_err(|_| fail(format!("cwd is not a directory: {}", cwd.display())))?;
+        let cwd = fs::canonicalize(cwd).map_err(|_| {
+            fail(format!(
+                "cwd is not a directory: {}",
+                agent_queue::error::display_path(cwd)
+            ))
+        })?;
         if !cwd.is_dir() {
-            return Err(fail(format!("cwd is not a directory: {}", cwd.display())));
+            return Err(fail(format!(
+                "cwd is not a directory: {}",
+                agent_queue::error::display_path(&cwd)
+            )));
         }
         if options.startup_timeout.is_zero() || options.startup_timeout > Duration::from_secs(300) {
             return Err(fail("startup timeout must be between 0 and 300 seconds"));
@@ -12132,7 +12187,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     .to_owned()
             });
             self.save(&record)?;
-            return Err(fail(format!("launch of {agent_name:?} failed: {error}; record and any created tab retained at {}", directory.display())));
+            return Err(fail(format!("launch of {agent_name:?} failed: {error}; record and any created tab retained at {}", agent_queue::error::display_path(&directory))));
         }
         drop(identity_lock);
         // A coordinator usually creates the slot with no owner bound, so wrkslots could judge
@@ -12168,7 +12223,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     return Err(fail(format!(
                         "launch of {agent_name:?} failed: {}; record and any created tab retained at {}",
                         record.error.as_deref().unwrap_or_default(),
-                        directory.display()
+                        agent_queue::error::display_path(&directory)
                     )));
                 }
             }
@@ -12386,10 +12441,17 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         // A harness driven by the generic rules has no kind Herdr reports; its pinned foreground
         // process is its identity instead.
         let expected_agent = (!generic).then(|| options.harness.clone());
-        let cwd = fs::canonicalize(&options.cwd)
-            .map_err(|_| fail(format!("cwd is not a directory: {}", options.cwd.display())))?;
+        let cwd = fs::canonicalize(&options.cwd).map_err(|_| {
+            fail(format!(
+                "cwd is not a directory: {}",
+                agent_queue::error::display_path(&options.cwd)
+            ))
+        })?;
         if !cwd.is_dir() {
-            return Err(fail(format!("cwd is not a directory: {}", cwd.display())));
+            return Err(fail(format!(
+                "cwd is not a directory: {}",
+                agent_queue::error::display_path(&cwd)
+            )));
         }
         if options
             .session
@@ -12807,7 +12869,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 ))),
                 Err(cleanup) => Err(fail(format!(
                     "adoption failed final verification ({error}); could not finish failed-record archival from {}: {cleanup}",
-                    directory.display()
+                    agent_queue::error::display_path(&directory)
                 ))),
             },
         }
@@ -16010,7 +16072,12 @@ its drain would also type, so it was not queued",
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(Some(Vec::new()))
             }
-            Err(error) => return Err(fail(format!("read {}: {error}", archive.display()))),
+            Err(error) => {
+                return Err(fail(format!(
+                    "read {}: {error}",
+                    agent_queue::error::display_path(&archive)
+                )))
+            }
         };
         let prefix = format!("{agent_name}-");
         let mut queues = Vec::new();
@@ -17999,7 +18066,7 @@ its drain would also type, so it was not queued",
         {
             return Err(fail(format!(
                 "unsafe existing output snapshot: {}",
-                path.display()
+                agent_queue::error::display_path(&path)
             )));
         }
         let mut content = Vec::with_capacity(before.len() as usize);
@@ -18025,7 +18092,7 @@ its drain would also type, so it was not queued",
         {
             return Err(fail(format!(
                 "existing output snapshot changed while reading: {}",
-                path.display()
+                agent_queue::error::display_path(&path)
             )));
         }
         Ok(Some(content))
