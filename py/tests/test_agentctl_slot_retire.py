@@ -16,6 +16,8 @@ import pytest
 
 from agentctl.errors import AgentDeliveryError
 
+from agentctl.subagents import ManagedAgents
+
 from .test_herdr_subagents import setup
 
 pytestmark = pytest.mark.ordinary_environment
@@ -58,7 +60,7 @@ def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -
     return script
 
 
-def _slotted_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _slotted_worker(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ManagedAgents:
     manager, _fake = setup(tmp_path, monkeypatch)
     manager.start("worker", cwd=str(tmp_path), brief="worker task")
     record = manager._load("worker")

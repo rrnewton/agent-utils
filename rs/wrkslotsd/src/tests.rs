@@ -5132,6 +5132,7 @@ fn cli_surface_contains_no_executor_or_mutation_subcommand() {
             "worktrees-image-trim",
             "worktrees-image-unmount",
             "shell-command",
+            "slot-blockers",
             "unpushed-text",
             "status",
             "status-text",
