@@ -91,6 +91,9 @@ class PagingApi(PinApi):
             filler["timestamp"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
             self.messages.append(filler)
 
+    def client_config(self, scope: str) -> Json:
+        return {**super().client_config(scope), "discuss_available": True}
+
     def timeline(self, query: dict[str, list[str]]) -> Json:
         answer = super().timeline(query)
         answer["thread_pins_revision"] = self.thread_pins_revision
