@@ -1207,10 +1207,15 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (mount.hasAttribute("data-anchored") !== (anchor !== null)) mount.toggleAttribute("data-anchored", anchor !== null);
     fitInlineRoom();
     // A box handed back to the stream when it fit under its row stands at the foot
-    // again where a redraw or a resize has since carried it below the foot (the
-    // keyboard rising under a docked Discuss sheet, say): the dock is re-checked
-    // wherever the box is stood again, not only where it opens (`#2119`).
-    if (!footDock && replyState.target) dockAtFootIfBelow(list, String(replyState.target.id));
+    // again where a resize has since carried it below the foot (the keyboard
+    // rising under a docked Discuss sheet, say): the dock is re-checked where
+    // the box is stood again after the scroller's height changed, not only where
+    // it opens. Content growing under the box (a message arriving) leaves the
+    // box in the stream for the reader's scroll, as it always has (`#2119`).
+    if (!footDock && replyState.target && handBackClientHeight !== null
+      && (listPane(list) as { scroller(): HTMLElement }).scroller().clientHeight !== handBackClientHeight) {
+      dockAtFootIfBelow(list, String(replyState.target.id));
+    }
     // `#467 inline-send-in-place`. A reply's row drawn where the box now is goes to the foot, and back.
     placeRowsInPlaceAgain();
   }
@@ -1407,6 +1412,9 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    */
   let footDock: { mount: HTMLElement; scroller: HTMLElement; release: () => void; place: (fromScroll?: boolean) => void; watcher?: ResizeObserver | null; onScroll?: () => void; onResize?: () => void } | null = null;
 
+  /** The scroller's height where the box was last handed back (`#2119`): a resize since then re-checks the dock. */
+  let handBackClientHeight: number | null = null;
+
   /**
    * Scroll room kept under a list after a reply put down at its foot (`#2119`): closing
    * the box takes its room out of the stream, and at the foot the scroll clamp would
@@ -1599,6 +1607,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   function releaseFootDock(): void {
     if (!footDock) return;
     const { mount, scroller } = footDock;
+    handBackClientHeight = scroller.clientHeight;
     const watcher = footDock.watcher;
     const onScroll = footDock.onScroll;
     const onResize = footDock.onResize;
