@@ -21791,6 +21791,197 @@ _PROOF_MIRROR_ATTEMPTS: contextvars.ContextVar[dict[str, Path | None] | None] = 
     contextvars.ContextVar("wrkslots_proof_mirror_attempts", default=None)
 )
 
+# Common dirs that sit inside another slot's checkout (#2948): remove and
+# finish must never write objects or tracking refs into them. Registered
+# per command from the record being removed or finished.
+_FOREIGN_COMMONS: contextvars.ContextVar[frozenset[Path]] = contextvars.ContextVar(
+    "wrkslots_foreign_commons", default=frozenset()
+)
+# Per-foreign-common temp object stores for this command (#2948).
+_TEMP_OBJECT_STORES: contextvars.ContextVar[dict[Path, Path] | None] = (
+    contextvars.ContextVar("wrkslots_temp_object_stores", default=None)
+)
+# Foreign checkouts by realpath -> temp store (#2948): _GitVcs._run adds
+# the store as a read alternate so post-salvage reads see temp objects.
+_FOREIGN_CHECKOUTS: contextvars.ContextVar[dict[Path, Path]] = contextvars.ContextVar(
+    "wrkslots_foreign_checkouts", default={}
+)
+# Fetched tracking inventories for foreign commons (#2948), by
+# (common, remote): tracking ref -> tip, answering containment without
+# writing refs into the foreign repository.
+_FETCHED_TRACKING: contextvars.ContextVar[
+    dict[tuple[Path, str], dict[str, str]] | None
+] = contextvars.ContextVar("wrkslots_fetched_tracking", default=None)
+
+
+def _common_is_foreign(config: Config, record: ActiveRecord, common: Path) -> bool:
+    """Whether ``common`` sits inside another slot's checkout (#2948).
+
+    True when the common dir lies under this project's worktrees
+    directory outside the record's own slot directory, or when the
+    repository root's parent chain enters another Git checkout (an
+    embedded clone inside a foreign slot's tree).
+    """
+
+    resolved = Path(os.path.realpath(common))
+    worktrees = Path(os.path.realpath(config.worktrees))
+    own_slot = Path(
+        os.path.realpath(_slot_directory(config, record.slot, record.slot_type))
+    )
+    if resolved.is_relative_to(worktrees) and not resolved.is_relative_to(own_slot):
+        return True
+    repository_root = resolved.parent
+    own_checkouts = {
+        Path(os.path.realpath(_stored_path(config, item.path, "checkout path")))
+        for item in record.checkouts
+    }
+    parent = repository_root.parent
+    while parent != parent.parent:
+        if parent in own_checkouts or parent == own_slot:
+            return False
+        if (parent / ".git").exists() or (parent / ".wrkslots.yml").is_file():
+            return True
+        parent = parent.parent
+    return False
+
+
+def _register_foreign_commons(
+    config: Config, record: ActiveRecord, vcs: _GitVcs
+) -> None:
+    """Mark this record's foreign common dirs for temp-store writes (#2948)."""
+
+    foreign = set(_FOREIGN_COMMONS.get())
+    checkouts = dict(_FOREIGN_CHECKOUTS.get())
+    for item in record.checkouts:
+        if item.vcs != "git":
+            continue
+        try:
+            path = _stored_path(config, item.path, "checkout path")
+            common = vcs.common_directory(path)
+        except Refusal:
+            continue
+        if _common_is_foreign(config, record, common):
+            resolved = Path(os.path.realpath(common))
+            foreign.add(resolved)
+            _FOREIGN_COMMONS.set(frozenset(foreign))
+            store = _temp_object_store(resolved)
+            if store is not None:
+                checkouts[Path(os.path.realpath(path))] = store
+    _FOREIGN_COMMONS.set(frozenset(foreign))
+    _FOREIGN_CHECKOUTS.set(checkouts)
+
+
+def _temp_object_store(common: Path) -> Path | None:
+    """The temp object store for a foreign common, else None (#2948)."""
+
+    resolved = Path(os.path.realpath(common))
+    if resolved not in _FOREIGN_COMMONS.get():
+        return None
+    stores = _TEMP_OBJECT_STORES.get()
+    if stores is None:
+        stores = {}
+        _TEMP_OBJECT_STORES.set(stores)
+    if resolved not in stores:
+        temporary = tempfile.mkdtemp(prefix="wrkslots-temp-objects-")
+        store = Path(temporary) / "objects"
+        (store / "info").mkdir(parents=True)
+        (store / "pack").mkdir()
+        stores[resolved] = store
+    return stores[resolved]
+
+
+def _object_write_env(vcs: _GitVcs, checkout: Path) -> dict[str, str]:
+    """Object-store env for writes in ``checkout`` (#2948).
+
+    Empty for ordinary layouts; for a foreign common, writes land in
+    the per-removal temp store with the common store as a read-only
+    alternate, so the foreign repository stays byte-stable.
+    """
+
+    try:
+        common = vcs.common_directory(checkout)
+    except Refusal:
+        return {}
+    store = _temp_object_store(common)
+    if store is None:
+        return {}
+    return {
+        "GIT_OBJECT_DIRECTORY": str(store),
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES": str(common / "objects"),
+    }
+
+
+def _adopt_fetched_objects(isolated: Path, store: Path) -> None:
+    """Move fetched packs and loose objects into the temp store (#2948)."""
+
+    source = isolated / "objects"
+    for pack_file in sorted((source / "pack").glob("*")):
+        if pack_file.is_file():
+            shutil.copy2(pack_file, store / "pack" / pack_file.name)
+    for entry in sorted(source.iterdir()):
+        if len(entry.name) == 2 and entry.is_dir():
+            target_dir = store / entry.name
+            target_dir.mkdir(exist_ok=True)
+            for loose in sorted(entry.iterdir()):
+                if loose.is_file():
+                    shutil.copy2(loose, target_dir / loose.name)
+
+
+def _foreign_read_env(
+    repository: Path, env_overrides: Mapping[str, str] | None
+) -> dict[str, str] | None:
+    """Add a foreign checkout's temp store as a read alternate (#2948)."""
+
+    if env_overrides is not None and "GIT_OBJECT_DIRECTORY" in env_overrides:
+        return dict(env_overrides)
+    foreign = _FOREIGN_CHECKOUTS.get()
+    if not foreign:
+        return None if env_overrides is None else dict(env_overrides)
+    resolved = Path(os.path.realpath(repository))
+    store = next(
+        (
+            candidate
+            for checkout_path, candidate in foreign.items()
+            if resolved == checkout_path or resolved.is_relative_to(checkout_path)
+        ),
+        None,
+    )
+    if store is None:
+        # A fenced checkout path names the same common dir under a
+        # renamed slot directory; resolve the common dir directly.
+        try:
+            probe = subprocess.run(
+                ["git", "-C", str(repository), "rev-parse", "--git-common-dir"],
+                capture_output=True, text=True, check=False, timeout=30,
+            )
+        except OSError:
+            probe = None
+        if probe is not None and probe.returncode == 0:
+            common = Path(os.path.realpath(probe.stdout.strip()))
+            store = _temp_object_store(common)
+    if store is None:
+        return None if env_overrides is None else dict(env_overrides)
+    merged = dict(env_overrides or {})
+    existing = merged.get("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+    merged["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = (
+        str(store) if not existing else existing + os.pathsep + str(store)
+    )
+    return merged
+
+
+def _object_read_env(vcs: _GitVcs, checkout: Path) -> dict[str, str]:
+    """Read env including the temp store for a foreign common (#2948)."""
+
+    try:
+        common = vcs.common_directory(checkout)
+    except Refusal:
+        return {}
+    store = _temp_object_store(common)
+    if store is None:
+        return {}
+    return {"GIT_ALTERNATE_OBJECT_DIRECTORIES": str(store)}
+
+
 _PROOF_MIRROR_RECORD_SCHEMA = "wrkslots-proof-mirror/v1"
 _PROOF_MIRROR_LOCK_SECONDS = 30.0
 
@@ -24438,6 +24629,7 @@ class _GitVcs:
         command; they are passed on Git's command line.
         """
 
+        env_overrides = _foreign_read_env(repository, env_overrides)
         command, env, what = _GitVcs._invocation(
             repository, args, env_overrides, config=config
         )
@@ -24636,6 +24828,7 @@ class _GitVcs:
         ``config`` is as for _run.
         """
 
+        env_overrides = _foreign_read_env(repository, env_overrides)
         command, env, what = _GitVcs._invocation(
             repository, args, env_overrides, config=config
         )
@@ -24783,8 +24976,25 @@ class _GitVcs:
             return False
         raise Refusal(f"Git reported {commit} as something other than a commit: {observed!r}")
 
+    def _fetched_tracking_tip(self, checkout: Path, ref: str) -> str | None:
+        """The fetched tip for one tracking ref of a foreign common (#2948)."""
+
+        inventories = _FETCHED_TRACKING.get()
+        if not inventories or not ref.startswith("refs/remotes/"):
+            return None
+        remote = ref.removeprefix("refs/remotes/").split("/", 1)[0]
+        try:
+            common = Path(os.path.realpath(self.common_directory(checkout)))
+        except Refusal:
+            return None
+        tip = inventories.get((common, remote), {}).get(ref)
+        return tip if tip is not None and SHA_RE.fullmatch(tip) else None
+
     def verify_ref(self, repository: Path, ref: str, label: str) -> str:
         _validate_ref(ref, label)
+        fetched = self._fetched_tracking_tip(repository, ref)
+        if fetched is not None:
+            return fetched
         result = self._run(repository, ["rev-parse", "--verify", f"{ref}^{{commit}}"])
         sha = result.stdout.strip()
         if not SHA_RE.fullmatch(sha):
@@ -26616,7 +26826,19 @@ class _GitVcs:
         prefix = f"refs/remotes/{remote}/"
         if not landed_ref.startswith(prefix):
             raise Refusal(f"landed ref must be under {prefix}: {landed_ref}")
-        with self._isolated_remote(checkout, remote, authority) as (
+        # #2948: a foreign common (inside another slot's checkout) is
+        # never written: fetch into a temp store and keep the fetched
+        # inventory in memory for containment answers.
+        foreign_store = _temp_object_store(self.common_directory(checkout))
+        with self._isolated_remote(
+            checkout,
+            remote,
+            authority,
+            own_objects=foreign_store is not None,
+            alternates=(
+                () if foreign_store is None else (self.common_directory(checkout) / "objects",)
+            ),
+        ) as (
             isolated,
             object_env,
         ):
@@ -26672,6 +26894,14 @@ class _GitVcs:
                 tracking = prefix + ref.removeprefix(heads_prefix)
                 _validate_full_ref(tracking, "remote-tracking ref")
                 fetched[tracking] = head
+            if foreign_store is not None:
+                _adopt_fetched_objects(isolated, foreign_store)
+                inventories = _FETCHED_TRACKING.get()
+                if inventories is None:
+                    inventories = {}
+                    _FETCHED_TRACKING.set(inventories)
+                inventories[(Path(os.path.realpath(self.common_directory(checkout))), remote)] = dict(fetched)
+                return
         existing = self._direct_ref_inventory(checkout, prefix)
         updates = ["start"]
         zero = "0" * 40
@@ -27092,16 +27322,19 @@ class _GitVcs:
         authority: _RemoteAuthority,
         *,
         own_objects: bool = False,
+        alternates: Sequence[Path] = (),
     ) -> Iterator[tuple[Path, Mapping[str, str]]]:
         """Yield a temporary bare repository for talking to ``remote``.
 
         Its objects are the checkout's object store, or, with ``own_objects``,
-        a store of its own that starts empty and has no alternates.
+        a store of its own that starts empty (``alternates`` stay read-only).
         """
 
         self.assert_remote_authority(checkout, remote, authority)
         objects = self.common_directory(checkout) / "objects"
-        with self._isolated_repository(objects, own_objects=own_objects) as repository:
+        with self._isolated_repository(
+            objects, own_objects=own_objects, alternates=alternates
+        ) as repository:
             yield repository
 
     @contextlib.contextmanager
@@ -27232,6 +27465,26 @@ class _GitVcs:
 
     def remote_refs_containing(self, checkout: Path, remote: str, head: str) -> tuple[str, ...]:
         _validate_remote(remote)
+        inventories = _FETCHED_TRACKING.get()
+        if inventories:
+            common = Path(os.path.realpath(self.common_directory(checkout)))
+            fetched = inventories.get((common, remote))
+            if fetched is not None:
+                store = _temp_object_store(common)
+                alternates = () if store is None else (store,)
+                with self._isolated_repository(
+                    common / "objects", own_objects=True, alternates=alternates
+                ) as (isolated, object_env):
+                    present = self._present_commits(
+                        isolated, set(fetched.values()), object_env
+                    )
+                    containing = self._isolated_refs_containing(
+                        isolated,
+                        {ref: tip for ref, tip in fetched.items() if tip in present},
+                        head,
+                        object_env,
+                    )
+                return tuple(sorted(containing))
         result = self._run(
             checkout,
             [
@@ -28306,8 +28559,12 @@ class _GitVcs:
         return result.stdout.strip()
 
     def merge_base(self, checkout: Path, first: str, second: str) -> str | None:
+        resolved = self._fetched_tracking_tip(checkout, second) or second
         result = self._run(
-            checkout, ["merge-base", first, second], check=False
+            checkout,
+            ["merge-base", first, resolved],
+            check=False,
+            env_overrides=_object_read_env(self, checkout),
         )
         if result.returncode not in (0, 1):
             raise Refusal(
@@ -28327,7 +28584,12 @@ class _GitVcs:
         """
         self.verify_ref(checkout, upstream, "upstream ref")
         self.verify_ref(checkout, head, "head ref")
-        result = self._run(checkout, ["cherry", upstream, head])
+        resolved = self._fetched_tracking_tip(checkout, upstream) or upstream
+        result = self._run(
+            checkout,
+            ["cherry", resolved, head],
+            env_overrides=_object_read_env(self, checkout),
+        )
         equivalents: set[str] = set()
         for line in result.stdout.splitlines():
             sign, _, sha = line.partition(" ")
@@ -28409,11 +28671,15 @@ class _GitVcs:
         )
 
     def is_ancestor(self, checkout: Path, ancestor: str, descendant: str) -> bool:
-        self.verify_ref(checkout, descendant, "landed ref")
+        resolved = self._fetched_tracking_tip(checkout, descendant)
+        if resolved is None:
+            self.verify_ref(checkout, descendant, "landed ref")
+            resolved = descendant
         result = self._run(
             checkout,
-            ["merge-base", "--is-ancestor", ancestor, descendant],
+            ["merge-base", "--is-ancestor", ancestor, resolved],
             check=False,
+            env_overrides=_object_read_env(self, checkout),
         )
         if result.returncode not in (0, 1):
             raise Refusal(
@@ -28804,7 +29070,18 @@ class _GitVcs:
         if not SHA_RE.fullmatch(commit):
             raise Refusal(f"cannot search the remote for invalid commit {commit!r}")
         promisor = self._is_promisor_object_store(checkout)
-        with self._isolated_remote(checkout, remote, authority) as (
+        foreign_store = _temp_object_store(self.common_directory(checkout))
+        with self._isolated_remote(
+            checkout,
+            remote,
+            authority,
+            own_objects=foreign_store is not None,
+            alternates=(
+                ()
+                if foreign_store is None
+                else (self.common_directory(checkout) / "objects", foreign_store)
+            ),
+        ) as (
             isolated,
             object_env,
         ):
@@ -29058,7 +29335,18 @@ class _GitVcs:
                 "provide (#1876); the worktree is preserved: publish the "
                 "work first, then recover"
             )
-        with self._isolated_remote(checkout, remote, authority) as (
+        foreign_store = _temp_object_store(self.common_directory(checkout))
+        with self._isolated_remote(
+            checkout,
+            remote,
+            authority,
+            own_objects=foreign_store is not None,
+            alternates=(
+                ()
+                if foreign_store is None
+                else (self.common_directory(checkout) / "objects", foreign_store)
+            ),
+        ) as (
             isolated,
             object_env,
         ):
@@ -37002,6 +37290,9 @@ def _salvage_bundle_object_env(
             ):
                 add(alternate)
         break
+    temp_store = _temp_object_store(vcs.common_directory(path))
+    if temp_store is not None:
+        add(temp_store)
     env: dict[str, str] = {
         "GIT_OBJECT_DIRECTORY": str(primary),
         "GIT_NO_LAZY_FETCH": "1",
@@ -37028,6 +37319,9 @@ def _surviving_bundle_object_stores(
     """
 
     stores, _env = _salvage_bundle_object_env(vcs, path)
+    temp_stores = set((_TEMP_OBJECT_STORES.get() or {}).values())
+    if temp_stores:
+        stores = tuple(store for store in stores if store not in temp_stores)
     common = Path(os.path.realpath(vcs.common_directory(path)))
     git_directory = Path(
         vcs._run(
@@ -40777,7 +41071,10 @@ def _index_state_trees(
                         vcs._run(
                             path,
                             ["write-tree"],
-                            env_overrides={"GIT_INDEX_FILE": str(copy)},
+                            env_overrides={
+                                "GIT_INDEX_FILE": str(copy),
+                                **_object_write_env(vcs, path),
+                            },
                         ).stdout.strip(),
                     )
                 )
@@ -40797,9 +41094,18 @@ def _index_state_trees(
         except OSError as exc:
             raise Refusal(f"cannot copy the Git index of checkout {checkout.name}: {exc}") from exc
         staged_tree = vcs._run(
-            path, ["write-tree"], env_overrides={"GIT_INDEX_FILE": str(staged_copy)}
+            path,
+            ["write-tree"],
+            env_overrides={
+                "GIT_INDEX_FILE": str(staged_copy),
+                **_object_write_env(vcs, path),
+            },
         ).stdout.strip()
-        env = {"GIT_INDEX_FILE": str(worktree_copy), **_FAITHFUL_ADD_ENV}
+        env = {
+            "GIT_INDEX_FILE": str(worktree_copy),
+            **_object_write_env(vcs, path),
+            **_FAITHFUL_ADD_ENV,
+        }
         # A checkout whose commit has an empty tree tracks no files, and
         # `git add -u -- .` dies there with "pathspec '.' did not match";
         # there is nothing to stage from the worktree either (#864).
@@ -40986,7 +41292,7 @@ def _salvage_candidate_uncached(
                 *itertools.chain.from_iterable(("-p", item) for item in parents),
             ],
             input_text=message,
-            env_overrides=identity,
+            env_overrides={**identity, **_object_write_env(vcs, path)},
         ).stdout.strip()
         if not SHA_RE.fullmatch(commit):
             raise Refusal(
@@ -41326,7 +41632,11 @@ def _salvage_candidate_facts(
 
     with tempfile.TemporaryDirectory(prefix="wrkslots-salvage-") as temporary:
         index = str(Path(temporary) / "index")
-        env = {"GIT_INDEX_FILE": index, **(_FAITHFUL_ADD_ENV if faithful else {})}
+        env = {
+            "GIT_INDEX_FILE": index,
+            **_object_write_env(vcs, path),
+            **(_FAITHFUL_ADD_ENV if faithful else {}),
+        }
 
         def add(arguments: Sequence[str]) -> None:
             # The faithful configuration is passed only when set, so ordinary
@@ -41415,7 +41725,7 @@ def _salvage_candidate_facts(
             path,
             ["commit-tree", tree, "-p", head],
             input_text=message,
-            env_overrides=identity,
+            env_overrides={**identity, **_object_write_env(vcs, path)},
         ).stdout.strip()
         gitlinks = _gitlink_only_changes(vcs, path, head_tree, tree)
     if not SHA_RE.fullmatch(commit):
@@ -77469,6 +77779,7 @@ def _prepare_finish_accounting(
     try:
         vcs = _GitVcs()
         record = _find_record(_load_active(config), slot)
+        _register_foreign_commons(config, record, vcs)
         if record.handoff is not None:
             return None
         sink: list[dict[str, object]] = []
@@ -77544,6 +77855,7 @@ def _cmd_finish(args: argparse.Namespace) -> int:
         states, archives = _validate_global_state(config)
         state = _load_active(config)
         record = _find_record(state, args.slot)
+        _register_foreign_commons(config, record, _GitVcs())
         _assert_record_actable(record, "finish")
         _report_dead_for_record(config, states, record)
         _assert_owner_auth(record, args.agent, owner, args.expected_generation)
@@ -79303,6 +79615,7 @@ def _cmd_remove_in_scope(
     )
     if _preflight_record is not None:
         _assert_record_actable(_preflight_record, "remove")
+        _register_foreign_commons(config, _preflight_record, _GitVcs())
     if bool(getattr(args, "retire_absent_row", False)):
         if (
             private_cleanup is not None
