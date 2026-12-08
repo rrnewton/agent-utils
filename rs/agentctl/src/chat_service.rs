@@ -2087,6 +2087,11 @@ pub struct RunSettings {
     /// as [`BridgeState::with_reply_command_offered`] describes. The service listens on the state
     /// directory's wake socket either way: see [`listens_for_reply_wakes`].
     pub offer_reply_command: bool,
+    /// Force command-only replies for this run (`chat run --command-only-replies`,
+    /// chat-fallback-dedup): prompts give only the `chat reply` command and no reply
+    /// block is captured from the transcript or screen, including at startup. Overrides
+    /// the bridge configuration's `command_only_replies` key and its recorded reason.
+    pub command_only_replies: bool,
     /// Channel for the trace thread root; required with --trace-thread.
     pub trace_channel: Option<String>,
     /// Clear a draft left in the coordinator's composer once it has held a request and stayed
@@ -2216,6 +2221,23 @@ pub fn run_with_settings<A: ManagedApi + ?Sized>(
         .with_transcriptless_target(unknown)
         .with_receipt_when_started(headless || cloud)
         .with_latency_profile(Some(manager.registry().to_path_buf()), headless);
+    // Forced command-only (chat-fallback-dedup): the run flag overrides the bridge
+    // configuration's key. Either source forces the mode whatever target resolution
+    // above decided, and the reply path records which switch did it, before the first
+    // prompt, so `chat status` is right from startup.
+    let state = if settings.command_only_replies {
+        state.with_forced_command_only_replies(crate::chat_runtime::CommandOnlySource::RunFlag)
+    } else {
+        state
+    };
+    if let Some(source) = state.forced_command_only() {
+        state.record_reply_path(true, source.reason());
+        service_log(format_args!(
+            "agentctl: command-only replies forced ({}): prompts give only the chat reply \
+             command and no reply block is captured from the transcript or screen",
+            source.reason()
+        ));
+    }
     // A coordinator's reply text comes from its transcript where that holds it (#710
     // chat-transcript-extraction): a headless coordinator's event log is that transcript
     // (#1974), and a repoint retargets the reader to the new agent's source (#852
@@ -10180,6 +10202,7 @@ mod tests {
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -11849,6 +11872,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -12510,6 +12534,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state without opening helper");
@@ -12590,6 +12615,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -12668,6 +12694,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state without opening helper");
@@ -12772,6 +12799,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -12867,6 +12895,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -13306,6 +13335,7 @@ printf '{"version":1,"id":"%s","action":"ensure_reaction","ok":true,"receipt":{"
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -15136,6 +15166,7 @@ esac
             relay_channels: Vec::new(),
             labels: None,
             reply_windows: None,
+            command_only_replies: false,
         };
         let outbound = configured_outbound_join_timeout(&configuration);
         assert_eq!(outbound, Duration::from_secs(67));
@@ -15604,6 +15635,7 @@ esac
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -17542,6 +17574,7 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state")
@@ -19477,6 +19510,91 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         };
         assert_eq!(stored.ordinal, 2);
         assert_eq!(reply_count(&state, &keys[0]), 2);
+    }
+
+    /// chat-fallback-dedup: forced command-only at the service layer — the headless
+    /// capture and the startup recovery snapshot both store nothing from the log or the
+    /// screen, the prompt gives only the command with the run-flag reason recorded, and
+    /// `chat reply` still stores.
+    #[test]
+    fn forced_command_only_headless_and_startup_captures_store_nothing() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let state = headless_worker_state_with_log(&fixture)
+            .with_forced_command_only_replies(crate::chat_runtime::CommandOnlySource::RunFlag);
+        let manager = fixture.manager();
+        let key = admitted_worker_message(&state, 1, "one");
+        state
+            .put_delivery_phase(&key, chat_runtime::RequestPhase::Delivered, None)
+            .expect("deliver");
+        let events = crate::headless::events::directory(&manager.agent_directory("worker"));
+        let mut writer =
+            crate::headless::events::EventWriter::open(&events, "worker").expect("event log");
+        writer
+            .append("turn.started", None, json!({"cause": "input"}))
+            .expect("append");
+        let prompt = state.prompt(&key, "").expect("prompt");
+        assert!(!prompt.contains("<CHAT_REPLY_001>"), "{prompt}");
+        assert!(prompt.contains("chat reply"), "{prompt}");
+        let recorded = state.status().expect("status")["reply_path"].clone();
+        assert_eq!(recorded["command_only"], true, "{recorded}");
+        assert_eq!(
+            recorded["reason"], "commanded only by run flag",
+            "{recorded}"
+        );
+        writer
+            .append(
+                "assistant.text",
+                None,
+                json!({"text": "<CHAT_REPLY_001>\nlog answer\n</CHAT_REPLY_001>"}),
+            )
+            .expect("append");
+        let mut routes = RouteCache::from_entries(state.reply_route_entries().expect("routes"));
+        let mut notes = NoteLog::default();
+        let mut transport = None;
+        let mut control = PassControl {
+            transport: &mut transport,
+            stop: None,
+        };
+        capture_headless_replies(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            &mut notes,
+            &mut control,
+        )
+        .expect("headless capture");
+        let report = capture_recovery_snapshot(
+            &state,
+            &manager,
+            DrainOptions::default(),
+            &mut routes,
+            SnapshotInput {
+                text: "<CHAT_REPLY_001>\nlog answer\n</CHAT_REPLY_001>\n",
+                truncated: false,
+                revision: None,
+            },
+            &mut control,
+        )
+        .expect("startup capture");
+        assert!(report.captured.is_empty(), "{report:?}");
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            0,
+            "forced command-only captured a log or screen block"
+        );
+        // The command path still stores, once.
+        let chat_runtime::ReplyStoreOutcome::Stored(stored) = state
+            .submit_reply(&key, "001", "log answer")
+            .expect("command reply")
+        else {
+            panic!("command reply not stored");
+        };
+        assert_eq!(stored.ordinal, 1);
+        assert!(!stored.already_stored);
     }
 
     // #2205 agentctl-chat-headless-midturn-replies-lost: five well-formed blocks in one

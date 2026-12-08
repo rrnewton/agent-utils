@@ -747,6 +747,7 @@ mod tests {
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");

@@ -81,6 +81,7 @@ impl Scratch {
                 relay_channels: Vec::new(),
                 labels: None,
                 reply_windows: None,
+                command_only_replies: false,
             },
         )
         .expect("initialize state");
@@ -1067,6 +1068,7 @@ fn chat_publish_removes_the_file_once_posted_and_keeps_it_when_refused() {
             relay_channels: Vec::new(),
             labels: None,
             reply_windows: None,
+            command_only_replies: false,
         },
     )
     .expect("initialize state");

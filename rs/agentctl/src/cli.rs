@@ -2589,7 +2589,7 @@ enum ChatCommand {
     /// sends wait for the agent's lifecycle lock as priority senders, ahead of ordinary agentctl
     /// sends, so a person's message waits at most for the delivery in progress
     #[command(
-        after_help = "Example:\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat\n\nOnly one bridge may serve a channel: chat run holds a lock for each configured channel while it\nruns, and refuses to start, naming the live bridge, when another chat run on this host already\nholds one. The locks live in /run/user/UID/agentctl/chat-channels/ (or\n/tmp/agentctl-UID/chat-channels/ without a user runtime directory); AGENTCTL_CHAT_CHANNEL_LOCK_DIR\nnames another directory."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat\n  agentctl --registry ~/project/.agentctl chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies\n\nOnly one bridge may serve a channel: chat run holds a lock for each configured channel while it\nruns, and refuses to start, naming the live bridge, when another chat run on this host already\nholds one. The locks live in /run/user/UID/agentctl/chat-channels/ (or\n/tmp/agentctl-UID/chat-channels/ without a user runtime directory); AGENTCTL_CHAT_CHANNEL_LOCK_DIR\nnames another directory.\n\n--command-only-replies restarts the bridge safely while transcript capture is distrusted: prompts\ngive only the `agentctl chat reply` command and nothing is captured from the transcript or screen,\nincluding at startup; replies sent with `chat reply` still post. The bridge configuration key\n`command_only_replies: true` forces the same mode for every run."
     )]
     Run(ChatRun),
     /// Store one reply for an open request from a file, and wake a running service to send it.
@@ -3254,6 +3254,9 @@ struct ChatRun {
     /// Print an `agentctl chat reply` command in each request prompt that gives the two reply marker lines, as a way to send a reply at once (default: off). A prompt leaves the command out when no file is left at this executable's path or a word of the command cannot be printed safely. With or without this option, a service with outbound replies enabled listens for that command's wakes on the state directory's .wake.sock, unless the socket's absolute path exceeds 107 bytes. The agent must be able to run this executable and write the state directory; applies only to this run.
     #[arg(long)]
     offer_reply_command: bool,
+    /// Force command-only replies for this run (default: off; the bridge configuration's `command_only_replies` key forces the same mode for every run, and this flag overrides it): each request prompt gives only the `agentctl chat reply` command with no reply marker lines, and no reply block is captured from the coordinator's transcript or screen, including the startup recovery scan, whatever harness the target runs. Replies sent with `agentctl chat reply` still store and post, once each. `chat status` records the mode with the reason `commanded only by run flag`. Use it to restart a bridge safely while transcript capture is distrusted; applies only to this run. Example: `agentctl chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies`
+    #[arg(long)]
+    command_only_replies: bool,
     /// Post the agent's non-reply transcript text to one trace thread (#714 chat-transcript-primary): one root per day in the bridge channel, titled "<agent> main session trace, <date> ET", and trace text as replies in it (default: off). Fenced replies are unchanged. Each post carries Slack message metadata of event type agentctl_trace with payload {v, kind (root or entry), agent, team, session, day (ET date), seq, trigger}; entries are v2 and also carry sent, the pending refs of chat replies posted since the last entry (at most 8, oldest first, whole payload under 2 KB, #1907), while roots stay v1 with no sent; the prompt that started the turn is in the trigger only, never in the text (#832). Bare file names are put in inline code and relative links become "label (`path`)", so neither turns into a stray link
     #[arg(long, requires = "trace_channel")]
     trace_thread: bool,
@@ -9088,6 +9091,7 @@ fn run_chat(registry: PathBuf, herdr_bin: PathBuf, chat: Chat) -> Result<i32, Fa
                 crate::chat_service::RunSettings {
                     ignored_text_prefixes: value.ignored_text_prefixes,
                     offer_reply_command: value.offer_reply_command,
+                    command_only_replies: value.command_only_replies,
                     trace_channel: value.trace_channel,
                     stale_composer_clear_after: value.stale_composer_clear_after,
                     stall_restart_after: value.stall_restart_after.0,
@@ -11319,10 +11323,35 @@ mod tests {
             StalePromptCap(None)
         );
         assert!(run(&["--stale-prompt-cap", "10s"]).is_err());
+        // chat-fallback-dedup: only `chat run` takes --command-only-replies, off by
+        // default, and its help names the flag, its example and the config key.
+        assert!(!defaults.command_only_replies);
+        assert!(
+            run(&["--command-only-replies"])
+                .unwrap()
+                .command_only_replies
+        );
+        let help = Cli::command()
+            .find_subcommand_mut("chat")
+            .expect("chat")
+            .find_subcommand_mut("run")
+            .expect("chat run")
+            .render_long_help()
+            .to_string();
+        assert!(help.contains("--command-only-replies"), "{help}");
+        assert!(
+            help.contains(
+                "chat run --bridge-state ~/.local/state/agentctl/chat --command-only-replies"
+            ),
+            "{help}"
+        );
+        assert!(help.contains("commanded only by run flag"), "{help}");
+        assert!(help.contains("command_only_replies"), "{help}");
         for flag in [
             "--deliver-while-working",
             "--stale-composer-clear-after=30m",
             "--owner-alarm-after=5m",
+            "--command-only-replies",
         ] {
             assert!(Cli::try_parse_from([
                 "agentctl",

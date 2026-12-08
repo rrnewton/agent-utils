@@ -2087,6 +2087,18 @@ The mode of each request's latest prompt is kept in its request record as
 `reply_mode` (`blocks` or `command`), and `chat status` gives the last prompt's
 as `reply_path`: `command_only`, the `reason`, the agent and when.
 
+An operator can force the command-only mode whatever the target is, to restart
+a bridge safely while transcript capture is distrusted: `chat run
+--command-only-replies` for one run, or `"command_only_replies": true` in the
+bridge configuration (`bridge.json`) for every run (the flag overrides the
+key). While forced, prompts give only the `chat reply` command and no reply
+block is captured from the transcript or the screen, including the startup
+recovery scan; blocks printed anyway are not captured, unlike the
+auto-detected command-only modes above. Replies sent with `chat reply` still
+store and post, once each. `chat status` records the mode with the reason
+`commanded only by run flag` or `commanded only by bridge config`, naming the
+switch that forced it.
+
 ### Typing while an agent works
 
 Codex and Muse take an ordinary request while their turn runs: when a new

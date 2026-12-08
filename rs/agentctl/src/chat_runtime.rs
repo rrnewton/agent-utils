@@ -883,6 +883,14 @@ pub struct BridgeConfiguration {
     /// default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply_windows: Option<reply_windows::ReplyWindowSettings>,
+    /// Force command-only replies for this bridge (chat-fallback-dedup): request prompts
+    /// give only the `agentctl chat reply` command with no marker lines, and reply blocks
+    /// read from the coordinator's transcript or screen are not captured at all, including
+    /// at startup. Replies sent with `chat reply` still store and post. Absent or false,
+    /// the reply mode is decided per prompt as before; `chat run --command-only-replies`
+    /// forces the same mode for one run and overrides this key's recorded reason.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub command_only_replies: bool,
     /// Top-level keys this build does not know: kept when the configuration is written back,
     /// otherwise ignored.
     #[serde(flatten)]
@@ -6743,6 +6751,28 @@ pub struct PromptCommands {
     pub discoverable: bool,
 }
 
+/// Which operator switch forced command-only replies (chat-fallback-dedup). The reason
+/// each gives is recorded in `reply-path.json` exactly as [`Self::reason`] spells it, so
+/// `chat status` says why nothing is captured.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CommandOnlySource {
+    /// `chat run --command-only-replies`, for that run only.
+    RunFlag,
+    /// `command_only_replies: true` in the saved bridge configuration (`bridge.json`).
+    BridgeConfig,
+}
+
+impl CommandOnlySource {
+    /// The reply-path reason this source records.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::RunFlag => "commanded only by run flag",
+            Self::BridgeConfig => "commanded only by bridge config",
+        }
+    }
+}
+
 /// Private, restartable durable state for one coordinator bridge.
 #[derive(Clone, Debug)]
 pub struct BridgeState {
@@ -6757,6 +6787,11 @@ pub struct BridgeState {
     // Whether the coordinator's screen is never read, as for a headless agent, so request prompts
     // give only the `chat reply` command and no marker lines; also process-local.
     command_only_replies: bool,
+    // Command-only forced by an operator switch (chat-fallback-dedup), and by which one:
+    // prompts give only the `chat reply` command and transcript/screen reply capture is
+    // disabled entirely, unlike the auto-detected command-only modes, whose screen blocks
+    // are still captured. `None` when no switch forces it.
+    command_only_forced: Option<CommandOnlySource>,
     /// The target runs a harness the bridge follows no transcript of, an unknown one driven by
     /// the generic rules: its prompts give only the `chat reply` command, though blocks seen on
     /// its screen are still captured (#896 chat-receipt-needs-evidence).
@@ -6945,13 +6980,17 @@ impl BridgeState {
         write_document(&root.join("bridge.json"), &envelope)?;
         write_document(&root.join("checkpoint.json"), &Checkpoint::empty())?;
         agent::sync_directory(root)?;
+        let command_only_forced = config
+            .command_only_replies
+            .then_some(CommandOnlySource::BridgeConfig);
         Ok(Self {
             root: root.to_path_buf(),
             config,
             ignored_text_prefixes: Arc::from([]),
-            offer_reply_command: false,
+            offer_reply_command: command_only_forced.is_some(),
             prompt_commands: PromptCommands::default(),
-            command_only_replies: false,
+            command_only_replies: command_only_forced.is_some(),
+            command_only_forced,
             transcriptless_target: false,
             headless_target: false,
             receipt_when_started: false,
@@ -7066,13 +7105,18 @@ impl BridgeState {
         let mut unknown = envelope.unknown.clone();
         unknown.extend(envelope.config.unknown_keys("config."));
         warn_unknown_keys(&root.join("bridge.json"), &unknown);
+        let command_only_forced = envelope
+            .config
+            .command_only_replies
+            .then_some(CommandOnlySource::BridgeConfig);
         Ok(Self {
             root: root.to_path_buf(),
             config: envelope.config,
             ignored_text_prefixes: Arc::from([]),
-            offer_reply_command: false,
+            offer_reply_command: command_only_forced.is_some(),
             prompt_commands: PromptCommands::default(),
-            command_only_replies: false,
+            command_only_replies: command_only_forced.is_some(),
+            command_only_forced,
             transcriptless_target: false,
             headless_target: false,
             receipt_when_started: false,
@@ -7152,8 +7196,30 @@ impl BridgeState {
     #[must_use]
     pub fn with_command_only_replies(mut self, command_only: bool) -> Self {
         self.command_only_replies = command_only;
+        if !command_only {
+            self.command_only_forced = None;
+        }
         self.offer_reply_command |= command_only;
         self
+    }
+
+    /// Force command-only replies by an operator switch (chat-fallback-dedup): prompts
+    /// give only the `chat reply` command, and reply blocks read from the transcript or
+    /// the screen are not captured at all, at startup or later. Replies sent with
+    /// `chat reply` still store and post. The source is recorded as the reply-path
+    /// reason, so `chat status` says which switch forced the mode.
+    #[must_use]
+    pub fn with_forced_command_only_replies(mut self, source: CommandOnlySource) -> Self {
+        self.command_only_forced = Some(source);
+        self.command_only_replies = true;
+        self.offer_reply_command = true;
+        self
+    }
+
+    /// The operator switch forcing command-only replies in this process, if any.
+    #[must_use]
+    pub fn forced_command_only(&self) -> Option<CommandOnlySource> {
+        self.command_only_forced
     }
 
     /// Set whether the target runs a harness the bridge follows no transcript of (an unknown
@@ -11858,6 +11924,9 @@ and running this, once per reply: {command}{sent}"
     /// reads gets blocks. No bridge restart is needed for the mode to switch: the reader
     /// re-looks on every poll, and this is read again for every prompt.
     pub(crate) fn reply_mode(&self) -> (bool, &'static str) {
+        if let Some(source) = self.command_only_forced {
+            return (true, source.reason());
+        }
         if self.command_only_replies {
             return (
                 true,
@@ -11910,7 +11979,7 @@ and running this, once per reply: {command}{sent}"
 
     /// Save the reply path of the prompt being composed as `reply-path.json`, for `chat status`.
     /// Best-effort: a failed write changes nothing about the prompt.
-    fn record_reply_path(&self, command_only: bool, reason: &str) {
+    pub(crate) fn record_reply_path(&self, command_only: bool, reason: &str) {
         let document = serde_json::json!({
             "schema": REPLY_PATH_SCHEMA,
             "agent_name": self.config.agent_name,
@@ -12851,6 +12920,47 @@ and the replies captured for them. The provider's own thread is the complete rec
                 Some((alias.clone(), (*nonce).to_owned()))
             })
             .collect::<BTreeMap<_, _>>();
+        // Forced command-only (chat-fallback-dedup): no reply block is captured from the
+        // screen or the transcript, at startup or later, and no marker is reported back;
+        // only the routes are refreshed, so `chat reply` keeps working by ID.
+        if self.command_only_forced.is_some() {
+            let mut route_entries = records
+                .iter()
+                .map(|(record, _)| {
+                    let alias = alias_by_key.get(&record.key).cloned();
+                    ReplyRouteEntry {
+                        current_identifier: (!record.reply_closed).then(|| {
+                            alias.clone().unwrap_or_else(|| {
+                                format!("{}_{}", record.reply_nonce, record.next_reply_ordinal)
+                            })
+                        }),
+                        answered: !record.reply_closed && record.next_reply_ordinal > 1,
+                        alias,
+                        key: record.key.clone(),
+                        nonce: record.reply_nonce.clone(),
+                    }
+                })
+                .collect::<Vec<_>>();
+            route_entries.extend(retired_routes.iter().map(|retired| ReplyRouteEntry {
+                alias: alias_by_key.get(&retired.request_key).cloned(),
+                key: retired.request_key.clone(),
+                nonce: retired.reply_nonce.clone(),
+                current_identifier: None,
+                answered: false,
+            }));
+            return Ok(SnapshotCapture {
+                replies: Vec::new(),
+                unknown_ids: Vec::new(),
+                suppressed_ids: Vec::new(),
+                covered_ids: Vec::new(),
+                refused: Vec::new(),
+                overflowed: false,
+                inline_overflowed: false,
+                route_entries,
+                transcript_replies: Vec::new(),
+                late_blocks: Vec::new(),
+            });
+        }
         // A block with a tag that shares its row with other text is reported only for a request
         // that can still take a reply and whose blocks are not held, since only that request's
         // block would have gone out.
@@ -15485,6 +15595,12 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         rendered: &str,
         gate: &PromptGate,
     ) -> Result<ReplyCapture> {
+        // Forced command-only (chat-fallback-dedup): nothing is captured from the
+        // screen or the transcript for this request either; `chat reply` (which stores
+        // through `submit_reply`, not here) is the only way a reply arrives.
+        if self.command_only_forced.is_some() {
+            return Ok(ReplyCapture::default());
+        }
         // The transcript is read before the state lock is taken, so its reads never hold it.
         let transcript = self.transcript_blocks();
         let following = self.transcript_following();
@@ -25938,6 +26054,7 @@ pub(crate) mod tests {
             relay_channels: Vec::new(),
             labels: None,
             reply_windows: None,
+            command_only_replies: false,
         }
     }
 
@@ -48255,6 +48372,151 @@ and running this, once per reply: agentctl chat reply 001 --file FILE, then chec
 agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
             ),
             "{prompt}"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: forced command-only (the run flag) captures nothing from the
+    /// transcript or the screen, at startup or later, while `chat reply` still stores and
+    /// posts once; the prompt gives only the command and `reply-path.json` names the flag.
+    #[test]
+    fn forced_command_only_captures_nothing_and_the_reply_command_still_posts_once() {
+        let (state, key, nonce, root) = open_request("forced-command-only");
+        let id = format!("{nonce}_1");
+        let at = Some(unix_millis() + 5_000);
+        let state = with_transcript(&state, vec![transcript_block(&id, "a printed answer", at)])
+            .with_forced_command_only_replies(CommandOnlySource::RunFlag);
+        assert_eq!(
+            state.forced_command_only(),
+            Some(CommandOnlySource::RunFlag)
+        );
+        assert_eq!(state.reply_mode(), (true, "commanded only by run flag"));
+        // Transcript-only, screen, and per-request captures all store nothing.
+        assert!(state
+            .capture_snapshot("")
+            .expect("transcript scan")
+            .replies
+            .is_empty());
+        assert!(state
+            .capture_snapshot(&reply_block(&id, "a printed answer"))
+            .expect("screen scan")
+            .replies
+            .is_empty());
+        assert!(state
+            .capture_replies(&key, &reply_block(&id, "a printed answer"))
+            .expect("per-request capture")
+            .ordinals
+            .is_empty());
+        assert_eq!(
+            state
+                .read_request(&key)
+                .expect("request")
+                .next_reply_ordinal,
+            1
+        );
+        // The prompt gives only the command, and the reply path names the run flag.
+        let prompt = state.prompt(&key, "").expect("prompt");
+        assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        assert!(prompt.contains("chat reply"), "{prompt}");
+        let recorded = state.recorded_reply_path().expect("reply path recorded");
+        assert_eq!(recorded["command_only"], true, "{recorded}");
+        assert_eq!(
+            recorded["reason"], "commanded only by run flag",
+            "{recorded}"
+        );
+        assert_eq!(state.status().expect("status")["reply_path"], recorded);
+        // `chat reply` still stores and posts, once: the same text again is already held.
+        assert_eq!(
+            state
+                .submit_reply(&key, &id, "sent by command")
+                .expect("command reply"),
+            stored_reply(1, false)
+        );
+        assert_eq!(
+            state
+                .submit_reply(&key, &id, "sent by command")
+                .expect("same command reply"),
+            stored_reply(1, true)
+        );
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 1);
+        assert!(transport.submissions[0].2.contains("sent by command"));
+        // Across a restart (the startup scan), forced capture still stores nothing, and
+        // the command's reply is not re-sent.
+        let reopened = reopened_with_transcript(
+            &root,
+            vec![transcript_block(&id, "a printed answer", at)],
+            false,
+        )
+        .with_forced_command_only_replies(CommandOnlySource::RunFlag);
+        assert!(reopened
+            .capture_snapshot(&reply_block(&id, "a printed answer"))
+            .expect("startup scan")
+            .replies
+            .is_empty());
+        assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+        assert_eq!(transport.submissions.len(), 1);
+        assert_eq!(
+            reopened
+                .read_request(&key)
+                .expect("request")
+                .next_reply_ordinal,
+            2
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: the bridge configuration key forces the same mode with its
+    /// own recorded reason, across restarts; the run flag overrides that reason; with
+    /// neither switch, transcript capture works as before.
+    #[test]
+    fn config_command_only_forces_the_mode_and_the_run_flag_overrides_its_reason() {
+        let root = temporary("config-command-only");
+        let mut configuration = config();
+        configuration.command_only_replies = true;
+        let state = BridgeState::initialize(&root, configuration).expect("initialize state");
+        assert_eq!(
+            state.forced_command_only(),
+            Some(CommandOnlySource::BridgeConfig)
+        );
+        let key = admitted(&state, 1).remove(0);
+        let nonce = state.read_request(&key).expect("request").reply_nonce;
+        let id = format!("{nonce}_1");
+        state
+            .set_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("deliver");
+        let at = Some(unix_millis() + 5_000);
+        let state = state.with_transcript_replies(Box::new(FixedTranscript {
+            blocks: vec![transcript_block(&id, "a printed answer", at)],
+            ..FixedTranscript::default()
+        }));
+        assert!(state.capture_snapshot("").expect("scan").replies.is_empty());
+        let prompt = state.prompt(&key, "").expect("prompt");
+        assert!(!prompt.contains("CHAT_REPLY"), "{prompt}");
+        let recorded = state.recorded_reply_path().expect("reply path recorded");
+        assert_eq!(recorded["command_only"], true, "{recorded}");
+        assert_eq!(
+            recorded["reason"], "commanded only by bridge config",
+            "{recorded}"
+        );
+        // The saved key survives a restart on its own; the run flag overrides its reason.
+        let reopened = BridgeState::open(&root).expect("reopen");
+        assert_eq!(
+            reopened.forced_command_only(),
+            Some(CommandOnlySource::BridgeConfig)
+        );
+        let flagged = reopened.with_forced_command_only_replies(CommandOnlySource::RunFlag);
+        assert_eq!(flagged.reply_mode(), (true, "commanded only by run flag"));
+        fs::remove_dir_all(root).expect("cleanup");
+
+        // Neither switch: transcript capture is unchanged.
+        let (state, key, nonce, root) = open_request("command-only-off");
+        let id = format!("{nonce}_1");
+        let state = with_transcript(&state, vec![transcript_block(&id, "a printed answer", at)]);
+        assert_eq!(state.forced_command_only(), None);
+        assert_eq!(
+            state.capture_snapshot("").expect("scan").replies,
+            [(key.clone(), vec![1])]
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
