@@ -15,8 +15,10 @@ The owner, 2026-10-22, of the Threads view (Cmd+3) after `#419 threads-view-main
   under Hide read the Threads view's main rows left the owner's own message out.
 * `#432 read-mode-unify`: one read mode for every view, the cards included, key h saying it; Fold read
   (was Collapse read) folds runs of read threads into "... N read threads ...".
-* `#440 thread-card-pack-toggle`: each thread packed and unpacked from its card, three ways; Unpack three
-  ways, Unpack unread greying the read cards' edge; an up triangle packing a thread in place.
+* `#440 thread-card-pack-toggle`: each thread packed and unpacked from its card; an up triangle
+  packing a thread in place. `#2691 vibe-talk-thread-list-pack-unpack-last-k`: Unpack one toggle
+  (Packed/Unpacked) with an All | Last K scope, a card press unpacking at the last K, its
+  "N unread" standing every unread open.
 * `#423 back-key-consistency`: "if I press Cmd-[ on the thread list view it jumps back to the Main view but
   it does NOT have kind of navigation (or back?) effect on other views". Ctrl/Cmd+[ and ] walk back and
   forward through the places visited, in every view.
@@ -50,13 +52,14 @@ threads), two of Main's messages (220 and 223) the owner's, from one loopback or
    status line says so, and run lines are drawn; the Threads view -> "... 2 read threads" over their two
    cards, the runner's card (unread, newest) drawn; a tap on the line opens it; h -> Hide read: the two read
    cards gone, the runner's left; h -> Show read: all three;
-8. Unpack unread: the runner unpacked, the read replica and canary packed, their edges one grey and the
-   runner's its colour; the read replica unpacked by a click on its own card there: its triangle grey as
-   its edge (`#450 pack-triangle-hue`); Pack all: every edge its own colour; Unpack all, the triangle on
-   the replica's first unpacked row (aria-label Pack thread): no disc behind it, larger than the triangle
-   the disc held, a hit target of 32px at least, in the replica's own colour as its edge and bridge are;
-   pressed, the replica packed, its card within a pixel of where it
-   was; a click on the replica's card goes whole, unpacked, collapsed.
+8. Packed: no rows, no scope controls, every edge its own colour; Unpacked (All): every thread
+   open; Last 3: the runner's older replies behind one fold line (5 folded, 3 unread), its newest
+   three open, the replica whole, no card moved; the triangle on the replica's first unpacked row
+   (aria-label Pack thread): no disc behind it, larger than the triangle the disc held, a hit
+   target of 32px at least, in the replica's own colour as its edge and bridge are (`#450
+   pack-triangle-hue`); pressed, the replica packed, its card within a pixel of where it was; a
+   click on the replica's card goes whole, last K, collapsed; the runner's "N unread" press folds
+   only its read replies.
 
 No page error and no sideways scroll at any step. Pass --screenshots DIR to keep a PNG of each state;
 --web-root DIR to run against another copy of the page (an older one fails it at the chips).
@@ -244,10 +247,10 @@ def to_threads(desk: Desk) -> None:
 
 
 def set_chip(desk: Desk, chip: str, on: bool) -> None:
-    """Press `chip` until it is on or off; Unpack goes round three states (`#440`), passing "mixed"."""
+    """Press `chip` until it is on or off."""
     page = desk.page
     for _ in range(3):
-        if (page.get_attribute(f"#{chip}", "aria-pressed") == "true") == on and page.get_attribute(f"#{chip}", "aria-pressed") != "mixed":
+        if (page.get_attribute(f"#{chip}", "aria-pressed") == "true") == on:
             break
         page.click(f"#{chip}")
         desk.settled()
@@ -721,49 +724,72 @@ def unpack_to(desk: Desk, pressed: str) -> None:
 def pack_walk(desk: Desk) -> None:
     page = desk.page
     to_threads(desk)
-    unpack_to(desk, "mixed")
+    # `#2691 vibe-talk-thread-list-pack-unpack-last-k`: one Packed/Unpacked toggle, and
+    # while Unpacked a scope — All, or Last K. Packed: no rows, no scope controls, every
+    # card's edge its own colour.
+    unpack_to(desk, "false")
+    found = packs(desk)
+    runner, replica, canary = found["runner"], found["replica"], found["canary"]
+    assert isinstance(runner, dict) and isinstance(replica, dict) and isinstance(canary, dict)
+    desk.check(found["chip"] == "Pack all" and found["mode"] == "packed", f"the chip packed: {found}")
+    desk.check(runner["rows"] == 0 and replica["rows"] == 0 and canary["rows"] == 0,
+               f"Packed left rows under a card: {found}")
+    desk.check(page.evaluate("() => document.getElementById('side-unpack-scope').hidden"),
+               "the scope controls are offered while Packed")
+    desk.check(len({runner["edge"], replica["edge"], canary["edge"]}) == 3,
+               f"the cards' edges are not their own colours: {found}")
+    desk.shot("8-packed")
+
+    # Unpacked, scope All: every thread's messages stand open under its card.
+    unpack_to(desk, "true")
     desk.wait_for(f"() => document.querySelectorAll(\"#side-cards > li[data-unpack-thread='{RUNNER}']\").length > 0",
-                  "Unpack unread did not unpack the unread runner")
-    desk.wait_for("() => document.getElementById('side-cards').getAttribute('data-unpack') === 'unread' "
-                  "&& document.getElementById('side-unpack').innerText.trim() === 'Unpack unread'",
-                  "the chip is not Unpack unread")
+                  "Unpacked did not unpack the runner")
     desk.settled()
     found = packs(desk)
     runner, replica, canary = found["runner"], found["replica"], found["canary"]
     assert isinstance(runner, dict) and isinstance(replica, dict) and isinstance(canary, dict)
-    desk.check(found["chip"] == "Unpack unread" and found["mode"] == "unread", f"the chip in Unpack unread: {found}")
-    desk.check(replica["rows"] == 0 and canary["rows"] == 0, f"Unpack unread unpacked a read thread: {found}")
-    desk.check(replica["edge"] == canary["edge"] and replica["edge"] != runner["edge"],
-               f"the read cards' edges are not one grey beside the runner's colour: {replica['edge']}, {canary['edge']}, {runner['edge']}")
-    desk.shot("8-unpack-unread")
-    grey = replica["edge"]
-    # `#450 pack-triangle-hue`. The read replica unpacked by its own card under Unpack unread: its
-    # triangle follows its edge to grey, where the unpacked runner's keeps its thread's colour.
-    for want in ("expanded", "unpacked"):
-        page.click(f"#side-cards > li[data-card][data-id='{REPLICA}'] .side-card")
-        desk.wait_for(f"() => document.querySelector(\"#side-cards > li[data-card][data-id='{REPLICA}']\").getAttribute('data-card-state') === '{want}'",
-                      f"a click on the read replica's card did not go to {want} under Unpack unread")
-        desk.settled()
-    held = triangle(desk, REPLICA)
-    desk.check(held["color"] == grey and held["triColor"] == grey and held["edge"] == grey,
-               f"under Unpack unread the read replica's triangle is {held['triColor']}, its edge {grey}")
-    lively = triangle(desk, RUNNER)
-    desk.check(lively["triColor"] == lively["edge"] and lively["triColor"] != grey,
-               f"the unread runner's triangle is {lively['triColor']}, its edge {lively['edge']}")
-    desk.shot("8-triangle-grey")
-    page.click(f"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack")
-    desk.wait_for(f"() => document.querySelectorAll(\"#side-cards > li[data-unpack-thread='{REPLICA}']\").length === 0",
-                  "the grey triangle did not pack the replica")
+    desk.check(found["chip"] == "Unpack msgs" and found["mode"] == "unpacked", f"the chip unpacked: {found}")
+    desk.check(runner["rows"] > 0 and replica["rows"] > 0 and canary["rows"] > 0,
+               f"Unpacked left a thread packed: {found}")
+    desk.check(not page.evaluate("() => document.getElementById('side-unpack-scope').hidden"),
+               "the scope controls are not offered while Unpacked")
+    desk.check(page.get_attribute("#side-unpack-all", "aria-pressed") == "true"
+               and page.get_attribute("#side-unpack-lastk", "aria-pressed") == "false",
+               "the scope does not start at All")
+    desk.shot("8-unpacked-all")
+    runner_top = float(str(runner["top"]))
+
+    # Scope Last (K = 3): the runner's older replies fold behind one line, its newest
+    # three stand open; the replica's three replies all stand; no card moves.
+    page.click("#side-unpack-lastk")
+    desk.wait_for("() => document.getElementById('side-unpack-lastk').getAttribute('aria-pressed') === 'true'",
+                  "the Last scope was not taken")
     desk.settled()
-    unpack_to(desk, "false")
-    found = packs(desk)
-    replica, canary = found["replica"], found["canary"]
-    assert isinstance(replica, dict) and isinstance(canary, dict)
-    desk.check(found["chip"] == "Pack all" and replica["edge"] != grey and replica["edge"] != canary["edge"],
-               f"Pack all left a read card's edge grey: {found}")
+    desk.check(page.get_attribute("#side-unpack-k", "value") == "3", "the K field does not start at 3")
+    shown = page.evaluate(f"""() => [...document.querySelectorAll("#side-cards > li[data-unpack-thread='{RUNNER}']")]
+        .filter((li) => li.getAttribute('data-read-run') !== 'member' && !li.hidden)
+        .map((li) => li.getAttribute('data-id'))""")
+    desk.check(shown == ["202", "204", "217", "219", "221"],
+               f"Last 3 did not stand the root, the fold line and the newest three replies: {shown}")
+    line = page.evaluate(f"""() => {{ const head = document.querySelector("#side-cards > li[data-unpack-thread='{RUNNER}'][data-read-run='head']");
+        return head ? head.querySelector('.read-run').textContent : null; }}""")
+    desk.check(line is not None and "5 folded messages, 3 unread" in str(line),
+               f"the Last 3 fold line: {line!r}")
+    replica_shown = page.evaluate(f"""() => [...document.querySelectorAll("#side-cards > li[data-unpack-thread='{REPLICA}']")]
+        .filter((li) => li.getAttribute('data-read-run') !== 'member' && !li.hidden)
+        .map((li) => li.getAttribute('data-id'))""")
+    desk.check(replica_shown == ["209", "210", "212", "214"],
+               f"Last 3 folded part of a three-reply thread: {replica_shown}")
+    desk.check(abs(float(str(packs(desk)["runner"]["top"])) - runner_top) <= 1,
+               "the Last scope moved the runner's card")
+    desk.shot("8-unpacked-lastk")
+    page.click("#side-unpack-all")
+    desk.wait_for(f"() => !document.querySelector(\"#side-cards > li[data-unpack-thread='{RUNNER}'][data-read-run='head']\")",
+                  "All scope left the runner folded")
+    desk.settled()
+
     # The triangle packs a thread in place: the replica's, mid-list, under Unpack all. (The runner's card is
     # the last: packing it shortens the list under the reader, and at the list's end the browser clamps.)
-    unpack_to(desk, "true")
     desk.wait_for(f"() => document.querySelector(\"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack\") !== null",
                   "the replica's first unpacked row holds no triangle")
     label = page.get_attribute(f"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack", "aria-label")
@@ -832,7 +858,7 @@ def pack_walk(desk: Desk) -> None:
         page.mouse.move(0, 0)
         desk.settled()
     desk.notes.append(f"the pack triangle {float(str(drawn['triWidth'])):.0f}px by {float(str(drawn['triHeight'])):.0f}px on a "
-                      f"{float(str(drawn['width'])):.0f}px target, in its card edge's colour {drawn['edge']}, grey {grey} under Unpack unread, "
+                      f"{float(str(drawn['width'])):.0f}px target, in its card edge's colour {drawn['edge']}, "
                       "its ^ said by aria-keyshortcuts and the drawn hint (Caret)")
     page.evaluate(f"() => document.querySelector(\"#side-cards > li[data-card][data-id='{REPLICA}']\").scrollIntoView({{block: 'start'}})")
     desk.settled()
@@ -849,18 +875,34 @@ def pack_walk(desk: Desk) -> None:
     desk.check(abs(moved) <= 1, f"packing moved the replica's card by {moved:.1f}px")
     unpack_to(desk, "false")
     # A click on the replica's card, which says its first message (the runner's says a summary, so goes two
-    # ways): whole, unpacked, collapsed.
-    for want in ("expanded", "unpacked", "collapsed"):
+    # ways): whole, the last K, collapsed (`#2691`).
+    for want in ("expanded", "lastk", "collapsed"):
         page.click(f"#side-cards > li[data-card][data-id='{REPLICA}'] .side-card")
         desk.wait_for(f"() => document.querySelector(\"#side-cards > li[data-card][data-id='{REPLICA}']\").getAttribute('data-card-state') === '{want}'",
                       f"a click on the replica's card did not go to {want}")
         desk.settled()
         lit = page.evaluate("() => document.querySelectorAll('#side-cards > li[data-highlighted]').length")
         desk.check(lit == 0, "a click on a card of the thread list highlighted it")
+    # The runner card's "N unread" press: every unread reply stands open, the read ones folded.
+    page.click(f"#side-cards > li[data-card][data-id='{RUNNER}'] .side-card")
+    desk.settled()
+    unread_press = page.evaluate(f"""() => {{ const b = document.querySelector("#side-cards > li[data-card][data-id='{RUNNER}'] .side-card-unread-press");
+        return b ? b.getAttribute('aria-label') : null; }}""")
+    desk.check(unread_press is not None and "unread" in str(unread_press), f"the runner's N unread is not its own press: {unread_press!r}")
+    page.click(f"#side-cards > li[data-card][data-id='{RUNNER}'] .side-card-unread-press")
+    desk.wait_for(f"() => document.querySelector(\"#side-cards > li[data-card][data-id='{RUNNER}']\").getAttribute('data-card-state') === 'unreads'",
+                  "the N unread press did not unpack at the unreads")
+    desk.settled()
+    folded = page.evaluate(f"""() => [...document.querySelectorAll("#side-cards > li[data-unpack-thread='{RUNNER}']")]
+        .filter((li) => li.hasAttribute('data-read-run')).map((li) => li.getAttribute('data-id'))""")
+    desk.check(folded == ["208", "211"], f"the unreads press folded {folded}, not the read replies")
+    desk.shot("8-unreads")
     unpack_to(desk, "false")
     state(desk)
-    desk.notes.append(f"Unpack unread: the runner unpacked, the read cards' edge {grey}; Pack all: their own colours; the "
-                      f"triangle packed the replica, its card moved {moved:.1f}px; clicks on its card went whole, unpacked, collapsed")
+    desk.notes.append("Packed: no rows, no scope; Unpacked All: every thread open; Last 3: the runner's older "
+                      "replies behind one line (5 folded, 3 unread), the replica whole, no card moved; the "
+                      f"triangle packed the replica, its card moved {moved:.1f}px; card clicks went whole, last K, "
+                      "collapsed; the N unread press folded only the read replies")
 
 
 if __name__ == "__main__":

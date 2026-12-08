@@ -556,8 +556,8 @@ def keeper_and_views_walk(walk: Walk) -> None:
     walk.check(summarised_at_three is not None and summarised_at_three["whole"]
                and summarised_at_three["clamp"] == "none",
                f"`#428 summary-cards-full`: a summarised card is cut at 3 lines: {summarised_at_three}")
-    # Unpacked thread rows fold by the same count. Unpack all: the chip goes Pack all, Unpack unread, Unpack all
-    # (`#440 thread-card-pack-toggle`), so it is pressed until it says so.
+    # Unpacked thread rows fold by the same count. Unpack (`#2691`: one Packed/Unpacked toggle)
+    # is pressed until it says so.
     for _ in range(3):
         if page.get_attribute("#side-unpack", "aria-pressed") == "true":
             break

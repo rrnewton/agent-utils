@@ -182,7 +182,7 @@ FOLDS_JS = """() => Object.fromEntries([...document.querySelectorAll('#side-card
 
 
 def unpack_all(desk: Desk) -> None:
-    """Unpack all: the chip pressed on round its states (`#440 thread-card-pack-toggle`) until it says so."""
+    """Unpack: the toggle pressed until it is on (`#2691`: one Packed/Unpacked toggle)."""
     for _ in range(3):
         if desk.page.get_attribute("#side-unpack", "aria-pressed") == "true":
             return
@@ -318,8 +318,8 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     desk.settled()
     for thread_id in (RUNNER, REPLICA):
         runs = [row for row in page.evaluate(STATE_JS, thread_id) if row["run"]]
-        desk.check(len(runs) == 1 and "2 read messages" in str(runs[0]["run"]["text"]),
-                   f"{thread_id}: its read run is not one grey line: {runs}")
+        desk.check(len(runs) == 1 and "2 folded messages" in str(runs[0]["run"]["text"]),
+                   f"{thread_id}: its read run is not one fold line counting its folded messages: {runs}")
         desk.check(runs[0]["bridge"] is not None and runs[0]["run"]["left"] > runs[0]["bridge"]["left"],
                    "the run line hangs off no bridge")
     desk.shot("3-unpacked-collapse")
@@ -331,6 +331,31 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     desk.check(ids_of(desk, RUNNER)[0] == "202", "Show read took the summarised root away")
     desk.check(set(ids_of(desk, REPLICA)) >= {"210", "212"}, "Show read left a raw read reply out")
     desk.shot("4-unpacked-show")
+
+    # `#2691 vibe-talk-thread-list-pack-unpack-last-k`: the Last scope stands only the
+    # newest K replies open, the older behind one fold line that counts them and their
+    # unread honestly; the card does not move. All stands everything open again.
+    card_top = page.evaluate(f"() => document.querySelector('#side-cards > li[data-id=\"{RUNNER}\"]').getBoundingClientRect().top")
+    page.click("#side-unpack-lastk")
+    desk.wait_for("() => document.getElementById('side-unpack-lastk').getAttribute('aria-pressed') === 'true'",
+                  "the Last scope was not taken")
+    desk.settled()
+    shown = page.evaluate(f"""() => [...document.querySelectorAll('#side-cards > li[data-unpack-thread="{RUNNER}"]')]
+        .filter((li) => li.getAttribute('data-read-run') !== 'member' && !li.hidden)
+        .map((li) => li.getAttribute('data-id'))""")
+    desk.check(shown == ["202", "204", "217", "219", "221"],
+               f"Last 3 did not stand the root, the fold line and the newest three replies: {shown}")
+    line = page.evaluate(f"""() => {{ const head = document.querySelector('#side-cards > li[data-unpack-thread="{RUNNER}"][data-read-run="head"]');
+        return head ? head.querySelector('.read-run').textContent : null; }}""")
+    desk.check(line is not None and "5 folded messages, 3 unread" in str(line),
+               f"the Last 3 fold line does not count the folded replies and their unread: {line!r}")
+    desk.check(abs(float(page.evaluate(f"() => document.querySelector('#side-cards > li[data-id=\"{RUNNER}\"]').getBoundingClientRect().top")) - float(card_top)) <= 1,
+               "the Last scope moved the runner's card")
+    desk.shot("4b-unpacked-lastk")
+    page.click("#side-unpack-all")
+    desk.wait_for(f"() => !document.querySelector('#side-cards > li[data-unpack-thread=\"{RUNNER}\"][data-read-run=\"head\"]')",
+                  "All scope left the runner folded")
+    desk.settled()
 
 
     toggle.click()

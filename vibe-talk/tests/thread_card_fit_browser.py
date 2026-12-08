@@ -16,7 +16,7 @@ Threads view:
   facts, while the long card beside it still clamps at the reader's three lines -> the
   summarised card says its short summary whole at its own height, not three lines of it ->
   the read cards are drawn at a read message row's opacity and desaturation and the unread
-  ones at full strength; focusing a read card brings it back -> Unpack unread greys a read
+  ones at full strength; focusing a read card brings it back -> Unpacked keeps a read card's edge in its colour; a read
   card's edge and unpacks only the unread threads; Unpack all shows the long card whole at
   its natural height -> Fold read folds the two read cards behind one full-strength line and
   Hide read leaves them out -> the short thread open across the window is headed by a
@@ -408,27 +408,23 @@ def card_fit_walk(walk: Walk) -> None:
     walk.check(chip >= (44 if walk.touch else 24), f"a card's chip is {chip:.0f}px tall")
     walk.notes.append(f"a card's chip is {chip:.0f}px tall")
 
-    # Unpack unread: only the unread threads open, and a read card's edge goes grey.
-    for _ in range(3):
-        if page.get_attribute("#side-unpack", "aria-pressed") == "mixed":
-            break
-        page.click("#side-unpack")
-        walk.settled()
-    walk.wait_for(f"() => !!document.querySelector('#side-cards li[data-unpack-thread=\"{LONG_THREAD}\"]')",
-                  "Unpack unread did not unpack the unread thread")
-    walk.settled()
-    packed = page.evaluate(f"() => document.querySelectorAll('#side-cards li[data-unpack-thread=\"{READ_ONE}\"]').length")
-    walk.check(packed == 0, "Unpack unread unpacked a read thread")
-    grey = walk.card(READ_ONE)
-    bright = walk.card(LONG_THREAD)
-    walk.check(grey["edge"] != bright["edge"], "under Unpack unread the read card's edge kept its colour")
-    walk.shot("3-unpack-unread")
-
-    # Unpack all: the long card whole, at its words' own height (the negative control's other half).
+    # Unpacked (`#2691`: one toggle, scope All): every thread opens, the read ones too,
+    # and a read card's edge keeps its own colour — no state greys it.
+    packed_edge = walk.card(READ_ONE)["edge"]
     page.click("#side-unpack")
+    walk.wait_for(f"() => !!document.querySelector('#side-cards li[data-unpack-thread=\"{LONG_THREAD}\"]')",
+                  "Unpacked did not unpack the unread thread")
     walk.wait_for(f"() => !!document.querySelector('#side-cards li[data-unpack-thread=\"{READ_ONE}\"]')",
-                  "Unpack all did not unpack the read thread")
+                  "Unpacked did not unpack the read thread")
     walk.settled()
+    read_card = walk.card(READ_ONE)
+    bright = walk.card(LONG_THREAD)
+    walk.check(read_card["edge"] == packed_edge,
+               f"unpacked, the read card's edge left its colour: {read_card['edge']} was {packed_edge}")
+    walk.check(read_card["edge"] != bright["edge"], "the read and unread cards share an edge colour")
+    walk.shot("3-unpacked")
+
+    # The long card whole, at its words' own height (the negative control's other half).
     whole = walk.card(LONG_THREAD)
     # Whole, up to K: the long message is one paragraph longer than a card shows, so unpacked its card
     # opens to K = 5 lines and no further, the whole message unpacked under it (`#522
@@ -441,8 +437,8 @@ def card_fit_walk(walk: Walk) -> None:
     walk.shot("4-unpack-all")
     page.click("#side-unpack")
     walk.settled()
-    walk.notes.append("Unpack unread greys the read edge and opens only the unread; "
-                      "Unpack all draws the long card whole and the short one still fitted")
+    walk.notes.append("Unpacked opens the read thread too and its edge keeps its colour; "
+                      "the long card whole and the short one still fitted")
 
     # The read modes over the cards: Fold read folds the run of read cards behind one line at
     # full strength; Hide read leaves them out; Show read brings them back, dimmed.

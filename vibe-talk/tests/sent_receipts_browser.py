@@ -152,7 +152,7 @@ def saved_states(desk: Desk) -> list[str]:
 
 
 def unpack_to(desk: Desk, pressed: str) -> None:
-    """Press Unpack until it says `pressed`: "true" Unpack all, "false" Pack all, "mixed" Unpack unread."""
+    """Press Unpack until it says `pressed`: "true" Unpacked, "false" Pack all (`#2691` one toggle)."""
     for _ in range(3):
         if desk.page.get_attribute("#side-unpack", "aria-pressed") == pressed:
             break
