@@ -1771,21 +1771,8 @@ fn salvage_checkout(cfg: &Cfg, checkout: &Value, repository: &Path) -> Result<Va
             "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
         ));
     }
-    let refs_output = git(
-        &path,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "--contains",
-            &head,
-            &format!("refs/remotes/{remote}/"),
-        ],
-    )?;
-    let remote_refs: Vec<String> = refs_output
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
+    let remote_refs: Vec<String> =
+        crate::finish_write::remote_refs_containing(&path, &remote, &head)?;
     if remote_refs.is_empty() {
         return Err(format!(
             "checkout {name} HEAD {head} is not contained in any {remote} ref"
@@ -5372,6 +5359,7 @@ fn prepare_remove(
         })
         .cloned()
         .ok_or_else(|| format!("slot '{slot}' is not active on machine {selected}"))?;
+    crate::finish_write::register_foreign_commons(cfg, &record);
     // Point-of-use skew check (#1788): refuse before salvage work.
     let parsed = crate::active_state::record_from_obj(&record, "active record")?;
     crate::active_state::assert_record_actable(&parsed, "remove")?;

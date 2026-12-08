@@ -66,6 +66,158 @@ fn credential_pacing_refused(output: &str) -> bool {
     text.contains("credential pacing") || (text.contains("credential") && text.contains("quit"))
 }
 
+// Foreign-common state for one command (#2948): common dirs inside
+// another slot's checkout, their temp object stores, and the fetched
+// tracking inventories answering containment without ref writes.
+thread_local! {
+    static FOREIGN_COMMONS: std::cell::RefCell<std::collections::BTreeSet<PathBuf>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+    static TEMP_OBJECT_STORES: std::cell::RefCell<BTreeMap<PathBuf, PathBuf>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    static FETCHED_TRACKING: std::cell::RefCell<
+        BTreeMap<(PathBuf, String), BTreeMap<String, String>>,
+    > = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn common_is_foreign(cfg: &Cfg, record: &Value, common: &Path) -> bool {
+    let resolved = canonical(common);
+    let worktrees = canonical(&cfg.worktrees);
+    let slot = record
+        .get("slot")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let own_slot =
+        canonical(&slot_directory(cfg, slot, "agent").unwrap_or_else(|_| cfg.worktrees.join(slot)));
+    if resolved.starts_with(&worktrees) && !resolved.starts_with(&own_slot) {
+        return true;
+    }
+    let own_checkouts: Vec<PathBuf> = record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("path").and_then(Value::as_str))
+                .map(|raw| canonical(&cfg.root.join(raw)))
+                .collect()
+        })
+        .unwrap_or_default();
+    let repository_root = resolved.parent().unwrap_or(&resolved);
+    let mut parent = repository_root.parent();
+    while let Some(candidate) = parent {
+        if own_checkouts.contains(&candidate.to_path_buf()) || candidate == own_slot {
+            return false;
+        }
+        if candidate.join(".git").exists() || candidate.join(".wrkslots.yml").is_file() {
+            return true;
+        }
+        parent = candidate.parent();
+    }
+    false
+}
+
+/// Mark this record's foreign common dirs for temp-store writes (#2948).
+pub(crate) fn register_foreign_commons(cfg: &Cfg, record: &Value) {
+    let checkouts = record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for checkout in &checkouts {
+        if checkout.get("vcs").and_then(Value::as_str) == Some("eden") {
+            continue;
+        }
+        let raw = checkout
+            .get("path")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let path = cfg.root.join(raw);
+        let Ok(common) = common_directory(&path) else {
+            continue;
+        };
+        if common_is_foreign(cfg, record, &common) {
+            FOREIGN_COMMONS.with(|set| {
+                set.borrow_mut().insert(canonical(&common));
+            });
+        }
+    }
+}
+
+fn temp_object_store(common: &Path) -> Option<PathBuf> {
+    let resolved = canonical(common);
+    let foreign = FOREIGN_COMMONS.with(|set| set.borrow().contains(&resolved));
+    if !foreign {
+        return None;
+    }
+    TEMP_OBJECT_STORES.with(|stores| {
+        let mut stores = stores.borrow_mut();
+        if let Some(existing) = stores.get(&resolved) {
+            return Some(existing.clone());
+        }
+        let temporary = std::env::temp_dir().join(format!(
+            "wrkslots-temp-objects-{}-{}",
+            std::process::id(),
+            stores.len()
+        ));
+        let store = temporary.join("objects");
+        let _ = std::fs::create_dir_all(store.join("info"));
+        let _ = std::fs::create_dir_all(store.join("pack"));
+        stores.insert(resolved, store.clone());
+        Some(store)
+    })
+}
+
+fn filesystem_common(repo: &Path) -> Option<PathBuf> {
+    let dotgit = repo.join(".git");
+    let git_dir = if dotgit.is_dir() {
+        dotgit
+    } else if dotgit.is_file() {
+        let text = std::fs::read_to_string(&dotgit).ok()?;
+        let raw = text.trim().strip_prefix("gitdir:")?.trim();
+        let named = PathBuf::from(raw);
+        if named.is_absolute() {
+            named
+        } else {
+            repo.join(named)
+        }
+    } else {
+        return None;
+    };
+    let commondir = git_dir.join("commondir");
+    if let Ok(text) = std::fs::read_to_string(&commondir) {
+        let raw = text.trim();
+        let named = PathBuf::from(raw);
+        return Some(if named.is_absolute() {
+            named
+        } else {
+            git_dir.join(named)
+        });
+    }
+    Some(git_dir)
+}
+
+fn fetched_tracking_tip(checkout: &Path, reference: &str) -> Option<String> {
+    if !reference.starts_with("refs/remotes/") {
+        return None;
+    }
+    let remote = reference
+        .strip_prefix("refs/remotes/")?
+        .split('/')
+        .next()?
+        .to_string();
+    let common = canonical(&common_directory(checkout).ok()?);
+    FETCHED_TRACKING.with(|inventories| {
+        inventories
+            .borrow()
+            .get(&(common, remote))
+            .and_then(|refs| refs.get(reference).cloned())
+    })
+}
+
 fn network_operation(args: &[&str]) -> bool {
     matches!(
         args.first(),
@@ -116,6 +268,11 @@ fn git_run_env(
     ssh_command: Option<&str>,
 ) -> Result<GitOutput> {
     let mut command = Command::new("git");
+    if let Some(common) = filesystem_common(repo) {
+        if let Some(store) = temp_object_store(&common) {
+            command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &store);
+        }
+    }
     command
         .args([
             "--no-replace-objects",
@@ -955,6 +1112,47 @@ fn ref_inventory(checkout: &Path, prefix: &str) -> Result<BTreeMap<String, Strin
     Ok(refs)
 }
 
+/// Tracking refs containing `head`, from the fetched inventory when
+/// the common dir is foreign (#2948), else from the repository refs.
+pub(crate) fn remote_refs_containing(
+    checkout: &Path,
+    remote: &str,
+    head: &str,
+) -> Result<Vec<String>> {
+    let common = canonical(&common_directory(checkout)?);
+    let fetched = FETCHED_TRACKING.with(|inventories| {
+        inventories
+            .borrow()
+            .get(&(common.clone(), remote.to_string()))
+            .cloned()
+    });
+    if let Some(fetched) = fetched {
+        let mut containing = Vec::new();
+        for (reference, tip) in &fetched {
+            if is_ancestor(checkout, head, tip)? {
+                containing.push(reference.clone());
+            }
+        }
+        containing.sort();
+        return Ok(containing);
+    }
+    let output = git(
+        checkout,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "--contains",
+            head,
+            &format!("refs/remotes/{remote}/"),
+        ],
+    )?;
+    Ok(output
+        .lines()
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 pub(crate) fn fetch_remote(
     checkout: &Path,
     remote: &str,
@@ -1005,6 +1203,98 @@ pub(crate) fn fetch_remote(
         })
         .collect();
     let existing = ref_inventory(checkout, &prefix)?;
+    // #2948: a foreign common is never written: fetch into a temp
+    // store in a scratch bare repository, verify the inventory, and
+    // keep it in memory for containment answers.
+    if let Some(store) = temp_object_store(&common_directory(checkout)?) {
+        let scratch =
+            std::env::temp_dir().join(format!("wrkslotsd-foreign-fetch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&scratch);
+        std::fs::create_dir_all(&scratch)
+            .map_err(|error| format!("cannot create foreign fetch scratch: {error}"))?;
+        let result = (|| -> Result<()> {
+            git(&scratch, &["init", "--bare", "--", "repo.git"])?;
+            let repo = scratch.join("repo.git");
+            if !advertised.is_empty() {
+                let mut command = Command::new("git");
+                command
+                    .args([
+                        "--no-replace-objects",
+                        "-c",
+                        "core.useReplaceRefs=false",
+                        "-C",
+                    ])
+                    .arg(&repo)
+                    .args([
+                        "fetch",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--no-auto-maintenance",
+                        "--force",
+                        "--no-recurse-submodules",
+                        url,
+                        "+refs/heads/*:refs/wrkslotsd-foreign-fetch/*",
+                    ])
+                    .env_clear()
+                    .env("LC_ALL", "C")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_OBJECT_DIRECTORY", &store)
+                    .env(
+                        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                        common_directory(checkout)?.join("objects"),
+                    );
+                if let Some(ssh) = ssh_command {
+                    command.env("GIT_SSH_COMMAND", ssh);
+                }
+                let output = command
+                    .output()
+                    .map_err(|error| format!("cannot execute Git: {error}"))?;
+                if !output.status.success() {
+                    return Err(format!(
+                        "Git refused in {}: git fetch: {}",
+                        repo.display(),
+                        String::from_utf8_lossy(&output.stderr).trim()
+                    ));
+                }
+                let transferred = ref_inventory(&repo, "refs/wrkslotsd-foreign-fetch/")?;
+                let transferred_expected: BTreeMap<String, String> = transferred
+                    .iter()
+                    .map(|(reference, head)| {
+                        (
+                            format!(
+                                "{prefix}{}",
+                                reference
+                                    .strip_prefix("refs/wrkslotsd-foreign-fetch/")
+                                    .unwrap_or(reference)
+                            ),
+                            head.clone(),
+                        )
+                    })
+                    .collect();
+                if transferred_expected != expected {
+                    return Err(
+                        "Git fetched a different head inventory than the metadata inventory"
+                            .to_string(),
+                    );
+                }
+            }
+            Ok(())
+        })();
+        let _ = std::fs::remove_dir_all(&scratch);
+        result?;
+        FETCHED_TRACKING.with(|inventories| {
+            inventories.borrow_mut().insert(
+                (
+                    canonical(&common_directory(checkout).unwrap_or_default()),
+                    remote.to_string(),
+                ),
+                expected.clone(),
+            );
+        });
+        return Ok(());
+    }
     // Fetch into a scratch namespace first: a failed or raced fetch
     // must not move the checkout's tracking refs. They change only in
     // one verified update-ref transaction against the old values.
@@ -1106,9 +1396,10 @@ fn listed_worktrees(repository: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn is_ancestor(path: &Path, ancestor: &str, descendant: &str) -> Result<bool> {
+    let resolved = fetched_tracking_tip(path, descendant).unwrap_or_else(|| descendant.to_string());
     let result = git_run(
         path,
-        &["merge-base", "--is-ancestor", ancestor, descendant],
+        &["merge-base", "--is-ancestor", ancestor, &resolved],
         false,
     )?;
     if result.code != 0 && result.code != 1 {
@@ -1252,7 +1543,8 @@ fn patch_equivalents(
     head: &str,
 ) -> Result<std::collections::HashSet<String>> {
     // Git's own patch-id equivalence (`git cherry`), as in the Python edition.
-    let output = git(path, &["cherry", upstream, head])?;
+    let resolved = fetched_tracking_tip(path, upstream).unwrap_or_else(|| upstream.to_string());
+    let output = git(path, &["cherry", &resolved, head])?;
     let mut found = std::collections::HashSet::new();
     for line in output.lines() {
         if let Some(sha) = line.strip_prefix("- ") {
@@ -1283,7 +1575,9 @@ fn classify_commits(
                 .collect()
         }
         _ => {
-            let merge_base = git_run(path, &["merge-base", head, landed_ref], false)?;
+            let resolved_landed =
+                fetched_tracking_tip(path, landed_ref).unwrap_or_else(|| landed_ref.to_string());
+            let merge_base = git_run(path, &["merge-base", head, &resolved_landed], false)?;
             let base_sha = merge_base.stdout.trim().to_string();
             if merge_base.code == 0 && is_sha(&base_sha) {
                 merge_base_opt = Some(base_sha.clone());
@@ -1317,16 +1611,8 @@ fn classify_commits(
             verdict.insert(commit.clone(), "landed");
             continue;
         }
-        let containing = git(
-            path,
-            &[
-                "for-each-ref",
-                "--format=%(refname)",
-                "--contains",
-                commit,
-                &format!("refs/remotes/{remote}/"),
-            ],
-        )?;
+        let containing_refs = remote_refs_containing(path, remote, commit)?;
+        let containing = containing_refs.join("\n");
         if containing.lines().any(|line| !line.is_empty()) {
             verdict.insert(commit.clone(), "open");
         } else {
@@ -1335,7 +1621,9 @@ fn classify_commits(
     }
     if !remaining.is_empty() {
         if merge_base_opt.is_none() {
-            let merge_base = git_run(path, &["merge-base", head, landed_ref], false)?;
+            let resolved_landed =
+                fetched_tracking_tip(path, landed_ref).unwrap_or_else(|| landed_ref.to_string());
+            let merge_base = git_run(path, &["merge-base", head, &resolved_landed], false)?;
             let base_sha = merge_base.stdout.trim().to_string();
             if merge_base.code == 0 && is_sha(&base_sha) {
                 merge_base_opt = Some(base_sha);
@@ -1807,6 +2095,11 @@ fn unpushed_refusal(checkout_path: &Path, checkout: &Value, head: &str) -> Resul
         .and_then(Value::as_str)
         .unwrap_or_default();
     let same_named = format!("refs/remotes/{remote}/{branch}");
+    if fetched_tracking_tip(checkout_path, &same_named).is_some() {
+        return Ok(format!(
+            "checkout {name} HEAD {head} is not reachable from any refs/remotes/{remote}/* ref. A same-named remote ref exists but does not contain it; publish the branch before finishing"
+        ));
+    }
     let shown = git_run(
         checkout_path,
         &["show-ref", "--verify", "--quiet", &same_named],
@@ -2161,21 +2454,7 @@ pub(crate) fn assert_checkout_safe_judged(
             "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
         ));
     }
-    let refs_output = git(
-        &path,
-        &[
-            "for-each-ref",
-            "--format=%(refname)",
-            "--contains",
-            &head,
-            &format!("refs/remotes/{remote}/"),
-        ],
-    )?;
-    let remote_refs: Vec<String> = refs_output
-        .lines()
-        .filter(|line| !line.is_empty())
-        .map(str::to_string)
-        .collect();
+    let remote_refs: Vec<String> = remote_refs_containing(&path, &remote, &head)?;
     if let Some(sink) = accounting {
         // Per-commit accounting (#1364) replaces the HEAD-only gates.
         let start_point = checkout
@@ -2201,13 +2480,15 @@ pub(crate) fn assert_checkout_safe_judged(
     if remote_refs.is_empty() {
         return Err(unpushed_refusal(&path, checkout, &head)?);
     }
+    let resolved_landed =
+        fetched_tracking_tip(&path, &landed_ref).unwrap_or_else(|| landed_ref.clone());
     let verify = git_run(
         &path,
         &[
             "rev-parse",
             "--verify",
             "--quiet",
-            &format!("{landed_ref}^{{commit}}"),
+            &format!("{resolved_landed}^{{commit}}"),
         ],
         false,
     )?;
@@ -2218,7 +2499,7 @@ pub(crate) fn assert_checkout_safe_judged(
     }
     let ancestor = git_run(
         &path,
-        &["merge-base", "--is-ancestor", &head, &landed_ref],
+        &["merge-base", "--is-ancestor", &head, &resolved_landed],
         false,
     )?;
     if ancestor.code != 0 && ancestor.code != 1 {
@@ -2631,6 +2912,7 @@ fn prepare_finish_accounting(
                 .find(|item| item.get("slot").and_then(Value::as_str) == Some(slot))
         })
         .cloned()?;
+    register_foreign_commons(cfg, &record);
     if !record
         .get("handoff")
         .cloned()
@@ -2713,6 +2995,7 @@ pub(crate) fn finish_slot(
         })
         .cloned()
         .ok_or_else(|| format!("slot '{slot}' is not active on machine {selected}"))?;
+    register_foreign_commons(&cfg, &record);
     let generation = record
         .get("generation")
         .and_then(Value::as_i64)
