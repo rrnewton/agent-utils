@@ -1183,6 +1183,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       renderOutgoingEverywhere();
       return;
     }
+    // The hold is spent as it fires: a standing left in the map would keep the
+    // row reading as held (its timer gone, nothing to fire it) where the
+    // attempt it starts settles without arming another — a confirmation ask
+    // answered no-record leaves the send to the reader, not confirming (`#2869`).
+    outgoingRetries.delete(id);
     // A confirmation hold asks again and posts nothing (`#2869`): the resolve-only attempt, whose
     // answer settles the send or arms its next step, exactly as a settle ask from the stream does.
     if (waiting.confirmOnly) {
