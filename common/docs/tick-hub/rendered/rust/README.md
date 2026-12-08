@@ -38,6 +38,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
+`plan_due(config, state, now, fired)` and `tick-hub plan` list the headers of
+the reminders due and runnable at a clock, in config order, without running
+gates or health checks or writing fired state. A disabled ops-state lists
+nothing, and a reminder whose required flags are not set is excluded.
+
 ## Quick start
 
 Save this as `ops.yaml`:

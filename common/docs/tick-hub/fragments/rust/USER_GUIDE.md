@@ -25,3 +25,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Public modules expose the validated model, cadence state, line emitters,
 filesystem and subprocess probes, and the deterministic `run_tick` engine.
 Implement `GateRunner` and `FileAgeProbe` to inject controlled boundaries.
+
+## Planning without a tick
+
+`plan` lists what is due, and nothing more:
+
+```sh
+tick-hub plan --config ops.yaml --state host.yaml --now 3600
+```
+
+It accepts the tick inputs `--config`, `--state`, `--fired-state`, and
+`--now`, loads them read only, and prints the
+`[tick-hub: NAME · SCHEDULE]` header of every reminder due and runnable at
+that clock, one per line in config order. No gate or health check runs, no
+health, state, verdict, or summary line prints, and no state is written: an
+existing fired-state file keeps its exact bytes and a missing one stays
+missing. That missing case means nothing has fired, so every cadence is due.
+`--flush` is refused rather than ignored, as are the other tick-only options
+(`--current-tick-min`, `--report-pending`, `--no-header`).
+
+A disabled ops-state prints nothing. A due reminder whose `requires_flags`
+are missing or untruthy is not runnable and is excluded, with no suppressed
+record. Due and runnable is a planning verdict, not a prediction: a gate may
+still be quiet or fail, and deadline and `after`-edge skips belong to
+execution, so a listed reminder can still be skipped when the tick runs.
+
+The library form is `plan_due(config, state, now, fired)`. It carries the
+ops-state and fired map beside the config because the config alone holds no
+last-fired epochs, master switch, or flags; an empty fired map is
+never-fired for every reminder. It takes no gate runner or file-age probe
+and borrows the fired map shared, so it cannot run a gate or write state.

@@ -7,7 +7,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use crate::cadence::{load_fired_state, persist_fired_state};
-use crate::engine::run_tick_with_emit;
+use crate::engine::{plan_due, run_tick_with_emit};
 use crate::io::{config_from_json, config_from_yaml, config_to_json, config_to_yaml};
 use crate::model::{TickConfig, EVERY_TICK};
 use crate::probes::{wall_clock_now, GlobFileAgeProbe, SubprocessGateRunner};
@@ -68,6 +68,7 @@ fn root_help(c: Palette) -> String {
 positional arguments:\n\
   <command>\n\
     tick        run one tick (emit HEALTH/ACTION/NOTE/ERROR lines)\n\
+    plan        list due reminder headers only (no gates, no state write)\n\
     state       validate + show the ops-state's own lines\n\
     list        list the reminders + health checks\n\
     json        re-emit the config as canonical JSON\n\
@@ -83,6 +84,7 @@ options:\n\
   {}              {}\n\
   {}      {}\n\
   {}              {}\n\
+  {}              {}\n\
   {}             {}\n\n\
 {}\n\
 {}",
@@ -94,6 +96,8 @@ options:\n\
         c.dim("# one tick (dry-run: no state write)"),
         c.cyan("tick-hub tick --config ops.yaml --flush"),
         c.dim("# ...and persist the fired-state"),
+        c.cyan("tick-hub plan --config ops.yaml"),
+        c.dim("# due headers only; runs no gates"),
         c.cyan("tick-hub list --config ops.yaml"),
         c.dim("# reminders + health checks"),
         c.cyan("tick-hub state --state host.yaml"),
@@ -127,7 +131,8 @@ fn quickstart(c: Palette) -> String {
         title: \"backlog has {{count}} ready items (threshold {{threshold}})\"\n\n\
 {}\n\
   {}          {}\n\
-  {}  {}\n\n\
+  {}  {}\n\
+  {}          {}\n\n\
 {}  {}\n\
   HEALTH: <check> <ok|stale|missing> age_secs=<N|NA> threshold_secs=<N> detail=\"...\"\n\
   ACTION: <handler> [key=value ...] title=\"...\"\n\
@@ -136,8 +141,9 @@ fn quickstart(c: Palette) -> String {
 {}\n\
   Last-fired epochs and reserved __tick_hub_internal__.* retry diagnostics share\n\
   ./.tick-hub/state by default. The file is written\n\
-  only with {}; a dry run mutates nothing.\n\n\
-{}  0 = tick ran | 2 = bad usage / bad config or state file",
+  only with {}; a dry run mutates nothing. {} lists due reminder headers without\n\
+  running gates or health checks and never writes state, so it refuses {}.\n\n\
+{}  0 = tick or plan ran | 2 = bad usage / bad config or state file",
         banner(c),
         c.bold("The idea"),
         c.dim("- one heartbeat, many cadenced reminders, machine-readable output"),
@@ -149,9 +155,13 @@ fn quickstart(c: Palette) -> String {
         c.dim("# dry-run: print without persisting state"),
         c.cyan("tick-hub tick --config ops.yaml --flush"),
         c.dim("# persist per-reminder last-fired epochs"),
+        c.cyan("tick-hub plan --config ops.yaml"),
+        c.dim("# due headers only; no gates, no write"),
         c.bold("The output contract"),
         c.dim("(parse each independent line by its leading token)"),
         c.bold("Cadence and state"),
+        c.cyan("--flush"),
+        c.cyan("plan"),
         c.cyan("--flush"),
         c.bold("Exit codes")
     )
@@ -172,6 +182,20 @@ options:\n\
   --flush               persist the advanced fired-state\n\
   --report-pending      print CLEAN/SUPPRESSED verdicts for due reminders\n\
   --no-header           suppress the explanatory stderr banner"
+        ),
+        "plan" => format!(
+            "usage: {PROG} plan --config FILE [--state FILE] [--fired-state FILE] [--now EPOCH]\n\n\
+options:\n\
+  -h, --help            show this help message and exit\n\
+  --config FILE         reminder-set config; .yaml/.yml load as YAML, else JSON\n\
+  --state FILE          optional per-host ops-state YAML\n\
+  --fired-state FILE    cadence and reserved retry-diagnostic state file (read only)\n\
+  --now EPOCH           override the clock for deterministic runs\n\n\
+Print the header of every reminder due and runnable at that clock, one per line, in\n\
+config order, and nothing else. No gate or health check runs and no state is written;\n\
+a disabled ops-state prints nothing, and a reminder whose required flags are not set\n\
+is excluded. A missing fired-state means nothing has fired, so every cadence is due.\n\
+--flush is refused: plan never persists."
         ),
         "state" => format!(
             "usage: {PROG} state --state FILE [--current-tick-min N]\n\n\
@@ -303,6 +327,29 @@ fn parse_tick(args: &[String]) -> Result<TickArgs, String> {
     Ok(out)
 }
 
+/// Parse `plan`: the tick inputs (`--config`, `--state`, `--fired-state`,
+/// `--now`) through the same parser, with the tick-only options refused
+/// rather than ignored. `--flush` above all: plan never persists, so
+/// accepting it silently would promise a write that never happens.
+/// `--current-tick-min` only feeds a state record, `--report-pending`
+/// would add verdict lines, and `--no-header` has no banner to suppress.
+fn parse_plan(args: &[String]) -> Result<TickArgs, String> {
+    let out = parse_tick(args)?;
+    if out.flush {
+        return Err("--flush is not valid for plan: plan never persists fired-state".into());
+    }
+    if out.current_tick_min.is_some() {
+        return Err("--current-tick-min is not valid for plan: it does not affect dueness".into());
+    }
+    if out.report_pending {
+        return Err("--report-pending is not valid for plan: plan prints headers only".into());
+    }
+    if out.no_header {
+        return Err("--no-header is not valid for plan: plan prints no banner".into());
+    }
+    Ok(out)
+}
+
 fn parse_named_options(
     args: &[String],
     required: &str,
@@ -425,21 +472,16 @@ fn report_parse_error(stderr: &mut dyn Write, command: &str, error: &str) -> i32
     2
 }
 
-fn run_tick_command(
-    args: TickArgs,
-    c: Palette,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> i32 {
-    let config_path = Path::new(args.config.as_deref().expect("validated by parser"));
-    let config = match load_config(config_path) {
-        Ok(config) => config,
-        Err(error) => {
-            let _ = writeln!(stderr, "{PROG}: {error}");
-            return 2;
-        }
-    };
-    let (state, state_note) = match args.state.as_deref() {
+/// Load the config and ops-state a tick or a plan plans from, read only.
+///
+/// No `--state`, or a named file that is not there, falls back to the
+/// default enabled ops-state with a note saying so, exactly as a tick has
+/// always done; a present but invalid file is an error.
+fn load_tick_inputs(args: &TickArgs) -> Result<(TickConfig, OpsState, Option<String>), String> {
+    let config = load_config(Path::new(
+        args.config.as_deref().expect("validated by parser"),
+    ))?;
+    let (state, note) = match args.state.as_deref() {
         None => (
             OpsState::default(),
             Some("no --state file given; using the default enabled ops-state".to_string()),
@@ -450,13 +492,26 @@ fn run_tick_command(
                 "ops-state file {path} not found; using the default enabled ops-state"
             )),
         ),
-        Some(path) => match OpsState::load(path) {
-            Ok(state) => (state, None),
-            Err(error) => {
-                let _ = writeln!(stderr, "{PROG}: invalid ops-state {path}: {error}");
-                return 2;
-            }
-        },
+        Some(path) => (
+            OpsState::load(path).map_err(|error| format!("invalid ops-state {path}: {error}"))?,
+            None,
+        ),
+    };
+    Ok((config, state, note))
+}
+
+fn run_tick_command(
+    args: TickArgs,
+    c: Palette,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let (config, state, state_note) = match load_tick_inputs(&args) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            let _ = writeln!(stderr, "{PROG}: {error}");
+            return 2;
+        }
     };
     let path = fired_path(args.fired_state.as_deref());
     let fired = load_fired_state(&path);
@@ -513,6 +568,40 @@ fn run_tick_command(
     0
 }
 
+/// `plan`: print due headers only. Everything is loaded read only, no
+/// gate runner or file-age probe is constructed, and there is no persist
+/// path at all — a missing fired-state file stays missing, and an
+/// existing one keeps its exact bytes.
+fn run_plan_command(args: TickArgs, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
+    let (config, state, state_note) = match load_tick_inputs(&args) {
+        Ok(inputs) => inputs,
+        Err(error) => {
+            let _ = writeln!(stderr, "{PROG}: {error}");
+            return 2;
+        }
+    };
+    // A named ops-state file that was not there is worth a stderr note;
+    // headers remain the only stdout. No --state at all needs none.
+    if args.state.is_some() {
+        if let Some(note) = state_note {
+            let _ = writeln!(stderr, "{PROG}: {note}");
+        }
+    }
+    let fired = load_fired_state(&fired_path(args.fired_state.as_deref()));
+    for header in plan_due(
+        &config,
+        &state,
+        args.now.unwrap_or_else(wall_clock_now),
+        &fired,
+    ) {
+        if let Err(error) = writeln!(stdout, "{header}").and_then(|()| stdout.flush()) {
+            let _ = writeln!(stderr, "{PROG}: could not write plan: {error}");
+            return 1;
+        }
+    }
+    0
+}
+
 fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let c = Palette { enabled: color };
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
@@ -534,7 +623,7 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         .any(|arg| matches!(arg.as_str(), "-h" | "--help"))
         && matches!(
             command,
-            "tick" | "state" | "list" | "json" | "yaml" | "quickstart"
+            "tick" | "plan" | "state" | "list" | "json" | "yaml" | "quickstart"
         )
     {
         let _ = writeln!(stdout, "{}", command_help(command));
@@ -554,6 +643,10 @@ fn run_inner(args: &[String], color: bool, stdout: &mut dyn Write, stderr: &mut 
         }
         "tick" => match parse_tick(rest) {
             Ok(parsed) => run_tick_command(parsed, c, stdout, stderr),
+            Err(error) => report_parse_error(stderr, command, &error),
+        },
+        "plan" => match parse_plan(rest) {
+            Ok(parsed) => run_plan_command(parsed, stdout, stderr),
             Err(error) => report_parse_error(stderr, command, &error),
         },
         "state" => match parse_named_options(rest, "--state", true) {
@@ -703,6 +796,7 @@ mod tests {
         assert_eq!(code, 0);
         for token in [
             "tick",
+            "plan",
             "state",
             "list",
             "json",
@@ -725,6 +819,10 @@ mod tests {
                     "--report-pending",
                     "--no-header",
                 ],
+            ),
+            (
+                "plan",
+                &["--config", "--state", "--fired-state", "--now", "--flush"],
             ),
             ("state", &["--state", "--current-tick-min"]),
             ("list", &["--config"]),
@@ -1417,5 +1515,102 @@ mod tests {
         let (code, _, stderr) = invoke(&["state", "--state", "unused", "--current-tick-min", "0"]);
         assert_eq!(code, 2);
         assert!(stderr.contains("--current-tick-min: value must be positive"));
+    }
+
+    // #2944 tick-hub-plan-due
+    #[test]
+    fn plan_prints_headers_only_without_running_gates_or_writing_state() {
+        let config = temp_file("plan-placeholder.json", "{}");
+        let marker = config.with_extension("marker");
+        let body = r#"{"reminders":[{"name":"due","cadence_secs":3600,"gate":{"cmd":"touch __MARKER__","when":"success"},"emit":{"kind":"note","title":"d"}},{"name":"not_due","cadence_secs":3600,"emit":{"kind":"note","title":"n"}},{"name":"never","cadence_secs":7200,"emit":{"kind":"note","title":"v"}},{"name":"flagged","requires_flags":["absent"],"emit":{"kind":"note","title":"f"}}],"health_checks":[{"name":"fresh","glob":"/nonexistent/*","threshold_secs":100}]}"#
+            .replace("__MARKER__", &marker.display().to_string());
+        fs::write(&config, body).unwrap();
+        let state = temp_file("plan-state.yaml", "enabled: true\nflags:\n  other: true\n");
+        let fired = config.with_extension("state");
+        // Odd bytes on purpose: a rewrite in canonical form would differ.
+        fs::write(&fired, b"# keep me\ndue=0\nnot_due=1\ngarbage line").unwrap();
+        let fired_before = fs::read(&fired).unwrap();
+        let state_before = fs::read(&state).unwrap();
+        let args = [
+            "plan",
+            "--config",
+            &config.to_string_lossy(),
+            "--state",
+            &state.to_string_lossy(),
+            "--fired-state",
+            &fired.to_string_lossy(),
+            "--now",
+            "3600",
+        ];
+        let (code, stdout, stderr) = invoke(&args);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stdout,
+            "[tick-hub: due · every 3600s]\n[tick-hub: never · every 7200s]\n"
+        );
+        assert_eq!(stderr, "");
+        assert!(!marker.exists(), "plan must not invoke the gate runner");
+        assert_eq!(fs::read(&fired).unwrap(), fired_before);
+        assert_eq!(fs::read(&state).unwrap(), state_before);
+
+        // A missing fired-state is never-fired, and stays missing.
+        let missing = config.with_extension("missing-state");
+        let missing_text = missing.to_string_lossy();
+        let mut missing_args = args;
+        missing_args[6] = &missing_text;
+        let (code, stdout, stderr) = invoke(&missing_args);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(
+            stdout,
+            "[tick-hub: due · every 3600s]\n[tick-hub: not_due · every 3600s]\n[tick-hub: never · every 7200s]\n"
+        );
+        assert!(!missing.exists());
+        assert!(!marker.exists());
+
+        // Tick-only options are refused, --flush first of all.
+        for extra in [
+            vec!["--flush"],
+            vec!["--current-tick-min", "30"],
+            vec!["--report-pending"],
+            vec!["--no-header"],
+        ] {
+            let mut refused: Vec<&str> = args.to_vec();
+            refused.extend(extra);
+            let (code, stdout, stderr) = invoke(&refused);
+            assert_eq!(code, 2, "{refused:?}: {stderr}");
+            assert_eq!(stdout, "");
+            assert!(stderr.contains("is not valid for plan"), "{stderr}");
+        }
+        assert_eq!(fs::read(&fired).unwrap(), fired_before);
+        assert!(!marker.exists());
+        let _ = fs::remove_file(config);
+        let _ = fs::remove_file(state);
+        let _ = fs::remove_file(fired);
+    }
+
+    #[test]
+    fn plan_disabled_ops_state_prints_nothing() {
+        let config = temp_file(
+            "plan-disabled.json",
+            r#"{"reminders":[{"name":"r","emit":{"kind":"note","title":"t"}}]}"#,
+        );
+        let state = temp_file("plan-disabled.yaml", "enabled: false\n");
+        let fired = config.with_extension("state");
+        let (code, stdout, stderr) = invoke(&[
+            "plan",
+            "--config",
+            &config.to_string_lossy(),
+            "--state",
+            &state.to_string_lossy(),
+            "--fired-state",
+            &fired.to_string_lossy(),
+            "--now",
+            "10",
+        ]);
+        assert_eq!(code, 0, "{stderr}");
+        assert_eq!(stdout, "");
+        assert!(!fired.exists());
+        let _ = fs::remove_file(config);
+        let _ = fs::remove_file(state);
     }
 }

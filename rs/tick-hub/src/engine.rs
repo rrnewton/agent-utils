@@ -556,6 +556,103 @@ fn ops_state_header() -> String {
     format_tick_header("ops-state", "every tick")
 }
 
+/// Plan one tick's reminders in config order: the single due computation
+/// shared by [`run_tick`] and [`plan_due`], so the two cannot drift.
+///
+/// A disabled ops-state plans nothing. A due reminder whose
+/// `requires_flags` are not all truthy is not runnable: it is planned as
+/// suppressed only when `report_pending` asks for that record, and omitted
+/// otherwise. Cadence itself, including phased offsets and windows, is
+/// [`is_due`]'s alone.
+fn planned_reminders<'a>(
+    config: &'a TickConfig,
+    state: &OpsState,
+    now: i64,
+    fired: &BTreeMap<String, i64>,
+    report_pending: bool,
+) -> Vec<PlannedReminder<'a>> {
+    if !state.enabled {
+        return Vec::new();
+    }
+    let mut planned = Vec::new();
+    for reminder in &config.reminders {
+        if !is_due(
+            &reminder.name,
+            reminder.cadence_secs,
+            now,
+            fired,
+            reminder.cadence_offset_secs,
+            reminder.cadence_window_secs,
+        ) {
+            continue;
+        }
+        if !reminder
+            .requires_flags
+            .iter()
+            .all(|name| flag_truthy(&state.flags, name))
+        {
+            if report_pending {
+                let missing = reminder
+                    .requires_flags
+                    .iter()
+                    .filter(|name| !flag_truthy(&state.flags, name))
+                    .cloned()
+                    .collect::<Vec<_>>();
+                planned.push(PlannedReminder::Suppressed([
+                    reminder_header(reminder),
+                    format_suppressed(&reminder.name, &missing),
+                ]));
+            }
+            continue;
+        }
+        planned.push(PlannedReminder::Runnable(reminder));
+    }
+    planned
+}
+
+/// List the headers of every reminder due and runnable at `now`, one per
+/// reminder in config order: the dry-run plan for a tick.
+///
+/// This is all-due listing, not a tick. It takes no gate runner and no
+/// file-age probe, so it cannot run a gate or a health check, and it
+/// borrows `fired` shared, so it writes no fired state. The headers are
+/// exactly the `[tick-hub: NAME · SCHEDULE]` lines a tick opens those
+/// reminders' records with, and nothing else is listed: no health, state,
+/// `CLEAN:`/`SUPPRESSED:`, or summary lines.
+///
+/// The signature carries `state` and `fired` beside `config` because the
+/// config alone cannot answer dueness: it holds no last-fired epochs, no
+/// master switch, and no flags. Those are the same inputs [`run_tick`]
+/// plans from, and planning reuses its computation rather than restating
+/// it. In particular an empty `fired` map means no reminder has ever
+/// fired, so every cadence — phased ones included — is due, subject to
+/// the two rules below.
+///
+/// A disabled ops-state yields no headers, as a tick runs no reminders
+/// then. A due reminder whose `requires_flags` are missing or untruthy
+/// is not runnable and is excluded, with no suppressed record.
+///
+/// Due and runnable is a planning verdict, not a prediction of the tick:
+/// a gate may still be quiet or fail, and the execution-time deadline
+/// and `after`-edge skips are not applied here, so a listed reminder can
+/// still emit `SKIPPED:` (or nothing) when the tick actually runs.
+/// Config order is likewise the planning order, not the `after`-edge
+/// execution order.
+pub fn plan_due(
+    config: &TickConfig,
+    state: &OpsState,
+    now: i64,
+    fired: &BTreeMap<String, i64>,
+) -> Vec<String> {
+    planned_reminders(config, state, now, fired, false)
+        .into_iter()
+        .filter_map(|entry| match entry {
+            PlannedReminder::Runnable(reminder) => Some(reminder_header(reminder)),
+            PlannedReminder::Suppressed(_) => None,
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_evaluation(
     evaluation: &ReminderEvaluation<'_>,
@@ -841,39 +938,7 @@ fn run_tick_inner(
         .collect::<BTreeSet<_>>();
     prune_removed_render_failure_state(&mut new_fired, &reminder_names);
     if state.enabled {
-        let mut planned = Vec::new();
-        for reminder in &config.reminders {
-            if !is_due(
-                &reminder.name,
-                reminder.cadence_secs,
-                now,
-                fired,
-                reminder.cadence_offset_secs,
-                reminder.cadence_window_secs,
-            ) {
-                continue;
-            }
-            if !reminder
-                .requires_flags
-                .iter()
-                .all(|name| flag_truthy(&state.flags, name))
-            {
-                if report_pending {
-                    let missing = reminder
-                        .requires_flags
-                        .iter()
-                        .filter(|name| !flag_truthy(&state.flags, name))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    planned.push(PlannedReminder::Suppressed([
-                        reminder_header(reminder),
-                        format_suppressed(&reminder.name, &missing),
-                    ]));
-                }
-                continue;
-            }
-            planned.push(PlannedReminder::Runnable(reminder));
-        }
+        let planned = planned_reminders(config, state, now, fired, report_pending);
 
         // Deadline and after-edge configs evaluate serially in execution
         // (topological) order and render afterwards: a gate may only start
@@ -2597,5 +2662,108 @@ mod tests {
         ));
         assert!(!result.fired.contains_key("strict"));
         assert_eq!(result.fired.get("loose"), Some(&5));
+    }
+
+    // #2944 tick-hub-plan-due
+    #[test]
+    fn plan_due_lists_due_never_fired_and_every_tick_headers_only() {
+        let cadenced = |name: &str, cadence_secs: i64| Reminder {
+            cadence_secs,
+            ..Reminder::new(name, Emit::note(name))
+        };
+        let mut due = cadenced("due", 3_600);
+        // A gate is listed, never run: plan_due takes no runner to run it.
+        due.gate = Some(Gate::new("false"));
+        let phased = Reminder {
+            cadence_offset_secs: Some(1_800),
+            cadence_window_secs: Some(600),
+            ..cadenced("phased_outside_window", 3_600)
+        };
+        let config = TickConfig {
+            reminders: vec![
+                due,
+                cadenced("not_due", 3_600),
+                cadenced("never", 7_200),
+                cadenced("every", 0),
+                phased,
+            ],
+            health_checks: vec![HealthCheck::new("fresh", "/f", 100)],
+            ..TickConfig::default()
+        };
+        // At 3600: due hits its boundary, not_due is one second short,
+        // and phased is past its window despite a full cadence elapsed.
+        let fired = BTreeMap::from([
+            ("due".into(), 0),
+            ("not_due".into(), 1),
+            ("phased_outside_window".into(), 0),
+        ]);
+        assert_eq!(
+            plan_due(&config, &OpsState::default(), 3_600, &fired),
+            [
+                "[tick-hub: due · every 3600s]",
+                "[tick-hub: never · every 7200s]",
+                "[tick-hub: every · every tick]",
+            ]
+        );
+        assert_eq!(
+            fired,
+            BTreeMap::from([
+                ("due".into(), 0),
+                ("not_due".into(), 1),
+                ("phased_outside_window".into(), 0),
+            ]),
+            "planning must not advance fired state"
+        );
+        // Empty fired state is never-fired for all, phased included.
+        assert_eq!(
+            plan_due(&config, &OpsState::default(), 3_600, &BTreeMap::new()),
+            [
+                "[tick-hub: due · every 3600s]",
+                "[tick-hub: not_due · every 3600s]",
+                "[tick-hub: never · every 7200s]",
+                "[tick-hub: every · every tick]",
+                "[tick-hub: phased_outside_window · every 3600s at +1800s]",
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_due_excludes_missing_or_untruthy_flags_and_disabled_state() {
+        let flagged = |name: &str, flags: &[&str]| Reminder {
+            requires_flags: flags.iter().map(|flag| (*flag).to_string()).collect(),
+            ..Reminder::new(name, Emit::note(name))
+        };
+        let config = TickConfig {
+            reminders: vec![
+                flagged("missing_flag", &["on", "absent"]),
+                flagged("untruthy_flag", &["off"]),
+                flagged("runnable", &["on"]),
+                Reminder::new("plain", Emit::note("plain")),
+            ],
+            ..TickConfig::default()
+        };
+        let state = OpsState {
+            flags: BTreeMap::from([
+                ("on".into(), FlagValue::Bool(true)),
+                ("off".into(), FlagValue::Bool(false)),
+            ]),
+            ..OpsState::default()
+        };
+        assert_eq!(
+            plan_due(&config, &state, 10, &BTreeMap::new()),
+            [
+                "[tick-hub: runnable · every tick]",
+                "[tick-hub: plain · every tick]",
+            ],
+            "not-runnable reminders get no header and no suppressed line"
+        );
+        let disabled = OpsState {
+            enabled: false,
+            ..state
+        };
+        assert_eq!(
+            plan_due(&config, &disabled, 10, &BTreeMap::new()),
+            Vec::<String>::new()
+        );
     }
 }

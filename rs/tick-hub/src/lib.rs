@@ -22,8 +22,8 @@ pub use emit::{
     format_suppressed, HEALTH_STATUS_MISSING, HEALTH_STATUS_OK, HEALTH_STATUS_STALE,
 };
 pub use engine::{
-    evaluate_health, parse_kv_lines, render_emit, run_tick, run_tick_with_emit, TickResult,
-    UnresolvedPlaceholderError,
+    evaluate_health, parse_kv_lines, plan_due, render_emit, run_tick, run_tick_with_emit,
+    TickResult, UnresolvedPlaceholderError,
 };
 pub use io::{config_from_json, config_from_yaml, config_to_json, config_to_yaml, TickConfigError};
 pub use model::{
