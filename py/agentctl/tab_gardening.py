@@ -14,6 +14,7 @@ import json
 import os
 import subprocess
 import time
+import unicodedata
 from pathlib import Path
 
 PIN_FILE = "tab-hygiene.pin"
@@ -56,6 +57,22 @@ def _is_active(unit: str) -> tuple[str, str]:
     if status is None:
         return "unknown", stderr.strip() or "systemctl could not run"
     return "inactive", ""
+
+
+def _is_enabled(unit: str) -> bool | None:
+    """Whether one unit is systemd-enabled for boot; None only when
+    the probe cannot run at all (mirrors the Rust `is_enabled`)."""
+    status, stdout, _stderr = _run([_systemctl_program(), "--user", "is-enabled", unit])
+    if status is None:
+        return None
+    return stdout.strip() in {
+        "enabled", "enabled-runtime", "linked", "linked-runtime", "alias",
+    }
+
+
+def _has_control(text: str) -> bool:
+    """Any Cc control character, C1 included (Rust `is_control`)."""
+    return any(unicodedata.category(c) == "Cc" for c in text)
 
 
 def _show(unit: str, properties: str) -> dict[str, str] | None:
@@ -253,7 +270,7 @@ def _valid_scheduled(value: object) -> bool:
         assert isinstance(command, list)
         if not Path(command[0]).is_absolute():
             return False
-        if any(not arg or any(ord(c) < 32 or ord(c) == 127 for c in arg) for arg in command):
+        if any(not arg or _has_control(arg) for arg in command):
             return False
         timeout = entry.get("timeout_start_seconds")
         if timeout is not None and (not _is_u64(timeout) or timeout == 0 or timeout > 86_400):
@@ -272,8 +289,8 @@ def _valid_scheduled(value: object) -> bool:
         for key, item in environment.items():
             if not key or not all(c.isascii() and (c.isalnum() or c == "_") for c in key):
                 return False
-            if not isinstance(item, str) or any(
-                ord(c) < 32 or ord(c) == 127 or c in '"\\' for c in item
+            if not isinstance(item, str) or _has_control(item) or any(
+                c in '"\\' for c in item
             ):
                 return False
     return True
@@ -499,9 +516,22 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
     timer, timer_unknown = _is_active(timer_name)
     keeper_active = keeper == "active"
     timer_active = timer == "active"
+    # Boot presence (#2878 M3): systemd enablement plus the
+    # restore.json listing, probed like the Rust detection.
+    keeper_enabled = _is_enabled(KEEPER_UNIT)
+    timer_enabled = _is_enabled(timer_name)
+    _ok, restore_document = _read_json(registry / "restore.json")
+    restore_units: list[str] = []
+    if isinstance(restore_document, dict):
+        units = restore_document.get("units")
+        if isinstance(units, list):
+            restore_units = [unit for unit in units if isinstance(unit, str)]
     keeper_serves: bool | None = None
     keeper_state_dir: str | None = None
-    if keeper_active:
+    # The keeper's ExecStart is read while it runs and while it is
+    # enabled for boot: which registry it serves decides boot
+    # presence too.
+    if keeper_active or keeper_enabled is True:
         props = _show(KEEPER_UNIT, "ExecStart")
         if props is not None:
             served = _exec_registry(props.get("ExecStart", ""))
@@ -509,6 +539,12 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
                 keeper_serves = _same_path(served, registry)
             keeper_state_dir = _exec_flag_value(props.get("ExecStart", ""), "--state-dir")
     keeper_ours = keeper_active and keeper_serves is True
+    keeper_boot_present = (
+        keeper_enabled is True and keeper_serves is True
+    ) or (KEEPER_UNIT in restore_units and keeper_serves is not False)
+    timer_boot_present = timer_enabled is True or any(
+        unit in (timer_name, _timer_service(registry)) for unit in restore_units
+    )
     health: dict[str, object] | None = None
     health_path = _health_path()
     if health_path is not None:
@@ -567,7 +603,24 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
         if timer_closed is not None:
             last_pass["closed_bare_shells"] = timer_closed
 
-    def verdict(state: str, via: str, unit: str | None, detail: str) -> dict[str, object]:
+    def verdict(
+        state: str,
+        via: str,
+        unit: str | None,
+        detail: str,
+        problem: str | None = None,
+        fix: str | None = None,
+    ) -> dict[str, object]:
+        # An on verdict carrying a proven problem surfaces it in
+        # the detail and names its remedy as the fix (#2878 M3),
+        # mirroring the Rust status object.
+        if state == "on" and problem is not None:
+            detail = f"{detail}; {problem}"
+            fix_value: str | None = fix
+        else:
+            fix_value = fix if fix is not None else (
+                "agentctl tabs enable" if state == "off" else None
+            )
         return {
             "state": state,
             "via": via,
@@ -575,7 +628,7 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             "duty_tab_hygiene": duty_on if duty_known else None,
             "pin_reason": pin_reason,
             "last_pass": last_pass,
-            "fix": "agentctl tabs enable" if state == "off" else None,
+            "fix": fix_value,
             "detail": detail,
         }
 
@@ -587,7 +640,21 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
         return verdict("pinned-off", "none", None, f"pinned off: {pin_reason}")
     if keeper_ours and timer_active:
         return verdict(
-            "on", "watch", KEEPER_UNIT, "both the keeper and the timer are active"
+            "on",
+            "watch",
+            KEEPER_UNIT,
+            "both the keeper and the timer are active",
+            problem=(
+                f"both {KEEPER_UNIT} and {timer_name} are active; "
+                "exactly one runner may garden a registry"
+            ),
+            fix=(
+                f"disable one runner: systemctl --user disable --now {timer_name} "
+                "to keep the keeper (then run agentctl tabs enable to clear the "
+                f"timer's boot listing), or systemctl --user disable --now {KEEPER_UNIT} "
+                "to keep the timer (then run agentctl tabs enable --timer to clear "
+                "the keeper's boot listing), then rerun agentctl tabs check"
+            ),
         )
     if keeper_ours:
         if not duty_known:
@@ -601,12 +668,22 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
         problem = _health_problem(health, boot_id, now)
         if problem is not None:
             return verdict("off", "watch", KEEPER_UNIT, problem)
-        return verdict(
-            "on",
-            "watch",
-            KEEPER_UNIT,
-            "the keeper is active and its health is fresh with tab_hygiene on",
-        )
+        detail = "the keeper is active and its health is fresh with tab_hygiene on"
+        if timer_boot_present:
+            # On, but the timer also starts at boot: `tabs enable`
+            # clears the timer's boot presence.
+            return verdict(
+                "on",
+                "watch",
+                KEEPER_UNIT,
+                detail,
+                problem=(
+                    f"{timer_name} is enabled for boot while {KEEPER_UNIT} gardens; "
+                    "exactly one runner may garden a registry"
+                ),
+                fix="agentctl tabs enable",
+            )
+        return verdict("on", "watch", KEEPER_UNIT, detail)
     if keeper_active and keeper_serves is None and not timer_active:
         return verdict(
             "unknown",
@@ -647,12 +724,22 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
                 timer_name,
                 f"the timer's last pass is stale (last pass {now - same_boot_pass:.0f}s ago)",
             )
-        return verdict(
-            "on",
-            "timer",
-            timer_name,
-            "the tab-hygiene timer is active and its last pass completed",
-        )
+        detail = "the tab-hygiene timer is active and its last pass completed"
+        if keeper_boot_present:
+            # On, but the keeper also starts at boot:
+            # `tabs enable --timer` clears its boot presence.
+            return verdict(
+                "on",
+                "timer",
+                timer_name,
+                detail,
+                problem=(
+                    f"{KEEPER_UNIT} is enabled for boot while {timer_name} gardens; "
+                    "exactly one runner may garden a registry"
+                ),
+                fix="agentctl tabs enable --timer",
+            )
+        return verdict("on", "timer", timer_name, detail)
     if keeper == "unknown" or timer == "unknown":
         if keeper == "unknown":
             reason = f"the keeper unit cannot be probed: {keeper_unknown}"

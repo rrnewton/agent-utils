@@ -911,9 +911,48 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
     }
 }
 
+/// The both-runners-active remedy (#2878 S7): `tabs enable`
+/// refuses while both runners run, so the fix disables one runner
+/// first, then runs the kept runner's enable to clear the other
+/// runner's boot listing (`disable --now` drops systemd enablement
+/// but leaves a `restore.json` listing that would resurrect it).
+fn both_active_fix(timer_name: &str) -> String {
+    format!(
+        "disable one runner: systemctl --user disable --now {timer_name} to keep the keeper \
+         (then run agentctl tabs enable to clear the timer's boot listing), \
+         or systemctl --user disable --now {KEEPER_UNIT} to keep the timer \
+         (then run agentctl tabs enable --timer to clear the keeper's boot listing), \
+         then rerun agentctl tabs check"
+    )
+}
+
 /// The `tab_hygiene` object `status` and `list` carry per registry.
+/// An `on` verdict carrying a proven problem (the other runner
+/// boot-present, or both runners active) surfaces that problem in
+/// `detail` and names its remedy in `fix` (#2878 M3): boot-both
+/// must never read identical to clean while `tabs check` exits 1.
 #[must_use]
-pub fn status_object(facts: &RunnerFacts, verdict: &RunnerVerdict) -> Value {
+pub fn status_object(registry: &Path, facts: &RunnerFacts, verdict: &RunnerVerdict) -> Value {
+    let (detail, fix) = match (&verdict.problem, verdict.state) {
+        (Some(problem), "on") => {
+            let fix = if verdict.via == "watch" && facts.timer == UnitProbe::Active {
+                both_active_fix(&timer_unit(registry))
+            } else if verdict.via == "timer" {
+                "agentctl tabs enable --timer".to_owned()
+            } else {
+                "agentctl tabs enable".to_owned()
+            };
+            (format!("{}; {problem}", verdict.detail), json!(fix))
+        }
+        _ => (
+            verdict.detail.clone(),
+            if verdict.state == "off" {
+                json!("agentctl tabs enable")
+            } else {
+                Value::Null
+            },
+        ),
+    };
     json!({
         "state": verdict.state,
         "via": verdict.via,
@@ -921,8 +960,8 @@ pub fn status_object(facts: &RunnerFacts, verdict: &RunnerVerdict) -> Value {
         "duty_tab_hygiene": if facts.duty_known { json!(facts.duty_on) } else { Value::Null },
         "pin_reason": facts.pin.display_reason(),
         "last_pass": verdict.last_pass,
-        "fix": if verdict.state == "off" { json!("agentctl tabs enable") } else { Value::Null },
-        "detail": verdict.detail,
+        "fix": fix,
+        "detail": detail,
     })
 }
 
@@ -942,7 +981,7 @@ pub fn status_for(
 ) -> (RunnerFacts, RunnerVerdict, Value) {
     let facts = detect_runner(registry, host, health_path);
     let verdict = runner_verdict(&facts, registry);
-    let object = status_object(&facts, &verdict);
+    let object = status_object(registry, &facts, &verdict);
     (facts, verdict, object)
 }
 
@@ -1059,6 +1098,7 @@ struct CheckFacts {
 
 const APPLY_FIX: &str = "let the keeper garden it, or run one pass now: agentctl tabs --apply";
 const ENABLE_FIX: &str = "run agentctl tabs enable";
+const ENABLE_TIMER_FIX: &str = "run agentctl tabs enable --timer";
 
 /// Judge check facts into rows and an exit code. Pure: the same facts
 /// always judge alike, which is what lets `team verify` delegate here
@@ -1078,17 +1118,20 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
     } else if let Some(problem) = &facts.verdict.problem {
         // Both runners active (#2878 S7): `tabs enable` refuses in
         // that state, so the fix names disabling one runner first.
+        // Boot-both on the timer side (#2878 M3): plain
+        // `tabs enable` refuses while the timer runs and steers to
+        // a runner switch, while `tabs enable --timer` clears the
+        // keeper's boot presence directly, so name that.
         let both_active =
             facts.runner["keeper"]["active"] == true && facts.runner["timer"]["active"] == true;
         let fix = if both_active {
-            format!(
-                "disable one runner: systemctl --user disable --now {} to keep the keeper, \
-                 or systemctl --user disable --now {KEEPER_UNIT} to keep the timer, \
-                 then rerun agentctl tabs check",
+            both_active_fix(
                 facts.runner["timer"]["unit"]
                     .as_str()
-                    .unwrap_or("the tab-hygiene timer")
+                    .unwrap_or("the tab-hygiene timer"),
             )
+        } else if facts.verdict.state == "on" && facts.verdict.via == "timer" {
+            ENABLE_TIMER_FIX.to_owned()
         } else {
             ENABLE_FIX.to_owned()
         };
@@ -1900,60 +1943,106 @@ fn state_command(registry: &Path) -> String {
 /// earlier; a keeper serving another registry is never disabled
 /// (only this registry's restore listing is dropped). An unprovable
 /// boot presence refuses before anything is written, so that refusal
-/// changes nothing.
+/// changes nothing. Every failure returns the refusal pair (reason,
+/// next command) so the caller reports the same `refused` +
+/// `next_command` shape as every other enable refusal (#2878 S2): a
+/// disable or restore-removal failure names its next step too, and
+/// rerunning the enable converges (the clear is idempotent).
 fn clear_other_runner(
     registry: &Path,
     host: &dyn Host,
     facts: &RunnerFacts,
     want_timer: bool,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), (String, String)> {
     if want_timer {
         match (facts.keeper_enabled, facts.keeper_serves) {
             (Some(true), None) => {
-                return Err(format!(
-                    "{KEEPER_UNIT} is enabled for boot but cannot be proven to serve this registry; \
-                     next: inspect it with systemctl --user show {KEEPER_UNIT} -p ExecStart, \
-                     disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+                return Err((
+                    format!(
+                        "{KEEPER_UNIT} is enabled for boot but cannot be proven to serve this registry"
+                    ),
+                    format!(
+                        "inspect it with systemctl --user show {KEEPER_UNIT} -p ExecStart, \
+                         disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+                    ),
                 ));
             }
             (None, _) => {
-                return Err(format!(
-                    "cannot prove whether {KEEPER_UNIT} is enabled for boot; \
-                     next: run systemctl --user is-enabled {KEEPER_UNIT}, \
-                     disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+                return Err((
+                    format!("cannot prove whether {KEEPER_UNIT} is enabled for boot"),
+                    format!(
+                        "run systemctl --user is-enabled {KEEPER_UNIT}, \
+                         disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+                    ),
                 ));
             }
             (Some(true), Some(true)) => systemctl_ok(
                 &systemctl(host, &["disable", KEEPER_UNIT]),
                 "disabling the keeper for boot",
-            )?,
+            )
+            .map_err(|error| {
+                (
+                    error,
+                    format!(
+                        "disable it manually (systemctl --user disable {KEEPER_UNIT}), \
+                         then rerun agentctl tabs enable --timer"
+                    ),
+                )
+            })?,
             _ => {}
         }
         remove_restore_units(registry, &[KEEPER_UNIT])
             .map(|_| ())
             .map_err(|error| {
-                format!("removing {KEEPER_UNIT} from restore.json units failed: {error}")
+                (
+                    format!("removing {KEEPER_UNIT} from restore.json units failed: {error}"),
+                    format!(
+                        "remove {KEEPER_UNIT} from restore.json units in the registry, \
+                         fixing restore.json if it cannot be read or written, \
+                         then rerun agentctl tabs enable --timer"
+                    ),
+                )
             })
     } else {
         let timer = timer_unit(registry);
         let service = timer_service_unit(registry);
         match facts.timer_enabled {
             None => {
-                return Err(format!(
-                    "cannot prove whether {timer} is enabled for boot; \
-                     next: run systemctl --user is-enabled {timer}, \
-                     disable it if it is enabled, then rerun agentctl tabs enable"
+                return Err((
+                    format!("cannot prove whether {timer} is enabled for boot"),
+                    format!(
+                        "run systemctl --user is-enabled {timer}, \
+                         disable it if it is enabled, then rerun agentctl tabs enable"
+                    ),
                 ));
             }
             Some(true) => systemctl_ok(
                 &systemctl(host, &["disable", &timer]),
                 "disabling the timer for boot",
-            )?,
+            )
+            .map_err(|error| {
+                (
+                    error,
+                    format!(
+                        "disable it manually (systemctl --user disable {timer}), \
+                         then rerun agentctl tabs enable"
+                    ),
+                )
+            })?,
             Some(false) => {}
         }
         remove_restore_units(registry, &[&timer, &service])
             .map(|_| ())
-            .map_err(|error| format!("removing {timer} from restore.json units failed: {error}"))
+            .map_err(|error| {
+                (
+                    format!("removing {timer} from restore.json units failed: {error}"),
+                    format!(
+                        "remove {timer} and {service} from restore.json units in the registry, \
+                         fixing restore.json if it cannot be read or written, \
+                         then rerun agentctl tabs enable"
+                    ),
+                )
+            })
     }
 }
 
@@ -2068,7 +2157,7 @@ pub fn tabs_enable<A: ManagedApi + ?Sized>(
             "dry_run": dry.listing,
             "unit": desired_unit,
             "runner": runner_name,
-            "tab_hygiene": status_object(&facts, &verdict),
+            "tab_hygiene": status_object(registry, &facts, &verdict),
         }),
         exit_code: 1,
     };
@@ -2110,7 +2199,7 @@ fn finish_enable(
             "dry_run": dry.listing,
             "unit": desired_unit,
             "runner": runner_name,
-            "tab_hygiene": status_object(&facts, &verdict),
+            "tab_hygiene": status_object(registry, &facts, &verdict),
         }),
         exit_code: 1,
     };
@@ -2157,7 +2246,7 @@ fn finish_enable(
                 "unit": desired_unit,
                 "runner": runner_name,
                 "state_command": state_command(registry),
-                "tab_hygiene": status_object(&facts, &verdict),
+                "tab_hygiene": status_object(registry, &facts, &verdict),
             }),
             exit_code: 0,
         };
@@ -2197,21 +2286,10 @@ fn finish_enable(
     // Exactly one runner at boot too (#2878 M3): a stopped other
     // runner that is systemd-enabled or restore-listed would
     // resurrect beside the new one, so clear its boot presence
-    // before installing. A failure here reports like any post-gate
-    // failure and starts nothing.
-    if let Err(error) = clear_other_runner(registry, host, &facts, options.timer) {
-        return CommandReport {
-            document: json!({
-                "schema": ENABLE_SCHEMA,
-                "enabled": false,
-                "error": error,
-                "dry_run": dry.listing,
-                "unit": desired_unit,
-                "runner": runner_name,
-                "tab_hygiene": status_object(&facts, &verdict),
-            }),
-            exit_code: 1,
-        };
+    // before installing. A failure here refuses in the same shape
+    // as every other refusal (#2878 S2) and starts nothing.
+    if let Err((reason, next)) = clear_other_runner(registry, host, &facts, options.timer) {
+        return refused(reason, next);
     }
     let install_options = crate::units::InstallOptions {
         dest: options.dest.clone(),
@@ -2238,7 +2316,7 @@ fn finish_enable(
                     "dry_run": dry.listing,
                     "unit": desired_unit,
                     "runner": runner_name,
-                    "tab_hygiene": status_object(&facts, &verdict),
+                    "tab_hygiene": status_object(registry, &facts, &verdict),
                 }),
                 exit_code: 1,
             };
@@ -2253,7 +2331,7 @@ fn finish_enable(
             "unit": desired_unit,
             "runner": runner_name,
             "install": install,
-            "tab_hygiene": status_object(&facts, &verdict),
+            "tab_hygiene": status_object(registry, &facts, &verdict),
         }),
         exit_code: 1,
     };
@@ -2337,7 +2415,7 @@ fn finish_enable(
                         "runner": runner_name,
                         "state_command": state_command(registry),
                         "install": install,
-                        "tab_hygiene": status_object(&current, &current_verdict),
+                        "tab_hygiene": status_object(registry, &current, &current_verdict),
                     }),
                     exit_code: 0,
                 };
@@ -2363,7 +2441,7 @@ fn finish_enable(
             "unit": desired_unit,
             "runner": runner_name,
             "install": install,
-            "tab_hygiene": status_object(&current, &current_verdict),
+            "tab_hygiene": status_object(registry, &current, &current_verdict),
         }),
         exit_code: 1,
     }
@@ -2381,23 +2459,36 @@ pub fn tabs_disable(
 ) -> CommandReport {
     let reason = reason.trim();
     if reason.is_empty() {
+        let next = "rerun agentctl tabs disable --reason '<why tab gardening is off>'";
         return CommandReport {
             document: json!({
                 "schema": DISABLE_SCHEMA,
                 "disabled": false,
-                "refused": "--reason must name why tab gardening is off (an empty reason is refused)",
+                "refused": format!("--reason must name why tab gardening is off (an empty reason is refused); next: {next}"),
+                "next_command": next,
             }),
             exit_code: 1,
         };
     }
     let before = detect_runner(registry, host, health_path);
     let mut errors: Vec<String> = Vec::new();
+    // A failed step names its next command too (#2878 S2), in the
+    // same field the enable refusals carry.
+    let mut next_command: Option<String> = None;
     if let Err(error) = write_pin(registry, reason) {
         errors.push(format!("writing the pin failed: {error}"));
+        next_command = Some(format!(
+            "make {} writable so the pin can be written, then rerun agentctl tabs disable with the same --reason",
+            registry.display()
+        ));
     }
     if errors.is_empty() {
         if let Err(error) = set_tab_hygiene_duty(registry, false) {
             errors.push(format!("setting the tab_hygiene duty off failed: {error}"));
+            next_command = Some(
+                "fix watch.json or restore.json in the registry so the tab_hygiene duty can be set off, then rerun agentctl tabs disable with the same --reason"
+                    .to_owned(),
+            );
         }
     }
     let mut timer_disabled = false;
@@ -2407,7 +2498,13 @@ pub fn tabs_disable(
             "disabling the timer",
         ) {
             Ok(()) => timer_disabled = true,
-            Err(error) => errors.push(error),
+            Err(error) => {
+                errors.push(error);
+                next_command = Some(format!(
+                    "disable the timer manually (systemctl --user disable --now {}), then rerun agentctl tabs disable with the same --reason",
+                    timer_unit(registry)
+                ));
+            }
         }
     }
     let after = detect_runner(registry, host, health_path);
@@ -2423,7 +2520,8 @@ pub fn tabs_disable(
             "duty_tab_hygiene": if after.duty_known { json!(after.duty_on) } else { Value::Null },
             "timer_disabled": timer_disabled,
             "errors": errors,
-            "tab_hygiene": status_object(&after, &after_verdict),
+            "next_command": next_command,
+            "tab_hygiene": status_object(registry, &after, &after_verdict),
         }),
         exit_code: if errors.is_empty() { 0 } else { 1 },
     }
@@ -2675,6 +2773,7 @@ mod tests {
         timer_pass_done: std::cell::Cell<bool>,
         write_health_on_start: std::cell::Cell<bool>,
         fail_systemctl: std::cell::Cell<bool>,
+        fail_disable: std::cell::Cell<bool>,
         calls: std::cell::RefCell<Vec<Vec<String>>>,
     }
 
@@ -2693,6 +2792,7 @@ mod tests {
                 timer_pass_done: std::cell::Cell::new(false),
                 write_health_on_start: std::cell::Cell::new(true),
                 fail_systemctl: std::cell::Cell::new(false),
+                fail_disable: std::cell::Cell::new(false),
                 calls: std::cell::RefCell::new(Vec::new()),
             }
         }
@@ -2854,6 +2954,11 @@ mod tests {
                     .unwrap();
                     ok("")
                 }
+                "disable" if self.fail_disable.get() => CommandOutcome {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "disable refused by the manager".to_owned(),
+                },
                 "disable" => {
                     // The unit is the last word: `disable --now UNIT`
                     // and `disable UNIT` both land here.
@@ -3060,7 +3165,7 @@ mod tests {
         assert_eq!(verdict.via, "none");
         assert!(verdict.problem.is_some());
         assert_eq!(off_warning(&verdict), Some(OFF_WARNING));
-        let object = status_object(&facts(), &verdict);
+        let object = status_object(registry, &facts(), &verdict);
         assert_eq!(object["fix"], "agentctl tabs enable");
         // Healthy keeper: on via watch, last pass from health.
         let mut on = facts();
@@ -3132,7 +3237,27 @@ mod tests {
         both.timer = UnitProbe::Active;
         let verdict = runner_verdict(&both, registry);
         assert_eq!(verdict.state, "on");
-        assert!(verdict.problem.unwrap().contains("exactly one runner"));
+        assert!(verdict
+            .problem
+            .clone()
+            .unwrap()
+            .contains("exactly one runner"));
+        // Status surfaces the problem and its remedy (#2878 M3).
+        let object = status_object(registry, &both, &verdict);
+        assert!(
+            object["detail"]
+                .as_str()
+                .unwrap()
+                .contains("exactly one runner"),
+            "{object}"
+        );
+        assert!(
+            object["fix"]
+                .as_str()
+                .unwrap()
+                .contains("disable one runner"),
+            "{object}"
+        );
         // Boot presence alone is the same conflict (#2878 M3): a
         // healthy keeper beside a boot-enabled timer reads on with
         // the boot problem, and a timer pass beside a restore-listed
@@ -3149,6 +3274,22 @@ mod tests {
                 .contains("enabled for boot"),
             "{verdict:?}"
         );
+        // Boot-both must not read identical to clean in status
+        // (#2878 M3): the detail carries the boot problem and the
+        // fix names the enable that clears the timer's boot
+        // presence, where clean reads fix null.
+        let clean = status_object(registry, &on, &runner_verdict(&on, registry));
+        let object = status_object(registry, &boot_both, &verdict);
+        assert_ne!(object["detail"], clean["detail"], "{object}");
+        assert!(
+            object["detail"]
+                .as_str()
+                .unwrap()
+                .contains("enabled for boot"),
+            "{object}"
+        );
+        assert_eq!(object["fix"], "agentctl tabs enable", "{object}");
+        assert_eq!(clean["fix"], Value::Null, "{clean}");
         let mut timer_boot_both = facts();
         timer_boot_both.timer = UnitProbe::Active;
         timer_boot_both.timer_last_pass = Some(NOW - 60.0);
@@ -3164,6 +3305,17 @@ mod tests {
                 .contains("enabled for boot"),
             "{verdict:?}"
         );
+        // Timer-side boot-both names `tabs enable --timer`, which
+        // clears the keeper's boot presence directly (#2878 M3).
+        let object = status_object(registry, &timer_boot_both, &verdict);
+        assert!(
+            object["detail"]
+                .as_str()
+                .unwrap()
+                .contains("enabled for boot"),
+            "{object}"
+        );
+        assert_eq!(object["fix"], "agentctl tabs enable --timer", "{object}");
         // A keeper enabled for another registry is no boot conflict.
         timer_boot_both.keeper_serves = Some(false);
         timer_boot_both.keeper_enabled = Some(true);
@@ -3176,7 +3328,7 @@ mod tests {
         assert_eq!(verdict.problem, None);
         assert_eq!(off_warning(&verdict), None);
         assert_eq!(
-            status_object(&pinned, &verdict)["pin_reason"],
+            status_object(registry, &pinned, &verdict)["pin_reason"],
             "manual layout"
         );
         // systemctl cannot run: unknown, never off.
@@ -3334,6 +3486,45 @@ mod tests {
         assert!(fix.contains("disable one runner"), "{fix}");
         assert!(fix.contains("agentctl-tab-hygiene-x.timer"), "{fix}");
         assert!(fix.contains(KEEPER_UNIT), "{fix}");
+        // Keeping one runner converges (#2878 M3): the fix then
+        // runs the kept runner's enable, which clears the other
+        // runner's restore listing that `disable --now` leaves.
+        assert!(fix.contains("agentctl tabs enable --timer"), "{fix}");
+        assert!(fix.contains("boot listing"), "{fix}");
+        // Boot-both fixes name the enable that clears the other
+        // runner's boot presence (#2878 M3): the timer side names
+        // `tabs enable --timer`, never plain `tabs enable`, which
+        // refuses while the timer runs.
+        let mut timer_boot = check_facts();
+        let mut timer_boot_facts = facts();
+        timer_boot_facts.timer = UnitProbe::Active;
+        timer_boot_facts.timer_last_pass = Some(NOW - 60.0);
+        timer_boot_facts.timer_pass_boot = Some(BOOT.to_owned());
+        timer_boot_facts.restore_units = vec![KEEPER_UNIT.to_owned()];
+        timer_boot.verdict = runner_verdict(&timer_boot_facts, Path::new("/reg"));
+        timer_boot.runner = json!({
+            "via": "timer",
+            "keeper": {"unit": KEEPER_UNIT, "active": false},
+            "timer": {"unit": "agentctl-tab-hygiene-x.timer", "active": true},
+        });
+        let (violations, _, _, exit) = evaluate_check(&timer_boot);
+        assert_eq!(exit, 1);
+        assert_eq!(violations[0].fix.as_deref(), Some(ENABLE_TIMER_FIX));
+        let mut watch_boot = check_facts();
+        let mut watch_boot_facts = facts();
+        watch_boot_facts.keeper = UnitProbe::Active;
+        watch_boot_facts.keeper_serves = Some(true);
+        watch_boot_facts.health = Some(fresh_health());
+        watch_boot_facts.timer_enabled = Some(true);
+        watch_boot.verdict = runner_verdict(&watch_boot_facts, Path::new("/reg"));
+        watch_boot.runner = json!({
+            "via": "watch",
+            "keeper": {"unit": KEEPER_UNIT, "active": true},
+            "timer": {"unit": "agentctl-tab-hygiene-x.timer", "active": false},
+        });
+        let (violations, _, _, exit) = evaluate_check(&watch_boot);
+        assert_eq!(exit, 1);
+        assert_eq!(violations[0].fix.as_deref(), Some(ENABLE_FIX));
         // Unproven alone exits 2; a proven violation wins over it.
         let mut unproven_only = check_facts();
         unproven_only.incomplete = vec!["record lane-a unreadable".to_owned()];
@@ -4016,11 +4207,43 @@ mod tests {
             &enable_options(&root, true),
         );
         assert_eq!(report.exit_code, 1, "{}", report.document);
+        // The refusal shape (#2878 S2): `refused` + `next_command`,
+        // never a bare `error` a machine consumer keying on the
+        // refusal fields would miss.
         assert!(
-            report.document["error"]
+            report.document.get("error").is_none(),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
                 .as_str()
                 .unwrap()
                 .contains("cannot be proven to serve this registry"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("; next: "),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("systemctl --user show"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("rerun agentctl tabs enable --timer"),
             "{}",
             report.document
         );
@@ -4049,14 +4272,197 @@ mod tests {
         );
         assert_eq!(report.exit_code, 1, "{}", report.document);
         assert!(
-            report.document["error"]
+            report.document.get("error").is_none(),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
                 .as_str()
                 .unwrap()
                 .contains("cannot prove whether"),
             "{}",
             report.document
         );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("systemctl --user is-enabled"),
+            "{}",
+            report.document
+        );
         assert_eq!(dir_snapshot(&root), before, "refusal wrote a file");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enable_switch_clear_failures_refuse_with_next_commands() {
+        // The systemd disable itself fails (#2878 S2): the refusal
+        // names the manual disable and the rerun, installs nothing.
+        let (root, registry, client) = clean_fixture("switch-disable-fail");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        record_restore_unit(&registry, KEEPER_UNIT).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_enabled.set(true);
+        host.fail_disable.set(true);
+        let before = dir_snapshot(&root);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, true),
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert!(
+            report.document.get("error").is_none(),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("disabling the keeper for boot failed"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("systemctl --user disable agent-watch.service"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("rerun agentctl tabs enable --timer"),
+            "{}",
+            report.document
+        );
+        assert_eq!(dir_snapshot(&root), before, "refusal wrote a file");
+        assert!(!root.join("units").exists(), "refusal installed units");
+        let _ = fs::remove_dir_all(root);
+        // The restore-listing removal fails: restore.json cannot be
+        // read as a file, so clearing the timer's listing refuses
+        // with the restore.json next step, through finish_enable.
+        let (root, registry, _client) = clean_fixture("switch-restore-fail");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        fs::remove_file(registry.join("restore.json")).unwrap();
+        fs::create_dir(registry.join("restore.json")).unwrap();
+        let dry = DryRunFacts {
+            listing: json!({"own_workspace": "w1"}),
+            own_workspace: Some("w1".to_owned()),
+            own_reason: None,
+            incomplete: Vec::new(),
+            proposed: Vec::new(),
+            pane_facts: Vec::new(),
+            agents: Vec::new(),
+            evidence: crate::tabs::Evidence::complete("w1"),
+            panes: Vec::new(),
+            order_tabs: Vec::new(),
+            order_from_socket: true,
+            ranked: Vec::new(),
+            unreadable_panes: Vec::new(),
+        };
+        let mut runner_facts = facts();
+        runner_facts.timer_enabled = Some(false);
+        let verdict = runner_verdict(&runner_facts, &registry);
+        let report = finish_enable(
+            &registry,
+            &host,
+            &enable_options(&root, false),
+            dry,
+            runner_facts,
+            verdict,
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert!(
+            report.document.get("error").is_none(),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("from restore.json units failed"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("restore.json units"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("rerun agentctl tabs enable"),
+            "{}",
+            report.document
+        );
+        assert!(!root.join("units").exists(), "refusal installed units");
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enable_timer_converges_the_keep_timer_restore_listing() {
+        // The S7 keep-timer path (#2878 M3): the timer gardens and
+        // the keeper is only restore-listed (its systemd enablement
+        // already dropped by `disable --now`). Boot-both reads on
+        // with the problem, and `tabs enable --timer` clears the
+        // listing so the next boot starts one runner.
+        let (root, registry, client) = clean_fixture("keep-timer-converge");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        record_restore_unit(&registry, KEEPER_UNIT).unwrap();
+        record_restore_unit(&registry, &timer_unit(&registry)).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.timer_active.set(true);
+        host.timer_enabled.set(true);
+        host.timer_pass_done.set(true);
+        fs::write(
+            registry.join(crate::restore::TAB_HYGIENE_STATE_FILE),
+            json!({
+                "schema": "agentctl-tab-hygiene/v1",
+                "checked_at": NOW,
+                "boot_id": BOOT,
+                "bare_shell_since": {},
+                "orphan_tab_since": {},
+                "closed_bare_shells": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (_facts, verdict, object) =
+            status_for(&registry, &host, Some(&root.join("watch/health.json")));
+        assert_eq!(verdict.state, "on", "{verdict:?}");
+        assert_eq!(object["fix"], "agentctl tabs enable --timer", "{object}");
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, true),
+        );
+        assert_eq!(report.exit_code, 0, "{}", report.document);
+        let units = RestoreConfig::load(&registry).unwrap().units;
+        assert!(!units.contains(&KEEPER_UNIT.to_owned()), "{units:?}");
+        assert!(units.contains(&timer_unit(&registry)), "{units:?}");
+        let (_facts, verdict, object) =
+            status_for(&registry, &host, Some(&root.join("watch/health.json")));
+        assert_eq!(verdict.problem, None, "{verdict:?}");
+        assert_eq!(object["fix"], Value::Null, "{object}");
         let _ = fs::remove_dir_all(root);
     }
 
@@ -4119,9 +4525,25 @@ mod tests {
         let (root, registry, _client) = clean_fixture("disable");
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
         host.keeper_healthy();
-        // Empty reason refused, nothing written.
+        // Empty reason refused, nothing written, next named.
         let report = tabs_disable(&registry, &host, "  ", Some(&host.health_path));
         assert_eq!(report.exit_code, 1);
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("--reason"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("; next: "),
+            "{}",
+            report.document
+        );
         assert!(!registry.join(PIN_FILE).exists());
         let report = tabs_disable(&registry, &host, "manual layout", Some(&host.health_path));
         assert_eq!(report.exit_code, 0, "{}", report.document);
@@ -4176,6 +4598,33 @@ mod tests {
         assert_eq!(report.document["disabled"], false);
         assert!(registry.join(PIN_FILE).exists(), "pin must still land");
         assert_eq!(report.document["duty_tab_hygiene"], Value::Null);
+        // The failed step names its next command (#2878 S2).
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("tabs disable"),
+            "{}",
+            report.document
+        );
+        let _ = fs::remove_dir_all(root);
+        // A failed timer disable names the manual disable.
+        let (root, registry, _client) = clean_fixture("disable-timer-fail");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.timer_active.set(true);
+        host.fail_disable.set(true);
+        let report = tabs_disable(&registry, &host, "off for now", Some(&host.health_path));
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert_eq!(report.document["disabled"], false);
+        assert_eq!(report.document["timer_disabled"], false);
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("disable --now"),
+            "{}",
+            report.document
+        );
         let _ = fs::remove_dir_all(root);
     }
 

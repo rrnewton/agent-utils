@@ -21,10 +21,14 @@ def _fake_systemctl(
     timer_failed: bool = False,
     timer_started: bool = True,
     keeper_state_dir: Path | None = None,
+    keeper_enabled: bool = False,
+    timer_enabled: bool = False,
 ) -> None:
     script = tmp_path / "systemctl"
     keeper_active = "active" if keeper else "inactive"
     timer_active = "active" if timer else "inactive"
+    keeper_boot = "enabled" if keeper_enabled else "disabled"
+    timer_boot = "enabled" if timer_enabled else "disabled"
     result = "exit-code" if timer_failed else "success"
     started = "2026-12-08 00:00:00 UTC" if timer_started else ""
     state_dir = f" --state-dir {keeper_state_dir}" if keeper_state_dir else ""
@@ -32,6 +36,10 @@ def _fake_systemctl(
         "#!/bin/sh\n"
         'if [ "$2" = "is-active" ]; then\n'
         f'  case "$3" in agent-watch.service) echo {keeper_active};; *) echo {timer_active};; esac\n'
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$2" = "is-enabled" ]; then\n'
+        f'  case "$3" in agent-watch.service) echo {keeper_boot};; *) echo {timer_boot};; esac\n'
         "  exit 0\n"
         "fi\n"
         'if [ "$2" = "show" ] && [ "$3" = "agent-watch.service" ]; then\n'
@@ -216,7 +224,10 @@ def test_both_runners_active_is_on_via_watch(
     status = tab_hygiene_status(registry)
     assert status["state"] == "on"
     assert status["via"] == "watch"
-    assert status["detail"] == "both the keeper and the timer are active"
+    # Status surfaces the conflict problem and its remedy (#2878 M3).
+    assert "both the keeper and the timer are active" in str(status["detail"])
+    assert "exactly one runner" in str(status["detail"])
+    assert "disable one runner" in str(status["fix"])
     # The keeper is the judged runner and names no pass without a
     # health file; the conflicting timer's pass is not borrowed.
     assert status["last_pass"] is None
@@ -320,3 +331,119 @@ def test_relative_xdg_state_home_falls_back_to_home(
         "closed_bare_shells": [],
     }))
     assert tab_hygiene_status(registry)["state"] == "on"
+
+
+def _healthy_keeper(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    state = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    health = state / "agentctl" / "watch" / "health.json"
+    health.parent.mkdir(parents=True)
+    health.write_text(json.dumps({
+        "checked_at": time.time(),
+        "boot_id": _boot(),
+        "duties": {"tab_hygiene": True},
+        "closed_bare_shells": [],
+    }))
+
+
+def test_boot_both_keeper_surfaces_timer_boot_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Healthy keeper beside a boot-enabled timer (#2878 M3): on,
+    # but the detail carries the boot problem and the fix names
+    # the enable that clears it — never identical to clean.
+    registry = _registry(tmp_path)
+    _fake_systemctl(
+        tmp_path, monkeypatch, keeper=True, registry=registry, timer_enabled=True
+    )
+    _healthy_keeper(tmp_path, monkeypatch)
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on"
+    assert status["via"] == "watch"
+    assert "enabled for boot" in str(status["detail"])
+    assert status["fix"] == "agentctl tabs enable"
+    # Clean keeper: no boot presence, fix null, plain detail.
+    _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
+    clean = tab_hygiene_status(registry)
+    assert clean["fix"] is None
+    assert clean["detail"] != status["detail"]
+
+
+def test_boot_both_timer_surfaces_keeper_boot_presence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Timer gardens beside a restore-listed keeper: the fix names
+    # `tabs enable --timer`, which clears the keeper's listing.
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, timer=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot=_boot(), checked_at=time.time())
+    (registry / "restore.json").write_text(json.dumps({
+        "schema": "agentctl-restore/v1",
+        "units": ["agent-watch.service"],
+    }))
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on"
+    assert status["via"] == "timer"
+    assert "enabled for boot" in str(status["detail"])
+    assert status["fix"] == "agentctl tabs enable --timer"
+    # A systemd-enabled keeper serving this registry is the same
+    # boot presence without the restore listing.
+    (registry / "restore.json").unlink()
+    _fake_systemctl(
+        tmp_path, monkeypatch, timer=True, registry=registry, keeper_enabled=True
+    )
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on"
+    assert status["fix"] == "agentctl tabs enable --timer"
+
+
+def test_timer_pass_with_no_boot_id_counts_when_fresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A pass naming no boot counts when fresh, as health does
+    # (#2878 M2); the Rust verdict covers this, the mirror must too.
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, timer=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    (registry / "tab-hygiene.json").write_text(json.dumps({
+        "schema": "agentctl-tab-hygiene/v1",
+        "checked_at": time.time(),
+        "closed_bare_shells": [],
+    }))
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on"
+    assert status["via"] == "timer"
+
+
+def test_scheduled_c1_controls_are_rejected_like_rust(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # C1 controls (U+0080-U+009F) are Cc controls the Rust loader
+    # rejects via is_control; the mirror rejects them too, so the
+    # duty reads unknown with a keeper active.
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    def scheduled(command: list[str], environment: dict[str, str]) -> None:
+        (registry / "restore.json").write_text(json.dumps({
+            "schema": "agentctl-restore/v1",
+            "scheduled": [{
+                "name": "nightly",
+                "on_calendar": "daily",
+                "command": command,
+                "environment": environment,
+            }],
+        }))
+
+    scheduled(["/bin/true", "plain"], {"MODE": "plain"})
+    assert tab_hygiene_status(registry)["duty_tab_hygiene"] is True
+    scheduled(["/bin/true", "bad\u0085arg"], {"MODE": "plain"})
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "unknown", status
+    assert status["duty_tab_hygiene"] is None
+    scheduled(["/bin/true"], {"MODE": "bad\u009fvalue"})
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "unknown", status
+    assert status["duty_tab_hygiene"] is None

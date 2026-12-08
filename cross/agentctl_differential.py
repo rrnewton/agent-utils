@@ -84,9 +84,10 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         return "<CONVERSATION_UUID>"
     if isinstance(value, str):
         # The per-registry timer unit hashes the registry path, which
-        # differs between the two case roots by construction (#2878).
-        if re.fullmatch(r"agentctl-tab-hygiene-[0-9a-f]{12}\.(timer|service)", value):
-            return "<TAB_HYGIENE_UNIT>"
+        # differs between the two case roots by construction (#2878),
+        # whether it stands alone or is named inside a detail or fix.
+        value = re.sub(r"agentctl-tab-hygiene-[0-9a-f]{12}\.(timer|service)",
+                       "<TAB_HYGIENE_UNIT>", value)
         # A receipt command names its own edition's surface (#2874): the
         # Rust edition prints `agentctl receipt NAME ID`, the Python
         # edition (which has no receipt command) prints its receipt
@@ -910,11 +911,24 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
         'if [ "$2" = "is-active" ]; then\n'
         '  case "$3" in\n'
         '    agent-watch.service) '
-        'if [ "$mode" = keeper ] || [ "$mode" = both ]; then echo active; else echo inactive; fi;;\n'
+        'if [ "$mode" = keeper ] || [ "$mode" = both ] || [ "$mode" = keeper-timer-boot ]; '
+        "then echo active; else echo inactive; fi;;\n"
         '    *.timer) '
         'if [ "$mode" = timer ] || [ "$mode" = timer-never ] || [ "$mode" = both ]; '
         "then echo active; else echo inactive; fi;;\n"
         "    *) echo inactive;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$2" = "is-enabled" ]; then\n'
+        '  case "$3" in\n'
+        '    agent-watch.service) '
+        'if [ "$mode" = keeper ] || [ "$mode" = both ] || [ "$mode" = keeper-timer-boot ]; '
+        "then echo enabled; else echo disabled; fi;;\n"
+        '    *.timer) '
+        'if [ "$mode" = timer ] || [ "$mode" = both ] || [ "$mode" = keeper-timer-boot ]; '
+        "then echo enabled; else echo disabled; fi;;\n"
+        "    *) echo disabled;;\n"
         "  esac\n"
         "  exit 0\n"
         "fi\n"
@@ -947,6 +961,15 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
         status = _json(outcome)
         hygiene = status.get("tab_hygiene") if isinstance(status, dict) else None
         return hygiene if isinstance(hygiene, dict) else {}
+
+    prior_restore: dict[Path, bytes | None] = {}
+
+    def restore_prior_restore() -> None:
+        for registry, contents in prior_restore.items():
+            if contents is None:
+                (registry / "restore.json").unlink(missing_ok=True)
+            else:
+                (registry / "restore.json").write_bytes(contents)
 
     try:
         # Off: no runner active.
@@ -985,15 +1008,63 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
         hygiene = status_of(python)
         report.require(f"{label}/tab-hygiene-both-on",
                        hygiene.get("state") == "on" and hygiene.get("via") == "watch"
-                       and hygiene.get("detail") == "both the keeper and the timer are active",
+                       and "both the keeper and the timer are active" in str(hygiene.get("detail"))
+                       and "exactly one runner" in str(hygiene.get("detail"))
+                       and "disable one runner" in str(hygiene.get("fix")),
                        f"both-runners state not reported: {hygiene!r}")
+        # Boot-both, keeper side (#2878 M3): a healthy keeper beside
+        # a boot-enabled timer reads on with the boot problem in the
+        # detail and the clearing enable as the fix, in both
+        # editions — never identical to clean.
+        mode_file.write_text("keeper-timer-boot")
+        state_home = scratch / "state"
+        health = state_home / "agentctl" / "watch" / "health.json"
+        health.parent.mkdir(parents=True, exist_ok=True)
+        os.environ["XDG_STATE_HOME"] = str(state_home)
+        health.write_text(json.dumps({
+            "checked_at": time.time(),
+            "boot_id": boot,
+            "duties": {"tab_hygiene": True},
+            "closed_bare_shells": [],
+        }))
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-boot-both-watch",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-boot-both-watch-on",
+                       hygiene.get("state") == "on" and hygiene.get("via") == "watch"
+                       and "enabled for boot" in str(hygiene.get("detail"))
+                       and hygiene.get("fix") == "agentctl tabs enable",
+                       f"keeper boot-both not reported: {hygiene!r}")
+        # Boot-both, timer side: the timer gardens beside a keeper
+        # listed in restore.json units; the fix names the timer
+        # enable that clears that listing.
+        mode_file.write_text("timer")
+        timer_state(boot, time.time())
+        for registry in registries:
+            restore_path = registry / "restore.json"
+            prior_restore[registry] = (
+                restore_path.read_bytes() if restore_path.exists() else None
+            )
+            restore_path.write_text(json.dumps({
+                "schema": "agentctl-restore/v1",
+                "units": ["agent-watch.service"],
+            }))
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-boot-both-timer",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-boot-both-timer-on",
+                       hygiene.get("state") == "on" and hygiene.get("via") == "timer"
+                       and "enabled for boot" in str(hygiene.get("detail"))
+                       and hygiene.get("fix") == "agentctl tabs enable --timer",
+                       f"timer boot-both not reported: {hygiene!r}")
+        restore_prior_restore()
         # Stale keeper health: the detail carries a seconds-ago count
         # computed at run time, so pin the judged state per edition
         # rather than byte equality of that count.
         mode_file.write_text("keeper")
         state_home = scratch / "state"
         health = state_home / "agentctl" / "watch" / "health.json"
-        health.parent.mkdir(parents=True)
+        health.parent.mkdir(parents=True, exist_ok=True)
         os.environ["XDG_STATE_HOME"] = str(state_home)
         health.write_text(json.dumps({
             "checked_at": time.time() - 10_000,
@@ -1037,6 +1108,7 @@ def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: 
                        and hygiene.get("duty_tab_hygiene") is None,
                        f"invalid config not unknown: {hygiene!r}")
     finally:
+        restore_prior_restore()
         for registry in registries:
             (registry / "watch.json").unlink(missing_ok=True)
             (registry / "tab-hygiene.json").unlink(missing_ok=True)
