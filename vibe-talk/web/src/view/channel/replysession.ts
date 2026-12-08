@@ -1728,8 +1728,11 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // below can stand the scroll where it was (`#2119`). The clamp can only take
     // the room and the stream gap around it, so the room plus a gap's slack is
     // kept; where the scroll has room to spare the spacer collapses on the next
-    // scroll, having moved nothing.
-    if (restore && !footed && list && roomPx > 0.5) {
+    // scroll, having moved nothing. A Quote reply's post is the one held this
+    // way: a plain reply put down at the foot leaves the stream as it always
+    // has, its room closing under the answered row rather than standing as a
+    // blank band between the newest row and the outbox.
+    if (restore && !footed && quoted && list && roomPx > 0.5) {
       const needed = scrollBefore + area.clientHeight - area.scrollHeight;
       if (needed > 0.5 || scrollBefore >= area.scrollHeight - area.clientHeight - roomPx) {
         keepCloseSpacer(list, area, Math.ceil(roomPx) + 16);
