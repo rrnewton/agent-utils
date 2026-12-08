@@ -4639,11 +4639,22 @@ def _mcp_stdio(harness: Harness, report: Report) -> None:
             content = result.get("content") if isinstance(result, dict) else None
             text = content[0].get("text") if isinstance(content, list) and content \
                 and isinstance(content[0], dict) else None
+            # MCP tool text is the CLI's stdout with its stderr appended
+            # (#2878): the tab-hygiene off warning rides that stderr in
+            # both editions, so strip the exact line before parsing the
+            # JSON payload, and compare warning agreement separately.
+            warning = "agentctl: warning: tab hygiene is off; run `agentctl tabs enable` to turn it on\n"
+            warned = isinstance(text, str) and text.endswith(warning)
+            if warned:
+                text = text[: -len(warning)]
             try:
                 live_texts.append(_normalize(json.loads(text)) if isinstance(text, str) else text)
             except ValueError:
                 live_texts.append(text)
+            if warned:
+                live_texts.append(("tab-hygiene-warning",))
         contents.append(live_texts)
+    payloads = [item for item in contents[0] if item != ("tab-hygiene-warning",)] if contents else []
     report.require(
         "mcp/live/tools",
         python.returncode == rust.returncode == 0
@@ -4653,8 +4664,9 @@ def _mcp_stdio(harness: Harness, report: Report) -> None:
                 and reply["result"].get("isError") is False
                 for reply in (*python_replies, *rust_replies))
         and contents[0] == contents[1]
-        and isinstance(contents[0][0], list) and len(contents[0][0]) == 1
-        and isinstance(contents[0][1], dict) and contents[0][1].get("name") == "worker"
+        and len(payloads) == 3
+        and isinstance(payloads[0], list) and len(payloads[0]) == 1
+        and isinstance(payloads[1], dict) and payloads[1].get("name") == "worker"
         and all(_submission_count(root, "mcp followup") == 1
                 for root in (live.python_root, live.rust_root)),
         f"MCP tools against a live registry diverged: python={python!r} rust={rust!r}",
