@@ -325,3 +325,137 @@ def test_recovery_command_carries_marker_not_value() -> None:
         error, prefix="agentctl", registry="/registry", herdr_bin="herdr")
     assert FAKE_TOKEN not in message
     assert f"--expected-token={token_marker(FAKE_TOKEN)}" in message
+
+
+def test_json_classifies_tokens_by_meaning_not_enumeration() -> None:
+    """#2743 r6 B1: synonyms and long forms of token keys mask; stored
+    error text masks token-shaped runs; identifier keys and non-token
+    token-named values stay exact."""
+    shown = redact_token_values({
+        "record_token": FAKE_TOKEN,
+        "generation_token": FAKE_TOKEN,
+        "token_value": FAKE_TOKEN,
+        "recordToken": FAKE_TOKEN,
+        "tokens": [FAKE_TOKEN],
+        "headless": {"takeover": {"token": FAKE_TOKEN}},
+        "error": f"generation {FAKE_TOKEN} was replaced; see .revives/abc123xy/new/agent.json",
+        "message_id": FAKE_TOKEN,
+        "token_env": "AGENT_TOKEN",
+        "token_count": 3,
+    })
+    assert isinstance(shown, dict)
+    marker = token_marker(FAKE_TOKEN)
+    assert shown["record_token"] == marker
+    assert shown["generation_token"] == marker
+    assert shown["token_value"] == marker
+    assert shown["recordToken"] == marker
+    assert shown["tokens"] == [marker]
+    assert shown["headless"] == {"takeover": {"token": marker}}
+    error = shown["error"]
+    assert isinstance(error, str)
+    assert marker in error
+    assert token_marker("abc123xy") in error
+    assert FAKE_TOKEN not in error
+    assert shown["message_id"] == FAKE_TOKEN
+    assert shown["token_env"] == "AGENT_TOKEN"
+    assert shown["token_count"] == 3
+
+
+def test_relative_archive_rows_mask_fail_closed() -> None:
+    """#2743 r6 B1/B2: registry-relative archive rows mask like
+    absolute ones, unshaped loader-valid tokens included; a
+    NAME-stale-<record sha256> segment stays readable."""
+    digest = "a" * 64
+    shown = redact_token_values({
+        "name": "worker",
+        "files": [
+            {"file": "archive/worker-abc123xy/queue/processed/a.json", "matches": 1},
+            {"file": f"archive/worker-stale-{digest}/queue/processed/b.json", "matches": 1},
+        ],
+        "evidence": [{"queue": "worker (archived as worker-abc123xy)", "state": "processed"}],
+    })
+    assert isinstance(shown, dict)
+    files = shown["files"]
+    assert isinstance(files, list)
+    assert files[0]["file"] == f"archive/worker-{token_marker('abc123xy')}/queue/processed/a.json"
+    assert files[1]["file"] == f"archive/worker-stale-{digest}/queue/processed/b.json"
+    evidence = shown["evidence"]
+    assert isinstance(evidence, list)
+    assert evidence[0]["queue"] == f"worker (archived as worker-{token_marker('abc123xy')})"
+
+
+def test_validation_error_masks_revives_path(tmp_path: Path) -> None:
+    """#2743 r6 B2: a record read from .revives/<token>/new names the
+    marker, not the token, when validation refuses it."""
+    from agentctl.subagents import AgentRecord
+
+    token = "abc123xy"
+    path = tmp_path / ".revives" / token / "new" / "agent.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps({"schema": 1}), encoding="utf-8")
+    path.chmod(0o600)
+    with pytest.raises(AgentDeliveryError) as caught:
+        AgentRecord.load(path, "worker")
+    assert token_marker(token) in str(caught.value)
+    assert token not in str(caught.value).replace(token_marker(token), "")
+
+
+def test_rename_journal_exists_error_masks_the_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions, _token, _registry = _adopt(tmp_path, monkeypatch)
+    journal = {
+        "schema": "agentctl-rename/v1", "token": "abc123xy", "old": "worker",
+        "new": "reviewer", "adapter": "herdr", "pane_id": "w1:p1",
+        "tab_id": "w1:t1", "terminal_id": None, "workspace_id": "w1",
+        "journal_id": "0123456789abcdef0123456789abcdef",
+        "started_at": 1760000000.25,
+    }
+    manager = sessions
+    manager._write_rename_journal(journal)  # noqa: SLF001
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager._write_rename_journal(journal)  # noqa: SLF001
+    assert "already exists" in str(caught.value)
+    assert token_marker("abc123xy") in str(caught.value)
+
+
+def test_doctor_output_masks_details(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#2743 r6 N3: doctor JSON goes through the same shown-form as
+    every other result print."""
+    _sessions, _token, registry = _adopt(tmp_path, monkeypatch)
+
+    class DoctorSessions:
+        alias_used = None
+
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def doctor(self, *, repair_labels: bool = False) -> dict[str, object]:
+            return {"clean": False, "rows": [{
+                "name": "worker", "findings": ["record-unreadable"],
+                "detail": "invalid agent record: /r/.revives/abc123xy/new/agent.json",
+            }]}
+
+    monkeypatch.setattr(cli, "Sessions", DoctorSessions)
+    assert cli.main(["--registry", registry, "doctor"]) == 1
+    shown = json.loads(capsys.readouterr().out)
+    detail = shown["rows"][0]["detail"]
+    assert token_marker("abc123xy") in detail
+    assert "abc123xy" not in detail
+
+
+def test_display_path_masks_only_the_generation_component() -> None:
+    from agentctl.agent import display_path
+
+    token = "0123456789abcdef0123456789abcdef"
+    assert display_path(
+        f"/r/archive/worker-{token}/queue/inbox/1796397645818201107-3660124.json"
+    ) == f"/r/archive/worker-{token_marker(token)}/queue/inbox/1796397645818201107-3660124.json"
+    assert display_path(
+        f"/r/archive/worker-{token}/.renames/{token}.json"
+    ) == f"/r/archive/worker-{token_marker(token)}/.renames/{token_marker(token)}.json"
+    assert display_path("/r/.revives/abc123xy/new/agent.json") == (
+        f"/r/.revives/{token_marker('abc123xy')}/new/agent.json")

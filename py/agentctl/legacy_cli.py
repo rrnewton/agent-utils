@@ -20,7 +20,7 @@ if _PKG_PARENT not in sys.path:
     sys.path.insert(0, _PKG_PARENT)
 
 from agentctl import __version__, sender_header
-from agentctl.agent import Target, drain, read, send, status
+from agentctl.agent import Target, _shown_error, display_path, drain, read, send, status
 from agentctl.client import HerdrClient
 from agentctl.errors import AgentPending, AgentPossiblySubmitted, HerdrRunError
 from agentctl.subagents import ManagedAgents
@@ -221,7 +221,7 @@ def _message(args: argparse.Namespace) -> str:
             with open(args.file, encoding="utf-8") as handle:
                 return handle.read()
         except (OSError, UnicodeError) as exc:
-            raise ValueError(f"cannot read message artifact {args.file}: {exc}") from exc
+            raise ValueError(f"cannot read message artifact {display_path(args.file)}: {_shown_error(exc)}") from exc
     if args.text is None:
         raise ValueError("send needs message text or --file")
     return str(args.text)
@@ -309,14 +309,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stdout.write(read(client, target, lines=args.lines))
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
+        from agentctl.subagents import redact_token_values
+
+        pending = {
+            "outcome": exc.outcome,
+            "message_id": exc.message_id,
+            "artifact": exc.artifact,
+            "error": str(exc),
+            "safe_to_retry": isinstance(exc, AgentPending),
+        }
         json.dump(
-            {
-                "outcome": exc.outcome,
-                "message_id": exc.message_id,
-                "artifact": exc.artifact,
-                "error": str(exc),
-                "safe_to_retry": isinstance(exc, AgentPending),
-            },
+            pending if getattr(args, "show_tokens", False) else redact_token_values(pending),
             sys.stdout,
             indent=2,
             sort_keys=True,
@@ -337,7 +340,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_record_sha256=args.expected_record_sha256,
             ), file=sys.stderr)
         else:
-            print(f"herdr-agent: {exc}", file=sys.stderr)
+            print(f"herdr-agent: {_shown_error(exc)}", file=sys.stderr)
         return exc.exit_code if isinstance(exc, HerdrRunError) else 2
 
 

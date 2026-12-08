@@ -15,6 +15,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from agentctl import __version__, registry_layout, sender_header
+from agentctl.agent import _shown_error
 from agentctl.client import HerdrClient
 from agentctl.errors import AgentPending, AgentPossiblySubmitted, HerdrRunError
 from agentctl.legacy_cli import _ascii_float, _bounded_uint
@@ -652,7 +653,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise ValueError(f"{key.replace('_', '-')} must be positive")
         if args.command == "migrate-layout":
             report = registry_layout.migrate(Path(args.registry), apply=args.apply, wait=args.wait)
-            print(json.dumps(report, indent=2, sort_keys=True))
+            print(json.dumps(_shown(report, args), indent=2, sort_keys=True))
             return 1 if report["left"] or report["conflicts"] else 0
         if args.command == "kill-pid":
             from agentctl.killpid import KillRefused, run_kill_pid
@@ -836,7 +837,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "drain":
             from dataclasses import asdict
             outcome = sessions.drain(name, **options)
-            print(json.dumps(asdict(outcome), indent=2, sort_keys=True))
+            print(json.dumps(_shown(asdict(outcome), args), indent=2, sort_keys=True))
             return 75 if outcome.blocked else (76 if outcome.quarantined else 0)
         elif args.command == "goal":
             result = sessions.goal(name, _text(args, optional=True), goal_command=_goal_command(args), **options)
@@ -905,7 +906,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = sessions.redact(name, literal, include_archived=args.include_archived, dry_run=args.dry_run, no_backup=args.no_backup)
         elif args.command == "doctor":
             report = sessions.doctor(repair_labels=args.repair_labels)
-            print(json.dumps(report, indent=2, sort_keys=True))
+            print(json.dumps(_shown(report, args), indent=2, sort_keys=True))
             return 0 if report["clean"] else 1
         elif args.command == "bind-session":
             result = sessions.bind_session(name, args.session, goal_command=_goal_command(args))
@@ -954,8 +955,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(_shown(result, args), indent=2, sort_keys=True))
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
-        print(json.dumps({"outcome": exc.outcome, "message_id": exc.message_id,
-            "artifact": exc.artifact, "error": str(exc), "safe_to_retry": isinstance(exc, AgentPending)}, sort_keys=True))
+        print(json.dumps(_shown({"outcome": exc.outcome, "message_id": exc.message_id,
+            "artifact": exc.artifact, "error": str(exc), "safe_to_retry": isinstance(exc, AgentPending)}, args), sort_keys=True))
         if args.command == "stop":
             print(stop_refusal_message(
                 exc, prefix="agentctl", registry=args.registry, herdr_bin=args.herdr_bin,
@@ -971,7 +972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 expected_record_sha256=args.expected_record_sha256,
             ), file=sys.stderr)
         else:
-            print(f"agentctl: {exc}", file=sys.stderr)
+            print(f"agentctl: {_shown_error(exc)}", file=sys.stderr)
         return exc.exit_code if isinstance(exc, HerdrRunError) else 2
 
 

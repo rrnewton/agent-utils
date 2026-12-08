@@ -129,28 +129,51 @@ def expected_token_shape(value: str) -> bool:
 _ID_KEYS = frozenset({"message_id", "session", "session_id", "request_id", "goal_message_id"})
 
 
-def _collect_tokens(value: object, parent: str, tokens: list[str]) -> None:
+def _normalized_key(key: str) -> str:
+    return "".join(c.lower() for c in key if c.isascii() and c.isalnum())
+
+
+def _loader_valid(value: str) -> bool:
+    return (bool(value) and len(value) <= 80 and not value.startswith("sha256:")
+            and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in value))
+
+
+def _is_token_key(key: str) -> bool:
+    return _normalized_key(key).endswith("token")
+
+
+def _is_token_list_key(key: str) -> bool:
+    return _normalized_key(key).endswith("tokens")
+
+
+_STORED_ERROR_KEYS = frozenset({"error", "detail", "message", "delivery_error", "last_error", "reason", "warning", "startup_warning"})
+
+
+def _collect_tokens(value: object, parent: str, tokens: list[str], ids: list[str]) -> None:
+    # Classification is by meaning, not by an enumerated key list
+    # (#2743 r6): a key ending in token holds a token, one ending in
+    # tokens a token list, a revive chain list holds generation
+    # tokens, and any other key naming a token holds one when its
+    # value has the loader-valid token charset. The takeover nonce
+    # is a token value like any other: nothing needs it printed.
     if isinstance(value, dict):
         for key, item in value.items():
-            if key in ("token", "previous_token", "designated_token", "new_token", "old_token") and parent != "takeover":
-                if isinstance(item, str):
+            if _is_token_key(key):
+                if isinstance(item, str) and item:
                     tokens.append(item)
-            elif key == "former_tokens" and isinstance(item, list):
-                tokens.extend(str(v) for v in item)
-            _collect_tokens(item, key, tokens)
+            elif _is_token_list_key(key) and isinstance(item, list):
+                tokens.extend(v for v in item if isinstance(v, str))
+            elif key == "chain" and isinstance(item, list):
+                tokens.extend(v for v in item if isinstance(v, str) and _loader_valid(v))
+            elif "token" in _normalized_key(key):
+                if isinstance(item, str) and _loader_valid(item):
+                    tokens.append(item)
+            if key in _ID_KEYS and isinstance(item, str) and len(item) >= 8:
+                ids.append(item)
+            _collect_tokens(item, key, tokens, ids)
     elif isinstance(value, list):
         for item in value:
-            _collect_tokens(item, parent, tokens)
-
-
-def _token_shaped(candidate: str, tokens: list[str]) -> bool:
-    if candidate in tokens:
-        return True
-    parts = candidate.split("-")
-    if len(parts) == 2 and len(parts[0]) >= 10 and all(p.isdigit() for p in parts):
-        return True
-    return len(candidate) == 32 and "-" not in candidate and all(
-        c in "0123456789abcdef" for c in candidate)
+            _collect_tokens(item, parent, tokens, ids)
 
 
 def _scrub_string(text: str, tokens: list[str], name: object) -> str:
@@ -158,43 +181,70 @@ def _scrub_string(text: str, tokens: list[str], name: object) -> str:
     for token in tokens:
         if len(token) >= 8 and token in out:
             out = out.replace(token, token_marker(token))
-    if isinstance(name, str) and name and "/archive/" in out:
+    # An archive component NAME-<token> in archive context (a path
+    # through archive/, a registry-relative archive/ row, or an
+    # "archived as" evidence entry): the segment after the agent's
+    # own name is a token by construction and masks regardless of
+    # shape, except NAME-stale-<record sha256>, which holds a digest.
+    if isinstance(name, str) and name:
         prefix = name + "-"
         rebuilt = ""
         rest = out
         while True:
-            head, sep, tail = rest.partition("/archive/")
-            if not sep:
+            at = rest.find(prefix)
+            if at < 0:
                 rebuilt += rest
                 break
-            rebuilt += head + sep
-            if tail.startswith(prefix):
-                candidate = tail[len(prefix):].split("/")[0]
-                if candidate and not candidate.startswith("sha256:") and _token_shaped(candidate, tokens):
-                    rebuilt += prefix + token_marker(candidate)
-                    rest = tail[len(prefix) + len(candidate):]
-                    continue
-            rebuilt += prefix if tail.startswith(prefix) else ""
-            rest = tail[len(prefix):] if tail.startswith(prefix) else tail
+            before = rest[:at]
+            after = rest[at + len(prefix):]
+            end_match = re.search(r"[\s/\)\]\"']", after)
+            token_len = end_match.start() if end_match else len(after)
+            candidate = after[:token_len]
+            archive_context = (before == "archive/" or before.endswith("/archive/")
+                               or before.endswith("archived as "))
+            stale_digest = (candidate.startswith("stale-")
+                            and len(candidate) == len("stale-") + 64
+                            and all(c in "0123456789abcdef" for c in candidate[len("stale-"):]))
+            token, suffix = (candidate[:-len("-adopt-failed")], "-adopt-failed") if candidate.endswith("-adopt-failed") else (candidate, "")
+            if archive_context and not stale_digest and token and not token.startswith("sha256:"):
+                rebuilt += before + prefix + token_marker(token) + suffix
+                rest = after[token_len:]
+            else:
+                rebuilt += before + prefix
+                rest = after
         out = rebuilt
+    # Token-bearing path contexts anywhere in the string (stored
+    # error text naming .revives/<token>/new, journal paths, and the
+    # like) mask fail-closed through the shared scan.
+    if any(needle in out for needle in (".revives/", ".renames/", ".abandoned/", "archive/", "archived as ")):
+        out = display_token_shapes(out)
     return out
 
 
 def redact_token_values(value: object) -> object:
     """Copy a printed result with every record-token value replaced by its marker."""
     tokens: list[str] = []
-    _collect_tokens(value, "", tokens)
+    ids: list[str] = []
+    _collect_tokens(value, "", tokens, ids)
     unique = sorted(set(tokens), key=lambda t: (-len(t), t))
+    unique_ids = sorted(set(ids), key=lambda t: (-len(t), t))
 
     def walk(item: object, parent: str, name: object) -> object:
         if isinstance(item, dict):
-            own = item.get("name") if isinstance(item.get("name"), str) else name
+            own = item.get("name") if isinstance(item.get("name"), str) else (
+                item.get("agent") if isinstance(item.get("agent"), str) else name)
             out: dict[str, object] = {}
             for key, sub in item.items():
-                if key in ("token", "previous_token", "designated_token", "new_token", "old_token") and parent != "takeover" and isinstance(sub, str):
+                if _is_token_key(key) and isinstance(sub, str) and sub:
                     out[key] = token_marker(sub)
-                elif key == "former_tokens" and isinstance(sub, list):
-                    out[key] = [token_marker(str(v)) for v in sub]
+                elif (_is_token_list_key(key) or key == "chain") and isinstance(sub, list):
+                    out[key] = [
+                        token_marker(v) if isinstance(v, str) and (_is_token_list_key(key) or _loader_valid(v))
+                        else walk(v, key, own)
+                        for v in sub
+                    ]
+                elif "token" in _normalized_key(key) and isinstance(sub, str) and _loader_valid(sub):
+                    out[key] = token_marker(sub)
                 elif key == "archive" and isinstance(sub, str):
                     out[key] = _redact_archive(_scrub_string(sub, unique, own), own, unique)
                 else:
@@ -203,32 +253,40 @@ def redact_token_values(value: object) -> object:
         if isinstance(item, list):
             return [walk(sub, parent, name) for sub in item]
         if isinstance(item, str) and parent not in _ID_KEYS:
-            return _scrub_string(item, unique, name)
+            scrubbed = _scrub_string(item, unique, name)
+            if parent not in _STORED_ERROR_KEYS:
+                return scrubbed
+            # Stored error text can embed a token value in prose; the
+            # shared scan masks token-shaped runs there. Identifier
+            # values from the same document stay exact: a message id
+            # is not a token, whatever its shape.
+            protected = scrubbed
+            for index, identifier in enumerate(unique_ids):
+                protected = protected.replace(identifier, f"\ue000{index}\ue001")
+            scanned = display_token_shapes(protected)
+            for index, identifier in enumerate(unique_ids):
+                scanned = scanned.replace(f"\ue000{index}\ue001", identifier)
+            return scanned
         return item
 
     return walk(value, "", None)
 
 
 def _redact_archive(path: str, name: object = None, tokens: list[str] | None = None) -> str:
-    # Archive directories are named NAME-<token>: with the result's own name
-    # known, the token is the shaped segment after it (a NAME-stale-<digest>
-    # segment holds no token and stays readable).
+    # Archive directories are named NAME-<token>: with the result's own
+    # name known, the segment after it is a token by construction and
+    # masks regardless of shape (a NAME-stale-<digest> segment holds
+    # no token and stays readable).
     directory, sep, base = path.rpartition("/")
     if isinstance(name, str) and name and base.startswith(name + "-"):
         token = base[len(name) + 1:]
-        if token and not token.startswith("sha256:") and _token_shaped(token, tokens or []):
-            return directory + sep + name + "-" + token_marker(token)
-    head, dash, tail = path.rpartition("-")
-    if not dash:
+        stale_digest = (token.startswith("stale-") and len(token) == len("stale-") + 64
+                        and all(c in "0123456789abcdef" for c in token[len("stale-"):]))
+        token_part, suffix = (token[:-len("-adopt-failed")], "-adopt-failed") if token.endswith("-adopt-failed") else (token, "")
+        if token_part and not stale_digest and not token_part.startswith("sha256:"):
+            return directory + sep + name + "-" + token_marker(token_part) + suffix
         return path
-    before, dash2, _pid = head.rpartition("-")
-    if not dash2:
-        return path
-    candidate = head[len(before) + 1:] + "-" + tail
-    parts = candidate.split("-")
-    if len(parts) == 2 and len(parts[0]) >= 10 and parts[0].isdigit() and parts[1].isdigit():
-        return before + "-" + token_marker(candidate)
-    return path
+    return display_token_shapes(path)
 
 
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")
@@ -493,24 +551,46 @@ def _validate_rename_journal(value: object, path: Path) -> dict[str, object]:
 
 def _name_history(value: object, path: Path) -> list[dict[str, object]]:
     """Validate a record's earlier names: each a valid name with a time and journal id."""
+    shown = agent.display_path(str(path))
     if not isinstance(value, list) or len(value) > _MAX_NAME_HISTORY:
-        raise AgentDeliveryError(f"invalid name history in {path}")
+        raise AgentDeliveryError(f"invalid name history in {shown}")
     history: list[dict[str, object]] = []
     journals: set[str] = set()
     for entry in value:
         # A key a newer agentctl added is kept (#809 chat-bridge-json-forward-compat).
         if not isinstance(entry, dict) or not {"name", "renamed_at", "journal_id"} <= set(entry):
-            raise AgentDeliveryError(f"invalid name history in {path}")
+            raise AgentDeliveryError(f"invalid name history in {shown}")
         name, renamed_at, journal_id = entry["name"], entry["renamed_at"], entry["journal_id"]
         if (not isinstance(name, str) or not _NAME.fullmatch(name)
                 or isinstance(renamed_at, bool) or not isinstance(renamed_at, (int, float))
                 or not math.isfinite(renamed_at)
                 or not isinstance(journal_id, str) or not _JOURNAL_ID.fullmatch(journal_id)
                 or journal_id in journals):
-            raise AgentDeliveryError(f"invalid name history in {path}")
+            raise AgentDeliveryError(f"invalid name history in {shown}")
         journals.add(journal_id)
         history.append(dict(entry))
     return history
+
+
+def _display_archive_destination(source_name: str, destination_name: str) -> str:
+    """An archive destination name (``NAME-<token>``) as it may be shown.
+
+    The part after the agent's own name is a token by construction and
+    masks regardless of shape; a ``stale-<record sha256>`` destination
+    holds a digest and stays readable.
+    """
+    prefix = source_name + "-"
+    if not destination_name.startswith(prefix):
+        return display_token_shapes(destination_name)
+    rest = destination_name[len(prefix):]
+    if rest.startswith("stale-"):
+        digest = rest[len("stale-"):]
+        if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            return destination_name
+    token, suffix = (rest[:-len("-adopt-failed")], "-adopt-failed") if rest.endswith("-adopt-failed") else (rest, "")
+    if not token or token.startswith("sha256:"):
+        return destination_name
+    return f"{source_name}-{token_marker(token)}{suffix}"
 
 
 def _rename_directory_noreplace_at(
@@ -542,14 +622,14 @@ def _rename_directory_noreplace_at(
     number = ctypes.get_errno()
     if number == errno.EEXIST:
         raise AgentDeliveryError(
-            f"refusing to replace existing agent archive {display_token_shapes(destination_name)}"
+            f"refusing to replace existing agent archive {_display_archive_destination(source_name, destination_name)}"
         )
     if number in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP):
         raise AgentDeliveryError(
             "cannot archive agent: filesystem lacks atomic no-replace rename support"
         )
     raise AgentDeliveryError(
-        f"cannot archive agent {display_token_shapes(source_name)} as {display_token_shapes(destination_name)}: {os.strerror(number)}"
+        f"cannot archive agent {display_token_shapes(source_name)} as {_display_archive_destination(source_name, destination_name)}: {os.strerror(number)}"
     )
 
 
@@ -1018,8 +1098,11 @@ class AgentRecord:
     @classmethod
     def _from_value(cls, value: object, path: Path, name: str) -> AgentRecord:
         """Validate an already identity-bound record value."""
+        # Errors name the record path as it may be shown: revive reads
+        # records from token-bearing paths (.revives/<token>/new, archive).
+        shown = agent.display_path(str(path))
         if not isinstance(value, dict):
-            raise AgentDeliveryError(f"invalid agent record: {path}")
+            raise AgentDeliveryError(f"invalid agent record: {shown}")
         source = cast(dict[str, object], value)
         nested_storage: dict[str, object] | None = None
         nested_session_source: str | None = None
@@ -1042,10 +1125,10 @@ class AgentRecord:
             document = source
         for key in ("name", "token", "harness", "cwd", "lifecycle"):
             if not isinstance(document.get(key), str) or not document[key]:
-                raise AgentDeliveryError(f"invalid agent record field {key}: {path}")
+                raise AgentDeliveryError(f"invalid agent record field {key}: {shown}")
         for key in ("workspace_id", "tab_id", "pane_id", "session_agent", "session_value", "model", "model_override", "resolved_model", "resume", "startup_warning", "effective_reasoning_effort", "error", "goal", "goal_delivery", "goal_session_id", "goal_message_id", "profile", "reasoning_effort", "slot", "slot_project", "slot_isolation"):
             if document.get(key) is not None and not isinstance(document[key], str):
-                raise AgentDeliveryError(f"invalid agent record field {key}: {path}")
+                raise AgentDeliveryError(f"invalid agent record field {key}: {shown}")
         created = document.get("created_at")
         args = document.get("arguments")
         goal_command = document.get("goal_command")
@@ -1054,27 +1137,27 @@ class AgentRecord:
             or isinstance(created, bool) or not math.isfinite(created)
             or re.fullmatch(r"[a-z0-9-]{1,80}", str(document["token"])) is None
             or not isinstance(args, list) or any(not isinstance(item, str) for item in args)):
-            raise AgentDeliveryError(f"invalid agent record: {path}")
+            raise AgentDeliveryError(f"invalid agent record: {shown}")
         if goal_command is not None and (not isinstance(goal_command, list) or not goal_command
             or any(not isinstance(item, str) or not item or "\0" in item for item in goal_command)):
-            raise AgentDeliveryError(f"invalid goal command in agent record: {path}")
+            raise AgentDeliveryError(f"invalid goal command in agent record: {shown}")
         goals = document.get("goal_messages", {})
         if not isinstance(goals, dict) or any(not isinstance(key, str) or agent._MESSAGE_ID.fullmatch(key) is None
             or not isinstance(value, str) or not value for key, value in goals.items()):
-            raise AgentDeliveryError(f"invalid goal messages in agent record: {path}")
+            raise AgentDeliveryError(f"invalid goal messages in agent record: {shown}")
         goal_message_id = document.get("goal_message_id")
         if goal_message_id is not None and (not isinstance(goal_message_id, str) or agent._MESSAGE_ID.fullmatch(goal_message_id) is None):
-            raise AgentDeliveryError(f"invalid goal message id in agent record: {path}")
+            raise AgentDeliveryError(f"invalid goal message id in agent record: {shown}")
         warning = document.get("startup_warning")
         effective_effort = document.get("effective_reasoning_effort")
         if (isinstance(warning, str)
                 and (len(warning) > 256 or not warning.isascii()
                      or any(character in warning for character in "\r\n\0"))):
-            raise AgentDeliveryError(f"invalid startup warning in agent record: {path}")
+            raise AgentDeliveryError(f"invalid startup warning in agent record: {shown}")
         # The effort Muse said it fell back to: only its shape is checked, as when it was read
         # from the screen, so an effort agentctl does not know never makes the record unreadable.
         if isinstance(effective_effort, str) and not muse_effort_word(effective_effort):
-            raise AgentDeliveryError(f"invalid effective reasoning effort in agent record: {path}")
+            raise AgentDeliveryError(f"invalid effective reasoning effort in agent record: {shown}")
         # The model the harness recorded (#1340): only its shape is checked,
         # as when it was captured, so an unknown model never makes the record
         # unreadable.
@@ -1082,32 +1165,32 @@ class AgentRecord:
         if isinstance(resolved_model, str) and (
             not resolved_model or len(resolved_model) > 256 or "\0" in resolved_model
         ):
-            raise AgentDeliveryError(f"invalid resolved model in agent record: {path}")
+            raise AgentDeliveryError(f"invalid resolved model in agent record: {shown}")
         for key in ("args_override", "user_args"):
             value = document.get(key)
             if value is not None and (
                 not isinstance(value, list)
                 or any(not isinstance(item, str) for item in value)
             ):
-                raise AgentDeliveryError(f"invalid {key} in agent record: {path}")
+                raise AgentDeliveryError(f"invalid {key} in agent record: {shown}")
         override = document.get("args_override")
         if override is not None and (
             not isinstance(override, list)
             or any(not isinstance(item, str) for item in override)
         ):
-            raise AgentDeliveryError(f"invalid args override in agent record: {path}")
+            raise AgentDeliveryError(f"invalid args override in agent record: {shown}")
         known = {key for key, field_info in cls.__dataclass_fields__.items() if field_info.init}
         fields = {key: document[key] for key in known if key in document}
         if document.get("adapter", "herdr") not in ("herdr", "herdr-pane", "herdr-foreign", "herdr-relay", "turn-runner"):
-            raise AgentDeliveryError(f"unsupported runtime adapter in {path}")
+            raise AgentDeliveryError(f"unsupported runtime adapter in {shown}")
         if document.get("mode", "interactive") not in ("interactive", "headless"):
-            raise AgentDeliveryError(f"invalid execution mode in {path}")
+            raise AgentDeliveryError(f"invalid execution mode in {shown}")
         if document.get("backend", "herdr") not in ("herdr", "tmux"):
-            raise AgentDeliveryError(f"invalid terminal backend in {path}")
+            raise AgentDeliveryError(f"invalid terminal backend in {shown}")
         if not isinstance(document.get("paused", False), bool):
-            raise AgentDeliveryError(f"invalid pause state in {path}")
+            raise AgentDeliveryError(f"invalid pause state in {shown}")
         if not isinstance(document.get("pane_reported_by_agentctl", False), bool):
-            raise AgentDeliveryError(f"invalid pane report ownership in {path}")
+            raise AgentDeliveryError(f"invalid pane report ownership in {shown}")
         def process_identity(key: str) -> CustomProcessIdentity | None:
             raw_identity = document.get(key)
             if raw_identity is None:
@@ -1119,7 +1202,7 @@ class AgentRecord:
                         "version", "boot_id", "pid", "starttime_ticks",
                         "executable_device", "executable_inode",
                     } <= set(raw_identity)):
-                raise AgentDeliveryError(f"invalid {key.replace('_', ' ')} in {path}")
+                raise AgentDeliveryError(f"invalid {key.replace('_', ' ')} in {shown}")
             identity = cast(dict[str, object], raw_identity)
             integers = [
                 identity.get("version"), identity.get("pid"),
@@ -1138,7 +1221,7 @@ class AgentRecord:
                     or not 1 <= cast(int, identity["starttime_ticks"]) <= _MAX_U64
                     or not 1 <= cast(int, identity["executable_device"]) <= _MAX_U64
                     or not 1 <= cast(int, identity["executable_inode"]) <= _MAX_U64):
-                raise AgentDeliveryError(f"invalid {key.replace('_', ' ')} in {path}")
+                raise AgentDeliveryError(f"invalid {key.replace('_', ' ')} in {shown}")
             return CustomProcessIdentity(
                 version=1, boot_id=boot_id, pid=cast(int, identity["pid"]),
                 starttime_ticks=cast(int, identity["starttime_ticks"]),
@@ -1158,35 +1241,35 @@ class AgentRecord:
         if terminal_id is not None and (
                 not isinstance(terminal_id, str) or not terminal_id
                 or len(terminal_id) > 128 or not terminal_id.isascii()):
-            raise AgentDeliveryError(f"invalid terminal id in {path}")
+            raise AgentDeliveryError(f"invalid terminal id in {shown}")
         fields["name_history"] = _name_history(document.get("name_history", []), path)
         anchor_rule = document.get("anchor_rule")
         if anchor_rule is not None and (isinstance(anchor_rule, bool) or not isinstance(anchor_rule, int)):
-            raise AgentDeliveryError(f"invalid anchor rule in {path}")
+            raise AgentDeliveryError(f"invalid anchor rule in {shown}")
         fields["anchor_rule"] = anchor_rule
         former = document.get("former_names", [])
         if (not isinstance(former, list) or len(former) > _MAX_FORMER_NAMES
                 or any(not isinstance(item, str) or not _NAME.fullmatch(item) for item in former)
                 or len(set(former)) != len(former)):
-            raise AgentDeliveryError(f"invalid former names in {path}")
+            raise AgentDeliveryError(f"invalid former names in {shown}")
         fields["former_names"] = list(former)
         selected_profile = document.get("profile")
         if selected_profile is not None and (not isinstance(selected_profile, str) or not _NAME.fullmatch(selected_profile)):
-            raise AgentDeliveryError(f"invalid profile in {path}")
+            raise AgentDeliveryError(f"invalid profile in {shown}")
         slot_name = document.get("slot")
         if slot_name is not None and (not isinstance(slot_name, str) or not slot_name or "\0" in slot_name):
-            raise AgentDeliveryError(f"invalid slot in {path}")
+            raise AgentDeliveryError(f"invalid slot in {shown}")
         project = document.get("slot_project")
         if project is not None and (not isinstance(project, str) or not Path(project).is_absolute() or "\0" in project):
-            raise AgentDeliveryError(f"invalid slot project in {path}")
+            raise AgentDeliveryError(f"invalid slot project in {shown}")
         if document.get("slot_isolation") not in (None, "userns", "cgroup", "root"):
-            raise AgentDeliveryError(f"invalid slot isolation in {path}")
+            raise AgentDeliveryError(f"invalid slot isolation in {shown}")
         if document.get("reasoning_effort") not in (None, "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
-            raise AgentDeliveryError(f"invalid reasoning effort in {path}")
+            raise AgentDeliveryError(f"invalid reasoning effort in {shown}")
         names = document.get("environment_names", [])
         if (not isinstance(names, list) or any(not isinstance(item, str) or not _ENVIRONMENT_NAME.fullmatch(item) for item in names)
                 or len(set(names)) != len(names)):
-            raise AgentDeliveryError(f"invalid environment names in {path}")
+            raise AgentDeliveryError(f"invalid environment names in {shown}")
         fields["environment_names"] = list(names)
         native = document.get("native_session")
         if native is not None:
@@ -1195,11 +1278,11 @@ class AgentRecord:
                     or native.get("agent") != document["harness"]
                     or native.get("source") not in ("observed", "asserted")
                     or not isinstance(native.get("value"), str) or not native["value"] or "\0" in native["value"]):
-                raise AgentDeliveryError(f"invalid native session in {path}")
+                raise AgentDeliveryError(f"invalid native session in {shown}")
             if (document.get("resume") not in (None, native["value"])
                     or document.get("session_value") not in (None, native["value"])
                     or document.get("session_agent") not in (None, document["harness"])):
-                raise AgentDeliveryError(f"conflicting native session in {path}")
+                raise AgentDeliveryError(f"conflicting native session in {shown}")
             fields["native_session"] = dict(native)
         if (custom_identity is not None
                 and ((document.get("adapter", "herdr"), document.get("harness"))
@@ -1207,18 +1290,18 @@ class AgentRecord:
                      or not isinstance(document.get("pane_id"), str)
                      or not document["pane_id"])):
             raise AgentDeliveryError(
-                f"custom process identity requires a Muse herdr-pane or a herdr-relay in {path}"
+                f"custom process identity requires a Muse herdr-pane or a herdr-relay in {shown}"
             )
         if (foreign_shell_identity is not None
                 and (document.get("adapter", "herdr") != "herdr-foreign"
                      or not isinstance(document.get("pane_id"), str)
                      or not document["pane_id"])):
             raise AgentDeliveryError(
-                f"foreign shell identity requires a herdr-foreign pane in {path}"
+                f"foreign shell identity requires a herdr-foreign pane in {shown}"
             )
         home = document.get("runtime_home")
         if home is not None and (not isinstance(home, str) or not Path(home).is_absolute()):
-            raise AgentDeliveryError(f"invalid runtime directory in {path}")
+            raise AgentDeliveryError(f"invalid runtime directory in {shown}")
         spec = document.get(launch_spec.FIELD)
         if spec is not None:
             launch_spec.validate(spec, harness=cast(str, document["harness"]), label=str(path))
@@ -1250,24 +1333,24 @@ class AgentRecord:
         # `resolved_model` (#1340) is the one common key a row written before
         # it may lack; every other common key is required as before.
         if not (expected - {"resolved_model", "model_override", "args_override", "user_args", "masked_paths", "masked_paths_override"}) <= set(document) or second_authority:
-            raise AgentDeliveryError(f"invalid agent record {schema} fields: {path}")
+            raise AgentDeliveryError(f"invalid agent record {schema} fields: {agent.display_path(str(path))}")
         launch_value = document.get("launch")
         if not isinstance(launch_value, dict):
-            raise AgentDeliveryError(f"invalid agent record launch specification: {path}")
+            raise AgentDeliveryError(f"invalid agent record launch specification: {agent.display_path(str(path))}")
         launch = cast(dict[str, object], launch_value)
         launch_fields = set(_NESTED_LAUNCH_FIELDS)
         if launch.get("schema") == "agentctl-launch/v2":
             launch_fields.add("permission_mode")
         elif launch.get("schema") not in _NESTED_LAUNCH_SCHEMAS:
-            raise AgentDeliveryError(f"invalid agent record launch schema: {path}")
+            raise AgentDeliveryError(f"invalid agent record launch schema: {agent.display_path(str(path))}")
         if not launch_fields <= set(launch):
-            raise AgentDeliveryError(f"invalid agent record launch fields: {path}")
+            raise AgentDeliveryError(f"invalid agent record launch fields: {agent.display_path(str(path))}")
         lifecycle = document.get("lifecycle")
         if lifecycle not in {
             "starting", "running", "stopping", "stopped",
             "launch_failed", "adopt_failed",
         }:
-            raise AgentDeliveryError(f"invalid agent record lifecycle: {path}")
+            raise AgentDeliveryError(f"invalid agent record lifecycle: {agent.display_path(str(path))}")
         harness = launch.get("harness")
         cwd = launch.get("cwd")
         adapter = launch.get("adapter")
@@ -1285,14 +1368,14 @@ class AgentRecord:
                 or permission_mode is not None
                 or launch.get("runtime_home") is not None):
             raise AgentDeliveryError(
-                f"invalid nested interactive launch contract: {path}"
+                f"invalid nested interactive launch contract: {agent.display_path(str(path))}"
             )
         if ((adapter == "herdr-foreign" and ownership != "foreign")
                 or (adapter != "herdr-foreign" and ownership != "owned")
                 or (adapter == "herdr-pane" and harness != "muse")
                 or (adapter == "herdr-relay" and harness not in RELAY_HARNESSES)):
             raise AgentDeliveryError(
-                f"inconsistent launch ownership or adapter: {path}"
+                f"inconsistent launch ownership or adapter: {agent.display_path(str(path))}"
             )
         for field_name in ("model", "resume"):
             field_value = launch.get(field_name)
@@ -1300,7 +1383,7 @@ class AgentRecord:
                     and (not isinstance(field_value, str)
                          or not field_value or "\0" in field_value)):
                 raise AgentDeliveryError(
-                    f"invalid agent record launch {field_name}: {path}"
+                    f"invalid agent record launch {field_name}: {agent.display_path(str(path))}"
                 )
         argv = launch.get("argv")
         environment_names = launch.get("environment_names")
@@ -1310,7 +1393,7 @@ class AgentRecord:
                 or any(not isinstance(item, str)
                        or _ENVIRONMENT_NAME.fullmatch(item) is None
                        for item in environment_names)):
-            raise AgentDeliveryError(f"invalid agent record launch vector: {path}")
+            raise AgentDeliveryError(f"invalid agent record launch vector: {agent.display_path(str(path))}")
         executable = launch.get("executable")
         if executable is not None and (
             not isinstance(executable, dict)
@@ -1323,7 +1406,7 @@ class AgentRecord:
                    for key in ("device", "inode"))
         ):
             raise AgentDeliveryError(
-                f"invalid agent record launch executable identity: {path}"
+                f"invalid agent record launch executable identity: {agent.display_path(str(path))}"
             )
         expected_program = (
             cast(dict[str, object], executable).get("path")
@@ -1332,7 +1415,7 @@ class AgentRecord:
         if ((adapter == "herdr-foreign" and argv)
                 or (adapter != "herdr-foreign"
                     and (not argv or argv[0] != expected_program))):
-            raise AgentDeliveryError(f"invalid agent record launch argv: {path}")
+            raise AgentDeliveryError(f"invalid agent record launch argv: {agent.display_path(str(path))}")
         if adapter in ("herdr", "herdr-pane", "herdr-relay"):
             try:
                 structured = harness_arguments(
@@ -1342,28 +1425,28 @@ class AgentRecord:
                 )
             except AgentDeliveryError as exc:
                 raise AgentDeliveryError(
-                    f"invalid nested launch presets in {path}: {exc}"
+                    f"invalid nested launch presets in {agent.display_path(str(path))}: {exc}"
                 ) from exc
             if tuple(argv[1:1 + len(structured)]) != structured:
                 raise AgentDeliveryError(
-                    f"nested launch argv contradicts model or resume: {path}"
+                    f"nested launch argv contradicts model or resume: {agent.display_path(str(path))}"
                 )
         if document.get("runner_identity") is not None:
             raise AgentDeliveryError(
-                f"interactive nested record cannot contain runner identity: {path}"
+                f"interactive nested record cannot contain runner identity: {agent.display_path(str(path))}"
             )
         if (adapter in ("herdr-pane", "herdr-relay")
                 and lifecycle in {"running", "stopping", "stopped"}
                 and document.get("custom_process_identity") is None):
             raise AgentDeliveryError(
-                f"active nested Muse record has no runtime process identity: {path}"
+                f"active nested Muse record has no runtime process identity: {agent.display_path(str(path))}"
             )
         extensions = document.get("extensions")
         if not isinstance(extensions, dict) or any(
             not isinstance(key, str) or key in expected or key in launch_fields
             for key in extensions
         ):
-            raise AgentDeliveryError(f"invalid agent record extensions: {path}")
+            raise AgentDeliveryError(f"invalid agent record extensions: {agent.display_path(str(path))}")
         normalized = {
             key: value for key, value in document.items()
             if key in expected
@@ -1405,12 +1488,12 @@ class AgentRecord:
                     "native_session": dict(native),
                 })
             else:
-                raise AgentDeliveryError(f"invalid agent record native session: {path}")
+                raise AgentDeliveryError(f"invalid agent record native session: {agent.display_path(str(path))}")
             goal = document.get("goal")
             if (not isinstance(goal, dict)
                     or not _GOAL_FIELDS <= set(goal)
                     or goal.get("schema") != "agentctl-goal/v1"):
-                raise AgentDeliveryError(f"invalid agent record goal state: {path}")
+                raise AgentDeliveryError(f"invalid agent record goal state: {agent.display_path(str(path))}")
             normalized.update({
                 "goal": goal.get("objective"),
                 "goal_delivery": None,
@@ -1425,13 +1508,13 @@ class AgentRecord:
             if (observed is not None and asserted is not None
                     and observed != asserted):
                 raise AgentDeliveryError(
-                    f"contradictory native session identities in {path}"
+                    f"contradictory native session identities in {agent.display_path(str(path))}"
                 )
             if (observed is not None
                     and (session_agent != harness
                          or not isinstance(observed, str) or not observed)):
                 raise AgentDeliveryError(
-                    f"invalid native session identity in {path}"
+                    f"invalid native session identity in {agent.display_path(str(path))}"
                 )
         return normalized
 
@@ -2867,7 +2950,7 @@ class ManagedAgents:
             or not isinstance(document.get("expires"), (int, float))
             or not _alias_time(document, "expires") > _alias_time(document, "created")
         ):
-            raise AgentDeliveryError(f"invalid alias record: {path}")
+            raise AgentDeliveryError(f"invalid alias record: {agent.display_path(str(path))}")
         return document
 
     def _prune_alias(self, old: str) -> None:
@@ -3181,13 +3264,13 @@ class ManagedAgents:
             if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
                     or stat.S_IMODE(before.st_mode) & 0o077 or before.st_nlink != 1
                     or before.st_size > _MAX_AGENT_RECORD_BYTES):
-                raise AgentDeliveryError(f"unsafe agent record for recovery: {path}")
+                raise AgentDeliveryError(f"unsafe agent record for recovery: {agent.display_path(str(path))}")
             content = bytearray()
             while True:
                 remaining = _MAX_AGENT_RECORD_BYTES + 1 - len(content)
                 if remaining <= 0:
                     raise AgentDeliveryError(
-                        f"agent record exceeds {_MAX_AGENT_RECORD_BYTES} bytes: {path}"
+                        f"agent record exceeds {_MAX_AGENT_RECORD_BYTES} bytes: {agent.display_path(str(path))}"
                     )
                 block = os.read(descriptor, min(64 << 10, remaining))
                 if not block:
@@ -3204,14 +3287,14 @@ class ManagedAgents:
                             before.st_nlink, before.st_size, before.st_mtime_ns,
                             before.st_ctime_ns,
                         )):
-                raise AgentDeliveryError(f"agent record changed while hashing: {path}")
+                raise AgentDeliveryError(f"agent record changed while hashing: {agent.display_path(str(path))}")
             if require_active_name:
                 self._verify_pinned_agent_directory(pinned)
             return bytes(content)
         except AgentDeliveryError:
             raise
         except OSError as exc:
-            raise AgentDeliveryError(f"cannot hash agent record {path}: {exc}") from exc
+            raise AgentDeliveryError(f"cannot hash agent record {agent.display_path(str(path))}: {exc}") from exc
         finally:
             if descriptor >= 0:
                 _close_descriptor(
@@ -3235,10 +3318,10 @@ class ManagedAgents:
             document = json.loads(content)
         except (UnicodeError, json.JSONDecodeError) as exc:
             raise AgentDeliveryError(
-                f"cannot inspect legacy agent record {path}: {exc}"
+                f"cannot inspect legacy agent record {agent.display_path(str(path))}: {exc}"
             ) from exc
         if not isinstance(document, dict):
-            raise AgentDeliveryError(f"invalid legacy agent record: {path}")
+            raise AgentDeliveryError(f"invalid legacy agent record: {agent.display_path(str(path))}")
         if "foreign_shell_identity" in document:
             raise AgentDeliveryError(
                 "--recover-legacy-adoption requires foreign_shell_identity to be absent, "
@@ -3266,7 +3349,7 @@ class ManagedAgents:
         try:
             document = json.loads(content)
         except (UnicodeError, json.JSONDecodeError) as exc:
-            raise AgentDeliveryError(f"cannot inspect agent record {path}: {exc}") from exc
+            raise AgentDeliveryError(f"cannot inspect agent record {agent.display_path(str(path))}: {exc}") from exc
         record = AgentRecord._from_value(document, path, pinned.name)
         if not token_matches(expected_token, record.token):
             raise AgentDeliveryError(
@@ -4696,7 +4779,7 @@ class ManagedAgents:
         path, profiles = load_profiles(root)
         profile = profiles.get(profile_name)
         if profile is None:
-            raise AgentDeliveryError(f"launch profile {profile_name!r} is not defined in {path}")
+            raise AgentDeliveryError(f"launch profile {profile_name!r} is not defined in {agent.display_path(str(path))}")
         if profile.harness != harness:
             raise AgentDeliveryError(
                 f"launch profile {profile_name!r} names harness {profile.harness!r}, not {harness!r}: refusing to attach it"
@@ -6164,14 +6247,14 @@ class ManagedAgents:
             return None
         except OSError as exc:
             raise AgentDeliveryError(
-                f"cannot open existing output snapshot {path}: {exc}"
+                f"cannot open existing output snapshot {agent.display_path(str(path))}: {exc}"
             ) from exc
         try:
             before = os.fstat(descriptor)
             if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
                     or stat.S_IMODE(before.st_mode) & 0o077 or before.st_nlink != 1
                     or before.st_size > _MAX_SNAPSHOT_BYTES):
-                raise AgentDeliveryError(f"unsafe existing output snapshot: {path}")
+                raise AgentDeliveryError(f"unsafe existing output snapshot: {agent.display_path(str(path))}")
             content = bytearray()
             while len(content) <= _MAX_SNAPSHOT_BYTES:
                 block = os.read(descriptor, min(64 << 10, _MAX_SNAPSHOT_BYTES + 1 - len(content)))
@@ -6187,13 +6270,13 @@ class ManagedAgents:
                             before.st_nlink, before.st_size, before.st_mtime_ns,
                             before.st_ctime_ns,
                         )):
-                raise AgentDeliveryError(f"existing output snapshot changed while reading: {path}")
+                raise AgentDeliveryError(f"existing output snapshot changed while reading: {agent.display_path(str(path))}")
             return bytes(content)
         except AgentDeliveryError:
             raise
         except OSError as exc:
             raise AgentDeliveryError(
-                f"cannot inspect existing output snapshot {path}: {exc}"
+                f"cannot inspect existing output snapshot {agent.display_path(str(path))}: {exc}"
             ) from exc
         finally:
             _close_descriptor(
@@ -7634,7 +7717,7 @@ class ManagedAgents:
             if path.name == registry_layout.RENAMES_TRIPWIRE:
                 continue  # stops builds older than registry layout 2, not this one
             if not path.name.endswith(".json"):
-                raise AgentDeliveryError(f"unexpected entry in rename journal directory: {path}")
+                raise AgentDeliveryError(f"unexpected entry in rename journal directory: {agent.display_path(str(path))}")
             value = agent._read_queue_json(str(path), "rename journal", require_private=True)
             journals.append(_validate_rename_journal(value, path))
         return journals
@@ -7661,7 +7744,7 @@ class ManagedAgents:
         agent._validate_private_directory(str(directory), "rename journal directory")
         path = directory / f"{journal['token']}.json"
         if os.path.lexists(path):
-            raise AgentDeliveryError(f"a rename journal already exists: {path}")
+            raise AgentDeliveryError(f"a rename journal already exists: {agent.display_path(str(path))}")
         agent._atomic_json(str(path), journal)
 
     def _remove_rename_journal(self, journal: dict[str, object]) -> None:
@@ -8223,7 +8306,7 @@ class ManagedAgents:
         if (not isinstance(raw, dict) or raw.get("token") != journal["token"]
                 or raw.get("name") not in allowed):
             raise AgentDeliveryError(
-                f"agent record {path} does not match the rename journal; refusing to guess"
+                f"agent record {agent.display_path(str(path))} does not match the rename journal; refusing to guess"
             )
         record = AgentRecord._from_value(raw, path, str(raw["name"]))
         with self._queue_locks(current), self._pane_lock(str(journal["pane_id"])):
@@ -8529,7 +8612,7 @@ class ManagedAgents:
                 try:
                     text = path.read_bytes().decode("utf-8")
                 except (OSError, UnicodeDecodeError) as exc:
-                    raise AgentDeliveryError(f"cannot redact {path}: it is not valid UTF-8") from exc
+                    raise AgentDeliveryError(f"cannot redact {agent.display_path(str(path))}: it is not valid UTF-8") from exc
                 if path.suffix == ".jsonl":
                     total = 0
                     lines: list[str] = []
@@ -8553,7 +8636,7 @@ class ManagedAgents:
                     try:
                         value = json.loads(text)
                     except ValueError as exc:
-                        raise AgentDeliveryError(f"cannot redact {path}: it is not valid JSON") from exc
+                        raise AgentDeliveryError(f"cannot redact {agent.display_path(str(path))}: it is not valid JSON") from exc
                     left_keys += count_keys(value)
                     total = count_in(value)
                     if total:
