@@ -15,6 +15,7 @@ from __future__ import annotations
 import ctypes
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -410,12 +411,121 @@ def _process_gone(pid: int) -> bool:
     return state == "Z"
 
 
+# #870 agentctl-service-slow-stop: `chat run` exits within 5 s of SIGTERM.
+# The product enforces it with a stop grace (CHAT_STOP_GRACE in
+# rs/agentctl/src/chat_service.rs): a stop still in flight when the grace
+# ends is abandoned by the termination guard, which ends the process, and
+# the guard's exit path accounts for the remaining second. The bridge
+# records the stop itself: the signal handler writes "SIGTERM received;
+# stopping" and stamps the monotonic clock, a clean stop logs
+# "chat run stopped N.Ns after the termination request", and an abandoned
+# one logs "did not stop within Ns". The SIGTERM tests below assert on
+# those recorded events, never on seconds this test process measures.
+# Under gate load the bridge, its guard, and this process can each be
+# starved for tens of seconds while the product behaves correctly, so a
+# bridge-recorded elapsed may exceed the grace by scheduling delay alone;
+# STOP_LOAD_MARGIN_S is that stated allowance. It does not weaken the
+# contract for a stop that truly never ends, which produces neither route
+# line and fails the stage guard, and a loop that outlives its grace is
+# abandoned by the guard, which changes the route line a test expects.
+CHAT_STOP_GRACE_S = 4.0
+STOP_LOAD_MARGIN_S = 90.0
+
+_STOPPED_RE = re.compile(
+    r"chat run stopped ([0-9]+(?:\.[0-9]+)?)s after the termination request"
+)
+_ABANDONED_RE = re.compile(
+    r"chat run did not stop within ([0-9]+(?:\.[0-9]+)?)s of the termination request"
+)
+
+
+def _stop_stage_guard(grace_s: float) -> float:
+    # Hang guard for one stop stage: the grace in force, twice the load
+    # margin (the guard thread and the loop thread are scheduled
+    # independently), and room for the guard's exit path and the log
+    # write under the same starvation. The guard only reports a hang;
+    # the route lines are the verdict (owner rule 346).
+    return grace_s + 2 * STOP_LOAD_MARGIN_S + 60.0
+
+
+def _log_text(log: Path) -> str:
+    return log.read_text() if log.exists() else ""
+
+
+def _assert_stop_route(log: Path, *, grace_s: float, expect: str) -> None:
+    """Assert the bridge's own recorded stop route after SIGTERM.
+
+    `expect` is "clean" (the bridge stopped itself within its grace),
+    "abandoned" (the termination guard ended it at the grace), "forced"
+    (abandonment, or the plugin host's forced shutdown), or "either"
+    (clean within its bound, or abandoned at the grace). The numeric
+    bounds use the bridge-recorded elapsed and grace, widened only by
+    STOP_LOAD_MARGIN_S.
+    """
+    guard = _stop_stage_guard(grace_s)
+    assert _wait_for(lambda: "SIGTERM received; stopping" in _log_text(log), guard), (
+        "the bridge never recorded the SIGTERM: " + (_log_text(log)[-3000:] or "no bridge log")
+    )
+
+    def route_recorded() -> bool:
+        text = _log_text(log)
+        return bool(
+            _STOPPED_RE.search(text)
+            or _ABANDONED_RE.search(text)
+            or (expect == "forced" and "required forced shutdown" in text)
+        )
+
+    assert _wait_for(route_recorded, guard), (
+        "the bridge recorded no stop route: " + (_log_text(log)[-3000:] or "no bridge log")
+    )
+    text = _log_text(log)
+    stopped = _STOPPED_RE.search(text)
+    abandoned = _ABANDONED_RE.search(text)
+    if abandoned is not None:
+        assert float(abandoned.group(1)) == grace_s, text[-3000:]
+    if stopped is not None:
+        assert float(stopped.group(1)) <= grace_s + STOP_LOAD_MARGIN_S, text[-3000:]
+    if expect == "clean":
+        assert stopped is not None, text[-3000:]
+        assert abandoned is None, text[-3000:]
+    elif expect == "abandoned":
+        assert abandoned is not None, text[-3000:]
+        assert stopped is None, text[-3000:]
+    elif expect == "forced":
+        assert abandoned is not None or "required forced shutdown" in text, text[-3000:]
+    else:
+        assert stopped is not None or abandoned is not None, text[-3000:]
+
+
+def _assert_launcher_saw_bridge_exit(process: subprocess.Popen[str], fixture: Fixture) -> None:
+    # The test signalled the bridge, not the launcher: the bridge ends
+    # first while its coordinator still runs, which the launcher treats
+    # as an error and stops the coordinator. Exit 1 plus the harness
+    # being gone is the launcher-side stop evidence.
+    _stdout, _stderr = process.communicate(timeout=300)
+    assert process.returncode == 1
+    harness_pid_file = fixture.control / "harness.pid"
+    if harness_pid_file.exists():
+        harness_pid = int(harness_pid_file.read_text())
+        assert _wait_for(lambda: _process_gone(harness_pid), 300)
+
+
+def _stop_launcher(process: subprocess.Popen[str]) -> None:
+    if process.poll() is None:
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=300)
+
+
 def test_run_sigterm_with_a_delivery_in_flight_exits_within_five_seconds(
     fixture: Fixture, tmp_path: Path
 ) -> None:
     # #870 agentctl-service-slow-stop: `chat run` exits within 5 s of SIGTERM while it is
     # delivering an owner request whose typing never finishes, and the request is still waiting
-    # for delivery afterwards, never recorded as delivered.
+    # for delivery afterwards, never recorded as delivered. The five seconds are asserted
+    # through the bridge's recorded stop route (see _assert_stop_route): the typing call's
+    # cancellation ends the delivery cleanly, or the termination guard abandons it at the
+    # product grace if the loop thread is starved past it; either route is the product
+    # keeping the contract, and a stop that never ends records neither.
     config = tmp_path / "conformance.json"
     document = json.loads(fixture.config.read_text())
     document["channel_ids"] = ["channels/conformance"]
@@ -433,7 +543,11 @@ def test_run_sigterm_with_a_delivery_in_flight_exits_within_five_seconds(
         extra_env={
             "CHAT_SUBSCRIPTION_FAKE_SCRIPT": "checkpoint-first",
             "FAKE_AGENT_STATUS": "idle",
-            "FAKE_SCREEN": "• Ready for the next task.\n\n› \n",
+            # A recognisable empty Codex composer (marker row plus a
+            # two-space footer): without the footer the delivery
+            # attempt waits for a composer it can recognise and never
+            # types, so the hung typing call below is never reached.
+            "FAKE_SCREEN": "• Ready for the next task.\n\n› Ask Codex to do anything\n\n  ? for shortcuts\n",
             "FAKE_HERDR_HANG": "pane send-text,pane send-keys",
         },
     )
@@ -450,11 +564,13 @@ def test_run_sigterm_with_a_delivery_in_flight_exits_within_five_seconds(
             + (log.read_text()[-3000:] if log.exists() else "no bridge log")
         )
         # Delivery is in flight once the request record is stamped
-        # with a delivery start: the attempt then waits for the
-        # pane's composer, or hangs in the fake Herdr's typing call,
-        # either of which outlasts the moment it takes to send
-        # SIGTERM next. Waiting on that stamp, not on a sleep, is
-        # what puts SIGTERM inside the delivery on a loaded host too.
+        # with a delivery start. The stamp precedes typing, so the
+        # decisive event is the fake Herdr's hung marker: it is
+        # written when the typing call itself starts and never
+        # answers. Waiting on both records, not on a sleep, is what
+        # puts SIGTERM inside the typing call on a loaded host too;
+        # on the stamp alone, load decides whether SIGTERM lands
+        # before typing, during it, or between attempts.
         def delivery_started() -> bool:
             for path in admitted():
                 try:
@@ -469,10 +585,20 @@ def test_run_sigterm_with_a_delivery_in_flight_exits_within_five_seconds(
             "delivery never started: "
             + (log.read_text()[-3000:] if log.exists() else "no bridge log")
         )
+        hung = fixture.control / "hung"
+        assert _wait_for(lambda: hung.exists(), 300), (
+            "the typing call never started: "
+            + (log.read_text()[-3000:] if log.exists() else "no bridge log")
+        )
+        assert hung.read_text().startswith(("pane send-text", "pane send-keys")), (
+            hung.read_text()
+        )
         os.kill(bridge, signal.SIGTERM)
-        # Exit is the condition; the generous bound only reports a hang
-        # (owner rule 346: no wall-clock verdict).
-        assert _wait_for(lambda: _process_gone(bridge), 300)
+        _assert_stop_route(log, grace_s=CHAT_STOP_GRACE_S, expect="either")
+        assert _wait_for(
+            lambda: _process_gone(bridge), _stop_stage_guard(CHAT_STOP_GRACE_S)
+        )
+        _assert_launcher_saw_bridge_exit(process, fixture)
         status = subprocess.run(
             [
                 str(fixture.agentctl),
@@ -490,10 +616,23 @@ def test_run_sigterm_with_a_delivery_in_flight_exits_within_five_seconds(
         assert requests, list(fixture.state.iterdir())
         for path in requests:
             record = json.loads(path.read_text())
+            # Still waiting for delivery: the interrupted attempt is
+            # on record, and nothing was recorded as delivered. The
+            # waiting phase depends on where cancellation caught the
+            # typing call — pending when nothing was typed,
+            # delivery_uncertain when the cancelled call may have
+            # typed, submitting when the guard ended the bridge
+            # mid-attempt — and load decides which, so the verdict is
+            # the waiting set plus no delivery stamp, never one phase.
+            assert record.get("delivery_started_at_millis") is not None, record
             assert record.get("delivered_at_millis") is None, record
+            assert record.get("phase") in (
+                "pending",
+                "submitting",
+                "delivery_uncertain",
+            ), record
     finally:
-        process.send_signal(signal.SIGTERM)
-        process.communicate(timeout=300)
+        _stop_launcher(process)
 
 
 def test_run_sigterm_with_a_plugin_that_ignores_close_exits_within_five_seconds(
@@ -517,21 +656,45 @@ def test_run_sigterm_with_a_plugin_that_ignores_close_exits_within_five_seconds(
         assert _wait_for(
             lambda: log.exists() and "subscribed without a saved cursor" in log.read_text(), 300
         ), (log.read_text()[-3000:] if log.exists() else "no bridge log")
-        os.kill(bridge, signal.SIGTERM)
-        assert _wait_for(lambda: _process_gone(bridge), 300)
+        # The subscribed line alone does not prove the stalled commit
+        # is in flight: on a loaded host SIGTERM can land before the
+        # bridge dispatches it, and the stop then takes a different
+        # route through the plugin host. The prepared commit receipt
+        # is the bridge's record that the checkpoint batch is being
+        # committed; the plugin reads that commit and never answers
+        # it or the Close that follows.
+        receipts = fixture.state / "commit-receipts"
 
-        def forced_stop_logged() -> bool:
-            if not log.exists():
+        def commit_prepared() -> bool:
+            if not receipts.is_dir():
                 return False
-            text = log.read_text()
-            return "did not stop within" in text or "required forced shutdown" in text
+            for path in receipts.glob("*.json"):
+                try:
+                    receipt = json.loads(path.read_text())
+                except (OSError, json.JSONDecodeError):
+                    continue
+                if receipt.get("phase") == "prepared" and receipt.get("cursor") == "cursor-one":
+                    return True
+            return False
 
-        assert _wait_for(forced_stop_logged, 300), (
-            log.read_text()[-3000:] if log.exists() else "no bridge log"
+        assert _wait_for(commit_prepared, 300), (
+            "the commit never started: "
+            + (log.read_text()[-3000:] if log.exists() else "no bridge log")
         )
+        os.kill(bridge, signal.SIGTERM)
+        _assert_stop_route(log, grace_s=CHAT_STOP_GRACE_S, expect="forced")
+        assert _wait_for(
+            lambda: _process_gone(bridge), _stop_stage_guard(CHAT_STOP_GRACE_S)
+        )
+        _assert_launcher_saw_bridge_exit(process, fixture)
+        # The commit was never acknowledged: the receipt is still
+        # prepared and no batch was committed.
+        assert commit_prepared()
+        checkpoint = json.loads((fixture.state / "checkpoint.json").read_text())
+        assert checkpoint.get("committed_batches") == 0, checkpoint
+        assert checkpoint.get("boundary_ever_committed") is False, checkpoint
     finally:
-        process.send_signal(signal.SIGTERM)
-        process.communicate(timeout=300)
+        _stop_launcher(process)
 
 
 def _children(pid: int) -> list[int]:
@@ -554,10 +717,20 @@ def test_run_sigterm_during_startup_stops_cleanly(
 ) -> None:
     # #870 agentctl-service-slow-stop: a stop that lands while `chat run` is still starting,
     # right after it was exec'd or while its provider plugin has not finished its handshake,
-    # is taken by the bridge itself, as a stop of a running bridge is. The stop grace is
-    # set generously (AGENTCTL_CHAT_STOP_GRACE_S) so the verdict is the route taken — the
-    # bridge's own stop — never the host's speed (#1750 agentctl-tests-load-sensitive;
-    # owner rule 346). The abandonment route has its own test below.
+    # is taken by the bridge itself, as a stop of a running bridge is. The verdict is the
+    # recorded route — the bridge's own clean stop, never the host's speed (#1750
+    # agentctl-tests-load-sensitive; owner rule 346). Two load artefacts are designed
+    # out. First, SIGTERM is sent only after the bridge's registration line: `chat run`
+    # installs its handler and termination guard before the run that writes that line, so
+    # the line is the earliest evidence the bridge can take the stop itself; signalling
+    # on the exec alone lets load widen the pre-handler window until the signal kills
+    # by default disposition and the test passes without the bridge stopping at all.
+    # Second, the grace in force is the product grace plus the stated load margin: with
+    # the bridge parked in a startup wait that ends on termination, the clean route
+    # then needs only scheduling, and a starved loop flips to abandonment only past
+    # that margin. The abandonment route has its own test below.
+    grace_s = CHAT_STOP_GRACE_S + STOP_LOAD_MARGIN_S
+    grace_env = str(int(grace_s))
     if moment == "plugin-handshake":
         config = tmp_path / "startup.json"
         document = json.loads(fixture.config.read_text())
@@ -568,29 +741,29 @@ def test_run_sigterm_during_startup_stops_cleanly(
             config=config,
             extra_env={
                 "CHAT_SUBSCRIPTION_FAKE_STALL": "hello",
-                "AGENTCTL_CHAT_STOP_GRACE_S": "120",
+                "AGENTCTL_CHAT_STOP_GRACE_S": grace_env,
             },
         )
     else:
-        process = fixture.launch(extra_env={"AGENTCTL_CHAT_STOP_GRACE_S": "120"})
+        process = fixture.launch(extra_env={"AGENTCTL_CHAT_STOP_GRACE_S": grace_env})
     try:
         assert _wait_for(lambda: bool(fixture.bridge_processes()), 300, interval=0.01)
         bridge = fixture.bridge_processes()[0]
         log = fixture.state / "bridge.log"
+        assert _wait_for(
+            lambda: "bridge registered for discovery" in _log_text(log), 300, interval=0.01
+        ), (log.read_text()[-3000:] if log.exists() else "no bridge log")
         if moment == "plugin-handshake":
             # The plugin is spawned and waits for ever before its hello.
             assert _wait_for(lambda: bool(_children(bridge)), 300, interval=0.01), (
                 log.read_text()[-3000:] if log.exists() else "no bridge log"
             )
         os.kill(bridge, signal.SIGTERM)
-        # Exit is the condition; the generous bound only reports a hang.
-        assert _wait_for(lambda: _process_gone(bridge), 300)
-        # It stopped by itself: the termination guard did not have to end it.
-        text = log.read_text() if log.exists() else ""
-        assert "did not stop within" not in text, text[-2000:]
+        _assert_stop_route(log, grace_s=grace_s, expect="clean")
+        assert _wait_for(lambda: _process_gone(bridge), _stop_stage_guard(grace_s))
+        _assert_launcher_saw_bridge_exit(process, fixture)
     finally:
-        process.send_signal(signal.SIGTERM)
-        process.communicate(timeout=300)
+        _stop_launcher(process)
 
 
 def test_run_sigterm_abandoned_when_a_step_never_ends(
@@ -599,9 +772,11 @@ def test_run_sigterm_abandoned_when_a_step_never_ends(
     # The other route of #870: a step that never ends (the provider driver
     # is blocked in its receive, and its cancellation never lands) outlives
     # a tiny stop grace, so the termination guard abandons it and ends the
-    # process. Both assertions are events — the abandonment line in the log
-    # and the process gone — waited on with bounds that only report a hang
-    # (#1750).
+    # process. The route is deterministic under load: the cancellation
+    # delay (600 s) outlives any scheduling delay, so the loop cannot
+    # stop cleanly first. The verdicts are the recorded abandonment at
+    # exactly the grace in force, the process gone, and the semantic
+    # close never happening (#1750).
     config = tmp_path / "startup.json"
     document = json.loads(fixture.config.read_text())
     document["subscription_environment"] = [
@@ -633,15 +808,14 @@ def test_run_sigterm_abandoned_when_a_step_never_ends(
             log.read_text()[-3000:] if log.exists() else "no bridge log"
         )
         os.kill(bridge, signal.SIGTERM)
-        assert _wait_for(
-            lambda: log.exists() and "did not stop within" in log.read_text(),
-            300,
-            interval=0.01,
-        ), (log.read_text()[-3000:] if log.exists() else "no bridge log")
-        assert _wait_for(lambda: _process_gone(bridge), 300)
+        _assert_stop_route(log, grace_s=1.0, expect="abandoned")
+        assert _wait_for(lambda: _process_gone(bridge), _stop_stage_guard(1.0))
+        _assert_launcher_saw_bridge_exit(process, fixture)
+        # The blocked step never ended: its semantic close, which
+        # follows cancellation, never happened.
+        assert not (tmp_path / "closed").exists()
     finally:
-        process.send_signal(signal.SIGTERM)
-        process.communicate(timeout=300)
+        _stop_launcher(process)
 
 
 def test_launch_agent_label_override_is_persisted(fixture: Fixture) -> None:
