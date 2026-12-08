@@ -6114,7 +6114,7 @@ test("`#2862 vibe-talk-windowed-lists-setting`: a seam is counted from as far ou
       view: () => "flat",
       budget: () => ({ newestRows: 200, islandRows: 200 }),
       filtering: () => true,
-      countBetween: (older, newer) => { counted.push(`${older}|${newer}`); return new Promise(() => {}); },
+      measureBetween: (older, newer) => { counted.push(`${older}|${newer}`); return new Promise(() => {}); },
       ...(margin === undefined ? {} : { fillMarginPx: () => margin }),
     });
     islands.onScroll();
