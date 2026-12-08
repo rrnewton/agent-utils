@@ -102,6 +102,16 @@ being warm helps.
   stays for that pull request's later heads and is stopped when the pull request lands or
   closes. Context from one review is mostly noise for the next.
 
+## Tab gardening
+
+Turn it on with one command:
+
+```bash
+agentctl --registry "$H/.agentctl" tabs enable
+```
+
+Keeper by default, timer fallback, pin to opt out. The keeper is the watch daemon (`agent-watch.service`) with its `tab_hygiene` duty on; a team that runs no watch daemon uses `tabs enable --timer`; a team that deliberately keeps a manual tab layout records the opt-out with `tabs disable --reason TEXT`. Enable prints the listing dry run first, refuses changing nothing when the dry run is not safe to act on (the refusal names the fix), and verifies fresh gardening evidence before it reports success, so run it whenever a team's tabs look unmanaged. Read the state back with `agentctl --registry "$H/.agentctl" tabs check` (read-only; exit 0 clean, 1 violations named with fixes, 2 cannot prove clean) or the `tab_hygiene` object on `agentctl list` and `agentctl status NAME`. When list or status prints the stderr warning that tab hygiene is off, treat it as this tick's first job: run `tabs enable`, and if it refuses, fix what it names. A `pinned-off` state is the owner's recorded decision: read its reason, leave the pin alone, and still fix any live-tab violation the check names.
+
 ## Let the owner talk to a sub-agent directly
 
 When the owner asks in plain words to talk to one of your sub-agents

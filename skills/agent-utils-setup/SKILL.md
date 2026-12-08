@@ -224,7 +224,7 @@ ln -s common/bin "$H/agent-utils/bin"     # agent-utils ignores this path
 
 For the submodule choice, run `git -C "$H" submodule add <URL> agent-utils` after 5.3 instead of
 the clone, leave `/agent-utils/` out of `.gitignore`, create the same `bin` link, and commit the
-submodule with the harness in 5.10. Updating agent-utils is then a submodule update plus a
+submodule with the harness in 5.11. Updating agent-utils is then a submodule update plus a
 harness commit.
 
 **5.3 Harness repository.** If chosen: `git init "$H"` and write `$H/.gitignore`:
@@ -402,7 +402,28 @@ ignores it, and tokens stay in an environment variable or a token command, never
 
 **5.9 Optional tools.** Follow "Add a tool later" for each one chosen.
 
-**5.10 Commit the harness**, if tracked. Stage the files you wrote by name
+**5.10 Tab gardening.** Turn it on now, after the profiles and workspace label exist and before
+the coordinator starts in phase 7, so the team's tabs are kept in canonical order from its first
+hour:
+
+```bash
+"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs enable
+```
+
+One command: it prints the listing dry run first (the resolved own workspace, census
+completeness, and every proposed move, rename, and close), refuses changing nothing with the
+reason named when that dry run is not safe to act on, and otherwise installs and starts the keeper
+(the watch daemon with its `tab_hygiene` duty on), records it in `restore.json` units, and verifies
+a fresh watch health naming `tab_hygiene` true before reporting success. The rule for every team:
+keeper by default, timer fallback, pin to opt out. A team that runs no watch daemon uses
+`tabs enable --timer` instead; a team that deliberately keeps a manual tab layout records the
+opt-out with `tabs disable --reason TEXT` and never deletes the pin casually. Record the runner
+and unit the report names (`agent-watch.service`, or the timer pair) in the harness `AGENTS.md`
+suite configuration section beside the other units. If enable refuses, fix what it names (usually
+the workspace label in `profiles.json`) and run it again; re-running on an enabled registry
+changes nothing.
+
+**5.11 Commit the harness**, if tracked. Stage the files you wrote by name
 (`git -C "$H" add .gitignore AGENTS.md .wrkslots.yml bin .agents .claude`, plus any
 optional tool's configuration), check `git -C "$H" status --short` shows nothing unexpected, and
 commit.
@@ -414,6 +435,11 @@ Run read-only checks from `$H` and show the results:
 - `"$H/agent-utils/bin/agentctl" capabilities` and `"$H/agent-utils/bin/agentctl" profiles --cwd "$H"`
 - `"$H/worktrees/wrkslots" status --all-machines` and `"$H/worktrees/wrkslots" sandbox show-config`
 - `herdr --version`
+- Tab gardening state: `"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" list` shows
+  `tab_hygiene.state` `on` (or `pinned-off` with the owner's recorded reason), and
+  `"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs check` exits 0. An `off` state, its
+  stderr warning, or a nonzero check is a setup defect: run `tabs enable` (5.10) and fix what it
+  names before phase 7.
 
 Then offer a **smoke test**: one throwaway subagent round trip, which proves the whole delegation
 path. Create slot `smoke` on branch `smoke/<date>` with your harness PID as coordinator, start an

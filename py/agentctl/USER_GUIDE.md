@@ -1925,6 +1925,42 @@ target's viewer first, a lane's viewer as that lane — instead of last as an
 unmanaged tab. The name is a tab only: no pane id is read or changed, and a
 record with no viewer tab behaves as before.
 
+Turn tab gardening on with one command:
+
+```sh
+agentctl --registry ~/project/.agentctl tabs enable
+```
+
+Keeper by default, timer fallback, pin to opt out. The keeper is the
+`agentctl watch` daemon (unit `agent-watch.service`) with its `tab_hygiene`
+duty on, installed by `install-units`; `tabs enable` prints the listing dry
+run first, refuses changing nothing when the dry run is not safe to act on
+(an unresolved own workspace, an incomplete records census, a proposed close
+that fails the close-time re-check rules, an existing opt-out pin, or the
+other runner already active), then installs and starts the keeper, records
+it in `restore.json` units, and verifies a fresh watch health naming
+`tab_hygiene` true before it reports success — a verification failure leaves
+the units installed and exits nonzero. A registry that runs no watch uses
+`tabs enable --timer`, which installs the per-registry timer pair and runs
+one first pass; exactly one runner gardens a registry, so enabling one while
+the other is active refuses. Re-running `tabs enable` on an enabled registry
+prints the dry run and the current state and changes nothing. The opt-out is
+`agentctl tabs disable --reason TEXT`: it writes `REGISTRY/tab-hygiene.pin`
+(the trimmed contents are the reason; an empty reason is refused), sets the
+duty off, and disables the timer when it is the runner, while the keeper
+keeps its other duties and honours the pin. `agentctl tabs check` proves the
+tab invariants read-only — runner alive, coordinator first, canonical order,
+no stray bare shells or orphan tabs, no dead viewer — with one evidence row
+per violation, held rows under a pin, unproven rows when cleanliness cannot
+be proven, and exits 0, 1, or 2; `--json` prints schema
+`agentctl-tabs-check/v1`. `agentctl status NAME` and `agentctl list` carry
+the same state as a `tab_hygiene` object (state on, off, pinned-off, or
+unknown; via watch, timer, or none) and print one stderr warning naming
+`agentctl tabs enable` while the state is off. `team verify` delegates its
+`tab-hygiene` check to the same evaluator, and `services turnover --report`
+names a registry with no runner and no pin behind with the enable fix,
+without ever installing a keeper silently.
+
 Tab hygiene acts only inside the registry's own workspace (#2807): the
 `workspace` label of the project's `.agentctl/profiles.json`, resolved to
 exactly one Herdr workspace that also holds a verified claim of one of the

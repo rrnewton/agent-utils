@@ -69,6 +69,10 @@ Use the installed command as the authority:
 - `agentctl prompts NAME` (reveal a collapsed question for inspection; never select or submit)
 - `agentctl answer NAME --option N` or `--text TEXT` (recognized forms only)
 - `agentctl move NAME`
+- `agentctl tabs enable` (turn tab gardening on for the registry: dry run first, keeper by
+  default, `--timer` fallback, verified before it reports success; `agentctl tabs check` proves
+  the tab invariants read-only, and `status`/`list` carry the `tab_hygiene` state — when they warn
+  it is off, run `tabs enable`)
 - `agentctl userguide`
 
 **Every agent launch and every agent inspection goes through agentctl.** Do not
