@@ -440,7 +440,8 @@ def main() -> int:
                 with sync_playwright() as pw:
                     browser = pw.chromium.launch()
                     combos: list[tuple[int, int, Literal["dark", "light"], str]] = [
-                        (412, 915, "dark", "phone-dark"), (1280, 800, "light", "desk-light")]
+                        (412, 915, "dark", "phone-dark"), (412, 915, "light", "phone-light"),
+                        (1280, 800, "light", "desk-light"), (1280, 800, "dark", "desk-dark")]
                     for width, height, scheme, tag in combos:
                         context = browser.new_context(viewport={"width": width, "height": height}, color_scheme=scheme)
                         browser_waits.hot_host_timeouts(context)
