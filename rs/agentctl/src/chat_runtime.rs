@@ -11831,7 +11831,12 @@ adding one to the last number in both lines for each later reply.",
         // A bound thread's agent (#917) always replies by command: the bridge reads only its
         // own target's screen and transcript, never a bound agent's.
         let bound = record.target_agent.is_some();
-        let (command_only, reply_path_reason) = if bound {
+        // A forced switch's reason takes precedence in the recorded reply path
+        // (chat-fallback-dedup): it is why nothing is captured at all, which a bound
+        // thread's command-only prompt alone does not say.
+        let (command_only, reply_path_reason) = if let Some(source) = self.command_only_forced {
+            (true, source.reason())
+        } else if bound {
             (true, "bound thread: replies by the chat reply command")
         } else {
             self.reply_mode()
@@ -48642,6 +48647,49 @@ agentctl chat sent 001\nIf you have trouble, run: agentctl chat help 001"
             [(key.clone(), vec![1])]
         );
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: a bound thread's prompt is command-only either way, but
+    /// under a forced switch the recorded reply-path reason names the switch, not
+    /// the binding, so `chat status` says why nothing is captured at all.
+    #[test]
+    fn a_bound_thread_prompt_records_the_forced_reason_over_the_binding() {
+        let registry = bang_registry("bound-forced-registry");
+        let root = temporary("bound-forced");
+        let state = BridgeState::initialize(&root, config())
+            .expect("initialize state")
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!@worker hello worker", "users/owner"))
+            .expect("admit bound request");
+        let key = admission.new_request_keys[0].clone();
+        assert_eq!(
+            state
+                .read_request(&key)
+                .expect("request")
+                .target_agent
+                .as_deref(),
+            Some("worker")
+        );
+        // Unforced, the bound thread's own reason is recorded.
+        state.prompt(&key, "").expect("bound prompt");
+        assert_eq!(
+            state.recorded_reply_path().expect("reply path")["reason"],
+            "bound thread: replies by the chat reply command"
+        );
+        // Forced, the switch's reason takes precedence in the same record.
+        let forced = state
+            .clone()
+            .with_forced_command_only_replies(CommandOnlySource::RunFlag);
+        forced.prompt(&key, "").expect("forced bound prompt");
+        let recorded = forced.recorded_reply_path().expect("reply path recorded");
+        assert_eq!(recorded["command_only"], true, "{recorded}");
+        assert_eq!(
+            recorded["reason"], "commanded only by run flag",
+            "{recorded}"
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+        fs::remove_dir_all(registry).expect("cleanup registry");
     }
 
     /// A shared reply source as the transcript reader leaves it: a transcript followed, an

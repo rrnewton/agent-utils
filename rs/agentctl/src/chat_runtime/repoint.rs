@@ -337,7 +337,9 @@ impl BridgeState {
     /// from whether its event log is followed (#1974); the receipt given when its prompt is
     /// started or journaled, for a headless or cloud agent; the latency profile), and the
     /// shared transcript reader follows the new agent's transcript or event log
-    /// (#852 unknown-tui-bridge). Nothing keeps reading the previous agent.
+    /// (#852 unknown-tui-bridge). An operator-forced command-only switch
+    /// (chat-fallback-dedup) is not a property of the target and is preserved.
+    /// Nothing keeps reading the previous agent.
     #[must_use]
     pub(crate) fn serving(
         &self,
@@ -348,10 +350,19 @@ impl BridgeState {
     ) -> Self {
         let mut state = self
             .retargeted(agent_name)
-            .with_command_only_replies(false)
             .with_headless_target(headless)
             .with_transcriptless_target(unknown)
             .with_receipt_when_started(headless || cloud);
+        // The auto-detected command-only mode follows the new target (decided per
+        // prompt from here), but an operator-forced switch is process policy, not a
+        // property of the target: it survives the repoint, flag and bridge-config
+        // sources alike (chat-fallback-dedup). Resetting through
+        // `with_command_only_replies(false)` would clear the forced source, so the
+        // reset is spelled out here.
+        state.command_only_replies = state.command_only_forced.is_some();
+        if state.command_only_forced.is_some() {
+            state.offer_reply_command = true;
+        }
         state.latency_headless = headless;
         if let Some(source) = &state.transcript_replies {
             source
@@ -868,6 +879,78 @@ mod tests {
             followed.lock().expect("lock").last(),
             Some(&Some("cloud-coord".to_owned()))
         );
+    }
+
+    #[test]
+    fn serving_a_new_agent_preserves_forced_command_only() {
+        // chat-fallback-dedup: a repoint must not clear the forced command-only
+        // switch, whichever source forced it; capture still stores nothing for the
+        // new agent, while an unforced state keeps its per-target mode reset.
+        let fixture = fixture("serving-forced");
+        let followed = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let state = fixture
+            .state
+            .clone()
+            .with_transcript_replies(Box::new(Followed(std::sync::Arc::clone(&followed))))
+            .with_forced_command_only_replies(CommandOnlySource::RunFlag);
+        let next = state.serving("coordb", false, false, false);
+        assert_eq!(next.forced_command_only(), Some(CommandOnlySource::RunFlag));
+        assert!(next.command_only_replies);
+        assert_eq!(next.reply_mode(), (true, "commanded only by run flag"));
+        let key = admit(&next, 1);
+        next.set_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let nonce = next.read_request(&key).expect("request").reply_nonce;
+        let capture = next
+            .capture_snapshot(&format!(
+                "<CHAT_REPLY_{nonce}_1>\na printed answer\n</CHAT_REPLY_{nonce}_1>\n"
+            ))
+            .expect("capture after repoint");
+        assert!(
+            capture.replies.is_empty(),
+            "forced capture stored after a repoint: {capture:?}"
+        );
+        assert_eq!(
+            next.read_request(&key).expect("request").next_reply_ordinal,
+            1
+        );
+
+        // The bridge-config source survives the same path (the startup repoint
+        // applies before the run flag is layered on).
+        let mut configuration = fixture.state.config.clone();
+        configuration.command_only_replies = true;
+        let config_root = std::env::temp_dir().join(format!(
+            "agentctl-repoint-serving-forced-config-{}-{}",
+            std::process::id(),
+            SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let configured =
+            BridgeState::initialize(&config_root, configuration).expect("initialize configured");
+        assert_eq!(
+            configured.forced_command_only(),
+            Some(CommandOnlySource::BridgeConfig)
+        );
+        let next = configured.serving("coordb", true, false, true);
+        assert_eq!(
+            next.forced_command_only(),
+            Some(CommandOnlySource::BridgeConfig)
+        );
+        assert!(next.command_only_replies);
+        assert_eq!(next.reply_mode(), (true, "commanded only by bridge config"));
+        let key = admit(&next, 1);
+        next.set_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let nonce = next.read_request(&key).expect("request").reply_nonce;
+        assert!(
+            next.capture_snapshot(&format!(
+                "<CHAT_REPLY_{nonce}_1>\na printed answer\n</CHAT_REPLY_{nonce}_1>\n"
+            ))
+            .expect("capture after repoint")
+            .replies
+            .is_empty(),
+            "config-forced capture stored after a repoint"
+        );
+        let _ = fs::remove_dir_all(&config_root);
     }
 
     fn accept(_agent: &str, pane: Option<&str>) -> std::result::Result<Option<String>, String> {

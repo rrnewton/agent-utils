@@ -18845,6 +18845,93 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).ok();
     }
 
+    /// chat-fallback-dedup: under forced command-only replies the capture-miss watch
+    /// never posts a missed transcript block. It warns the owner once and directs
+    /// the coordinator to the `chat reply` command; nothing is stored or sent, and
+    /// `chat reply` itself still stores the reply the coordinator then sends.
+    #[test]
+    fn a_forced_capture_miss_watch_warns_and_stores_nothing() {
+        let fixture = crate::subagents::tests::Fixture::new();
+        let (state, key, root) = state_with_request();
+        state
+            .put_delivery_phase(&key, RequestPhase::Delivered, None)
+            .expect("delivered");
+        let candidate = state
+            .reply_reminder_candidates()
+            .expect("candidates")
+            .candidates
+            .remove(0);
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: true,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(HeldBlocks(vec![chat_runtime::TranscriptBlock {
+                identifier: candidate.reply_id.clone(),
+                body: "a printed answer".into(),
+                at_millis: Some(candidate.delivered_at_millis),
+            }])))
+            .with_reply_source(source)
+            .with_forced_command_only_replies(crate::chat_runtime::CommandOnlySource::RunFlag);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::with_grace(Duration::ZERO);
+        let mut roots = RecordingRoots::default();
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        // No store, no send of the block; one owner warning naming the forced mode.
+        assert!(
+            state.reply_body(&key, 1).is_err(),
+            "the forced watch stored the missed block"
+        );
+        assert_eq!(
+            state.inspect_request(&key).expect("inspect")["replies"]
+                .as_array()
+                .expect("replies")
+                .len(),
+            0
+        );
+        assert_eq!(roots.posts.len(), 1, "one warning: {:?}", roots.posts);
+        assert!(
+            roots.posts[0].1.contains("command-only replies are forced"),
+            "{}",
+            roots.posts[0].1
+        );
+        assert!(
+            roots.posts[0].1.contains("chat reply command"),
+            "{}",
+            roots.posts[0].1
+        );
+        // The miss is recorded as uncaptured, which is what directs the coordinator.
+        let record = state.reply_source_record().expect("recorded");
+        assert_eq!(
+            record["capture_misses"][0]["kind"], "uncaptured",
+            "{record}"
+        );
+        // A second step stores and warns nothing more.
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "told once: {:?}", roots.posts);
+        assert!(state.reply_body(&key, 1).is_err(), "still nothing stored");
+        // The command path the coordinator was directed to still stores, once.
+        let chat_runtime::ReplyStoreOutcome::Stored(stored) = state
+            .submit_reply(&key, &candidate.reply_id, "a printed answer")
+            .expect("command reply")
+        else {
+            panic!("command reply not stored");
+        };
+        assert_eq!(stored.ordinal, 1);
+        assert!(!stored.already_stored);
+        fs::remove_dir_all(root).ok();
+    }
+
     /// chat-fallback-dedup: the identical-send owner alarm keys on the recorded trip,
     /// never on the time of a watch step. Two identical sends warn nobody however many
     /// steps pass; the third attempt trips, the owner is told once, and later steps

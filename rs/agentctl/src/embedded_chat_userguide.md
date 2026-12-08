@@ -2099,10 +2099,21 @@ bridge configuration (`bridge.json`) for every run (the flag overrides the
 key). While forced, prompts give only the `chat reply` command and no reply
 block is captured from the transcript or the screen, including the startup
 recovery scan; blocks printed anyway are not captured, unlike the
-auto-detected command-only modes above. Replies sent with `chat reply` still
-store and post, once each. `chat status` records the mode with the reason
-`commanded only by run flag` or `commanded only by bridge config`, naming the
-switch that forced it.
+auto-detected command-only modes above, and the capture-miss watch warns
+about such a block and directs the coordinator to the `chat reply` command
+instead of posting the block from the transcript. A `chat repoint` keeps
+the forced mode, whichever switch forced it. Replies sent with `chat
+reply` still store and post, once each. `chat status` records the mode with
+the reason `commanded only by run flag` or `commanded only by bridge
+config`, naming the switch that forced it; that reason takes precedence
+over a bound thread's in the recorded reply path.
+
+Forced mode stops new captures only: it does not stop replies already
+stored and waiting to send, which still go out on the restart. Before
+restarting a bridge whose stored replies are distrusted, quarantine them
+first — inspect what is waiting (`chat status`, `chat inspect`, `chat
+held`) and drop or set aside stored duplicates — and only then start with
+the forced switch.
 
 ### Typing while an agent works
 

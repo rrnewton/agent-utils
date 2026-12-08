@@ -133,13 +133,19 @@ fn told_key(miss: &Miss) -> String {
 }
 
 /// Store a capture miss's transcript block as its request's reply, with a warning line, so the
-/// service posts it (#2420 C4). Returns whether it was stored; logged either way.
+/// service posts it (#2420 C4). Returns whether it was stored; logged either way. Under
+/// forced command-only replies (chat-fallback-dedup) it stores nothing: capture is off
+/// entirely, so a block printed anyway is warned about and the coordinator is directed
+/// to the `chat reply` command instead of the block being posted from the transcript.
 fn post_missed_block(
     state: &BridgeState,
     miss: &Miss,
     blocks: &[TranscriptBlock],
     now: u64,
 ) -> bool {
+    if state.forced_command_only().is_some() {
+        return false;
+    }
     // The block is found by the ID it was printed under; it is posted under the
     // request's assigned ID (`miss.reply_id`), which `submit_reply` recognizes.
     let Some(block) = blocks.iter().find(|block| {
@@ -624,10 +630,14 @@ impl ReplySourceWatch {
             // warning line, never left unsent until the coordinator resends it (#2420 C4,
             // owner decision: warning at most, never hold). Only when it cannot be stored are
             // the owner and the coordinator told, as before. A block no request can be named
-            // for (#2205) has no request to post to, so it is only told.
+            // for (#2205) has no request to post to, so it is only told. Under forced
+            // command-only replies (chat-fallback-dedup) `post_missed_block` stores
+            // nothing, so every miss is only told: the coordinator is directed to the
+            // `chat reply` command and the printed block is never posted.
             if !miss.key.is_empty() && post_missed_block(state, miss, &blocks, now) {
                 continue;
             }
+            let forced = state.forced_command_only();
             let line = if miss.key.is_empty() {
                 format!(
                     "the coordinator's transcript has held a reply block for reply ID {} \
@@ -646,7 +656,16 @@ impl ReplySourceWatch {
                 )
             };
             service_log(format_args!("agentctl: CAPTURE MISS: {line}"));
-            owner.push(if miss.key.is_empty() {
+            owner.push(if forced.is_some() && !miss.key.is_empty() {
+                format!(
+                    "[chat-bridge WARNING] {agent} printed a reply to your message (reply ID \
+                     {}) {} min ago, but command-only replies are forced, so printed blocks \
+                     are not captured and it was not posted. {agent} has been asked to send \
+                     it with the chat reply command.",
+                    miss.reply_id,
+                    now.saturating_sub(miss.block_at_millis) / 60_000
+                )
+            } else if miss.key.is_empty() {
                 format!(
                     "[chat-bridge WARNING] {agent} wrote a reply (reply ID {}) {} min ago, but \
                      no request can be named for that ID and the bridge did not capture it, so \
@@ -724,7 +743,10 @@ impl ReplySourceWatch {
                         "agentctl: REPLY DUPLICATE HELD told: thread {thread} sent {} identical \
                          replies in {} minutes; further identical replies are held until the \
                          oldest leaves the window, different replies are not held",
-                        breaker["identical_threshold"], breaker["identical_window_seconds"]
+                        breaker["identical_threshold"],
+                        breaker["identical_window_seconds"]
+                            .as_u64()
+                            .map_or(10, |seconds| seconds / 60)
                     ));
                     owner.push(format!(
                         "[chat-bridge WARNING] {agent} sent the same reply repeatedly in one \
@@ -1045,6 +1067,12 @@ fn coordinator_notice(state: &BridgeState, miss: &Miss, kind: Kind, now: u64) ->
             |command| format!("with `{command}`, after writing the reply's text to that file"),
         );
     let what = match kind {
+        Kind::Uncaptured if state.forced_command_only().is_some() => format!(
+            "command-only replies are forced, so the bridge captures nothing you print: \
+your transcript holds the reply you printed {} min ago, but nothing was stored for it \
+and nothing was posted",
+            now.saturating_sub(miss.block_at_millis) / 60_000
+        ),
         Kind::Uncaptured => format!(
             "your transcript holds the reply you printed {} min ago, but the bridge stored \
 nothing for it and posted nothing",
