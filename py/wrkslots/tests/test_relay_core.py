@@ -172,7 +172,9 @@ def _active(root: Path) -> dict[str, object]:
 
 
 def _slot_row(root: Path, slot: str) -> dict[str, object]:
-    for row in _active(root)["slots"]:  # type: ignore[union-attr]
+    slots = _active(root)["slots"]
+    assert isinstance(slots, list)
+    for row in slots:
         if isinstance(row, dict) and row.get("slot") == slot:
             return row
     raise AssertionError(f"slot {slot} missing")
