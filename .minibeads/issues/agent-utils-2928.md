@@ -5,7 +5,7 @@ priority: 1
 issue_type: task
 assignee: lieutenant
 created_at: 2026-12-08T11:20:53.823560912+00:00
-updated_at: 2026-12-08T11:20:59.763966886+00:00
+updated_at: 2026-12-08T11:23:03.633842119+00:00
 claimed_at: 2026-12-08T11:20:59.763966886+00:00
 claimed_until: 2026-12-10T11:20:59.763809619+00:00
 ---
