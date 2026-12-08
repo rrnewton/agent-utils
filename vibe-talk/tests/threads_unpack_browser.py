@@ -335,7 +335,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
     # `#2691 vibe-talk-thread-list-pack-unpack-last-k`: the Last scope stands only the
     # newest K replies open, the older behind one fold line that counts them and their
     # unread honestly; the card does not move. All stands everything open again.
-    card_top = page.evaluate(f"() => document.querySelector('#side-cards > li[data-id=\"{RUNNER}\"]').getBoundingClientRect().top")
+    # The reader stands at the list's foot here, so the held place is the foot row
+    # itself (221, the runner's newest reply): it and the foot stay, while the cards
+    # above ride down as the runner's block folds.
+    card_top = page.evaluate("() => document.querySelector('#side-cards > li[data-id=\"221\"]').getBoundingClientRect().top")
+    foot_gap = page.evaluate("() => { const a = document.getElementById('side-scroll'); return a.scrollHeight - a.scrollTop - a.clientHeight; }")
     page.click("#side-unpack-lastk")
     desk.wait_for("() => document.getElementById('side-unpack-lastk').getAttribute('aria-pressed') === 'true'",
                   "the Last scope was not taken")
@@ -349,8 +353,10 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
         return head ? head.querySelector('.read-run').textContent : null; }}""")
     desk.check(line is not None and "5 folded messages, 3 unread" in str(line),
                f"the Last 3 fold line does not count the folded replies and their unread: {line!r}")
-    desk.check(abs(float(page.evaluate(f"() => document.querySelector('#side-cards > li[data-id=\"{RUNNER}\"]').getBoundingClientRect().top")) - float(card_top)) <= 1,
-               "the Last scope moved the runner's card")
+    moved = float(page.evaluate("() => document.querySelector('#side-cards > li[data-id=\"221\"]').getBoundingClientRect().top")) - float(card_top)
+    desk.check(abs(moved) <= 1, f"the Last scope moved the held foot row by {moved:.1f}px")
+    desk.check(abs(float(page.evaluate("() => { const a = document.getElementById('side-scroll'); return a.scrollHeight - a.scrollTop - a.clientHeight; }")) - float(foot_gap)) <= 1,
+               "the Last scope left the reader off the foot")
     desk.shot("4b-unpacked-lastk")
     page.click("#side-unpack-all")
     desk.wait_for(f"() => !document.querySelector('#side-cards > li[data-unpack-thread=\"{RUNNER}\"][data-read-run=\"head\"]')",

@@ -599,7 +599,7 @@ def keeper_and_views_walk(walk: Walk) -> None:
                and abs(summarised["height"] - summarised_at_three["height"]) <= 2,
                f"at zero a summarised card shrank or was cut: {summarised} against {summarised_at_three}")
     walk.shot("6-threads-0-lines")
-    page.locator(f"#side-cards > li[data-id='{SUMMARISED}'] .side-card-open").click()
+    page.locator(f"#side-cards > li[data-id='{SUMMARISED}'] :is(button.side-card-open, .side-card-open-count)").click()
     walk.wait_for("() => !document.getElementById('thread-heading').hidden",
                   "the summarised thread did not open")
     walk.settled()
@@ -617,7 +617,7 @@ def keeper_and_views_walk(walk: Walk) -> None:
                   "Esc did not leave the summarised thread")
     page.click("#side-scroll")
     # Into the raw thread: its rows fold by the count there, and at 0 they still open.
-    page.locator(f"#side-cards > li[data-id='{RAW_THREAD}'] .side-card-open").click()
+    page.locator(f"#side-cards > li[data-id='{RAW_THREAD}'] :is(button.side-card-open, .side-card-open-count)").click()
     walk.wait_for("() => !document.getElementById('thread-heading').hidden", "the thread did not open")
     walk.wait_for("() => !!document.querySelector('#discord-log > li[data-id=\"606\"]')",
                   "the thread drew no reply row")
