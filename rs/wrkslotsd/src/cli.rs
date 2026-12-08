@@ -218,6 +218,20 @@ pub(crate) enum Writers {
         #[arg(long, value_name = "NAME")]
         machine: Option<String>,
     },
+    /// List why remove would refuse one slot, changing nothing (#2945 lane-retire-slot-coupling)
+    SlotBlockers {
+        /// Active slot to judge
+        slot: String,
+        /// Print {slot, generation, removable, blockers} as JSON
+        #[arg(long)]
+        json: bool,
+        /// Project root containing .wrkslots.yml; discovered from the cwd when omitted
+        #[arg(long, value_name = "DIR")]
+        root: Option<PathBuf>,
+        /// Machine shard override (else WRKSLOTS_MACHINE, else the configured machine)
+        #[arg(long, value_name = "NAME")]
+        machine: Option<String>,
+    },
     /// Remove and archive one slot (writer; fixture registries only until cutover)
     Remove {
         /// Active slot to remove
@@ -2688,6 +2702,59 @@ pub(crate) fn dispatch(command: Command) -> u8 {
             Writers::AdoptCheckout { .. } => {
                 eprintln!("wrkslotsd: adopt-checkout stays with the Python edition for now");
                 return 1;
+            }
+            Writers::SlotBlockers {
+                slot,
+                json,
+                root,
+                machine,
+            } => {
+                match crate::remove_write::slot_blockers(root.as_deref(), machine.as_deref(), &slot)
+                {
+                    Ok(document) => {
+                        if json {
+                            println!(
+                                "{}",
+                                serde_json::to_string_pretty(&document).unwrap_or_default()
+                            );
+                        } else {
+                            let blockers = document
+                                .get("blockers")
+                                .and_then(serde_json::Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            if blockers.is_empty() {
+                                println!("slot {slot}: no blockers; wrkslots remove would proceed");
+                            } else {
+                                println!("slot {slot}: {} blocker(s) to removal:", blockers.len());
+                                for blocker in &blockers {
+                                    let kind = blocker
+                                        .get("kind")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or("blocker");
+                                    let detail = blocker
+                                        .get("detail")
+                                        .and_then(serde_json::Value::as_str)
+                                        .unwrap_or_default();
+                                    match blocker
+                                        .get("checkout")
+                                        .and_then(serde_json::Value::as_str)
+                                    {
+                                        Some(checkout) => {
+                                            println!("- {kind} [{checkout}]: {detail}")
+                                        }
+                                        None => println!("- {kind}: {detail}"),
+                                    }
+                                }
+                            }
+                        }
+                        return 0;
+                    }
+                    Err(error) => {
+                        eprintln!("wrkslotsd: {error}");
+                        return 3;
+                    }
+                }
             }
             Writers::Remove {
                 slot,

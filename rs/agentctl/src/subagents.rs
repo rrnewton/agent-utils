@@ -19067,6 +19067,137 @@ its drain would also type, so it was not queued",
         }))
     }
 
+    /// Refuse retirement while the lane's wrkslots slot cannot be removed (#2945).
+    ///
+    /// Agent teardown and slot teardown move hand in hand: stopping a
+    /// lane that holds a slot either leaves a slot `wrkslots remove`
+    /// can take, or refuses by name listing the blockers (unpushed
+    /// commits, dirty tree, live processes, missing handoff). The
+    /// judgement is wrkslots' own (`slot-blockers`), never a second
+    /// implementation here; when it cannot be made, stopping refuses
+    /// rather than retiring the lane and stranding the slot.
+    fn assert_slot_retireable(&self, record: &AgentRecord) -> Result<()> {
+        let Some(slot) = record.slot.as_deref().filter(|slot| !slot.is_empty()) else {
+            return Ok(());
+        };
+        let project = record
+            .slot_project
+            .clone()
+            .map(PathBuf::from)
+            .or_else(|| discovered_slot_project(Path::new(&record.cwd)));
+        let executable = project_wrkslots(&self.registry);
+        let (Some(executable), Some(project)) = (executable, project) else {
+            return Err(fail(format!(
+                "refusing to stop {:?}: it holds wrkslots slot {slot:?} but the slot's \
+                 blockers cannot be judged (no wrkslots executable or project root); \
+                 resolve the slot first, then stop",
+                record.name
+            )));
+        };
+        let mut command = std::process::Command::new(&executable);
+        command
+            .arg("--project-root")
+            .arg(&project)
+            .args(["slot-blockers", slot, "--json"])
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            fail(format!(
+                "refusing to stop {:?}: judging wrkslots slot {slot:?} failed: {error}; \
+                 resolve the slot first, then stop",
+                record.name
+            ))
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(600);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(fail(format!(
+                        "refusing to stop {:?}: judging wrkslots slot {slot:?} timed out \
+                         after 600s; resolve the slot first, then stop",
+                        record.name
+                    )));
+                }
+                Err(error) => {
+                    return Err(fail(format!(
+                        "refusing to stop {:?}: judging wrkslots slot {slot:?} failed: \
+                         {error}; resolve the slot first, then stop",
+                        record.name
+                    )));
+                }
+            }
+        }
+        let output = child.wait_with_output().map_err(|error| {
+            fail(format!(
+                "refusing to stop {:?}: judging wrkslots slot {slot:?} failed: {error}; \
+                 resolve the slot first, then stop",
+                record.name
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("is not an active slot") {
+                return Ok(());
+            }
+            return Err(fail(format!(
+                "refusing to stop {:?}: judging wrkslots slot {slot:?} failed: {}; \
+                 resolve the slot first, then stop",
+                record.name,
+                stderr.trim()
+            )));
+        }
+        let document: Value = serde_json::from_slice(&output.stdout).map_err(|error| {
+            fail(format!(
+                "refusing to stop {:?}: wrkslots slot {slot:?} blocker judgement was \
+                 unreadable: {error}",
+                record.name
+            ))
+        })?;
+        let blockers = document
+            .get("blockers")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                fail(format!(
+                    "refusing to stop {:?}: wrkslots slot {slot:?} blocker judgement was \
+                     unreadable: blockers is not a list",
+                    record.name
+                ))
+            })?;
+        if !blockers.is_empty() {
+            let listing = blockers
+                .iter()
+                .map(|item| {
+                    format!(
+                        "{}: {}",
+                        item.get("kind")
+                            .and_then(Value::as_str)
+                            .unwrap_or("blocker"),
+                        item.get("detail")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(fail(format!(
+                "refusing to stop {:?}: wrkslots slot {slot:?} cannot be removed yet: \
+                 {listing}. Clear the blockers (land or publish the commits, clean the \
+                 tree, stop the processes, record a handoff), or remove the slot first \
+                 with 'wrkslots remove {slot}', then stop",
+                record.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Close an owned pane, or only unregister a foreign runtime, then archive state.
     pub fn stop(&self, agent_name: &str) -> Result<Value> {
         self.stop_with_options(agent_name, StopOptions::default())
@@ -19167,6 +19298,7 @@ its drain would also type, so it was not queued",
                 "refusing to stop {agent_name:?}: move is incomplete"
             )));
         }
+        self.assert_slot_retireable(&record)?;
         let retirement = if options.retire_dead_adoption || options.retire_dead_native {
             let pinned = self.pinned_agent_directory(agent_name)?;
             let queue = self.retirement_queue_locks(&pinned)?;
@@ -23985,6 +24117,51 @@ fi
             .unwrap()
             .contains("shell process identity changed"));
         assert!(fixture.client.closed.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_refuses_while_the_lanes_slot_has_blockers() {
+        // #2945: the slot judgement is wrkslots' own, via a fake
+        // team-folder wrkslots serving canned slot-blockers verdicts.
+        let fixture = Fixture::new();
+        fixture.start(None);
+        let bin = fixture.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = bin.join("wrkslots");
+        fs::write(&script, "#!/bin/sh\ncat \"$FAKE_BLOCKERS\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut permissions = fs::metadata(&script).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script, permissions).unwrap();
+        }
+        let manager = fixture.manager();
+        let mut record = manager.load("worker").unwrap();
+        record.slot = Some("slot-a".to_string());
+        record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
+        manager.save(&record).unwrap();
+        let blocked = fixture.root.join("blocked.json");
+        fs::write(
+            &blocked,
+            r#"{"slot":"slot-a","generation":1,"removable":false,"blockers":[{"kind":"dirty-checkout","checkout":"repo","detail":"checkout repo is dirty"}]}"#,
+        )
+        .unwrap();
+        std::env::set_var("FAKE_BLOCKERS", &blocked);
+        let error = manager.stop("worker").unwrap_err();
+        assert!(error.to_string().contains("dirty-checkout"), "{error}");
+        assert!(error.to_string().contains("slot-a"), "{error}");
+        assert_eq!(manager.load("worker").unwrap().lifecycle, "running");
+        let clean = fixture.root.join("clean.json");
+        fs::write(
+            &clean,
+            r#"{"slot":"slot-a","generation":1,"removable":true,"blockers":[]}"#,
+        )
+        .unwrap();
+        std::env::set_var("FAKE_BLOCKERS", &clean);
+        let stopped = manager.stop("worker").unwrap();
+        assert_eq!(stopped["pane_closed"], true);
+        std::env::remove_var("FAKE_BLOCKERS");
     }
 
     #[test]

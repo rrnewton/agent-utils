@@ -7666,3 +7666,209 @@ mod nested_scan_tests {
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
+
+/// The blocker class one checkout refusal names (#2945), matching the
+/// Python collector's kinds.
+fn blocker_kind(detail: &str) -> &'static str {
+    if detail.contains("is dirty") {
+        "dirty-checkout"
+    } else if detail.contains("branch changed") {
+        "branch-changed"
+    } else if detail.contains("unfinished Git operation") {
+        "unfinished-operation"
+    } else if detail.contains("gitignored files changed") {
+        "ignored-files-changed"
+    } else {
+        "checkout-unsafe"
+    }
+}
+
+/// Every reason remove would refuse this slot now (#2945): the Rust
+/// mirror of the Python `slot-blockers` collector. Read-only; an
+/// empty blockers list means the preconditions pass.
+pub(crate) fn slot_blockers(
+    root: Option<&Path>,
+    machine_override: Option<&str>,
+    slot: &str,
+) -> Result<Value> {
+    require_fixture()?;
+    let (cfg, selected) = load_cfg(root, machine_override)?;
+    let config = load_config(root, machine_override)?;
+    validate_name(&selected, "machine")?;
+    validate_name(slot, "slot")?;
+    let active = active_document(root, &cfg, &selected)?;
+    let record = active
+        .get("slots")
+        .and_then(Value::as_array)
+        .and_then(|slots| {
+            slots
+                .iter()
+                .find(|item| item.get("slot").and_then(Value::as_str) == Some(slot))
+        })
+        .cloned()
+        .ok_or_else(|| format!("slot {slot} is not an active slot on {selected}"))?;
+    let generation = record
+        .get("generation")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    let mut blockers: Vec<Value> = Vec::new();
+    let slot_path = match assert_record_paths(&cfg, &record)
+        .and_then(|()| assert_slot_contents(&cfg, &record))
+    {
+        Ok(path) => path,
+        Err(detail) => {
+            return Ok(json!({
+                "slot": slot,
+                "generation": generation,
+                "removable": false,
+                "blockers": [{"kind": "slot-inconsistent", "detail": detail}],
+            }));
+        }
+    };
+    let handoff = record.get("handoff").cloned().unwrap_or(Value::Null);
+    let has_handoff = !handoff.is_null();
+    if !has_handoff {
+        blockers.push(json!({
+            "kind": "no-handoff",
+            "detail": format!(
+                "slot {slot} has no owner-alive handoff; record one before removal"
+            ),
+        }));
+    }
+    let recorded_ignored: Vec<Value> = if has_handoff {
+        recorded_ignored_entries(&handoff).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let mut accounting: Vec<crate::finish_write::AccountingEntry> = Vec::new();
+    let mut final_heads: Vec<String> = Vec::new();
+    let mut all_safe = true;
+    for checkout in record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+    {
+        let name = checkout
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let repository_raw = checkout
+            .get("repository")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let repository = match stored_repository_path(&cfg, repository_raw) {
+            Ok((_stored, repository)) => repository,
+            Err(detail) => {
+                all_safe = false;
+                blockers.push(json!({
+                    "kind": "checkout-unsafe",
+                    "checkout": name,
+                    "detail": detail,
+                }));
+                continue;
+            }
+        };
+        let expected: Vec<(String, u64, String)> = recorded_ignored
+            .iter()
+            .filter(|entry| entry.get("checkout").and_then(Value::as_str) == Some(name.as_str()))
+            .filter_map(|entry| {
+                Some((
+                    entry.get("path")?.as_str()?.to_string(),
+                    entry.get("bytes")?.as_u64()?,
+                    entry.get("sha256")?.as_str()?.to_string(),
+                ))
+            })
+            .collect();
+        let judged = crate::finish_write::assert_checkout_safe_judged(
+            &cfg,
+            &config,
+            &checkout,
+            &repository,
+            if has_handoff {
+                Some(&mut accounting)
+            } else {
+                None
+            },
+            IgnoredMode::Refuse,
+            None,
+            if has_handoff { Some(&expected) } else { None },
+        );
+        match judged {
+            Ok(safe) => {
+                final_heads.push(
+                    safe.get("head")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                );
+            }
+            Err(detail) => {
+                all_safe = false;
+                blockers.push(json!({
+                    "kind": blocker_kind(&detail),
+                    "checkout": name,
+                    "detail": detail,
+                }));
+            }
+        }
+    }
+    if has_handoff {
+        let (_landed, _opened, unaccounted) = crate::finish_write::accounting_totals(&accounting);
+        let discarded: Vec<String> = handoff
+            .get("discarded_unaccounted")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let remaining: Vec<Value> = unaccounted
+            .iter()
+            .filter(|(sha, _)| !discarded.contains(sha))
+            .map(|(sha, subject)| json!({"sha": sha, "subject": subject}))
+            .collect();
+        if !remaining.is_empty() {
+            blockers.push(json!({
+                "kind": "unpushed-commits",
+                "detail": crate::finish_write::accounting_refusal(slot, &accounting),
+                "commits": remaining,
+            }));
+        }
+        let recorded_heads: Vec<String> = record
+            .get("checkouts")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| {
+                        item.get("head")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_string()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if all_safe && final_heads != recorded_heads {
+            blockers.push(json!({
+                "kind": "heads-changed-since-handoff",
+                "detail": format!(
+                    "slot {slot} changed after its handoff was recorded; preserve it for inspection"
+                ),
+            }));
+        }
+    }
+    if let Err(detail) = assert_slot_unused(&slot_path, i64::from(std::process::id())) {
+        blockers.push(json!({"kind": "live-processes", "detail": detail}));
+    }
+    Ok(json!({
+        "slot": slot,
+        "generation": generation,
+        "removable": blockers.is_empty(),
+        "blockers": blockers,
+    }))
+}

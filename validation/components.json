@@ -626,7 +626,8 @@
         "py/wrkslots/tests/test_worktrees_image_writers_rust.py",
         "py/wrkslots/tests/test_yamlconfig.py",
         "py/wrkslots/tests/test_yamlconfig_rust.py",
-        "py/wrkslots/tests/test_slot_blockers.py"
+        "py/wrkslots/tests/test_slot_blockers.py",
+        "py/wrkslots/tests/test_slot_blockers_rust.py"
       ]
     },
     "wrkviz": {
