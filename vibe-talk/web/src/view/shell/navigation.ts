@@ -302,6 +302,7 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   draftsListOpen?(): boolean;
   closeDraftsList?(): boolean;
   reopenDraftsList?(): void;
+  /**
    * Whether the Go to message box is up, and its close (`#2927 goto-message`):
    * its `menu:goto` level, so one Back closes the box alone. Unwired, there
    * is no box.
