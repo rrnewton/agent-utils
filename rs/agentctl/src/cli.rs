@@ -10718,6 +10718,18 @@ mod tests {
             };
             *start
         }
+        fn resolve_ok(
+            start: &Start,
+            profile: bool,
+            isolation: Option<&str>,
+            harness: &str,
+            registry: &Path,
+        ) -> (Option<SlotLaunch>, Option<String>) {
+            match resolve_boxing(start, profile, isolation, harness, registry) {
+                Ok(resolved) => resolved,
+                Err(error) => panic!("resolution refused: {}", failure_message(&error)),
+            }
+        }
         let root = std::env::temp_dir().join(format!(
             "agentctl-resolve-boxing-{}",
             std::time::SystemTime::now()
@@ -10730,27 +10742,25 @@ mod tests {
         let registry = root.join(".agentctl");
         let slot_arg = slot.to_str().unwrap();
         let root_arg = root.to_str().unwrap();
-        let (launch, reason) = resolve_boxing(
+        let (launch, reason) = resolve_ok(
             &start(&["agentctl", "start", "w", "--slot", "s9", "--cwd", slot_arg]),
             false,
             None,
             "muse",
             &registry,
-        )
-        .unwrap();
+            );
         assert_eq!(launch.unwrap().source.as_deref(), Some("flag"));
         assert_eq!(reason, None);
-        let (launch, reason) = resolve_boxing(
+        let (launch, reason) = resolve_ok(
             &start(&["agentctl", "start", "w", "--no-slot", "--cwd", slot_arg]),
             true,
             None,
             "muse",
             &registry,
-        )
-        .unwrap();
+        );
         assert!(launch.is_none());
         assert_eq!(reason.as_deref(), Some("explicit-opt-out"));
-        let (launch, _reason) = resolve_boxing(
+        let (launch, _reason) = resolve_ok(
             &start(&[
                 "agentctl", "start", "w", "--slot-isolation", "cgroup", "--cwd", slot_arg,
             ]),
@@ -10758,28 +10768,25 @@ mod tests {
             None,
             "codex",
             &registry,
-        )
-        .unwrap();
+            );
         let launch = launch.unwrap();
         assert_eq!((launch.slot.as_str(), launch.source.as_deref()), ("s3", Some("flag")));
-        let (launch, reason) = resolve_boxing(
+        let (launch, reason) = resolve_ok(
             &start(&["agentctl", "start", "w", "--cwd", slot_arg]),
             false,
             None,
             "muse",
             &registry,
-        )
-        .unwrap();
+            );
         assert!(launch.is_none());
         assert_eq!(reason.as_deref(), Some("not-configured"));
-        let (launch, _reason) = resolve_boxing(
+        let (launch, _reason) = resolve_ok(
             &start(&["agentctl", "start", "w", "--cwd", slot_arg, "--profile", "p"]),
             true,
             Some("root"),
             "muse",
             &registry,
-        )
-        .unwrap();
+            );
         let launch = launch.unwrap();
         assert_eq!(
             (launch.source.as_deref(), launch.isolation.as_deref()),
@@ -10801,14 +10808,13 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
-        let (launch, _reason) = resolve_boxing(
+        let (launch, _reason) = resolve_ok(
             &start(&["agentctl", "start", "w", "--cwd", slot_arg]),
             false,
             None,
             "claude",
             &registry,
-        )
-        .unwrap();
+            );
         assert_eq!(launch.unwrap().source.as_deref(), Some("team-default"));
         for (arguments, harness, profile, expected) in [
             (
@@ -10840,9 +10846,7 @@ mod tests {
         ] {
             let error = match resolve_boxing(&start(&arguments), profile, None, harness, &registry)
             {
-                Err(Failure::Usage(message)) => message,
-                Err(Failure::Agent(error)) => panic!("expected usage refusal, got {error}"),
-                Err(_) => panic!("expected usage refusal"),
+                Err(error) => failure_message(&error),
                 Ok(_) => panic!("expected refusal for {arguments:?}"),
             };
             assert_eq!(error, expected, "{arguments:?}");
