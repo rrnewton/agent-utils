@@ -235,7 +235,12 @@
    a flex row, whose items would be blocks, and copying the host would put a line break before its
    port. */
 #screen-settings .settings-server-host {
-  min-width: 0;
+  /* The host shrinks before anything else on its line, its name ellipsizing,
+     but never past its port and a few characters of name: sized from its
+     content alone it collapsed to nothing on a phone once the version and
+     the update chip stood beside it (`#2856 visible-vibe-talk-versions`). */
+  flex: 0 1 auto;
+  min-width: calc(var(--port-width, 6ch) + 3ch);
   margin: 0;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85rem;
@@ -255,7 +260,9 @@
 /* `#2856 visible-vibe-talk-versions`. The server's version on the Server line, quiet like the
    host beside it (R5, R15): one line (R7), its width reserved in `ch` so the version arriving
    with client-config moves neither the host nor the update chip (R12). A version longer than
-   the reservation ellipsizes with the whole value in its tooltip (R6). */
+   the reservation ellipsizes with the whole value in its tooltip (R6). While the update chip
+   stands the version gives way to it: host, version and chip cannot share a phone's line
+   without the host's port being cut, and the chip's tooltip names both builds. */
 #screen-settings .settings-server-version {
   flex: 0 0 auto;
   min-width: 15ch;
@@ -266,6 +273,12 @@
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.85rem;
   color: var(--muted);
+}
+
+@media (max-width: 520px) {
+  #screen-settings #settings-server:has(> #settings-page-update:not([hidden])) .settings-server-version {
+    display: none;
+  }
 }
 
 /* `#2297 vibe-talk-settings-header-layout`. The buttons: equal columns, one per button, spanning the

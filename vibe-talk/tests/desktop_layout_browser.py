@@ -168,6 +168,8 @@ HEAD_JS = """() => {
     return {
         host: box('settings-server-host'), expand: box('fold-settings-all'), help: box('open-help'),
         welcome: box('open-welcome'), server: box('settings-server'), chip: box('settings-page-update'),
+        version: box('settings-server-version'),
+        versionText: document.getElementById('settings-server-version').textContent.trim(),
         chipShown: document.getElementById('settings-page-update').checkVisibility(),
         chipText: document.getElementById('settings-page-update').textContent.trim(),
         chipTitle: document.getElementById('settings-page-update').title,
@@ -422,6 +424,12 @@ def settings_walk(desk: Desk) -> None:
                f"the port is not shown whole after the name: {head['port']!r}")
     desk.check(head["copied"] == head["location"], f"the host selected whole copies {head['copied']!r} ({head['copyState']})")
     desk.check(host["right"] <= desk.width and host["left"] >= 0, f"the host runs off the screen: {host}")
+    # `#2856 visible-vibe-talk-versions`: which build this server is, beside which server it is.
+    version = head["version"]
+    desk.check(bool(re.fullmatch(r"vibe-talk \S+", str(head["versionText"]))),
+               f"the version beside the host says {head['versionText']!r}")
+    desk.check(4 <= version["left"] - host["right"] <= 12 and version["top"] < host["bottom"] and version["bottom"] > host["top"],
+               f"the version is not right after the host: {host} {version}")
 
     # The buttons: one row of equal widths under the host's line, filling the column, phone and desk alike.
     check_buttons_fill(desk, "up to date")
@@ -485,8 +493,20 @@ def settings_update_walk(desk: Desk) -> None:
     desk.check(chip["left"] >= host["right"] - 0.5 and chip["top"] < host["bottom"] and chip["bottom"] > host["top"],
                f"the chip is not on the host's line, after it: {host} {chip}")
     desk.check(chip["right"] <= panes["right"] + 1, f"the chip runs past the column: {chip} {panes}")
-    # Right after the host it is about, at the line's gap (0.5rem), not at the line's far end (ui-rules R1).
-    desk.check(4 <= chip["left"] - host["right"] <= 12, f"the chip is not right after the host: {host} {chip}")
+    # Right after the host and its version (`#2856 visible-vibe-talk-versions`: which build
+    # this server is stands beside which server it is), each at the line's gap (0.5rem),
+    # not at the line's far end (ui-rules R1). On a narrow line the version gives way to
+    # the chip: host, version and chip cannot share it without the host's port being cut.
+    version = head["version"]
+    if version["width"] > 0:
+        desk.check(bool(re.fullmatch(r"vibe-talk \S+", str(head["versionText"]))),
+                   f"the version beside the host says {head['versionText']!r}")
+        desk.check(4 <= version["left"] - host["right"] <= 12 and version["top"] < host["bottom"] and version["bottom"] > host["top"],
+                   f"the version is not right after the host: {host} {version}")
+        desk.check(4 <= chip["left"] - version["right"] <= 12, f"the chip is not right after the version: {version} {chip}")
+    else:
+        desk.check(desk.width <= 520, f"the version gave way on a {desk.width}px line that could hold it")
+        desk.check(4 <= chip["left"] - host["right"] <= 12, f"the chip is not right after the host: {host} {chip}")
     # Rule 370: the chip coming up moved nothing below the server line.
     before = UP_TO_DATE_ROW_TOP.get(desk.label)
     desk.check(before is not None and abs(head["expand"]["top"] - before) <= 0.5,
