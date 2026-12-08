@@ -314,7 +314,7 @@ fn recorded_boot(
         Some(Value::String(boot)) if canonical_boot(boot) => Ok(Some(boot.clone())),
         Some(_) => Err(format!(
             "{} has an invalid {key}",
-            agent_queue::error::display_path(&path)
+            agent_queue::error::display_path(path)
         )),
     }
 }
@@ -427,7 +427,7 @@ fn harness_tree_alive(
                 Some("1") => {
                     return Ok(Some(format!(
                         "its harness cgroup {} still has processes",
-                        agent_queue::error::display_path(&cgroup)
+                        agent_queue::error::display_path(cgroup)
                     )))
                 }
                 Some("0") => {}
@@ -489,7 +489,7 @@ fn harness_tree(identity: &Value, path: &Path) -> std::result::Result<Option<Har
     let Some(schema) = identity.get("schema") else {
         return Ok(None);
     };
-    let bad = |detail: &str| format!("{} {detail}", agent_queue::error::display_path(&path));
+    let bad = |detail: &str| format!("{} {detail}", agent_queue::error::display_path(path));
     if schema != HARNESS_SCHEMA {
         return Err(bad("has an unsupported schema"));
     }

@@ -3966,10 +3966,17 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
     fn is_stored_error_key(key: &str) -> bool {
         matches!(
             key,
-            "error" | "detail" | "message" | "delivery_error" | "last_error" | "reason" | "warning" | "startup_warning"
+            "error"
+                | "detail"
+                | "message"
+                | "delivery_error"
+                | "last_error"
+                | "reason"
+                | "warning"
+                | "startup_warning"
         )
     }
-    fn collect(value: &Value, parent: &str, tokens: &mut Vec<String>, ids: &mut Vec<String>) {
+    fn collect(value: &Value, _parent: &str, tokens: &mut Vec<String>, ids: &mut Vec<String>) {
         match value {
             Value::Object(map) => {
                 for (key, item) in map {
@@ -4011,7 +4018,7 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
             }
             Value::Array(items) => {
                 for item in items {
-                    collect(item, parent, tokens, ids);
+                    collect(item, _parent, tokens, ids);
                 }
             }
             _ => {}

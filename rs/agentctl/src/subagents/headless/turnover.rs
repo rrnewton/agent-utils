@@ -450,7 +450,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             let text = fs::read_to_string(source).map_err(|error| {
                 fail(format!(
                     "read {}: {error}",
-                    agent_queue::error::display_path(&source)
+                    agent_queue::error::display_path(source)
                 ))
             })?;
             write_new_file(&path, &text)?;
