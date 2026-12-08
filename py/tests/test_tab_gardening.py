@@ -4,11 +4,21 @@ import json
 import os
 import stat
 import time
+from pathlib import Path
+
+import pytest
 
 from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
 
 
-def _fake_systemctl(tmp_path, monkeypatch, *, keeper=False, timer=False, registry=None):
+def _fake_systemctl(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    keeper: bool = False,
+    timer: bool = False,
+    registry: Path | None = None,
+) -> None:
     script = tmp_path / "systemctl"
     keeper_active = "active" if keeper else "inactive"
     timer_active = "active" if timer else "inactive"
@@ -31,13 +41,15 @@ def _fake_systemctl(tmp_path, monkeypatch, *, keeper=False, timer=False, registr
     monkeypatch.delenv("AGENTCTL_TEST_HARNESS", raising=False)
 
 
-def _registry(tmp_path):
+def _registry(tmp_path: Path) -> Path:
     registry = tmp_path / ".agentctl"
     registry.mkdir()
     return registry
 
 
-def test_no_runner_is_off_with_the_enable_fix(tmp_path, monkeypatch):
+def test_no_runner_is_off_with_the_enable_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = _registry(tmp_path)
     _fake_systemctl(tmp_path, monkeypatch, registry=registry)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -49,14 +61,16 @@ def test_no_runner_is_off_with_the_enable_fix(tmp_path, monkeypatch):
     assert OFF_WARNING.endswith("agentctl tabs enable` to turn it on")
 
 
-def test_healthy_keeper_is_on_via_watch(tmp_path, monkeypatch):
+def test_healthy_keeper_is_on_via_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = _registry(tmp_path)
     _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
     state = tmp_path / "state"
     monkeypatch.setenv("XDG_STATE_HOME", str(state))
     health = state / "agentctl" / "watch" / "health.json"
     health.parent.mkdir(parents=True)
-    boot = open("/proc/sys/kernel/random/boot_id").read().strip()
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     health.write_text(json.dumps({
         "checked_at": time.time(),
         "boot_id": boot,
@@ -68,11 +82,15 @@ def test_healthy_keeper_is_on_via_watch(tmp_path, monkeypatch):
     assert status["state"] == "on"
     assert status["via"] == "watch"
     assert status["unit"] == "agent-watch.service"
-    assert status["last_pass"]["closed_bare_shells"] == 1
+    last_pass = status["last_pass"]
+    assert isinstance(last_pass, dict)
+    assert last_pass["closed_bare_shells"] == 1
     assert status["fix"] is None
 
 
-def test_pin_is_pinned_off_with_its_reason(tmp_path, monkeypatch):
+def test_pin_is_pinned_off_with_its_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = _registry(tmp_path)
     _fake_systemctl(tmp_path, monkeypatch, registry=registry)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -83,7 +101,7 @@ def test_pin_is_pinned_off_with_its_reason(tmp_path, monkeypatch):
     assert status["fix"] is None
 
 
-def test_duty_off_in_watch_json(tmp_path, monkeypatch):
+def test_duty_off_in_watch_json(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     registry = _registry(tmp_path)
     _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
@@ -97,7 +115,9 @@ def test_duty_off_in_watch_json(tmp_path, monkeypatch):
     assert status["duty_tab_hygiene"] is False
 
 
-def test_missing_systemctl_is_unknown_not_off(tmp_path, monkeypatch):
+def test_missing_systemctl_is_unknown_not_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     registry = _registry(tmp_path)
     monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(tmp_path / "absent-systemctl"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))

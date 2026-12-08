@@ -105,7 +105,11 @@ def call_tool(name: str, arguments: dict[str, object], registry: str, herdr_bin:
             code = cli_main(argv)
         except SystemExit as exc:
             code = exc.code if isinstance(exc.code, int) else 1
-    rendered = output.getvalue() + errors.getvalue()
+    # The tab-hygiene off warning is a CLI stderr diagnostic (#2878);
+    # MCP tool text stays the command's JSON (the tab_hygiene object
+    # inside it already carries the state and fix).
+    from agentctl.tab_gardening import OFF_WARNING
+    rendered = output.getvalue() + errors.getvalue().replace(OFF_WARNING + "\n", "")
     return {"content": [{"type": "text", "text": rendered}], "isError": code != 0}
 
 

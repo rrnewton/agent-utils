@@ -1,11 +1,10 @@
 """Tab-gardening state for `status` and `list` (#2878).
 
-Mirrors the Rust edition's runner detection and verdict
-(`rs/agentctl/src/tab_gardening.rs`) exactly for the shared
-status/list surfaces: the same exact unit names, the same health
-file, the same states and detail strings, so the cross-edition
-differential compares like with like. The `tabs` subcommands
-themselves stay Rust-only, as `watch` and `install-units` are.
+Runner detection by the exact keeper and timer unit names plus the
+watch health file, judged into the per-registry `tab_hygiene`
+object status and list carry: state on, off, pinned-off, or
+unknown, with the runner that gardens the registry, its last
+completed pass, and the enable fix while off.
 """
 
 from __future__ import annotations

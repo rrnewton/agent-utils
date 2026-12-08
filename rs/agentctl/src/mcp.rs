@@ -275,7 +275,15 @@ fn call_tool(
         .output()
         .map_err(|error| format!("cannot run agentctl: {error}"))?;
     let mut rendered = String::from_utf8_lossy(&output.stdout).into_owned();
-    rendered.push_str(&String::from_utf8_lossy(&output.stderr));
+    // The tab-hygiene off warning is a CLI stderr diagnostic (#2878);
+    // MCP tool text stays the command's JSON (the tab_hygiene object
+    // inside it already carries the state and fix), so the warning
+    // line does not ride into the tool result.
+    let stderr = String::from_utf8_lossy(&output.stderr).replace(
+        &format!("{}\n", crate::tab_gardening::OFF_WARNING),
+        "",
+    );
+    rendered.push_str(&stderr);
     Ok(json!({
         "content": [{"type": "text", "text": rendered}],
         "isError": !output.status.success(),

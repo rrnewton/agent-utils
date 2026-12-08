@@ -508,8 +508,7 @@ fn health_problem(facts: &RunnerFacts) -> Option<String> {
 }
 
 /// Judge runner facts into a state. Pure, so every surface (status,
-/// check, team verify, turnover) judges the same facts alike, and the
-/// Python edition mirrors these rules for `status` and `list`.
+/// check, team verify, turnover) judges the same facts alike.
 #[must_use]
 pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
     let timer_name = timer_unit(registry);
