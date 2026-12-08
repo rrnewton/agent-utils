@@ -2816,18 +2816,45 @@ struct ThreadEvent {
 }
 
 /// The hash the reply breaker counts identical sends by (chat-fallback-dedup): SHA-256
-/// of the stored reply body's label key, without its screen-table warning. The label
-/// key is the strictest view the capture dedup already treats as the same reply — it
-/// survives re-wrapping, box-drawn tables, Markdown markup and link-target changes —
-/// so a duplicate that escaped capture in another rendering still counts as identical
-/// here. The plain view alone would miss those (it keeps markup characters and Markdown
-/// pipes). The stored body, not the wire text, is hashed, so the late tag's age line
-/// and link rendering at send time cannot split one reply into two hashes.
+/// of the stored reply body's label key, over its content form (without the warning
+/// and part prefixes storage adds). The label key is the strictest view the capture
+/// dedup already treats as the same reply — it survives re-wrapping, box-drawn tables,
+/// Markdown markup and link-target changes — so a duplicate that escaped capture in
+/// another rendering still counts as identical here. The plain view alone would miss
+/// those (it keeps markup characters and Markdown pipes). The stored body, not the
+/// wire text, is hashed, so the late tag's age line and link rendering at send time
+/// cannot split one reply into two hashes.
+///
+/// Two label-key collisions are closed: a body holding a table hashes by its label
+/// key's character counts, so the same table with its cells reordered by a redraw
+/// counts as the same send; and a markup-only body (`---`, `***`), whose label key
+/// is empty, falls back to its plain view (then its exact bytes), so distinct
+/// markup bodies never hash alike. The backstop's limit stands: it counts whole
+/// stored bodies, so one reply sent again as separate split pieces, or with its
+/// paragraphs reordered, is distinct bodies here — capture dedup is what stops
+/// split and joined re-emissions from being stored at all, and the rate breaker
+/// paces whatever pieces still go out.
 fn reply_body_hash(body: &str) -> String {
-    format!(
-        "{:x}",
-        Sha256::digest(agent_harness::replies::label_key(strip_screen_warning(body)).as_bytes())
-    )
+    use agent_harness::replies::{has_table, label_key};
+    let content = stored_content_form(body);
+    let label = label_key(content);
+    let digest = if has_table(content) && !label.is_empty() {
+        sorted_counts_hash("identical-table-sorted", &key_counts(&label))
+    } else if !label.is_empty() {
+        Sha256::digest(label.as_bytes()).into()
+    } else {
+        let plain = plain_view(content);
+        let mut hasher = Sha256::new();
+        if plain.is_empty() {
+            hasher.update(b"identical-exact\0");
+            hasher.update(content.as_bytes());
+        } else {
+            hasher.update(b"identical-plain\0");
+            hasher.update(plain.as_bytes());
+        }
+        hasher.finalize().into()
+    };
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 impl ThreadEvent {
@@ -7652,6 +7679,13 @@ impl BridgeState {
         now_millis: u64,
         grace: Duration,
     ) -> Result<Vec<PrintedUnsent>> {
+        // Under forced command-only replies nothing is captured, so no printed
+        // block is judged unsent here: the capture-miss watch still warns from
+        // its candidate misses and directs the coordinator to `chat reply`, and
+        // the dedup check below never runs on the owner loop (chat-fallback-dedup).
+        if self.command_only_forced.is_some() {
+            return Ok(Vec::new());
+        }
         let grace = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
         let records = self.request_records()?;
         let retired = self.retired_routes().unwrap_or_default();
@@ -7665,18 +7699,23 @@ impl BridgeState {
             .iter()
             .map(|(record, _)| (record.reply_nonce.as_str(), record))
             .collect();
-        let mut stored: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        let mut stored_bodies = |state: &Self, record: &RequestRecord| -> Vec<String> {
-            stored
-                .entry(record.key.clone())
-                .or_insert_with(|| {
-                    (1..record.next_reply_ordinal)
-                        .filter_map(|ordinal| state.read_reply(&record.key, ordinal).ok())
-                        .map(|reply| reply.body)
-                        .collect()
-                })
-                .clone()
-        };
+        // One dedup index per record for the whole check (chat-fallback-dedup):
+        // rebuilding it per block made a many-paragraph stored reply cost its
+        // full index build for every block the watch judged.
+        let mut indexes: BTreeMap<String, StoredBodyIndex> = BTreeMap::new();
+        fn index_for<'a>(
+            indexes: &'a mut BTreeMap<String, StoredBodyIndex>,
+            state: &BridgeState,
+            record: &RequestRecord,
+        ) -> &'a StoredBodyIndex {
+            indexes.entry(record.key.clone()).or_insert_with(|| {
+                let bodies: Vec<String> = (1..record.next_reply_ordinal)
+                    .filter_map(|ordinal| state.read_reply(&record.key, ordinal).ok())
+                    .map(|reply| reply.body)
+                    .collect();
+                StoredBodyIndex::new(&bodies)
+            })
+        }
         let started = started_runs(
             records
                 .iter()
@@ -7705,10 +7744,9 @@ impl BridgeState {
                     {
                         continue;
                     }
-                    let bodies = stored_bodies(self, record);
                     // The capture gate's view (chat-fallback-dedup): a block held joined,
                     // split, in parts or under a warning is held, not unsent.
-                    if StoredBodyIndex::new(&bodies).matches(&block.body) {
+                    if index_for(&mut indexes, self, record).matches(&block.body) {
                         continue;
                     }
                     // Posting and resending use the request's assigned ID, never the
@@ -7736,9 +7774,7 @@ impl BridgeState {
                         .filter(|record| {
                             !record.reply_closed && record.phase == RequestPhase::Delivered
                         })
-                        .any(|record| {
-                            StoredBodyIndex::new(&stored_bodies(self, record)).matches(&block.body)
-                        });
+                        .any(|record| index_for(&mut indexes, self, record).matches(&block.body));
                     if !held_anywhere {
                         unsent.push(PrintedUnsent {
                             key: String::new(),
@@ -7790,6 +7826,8 @@ impl BridgeState {
         );
         let transcript = self.transcript_blocks();
         let block_nonces = transcript_block_nonces(&transcript, &known_nonces, &aliases, &started);
+        // One dedup index per record, as in `printed_unsent_blocks` (chat-fallback-dedup).
+        let mut indexes: BTreeMap<String, StoredBodyIndex> = BTreeMap::new();
         let mut found = Vec::new();
         for (block, named) in transcript.iter().zip(&block_nonces) {
             let (Some(nonce), Some(at)) = (named, block.at_millis) else {
@@ -7807,12 +7845,15 @@ impl BridgeState {
             if record.reply_closed || record.next_reply_ordinal <= 1 {
                 continue;
             }
-            let bodies: Vec<String> = (1..record.next_reply_ordinal)
-                .filter_map(|ordinal| self.read_reply(&record.key, ordinal).ok())
-                .map(|reply| reply.body)
-                .collect();
             // As the capture gate judges it (chat-fallback-dedup), not byte equality.
-            let stored = StoredBodyIndex::new(&bodies).matches(&block.body);
+            let index = indexes.entry(record.key.clone()).or_insert_with(|| {
+                let bodies: Vec<String> = (1..record.next_reply_ordinal)
+                    .filter_map(|ordinal| self.read_reply(&record.key, ordinal).ok())
+                    .map(|reply| reply.body)
+                    .collect();
+                StoredBodyIndex::new(&bodies)
+            });
+            let stored = index.matches(&block.body);
             if stored {
                 continue;
             }
@@ -21490,17 +21531,45 @@ fn markdown_table(text: &str) -> bool {
     })
 }
 
+/// The character counts of `key`, in character order: two keys have the same counts
+/// exactly when their sorted characters are the same string.
+fn key_counts(key: &str) -> BTreeMap<char, u32> {
+    let mut counts = BTreeMap::new();
+    for character in key.chars() {
+        *counts.entry(character).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// SHA-256 of `counts` under `tag`: the sorted-key hash without materializing the
+/// sorted string, so a paragraph window's counts can be extended one paragraph at
+/// a time and hashed in time proportional to its distinct characters.
+fn sorted_counts_hash(tag: &str, counts: &BTreeMap<char, u32>) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(tag.as_bytes());
+    hasher.update([0]);
+    let mut buffer = [0_u8; 4];
+    for (character, count) in counts {
+        hasher.update(character.encode_utf8(&mut buffer).as_bytes());
+        hasher.update(count.to_le_bytes());
+    }
+    hasher.finalize().into()
+}
+
 /// The hashes one body text is deduped by (chat-fallback-dedup): its exact bytes and the
 /// SHA-256 of each view a re-rendering preserves — the plain view and the rendered and
-/// label keys, each tagged by view so one view's text never stands for another's. For a
-/// table, the sorted rendered and label keys a wrapped cell order preserves, tagged by
-/// the form they may match: a Markdown source's sorted keys match only a box-drawn
-/// screen form's, and the reverse, as `same_reply_rendered` allows the reordered reading
-/// only between a source and its rendering — two screen tables whose cells trade places
-/// are different replies, and a column-view match alone never proves sameness (a redraw
-/// at other widths is the logged refusal `KnownReplies` already gives). `stored` says
-/// which side of the gate the text sits on, which fixes the sorted tag. An empty view
-/// names nothing, so it is left out.
+/// label keys, each tagged by its own view so one view's text never stands for
+/// another's. For a table, the sorted rendered and label keys a wrapped cell order
+/// preserves (hashed by character counts, which two keys share exactly when their
+/// sorted characters agree), tagged by the form they may match: a Markdown source's
+/// sorted keys match only a box-drawn screen form's, and the reverse, as
+/// `same_reply_rendered` allows the reordered reading only between a source and its
+/// rendering — two screen tables whose cells trade places are different replies, and
+/// a column-view match alone never proves sameness (a redraw at other widths is the
+/// logged refusal `KnownReplies` already gives). The two sorted keys share their
+/// form tag on purpose: a source and its rendering may differ in link targets and
+/// cell order at once. `stored` says which side of the gate the text sits on, which
+/// fixes the sorted tag. An empty view names nothing, so it is left out.
 fn body_view_hashes(text: &str, stored: bool) -> BTreeSet<[u8; 32]> {
     use agent_harness::replies::{has_table, label_key, rendered_key};
     let mut hashes = BTreeSet::new();
@@ -21518,19 +21587,18 @@ fn body_view_hashes(text: &str, stored: bool) -> BTreeSet<[u8; 32]> {
     let rendered = rendered_key(text);
     let label = label_key(text);
     add("rendered", &rendered);
-    add("rendered", &label);
+    add("label", &label);
     if has_table(text) {
         let sorted_tag = match (markdown_table(text), stored) {
             (true, true) | (false, false) => "sorted:markdown",
             (true, false) | (false, true) => "sorted:box",
         };
-        let sorted = |key: &str| {
-            let mut chars: Vec<char> = key.chars().collect();
-            chars.sort_unstable();
-            chars.into_iter().collect::<String>()
-        };
-        add(sorted_tag, &sorted(&rendered));
-        add(sorted_tag, &sorted(&label));
+        if !rendered.is_empty() {
+            hashes.insert(sorted_counts_hash(sorted_tag, &key_counts(&rendered)));
+        }
+        if !label.is_empty() {
+            hashes.insert(sorted_counts_hash(sorted_tag, &key_counts(&label)));
+        }
     }
     hashes
 }
@@ -21563,10 +21631,40 @@ fn strip_part_header(body: &str) -> &str {
     }
 }
 
-/// The reply text a stored body holds: without its screen-table warning and part line,
-/// the two prefixes storage adds that a later capture of the same reply does not carry.
+/// `body` without the capture-miss warning line a reply posted from the transcript
+/// carries (`[chat-bridge warning: missed when printed, posted from the transcript
+/// N min later]`): the index must recognise such a stored body as the reply it
+/// holds, as it does a screen-table warning (chat-fallback-dedup).
+fn strip_capture_miss_warning(body: &str) -> &str {
+    let Some(rest) =
+        body.strip_prefix("[chat-bridge warning: missed when printed, posted from the transcript ")
+    else {
+        return body;
+    };
+    let Some((minutes, text)) = rest.split_once(" min later]\n") else {
+        return body;
+    };
+    if !minutes.is_empty() && minutes.bytes().all(|byte| byte.is_ascii_digit()) {
+        text
+    } else {
+        body
+    }
+}
+
+/// The reply text a stored body holds: without the prefixes storage adds that a
+/// later capture of the same reply does not carry — its screen-table warning, its
+/// capture-miss warning and its part line, in whichever order storage stacked
+/// them (a screen-warned part carries its warning before its part line; a
+/// capture-miss part carries its part line before its warning).
 fn stored_content_form(body: &str) -> &str {
-    strip_part_header(strip_screen_warning(body))
+    let mut form = body;
+    loop {
+        let next = strip_part_header(strip_capture_miss_warning(strip_screen_warning(form)));
+        if next == form {
+            return form;
+        }
+        form = next;
+    }
 }
 
 /// The paragraphs of `text`: blank-line-separated groups of lines, each joined as written.
@@ -21601,12 +21699,21 @@ fn paragraph_texts(text: &str) -> Vec<String> {
 /// transcript offsets, process-local settled marks, or how a reply was split or joined
 /// when it was stored. A candidate matches when its hashes meet a stored body's hashes
 /// (each stored body also hashed without its warning and part prefixes, and by each
-/// paragraph window of its text, so a split re-emission matches), its first part's hashes
-/// meet a stored body's, or its view hashes meet a join of consecutive stored bodies (so
-/// a joined re-emission and a multi-part reply's whole text match).
+/// paragraph window of its text, so a split re-emission matches), its first part's
+/// hashes meet a stored body's, its rendered text is a long enough piece of a stored
+/// body's (a split inside a paragraph, or a final paragraph cut short), its paragraphs
+/// read in order as pieces of a stored body's paragraphs (a noncontiguous subset), or
+/// its view hashes meet a join of consecutive stored bodies (so a joined re-emission
+/// and a multi-part reply's whole text match).
+///
+/// The accepted limits, stated once: a partial piece under
+/// [`MIN_VISIBLE_KEY_CHARS`] rendered characters, and a re-emission whose paragraphs
+/// are reordered, match nothing here. Either can be stored once more on a restart;
+/// the identical-send breaker then bounds its sends (two per thread per window),
+/// and a whole short reply is still deduped exactly, however short.
 struct StoredBodyIndex {
-    /// Hashes of each stored body, in ordinal order.
-    per_body: Vec<BTreeSet<[u8; 32]>>,
+    /// Hashes of each stored body, in ordinal order, each sorted for binary search.
+    per_body: Vec<Vec<[u8; 32]>>,
     /// Each stored body's content form, in ordinal order (for a join's table form).
     contents: Vec<String>,
     /// The plain view of each stored body's content form, in ordinal order.
@@ -21615,6 +21722,8 @@ struct StoredBodyIndex {
     rendered_views: Vec<String>,
     /// The label key of each stored body's content form.
     label_views: Vec<String>,
+    /// The paragraph keys of each stored body's content form, in ordinal order.
+    paragraph_keys: Vec<Vec<[String; 2]>>,
 }
 
 impl StoredBodyIndex {
@@ -21625,6 +21734,7 @@ impl StoredBodyIndex {
             plain_views: Vec::new(),
             rendered_views: Vec::new(),
             label_views: Vec::new(),
+            paragraph_keys: Vec::new(),
         };
         for body in bodies {
             index.push(body);
@@ -21633,49 +21743,151 @@ impl StoredBodyIndex {
     }
 
     fn push(&mut self, body: &str) {
-        use agent_harness::replies::{label_key, rendered_key};
-        let mut hashes = BTreeSet::new();
+        use agent_harness::replies::{has_table, label_key, rendered_key};
+        let mut hashes: Vec<[u8; 32]> = Vec::new();
         for form in [body, strip_screen_warning(body), stored_content_form(body)] {
             hashes.extend(body_view_hashes(form, true));
         }
-        // A split re-emission of this body, at a paragraph boundary, is this body again:
-        // hash each paragraph window (never the whole, hashed above) long enough to be
-        // this reply's and no other's.
         let content = stored_content_form(body);
+        // A split re-emission of this body, at a paragraph boundary, is this body
+        // again: hash each paragraph window (never the whole, hashed above). A
+        // window is whole paragraphs of this reply, so no length guard applies: a
+        // candidate that is exactly those paragraphs is this reply again, however
+        // short (the length guard governs partial pieces, in `match_ordinal`).
+        // Each view concatenates across paragraphs — the plain view per character,
+        // the rendered and label keys per line, and a link target never crosses a
+        // blank line — so one hasher per view per start paragraph is extended
+        // paragraph by paragraph, and each window costs one clone-and-finalize per
+        // view instead of a fresh join and view computation over the whole window.
         let paragraphs = paragraph_texts(content);
         if paragraphs.len() > 1 {
+            let plains: Vec<String> = paragraphs.iter().map(|para| plain_view(para)).collect();
+            let rendereds: Vec<String> = paragraphs.iter().map(|para| rendered_key(para)).collect();
+            let labels: Vec<String> = paragraphs.iter().map(|para| label_key(para)).collect();
+            let char_counts = |views: &[String]| -> Vec<usize> {
+                views.iter().map(|view| view.chars().count()).collect()
+            };
+            let plain_lens = char_counts(&plains);
+            let rendered_lens = char_counts(&rendereds);
+            let label_lens = char_counts(&labels);
+            hashes.reserve(paragraphs.len() * paragraphs.len() * 2);
+            let para_table: Vec<bool> = paragraphs.iter().map(|para| has_table(para)).collect();
+            let para_markdown: Vec<bool> =
+                paragraphs.iter().map(|para| markdown_table(para)).collect();
+            let body_table = para_table.iter().any(|table| *table);
+            let tagged = |tag: &str| {
+                let mut hasher = Sha256::new();
+                hasher.update(tag.as_bytes());
+                hasher.update([0]);
+                hasher
+            };
             for start in 0..paragraphs.len() {
-                for end in start + 1..=paragraphs.len() {
-                    if start == 0 && end == paragraphs.len() {
+                let mut exact = tagged("exact");
+                let mut plain = tagged("plain");
+                let mut rendered = tagged("rendered");
+                let mut label = tagged("label");
+                let mut rendered_counts = BTreeMap::new();
+                let mut label_counts = BTreeMap::new();
+                let (mut plain_len, mut rendered_len, mut label_len) = (0, 0, 0);
+                let (mut window_table, mut window_markdown) = (false, false);
+                for end in start..paragraphs.len() {
+                    if end > start {
+                        exact.update(b"\n\n");
+                    }
+                    exact.update(paragraphs[end].as_bytes());
+                    plain.update(plains[end].as_bytes());
+                    rendered.update(rendereds[end].as_bytes());
+                    label.update(labels[end].as_bytes());
+                    plain_len += plain_lens[end];
+                    rendered_len += rendered_lens[end];
+                    label_len += label_lens[end];
+                    window_table |= para_table[end];
+                    window_markdown |= para_markdown[end];
+                    if body_table {
+                        for character in rendereds[end].chars() {
+                            *rendered_counts.entry(character).or_insert(0) += 1;
+                        }
+                        for character in labels[end].chars() {
+                            *label_counts.entry(character).or_insert(0) += 1;
+                        }
+                    }
+                    if start == 0 && end + 1 == paragraphs.len() {
                         continue;
                     }
-                    let joined = paragraphs[start..end].join("\n\n");
-                    if rendered_key(&joined).chars().count() >= MIN_VISIBLE_KEY_CHARS {
-                        hashes.extend(body_view_hashes(&joined, true));
+                    hashes.push(exact.clone().finalize().into());
+                    if plain_len > 0 {
+                        hashes.push(plain.clone().finalize().into());
+                    }
+                    if rendered_len > 0 {
+                        hashes.push(rendered.clone().finalize().into());
+                    }
+                    if label_len > 0 {
+                        hashes.push(label.clone().finalize().into());
+                    }
+                    if window_table {
+                        let sorted_tag = if window_markdown {
+                            "sorted:markdown"
+                        } else {
+                            "sorted:box"
+                        };
+                        if rendered_len > 0 {
+                            hashes.push(sorted_counts_hash(sorted_tag, &rendered_counts));
+                        }
+                        if label_len > 0 {
+                            hashes.push(sorted_counts_hash(sorted_tag, &label_counts));
+                        }
                     }
                 }
             }
         }
+        hashes.sort_unstable();
+        hashes.dedup();
         self.per_body.push(hashes);
         self.contents.push(content.to_owned());
         self.plain_views.push(plain_view(content));
         self.rendered_views.push(rendered_key(content));
         self.label_views.push(label_key(content));
+        self.paragraph_keys.push(paragraph_keys(content));
     }
 
     /// The ordinal whose stored body holds `candidate`'s text: the newest body whose
-    /// hashes meet the candidate's (or its first part's), else the first ordinal of a
-    /// join of consecutive stored bodies whose views read as the candidate.
+    /// hashes meet the candidate's (or its first part's), whose rendered text holds
+    /// the candidate's as a long enough piece, or whose paragraphs the candidate's
+    /// paragraphs read as in order; else the first ordinal of a join of consecutive
+    /// stored bodies whose views read as the candidate.
     fn match_ordinal(&self, candidate: &str) -> Option<u32> {
         use agent_harness::replies::{has_table, label_key, rendered_key};
         let mut candidate_hashes = body_view_hashes(candidate, false);
+        // Candidate-side stripping: a candidate carrying the prefixes storage adds
+        // (a warning line, a part line) is judged by its content too, as a stored
+        // body is (chat-fallback-dedup).
+        let candidate_content = stored_content_form(candidate);
+        if candidate_content != candidate {
+            candidate_hashes.extend(body_view_hashes(candidate_content, false));
+        }
         let parts = split_reply_body(candidate);
         if parts.len() > 1 {
             candidate_hashes.extend(body_view_hashes(&parts[0], false));
             candidate_hashes.extend(body_view_hashes(stored_content_form(&parts[0]), false));
         }
+        let candidate_rendered = rendered_key(candidate_content);
+        let candidate_label = label_key(candidate_content);
+        let candidate_paras = paragraph_keys(candidate_content);
+        // A partial piece must read long enough to be this reply's and no other's,
+        // the guard the screen subset check applies (chat-fallback-dedup).
+        let piece_matches = |stored: &str, piece: &str| {
+            piece.chars().count() >= MIN_VISIBLE_KEY_CHARS
+                && piece.len() < stored.len()
+                && stored.contains(piece)
+        };
         for (index, hashes) in self.per_body.iter().enumerate().rev() {
-            if !hashes.is_disjoint(&candidate_hashes) {
+            if candidate_hashes
+                .iter()
+                .any(|hash| hashes.binary_search(hash).is_ok())
+                || piece_matches(&self.rendered_views[index], &candidate_rendered)
+                || piece_matches(&self.label_views[index], &candidate_label)
+                || paragraph_subset_keys(&self.paragraph_keys[index], &candidate_paras)
+            {
                 return u32::try_from(index + 1).ok();
             }
         }
@@ -21683,9 +21895,9 @@ impl StoredBodyIndex {
         // (or one reply's parts) re-emitted as one block. Views concatenate across a
         // join, so a window matches when its concatenated view hashes as the candidate's.
         let views: [(&[String], String); 3] = [
-            (&self.plain_views, plain_view(candidate)),
-            (&self.rendered_views, rendered_key(candidate)),
-            (&self.label_views, label_key(candidate)),
+            (&self.plain_views, plain_view(candidate_content)),
+            (&self.rendered_views, candidate_rendered),
+            (&self.label_views, candidate_label),
         ];
         for (stored_views, candidate_view) in views {
             if candidate_view.is_empty() {
@@ -21712,17 +21924,11 @@ impl StoredBodyIndex {
                         let window_markdown =
                             self.contents[start..end].iter().any(|c| markdown_table(c));
                         let window_table = self.contents[start..end].iter().any(|c| has_table(c));
-                        if (has_table(candidate) || window_table)
-                            && markdown_table(candidate) != window_markdown
+                        if (has_table(candidate_content) || window_table)
+                            && markdown_table(candidate_content) != window_markdown
+                            && key_counts(&joined) == key_counts(&candidate_view)
                         {
-                            let mut chars: Vec<char> = joined.chars().collect();
-                            chars.sort_unstable();
-                            let sorted: String = chars.into_iter().collect();
-                            let mut wanted_chars: Vec<char> = candidate_view.chars().collect();
-                            wanted_chars.sort_unstable();
-                            if sorted == wanted_chars.into_iter().collect::<String>() {
-                                return u32::try_from(start + 1).ok();
-                            }
+                            return u32::try_from(start + 1).ok();
                         }
                     }
                     end += 1;
@@ -22170,29 +22376,33 @@ fn paragraph_keys(text: &str) -> Vec<[String; 2]> {
 /// paragraph must still read long enough to be this reply's and no other's, as a text judged
 /// visible elsewhere must ([`MIN_VISIBLE_KEY_CHARS`]).
 fn rendered_paragraph_subset(earlier: &str, later: &str) -> bool {
-    let earlier_paras = paragraph_keys(earlier);
-    let later_paras = paragraph_keys(later);
+    paragraph_subset_keys(&paragraph_keys(earlier), &paragraph_keys(later))
+}
+
+/// [`rendered_paragraph_subset`] over paragraph keys already computed, as the
+/// stored-body index keeps them (chat-fallback-dedup). A later paragraph also
+/// reads as an earlier one when it is a long enough piece of it — a paragraph
+/// split mid-way, or cut short at either end — which is how a transcript
+/// re-emission split inside a paragraph presents, as a scrolled pane's does.
+fn paragraph_subset_keys(earlier_paras: &[[String; 2]], later_paras: &[[String; 2]]) -> bool {
     if earlier_paras.is_empty() || later_paras.is_empty() {
         return false;
     }
     let total =
         |paras: &[[String; 2]]| -> usize { paras.iter().map(|keys| keys[0].chars().count()).sum() };
-    let later_total = total(&later_paras);
-    if later_total < MIN_VISIBLE_KEY_CHARS || later_total >= total(&earlier_paras) {
+    let later_total = total(later_paras);
+    if later_total < MIN_VISIBLE_KEY_CHARS || later_total >= total(earlier_paras) {
         return false;
     }
     let mut from = 0;
-    for (index, later_keys) in later_paras.iter().enumerate() {
-        let cut_short = index + 1 == later_paras.len();
+    for later_keys in later_paras {
         let Some(position) = earlier_paras[from..].iter().position(|earlier_keys| {
             earlier_keys
                 .iter()
                 .any(|key| !key.is_empty() && later_keys.contains(key))
-                || (cut_short
-                    && earlier_keys.iter().zip(later_keys).any(|(whole, part)| {
-                        part.chars().count() >= MIN_VISIBLE_KEY_CHARS
-                            && whole.starts_with(part.as_str())
-                    }))
+                || earlier_keys.iter().zip(later_keys).any(|(whole, part)| {
+                    part.chars().count() >= MIN_VISIBLE_KEY_CHARS && whole.contains(part.as_str())
+                })
         }) else {
             return false;
         };
@@ -38186,6 +38396,271 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
         }
         assert_eq!(transport.submissions.len(), 1);
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: a transcript rewrite that splits a reply inside a
+    /// paragraph, not at a paragraph boundary, must post once: each piece is a
+    /// long enough piece of the stored reply's rendered text.
+    #[test]
+    fn a_mid_paragraph_split_transcript_rewrite_does_not_store_or_send_the_reply_again() {
+        let (state, key, nonce, root) = open_request("fallback-mid-split");
+        let id = format!("{nonce}_1");
+        let first = "First status update: the build finished and its checks passed on the \
+                     shared host.";
+        let second = "Second status update: the deploy finished cleanly on the shared host. \
+                      Every health check answers again and the queue has drained fully.";
+        let whole = format!("{first}\n\n{second}");
+        let at = Some(unix_millis() + 5_000);
+        let state = with_transcript(&state, vec![transcript_block(&id, &whole, at)]);
+        assert_eq!(
+            state.capture_snapshot("").expect("capture").replies,
+            [(key.clone(), vec![1])]
+        );
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 1);
+        // The rewrite splits the second paragraph between its sentences: neither
+        // piece is a paragraph window of the stored reply.
+        let piece_one = format!(
+            "{first}\n\nSecond status update: the deploy finished cleanly on the shared host."
+        );
+        let piece_two = "Every health check answers again and the queue has drained fully.";
+        for _ in 0..2 {
+            let reopened = reopened_with_transcript(
+                &root,
+                vec![
+                    transcript_block(&id, &piece_one, at),
+                    transcript_block(&id, piece_two, at),
+                ],
+                false,
+            );
+            let capture = reopened.capture_snapshot("").expect("startup scan");
+            assert!(
+                capture.replies.is_empty(),
+                "a mid-paragraph split piece was stored again: {capture:?}"
+            );
+            assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+            assert_eq!(
+                reopened
+                    .read_request(&key)
+                    .expect("request")
+                    .next_reply_ordinal,
+                2
+            );
+        }
+        assert_eq!(transport.submissions.len(), 1);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: the stored-body index's split coverage, form by form.
+    /// Covered: paragraph windows however short, a mid-paragraph piece, a
+    /// noncontiguous paragraph subset, a final paragraph cut short, and a stored
+    /// capture-miss warning recognised as its reply. Accepted limits, pinned: a
+    /// partial piece under the visible-length guard, and reordered paragraphs.
+    #[test]
+    fn the_stored_body_index_covers_split_forms_and_states_its_limits() {
+        let alpha = "Alpha paragraph about the build finishing cleanly on the shared host.";
+        let beta = "Beta paragraph about the deploy answering health checks again now.";
+        let gamma = "Gamma paragraph about the queue draining fully before the restart.";
+        let whole = format!("{alpha}\n\n{beta}\n\n{gamma}");
+        let matches = |stored: &str, candidate: &str| {
+            StoredBodyIndex::new(&[stored.to_owned()]).matches(candidate)
+        };
+        // Paragraph windows, contiguous and however short.
+        assert!(matches(&whole, beta), "a contiguous paragraph window");
+        assert!(
+            matches(&format!("Done.\n\n{alpha}"), "Done."),
+            "a short paragraph"
+        );
+        // A piece split inside a paragraph, at either end.
+        assert!(
+            matches(alpha, "Alpha paragraph about the build finishing cleanly"),
+            "a mid-paragraph prefix piece"
+        );
+        assert!(
+            matches(alpha, "finishing cleanly on the shared host."),
+            "a mid-paragraph suffix piece"
+        );
+        // A noncontiguous subset: paragraphs in order, one skipped.
+        assert!(
+            matches(&whole, &format!("{alpha}\n\n{gamma}")),
+            "a noncontiguous paragraph subset"
+        );
+        // A final paragraph cut short.
+        assert!(
+            matches(
+                &whole,
+                &format!("{alpha}\n\nBeta paragraph about the deploy answering")
+            ),
+            "a cut-short final paragraph"
+        );
+        // A stored capture-miss warning body is its reply, and a candidate
+        // carrying the warning (or a part line) is judged by its content.
+        let warned = format!(
+            "[chat-bridge warning: missed when printed, posted from the transcript 3 min \
+             later]\n{whole}"
+        );
+        assert!(
+            matches(&warned, &whole),
+            "a stored capture-miss warning body"
+        );
+        assert!(matches(&whole, &warned), "a candidate carrying the warning");
+        assert!(
+            matches(&whole, &format!("(part 1/2)\n\n{alpha}")),
+            "a candidate carrying a part line"
+        );
+        assert!(
+            matches(
+                &format!(
+                    "(part 1/2)\n\n[chat-bridge warning: missed when printed, posted \
+                 from the transcript 3 min later]\n{alpha}"
+                ),
+                alpha
+            ),
+            "a stored part carrying the warning under its part line"
+        );
+        // Accepted limits: a partial piece under the guard, reordered paragraphs,
+        // and text that was never in the stored reply.
+        assert!(!matches(alpha, "Alpha"), "a partial piece under the guard");
+        assert!(
+            !matches(&whole, &format!("{gamma}\n\n{alpha}")),
+            "reordered paragraphs"
+        );
+        assert!(
+            !matches(
+                &whole,
+                "A paragraph that was never in the stored reply at all."
+            ),
+            "unrelated text"
+        );
+    }
+
+    /// chat-fallback-dedup: indexing a many-paragraph stored body stays well
+    /// under the old quadratic shape, in which every paragraph window rebuilt its
+    /// joined text and every view. The bound is derived from the paragraph count
+    /// and generous; the old shape took an order of magnitude longer at this size.
+    #[test]
+    fn a_many_paragraph_stored_body_indexes_within_its_bound() {
+        let paragraphs: Vec<String> = (0..500)
+            .map(|index| {
+                format!("Paragraph {index} reports the shared host check result number {index} in full.")
+            })
+            .collect();
+        let body = paragraphs.join("\n\n");
+        let started = std::time::Instant::now();
+        let index = StoredBodyIndex::new(std::slice::from_ref(&body));
+        let elapsed = started.elapsed();
+        let bound = Duration::from_millis(2_000 + paragraphs.len() as u64 * 12);
+        assert!(
+            elapsed < bound,
+            "indexing {} paragraphs took {elapsed:?}, bound {bound:?}",
+            paragraphs.len()
+        );
+        assert!(index.matches(&paragraphs[250..260].join("\n\n")));
+        assert!(index.matches(&paragraphs[499]));
+        assert!(!index.matches("A paragraph that was never in the stored reply at all, anywhere."));
+    }
+
+    /// chat-fallback-dedup: the prescribed identical-reply semantics. A second
+    /// genuinely identical reply under the same request is suppressed; the same
+    /// body under a different request stores and sends.
+    #[test]
+    fn a_second_identical_reply_is_suppressed_per_request_and_stores_under_another() {
+        let root = temporary("identical-semantics");
+        let state = BridgeState::initialize(&root, config()).expect("initialize state");
+        let keys = same_thread_reply_requests(&state, 2);
+        let body = "the deploy is green and every check passed";
+        let mut transport = FakeReplyTransport::default();
+        for key in &keys {
+            let nonce = state.read_request(key).expect("request").reply_nonce;
+            let capture = state
+                .capture_replies(
+                    key,
+                    &format!("<CHAT_REPLY_{nonce}_2>\n{body}\n</CHAT_REPLY_{nonce}_2>"),
+                )
+                .expect("capture identical reply");
+            assert_eq!(
+                capture.ordinals,
+                [2],
+                "the same body stores under each request"
+            );
+        }
+        for key in &keys {
+            assert!(state
+                .publish_one(key, &mut transport)
+                .expect("answer")
+                .is_some());
+            assert!(state
+                .publish_one(key, &mut transport)
+                .expect("identical send")
+                .is_some());
+        }
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter(|submission| submission.2.contains(body))
+                .count(),
+            2,
+            "the same body sent once per request"
+        );
+        // The coordinator sends the same text again under the first request, as a
+        // genuinely second identical reply: it is suppressed, by capture and by
+        // the command alike, and consumes no ordinal.
+        let nonce = state.read_request(&keys[0]).expect("request").reply_nonce;
+        let capture = state
+            .capture_replies(
+                &keys[0],
+                &format!("<CHAT_REPLY_{nonce}_2>\n{body}\n</CHAT_REPLY_{nonce}_2>"),
+            )
+            .expect("capture the repeat");
+        assert!(capture.ordinals.is_empty(), "{capture:?}");
+        assert!(
+            matches!(
+                state
+                    .submit_reply(&keys[0], &format!("{nonce}_2"), body)
+                    .expect("command repeat"),
+                ReplyStoreOutcome::Stored(ref stored)
+                    if stored.ordinal == 2 && stored.already_stored
+            ),
+            "the command repeat was stored again"
+        );
+        assert_eq!(
+            state
+                .read_request(&keys[0])
+                .expect("request")
+                .next_reply_ordinal,
+            3
+        );
+        assert_eq!(publish_waiting(&state, &keys[0], &mut transport), 0);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: the breaker hash never collides markup-only bodies,
+    /// counts a table with reordered cells as the same send, and counts a stored
+    /// capture-miss warning body as its reply.
+    #[test]
+    fn the_breaker_hash_distinguishes_markup_and_counts_reordered_tables() {
+        assert_ne!(reply_body_hash("---"), reply_body_hash("***"));
+        assert_ne!(reply_body_hash("---"), reply_body_hash("___"));
+        let table = "| a | b |\n|---|---|\n| 1 | 2 |";
+        let reordered = "| a | b |\n|---|---|\n| 2 | 1 |";
+        let different = "| a | b |\n|---|---|\n| 1 | 3 |";
+        assert_eq!(
+            reply_body_hash(table),
+            reply_body_hash(reordered),
+            "a redrawn table with traded cells is the same send"
+        );
+        assert_ne!(reply_body_hash(table), reply_body_hash(different));
+        let body = "the deploy is green and every check passed";
+        let warned = format!(
+            "[chat-bridge warning: missed when printed, posted from the transcript 3 min \
+             later]\n{body}"
+        );
+        assert_eq!(reply_body_hash(&warned), reply_body_hash(body));
+        assert_eq!(
+            reply_body_hash(&format!("(part 1/2)\n\n{body}")),
+            reply_body_hash(body)
+        );
     }
 
     /// chat-fallback-dedup: a screen table stored with its warning line must post once,

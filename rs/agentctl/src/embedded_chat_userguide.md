@@ -1663,6 +1663,21 @@ one ID or under two, is posted once, and two identical short replies to one
 request, such as two `ok` progress notes, are posted as one. The same text sent
 to two requests is posted to each.
 
+The comparison is by stored body, sent and pending alike, so a transcript
+rewrite cannot resurrect a reply: a stored reply re-emitted joined with its
+neighbours, split at a paragraph boundary however short the piece, split
+inside a paragraph, with a paragraph skipped, or with its final paragraph
+cut short is recognised as the stored reply and not stored again. A stored
+reply's screen-table warning, capture-miss warning and part lines are set
+aside in the comparison, whichever side carries them. Two forms are not
+recognised: a partial piece under 24 rendered characters, and a re-emission
+whose paragraphs are reordered. Either can be stored once more after a
+restart; the duplicate-suppression hold below then bounds its sends to two
+per thread in ten minutes, and the post-rate breaker paces the rest. The
+hold itself counts whole stored bodies, so one reply sent again as separate
+split pieces, or with its paragraphs reordered, is distinct bodies to it;
+capture dedup is what keeps such re-emissions from being stored at all.
+
 A table cell that wraps onto several lines at one width and fits on one line at
 another changes the order of the characters, so tables are also compared column
 by column. A row line starts, ends, and divides its cells with `│`; a table
@@ -2031,7 +2046,10 @@ status` reports the bound as `identical_threshold` and
 `body_hash`, `identical_sends`, `held_until_millis`). A hold is reported
 only once a third identical attempt has tripped: two identical sends alone
 list no hold, degrade no health and alarm nobody, and the hold's
-`at_millis` is the trip's recorded time. A pending reservation orphaned by
+`at_millis` is the trip's recorded time. Bodies are counted by a hash that
+survives re-rendering: a table whose cells a redraw reordered counts as the
+same send, and markup-only bodies such as `---` and `***` never count as
+each other. A pending reservation orphaned by
 a crash during a send counts toward the identical bound only while it is
 inside the window, as a completed send would. Deleting
 `reply-breaker.json` clears these holds with the rest of the budget history.
