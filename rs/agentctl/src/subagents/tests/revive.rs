@@ -1556,7 +1556,12 @@ fn revive_session_reporting_pane_in_other_tab_refuses_without_journal() {
 }
 
 #[test]
-fn revive_refuses_a_missing_old_pane_when_its_tab_has_been_reused() {
+fn revive_leaves_a_reused_recorded_tab_standing_and_launches_fresh() {
+    // #2882: the recorded tab survives holding an unrelated pane
+    // that proves neither reusable nor dead (unproven). The widened
+    // missing-pane proof no longer refuses on the tab's census
+    // appearance: revive launches in a fresh tab and never touches
+    // the reused tab's pane.
     let (fixture, old) = recoverable("claude", false);
     let pane = old.pane_id.as_ref().unwrap();
     let tab = old.tab_id.as_ref().unwrap();
@@ -1575,22 +1580,38 @@ fn revive_refuses_a_missing_old_pane_when_its_tab_has_been_reused() {
     let mut unrelated = Fake::pane("human");
     unrelated.tab_id = tab.clone();
     fixture.client.panes.lock().unwrap().push(unrelated);
-    let before = files(&fixture.root.join("registry"));
     assert_eq!(
         fixture
             .manager()
             .revive("worker", true, None, TIMEOUT)
             .unwrap()["action"],
-        "blocked"
+        "revive"
     );
-    assert!(fixture
+    let result = fixture
         .manager()
         .revive("worker", false, None, TIMEOUT)
-        .is_err());
-    assert!(!journal_path(&fixture, &old).exists());
-    assert_eq!(files(&fixture.root.join("registry")), before);
-    assert_eq!(fixture.client.environments.lock().unwrap().len(), 1);
-    assert!(fixture.client.closed.lock().unwrap().is_empty());
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_ne!(result["pane_id"], "human", "{result}");
+    assert!(
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|item| item.pane_id == "human" && &item.tab_id == tab),
+        "{result}"
+    );
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"human".to_owned()),
+        "{result}"
+    );
 }
 
 #[test]
@@ -1871,6 +1892,98 @@ fn revive_reuses_a_proved_idle_shell_pane_and_records_the_reanchor() {
     assert_eq!(entry["previous"]["pane_id"], old.pane_id.clone().unwrap());
     assert_eq!(entry["current"]["pane_id"], old.pane_id.unwrap());
     assert_eq!(entry["slot_generation"], serde_json::Value::Null);
+}
+
+/// `worker`'s recorded pane is gone and Herdr auto-restored `pane`
+/// in `tab` under the worker's name (#2882).
+fn orphan_candidate(fixture: &Fixture, old: &AgentRecord, pane: &str, tab: &str) {
+    let recorded = old.pane_id.clone().unwrap();
+    fixture
+        .client
+        .panes
+        .lock()
+        .unwrap()
+        .retain(|item| item.pane_id != recorded);
+    fixture.client.herdr_closed.lock().unwrap().insert(recorded);
+    fixture.client.panes.lock().unwrap().push(Pane {
+        pane_id: pane.to_owned(),
+        tab_id: tab.to_owned(),
+        workspace_id: "workspace".to_owned(),
+    });
+    fixture
+        .client
+        .labels
+        .lock()
+        .unwrap()
+        .insert(tab.to_owned(), "worker".to_owned());
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(pane.to_owned());
+    *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+}
+
+#[test]
+fn revive_previous_boot_reuses_replacement_in_recorded_tab() {
+    // #2882: previous boot, recorded pane gone, and the recorded tab
+    // survives holding Herdr's replacement shell. The widened
+    // missing-pane proof reuses that candidate instead of refusing
+    // on the tab's census appearance.
+    let (fixture, mut old) = recoverable("claude", false);
+    old.harness_identity.as_mut().unwrap().boot_id =
+        "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee".to_owned();
+    fixture.manager().save(&old).unwrap();
+    let tab = old.tab_id.clone().unwrap();
+    orphan_candidate(&fixture, &old, "repl", &tab);
+    let _procs = super::pretend_processes(Vec::new());
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert!(
+        fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"repl".to_owned()),
+        "the reused candidate pane closes in revive cleanup: {result}"
+    );
+}
+
+#[test]
+fn revive_orphan_candidate_failing_proof_falls_back_to_a_fresh_tab() {
+    // #2882: a candidate whose composer holds text fails the reuse
+    // proof, so revive launches in a fresh tab and leaves the
+    // candidate standing; the same candidate with an empty composer
+    // proves reusable and closes in revive cleanup.
+    for composer_text in [false, true] {
+        let (fixture, old) = recoverable("claude", false);
+        orphan_candidate(&fixture, &old, "orphan", "orphan-tab");
+        if composer_text {
+            super::COMPOSER_TEXT_PANES.with(|panes| {
+                panes.borrow_mut().insert("orphan".to_owned());
+            });
+        }
+        let _procs = super::pretend_processes(Vec::new());
+        let result = fixture.manager().revive("worker", false, None, TIMEOUT);
+        super::COMPOSER_TEXT_PANES.with(|panes| panes.borrow_mut().clear());
+        let result = result.unwrap();
+        assert_eq!(
+            result["revived"], true,
+            "composer_text={composer_text}: {result}"
+        );
+        let closed = fixture.client.closed.lock().unwrap().clone();
+        assert_eq!(
+            closed.contains(&"orphan".to_owned()),
+            !composer_text,
+            "composer_text={composer_text}: {closed:?} {result}"
+        );
+        assert_ne!(result["pane_id"], "orphan", "{result}");
+    }
 }
 
 #[test]

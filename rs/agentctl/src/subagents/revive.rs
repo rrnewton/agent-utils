@@ -1313,6 +1313,19 @@ impl<A: ManagedApi + ?Sized, D: AgentApi + ?Sized> AgentApi for RecoveryRouting<
     }
 }
 
+/// Whether an orphan-reuse candidate failed its proof by the time
+/// revive re-derives it (#2882): the journal proved an idle shell in
+/// a pane other than the recorded one, and the fresh proof is the
+/// missing proof. The candidate already launched in a fresh tab (or
+/// is about to), so revive proceeds on the missing proof and
+/// restore's tidy closes the failed candidate as a duplicate when it
+/// still proves one. A changed recorded-pane proof never falls back.
+fn orphan_proof_fell_back(journal: &Proof, old: &AgentRecord, current: &Proof) -> bool {
+    journal.kind == "idle_shell"
+        && old.pane_id.as_deref() != Some(journal.pane_id.as_str())
+        && current.kind == "missing"
+}
+
 impl Proof {
     fn valid(&self) -> bool {
         [
@@ -1700,12 +1713,18 @@ fn stopped_artifact(registry: &Path, journal: &Journal) -> Result<(AgentRecord, 
             .map_err(|_| fail("invalid prepared stopped revive record"))?,
     };
     record.validate_loaded(&operation.path.join("stopped.json"), &journal.name)?;
+    // The stopped record is the old generation stopped: for a missing
+    // proof its anchors are the proof's anchors. An idle-shell proof
+    // may instead name an orphan candidate pane (#2882), which the
+    // stopped record never held; there the token and the pinned
+    // digest above bind the artifact to this journal.
     if record.token != journal.old_token
         || record.lifecycle != "stopped"
-        || record.pane_id.as_deref() != Some(&journal.proof.pane_id)
-        || record.tab_id.as_deref() != Some(&journal.proof.tab_id)
-        || record.workspace_id.as_deref() != Some(&journal.proof.workspace_id)
-        || !same_directory(&record.cwd, &journal.proof.cwd)
+        || (journal.proof.kind == "missing"
+            && (record.pane_id.as_deref() != Some(&journal.proof.pane_id)
+                || record.tab_id.as_deref() != Some(&journal.proof.tab_id)
+                || record.workspace_id.as_deref() != Some(&journal.proof.workspace_id)
+                || !same_directory(&record.cwd, &journal.proof.cwd)))
     {
         return Err(fail(
             "prepared stopped revive record does not match its journal",
@@ -2984,6 +3003,213 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         })
     }
 
+    /// The orphan-reuse proof for a missing recorded pane (#2882): a
+    /// Herdr auto-restored tab naming this lane whose one pane proves
+    /// a reusable idle shell under the shared dead-named-tab
+    /// classification. Runs whether or not the recorded tab survives;
+    /// the recorded tab is preferred among candidates and non-chosen
+    /// candidates are left to restore's sweep and tidy. `None` means
+    /// no candidate proved reusable: the caller falls back to the
+    /// missing proof and a fresh tab.
+    fn orphan_reuse_proof(&self, record: &AgentRecord, census: &[Pane]) -> Option<Proof> {
+        // A pending journal re-proves only its own orphan candidate
+        // (#2882): a missing or recorded-pane journal proof never
+        // gains an orphan candidate mid-launch, and the journal's
+        // staged candidate pane is never an orphan.
+        let exclude_pane = match self.journal_proof(&record.name) {
+            Some(proof)
+                if proof.kind == "idle_shell"
+                    && record.pane_id.as_deref() != Some(proof.pane_id.as_str()) =>
+            {
+                self.journal_candidate_pane(record)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        // Every record must read: an unreadable record could claim a
+        // candidate, so no candidate proves reusable without it. Raw
+        // record reads, not census rows: a census row refuses while
+        // this revive's journal is open, which is exactly when the
+        // launch re-proves its candidate.
+        let mut seats = Vec::new();
+        let mut viewer_tabs = Vec::new();
+        for name in self.registered_names().ok()? {
+            let Some(seated) = self.read_record_for_scan(&name).ok()? else {
+                continue;
+            };
+            if let Some(viewer) = seated.viewer_tab() {
+                viewer_tabs.push(viewer);
+            }
+            let pane_id = seated.pane_id.clone();
+            let fate = pane_id.as_deref().map(|pane| {
+                match census.iter().find(|candidate| candidate.pane_id == pane) {
+                    Some(found) => crate::tabs::PaneFate::Live {
+                        tab_id: Some(found.tab_id.clone()),
+                    },
+                    None => match self.client.pane_info(pane) {
+                        Ok(info) => crate::tabs::PaneFate::Live {
+                            tab_id: info.tab_id,
+                        },
+                        Err(_) if self.client.pane_process_missing(pane).unwrap_or(false) => {
+                            crate::tabs::PaneFate::Gone
+                        }
+                        Err(_) => crate::tabs::PaneFate::Unknown,
+                    },
+                }
+            });
+            seats.push(crate::tabs::SeatClaim {
+                agent: name,
+                tab_id: seated.tab_id.clone(),
+                pane_id,
+                fate,
+            });
+        }
+        let related = |cwd: &str| {
+            same_directory(cwd, &record.cwd)
+                || (!cwd.is_empty()
+                    && (cwd.starts_with(&format!("{}/", record.cwd))
+                        || record.cwd.starts_with(&format!("{cwd}/"))))
+        };
+        // Same-named tabs in census (shown) order.
+        let mut tab_order: Vec<String> = Vec::new();
+        for pane in census {
+            if !tab_order.contains(&pane.tab_id) {
+                tab_order.push(pane.tab_id.clone());
+            }
+        }
+        let mut classified: Vec<(crate::tabs::DeadNamedTabFacts, crate::tabs::DeadNamedClass)> =
+            Vec::new();
+        let mut infos: Vec<(String, AgentPaneInfo)> = Vec::new();
+        for tab in tab_order {
+            let labelled = self
+                .client
+                .tab_label(&tab)
+                .is_ok_and(|label| label == record.name);
+            if !labelled {
+                continue;
+            }
+            let occupants: Vec<&Pane> = census.iter().filter(|pane| pane.tab_id == tab).collect();
+            if occupants
+                .iter()
+                .any(|pane| exclude_pane.as_deref() == Some(pane.pane_id.as_str()))
+            {
+                continue;
+            }
+            let mut pane_facts = Vec::new();
+            for occupant in &occupants {
+                let mut fact = crate::tabs::DeadNamedPaneFacts {
+                    pane_id: occupant.pane_id.clone(),
+                    terminal_id: None,
+                    cwd: String::new(),
+                    agent_reported: false,
+                    idle_shell: Err("not probed".to_owned()),
+                    process_missing: self
+                        .client
+                        .pane_process_missing(&occupant.pane_id)
+                        .unwrap_or(false),
+                    composer_text: false,
+                    composer_readable: false,
+                };
+                if let Ok(info) = self.client.pane_info(&occupant.pane_id) {
+                    fact.cwd = info.cwd.clone();
+                    fact.terminal_id = info.terminal_id.clone();
+                    fact.agent_reported = info.agent.is_some();
+                    // Cheap filters first (#1737): the idle-shell and
+                    // screen proofs run only for a sole pane already
+                    // matching this record's directory (or recorded
+                    // tab), label and ownership.
+                    let claimed = seats.iter().any(|seat| {
+                        seat.agent != record.name
+                            && (seat.pane_id.as_deref() == Some(occupant.pane_id.as_str())
+                                || seat.tab_id.as_deref() == Some(tab.as_str()))
+                    });
+                    let probe = occupants.len() == 1
+                        && !claimed
+                        && !fact.agent_reported
+                        && (record.tab_id.as_deref() == Some(tab.as_str()) || related(&info.cwd));
+                    if probe {
+                        fact.idle_shell =
+                            match self.client.pane_idle_shell_identity(&occupant.pane_id) {
+                                Ok(Some(_)) => Ok(true),
+                                Ok(None) => Err("idle shell identity not proven".to_owned()),
+                                Err(error) => Err(error.to_string()),
+                            };
+                        match self.client.read_screen_with_runtime(
+                            &occupant.pane_id,
+                            &crate::agent::SystemRuntime::default(),
+                        ) {
+                            Ok(screen) => {
+                                fact.composer_readable = true;
+                                fact.composer_text = crate::tabs::composer_holds_text(&screen);
+                            }
+                            Err(_) => fact.composer_readable = false,
+                        }
+                    }
+                    infos.push((occupant.pane_id.clone(), info));
+                }
+                pane_facts.push(fact);
+            }
+            let facts = crate::tabs::DeadNamedTabFacts {
+                is_recorded_tab: record.tab_id.as_deref() == Some(tab.as_str()),
+                is_viewer_tab: record.viewer_tab().as_deref() == Some(tab.as_str()),
+                listed: true,
+                tab_report: None,
+                seats: seats.clone(),
+                viewer_tabs: viewer_tabs.clone(),
+                restoring: record.name.clone(),
+                record_cwd: record.cwd.clone(),
+                tab_id: tab,
+                panes: pane_facts,
+            };
+            let own = occupants
+                .first()
+                .map(|pane| pane.workspace_id.as_str())
+                .unwrap_or_default();
+            let class = crate::tabs::classify_dead_named_tab(&facts, own);
+            classified.push((facts, class));
+        }
+        let pairs: Vec<(
+            &crate::tabs::DeadNamedTabFacts,
+            &crate::tabs::DeadNamedClass,
+        )> = classified
+            .iter()
+            .map(|(facts, class)| (facts, class))
+            .collect();
+        let chosen = crate::tabs::choose_reusable(&pairs)?;
+        let (facts, _) = classified
+            .iter()
+            .find(|(facts, _)| facts.tab_id == chosen)?;
+        let candidate = census.iter().find(|pane| {
+            pane.tab_id == chosen && facts.panes.iter().any(|f| f.pane_id == pane.pane_id)
+        })?;
+        let info = infos
+            .iter()
+            .find(|(pane, _)| pane == &candidate.pane_id)
+            .map(|(_, info)| info.clone())?;
+        // Re-prove the shell identity at proof time; a candidate that
+        // fails now falls back to the missing proof.
+        let shell = self
+            .client
+            .pane_idle_shell_identity(&candidate.pane_id)
+            .ok()
+            .flatten()?;
+        Some(Proof {
+            unknown: Default::default(),
+            kind: "idle_shell".to_owned(),
+            pane_id: candidate.pane_id.clone(),
+            tab_id: candidate.tab_id.clone(),
+            workspace_id: candidate.workspace_id.clone(),
+            cwd: info.cwd.clone(),
+            terminal_id: info.terminal_id.clone(),
+            reported_agent: info.agent.clone(),
+            reported_session_agent: info.session_agent.clone(),
+            reported_session_value: info.session_value.clone(),
+            shell: Some(shell.identity),
+            shell_executable: shell.executable_path.to_str().map(str::to_owned),
+            gone_entry: false,
+        })
+    }
+
     fn revive_proof(&self, record: &AgentRecord) -> Result<Proof> {
         if matches!(self.revive_boot_override(record), BootOverride::Applies) {
             if let Some(refusal) = self.revive_holder_refusal(record) {
@@ -3029,10 +3255,17 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             // A restored entry proved gone (#2662) still sits in the census: excuse
             // exactly that pane item, in its recorded tab. Any other appearance —
             // the pane under a different tab, a sibling in the tab — still refuses.
+            // Otherwise (#2882) only the recorded pane's own appearance refuses:
+            // a surviving recorded tab holding replacement panes is the
+            // auto-restore shape the orphan search below decides.
             let appears = |panes: &[Pane]| {
                 panes.iter().any(|item| {
-                    (item.pane_id == pane || item.tab_id == tab)
-                        && !(gone_entry && item.pane_id == pane && item.tab_id == tab)
+                    if gone_entry {
+                        (item.pane_id == pane || item.tab_id == tab)
+                            && !(item.pane_id == pane && item.tab_id == tab)
+                    } else {
+                        item.pane_id == pane
+                    }
                 })
             };
             let panes = self.client.panes()?;
@@ -3048,6 +3281,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 return Err(fail(
                     "missing pane presentation changed during recovery proof",
                 ));
+            }
+            if let Some(proof) = self.orphan_reuse_proof(record, &repeated) {
+                return Ok(proof);
             }
         }
         if matches!(boot_override, BootOverride::Applies) {
@@ -3070,12 +3306,12 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let missing = || -> Result<Option<Proof>> {
             match self.client.pane_info(pane) {
                 Err(error) if missing_target(&error).is_some() => {
+                    // #2882: only the recorded pane's own appearance
+                    // refuses; a surviving recorded tab holding
+                    // replacement panes goes to the orphan search.
                     let panes = self.client.panes()?;
                     validate_census(&panes)?;
-                    if panes
-                        .iter()
-                        .any(|item| item.pane_id == pane || item.tab_id == tab)
-                    {
+                    if panes.iter().any(|item| item.pane_id == pane) {
                         return Err(fail(
                             "missing pane or its recorded tab still appears in the pane census",
                         ));
@@ -3084,90 +3320,13 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         Err(error) if missing_target(&error).is_some() => {
                             let repeated = self.client.panes()?;
                             validate_census(&repeated)?;
-                            if repeated
-                                .iter()
-                                .any(|item| item.pane_id == pane || item.tab_id == tab)
-                            {
+                            if repeated.iter().any(|item| item.pane_id == pane) {
                                 return Err(fail(
                                     "missing pane presentation changed during recovery proof",
                                 ));
                             }
-                            // Item 5 slice 2: a Herdr auto-restored tab is a
-                            // new pane in the recorded cwd whose tab still
-                            // names this lane. When exactly one such orphan
-                            // idle shell exists, revive in it instead of
-                            // opening a new tab. A pending journal's own
-                            // candidate is never an orphan: skip the search
-                            // while a journal for this name exists.
-                            let journal_pending = journals(&self.registry)
-                                .is_ok_and(|all| all.iter().any(|j| j.name == record.name));
-                            let mut orphans = Vec::new();
-                            if !journal_pending {
-                                for candidate in &repeated {
-                                    // Cheap filters first (#1737): the idle-shell
-                                    // proof re-observes a shell's /proc identity,
-                                    // so it runs only for a pane already matching
-                                    // this record's cwd, label and ownership.
-                                    let Ok(info) = self.client.pane_info(&candidate.pane_id) else {
-                                        continue;
-                                    };
-                                    if !same_directory(&info.cwd, &record.cwd) {
-                                        continue;
-                                    }
-                                    let labelled = self
-                                        .client
-                                        .tab_label(&candidate.tab_id)
-                                        .is_ok_and(|label| label == record.name);
-                                    if !labelled {
-                                        continue;
-                                    }
-                                    if self
-                                        .claim_owner(
-                                            &candidate.pane_id,
-                                            info.terminal_id.as_deref(),
-                                            Some(&record.name),
-                                        )
-                                        .ok()
-                                        .flatten()
-                                        .is_some()
-                                    {
-                                        continue;
-                                    }
-                                    if self
-                                        .client
-                                        .pane_idle_shell_identity(&candidate.pane_id)
-                                        .ok()
-                                        .flatten()
-                                        .is_none()
-                                    {
-                                        continue;
-                                    }
-                                    orphans.push((candidate.clone(), info));
-                                }
-                            }
-                            if let [(candidate, info)] = orphans.as_slice() {
-                                if let Ok(Some(shell)) =
-                                    self.client.pane_idle_shell_identity(&candidate.pane_id)
-                                {
-                                    return Ok(Some(Proof {
-                                        unknown: Default::default(),
-                                        kind: "idle_shell".to_owned(),
-                                        pane_id: candidate.pane_id.clone(),
-                                        tab_id: candidate.tab_id.clone(),
-                                        workspace_id: candidate.workspace_id.clone(),
-                                        cwd: info.cwd.clone(),
-                                        terminal_id: info.terminal_id.clone(),
-                                        reported_agent: info.agent.clone(),
-                                        reported_session_agent: info.session_agent.clone(),
-                                        reported_session_value: info.session_value.clone(),
-                                        shell: Some(shell.identity),
-                                        shell_executable: shell
-                                            .executable_path
-                                            .to_str()
-                                            .map(str::to_owned),
-                                        gone_entry: false,
-                                    }));
-                                }
+                            if let Some(proof) = self.orphan_reuse_proof(record, &repeated) {
+                                return Ok(Some(proof));
                             }
                             Ok(Some(Proof {
                                 unknown: Default::default(),
@@ -3855,7 +4014,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 !published && candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
             match self.revive_proof(old) {
                 Ok(current) => {
-                    if current != journal.proof && !(published && current.kind == "missing") {
+                    if current != journal.proof
+                        && !(published && current.kind == "missing")
+                        && !orphan_proof_fell_back(&journal.proof, old, &current)
+                    {
                         return Err(fail("stale revive presentation changed"));
                     }
                 }
@@ -5302,9 +5464,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         // Pane reuse (#744): the candidate already relaunched in the old pane,
         // so the idle-shell proof cannot be re-derived; it was proved at launch.
         let reused = candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
-        if self.record_bytes(&pinned)? != original
-            || (!reused && self.revive_proof(&record)? != journal.proof)
-        {
+        let proof_stands = reused || {
+            let current = self.revive_proof(&record)?;
+            current == journal.proof || orphan_proof_fell_back(&journal.proof, &record, &current)
+        };
+        if self.record_bytes(&pinned)? != original || !proof_stands {
             return Err(fail(
                 "revive source changed after candidate launch; journal retained",
             ));
@@ -5877,11 +6041,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 }
                 // Pane reuse (#744): the candidate already relaunched in this pane,
                 // so the idle-shell proof cannot be re-derived; it was proved at launch.
+                // An orphan candidate that failed its proof falls back to the
+                // missing proof (#2882): no snapshot of its changed pane.
                 let reused = candidate.pane_id.as_deref() == Some(journal.proof.pane_id.as_str());
-                if !reused && self.revive_proof(old)? != journal.proof {
-                    return Err(fail("original idle shell proof changed before retirement"));
-                }
-                if journal.proof.kind == "idle_shell" && !reused {
+                let fell_back = !reused && {
+                    let current = self.revive_proof(old)?;
+                    if current != journal.proof
+                        && !orphan_proof_fell_back(&journal.proof, old, &current)
+                    {
+                        return Err(fail("original idle shell proof changed before retirement"));
+                    }
+                    orphan_proof_fell_back(&journal.proof, old, &current)
+                };
+                if journal.proof.kind == "idle_shell" && !reused && !fell_back {
                     let text = self.bounded_terminal_text(&journal.proof.pane_id)?;
                     let output = document_bytes_with_limit(
                         &json!({ "text":text, "captured_at":journal.started_at,
@@ -5893,7 +6065,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         .map_err(|error| *error.error)?;
                 }
                 if self.record_bytes(&pinned)? != bytes
-                    || (!reused && self.revive_proof(old)? != journal.proof)
+                    || (!reused && {
+                        let current = self.revive_proof(old)?;
+                        current != journal.proof
+                            && !orphan_proof_fell_back(&journal.proof, old, &current)
+                    })
                 {
                     return Err(fail("revive source changed immediately before retirement"));
                 }
@@ -5965,7 +6141,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
             self.client.close_pane(&journal.proof.pane_id).map_err(|_| fail(format!("revive published but stale pane close is uncertain; rerun `agentctl revive {} --expected-token {}`", journal.name, token_marker(&journal.old_token))))?;
             checkpoint("closed")?;
-            if self.revive_proof(old)?.kind != "missing" {
+            // The closed pane must no longer prove present (#2882): a
+            // fresh proof naming another orphan candidate is the
+            // non-chosen duplicate restore's sweep and tidy own.
+            let after_close = self.revive_proof(old)?;
+            if after_close.kind != "missing" && after_close.pane_id == journal.proof.pane_id {
                 return Err(fail(
                     "stale pane closure is not verified; revive journal retained",
                 ));
@@ -5986,7 +6166,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     && pane.pane_id == journal.proof.pane_id
                     && pane.tab_id == journal.proof.tab_id)
         });
-        if !tab_closed && !keep_pane {
+        // A missing proof already proves the recorded pane absent
+        // (#2882): panes a surviving recorded tab still holds are
+        // replacement panes for restore's sweep and tidy, not the
+        // stale presentation revive cleanup guards.
+        if !tab_closed && !keep_pane && current.kind != "missing" {
             return Err(fail(
                 "stale revive tab reappeared during cleanup; journal retained",
             ));

@@ -398,6 +398,394 @@ pub fn recheck_close_pane(planned: &PaneFacts, own: &str, fresh: &FreshPane) -> 
     Ok(())
 }
 
+/// How one same-named tab classifies at restore time (#2882): the one
+/// classification the pre-launch sweep, revive's orphan reuse and the
+/// post-launch tidy share, so the three cannot drift.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeadNamedClass {
+    /// An agent, a foreground process, or another record's claim is
+    /// live in the tab: kept, reported, never touched.
+    Live(String),
+    /// The composer holds unsent text: kept.
+    ComposerText,
+    /// One proven idle shell with an empty composer, unclaimed, in the
+    /// recorded tab or a related directory: revive may relaunch into
+    /// it; a non-chosen reusable tab is a duplicate close.
+    Reusable,
+    /// No agent reported and the shell process positively missing:
+    /// close before launch, with no grace.
+    DeadPane,
+    /// The tab report shows zero panes and no agent status and the
+    /// recorded pane is positively gone: close before launch.
+    DeadTab,
+    /// Anything else: kept, with the reason.
+    Unproven(String),
+}
+
+impl DeadNamedClass {
+    /// The class's report word.
+    #[must_use]
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Live(_) => "live",
+            Self::ComposerText => "composer-text",
+            Self::Reusable => "reusable",
+            Self::DeadPane => "dead-pane",
+            Self::DeadTab => "dead-tab",
+            Self::Unproven(_) => "unproven",
+        }
+    }
+
+    /// The reason or proof the report names for this class.
+    #[must_use]
+    pub fn reason(&self) -> String {
+        match self {
+            Self::Live(reason) | Self::Unproven(reason) => reason.clone(),
+            Self::ComposerText => "the composer holds text".to_owned(),
+            Self::Reusable => "proven idle shell with an empty composer".to_owned(),
+            Self::DeadPane => "no agent reported; shell process positively missing".to_owned(),
+            Self::DeadTab => {
+                "tab report shows zero panes and no agent status; no record holds the tab"
+                    .to_owned()
+            }
+        }
+    }
+}
+
+/// Observed facts about one pane of a same-named tab (#2882).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadNamedPaneFacts {
+    /// Herdr pane identifier.
+    pub pane_id: String,
+    /// Herdr terminal the pane holds, when reported.
+    pub terminal_id: Option<String>,
+    /// The pane's working directory, when known.
+    pub cwd: String,
+    /// Herdr reports an agent in the pane.
+    pub agent_reported: bool,
+    /// The idle-shell proof: `Ok(false)` means a process other than
+    /// the shell runs; `Err` means the proof is unavailable.
+    pub idle_shell: Result<bool, String>,
+    /// The shell process is positively missing (`pane_not_found`).
+    pub process_missing: bool,
+    /// The composer holds unsent text; meaningful only when read.
+    pub composer_text: bool,
+    /// The screen was read; an unreadable screen proves no empty
+    /// composer unless the process-missing proof stands.
+    pub composer_readable: bool,
+}
+
+/// Observed facts about one tab whose label equals the restoring
+/// agent's name (#2882).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeadNamedTabFacts {
+    /// Herdr tab identifier.
+    pub tab_id: String,
+    /// The panes the listing shows in the tab (zero, one, or many).
+    pub panes: Vec<DeadNamedPaneFacts>,
+    /// The tab is the restoring record's recorded tab.
+    pub is_recorded_tab: bool,
+    /// The restoring record names the tab as its viewer.
+    pub is_viewer_tab: bool,
+    /// The own workspace's tab listing names the tab.
+    pub listed: bool,
+    /// Herdr's report on the tab, for a tab holding no pane.
+    pub tab_report: Option<Result<crate::client::TabInfo, String>>,
+    /// Every record's seat, with fates where known.
+    pub seats: Vec<SeatClaim>,
+    /// Every record's viewer tab.
+    pub viewer_tabs: Vec<String>,
+    /// The restoring agent's name.
+    pub restoring: String,
+    /// The restoring record's working directory.
+    pub record_cwd: String,
+}
+
+/// The seat evidence against closing tab `tab` as a dead named tab
+/// (#2882): every record naming the tab, or whose pane Herdr places
+/// in it, must be positively gone, and the restoring agent's seat
+/// must be accounted for outside the tab — its recorded pane
+/// positively gone before launch, or its live seat placed in another
+/// tab after launch. Unlike [`seats_allow_orphan`], no record need
+/// name the tab: its label equals the restoring agent's name. Viewer
+/// claims block separately.
+fn seats_allow_dead_named(
+    tab: &str,
+    seats: &[SeatClaim],
+    viewer_tabs: &[&str],
+    restoring: &str,
+) -> Result<(), String> {
+    if viewer_tabs.contains(&tab) {
+        return Err("a record names this tab as its viewer".to_owned());
+    }
+    if let Some(seat) = seats.iter().find(|seat| {
+        matches!(
+            seat.fate,
+            Some(PaneFate::Live { tab_id: None } | PaneFate::Unknown)
+        )
+    }) {
+        return Err(format!("record {}'s pane has no known tab", seat.agent));
+    }
+    for seat in seats {
+        let names_tab = seat.tab_id.as_deref() == Some(tab);
+        let placed_here = matches!(
+            &seat.fate,
+            Some(PaneFate::Live { tab_id: Some(placed) }) if placed == tab
+        );
+        if (names_tab || placed_here) && seat.fate != Some(PaneFate::Gone) {
+            return Err(format!("record {} may still hold this tab", seat.agent));
+        }
+    }
+    let seat_accounted = seats
+        .iter()
+        .find(|seat| seat.agent == restoring)
+        .is_some_and(|seat| {
+            seat.pane_id.is_some()
+                && (seat.fate == Some(PaneFate::Gone)
+                    || matches!(
+                        &seat.fate,
+                        Some(PaneFate::Live { tab_id: Some(placed) }) if placed != tab
+                    ))
+        });
+    if seat_accounted {
+        Ok(())
+    } else {
+        Err("the recorded pane is not positively gone".to_owned())
+    }
+}
+
+/// Classify one same-named tab in the own workspace (#2882). The
+/// caller gathers the facts; every doubt keeps the tab.
+#[must_use]
+pub fn classify_dead_named_tab(tab: &DeadNamedTabFacts, own: &str) -> DeadNamedClass {
+    let viewer_by_other =
+        !tab.is_viewer_tab && tab.viewer_tabs.iter().any(|viewer| viewer == &tab.tab_id);
+    if viewer_by_other {
+        return DeadNamedClass::Live("claimed as another agent's viewer tab".to_owned());
+    }
+    if tab.is_viewer_tab {
+        return DeadNamedClass::Unproven(
+            "a viewer tab the record names; viewer healing owns it".to_owned(),
+        );
+    }
+    let claimed_by_other = |pane: &DeadNamedPaneFacts| {
+        tab.seats.iter().any(|seat| {
+            seat.agent != tab.restoring
+                && (seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
+                    || seat.tab_id.as_deref() == Some(tab.tab_id.as_str()))
+        })
+    };
+    let live_reason = |pane: &DeadNamedPaneFacts| -> Option<String> {
+        if claimed_by_other(pane) {
+            Some("claimed as another agent's seat or viewer".to_owned())
+        } else if pane.agent_reported {
+            Some("Herdr reports an agent in the pane".to_owned())
+        } else if pane.idle_shell == Ok(false) && !pane.process_missing {
+            Some("a foreground process other than the shell runs".to_owned())
+        } else {
+            None
+        }
+    };
+    match tab.panes.as_slice() {
+        [] => {
+            if !tab.listed {
+                return DeadNamedClass::Unproven("not in the workspace's tab listing".to_owned());
+            }
+            let viewer_tabs: Vec<&str> = tab.viewer_tabs.iter().map(String::as_str).collect();
+            if let Err(reason) =
+                seats_allow_dead_named(&tab.tab_id, &tab.seats, &viewer_tabs, &tab.restoring)
+            {
+                return DeadNamedClass::Unproven(reason);
+            }
+            match report_allows_orphan(tab.tab_report.as_ref(), own) {
+                Ok(()) => DeadNamedClass::DeadTab,
+                Err(reason) => DeadNamedClass::Unproven(reason),
+            }
+        }
+        [pane] => {
+            if let Some(reason) = live_reason(pane) {
+                return DeadNamedClass::Live(reason);
+            }
+            let is_recorded_pane = tab.seats.iter().any(|seat| {
+                seat.agent == tab.restoring
+                    && seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
+            });
+            if is_recorded_pane && !tab.is_recorded_tab {
+                return DeadNamedClass::Unproven(
+                    "the recorded pane sits in another tab".to_owned(),
+                );
+            }
+            if pane.composer_readable && pane.composer_text {
+                return DeadNamedClass::ComposerText;
+            }
+            if pane.process_missing {
+                return if is_recorded_pane {
+                    DeadNamedClass::Unproven(
+                        "the recorded pane entry has no process; the gone-entry proof owns it"
+                            .to_owned(),
+                    )
+                } else {
+                    DeadNamedClass::DeadPane
+                };
+            }
+            match &pane.idle_shell {
+                Ok(true) => {
+                    if !pane.composer_readable {
+                        DeadNamedClass::Unproven(
+                            "screen unreadable, no process-missing proof".to_owned(),
+                        )
+                    } else if tab.is_recorded_tab || cwd_related(&pane.cwd, &tab.record_cwd) {
+                        DeadNamedClass::Reusable
+                    } else {
+                        DeadNamedClass::Unproven(
+                            "directory unrelated to the record outside the recorded tab".to_owned(),
+                        )
+                    }
+                }
+                Ok(false) => DeadNamedClass::Live(
+                    "a foreground process other than the shell runs".to_owned(),
+                ),
+                Err(error) => {
+                    DeadNamedClass::Unproven(format!("idle-shell proof unavailable: {error}"))
+                }
+            }
+        }
+        panes => match panes.iter().find_map(live_reason) {
+            Some(reason) => DeadNamedClass::Live(reason),
+            None => DeadNamedClass::Unproven("multi-pane tab".to_owned()),
+        },
+    }
+}
+
+/// The reusable tab revive relaunches into (#2882): the recorded tab
+/// first, then the order the tabs are given (shown order). `None`
+/// when no tab is reusable.
+#[must_use]
+pub fn choose_reusable<'a>(
+    classified: &[(&'a DeadNamedTabFacts, &DeadNamedClass)],
+) -> Option<&'a str> {
+    let reusable = |tab: &&DeadNamedTabFacts, class: &&DeadNamedClass| {
+        **class == DeadNamedClass::Reusable && tab.panes.len() == 1
+    };
+    classified
+        .iter()
+        .find(|(tab, class)| reusable(tab, class) && tab.is_recorded_tab)
+        .or_else(|| classified.iter().find(|(tab, class)| reusable(tab, class)))
+        .map(|(tab, _)| tab.tab_id.as_str())
+}
+
+/// Fresh reads for one dead-pane close a pass chose, taken just
+/// before it (#2882).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreshDeadPane {
+    /// Whether a reloaded record (other than the restoring agent's
+    /// own recorded-tab naming, judged by the caller) names the pane
+    /// or tab, or why the reload failed.
+    pub claimed: Result<bool, String>,
+    /// A fresh scoped listing shows the pane as its tab's only pane
+    /// in the own workspace.
+    pub scoped_sole_pane: Result<bool, String>,
+    /// `pane get`: workspace, tab, terminal and agent-reported, or
+    /// why it failed.
+    pub located: Result<(String, Option<String>, Option<String>, bool), String>,
+    /// The process-missing proof, freshly read.
+    pub process_missing: Result<bool, String>,
+    /// Whether the composer holds text; meaningful only when read.
+    pub composer_text: bool,
+    /// The screen was read.
+    pub composer_readable: bool,
+}
+
+/// The close-time re-check of a dead-pane close (#2882): no record
+/// names the pane, a fresh scoped listing still shows it alone in
+/// its tab, `pane get` agrees on workspace, tab and terminal and
+/// reports no agent (or fails while the process-missing proof
+/// stands), the process is still positively missing, and no readable
+/// screen shows composer text.
+///
+/// # Errors
+///
+/// The reason the close must be skipped.
+pub fn recheck_close_dead_pane(
+    planned: &PaneFacts,
+    own: &str,
+    fresh: &FreshDeadPane,
+) -> Result<(), String> {
+    match &fresh.claimed {
+        Ok(false) => {}
+        Ok(true) => return Err("a record now names the pane or its tab".to_owned()),
+        Err(error) => return Err(format!("registry reload failed: {error}")),
+    }
+    match &fresh.scoped_sole_pane {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err("the pane is no longer its tab's only pane in the workspace".to_owned())
+        }
+        Err(error) => return Err(format!("workspace pane listing unreadable: {error}")),
+    }
+    match &fresh.process_missing {
+        Ok(true) => {}
+        Ok(false) => return Err("the shell process is present again".to_owned()),
+        Err(error) => return Err(format!("process-missing proof failed: {error}")),
+    }
+    match &fresh.located {
+        Ok((workspace, tab, terminal, agent_reported)) => {
+            if workspace != own {
+                return Err(format!("the pane moved to workspace {workspace}"));
+            }
+            if tab.as_deref() != Some(planned.tab_id.as_str()) {
+                return Err("the pane moved to another tab".to_owned());
+            }
+            if planned.terminal_id.is_some() && terminal != &planned.terminal_id {
+                return Err("the pane holds another terminal".to_owned());
+            }
+            if *agent_reported {
+                return Err("Herdr now reports an agent in the pane".to_owned());
+            }
+        }
+        Err(_) => {
+            // The process-missing proof above stands in for the
+            // unreadable pane get.
+        }
+    }
+    if fresh.composer_readable && fresh.composer_text {
+        return Err("the composer holds text".to_owned());
+    }
+    Ok(())
+}
+
+/// The close-time re-check of a dead-tab close (#2882): every dead-tab
+/// proof again, from fresh reads that are not the sweep's listing,
+/// with Herdr's tab report last.
+///
+/// # Errors
+///
+/// The reason the close must be skipped.
+pub fn recheck_close_dead_named_tab(
+    tab: &str,
+    own: &str,
+    restoring: &str,
+    fresh: &FreshTab,
+) -> Result<(), String> {
+    let (seats, viewer_tabs) = fresh
+        .seats
+        .as_ref()
+        .map_err(|error| format!("registry reload failed: {error}"))?;
+    match &fresh.listed {
+        Ok(listed) if listed.contains(tab) => {}
+        Ok(_) => return Err("the tab left the workspace's tab listing".to_owned()),
+        Err(error) => return Err(format!("tab listing unreadable: {error}")),
+    }
+    match &fresh.scoped_panes {
+        Ok(panes) if !panes.iter().any(|pane| pane.tab_id == tab) => {}
+        Ok(_) => return Err("a pane appeared in the tab".to_owned()),
+        Err(error) => return Err(format!("workspace pane listing unreadable: {error}")),
+    }
+    let viewer_tabs: Vec<&str> = viewer_tabs.iter().map(String::as_str).collect();
+    seats_allow_dead_named(tab, seats, &viewer_tabs, restoring)?;
+    report_allows_orphan(Some(&fresh.report), own)
+}
+
 /// A duplicate of one of our agents outside the own workspace: reported,
 /// never acted on (#2807).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2070,5 +2458,158 @@ mod tests {
         assert!(composer_holds_text(
             "\u{1b}[1m\u{1b}[38;5;6m$ \u{1b}[0mhalf-typed\u{1b}[0m\n"
         ));
+    }
+
+    fn dead_named_pane(id: &str) -> DeadNamedPaneFacts {
+        DeadNamedPaneFacts {
+            pane_id: id.into(),
+            terminal_id: Some(format!("term-{id}")),
+            cwd: "/work".into(),
+            agent_reported: false,
+            idle_shell: Ok(true),
+            process_missing: false,
+            composer_text: false,
+            composer_readable: true,
+        }
+    }
+
+    fn dead_named_tab(tab: &str, panes: Vec<DeadNamedPaneFacts>) -> DeadNamedTabFacts {
+        DeadNamedTabFacts {
+            tab_id: tab.into(),
+            panes,
+            is_recorded_tab: false,
+            is_viewer_tab: false,
+            listed: true,
+            tab_report: None,
+            seats: vec![SeatClaim {
+                agent: "lane".into(),
+                tab_id: Some("w1:t1".into()),
+                pane_id: Some("w1:p1".into()),
+                fate: Some(PaneFate::Gone),
+            }],
+            viewer_tabs: Vec::new(),
+            restoring: "lane".into(),
+            record_cwd: "/work".into(),
+        }
+    }
+
+    #[test]
+    fn dead_named_classification_covers_every_class() {
+        // #2882: live, composer, reusable, dead pane, dead tab and
+        // unproven each classify from their proofs alone.
+        let mut live = dead_named_pane("w1:p2");
+        live.agent_reported = true;
+        assert_eq!(
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![live]), "w1").name(),
+            "live"
+        );
+        let mut composer = dead_named_pane("w1:p2");
+        composer.composer_text = true;
+        assert_eq!(
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![composer]), "w1"),
+            DeadNamedClass::ComposerText
+        );
+        assert_eq!(
+            classify_dead_named_tab(
+                &dead_named_tab("w1:t2", vec![dead_named_pane("w1:p2")]),
+                "w1"
+            ),
+            DeadNamedClass::Reusable
+        );
+        let mut dead = dead_named_pane("w1:p2");
+        dead.process_missing = true;
+        dead.idle_shell = Err("no process".into());
+        dead.composer_readable = false;
+        assert_eq!(
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![dead]), "w1"),
+            DeadNamedClass::DeadPane
+        );
+        let mut empty = dead_named_tab("w1:t9", Vec::new());
+        empty.tab_report = Some(Ok(report("w1", 0, None)));
+        assert_eq!(
+            classify_dead_named_tab(&empty, "w1"),
+            DeadNamedClass::DeadTab
+        );
+        // Unreadable screen, no process proof: unproven, never closed.
+        let mut unreadable = dead_named_pane("w1:p2");
+        unreadable.composer_readable = false;
+        assert_eq!(
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![unreadable]), "w1").name(),
+            "unproven"
+        );
+        // Multi-pane and viewer tabs stay whole.
+        let multi = dead_named_tab(
+            "w1:t2",
+            vec![dead_named_pane("w1:p2"), dead_named_pane("w1:p3")],
+        );
+        assert_eq!(classify_dead_named_tab(&multi, "w1").name(), "unproven");
+        let mut viewer = dead_named_tab("w1:t2", vec![dead_named_pane("w1:p2")]);
+        viewer.is_viewer_tab = true;
+        assert_eq!(classify_dead_named_tab(&viewer, "w1").name(), "unproven");
+        // A related directory reuses; an unrelated one outside the
+        // recorded tab does not.
+        let mut nested = dead_named_pane("w1:p2");
+        nested.cwd = "/work/sub".into();
+        assert_eq!(
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![nested]), "w1"),
+            DeadNamedClass::Reusable
+        );
+        let mut elsewhere = dead_named_pane("w1:p2");
+        elsewhere.cwd = "/elsewhere".into();
+        assert_eq!(
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![elsewhere]), "w1").name(),
+            "unproven"
+        );
+    }
+
+    #[test]
+    fn reusable_choice_prefers_the_recorded_tab() {
+        // #2882: among two reusable tabs the recorded one is chosen,
+        // whatever the shown order.
+        let first = dead_named_tab("w1:t2", vec![dead_named_pane("w1:p2")]);
+        let mut recorded = dead_named_tab("w1:t1", vec![dead_named_pane("w1:p9")]);
+        recorded.is_recorded_tab = true;
+        let reusable = DeadNamedClass::Reusable;
+        let classified = vec![(&first, &reusable), (&recorded, &reusable)];
+        assert_eq!(choose_reusable(&classified), Some("w1:t1"));
+        let classified = vec![(&first, &reusable)];
+        assert_eq!(choose_reusable(&classified), Some("w1:t2"));
+    }
+
+    #[test]
+    fn dead_named_rechecks_refuse_changed_evidence() {
+        // #2882: a dead pane whose process is present again, and a
+        // dead tab whose report gains a pane, are both kept.
+        let planned = pane("w1:p2", "w1:t2", "w1", "lane", false, false);
+        let fresh = FreshDeadPane {
+            claimed: Ok(false),
+            scoped_sole_pane: Ok(true),
+            located: Err("pane_not_found".into()),
+            process_missing: Ok(true),
+            composer_text: false,
+            composer_readable: false,
+        };
+        assert!(recheck_close_dead_pane(&planned, "w1", &fresh).is_ok());
+        let mut changed = fresh.clone();
+        changed.process_missing = Ok(false);
+        assert!(recheck_close_dead_pane(&planned, "w1", &changed).is_err());
+        let tab = FreshTab {
+            seats: Ok((
+                vec![SeatClaim {
+                    agent: "lane".into(),
+                    tab_id: Some("w1:t1".into()),
+                    pane_id: Some("w1:p1".into()),
+                    fate: Some(PaneFate::Gone),
+                }],
+                Vec::new(),
+            )),
+            scoped_panes: Ok(Vec::new()),
+            listed: Ok(["w1:t9".to_owned()].into_iter().collect()),
+            report: Ok(report("w1", 0, None)),
+        };
+        assert!(recheck_close_dead_named_tab("w1:t9", "w1", "lane", &tab).is_ok());
+        let mut changed = tab;
+        changed.report = Ok(report("w1", 1, None));
+        assert!(recheck_close_dead_named_tab("w1:t9", "w1", "lane", &changed).is_err());
     }
 }
