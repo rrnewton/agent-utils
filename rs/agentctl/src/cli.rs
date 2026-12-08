@@ -3983,7 +3983,7 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 let mut rest = out.as_str();
                 while let Some(at) = rest.find(&prefix) {
                     let after = &rest[at + prefix.len()..];
-                    let token_len = after.find(|c: char| c == '/').unwrap_or(after.len());
+                    let token_len = after.find('/').unwrap_or(after.len());
                     let candidate = &after[..token_len];
                     let archive_context = rest[..at].ends_with("/archive/");
                     // Only a token-shaped segment is masked: a name such
