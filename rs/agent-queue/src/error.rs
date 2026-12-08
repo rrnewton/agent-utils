@@ -353,10 +353,12 @@ mod tests {
 
     #[test]
     fn display_token_shapes_matches_the_shared_table() {
-        // #2743: the one shared fixture, also read by both agentctl editions.
+        // #2743: the shared fixture; the consuming crate keeps a
+        // byte-identical copy for its own packaged build, and a
+        // repository test holds the two copies equal.
         use sha2::{Digest, Sha256};
 
-        let cases = include_str!("../../agentctl/testdata/token_shape_cases.txt");
+        let cases = include_str!("../testdata/token_shape_cases.txt");
         for line in cases.lines().filter(|line| !line.trim().is_empty()) {
             let (raw, shown) = line.split_once('\t').expect("tab-separated case");
             let shown = {

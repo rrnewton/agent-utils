@@ -476,3 +476,16 @@ def test_display_path_masks_only_the_generation_component() -> None:
     ) == f"/r/archive/worker-{token_marker(token)}/.renames/{token_marker(token)}.json"
     assert display_path("/r/.revives/abc123xy/new/agent.json") == (
         f"/r/.revives/{token_marker('abc123xy')}/new/agent.json")
+
+
+def test_token_shape_table_copies_stay_byte_identical() -> None:
+    """Each crate packages its own copy of the shape table (#2743).
+
+    The queue crate owns the scan; the consuming crate's packaged
+    build cannot read across crates, so both carry the fixture and
+    this test holds the copies equal.
+    """
+    root = Path(__file__).resolve().parents[2]
+    queue_copy = (root / "rs/agent-queue/testdata/token_shape_cases.txt").read_bytes()
+    agentctl_copy = (root / "rs/agentctl/testdata/token_shape_cases.txt").read_bytes()
+    assert queue_copy == agentctl_copy
