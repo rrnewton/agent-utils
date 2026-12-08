@@ -175,6 +175,59 @@ fn interrupt_and_submit_presses_escape_then_enter_on_the_restored_queue() {
 }
 
 #[test]
+fn enter_is_withheld_when_a_question_appears_after_escape_on_a_returned_draft() {
+    // #2683 d10 SHOULD 1: Escape stops the turn and the harness puts its
+    // queued input back in the composer, but that same screen now shows
+    // a collapsed blocking question. The Enter meant for the returned
+    // draft would answer the question, so the report is pressed but
+    // not submitted and no Enter is sent.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-enter-blocked-2683");
+    let manager = start(&fixture, "codex");
+    let blocked_draft = CODEX_INTERRUPTED.replace(
+        "» coordinator: answered",
+        "shift+← to answer\n\n» coordinator: answered",
+    );
+    assert!(agent::screen_blocks_typing(Some("codex"), &blocked_draft));
+    assert!(crate::turn_state::composer_draft(&blocked_draft).is_some());
+    assert!(!crate::turn_state::read_screen(&blocked_draft).running);
+    show(&fixture, "working", CODEX_AFTER);
+    fixture.client.screens.lock().unwrap().extend([
+        CODEX_LONG.to_owned(),
+        blocked_draft,
+        CODEX_AFTER.to_owned(),
+    ]);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    let report = manager.interrupt_and_submit("worker").unwrap();
+    let keys: Vec<String> = fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, key)| key.clone())
+        .collect();
+    assert_eq!(keys, ["Escape"], "Enter was pressed at the question");
+    assert_eq!(report["interrupted"], true, "{report}");
+    assert_eq!(report["pressed"], true, "{report}");
+    assert_eq!(report["submitted"], false, "{report}");
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Enter was not pressed"),
+        "{report}"
+    );
+    assert!(
+        report["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("blocking question"),
+        "{report}"
+    );
+}
+
+#[test]
 fn an_approval_prompt_or_a_draft_refuses_the_interrupt_with_nothing_pressed() {
     let fixture = Fixture::new();
     let manager = start(&fixture, "codex");
@@ -357,6 +410,200 @@ fn an_urgent_send_delivers_after_interrupting_a_busy_pane() {
             .count(),
         1,
         "{runs:?}"
+    );
+}
+
+#[test]
+fn an_idle_only_urgent_retry_types_nothing_into_the_working_pane_the_interrupt_left() {
+    // #2683 d10 NIT: the post-interrupt retry keeps the caller's
+    // `idle_only`. Escape empties the harness queue and the harness
+    // starts its next turn at once, so the pane the retry meets is
+    // working with a ready composer: an idle-only caller waits for
+    // idle instead of typing a follow-up into that turn.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-retry-idle-only-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "working", CODEX_LONG);
+    // The captured post-interrupt screen: a new turn already running
+    // on a ready Codex composer, which a working follow-up may type
+    // into — only `idle_only` holds the retry back.
+    assert!(crate::turn_state::read_screen(CODEX_AFTER).running);
+    assert_eq!(crate::turn_state::read_screen(CODEX_AFTER).queued, 0);
+    assert!(crate::turn_state::composer_draft(CODEX_AFTER).is_none());
+    *fixture.client.screen_after_escape.lock().unwrap() = Some(CODEX_AFTER.to_owned());
+    fixture
+        .client
+        .escape_keeps_working
+        .store(true, Ordering::SeqCst);
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: idle only retry", Some("urgent-idleonly")).unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "pane did not become idle/done within 0s; last status=working".to_owned(),
+        message_id: "urgent-idleonly".to_owned(),
+        artifact: queue.join("inbox/urgent-idleonly.json"),
+    };
+    let error = manager
+        .interrupt_then_deliver(
+            "worker",
+            &pending,
+            DrainOptions {
+                idle_only: true,
+                ..DrainOptions::default()
+            },
+            Duration::ZERO,
+            Duration::from_millis(2100),
+            &FakeClock::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "the interrupt itself never pressed Escape"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("idle only retry")),
+        "the idle-only retry typed into a working pane: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert_eq!(
+        agent::message_state(&queue, "urgent-idleonly").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
+fn an_urgent_retry_keeps_the_callers_lock_timeout_on_a_held_target_lock() {
+    // #2683 d10 NIT: the post-interrupt retry keeps the caller's
+    // `lock_timeout`. Another sender takes the pane's target lock on
+    // the interrupt's post-Escape read, so the retry's lock wait is
+    // the first thing it meets: with the caller's 50 ms bound it
+    // reports the lock stayed held for the drain's bound, instead of
+    // waiting out the whole retry deadline as a cancelled wait.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-retry-lock-timeout-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("• done\n\n» Ask Codex to do anything\n".to_owned());
+    let pane_id = pane(&manager);
+    // The holder is another thread: a lock this thread already holds
+    // reads as held, never contended, to this thread's own drains.
+    let (take_tx, take_rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let held_rx = Mutex::new(held_rx);
+    let reads = Arc::new(AtomicU64::new(0));
+    let counted = Arc::clone(&reads);
+    *fixture.client.on_read.lock().unwrap() = Some(Box::new(move || {
+        // Reads: the pre-lock check, the interrupt's re-read under its
+        // lock, then the post-Escape read. The holder takes the target
+        // lock during that third read, so only the retry can meet it.
+        if counted.fetch_add(1, Ordering::SeqCst) + 1 == 3 {
+            take_tx.send(()).expect("holder waits");
+            held_rx
+                .lock()
+                .unwrap()
+                .recv()
+                .expect("holder took the lock");
+        }
+    }));
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(
+        &queue,
+        "urgent: bounded retry lock",
+        Some("urgent-retrylock"),
+    )
+    .unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "pane did not become idle/done within 0s; last status=working".to_owned(),
+        message_id: "urgent-retrylock".to_owned(),
+        artifact: queue.join("inbox/urgent-retrylock.json"),
+    };
+    let error = std::thread::scope(|scope| {
+        // Dropped when this closure ends, so the holder lets go and
+        // the scope can join it; the timeout backstop keeps a
+        // regression (a retry that types once the lock frees) red
+        // instead of hung.
+        let release = release_tx;
+        scope.spawn(move || {
+            take_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the retry is next");
+            let _holder =
+                agent::lock_target(&pane_id, "another sender").expect("the holder takes the lock");
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let error = manager
+            .interrupt_then_deliver(
+                "worker",
+                &pending,
+                DrainOptions {
+                    lock_timeout: Some(Duration::from_millis(50)),
+                    ..DrainOptions::default()
+                },
+                Duration::ZERO,
+                Duration::from_millis(2100),
+                &FakeClock::default(),
+            )
+            .unwrap_err();
+        drop(release);
+        error
+    });
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        error
+            .to_string()
+            .contains("stayed held for the drain's 0.05s lock bound"),
+        "the retry kept the caller's 50 ms lock bound, not its whole \
+         remaining deadline: {error}"
+    );
+    assert!(
+        fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "the interrupt itself never pressed Escape"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("bounded retry lock")),
+        "the prompt was typed behind the held lock: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert_eq!(
+        agent::message_state(&queue, "urgent-retrylock").unwrap(),
+        Some(agent::QueueMessageState::Pending)
     );
 }
 
@@ -1005,6 +1252,77 @@ fn an_urgent_send_refuses_to_interrupt_for_a_wrapped_held_lock() {
 }
 
 #[test]
+fn a_wrapped_cancelled_target_lock_past_the_total_presses_no_escape() {
+    // #2683 d10 SHOULD 2: the deadline wrapper around a cancelled
+    // target-lock wait classifies `NotReady`, so classification alone
+    // would let the interrupt proceed. At fake time past the caller's
+    // total the deadline check after classification is what saves the
+    // pane: Pending 75, no Escape, nothing typed. Deadline expiry,
+    // not a readiness verdict, is the safety argument.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-wrapped-target-lock-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: wrapped lock wait", Some("urgent-wrapped")).unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "the send deadline passed while waiting for the pane to become ready; \
+                  the prompt stays pending: cancelled while waiting for the pane's \
+                  host-wide target lock; nothing was typed"
+            .to_owned(),
+        message_id: "urgent-wrapped".to_owned(),
+        artifact: queue.join("inbox/urgent-wrapped.json"),
+    };
+    assert_eq!(
+        agent::classify_pending(&pending.message),
+        agent::PendingReason::NotReady,
+        "the wrapper outranks the cancelled lock wait"
+    );
+    let error = manager
+        .interrupt_then_deliver(
+            "worker",
+            &pending,
+            DrainOptions::default(),
+            Duration::ZERO,
+            Duration::from_secs(10),
+            &FakeClock::at(Duration::from_secs(11)),
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        error.to_string().contains("no time left"),
+        "deadline expiry, not classification, refused: {error}"
+    );
+    assert!(
+        fixture.client.keys_sent.lock().unwrap().is_empty(),
+        "Escape was pressed past the total: {:?}",
+        fixture.client.keys_sent.lock().unwrap()
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("wrapped lock wait")),
+        "the prompt was typed past the total: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert_eq!(
+        agent::message_state(&queue, "urgent-wrapped").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
 fn an_urgent_send_on_a_held_target_lock_past_the_registry_deadline_refuses_as_a_lock_wait() {
     // #2683 d8 MUST 1: another sender holds the pane's target lock while
     // the registry's 1 s send deadline bounds the urgent probe loop; each
@@ -1285,6 +1603,93 @@ fn an_urgent_send_types_nothing_when_the_pane_flips_to_an_approval_after_the_pre
     let queue = manager.queue("worker").unwrap();
     assert_eq!(
         agent::message_state(&queue, "urgent-flip").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
+fn an_urgent_send_presses_no_escape_when_the_pane_flips_to_a_question_under_the_lock() {
+    // #2683 d10 MUST: the pre-lock check sees a working turn with an
+    // empty placeholder composer, then the pane flips to a Codex
+    // collapsed async question before the interrupt re-reads the
+    // screen under the lifecycle lock. That screen is neither an
+    // approval prompt nor a composer draft, so only the full
+    // blocked-pane refusal under the lock keeps Escape off it.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-flip-question-2683");
+    let manager = start(&fixture, "codex");
+    let flipped = CODEX_LONG.replace(
+        "» Ask Codex to do anything\n",
+        "» Ask Codex to do anything\n\nshift+← to answer\n",
+    );
+    assert!(!agent::screen_blocks_typing(Some("codex"), CODEX_LONG));
+    assert!(crate::turn_state::read_screen(CODEX_LONG).running);
+    assert!(agent::screen_blocks_typing(Some("codex"), &flipped));
+    assert!(crate::agent_watch::approval_prompt_line(&flipped).is_none());
+    assert!(crate::turn_state::composer_draft(&flipped).is_none());
+    assert!(crate::turn_state::read_screen(&flipped).running);
+    show(&fixture, "working", &flipped);
+    fixture
+        .client
+        .screens
+        .lock()
+        .unwrap()
+        .extend([CODEX_LONG.to_owned(), flipped]);
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(
+        &queue,
+        "urgent: flipped to a question",
+        Some("urgent-flipq"),
+    )
+    .unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "pane did not become idle/done within 0s; last status=working".to_owned(),
+        message_id: "urgent-flipq".to_owned(),
+        artifact: queue.join("inbox/urgent-flipq.json"),
+    };
+    let error = manager
+        .interrupt_then_deliver(
+            "worker",
+            &pending,
+            DrainOptions::default(),
+            Duration::ZERO,
+            Duration::from_secs(10),
+            &FakeClock::default(),
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        error
+            .to_string()
+            .contains("urgent interrupted=false pressed=false"),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("blocking question"),
+        "the under-lock refusal names the question: {error}"
+    );
+    assert!(error.to_string().contains("nothing was pressed"), "{error}");
+    assert!(
+        fixture.client.keys_sent.lock().unwrap().is_empty(),
+        "a key was pressed at the flipped question: {:?}",
+        fixture.client.keys_sent.lock().unwrap()
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("flipped to a question")),
+        "the prompt was typed into the flipped pane: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert_eq!(
+        agent::message_state(&queue, "urgent-flipq").unwrap(),
         Some(agent::QueueMessageState::Pending)
     );
 }

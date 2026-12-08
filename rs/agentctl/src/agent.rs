@@ -5054,9 +5054,15 @@ pub(crate) fn classify_pending(detail: &str) -> PendingReason {
     {
         return PendingReason::LockWait;
     }
-    // The deadline wrapper is the drain's own verdict on the wait it cut
-    // short — a readiness wait — so it outranks the cancelled-lock
-    // wordings its inner error may name: the pane was not ready.
+    // The deadline wrapper outranks the cancelled-lock wordings its
+    // inner error may name, but not because it is a readiness verdict:
+    // the wrapper is written only when the drain's deadline has passed,
+    // and its inner error may be exactly the cancelled target- or
+    // queue-lock wait that deadline produced, which proves nothing
+    // about the pane. Classifying it `NotReady` is safe only because
+    // the urgent caller checks its remaining deadline after classifying
+    // and presses nothing once that total is spent — deadline expiry,
+    // not a proven busy pane, is the safety argument (#2683 d10).
     if detail.contains(DEADLINE_PASSED_WAITING_READY)
         || detail.contains(DRAIN_DEADLINE_PASSED)
         || detail.contains(NOT_READY)
@@ -12438,12 +12444,22 @@ mod tests {
             classify_pending(YIELDING_TO_A_PRIORITY_WAITER),
             PendingReason::LockWait
         );
-        // A readiness wait the hard deadline cut short is a busy pane, even
-        // when the inner error it wraps names a cancelled lock wait.
+        // The wrapper outranks a cancelled-lock inner error, but it is
+        // no readiness verdict: it is written only once the deadline
+        // passed, and the cancelled lock wait may be that deadline's
+        // own doing. The urgent-level test past its total pins the
+        // safety argument — deadline expiry, not this classification.
         assert_eq!(
             classify_pending(&format!(
                 "{DEADLINE_PASSED_WAITING_READY}; the prompt stays pending: \
                  cancelled while waiting for a lock of queue; nothing was typed"
+            )),
+            PendingReason::NotReady
+        );
+        assert_eq!(
+            classify_pending(&format!(
+                "{DEADLINE_PASSED_WAITING_READY}; the prompt stays pending: \
+                 {CANCELLED_WAITING_TARGET_LOCK}"
             )),
             PendingReason::NotReady
         );

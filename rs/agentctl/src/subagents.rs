@@ -16391,6 +16391,18 @@ its drain would also type, so it was not queued",
                 "{agent_name:?} shows an approval prompt ({line}); Escape would answer it, so nothing was pressed"
             )));
         }
+        // The full blocked-pane detectors, re-read under this lock (#2683
+        // d10 MUST): a blocking question or picker that is neither an
+        // approval prompt nor a composer draft — a Codex collapsed async
+        // question on a working turn with an empty placeholder composer —
+        // may have flipped in after the caller's pre-lock check, and
+        // Escape would answer it just the same.
+        if agent::screen_blocks_typing(Some(&record.harness), &first) {
+            return Err(fail(format!(
+                "{agent_name:?} shows a blocking question or picker ({}); Escape would answer it, so nothing was pressed",
+                agent::blocked_screen_detail(Some(&record.harness), &first)
+            )));
+        }
         if let Some(draft) = crate::turn_state::composer_draft(&first) {
             return Err(fail(format!(
                 "{agent_name:?}'s input box holds a draft ({} characters) that Enter would submit with the queue; nothing was pressed",
@@ -16508,28 +16520,37 @@ its drain would also type, so it was not queued",
         }
         let draft = crate::turn_state::composer_draft(&screen);
         let mut submitted = false;
+        let mut enter_withheld_blocked = false;
         if draft.is_some() {
-            if let Err(error) = guarded.send_keys(&pane, "Enter") {
+            // The screen is re-checked before Enter (#2683 d10 SHOULD 1):
+            // a blocking question or picker that appeared after Escape
+            // would be answered by the Enter meant for the returned
+            // draft, so the press is reported instead of submitted.
+            if agent::screen_blocks_typing(Some(&record.harness), &screen) {
+                enter_withheld_blocked = true;
+            } else if let Err(error) = guarded.send_keys(&pane, "Enter") {
                 return pressed_report(error.to_string());
             }
-            // The same absolute deadline as the settle wait: the Enter wait
-            // never starts a fresh settle past the caller's deadline.
-            let deadline = settle_deadline;
-            loop {
-                screen = match self.turn_screen(&record) {
-                    Ok(screen) => screen,
-                    Err(error) => return pressed_report(error.to_string()),
-                };
-                if crate::turn_state::composer_draft(&screen).is_none()
-                    || crate::turn_state::read_screen(&screen).running
-                {
-                    submitted = true;
-                    break;
+            if !enter_withheld_blocked {
+                // The same absolute deadline as the settle wait: the Enter wait
+                // never starts a fresh settle past the caller's deadline.
+                let deadline = settle_deadline;
+                loop {
+                    screen = match self.turn_screen(&record) {
+                        Ok(screen) => screen,
+                        Err(error) => return pressed_report(error.to_string()),
+                    };
+                    if crate::turn_state::composer_draft(&screen).is_none()
+                        || crate::turn_state::read_screen(&screen).running
+                    {
+                        submitted = true;
+                        break;
+                    }
+                    if runtime.monotonic() >= deadline {
+                        break;
+                    }
+                    runtime.sleep(Duration::from_millis(250));
                 }
-                if runtime.monotonic() >= deadline {
-                    break;
-                }
-                runtime.sleep(Duration::from_millis(250));
             }
         } else if crate::turn_state::read_screen(&screen).running {
             // The harness submitted its queued input itself and is already working on it.
@@ -16540,6 +16561,10 @@ its drain would also type, so it was not queued",
             format!(" after {}", crate::turn_state::format_age(seconds as f64))
         });
         let detail = match (&draft, submitted) {
+            (Some(_), _) if enter_withheld_blocked => format!(
+                "interrupted the turn{turn}; pressed Escape, but the pane now shows a blocking question or picker ({}), so Enter was not pressed and the returned draft was not submitted",
+                agent::blocked_screen_detail(Some(&record.harness), &screen)
+            ),
             (Some(_), true) => format!(
                 "interrupted the turn{turn} and submitted the {} queued input(s) it put back in the input box",
                 before.queued
@@ -17166,6 +17191,12 @@ its drain would also type, so it was not queued",
             deadline: Some(remaining),
             deliver_while_working: true,
             max_attempts: options.max_attempts,
+            // The caller's own bounds survive the retry (#2683 d10 NIT):
+            // its lock waits keep the caller's `lock_timeout`, and an
+            // `idle_only` caller still never types into a working pane
+            // the interrupt left behind.
+            lock_timeout: options.lock_timeout,
+            idle_only: options.idle_only,
             ..DrainOptions::default()
         };
         // Between the interrupt releasing the lock and this retry taking it,
