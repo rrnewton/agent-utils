@@ -64,6 +64,7 @@ pub mod status_requests;
 pub mod stuck;
 pub mod subagents;
 pub mod submission;
+pub mod tab_gardening;
 pub(crate) mod tab_order;
 pub mod tabs;
 pub mod team_driver;

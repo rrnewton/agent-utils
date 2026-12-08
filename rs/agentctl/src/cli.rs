@@ -197,7 +197,10 @@ enum Commands {
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused. restore.json gives\nwatch its coordinator and units, and is read once per boot by restore, which ignores watch.json.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties. With --once, exit 0 when every check passed and 1 otherwise.\nWithout it the watch runs until stopped."
     )]
     Watch(Watch),
-    /// List managed Herdr tabs in canonical order, or run one tab-hygiene pass (`--apply`): canonical tab order, label sync, and bare-shell closes past their grace clocks
+    /// List this registry's Herdr tabs, run one tab-hygiene pass, or turn tab gardening on, off, and check it: `tabs enable` installs and starts the keeper (the watch daemon, or the timer pair with --timer) after a dry run, `tabs disable --reason TEXT` records the opt-out pin, and `tabs check` proves the tab invariants read-only
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs --dry-run\n  agentctl --registry ~/project/.agentctl tabs enable\n  agentctl --registry ~/project/.agentctl tabs enable --timer\n  agentctl --registry ~/project/.agentctl tabs check --json\n  agentctl --registry ~/project/.agentctl tabs disable --reason \"manual tab layout\"\n\nTab gardening keeps canonical tab order (the lead, coordinators by transitive report count, thread-pinned workers, other workers, unmanaged last; #2950 agentctl-tab-ordering-policy), closes proven bare shells and orphan tabs, and syncs labels, inside the registry's own workspace only, and only on positive evidence. `tabs` alone lists every tab with its verdict and changes nothing; --dry-run also names what a pass would do (grace-driven closes as previews); --apply runs one pass now under the grace clocks in REGISTRY/tab-hygiene.json. Exit 0 for the listing and --apply. See `tabs enable --help`, `tabs disable --help`, and `tabs check --help` for the gardening commands."
+    )]
     Tabs(TabsArgs),
     /// Watch every registered agent and tell its manager, else the coordinator, when one finished its turn with a verdict or needs a human: at a harness approval or permission prompt, idle without a verdict, stalled, blocked or silent while working, inside a long turn with input queued behind it, without progress on a declared metric, looping, or dead. One notice per episode, queued durably for its recipient; never answers a prompt and types into another agent only to interrupt a stuck turn with input queued behind it (the auto-interrupt policy, --auto-deliver-after); opt-in --auto-recover retries verified transient capacity/rate-limit stops
     #[command(
@@ -271,12 +274,12 @@ enum Commands {
     Shutdown(Shutdown),
     /// List registered agents with live status or an explicit probe error
     #[command(
-        after_help = "Example: agentctl list --registry .agentctl\n\nRows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending."
+        after_help = "Example: agentctl list --registry .agentctl\n\nRows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending.\n\nEvery row also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
     )]
     List(ListArgs),
     /// Show durable metadata, queue state, and the live runtime probe
     #[command(
-        after_help = "Examples:\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nWith --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own."
+        after_help = "Examples:\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nWith --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own.\n\nThe report also carries the registry's tab_hygiene object {state: on|off|pinned-off|unknown, via: watch|timer|none, unit, duty_tab_hygiene, pin_reason, last_pass, fix, detail}: whether tab gardening runs for this registry, detected read-only by the exact keeper and timer unit names plus the watch health file (no other unit is listed). When the state is off, one stderr warning line names `agentctl tabs enable`, the command that turns gardening on."
     )]
     Status(StatusArgs),
     /// Persist and deliver a prompt when the agent is ready
@@ -663,7 +666,7 @@ struct Team {
 enum TeamCommand {
     /// Check whether this registry's team really came back: every desired agent live with its declared profile and no drift, every unit active and every bridge healthy with its target present, no queued prompt archived undelivered, the watcher fresh this boot, every pane at an input prompt, and the coordinator's outage notice delivered. Read-only apart from dismissing an allowlisted dialog. Prints schema agentctl-team-verify/v1; exit 0 only when no check failed
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team verify\n  agentctl --registry ~/project/.agentctl team verify --check-only\n\nChecks, each reported by name with subject, evidence, and fix: desired-live (the restore desired set: coordinator plus the pinned agents list when restore.json has one, else every record running at shutdown; exclude always wins), units-bridges (systemctl --user is-active per restore.json unit, plus chat health per REGISTRY/bridges state directory, target agent included; a unit held by a turnover pin — REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or the services global.pin — reports held with its reason, never unhealthy), queued-not-archived (status queued_archived_undelivered plus this boot's restore-report queued counts; anything archived undelivered fails), watcher-dead-agents (watch health.json fresh, this boot, and ok), pane-at-prompt (an allowlisted dialog is dismissed and re-read, anything else blocking fails; --check-only reports instead; agentcloud and headless agents are skipped by record backend, viewer pane or not), coordinator-ack (this boot's restore notice processed in the coordinator's queue). A check that cannot apply is skipped and says why; missing evidence fails. An active driver alarm is reported under alarm."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl team verify\n  agentctl --registry ~/project/.agentctl team verify --check-only\n\nChecks, each reported by name with subject, evidence, and fix: desired-live (the restore desired set: coordinator plus the pinned agents list when restore.json has one, else every record running at shutdown; exclude always wins), units-bridges (systemctl --user is-active per restore.json unit, plus chat health per REGISTRY/bridges state directory, target agent included; a unit held by a turnover pin — REGISTRY/turnover.pin, REGISTRY/turnover-pins/<unit>.pin, or the services global.pin — reports held with its reason, never unhealthy), queued-not-archived (status queued_archived_undelivered plus this boot's restore-report queued counts; anything archived undelivered fails), watcher-dead-agents (watch health.json fresh, this boot, and ok), tab-hygiene (the agentctl tabs check verdict delegated whole: pass when tab gardening is on and every tab invariant holds, held with the pin reason under an opt-out pin, fail when a runner is dead, a tab invariant is broken, or cleanliness cannot be proven; run agentctl tabs enable to turn gardening on), pane-at-prompt (an allowlisted dialog is dismissed and re-read, anything else blocking fails; --check-only reports instead; agentcloud and headless agents are skipped by record backend, viewer pane or not), coordinator-ack (this boot's restore notice processed in the coordinator's queue). A check that cannot apply is skipped and says why; missing evidence fails. An active driver alarm is reported under alarm."
     )]
     Verify(TeamVerify),
     /// Print this registry's recovery facts as schema agentctl-team-manifest/v1: the desired set with an allowlist projection per agent (never record tokens or launch arguments), record_gaps naming every record missing profile, bypass flag, declared effort or recorded session (report-only — recovery never rewrites records), a queued census, unit booleans, lost work, fact-gathering errors, and a bounded projection of the team verify report. Never dismisses dialogs or rewrites records/driver state; status probing may tighten queue subdirectory permissions and profile reading may run git. Exit 0 when the manifest was built (its ok field mirrors team verify), 1 when it could not be built
@@ -1004,7 +1007,7 @@ enum ServicesCommand {
     Prune(ServicesPrune),
     /// Turn every daemon on this host over to main, only where its code changed: build one snapshot, refresh each changed unpinned unit of every registry (bridges last, the global binary last of all), or only report who is behind
     #[command(
-        after_help = "Examples:\n  agentctl services turnover --report\n  agentctl services turnover --from ~/project/agent-utils --dry-run\n  agentctl services turnover --from ~/project/agent-utils --notify 'agentctl send coordinator'\n\nDiscovery is host-wide: every user unit running an agentctl binary, whatever registry it names (chat run, watch-agents, watch, restore, restore-teams, run-headless), plus other agent-utils daemons by binary name (reported; no snapshot carries them). Scope is opt-out: a pin at REGISTRY/turnover.pin or REGISTRY/turnover-pins/<unit>.pin (contents are the reason; an empty pin is refused) skips that registry or unit, and ROOT/global.pin pins the global binary. A service refreshes only when paths affecting it changed between its running commit (its binary's --version) and the candidate (--from at --revision); unchanged services are not restarted. Per registry, restore, watchers and headless wrappers go first and bridges last; the global binary (--global-binary, default ~/.local/bin/agentctl) moves last of all, with a backup under ROOT/global-backups/. --notify COMMAND (or a registry's turnover-notify file, which wins) runs before a registry's first refresh and after each of its units with TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT in its environment; its failure is reported, never fatal.\n\n--report changes nothing: one line per unit (kind, registry, unit, running and candidate commits, changed-path count, decision), exit 0 all current, 74 some behind, 75 errors or unknown commits. --dry-run prints the ordered plan including pins and notify calls. A watch or watch-agents unit's health window scales from its configured pass budget or interval (plus 90 s) unless --health-timeout-for names it exactly. A turnover run exits 0 when everything current or refreshed is healthy, 1 when a refresh failed and rolled back, 4 when a rollback failed; a completed rollback leaves that unit on its old binary and the run continues with the remaining units, naming the rolled-back ones at the end. For a scheduled (timer) run, exits 0 and 74 are successes and 1, 4 and 75 are failures that alert the coordinator through the notify command (use 'agentctl services turnover-notify', which sends under the turnover-timer identity). Like services refresh, turnover never runs a user-manager daemon-reload unless --allow-reload: a unit-file service whose move needs one (its first move to link form, a changed command, or NeedDaemonReload=yes) is skipped unchanged and named in the notes, and the rest move; use --allow-reload only in a window where a reload is safe. --json prints schema agentctl-services-turnover/v1."
+        after_help = "Examples:\n  agentctl services turnover --report\n  agentctl services turnover --from ~/project/agent-utils --dry-run\n  agentctl services turnover --from ~/project/agent-utils --notify 'agentctl send coordinator'\n\nDiscovery is host-wide: every user unit running an agentctl binary, whatever registry it names (chat run, watch-agents, watch, restore, restore-teams, run-headless), plus other agent-utils daemons by binary name (reported; no snapshot carries them). Scope is opt-out: a pin at REGISTRY/turnover.pin or REGISTRY/turnover-pins/<unit>.pin (contents are the reason; an empty pin is refused) skips that registry or unit, and ROOT/global.pin pins the global binary. A service refreshes only when paths affecting it changed between its running commit (its binary's --version) and the candidate (--from at --revision); unchanged services are not restarted. Per registry, restore, watchers and headless wrappers go first and bridges last; the global binary (--global-binary, default ~/.local/bin/agentctl) moves last of all, with a backup under ROOT/global-backups/. --notify COMMAND (or a registry's turnover-notify file, which wins) runs before a registry's first refresh and after each of its units with TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT in its environment; its failure is reported, never fatal.\n\n--report changes nothing: one line per unit (kind, registry, unit, running and candidate commits, changed-path count, decision) plus one tab-gardening row per registry (behind naming agentctl tabs enable when neither the keeper nor the timer is active and no opt-out pin exists, held under a pin, current with a runner active; turnover refreshes a running keeper and never installs one silently), exit 0 all current, 74 some behind (a behind gardening row counts), 75 errors or unknown commits. --dry-run prints the ordered plan including pins and notify calls. A watch or watch-agents unit's health window scales from its configured pass budget or interval (plus 90 s) unless --health-timeout-for names it exactly. A turnover run exits 0 when everything current or refreshed is healthy, 1 when a refresh failed and rolled back, 4 when a rollback failed; a completed rollback leaves that unit on its old binary and the run continues with the remaining units, naming the rolled-back ones at the end. For a scheduled (timer) run, exits 0 and 74 are successes and 1, 4 and 75 are failures that alert the coordinator through the notify command (use 'agentctl services turnover-notify', which sends under the turnover-timer identity). Like services refresh, turnover never runs a user-manager daemon-reload unless --allow-reload: a unit-file service whose move needs one (its first move to link form, a changed command, or NeedDaemonReload=yes) is skipped unchanged and named in the notes, and the rest move; use --allow-reload only in a window where a reload is safe. --json prints schema agentctl-services-turnover/v1."
     )]
     Turnover(ServicesTurnover),
     /// Notify wrapper for a timer-driven turnover: read TURNOVER_PHASE, TURNOVER_REGISTRY, TURNOVER_UNIT, TURNOVER_OLD_SHA, TURNOVER_NEW_SHA and TURNOVER_VERDICT, format them into a file, and send it to the coordinator under the timer identity (default: turnover-timer). Used as turnover's --notify command
@@ -1581,18 +1584,80 @@ fn approval_timeout_seconds(text: &str) -> std::result::Result<u64, String> {
     }
 }
 
-/// `agentctl tabs` (#1793 agentctl-workspace-cultivation): list every managed tab with its
+/// `agentctl tabs` (#1793 agentctl-workspace-cultivation, #2878
+/// agentctl-tab-gardening-default-on): list every managed tab with its
 /// owner, foreground process, idle time and verdict, rows in canonical order within each
 /// workspace (the owner ordering, #2950 agentctl-tab-ordering-policy: lead, coordinators by
 /// transitive report count, thread-pinned workers, other workers, unmanaged last).
 #[derive(Args)]
+#[command(args_conflicts_with_subcommands = true)]
 struct TabsArgs {
+    #[command(subcommand)]
+    command: Option<TabsCommand>,
     /// Name the actions a hygiene pass would take, and take none (the listing itself never changes anything)
     #[arg(long, conflicts_with = "apply")]
     dry_run: bool,
     /// Run one hygiene pass now — canonical tab order (lead, coordinators by transitive report count, thread-pinned workers, other workers, unmanaged last), bare-shell closes under the recorded grace clocks in REGISTRY/tab-hygiene.json — and print what it did, instead of only listing (the scheduled form: install-units --tab-hygiene runs this from a user timer)
     #[arg(long)]
     apply: bool,
+}
+
+#[derive(Subcommand)]
+enum TabsCommand {
+    /// Turn tab gardening on for this registry: print the listing dry run first, refuse changing nothing when it is not safe to act on, then install and start the keeper and verify it gardens
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs enable\n  agentctl --registry ~/project/.agentctl tabs enable --timer\n  agentctl --registry ~/project/.agentctl tabs enable --verify-timeout-seconds 300\n\nThe report (schema agentctl-tabs-enable/v1) carries the dry run under dry_run: the resolved own workspace, census completeness, and every proposed move, rename, close, and viewer creation. Enable refuses, changing nothing, when the own workspace does not resolve, the records census is incomplete, a proposed close fails the close-time re-check rules against the dry-run facts, an opt-out pin (REGISTRY/tab-hygiene.pin) exists, or the other runner (keeper versus timer) is already active; the refusal names the reason and the next command. Otherwise it writes the units (as install-units does), sets the tab_hygiene duty on, records the runner in restore.json units, runs daemon-reload, enables and starts the keeper agent-watch.service (or, with --timer, the per-registry timer pair and one first pass), and waits bounded for a fresh watch health file naming tab_hygiene true (or an active timer and its first completed pass), then prints the unit name and the command showing gardening state (agentctl tabs check). A verification failure leaves the units installed, reports verification_failed, and exits 1; it never claims success. Re-running on an enabled registry prints the dry run and the current state and changes nothing. Exit 0 when gardening is on and verified, 1 on a refusal or a verification failure."
+    )]
+    Enable(TabsEnable),
+    /// Record the opt-out: write REGISTRY/tab-hygiene.pin with --reason, set the tab_hygiene duty off, and disable the timer when it is the runner. The keeper keeps its other duties and honours the pin
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs disable --reason \"manual tab layout for the demo\"\n\nThe pin file's trimmed contents are the reason, as with turnover pins; an empty reason is refused. While the pin exists, hygiene passes are report-only, status reports pinned-off with the reason, team verify reports the tab-hygiene check held, and tabs enable refuses and names the pin. Removing the pin is a deliberate file deletion by the operator; then tabs enable turns gardening back on. Prints schema agentctl-tabs-disable/v1. Exit 0 when the opt-out is recorded, 1 when refused or a step failed (the report names what was written)."
+    )]
+    Disable(TabsDisable),
+    /// Prove read-only whether every tab invariant holds: runner alive, coordinator first, canonical order, no stray bare shells or orphan tabs past proof, no dead viewer. Safe for CI, a tick, or a script on a live team
+    #[command(
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl tabs check\n  agentctl --registry ~/project/.agentctl tabs check --json\n\nThe check writes nothing: no Herdr move, close, rename, or typing; no registry, health, or grace-clock write; no send; no unit change. Each broken invariant prints one violation row with evidence and fix: hygiene-daemon-dead, coordinator-tab-not-first, tab-order-drift, stray-bare-shells, orphan-tabs, dead-viewer. A pinned-off registry reports held rows for runner and duty state and still evaluates the live-tab rows. A state that cannot be proven (records incomplete, own workspace unresolved, Herdr unreachable, a viewer pane unprobed, no socket order) prints an unproven row; unproven is not clean. --json prints schema agentctl-tabs-check/v1 (ok, violations, held, unproven, own_workspace, runner, checked_at, version) with the same rows as the text form. Exit 0 when no violation and no unproven row exists, 1 when a violation is proven (a proven violation wins over unproven rows), 2 when the check cannot prove the workspace clean."
+    )]
+    Check(TabsCheck),
+}
+
+#[derive(Args)]
+struct TabsEnable {
+    /// Install the per-registry tab-hygiene timer pair instead of the watch keeper, for a registry that runs no watch daemon (default: the keeper agent-watch.service)
+    #[arg(long)]
+    timer: bool,
+    /// Directory to write the units into (default: $XDG_CONFIG_HOME/systemd/user, else ~/.config/systemd/user)
+    #[arg(long, value_name = "DIR")]
+    dest: Option<PathBuf>,
+    /// Replace unit files whose contents differ (default: refuse and name them, as install-units does)
+    #[arg(long)]
+    force: bool,
+    /// Seconds to wait for verification evidence — a fresh watch health file naming tab_hygiene true, or the timer's first completed pass — from 0 (check once) to 3600 (default: 120)
+    #[arg(long, default_value_t = 120, value_parser = clap::value_parser!(u64).range(0..=3600), value_name = "SECONDS")]
+    verify_timeout_seconds: u64,
+    /// Directory holding the watch health.json to verify against (default: $XDG_STATE_HOME/agentctl/watch, else ~/.local/state/agentctl/watch)
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TabsDisable {
+    /// Why tab gardening is off, recorded in REGISTRY/tab-hygiene.pin and repeated by status and team verify; an empty reason is refused
+    #[arg(long, value_name = "TEXT")]
+    reason: String,
+    /// Directory holding the watch health.json the reported state reads (default: $XDG_STATE_HOME/agentctl/watch, else ~/.local/state/agentctl/watch)
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct TabsCheck {
+    /// Print schema agentctl-tabs-check/v1 as JSON instead of text rows (the rows are the same)
+    #[arg(long)]
+    json: bool,
+    /// Directory holding the watch health.json runner detection reads (default: $XDG_STATE_HOME/agentctl/watch, else ~/.local/state/agentctl/watch)
+    #[arg(long, value_name = "DIR")]
+    state_dir: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -4397,6 +4462,48 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
     walk(value, "", None, &tokens, &ids);
 }
 
+/// The Herdr executable a unit runs: a bare name looked up on PATH,
+/// else the path made absolute (the `install-units` rule, shared with
+/// `tabs enable`).
+fn unit_herdr_path(given: &Path) -> Result<PathBuf, Failure> {
+    if given.components().count() == 1 {
+        std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|directory| directory.join(given))
+                    .find(|candidate| candidate.is_file())
+            })
+            .ok_or_else(|| {
+                Failure::Usage(format!(
+                    "{} is not on PATH; pass --herdr-bin with an absolute path",
+                    given.display()
+                ))
+            })
+    } else {
+        std::path::absolute(given).map_err(|error| Failure::Usage(error.to_string()))
+    }
+}
+
+/// Where `tabs enable` writes units without `--dest`.
+fn default_unit_dest() -> Result<PathBuf, Failure> {
+    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(config).join("systemd/user"));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Failure::Usage("HOME is not set; pass --dest DIR".to_owned()))?;
+    Ok(PathBuf::from(home).join(".config/systemd/user"))
+}
+
+/// The watch health file a tabs command reads: `--state-dir` names the
+/// watch state directory itself, as `watch --state-dir` does.
+fn tabs_health_path(state_dir: Option<&Path>) -> Option<PathBuf> {
+    match state_dir {
+        Some(dir) => Some(dir.join("health.json")),
+        None => crate::restore::default_watch_health_path(),
+    }
+}
+
 fn write_json(value: &impl Serialize) -> io::Result<()> {
     let mut output = io::stdout().lock();
     if tokens_shown() {
@@ -5471,6 +5578,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         state_dir: check.state_dir.clone(),
                         ack_timeout_seconds: check.ack_timeout_seconds,
                         dismiss_allowlisted: !check.check_only,
+                        tab_socket: crate::tab_order::socket_for(&herdr_bin),
                     },
                 )?;
                 if let Some(problem) = designation_problem {
@@ -5495,6 +5603,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         state_dir: check.state_dir.clone(),
                         ack_timeout_seconds: check.ack_timeout_seconds,
                         dismiss_allowlisted: false,
+                        tab_socket: crate::tab_order::socket_for(&herdr_bin),
                     },
                 )?;
                 if designation_problem.is_some() {
@@ -5917,11 +6026,70 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Tabs(value) => {
             let client = HerdrClient::with_executable("direct", &args.herdr_bin)
                 .map_err(AgentError::from)?;
-            let config = crate::restore::RestoreConfig::load(&args.registry)?;
+            // The effective watch configuration (#2878): the duty and
+            // grace a pass would run with, from watch.json with the
+            // restore.json fallback, so disable's duty write is honoured
+            // by the timer's `tabs --apply` too.
+            let config = crate::restore::RestoreConfig::load_for_watch(&args.registry)?;
             // Guarded socket (#1971 nit): only the Herdr serving the
             // --herdr-bin binary may have its tabs listed or moved; a
             // stand-in binary gets no socket at all.
             let socket = crate::tab_order::socket_for(&args.herdr_bin);
+            match value.command {
+                Some(TabsCommand::Enable(enable)) => {
+                    let dest = match enable.dest {
+                        Some(dest) => std::path::absolute(&dest)
+                            .map_err(|error| Failure::Usage(error.to_string()))?,
+                        None => default_unit_dest()?,
+                    };
+                    let report = crate::tab_gardening::tabs_enable(
+                        &client,
+                        &args.registry,
+                        &config,
+                        &crate::restore::SystemHost,
+                        socket.as_deref(),
+                        &crate::tab_gardening::EnableOptions {
+                            timer: enable.timer,
+                            dest,
+                            agentctl: std::env::current_exe()
+                                .map_err(|error| Failure::Usage(error.to_string()))?,
+                            herdr: unit_herdr_path(&args.herdr_bin)?,
+                            force: enable.force,
+                            verify_timeout: Duration::from_secs(enable.verify_timeout_seconds),
+                            health_path: tabs_health_path(enable.state_dir.as_deref()),
+                        },
+                    );
+                    write_json(&report.document).map_err(Failure::Output)?;
+                    return Ok(report.exit_code);
+                }
+                Some(TabsCommand::Disable(disable)) => {
+                    let report = crate::tab_gardening::tabs_disable(
+                        &args.registry,
+                        &crate::restore::SystemHost,
+                        &disable.reason,
+                        tabs_health_path(disable.state_dir.as_deref()).as_deref(),
+                    );
+                    write_json(&report.document).map_err(Failure::Output)?;
+                    return Ok(report.exit_code);
+                }
+                Some(TabsCommand::Check(check)) => {
+                    let report = crate::tab_gardening::tabs_check(
+                        &client,
+                        &args.registry,
+                        &config,
+                        &crate::restore::SystemHost,
+                        socket.as_deref(),
+                        tabs_health_path(check.state_dir.as_deref()).as_deref(),
+                    );
+                    if check.json {
+                        write_json(&report.document).map_err(Failure::Output)?;
+                    } else {
+                        println!("{}", report.text);
+                    }
+                    return Ok(report.exit_code);
+                }
+                None => {}
+            }
             if value.apply {
                 if !config.duties.tab_hygiene {
                     write_json(&json!({
@@ -6387,22 +6555,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             let absolute = |path: &Path| {
                 std::path::absolute(path).map_err(|error| Failure::Usage(error.to_string()))
             };
-            let herdr = if args.herdr_bin.components().count() == 1 {
-                std::env::var_os("PATH")
-                    .and_then(|path| {
-                        std::env::split_paths(&path)
-                            .map(|directory| directory.join(&args.herdr_bin))
-                            .find(|candidate| candidate.is_file())
-                    })
-                    .ok_or_else(|| {
-                        Failure::Usage(format!(
-                            "{} is not on PATH; pass --herdr-bin with an absolute path",
-                            args.herdr_bin.display()
-                        ))
-                    })?
-            } else {
-                absolute(&args.herdr_bin)?
-            };
+            let herdr = unit_herdr_path(&args.herdr_bin)?;
             let agentctl = match value.agentctl {
                 Some(path) => absolute(&path)?,
                 None => {
@@ -7427,18 +7580,50 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             let caller = std::env::var("AGENTCTL_AGENT").unwrap_or_default();
             manager.shutdown_team(&caller, Duration::from_secs_f64(value.wait))?
         }
-        Commands::List(value) => json!(if value.no_probe {
-            manager.list_showing_no_probe(value.show_argv)?
-        } else {
-            manager.list_showing(value.show_argv)?
-        }),
+        Commands::List(value) => {
+            let mut rows = if value.no_probe {
+                manager.list_showing_no_probe(value.show_argv)?
+            } else {
+                manager.list_showing(value.show_argv)?
+            };
+            // Per-registry gardening state (#2878), read-only: exact
+            // unit names plus the health file, never a unit listing.
+            let registry = manager.registry().to_owned();
+            let health = crate::restore::default_watch_health_path();
+            let (_, verdict, object) = crate::tab_gardening::status_for(
+                &registry,
+                &crate::restore::SystemHost,
+                health.as_deref(),
+            );
+            if let Some(warning) = crate::tab_gardening::off_warning(&verdict) {
+                eprintln!("{warning}");
+            }
+            for row in &mut rows {
+                if let Some(object_row) = row.as_object_mut() {
+                    object_row.insert("tab_hygiene".to_owned(), object.clone());
+                }
+            }
+            json!(rows)
+        }
         Commands::Status(value) => {
             if let Some(message_id) = &value.message {
                 let (document, code) = manager.receipt(&value.name, message_id)?;
                 write_json(&document).map_err(Failure::Output)?;
                 return Ok(code);
             }
-            manager.status_showing(&value.name, value.show_argv)?
+            let mut status = manager.status_showing(&value.name, value.show_argv)?;
+            let registry = manager.registry().to_owned();
+            let health = crate::restore::default_watch_health_path();
+            let (_, verdict, object) = crate::tab_gardening::status_for(
+                &registry,
+                &crate::restore::SystemHost,
+                health.as_deref(),
+            );
+            if let Some(warning) = crate::tab_gardening::off_warning(&verdict) {
+                eprintln!("{warning}");
+            }
+            status["tab_hygiene"] = object;
+            status
         }
         Commands::Prompts(value) => manager.prompts(&value.name, None, false)?,
         Commands::Answer(value) => manager.prompts(
@@ -9475,6 +9660,63 @@ mod tests {
     use super::*;
     use crate::agent;
     use clap::CommandFactory;
+
+    #[test]
+    fn tabs_gardening_subcommands_parse_with_the_listing_forms() {
+        let parsed = Cli::try_parse_from(["agentctl", "tabs", "enable", "--timer"]).unwrap();
+        match parsed.command {
+            Some(Commands::Tabs(TabsArgs {
+                command: Some(TabsCommand::Enable(enable)),
+                ..
+            })) => {
+                assert!(enable.timer);
+                assert_eq!(enable.verify_timeout_seconds, 120);
+            }
+            _ => panic!("expected tabs enable"),
+        }
+        let parsed =
+            Cli::try_parse_from(["agentctl", "tabs", "disable", "--reason", "manual layout"])
+                .unwrap();
+        match parsed.command {
+            Some(Commands::Tabs(TabsArgs {
+                command: Some(TabsCommand::Disable(disable)),
+                ..
+            })) => assert_eq!(disable.reason, "manual layout"),
+            _ => panic!("expected tabs disable"),
+        }
+        assert!(
+            Cli::try_parse_from(["agentctl", "tabs", "disable"]).is_err(),
+            "--reason is required"
+        );
+        let parsed = Cli::try_parse_from(["agentctl", "tabs", "check", "--json"]).unwrap();
+        match parsed.command {
+            Some(Commands::Tabs(TabsArgs {
+                command: Some(TabsCommand::Check(check)),
+                ..
+            })) => assert!(check.json),
+            _ => panic!("expected tabs check"),
+        }
+        // The listing forms keep working without a subcommand, and
+        // listing flags conflict with one.
+        let parsed = Cli::try_parse_from(["agentctl", "tabs", "--dry-run"]).unwrap();
+        match parsed.command {
+            Some(Commands::Tabs(TabsArgs {
+                command: None,
+                dry_run,
+                ..
+            })) => assert!(dry_run),
+            _ => panic!("expected bare tabs listing"),
+        }
+        assert!(Cli::try_parse_from(["agentctl", "tabs", "--dry-run", "enable"]).is_err());
+        assert!(Cli::try_parse_from([
+            "agentctl",
+            "tabs",
+            "enable",
+            "--verify-timeout-seconds",
+            "3601"
+        ])
+        .is_err());
+    }
 
     #[test]
     fn chat_retire_needs_a_reason_and_takes_force_and_by() {

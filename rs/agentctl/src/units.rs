@@ -509,7 +509,7 @@ pub fn install_shepherd(
 /// the SHA-256 of the registry's canonicalised path, so the same
 /// registry reached through a symlink gets the same pair, and distinct
 /// registries get distinct pairs.
-fn tab_hygiene_unit_base(registry: &Path) -> String {
+pub(crate) fn tab_hygiene_unit_base(registry: &Path) -> String {
     use sha2::{Digest, Sha256};
     let canonical = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
     let digest = Sha256::digest(canonical.display().to_string().as_bytes());

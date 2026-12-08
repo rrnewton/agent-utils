@@ -2474,6 +2474,7 @@ fn production_effects<'a, A: crate::subagents::ManagedApi + ?Sized>(
             state_dir: options.state_dir.clone(),
             ack_timeout_seconds: options.ack_timeout.as_secs(),
             dismiss_allowlisted: true,
+            tab_socket: crate::tab_order::socket_for(&inputs.herdr_bin),
         },
         escalation: inputs.escalation.clone(),
         hostname: options.hostname.clone(),

@@ -6728,10 +6728,20 @@ fn health_path(options: &WatchOptions) -> Option<PathBuf> {
     options
         .state_dir
         .clone()
-        .or_else(|| {
-            default_report_dir().and_then(|dir| dir.parent().map(|parent| parent.join("watch")))
-        })
+        .or_else(default_watch_state_dir)
         .map(|dir| dir.join("health.json"))
+}
+
+/// The watch state directory a watch with no `--state-dir` writes
+/// (#2878: runner detection reads the same default the keeper unit
+/// runs with).
+pub fn default_watch_state_dir() -> Option<PathBuf> {
+    default_report_dir().and_then(|dir| dir.parent().map(|parent| parent.join("watch")))
+}
+
+/// The default watch health file (#2878).
+pub fn default_watch_health_path() -> Option<PathBuf> {
+    default_watch_state_dir().map(|dir| dir.join("health.json"))
 }
 
 /// Report a missing restore report once per boot in this watch process
@@ -7055,6 +7065,87 @@ fn ranked_entries(
         .collect()
 }
 
+/// The #2950 ordering keys of one census's records, derived exactly
+/// as [`hygiene_pass`] derives them: `ordering_facts_with_designated`
+/// with this config's coordinator, keyed by every census record name.
+/// The hygiene pass and the read-only tabs check share this
+/// derivation (through [`census_ranked_entries`]), so the two rank
+/// tabs alike.
+fn census_order_keys<A: ManagedApi + ?Sized>(
+    census: &Census,
+    manager: &ManagedAgents<'_, A>,
+    config: &RestoreConfig,
+) -> BTreeMap<String, crate::tab_order::OrderKey> {
+    manager
+        .ordering_facts_with_designated(config.coordinator.as_deref())
+        .key_map(&census.statuses.keys().cloned().collect::<Vec<String>>())
+}
+
+/// The verified pane claims and viewer tabs of one census (#2878: the
+/// one derivation the hygiene pass's ordering and the read-only tabs
+/// check share, so the two rank tabs alike), under the #2950 ordering
+/// keys in `keys`. Seat claims are read off the pane facts, not the
+/// statuses: a pane's verified claimants are the records
+/// `claim_verified` accepts for that pane, and among them the
+/// strongest ordering key holds the seat, on the tab the pane
+/// actually sits in, so a stale record naming the same pane later in
+/// name order cannot overwrite the coordinator that holds it. Only a
+/// verified viewer claim counts (see [`viewer_claim_counts`]), and
+/// among verified claims on one tab the strongest key counts (the
+/// bring-forward rule), so a stale claimant cannot downgrade the tab
+/// by naming it later. Ordering claims count only verified claims
+/// (#1971 cold review): a stale record naming another team's pane
+/// must not rename or reorder that team's tabs.
+fn claimed_and_viewer_tabs(
+    census: &Census,
+    keys: &BTreeMap<String, crate::tab_order::OrderKey>,
+    own: Option<&str>,
+) -> (BTreeMap<String, ClaimedTab>, BTreeMap<String, ViewerTab>) {
+    let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
+    let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
+    for fact in &census.pane_facts {
+        for agent in census
+            .agents
+            .iter()
+            .filter(|agent| crate::tabs::claim_verified(fact, agent))
+        {
+            keep_strongest_claim(
+                &mut claimed,
+                keys,
+                &fact.pane_id,
+                &agent.name,
+                Some(fact.tab_id.clone()),
+            );
+        }
+    }
+    for (name, status) in &census.statuses {
+        // A headless record may name a viewer tab (#1225 Phase 1): that
+        // tab ranks with the agent, and no pane id is claimed or changed.
+        if let Some(viewer) = status["viewer_tab_id"].as_str() {
+            if viewer_claim_counts(status, viewer, own) {
+                keep_strongest_viewer(&mut viewer_tabs, keys, viewer, name);
+            }
+        }
+    }
+    (claimed, viewer_tabs)
+}
+
+/// The ranked tab entries of one census's own workspace in `order`
+/// (#2878): [`ranked_entries`] fed with the census's verified claims
+/// and labels and the #2950 ordering keys from [`census_order_keys`],
+/// the same derivation the hygiene pass ranks by.
+fn census_ranked_entries<A: ManagedApi + ?Sized>(
+    census: &Census,
+    manager: &ManagedAgents<'_, A>,
+    config: &RestoreConfig,
+    order: &[String],
+) -> Vec<(String, crate::tab_order::OrderKey)> {
+    let keys = census_order_keys(census, manager, config);
+    let (claimed, viewer_tabs) =
+        claimed_and_viewer_tabs(census, &keys, census.evidence.own_workspace.as_deref());
+    ranked_entries(order, &claimed, &viewer_tabs, &census.labels_by_tab, &keys)
+}
+
 /// Soft budget for the expensive part of one pane census (#1971
 /// agentctl-tabs-scheduled-hygiene): the idle-shell proof and screen read
 /// of unclaimed panes. Each Herdr call is already bounded on its own
@@ -7368,6 +7459,15 @@ struct Census {
     pane_facts: Vec<crate::tabs::PaneFacts>,
     /// The own workspace's tabs in shown order, read before the probes.
     order_tabs: Vec<(String, String)>,
+    /// `order_tabs` came from the Herdr socket's shown order, not the
+    /// sorted fallback the census uses when no socket answered (#2878:
+    /// only a socket order proves what the workspace shows).
+    order_from_socket: bool,
+    /// Every tab label the census read, by tab id.
+    labels_by_tab: BTreeMap<String, String>,
+    /// Panes whose `pane get` failed, by pane id (#2878: a viewer pane
+    /// among them is unprobed, never proven dead or alive).
+    unreadable_panes: Vec<String>,
     /// Everything else the planner needs.
     evidence: crate::tabs::Evidence,
     /// The budget cut the probes short.
@@ -7431,6 +7531,7 @@ fn gather_census<A: ManagedApi + ?Sized>(
     // created during the census is not in them and cannot be an orphan.
     let mut listed_tabs = std::collections::BTreeSet::new();
     let mut order_tabs = Vec::new();
+    let mut order_from_socket = false;
     if let Ok(own_id) = &own {
         match client.tab_labels(own_id) {
             Ok(found) => {
@@ -7446,6 +7547,7 @@ fn gather_census<A: ManagedApi + ?Sized>(
                 if socket_set != listed_tabs {
                     incomplete.push("the socket and CLI tab listings disagree".to_owned());
                 }
+                order_from_socket = true;
                 order_tabs = order.into_iter().map(|tab| (own_id.clone(), tab)).collect();
             }
             _ => {
@@ -7610,6 +7712,9 @@ fn gather_census<A: ManagedApi + ?Sized>(
         panes,
         pane_facts,
         order_tabs,
+        order_from_socket,
+        labels_by_tab,
+        unreadable_panes: unreadable.into_iter().map(|(pane, _)| pane).collect(),
         evidence: crate::tabs::Evidence {
             own_workspace,
             own_reason,
@@ -7641,7 +7746,7 @@ fn hygiene_state_fresh(state: &Value, boot_id: Option<&str>, now: f64) -> bool {
 /// both clocks read as unknown. As in apply, a state with no recorded
 /// boot id read by a host that cannot read its own boot id matches
 /// (neither side names a boot), and only then.
-fn recorded_grace_clocks(
+pub(crate) fn recorded_grace_clocks(
     registry: &Path,
     host: &dyn Host,
 ) -> (BTreeMap<String, f64>, BTreeMap<String, f64>) {
@@ -7738,6 +7843,71 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
     socket: Option<&Path>,
     seams: &HygieneSeams<'_>,
 ) -> Result<Value> {
+    Ok(tabs_dry_run_with(client, registry, config, host, socket, seams)?.listing)
+}
+
+/// One listing dry run's facts (#2878): the printed listing plus the
+/// census facts behind it, so `tabs enable` can gate on the proposed
+/// closes and `tabs check` can judge the same facts the listing showed.
+/// Read-only: gathering it writes nothing and calls no Herdr write.
+pub(crate) struct DryRunFacts {
+    /// The `agentctl tabs` listing document.
+    pub listing: Value,
+    /// The resolved own workspace, when one resolved.
+    pub own_workspace: Option<String>,
+    /// Why no own workspace resolved, when none did.
+    pub own_reason: Option<String>,
+    /// Why the census is incomplete; empty means complete.
+    pub incomplete: Vec<String>,
+    /// Every proposed action: the apply verdicts and the after-grace
+    /// previews together.
+    pub proposed: Vec<crate::tabs::TabAction>,
+    /// One fact per pane of the global listing.
+    pub pane_facts: Vec<crate::tabs::PaneFacts>,
+    /// The tab-facing facts of every readable record.
+    pub agents: Vec<crate::tabs::AgentFacts>,
+    /// The planner evidence of the census.
+    pub evidence: crate::tabs::Evidence,
+    /// The global pane listing.
+    pub panes: Vec<crate::client::Pane>,
+    /// The own workspace's tabs in census order, orphan re-read applied.
+    pub order_tabs: Vec<(String, String)>,
+    /// `order_tabs` is the socket's shown order (see [`Census`]).
+    pub order_from_socket: bool,
+    /// The ranked entries of `order_tabs` for the canonical order.
+    pub ranked: Vec<(String, crate::tab_order::OrderKey)>,
+    /// Panes whose `pane get` failed during the census.
+    pub unreadable_panes: Vec<String>,
+}
+
+/// The listing dry run with its facts (#2878); [`tabs_listing`] prints
+/// only the listing half.
+pub(crate) fn tabs_dry_run<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+) -> Result<DryRunFacts> {
+    tabs_dry_run_with(
+        client,
+        registry,
+        config,
+        host,
+        socket,
+        &HygieneSeams::production(),
+    )
+}
+
+/// [`tabs_dry_run`] with explicit [`HygieneSeams`].
+pub(crate) fn tabs_dry_run_with<A: ManagedApi + ?Sized>(
+    client: &A,
+    registry: &Path,
+    config: &RestoreConfig,
+    host: &dyn Host,
+    socket: Option<&Path>,
+    seams: &HygieneSeams<'_>,
+) -> Result<DryRunFacts> {
     let manager = crate::subagents::ManagedAgents::new(client, registry)
         .map_err(|error| fail(error.to_string()))?;
     let census = gather_census(client, &manager, registry, config, socket, seams)?;
@@ -7815,7 +7985,11 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
         &census.agents,
         census.evidence.own_workspace.as_deref(),
     );
-    Ok(json!({
+    let shown: Vec<String> = order_tabs.iter().map(|(_, tab)| tab.clone()).collect();
+    let ranked = census_ranked_entries(&census, &manager, config, &shown);
+    let mut proposed = would_do.clone();
+    proposed.extend(preview.iter().cloned());
+    let listing = json!({
         "grace_assumed_elapsed": true,
         "census_truncated": census.truncated,
         "own_workspace": census.evidence.own_workspace,
@@ -7839,7 +8013,22 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
             "pane_id": duplicate.pane_id, "duplicate_of": duplicate.agent,
             "detail": "reported, not acted on",
         })).collect::<Vec<_>>(),
-    }))
+    });
+    Ok(DryRunFacts {
+        listing,
+        own_workspace: census.evidence.own_workspace.clone(),
+        own_reason: census.evidence.own_reason.clone(),
+        incomplete: census.evidence.incomplete.clone(),
+        proposed,
+        pane_facts: census.pane_facts,
+        agents: census.agents,
+        evidence: census.evidence,
+        panes: census.panes,
+        order_tabs,
+        order_from_socket: census.order_from_socket,
+        ranked,
+        unreadable_panes: census.unreadable_panes,
+    })
 }
 
 /// The standalone hygiene state (#1971): the grace clocks a one-shot
@@ -7940,6 +8129,16 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
     socket: Option<&Path>,
     seams: &HygieneSeams<'_>,
 ) -> Result<Value> {
+    // A pinned-off registry's passes are report-only (#2878): no lock,
+    // no state write, no Herdr action — the pin is the recorded opt-out
+    // and every standalone pass honours it.
+    if let Some(reason) = crate::tab_gardening::pin_reason(registry) {
+        return Ok(json!({
+            "applied": false,
+            "skipped": format!("pinned off: {reason}"),
+            "state": registry.join(TAB_HYGIENE_STATE_FILE),
+        }));
+    }
     let Some(_lock) = take_tab_hygiene_lock(registry)? else {
         return Ok(json!({
             "applied": false,
@@ -8020,6 +8219,18 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     suppress_viewers: bool,
     seams: &HygieneSeams<'_>,
 ) -> Vec<Value> {
+    // Pinned off (#2878): the keeper keeps its other duties and this
+    // pass only reports. Read per pass, so a pin written while the
+    // watch runs takes effect on the next pass without a restart.
+    if let Some(reason) = crate::tab_gardening::pin_reason(registry) {
+        return vec![finding(
+            "hygiene",
+            "tab-hygiene.pin",
+            true,
+            format!("pinned off ({reason}); hygiene pass is report-only"),
+            Value::Null,
+        )];
+    }
     let mut findings = Vec::new();
     let manager = match crate::subagents::ManagedAgents::new(client, registry) {
         Ok(manager) => manager,
@@ -8077,49 +8288,8 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         ));
     }
     let closes_allowed = config.close_bare_shells && !snapshotting;
-    let order_keys = manager
-        .ordering_facts_with_designated(config.coordinator.as_deref())
-        .key_map(&census.statuses.keys().cloned().collect::<Vec<String>>());
-    // Ordering claims count only verified claims (#1971 cold review): a
-    // stale record naming another team's pane must not rename or reorder
-    // that team's tabs.
-    let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
-    let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
-    // Seat claims are read off the pane facts, not the statuses: a
-    // pane's verified claimants are the records `claim_verified`
-    // accepts for that pane, and among them the strongest ordering
-    // key holds the seat (the bring-forward rule, as for viewer
-    // claims below), on the tab the pane actually sits in — a stale
-    // record naming the same pane later in name order cannot
-    // overwrite the coordinator that holds it.
-    for fact in &census.pane_facts {
-        for agent in census
-            .agents
-            .iter()
-            .filter(|agent| crate::tabs::claim_verified(fact, agent))
-        {
-            keep_strongest_claim(
-                &mut claimed,
-                &order_keys,
-                &fact.pane_id,
-                &agent.name,
-                Some(fact.tab_id.clone()),
-            );
-        }
-    }
-    for (name, status) in &census.statuses {
-        // A headless record may name a viewer tab (#1225 Phase 1): that
-        // tab ranks with the agent, and no pane id is claimed or changed.
-        // Only a verified viewer claim counts, and among verified
-        // claims on one tab the strongest key counts (the
-        // bring-forward rule), so a stale claimant cannot downgrade
-        // the tab by naming it later.
-        if let Some(viewer) = status["viewer_tab_id"].as_str() {
-            if viewer_claim_counts(status, viewer, own.as_deref()) {
-                keep_strongest_viewer(&mut viewer_tabs, &order_keys, viewer, name);
-            }
-        }
-    }
+    let order_keys = census_order_keys(&census, &manager, config);
+    let (claimed, viewer_tabs) = claimed_and_viewer_tabs(&census, &order_keys, own.as_deref());
     // Canonical tab order, in the own workspace only, through the guarded
     // Herdr socket when the caller's Herdr binary is the one serving it.
     if let (Some(socket), Some(own)) = (socket, own.as_deref()) {

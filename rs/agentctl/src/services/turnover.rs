@@ -103,6 +103,124 @@ pub fn scheduled_outcome(exit_code: i32) -> ScheduledOutcome {
     }
 }
 
+/// One registry's tab-gardening row in a turnover report (#2878):
+/// turnover refreshes a running keeper as today and never installs
+/// one silently, so a registry with no runner reports `behind` with
+/// the enable fix, and a pinned registry reports `held`.
+struct GardeningRow {
+    registry: PathBuf,
+    state: &'static str,
+    via: &'static str,
+    unit: Option<String>,
+    detail: String,
+    fix: Option<&'static str>,
+}
+
+/// Judge each discovered registry's gardening runner by its exact
+/// unit names (the keeper and the per-registry timer), the duty
+/// config, and the opt-out pin. Runner activity is the turnover
+/// question; health freshness is `tabs check`'s.
+fn gardening_rows(host: &dyn Host, registries: &[PathBuf]) -> Vec<GardeningRow> {
+    registries
+        .iter()
+        .map(|registry| {
+            let row = |state, via, unit, detail: String, fix| GardeningRow {
+                registry: registry.clone(),
+                state,
+                via,
+                unit,
+                detail,
+                fix,
+            };
+            if let Some(reason) = crate::tab_gardening::pin_reason(registry) {
+                return row("held", "none", None, format!("pinned off: {reason}"), None);
+            }
+            let duty_on = match crate::restore::RestoreConfig::load_for_watch(registry) {
+                Ok(config) => config.duties.tab_hygiene,
+                Err(error) => {
+                    return row(
+                        "unknown",
+                        "none",
+                        None,
+                        format!("the tab_hygiene duty cannot be read: {error}"),
+                        None,
+                    )
+                }
+            };
+            let timer_name = crate::tab_gardening::timer_unit(registry);
+            let states = match host.show(&[
+                crate::tab_gardening::KEEPER_UNIT.to_owned(),
+                timer_name.clone(),
+            ]) {
+                Ok(states) => states,
+                Err(error) => {
+                    return row(
+                        "unknown",
+                        "none",
+                        None,
+                        format!("the runner units cannot be read: {error}"),
+                        None,
+                    )
+                }
+            };
+            let keeper = states
+                .iter()
+                .find(|state| state.id == crate::tab_gardening::KEEPER_UNIT);
+            let timer = states.iter().find(|state| state.id == timer_name);
+            let keeper_ours = keeper.is_some_and(|state| {
+                state.active_state == "active"
+                    && crate::tab_gardening::exec_registry(&state.exec_start)
+                        .is_some_and(|served| crate::tab_gardening::same_path(&served, registry))
+            });
+            let timer_active = timer.is_some_and(|state| state.active_state == "active");
+            if keeper_ours && duty_on {
+                row(
+                    "current",
+                    "watch",
+                    Some(crate::tab_gardening::KEEPER_UNIT.to_owned()),
+                    "the keeper gardens this registry".to_owned(),
+                    None,
+                )
+            } else if timer_active && duty_on {
+                row(
+                    "current",
+                    "timer",
+                    Some(timer_name),
+                    "the tab-hygiene timer gardens this registry".to_owned(),
+                    None,
+                )
+            } else if !duty_on {
+                row(
+                    "behind",
+                    "none",
+                    None,
+                    "the tab_hygiene duty is off".to_owned(),
+                    Some("agentctl tabs enable"),
+                )
+            } else if keeper.is_some_and(|state| state.active_state == "active") {
+                row(
+                    "behind",
+                    "none",
+                    None,
+                    format!(
+                        "{} serves another registry and no timer is active",
+                        crate::tab_gardening::KEEPER_UNIT
+                    ),
+                    Some("agentctl tabs enable"),
+                )
+            } else {
+                row(
+                    "behind",
+                    "none",
+                    None,
+                    "no keeper or timer is active".to_owned(),
+                    Some("agentctl tabs enable"),
+                )
+            }
+        })
+        .collect()
+}
+
 /// The file-based notify message for one TURNOVER_* environment (#1220):
 /// phase, registry, unit, both commits and the verdict, one per line.
 #[must_use]
@@ -779,6 +897,10 @@ pub fn turnover(
         pins.insert(registry.clone(), read_pins(host, registry, &units)?);
     }
     let global_pin = pin_reason(host, &options.root.join("global.pin"))?;
+    // Per-registry tab gardening (#2878): reported beside the unit
+    // decisions in every mode; only the report exit counts it, and a
+    // turnover run never installs a keeper to clear it.
+    let gardening = gardening_rows(host, &registries);
     if !options.report_only && !options.dry_run {
         for registry in &registries {
             tidy_pin_dir(registry);
@@ -1289,13 +1411,15 @@ pub fn turnover(
             || rows.iter().any(|row| row.decision == Decision::Unknown)
             || global_row
                 .as_ref()
-                .is_some_and(|row| row.decision == Decision::Unknown);
+                .is_some_and(|row| row.decision == Decision::Unknown)
+            || gardening.iter().any(|row| row.state == "unknown");
         let behind = rows.iter().any(|row| {
             matches!(row.decision, Decision::Refresh | Decision::ReportOnly)
                 && !row.changed_paths.is_empty()
         }) || global_row
             .as_ref()
-            .is_some_and(|row| row.decision == Decision::Refresh);
+            .is_some_and(|row| row.decision == Decision::Refresh)
+            || gardening.iter().any(|row| row.state == "behind");
         exit_code = if errors {
             75
         } else if behind {
@@ -1351,6 +1475,7 @@ pub fn turnover(
         candidate,
         &rows,
         global_row.as_ref(),
+        &gardening,
         &unreadable,
         &notes,
         &refresh_documents,
@@ -1392,6 +1517,7 @@ fn render(
     candidate: String,
     rows: &[Row],
     global_row: Option<&Row>,
+    gardening: &[GardeningRow],
     unreadable: &[(String, String)],
     notes: &[String],
     refresh_documents: &[Value],
@@ -1430,6 +1556,14 @@ fn render(
         "report_only": options.report_only,
         "dry_run": options.dry_run,
         "services": services,
+        "gardening": gardening.iter().map(|row| json!({
+            "registry": row.registry,
+            "state": row.state,
+            "via": row.via,
+            "unit": row.unit,
+            "detail": row.detail,
+            "fix": row.fix,
+        })).collect::<Vec<_>>(),
         "unreadable": unreadable.iter().map(|(unit, error)| json!({"unit": unit, "error": error})).collect::<Vec<_>>(),
         "notes": notes,
         "refreshes": refresh_documents,
@@ -1478,6 +1612,18 @@ fn render(
                     );
                 }
             }
+        }
+    }
+    for row in gardening {
+        let _ = writeln!(
+            text,
+            "gardening {} {}: {}",
+            row.registry.display(),
+            row.state,
+            row.detail
+        );
+        if let Some(fix) = row.fix {
+            let _ = writeln!(text, "  fix: {fix}");
         }
     }
     for (unit, error) in unreadable {

@@ -2250,7 +2250,17 @@ fn turnover_report_is_unchanged_when_only_unrelated_paths_moved() {
         "{}",
         report.text
     );
-    assert_eq!(report.exit_code, 0, "{}", report.text);
+    // The units are unchanged; the report still exits behind because
+    // neither registry gardens (#2878: no keeper, no timer, no pin).
+    let gardening = report.document["gardening"].as_array().unwrap();
+    assert!(
+        gardening
+            .iter()
+            .all(|row| row["state"] == "behind" && row["fix"] == "agentctl tabs enable"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.exit_code, 74, "{}", report.text);
 }
 
 #[test]
@@ -2420,7 +2430,81 @@ fn turnover_report_other_daemon_without_commit_is_report_only() {
         .find(|row| row["unit"] == "tick.service")
         .expect("tick row");
     assert_eq!(tick["decision"], "report-only", "{}", report.text);
-    assert_eq!(report.exit_code, 0, "{}", report.text);
+    // The report-only daemon forces no 75; the 74 is the gardening
+    // row alone (#2878: no runner gardens either registry).
+    assert!(
+        report.document["gardening"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["state"] == "behind"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.exit_code, 74, "{}", report.text);
+}
+
+#[test]
+fn turnover_report_names_gardening_held_and_current() {
+    // #2878: a pinned registry reports its gardening row held; a
+    // registry whose keeper unit is active reports it current.
+    let world = world();
+    let (checkout, old, _new) = turnover_checkout(&world._temporary.0);
+    let mut options = turnover_options(&world, checkout);
+    options.revision = old.clone();
+    world
+        .fake
+        .commits
+        .borrow_mut()
+        .insert(PathBuf::from("/state/bin/agentctl-old"), old.clone());
+    fs::write(world.registry.join("tab-hygiene.pin"), "manual layout\n").unwrap();
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    let gardening = report.document["gardening"].as_array().unwrap();
+    let team = gardening
+        .iter()
+        .find(|row| row["registry"] == world.registry.to_string_lossy().as_ref())
+        .expect("team gardening row");
+    assert_eq!(team["state"], "held", "{}", report.text);
+    assert!(
+        team["detail"].as_str().unwrap().contains("manual layout"),
+        "{}",
+        report.text
+    );
+    assert!(
+        report.text.contains("gardening") && report.text.contains("held"),
+        "{}",
+        report.text
+    );
+    // Unpin and run the keeper: the row turns current via watch.
+    fs::remove_file(world.registry.join("tab-hygiene.pin")).unwrap();
+    world.fake.units.borrow_mut().insert(
+        "agent-watch.service".to_owned(),
+        FakeUnit {
+            transient: false,
+            text: format!(
+                "[Service]\nExecStart=/state/bin/agentctl-old --registry {} watch\n",
+                world.registry.display()
+            ),
+            fragment: PathBuf::from("/home/u/.config/systemd/user/agent-watch.service"),
+            loaded: format!(
+                "[Service]\nExecStart={{ path=/state/bin/agentctl-old ; argv[]=/state/bin/agentctl-old --registry {} watch }}\n",
+                world.registry.display()
+            ),
+            active: "active".to_owned(),
+            pid: None,
+        },
+    );
+    let report = turnover(&world.fake, &Tables, &options).unwrap();
+    let team = report.document["gardening"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["registry"] == world.registry.to_string_lossy().as_ref())
+        .expect("team gardening row")
+        .clone();
+    assert_eq!(team["state"], "current", "{}", report.text);
+    assert_eq!(team["via"], "watch");
+    assert_eq!(team["unit"], "agent-watch.service");
 }
 
 #[test]

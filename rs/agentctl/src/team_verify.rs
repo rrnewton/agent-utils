@@ -50,6 +50,9 @@ pub struct VerifyOptions {
     pub ack_timeout_seconds: u64,
     /// Dismiss an allowlisted dialog instead of only reporting it.
     pub dismiss_allowlisted: bool,
+    /// The guarded Herdr socket the `tab-hygiene` check reads tab
+    /// order through (#2878); `None` leaves tab order unproven.
+    pub tab_socket: Option<PathBuf>,
 }
 impl Default for VerifyOptions {
     fn default() -> Self {
@@ -57,6 +60,7 @@ impl Default for VerifyOptions {
             state_dir: None,
             ack_timeout_seconds: DEFAULT_ACK_TIMEOUT_SECONDS,
             dismiss_allowlisted: true,
+            tab_socket: None,
         }
     }
 }
@@ -108,6 +112,10 @@ pub(crate) struct TeamProbeSnapshot {
     pub pins: std::result::Result<Pins, String>,
     pub unit_outcomes: Vec<(String, CommandOutcome)>,
     pub boot_report: Option<Value>,
+    /// The `tabs check` verdict of the same probe pass (#2878): the
+    /// `tab-hygiene` row delegates to it, so verify and `tabs check`
+    /// cannot disagree.
+    pub tabs_check: crate::tab_gardening::CheckReport,
 }
 
 pub(crate) fn desired_set(registry: &Path, config: &RestoreConfig) -> Result<DesiredSet> {
@@ -913,6 +921,19 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
             (unit.clone(), outcome)
         })
         .collect();
+    // The tab-gardening verdict of this same pass (#2878): the census
+    // runs under the effective watch configuration, as `tabs check`
+    // runs it standalone.
+    let check_config = RestoreConfig::load_for_watch(registry).unwrap_or_else(|_| config.clone());
+    let health_path = watch_health_path(options.state_dir.as_deref());
+    let tabs_check = crate::tab_gardening::tabs_check(
+        client,
+        registry,
+        &check_config,
+        host,
+        options.tab_socket.as_deref(),
+        health_path.as_deref(),
+    );
     Ok(TeamProbeSnapshot {
         epoch,
         now,
@@ -921,6 +942,7 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
         pins,
         unit_outcomes,
         boot_report,
+        tabs_check,
     })
 }
 
@@ -987,6 +1009,16 @@ pub(crate) fn verify_team_from_snapshot<A: ManagedApi + ?Sized>(
         health_path
             .as_deref()
             .unwrap_or(Path::new("watch/health.json")),
+    ));
+    // Tab gardening (#2878): delegated to the `tabs check` evaluator
+    // of this snapshot, rewrapped so evidence stays one bounded line.
+    let tab_row = crate::tab_gardening::verify_row(&snapshot.tabs_check);
+    checks.push(row(
+        "tab-hygiene",
+        tab_row["status"].as_str().unwrap_or("fail"),
+        None,
+        tab_row["evidence"].as_str().unwrap_or_default().to_owned(),
+        tab_row["fix"].as_str().map(str::to_owned),
     ));
     for name in &desired.names {
         let status = statuses
@@ -1523,6 +1555,7 @@ mod tests {
             state_dir: Some(registry.join("state")),
             ack_timeout_seconds: 1800,
             dismiss_allowlisted: false,
+            tab_socket: None,
         };
         let client =
             crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
@@ -1532,11 +1565,13 @@ mod tests {
         };
         let snapshot =
             collect_team_probe_snapshot(&client, &registry, &host, &found, &options).unwrap();
-        assert_eq!(host.runs.get(), 2);
+        // Two configured units plus the tab-gardening runner's two
+        // exact units (keeper and timer, #2878), each probed once.
+        assert_eq!(host.runs.get(), 4);
         assert_eq!(snapshot.unit_outcomes.len(), 2);
         let report =
             verify_team_from_snapshot(&client, &registry, &found, &options, &snapshot).unwrap();
-        assert_eq!(host.runs.get(), 2, "verify probed units a second time");
+        assert_eq!(host.runs.get(), 4, "verify probed units a second time");
         let unit_rows: Vec<&Value> = report["checks"]
             .as_array()
             .unwrap()
@@ -1588,6 +1623,7 @@ mod tests {
         );
         let options = VerifyOptions {
             state_dir: Some(registry.join("state")),
+            tab_socket: None,
             ack_timeout_seconds: 1800,
             dismiss_allowlisted: false,
         };

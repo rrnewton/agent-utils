@@ -903,6 +903,7 @@ fn run_shepherd_inner<A: ManagedApi + ?Sized>(
                         state_dir: options.state_dir.clone(),
                         ack_timeout_seconds: 1800,
                         dismiss_allowlisted: false,
+                        tab_socket: crate::tab_order::socket_for(&inputs.herdr_bin),
                     },
                 )
                 .map(|(manifest, verify)| (manifest, verify, coordinator))

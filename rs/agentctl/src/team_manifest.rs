@@ -593,6 +593,7 @@ fn bounded_check(row: &Value) -> Value {
         | "units-bridges"
         | "queued-not-archived"
         | "watcher-dead-agents"
+        | "tab-hygiene"
         | "pane-at-prompt"
         | "coordinator-ack" => raw_name,
         _ => "unknown-check",
@@ -691,6 +692,13 @@ fn bounded_evidence(name: &str, status: &str, subject: Option<&str>, evidence: &
                 "watcher reports not ok".to_owned()
             }
         }
+        // Generated from check names and runner words only; the pin
+        // reason rides the held evidence, so held is a class, not text.
+        "tab-hygiene" => match status {
+            "pass" => "tab gardening on; tab invariants hold".to_owned(),
+            "held" => "held by tab-hygiene pin".to_owned(),
+            _ => bounded_line(evidence, 160),
+        },
         // These two checks' evidence is generated from counts, names, and
         // queue states only; a short bound keeps it that way.
         "queued-not-archived" | "coordinator-ack" => bounded_line(evidence, 160),
