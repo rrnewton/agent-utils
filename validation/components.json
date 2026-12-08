@@ -100,6 +100,7 @@
         "py/tests/test_agentctl_restore_drill.py",
         "py/tests/test_agentctl_sessions.py",
         "py/tests/test_agentctl_skill_install.py",
+        "py/tests/test_agentctl_slot_retire.py",
         "py/tests/test_agentctl_stale_prompt.py",
         "py/tests/test_agentctl_submission.py",
         "py/tests/test_agentctl_token_redaction.py",
@@ -110,8 +111,7 @@
         "py/tests/test_herdr_codex_goal.py",
         "py/tests/test_herdr_subagents.py",
         "py/tests/test_load_quarantine_agentctl.py",
-        "py/tests/test_rust_binary.py",
-        "py/tests/test_agentctl_slot_retire.py"
+        "py/tests/test_rust_binary.py"
       ]
     },
     "change-classifier": {
@@ -599,6 +599,8 @@
         "py/wrkslots/tests/test_shared_submodules.py",
         "py/wrkslots/tests/test_shell_command_cli_rust.py",
         "py/wrkslots/tests/test_slice_fallbacks.py",
+        "py/wrkslots/tests/test_slot_blockers.py",
+        "py/wrkslots/tests/test_slot_blockers_rust.py",
         "py/wrkslots/tests/test_slot_images.py",
         "py/wrkslots/tests/test_small_commands_rust.py",
         "py/wrkslots/tests/test_status_cli_rust.py",
@@ -625,9 +627,7 @@
         "py/wrkslots/tests/test_worktrees_image_status_rust.py",
         "py/wrkslots/tests/test_worktrees_image_writers_rust.py",
         "py/wrkslots/tests/test_yamlconfig.py",
-        "py/wrkslots/tests/test_yamlconfig_rust.py",
-        "py/wrkslots/tests/test_slot_blockers.py",
-        "py/wrkslots/tests/test_slot_blockers_rust.py"
+        "py/wrkslots/tests/test_yamlconfig_rust.py"
       ]
     },
     "wrkviz": {
