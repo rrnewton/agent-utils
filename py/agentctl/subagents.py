@@ -196,7 +196,8 @@ def _replace_known(text: str, token: str) -> str:
         before = rest[at - 1] if at > 0 else ""
         after = rest[at + len(token)] if at + len(token) < len(rest) else ""
         out += rest[:at]
-        if before not in "abcdefghijklmnopqrstuvwxyz0123456789-" and after not in "abcdefghijklmnopqrstuvwxyz0123456789-":
+        # '-' delimits (worker-<token> replaces); alphanumerics do not.
+        if (not before or before not in "abcdefghijklmnopqrstuvwxyz0123456789") and (not after or after not in "abcdefghijklmnopqrstuvwxyz0123456789"):
             out += token_marker(token)
         else:
             out += token

@@ -341,6 +341,7 @@ def test_json_classifies_tokens_by_meaning_not_enumeration() -> None:
         "tokensList": [FAKE_TOKEN],
         "headless": {"takeover": {"token": FAKE_TOKEN}},
         "short": {"token": "200-2", "note": "generation 200-2 was replaced; x200-2 is a word"},
+        "edge": {"token": "abc123xy", "note": "abc123xy at start, worker-abc123xy mid, ends abc123xy"},
         "dashed": {"name": "my-worker", "archive": f"/r/archive/my-worker-{FAKE_TOKEN}"},
         "error": f"generation {FAKE_TOKEN} was replaced; see .revives/abc123xy/new/agent.json",
         "message_id": FAKE_TOKEN,
@@ -367,6 +368,11 @@ def test_json_classifies_tokens_by_meaning_not_enumeration() -> None:
     assert marker in error
     assert token_marker("abc123xy") in error
     assert FAKE_TOKEN not in error
+    edge_marker = token_marker("abc123xy")
+    assert shown["edge"] == {
+        "token": edge_marker,
+        "note": f"{edge_marker} at start, worker-{edge_marker} mid, ends {edge_marker}",
+    }
     assert shown["message_id"] == FAKE_TOKEN
     assert shown["token_env"] == "AGENT_TOKEN"
     assert shown["token_count"] == 3
