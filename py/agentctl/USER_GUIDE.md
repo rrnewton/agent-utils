@@ -1931,7 +1931,11 @@ Turn tab gardening on with one command:
 agentctl --registry ~/project/.agentctl tabs enable
 ```
 
-Keeper by default, timer fallback, pin to opt out. The keeper is the
+Keeper by default, timer fallback, pin to opt out. Enable needs a
+verified claim in the own workspace, so on a fresh registry register the
+coordinator (or another agent) first and enable immediately after; with
+no registered agent the own workspace cannot resolve and enable refuses
+naming that. The keeper is the
 `agentctl watch` daemon (unit `agent-watch.service`) with its `tab_hygiene`
 duty on, installed by `install-units`; `tabs enable` prints the listing dry
 run first, refuses changing nothing when the dry run is not safe to act on

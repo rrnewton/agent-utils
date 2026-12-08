@@ -3493,6 +3493,87 @@ mod tests {
     }
 
     #[test]
+    fn fresh_registry_enable_waits_for_the_first_registered_agent() {
+        // The setup skill's ordering (#2878 M1): a fresh registry
+        // has profiles and a workspace label but no agent record, so
+        // the own workspace cannot resolve and enable refuses
+        // changing nothing; once the coordinator registers (phase
+        // 7), the same enable reaches gardening on.
+        let (root, registry) = scratch("fresh-setup");
+        let mut client = FakeClient::new(Vec::new());
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let check = tabs_check(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            Some(&host.health_path),
+        );
+        assert_ne!(check.exit_code, 0, "{}", check.document);
+        assert!(
+            check.document["unproven"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "own-workspace-unresolved"),
+            "{}",
+            check.document
+        );
+        let before = dir_snapshot(&root);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            None,
+            &enable_options(&root, false),
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("own workspace"),
+            "{}",
+            report.document
+        );
+        assert!(host.mutating_calls().is_empty());
+        assert_eq!(dir_snapshot(&root), before);
+        // The coordinator registers: its verified claim resolves
+        // the own workspace and enable now succeeds.
+        write_agent(
+            &registry,
+            "coord",
+            json!({"pane_id": "w1:p1", "tab_id": "w1:t1", "profile": "coordinator"}),
+        );
+        client.panes.push(pane("w1:p1", "w1:t1"));
+        client.labels.insert("w1:t1".to_owned(), "coord".to_owned());
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned()]);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, false),
+        );
+        assert_eq!(report.exit_code, 0, "{}", report.document);
+        assert_eq!(report.document["enabled"], true);
+        assert_eq!(report.document["tab_hygiene"]["state"], "on");
+        let check = tabs_check(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            Some(&host.health_path),
+        );
+        assert_eq!(check.exit_code, 0, "{}", check.document);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn enable_installs_verifies_and_reruns_without_changes() {
         let (root, registry, client) = clean_fixture("enable");
         let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);

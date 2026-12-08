@@ -402,26 +402,24 @@ ignores it, and tokens stay in an environment variable or a token command, never
 
 **5.9 Optional tools.** Follow "Add a tool later" for each one chosen.
 
-**5.10 Tab gardening.** Turn it on now, after the profiles and workspace label exist and before
-the coordinator starts in phase 7, so the team's tabs are kept in canonical order from its first
-hour:
+**5.10 Tab gardening: prepare here, enable in phase 7.** Tab gardening keeps the team's tabs in
+canonical order and closes proven bare shells, but `tabs enable` refuses until the registry's own
+workspace resolves, and that takes a verified claim: a registered agent whose pane or viewer tab
+verifies in the workspace the `profiles.json` label names. A fresh registry has no agent record
+yet, so enabling here, before the coordinator starts, cannot succeed. This step therefore only
+prepares the prerequisites and records the choice; the enable itself runs in phase 7, immediately
+after the coordinator registers, and phase 7 verifies it there.
 
-```bash
-"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs enable
-```
-
-One command: it prints the listing dry run first (the resolved own workspace, census
-completeness, and every proposed move, rename, and close), refuses changing nothing with the
-reason named when that dry run is not safe to act on, and otherwise installs and starts the keeper
-(the watch daemon with its `tab_hygiene` duty on), records it in `restore.json` units, and verifies
-a fresh watch health naming `tab_hygiene` true before reporting success. The rule for every team:
-keeper by default, timer fallback, pin to opt out. A team that runs no watch daemon uses
-`tabs enable --timer` instead; a team that deliberately keeps a manual tab layout records the
-opt-out with `tabs disable --reason TEXT` and never deletes the pin casually. Record the runner
-and unit the report names (`agent-watch.service`, or the timer pair) in the harness `AGENTS.md`
-suite configuration section beside the other units. If enable refuses, fix what it names (usually
-the workspace label in `profiles.json`) and run it again; re-running on an enabled registry
-changes nothing.
+Confirm the prerequisites now: the profiles verify (`agentctl profiles --cwd "$H"`, 5.5), the
+workspace label in `profiles.json` is the Herdr workspace the coordinator will start in, and Herdr
+is running. The rule for every team: keeper by default, timer fallback, pin to opt out. Record the
+intended runner in the harness `AGENTS.md` suite configuration section beside the other units:
+`agent-watch.service` (the keeper) by default, or the per-registry timer pair for a team that
+runs no watch daemon. Phase 7 replaces the intention with the runner and unit the enable report
+actually names. The one gardening action that does belong here is the deliberate opt-out: a team
+that keeps a manual tab layout records it now with
+`"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs disable --reason TEXT` (the pin
+needs no agent), and phase 7 then verifies the pinned-off state instead of enabling.
 
 **5.11 Commit the harness**, if tracked. Stage the files you wrote by name
 (`git -C "$H" add .gitignore AGENTS.md .wrkslots.yml bin .agents .claude`, plus any
@@ -435,11 +433,12 @@ Run read-only checks from `$H` and show the results:
 - `"$H/agent-utils/bin/agentctl" capabilities` and `"$H/agent-utils/bin/agentctl" profiles --cwd "$H"`
 - `"$H/worktrees/wrkslots" status --all-machines` and `"$H/worktrees/wrkslots" sandbox show-config`
 - `herdr --version`
-- Tab gardening state: `"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" list` shows
-  `tab_hygiene.state` `on` (or `pinned-off` with the owner's recorded reason), and
-  `"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs check` exits 0. An `off` state, its
-  stderr warning, or a nonzero check is a setup defect: run `tabs enable` (5.10) and fix what it
-  names before phase 7.
+- Tab gardening prerequisites: the profiles verify and the workspace label names the workspace
+  the coordinator will start in (5.10). Gardening itself is not on yet and cannot be: no agent is
+  registered, so `tabs check` reports the own workspace unresolved and `list` shows the off
+  warning. That is the expected state at this point, not a defect; phase 7 turns gardening on
+  after the coordinator registers and verifies it there. (For an opted-out team, `list` already
+  shows `pinned-off` with the owner's recorded reason.)
 
 Then offer a **smoke test**: one throwaway subagent round trip, which proves the whole delegation
 path. Create slot `smoke` on branch `smoke/<date>` with your harness PID as coordinator, start an
@@ -496,6 +495,33 @@ Run it from `$H` so agentctl uses the harness registry. Registration is what mak
 addressable: tick-hub deliveries, other agents, and the owner's scripts reach it with
 `agentctl send coordinator`, and `agentctl status coordinator` finds it. A coordinator the owner
 starts by hand in some terminal is not registered, so nothing can deliver to it.
+
+**Turn tab gardening on now.** The registered coordinator's verified claim is what the enable
+gate was waiting for (5.10), so run the enable immediately after the coordinator starts:
+
+```bash
+"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs enable
+```
+
+One command: it prints the listing dry run first (the resolved own workspace, census
+completeness, and every proposed move, rename, and close), refuses changing nothing with the
+reason and next command named when that dry run is not safe to act on, and otherwise installs and
+starts the keeper (the watch daemon with its `tab_hygiene` duty on), records it in `restore.json`
+units, and verifies a fresh watch health naming `tab_hygiene` true before reporting success. A
+team that runs no watch daemon uses `tabs enable --timer` instead. If enable refuses, fix what it
+names (usually the workspace label in `profiles.json`) and run it again; re-running on an enabled
+registry changes nothing. Then verify and record:
+
+```bash
+"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" tabs check   # exits 0
+"$H/agent-utils/bin/agentctl" --registry "$H/.agentctl" list         # tab_hygiene.state is on
+```
+
+A nonzero check or an `off` state is a setup defect: fix what the check names before handing
+off. Update the harness `AGENTS.md` suite configuration with the runner and unit the enable
+report names (`agent-watch.service`, or the timer pair), replacing the intention recorded in
+5.10, and commit the harness if it is tracked. For an opted-out team, skip the enable and verify
+instead that `list` shows `pinned-off` with the owner's recorded reason.
 
 With chat configured, keep the coordinator registered: start it as above, then point the bridge at
 it. For Slack, run `agentctl chat run --bridge-state <state dir>` (the config's `agent_name`
