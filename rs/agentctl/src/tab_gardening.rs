@@ -1894,11 +1894,13 @@ fn state_command(registry: &Path) -> String {
     format!("agentctl --registry {} tabs check", registry.display())
 }
 
-/// Clear the other runner's boot presence (#2878 M3): remove it from
-/// `restore.json` units and systemd-disable it, so enabling one
-/// runner never leaves both to start at boot. The active-other case
-/// refuses earlier; a keeper serving another registry is never
-/// disabled (only this registry's restore listing is dropped).
+/// Clear the other runner's boot presence (#2878 M3): systemd-disable
+/// it and remove it from `restore.json` units, so enabling one runner
+/// never leaves both to start at boot. The active-other case refuses
+/// earlier; a keeper serving another registry is never disabled
+/// (only this registry's restore listing is dropped). An unprovable
+/// boot presence refuses before anything is written, so that refusal
+/// changes nothing.
 fn clear_other_runner(
     registry: &Path,
     host: &dyn Host,
@@ -1906,43 +1908,52 @@ fn clear_other_runner(
     want_timer: bool,
 ) -> std::result::Result<(), String> {
     if want_timer {
-        remove_restore_units(registry, &[KEEPER_UNIT]).map_err(|error| {
-            format!("removing {KEEPER_UNIT} from restore.json units failed: {error}")
-        })?;
         match (facts.keeper_enabled, facts.keeper_serves) {
+            (Some(true), None) => {
+                return Err(format!(
+                    "{KEEPER_UNIT} is enabled for boot but cannot be proven to serve this registry; \
+                     next: inspect it with systemctl --user show {KEEPER_UNIT} -p ExecStart, \
+                     disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+                ));
+            }
+            (None, _) => {
+                return Err(format!(
+                    "cannot prove whether {KEEPER_UNIT} is enabled for boot; \
+                     next: run systemctl --user is-enabled {KEEPER_UNIT}, \
+                     disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+                ));
+            }
             (Some(true), Some(true)) => systemctl_ok(
                 &systemctl(host, &["disable", KEEPER_UNIT]),
                 "disabling the keeper for boot",
-            ),
-            (Some(true), None) => Err(format!(
-                "{KEEPER_UNIT} is enabled for boot but cannot be proven to serve this registry; \
-                 next: inspect it with systemctl --user show {KEEPER_UNIT} -p ExecStart, \
-                 disable it if it serves this registry, then rerun agentctl tabs enable --timer"
-            )),
-            (None, _) => Err(format!(
-                "cannot prove whether {KEEPER_UNIT} is enabled for boot; \
-                 next: run systemctl --user is-enabled {KEEPER_UNIT}, \
-                 disable it if it serves this registry, then rerun agentctl tabs enable --timer"
-            )),
-            _ => Ok(()),
+            )?,
+            _ => {}
         }
+        remove_restore_units(registry, &[KEEPER_UNIT])
+            .map(|_| ())
+            .map_err(|error| {
+                format!("removing {KEEPER_UNIT} from restore.json units failed: {error}")
+            })
     } else {
         let timer = timer_unit(registry);
         let service = timer_service_unit(registry);
-        remove_restore_units(registry, &[&timer, &service])
-            .map_err(|error| format!("removing {timer} from restore.json units failed: {error}"))?;
         match facts.timer_enabled {
+            None => {
+                return Err(format!(
+                    "cannot prove whether {timer} is enabled for boot; \
+                     next: run systemctl --user is-enabled {timer}, \
+                     disable it if it is enabled, then rerun agentctl tabs enable"
+                ));
+            }
             Some(true) => systemctl_ok(
                 &systemctl(host, &["disable", &timer]),
                 "disabling the timer for boot",
-            ),
-            None => Err(format!(
-                "cannot prove whether {timer} is enabled for boot; \
-                 next: run systemctl --user is-enabled {timer}, \
-                 disable it if it is enabled, then rerun agentctl tabs enable"
-            )),
-            Some(false) => Ok(()),
+            )?,
+            Some(false) => {}
         }
+        remove_restore_units(registry, &[&timer, &service])
+            .map(|_| ())
+            .map_err(|error| format!("removing {timer} from restore.json units failed: {error}"))
     }
 }
 
@@ -2660,6 +2671,7 @@ mod tests {
         keeper_enabled: std::cell::Cell<bool>,
         timer_enabled: std::cell::Cell<bool>,
         keeper_state_dir: std::cell::RefCell<Option<PathBuf>>,
+        keeper_show_fails: std::cell::Cell<bool>,
         timer_pass_done: std::cell::Cell<bool>,
         write_health_on_start: std::cell::Cell<bool>,
         fail_systemctl: std::cell::Cell<bool>,
@@ -2677,6 +2689,7 @@ mod tests {
                 keeper_enabled: std::cell::Cell::new(false),
                 timer_enabled: std::cell::Cell::new(false),
                 keeper_state_dir: std::cell::RefCell::new(None),
+                keeper_show_fails: std::cell::Cell::new(false),
                 timer_pass_done: std::cell::Cell::new(false),
                 write_health_on_start: std::cell::Cell::new(true),
                 fail_systemctl: std::cell::Cell::new(false),
@@ -2784,6 +2797,11 @@ mod tests {
                         }
                     }
                 }
+                "show" if unit == KEEPER_UNIT && self.keeper_show_fails.get() => CommandOutcome {
+                    status: Some(1),
+                    stdout: String::new(),
+                    stderr: "show failed".to_owned(),
+                },
                 "show" if unit == KEEPER_UNIT => ok(&format!(
                     "ExecStart={{ path=/bin/agentctl ; argv[]=/bin/agentctl --registry {} watch{} ; }}\n",
                     self.registry.display(),
@@ -3975,6 +3993,70 @@ mod tests {
             "{:?}",
             host.calls.borrow()
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enable_switch_refuses_before_writing_when_boot_presence_is_unprovable() {
+        // Keeper enabled for boot but its ExecStart cannot be read:
+        // enable --timer changes nothing, restore listing included.
+        let (root, registry, client) = clean_fixture("switch-unprovable-keeper");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        record_restore_unit(&registry, KEEPER_UNIT).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_enabled.set(true);
+        host.keeper_show_fails.set(true);
+        let before = dir_snapshot(&root);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, true),
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert!(
+            report.document["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot be proven to serve this registry"),
+            "{}",
+            report.document
+        );
+        assert_eq!(dir_snapshot(&root), before, "refusal wrote a file");
+        assert!(
+            host.mutating_calls().is_empty(),
+            "{:?}",
+            host.calls.borrow()
+        );
+        let _ = fs::remove_dir_all(root);
+        // systemctl cannot run at all: enable (keeper) cannot prove
+        // the timer's boot presence and changes nothing either.
+        let (root, registry, client) = clean_fixture("switch-unprovable-timer");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        record_restore_unit(&registry, &timer_unit(&registry)).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.fail_systemctl.set(true);
+        let before = dir_snapshot(&root);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, false),
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert!(
+            report.document["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot prove whether"),
+            "{}",
+            report.document
+        );
+        assert_eq!(dir_snapshot(&root), before, "refusal wrote a file");
         let _ = fs::remove_dir_all(root);
     }
 
