@@ -2264,6 +2264,54 @@ test("`#624 voice-page-modularity`: the thread's back gesture commits only a lon
   assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
 });
 
+test("the right column's controls mount past a control the page does not have, wiring every other one", () => {
+  const { mountSideControls } = CHANNEL_VIEW;
+  const log = [];
+  const nodes = {};
+  const target = (id) => (nodes[id] ||= { id, listeners: [],
+    addEventListener(type, listener) { this.listeners.push({ type, listener }); log.push(`listen ${id} ${type}`); },
+    removeEventListener(type, listener) { this.listeners = this.listeners.filter((one) => one.type !== type || one.listener !== listener); } });
+  // The lookup answers null for two controls, as `document.getElementById` does for an id the
+  // markup lacks: mounting must not throw the boot away with them.
+  const missing = new Set(["side-more-threads", "left side-search-replies", "left side-unpack-k"]);
+  const controls = mountSideControls({
+    byId: (id) => (missing.has(id) ? null : target(id)),
+    leftById: (id) => (missing.has(`left ${id}`) ? null : target(`left ${id}`)),
+    inThread: () => false,
+    backGesture: () => null,
+    setBackGesture: () => {},
+    claimClick: () => {},
+    closeThread: () => {},
+    toggleColumns: () => log.push("columns"),
+    closeSide: () => {},
+    threadCardIds: ["thread-card", "side-thread-card"],
+    threadCardPressed: () => {},
+    endCardFlightPart: () => {},
+    loadOlderThreads: () => log.push("older threads"),
+    searchReplies: () => log.push("replies"),
+    nextUnpack: () => log.push("unpack"),
+    unpackAll: () => {},
+    unpackLastK: () => {},
+    unpackLastKField: () => log.push("unpack k"),
+    toggleMainRows: () => {},
+    nextOrder: () => log.push("order"),
+  });
+  assert.deepStrictEqual(log, ["listen scroll-area pointerdown", "listen scroll-area pointerup", "listen scroll-area pointercancel",
+    "listen column-toggle click", "listen side-close click", "listen left thread-card click", "listen left side-thread-card click",
+    "listen left thread-card animationend", "listen left side-thread-card animationend", "listen left pane-discord animationend",
+    "listen left side-pane animationend", "listen left side-unpack click",
+    "listen left side-unpack-all click", "listen left side-unpack-lastk click",
+    "listen left side-main click", "listen left side-order click"],
+    "a missing control took its neighbours' listeners with it, or was wired anyway");
+  log.length = 0;
+  for (const id of ["column-toggle", "left side-unpack", "left side-order"]) {
+    for (const one of nodes[id].listeners.filter((l) => l.type === "click")) one.listener({});
+  }
+  assert.deepStrictEqual(log, ["columns", "unpack", "order"], "a wired control beside a missing one did not reach its act");
+  controls.unmount();
+  assert.ok(Object.values(nodes).every((one) => one.listeners.length === 0), "a listener outlived unmount");
+});
+
 test("`#890 voice-page-linked-highlight`: the linked message is marked on every drawing of its row until Esc, its × or another link puts the mark out", () => {
   const { createLinkedMark, LINKED_MARK_WORDS } = CHANNEL_VIEW;
   const element = (tag, className = "") => {

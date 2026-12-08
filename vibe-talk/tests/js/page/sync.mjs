@@ -7603,3 +7603,23 @@ test("`#2569 walk-boot-signin-stall`: the act that picks the opening screen thro
   assert.equal(page.el("screen-signin").hidden, false, "the opening screen's act threw and no screen came up");
   assert.deepStrictEqual(shown, ["Couldn't start the opening screen; the rest of the page works."]);
 });
+
+test("`#2569 walk-boot-signin-stall`: a right-column control the lookup cannot find does not take the boot down with it", async () => {
+  // The gate's page shards under load: mounting the right column's controls threw on a lookup
+  // that answered null, and the throw escaped the boot before any screen came up. The lookup
+  // answers null here for two of those controls, as `document.getElementById` does for an id
+  // the markup lacks; the page must still boot whole, those two controls simply unwired.
+  const shown = [];
+  const page = bootedPage(await brokenModule([
+    { file: "src/view/dom/shell.ts", find: "  return document.getElementById(standIn || id);\n",
+      replace: '  return id === "side-more-threads" ? null : document.getElementById(standIn || id);\n' },
+    { file: "src/view/channel/columnwork.ts", find: "    return document.getElementById(id) as HTMLElement;\n",
+      replace: '    return (id === "side-search-replies" ? null : document.getElementById(id)) as HTMLElement;\n' },
+  ]), shown);
+  await page.settle();
+  assert.equal(page.el("screen-signin").hidden, false, "no screen came up with two right-column controls missing");
+  assert.deepStrictEqual(shown, [], "the missing controls were said as a boot failure");
+  await signIn(page);
+  await showDiscord(page, [message({ id: "1", content: "still here" })]);
+  assert.equal(page.screen(), "main", "the page booted but could not be used");
+});

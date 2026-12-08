@@ -57,7 +57,16 @@ export interface SideControls {
 
 /** Mount the thread's back gesture and the right column's controls. */
 export function mountSideControls(deps: SideControlsDependencies): SideControls {
-  const { listen, unmount } = createListening();
+  const { listen: listenOn, unmount } = createListening();
+  // A control the page does not have is not wired, and the mounting goes on: the lookup answers
+  // null for an id the markup lacks (`document.getElementById`, whatever the lookup's type says),
+  // and a throw here would take the whole boot down before any screen comes up (`#2569
+  // walk-boot-signin-stall` is why no part of the boot may do that). A renamed id still fails
+  // loudly where it should: the suite's own lookup throws for an id the markup does not define,
+  // and the walks press these controls.
+  const listen = <Kind extends Event>(target: EventTarget | null, type: string, listener: (event: Kind) => void, options?: AddEventListenerOptions): void => {
+    if (target) listenOn(target, type, listener, options);
+  };
   const el = (id: string): HTMLElement => deps.byId(id);
   const leftEl = (id: string): HTMLElement => deps.leftById(id);
   // A thread's back gesture under way: a column's `entryState().backGesture` (`#624 voice-page-modularity`).
