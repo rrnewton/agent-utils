@@ -9801,7 +9801,7 @@ pub async fn pinned_threads(
                             .as_ref()
                             .and_then(|record| record.reply_count)
                             .or(counted),
-                        record.is_some_and(|record| {
+                        record.as_ref().is_some_and(|record| {
                             record.reply_count.is_some() && record.reply_count_exact
                         }),
                         Some(message),
