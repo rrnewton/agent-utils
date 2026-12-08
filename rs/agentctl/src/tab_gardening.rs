@@ -251,6 +251,44 @@ pub fn record_restore_unit(registry: &Path, unit: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Remove `units` from `restore.json` units so the next boot restore
+/// no longer starts them (#2878 M3). Returns whether anything was
+/// written.
+///
+/// # Errors
+///
+/// `restore.json` cannot be read, written, or reloaded after the write.
+pub fn remove_restore_units(registry: &Path, units: &[&str]) -> Result<bool> {
+    let path = registry.join(crate::restore::CONFIG_FILE);
+    let Some(mut doc) = read_json_opt(&path)? else {
+        return Ok(false);
+    };
+    let object = doc
+        .as_object_mut()
+        .ok_or_else(|| fail(format!("{} is not a JSON object", path.display())))?;
+    let Some(entries) = object.get_mut("units") else {
+        return Ok(false);
+    };
+    let entries = entries
+        .as_array_mut()
+        .ok_or_else(|| fail(format!("{} units is not an array", path.display())))?;
+    let before = entries.len();
+    entries.retain(|entry| !units.iter().any(|unit| entry.as_str() == Some(unit)));
+    if entries.len() == before {
+        return Ok(false);
+    }
+    write_json_atomic(&path, &doc)?;
+    let loaded = RestoreConfig::load(registry)?.units;
+    if units.iter().any(|unit| loaded.iter().any(|entry| entry == unit)) {
+        return Err(fail(format!(
+            "{} did not reload without units {}",
+            path.display(),
+            units.join(", ")
+        )));
+    }
+    Ok(true)
+}
+
 /// What `systemctl is-active` proved about one exact unit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UnitProbe {
@@ -291,6 +329,14 @@ pub struct RunnerFacts {
     /// Whether the active keeper serves this registry (`--registry` in
     /// its `ExecStart`); `None` when that cannot be proven.
     pub keeper_serves: Option<bool>,
+    /// Whether the keeper unit is systemd-enabled for boot; `None`
+    /// when the probe cannot run.
+    pub keeper_enabled: Option<bool>,
+    /// Whether the timer unit is systemd-enabled for boot; `None`
+    /// when the probe cannot run.
+    pub timer_enabled: Option<bool>,
+    /// Unit names `restore.json` lists for boot restore.
+    pub restore_units: Vec<String>,
     /// The watch health facts, when a health file was readable.
     pub health: Option<HealthFacts>,
     /// The effective `tab_hygiene` duty (config), when readable.
@@ -335,6 +381,19 @@ fn is_active(host: &dyn Host, unit: &str) -> UnitProbe {
     }
 }
 
+/// Whether one exact unit is systemd-enabled for boot (`is-enabled`
+/// answering an enabling state); `None` only when the probe cannot
+/// run at all. A unit with no unit file answers no enabling state
+/// and reads disabled: it cannot start at boot.
+fn is_enabled(host: &dyn Host, unit: &str) -> Option<bool> {
+    let outcome = systemctl(host, &["is-enabled", unit]);
+    outcome.status?;
+    Some(matches!(
+        outcome.stdout.trim(),
+        "enabled" | "enabled-runtime" | "linked" | "linked-runtime" | "alias"
+    ))
+}
+
 /// `systemctl show` properties of one exact unit; `None` when the
 /// command could not run at all.
 fn show_properties(
@@ -357,12 +416,20 @@ fn show_properties(
 /// The `--registry` value in an `ExecStart` rendering (either the
 /// `systemctl show` brace form or a plain command line).
 pub(crate) fn exec_registry(exec_start: &str) -> Option<PathBuf> {
+    exec_flag_value(exec_start, "--registry")
+}
+
+/// The value of one `--flag` in an `ExecStart` rendering.
+fn exec_flag_value(exec_start: &str, flag: &str) -> Option<PathBuf> {
     let mut words = exec_start.split_whitespace();
     while let Some(word) = words.next() {
-        if word == "--registry" {
+        if word == flag {
             return words.next().map(PathBuf::from);
         }
-        if let Some(value) = word.strip_prefix("--registry=") {
+        if let Some(value) = word
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
             return Some(PathBuf::from(value));
         }
     }
@@ -396,16 +463,25 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
     let keeper = is_active(host, KEEPER_UNIT);
     let timer_name = timer_unit(registry);
     let timer = is_active(host, &timer_name);
-    let keeper_serves = if keeper == UnitProbe::Active {
-        show_properties(host, KEEPER_UNIT, &["ExecStart"]).and_then(|props| {
-            props
-                .get("ExecStart")
-                .and_then(|exec| exec_registry(exec))
-                .map(|served| same_path(&served, registry))
-        })
-    } else {
-        None
-    };
+    let keeper_enabled = is_enabled(host, KEEPER_UNIT);
+    let timer_enabled = is_enabled(host, &timer_name);
+    // The keeper's ExecStart is read while it runs and while it is
+    // enabled for boot: which registry it serves (and the state
+    // directory its health lands in) decides boot presence too.
+    let (keeper_serves, keeper_state_dir) =
+        if keeper == UnitProbe::Active || keeper_enabled == Some(true) {
+            let exec = show_properties(host, KEEPER_UNIT, &["ExecStart"])
+                .and_then(|props| props.get("ExecStart").cloned());
+            (
+                exec.as_deref()
+                    .and_then(exec_registry)
+                    .map(|served| same_path(&served, registry)),
+                exec.as_deref()
+                    .and_then(|exec| exec_flag_value(exec, "--state-dir")),
+            )
+        } else {
+            (None, None)
+        };
     // The timer service's last result is judged only while its timer
     // runs; probing it otherwise would tax every status call.
     let (timer_service_failed, timer_never_ran) = if timer != UnitProbe::Active {
@@ -439,11 +515,33 @@ pub fn detect_runner(registry: &Path, host: &dyn Host, health_path: Option<&Path
         Ok(config) => (config.duties.tab_hygiene, true),
         Err(_) => (false, false),
     };
+    // A keeper running with a custom watch state directory writes
+    // its health there, not at the default path: fall back to the
+    // directory its unit names (#2878 status state-dir nit).
+    let health = health_facts(health_path).or_else(|| {
+        keeper_state_dir
+            .as_deref()
+            .and_then(|dir| health_facts(Some(&dir.join("health.json"))))
+    });
+    let restore_units = read_json_opt(&registry.join(crate::restore::CONFIG_FILE))
+        .ok()
+        .flatten()
+        .and_then(|doc| doc.get("units").and_then(Value::as_array).cloned())
+        .map(|units| {
+            units
+                .iter()
+                .filter_map(|unit| unit.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
     RunnerFacts {
         keeper,
         timer,
         keeper_serves,
-        health: health_facts(health_path),
+        keeper_enabled,
+        timer_enabled,
+        restore_units,
+        health,
         duty_on,
         duty_known,
         pin: read_pin(registry),
@@ -505,6 +603,26 @@ fn health_problem(facts: &RunnerFacts) -> Option<String> {
             None => Some("the watch health file names no tab_hygiene duty".to_owned()),
         },
     }
+}
+
+/// Whether the keeper will start at boot for this registry: systemd-
+/// enabled with an `ExecStart` serving it, or listed in this
+/// registry's `restore.json` units without serving another registry.
+fn keeper_boot_present(facts: &RunnerFacts) -> bool {
+    (facts.keeper_enabled == Some(true) && facts.keeper_serves == Some(true))
+        || (facts.restore_units.iter().any(|unit| unit == KEEPER_UNIT)
+            && facts.keeper_serves != Some(false))
+}
+
+/// Whether the timer will start at boot: systemd-enabled, or listed
+/// in `restore.json` units. The timer unit name is per-registry, so
+/// either presence is this registry's.
+fn timer_boot_present(facts: &RunnerFacts, registry: &Path) -> bool {
+    facts.timer_enabled == Some(true)
+        || facts
+            .restore_units
+            .iter()
+            .any(|unit| unit == &timer_unit(registry) || unit == &timer_service_unit(registry))
 }
 
 /// Judge runner facts into a state. Pure, so every surface (status,
@@ -601,6 +719,21 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
                 unit: Some(KEEPER_UNIT.to_owned()),
                 detail: problem.clone(),
                 problem: Some(problem),
+                unknown_reason: None,
+                last_pass,
+            },
+            // On, but the timer also starts at boot (#2878 M3): the
+            // next boot would run both runners. `tabs enable`
+            // clears the timer's boot presence.
+            None if timer_boot_present(facts, registry) => RunnerVerdict {
+                state: "on",
+                via: "watch",
+                unit: Some(KEEPER_UNIT.to_owned()),
+                detail: "the keeper is active and its health is fresh with tab_hygiene on"
+                    .to_owned(),
+                problem: Some(format!(
+                    "{timer_name} is enabled for boot while {KEEPER_UNIT} gardens; exactly one runner may garden a registry"
+                )),
                 unknown_reason: None,
                 last_pass,
             },
@@ -722,12 +855,19 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
                 last_pass,
             };
         }
+        // On, but the keeper also starts at boot (#2878 M3):
+        // `tabs enable --timer` clears its boot presence.
+        let problem = keeper_boot_present(facts).then(|| {
+            format!(
+                "{KEEPER_UNIT} is enabled for boot while {timer_name} gardens; exactly one runner may garden a registry"
+            )
+        });
         return RunnerVerdict {
             state: "on",
             via: "timer",
             unit: Some(timer_name),
             detail: "the tab-hygiene timer is active and its last pass completed".to_owned(),
-            problem: None,
+            problem,
             unknown_reason: None,
             last_pass,
         };
@@ -918,10 +1058,26 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
             None,
         ));
     } else if let Some(problem) = &facts.verdict.problem {
+        // Both runners active (#2878 S7): `tabs enable` refuses in
+        // that state, so the fix names disabling one runner first.
+        let both_active = facts.runner["keeper"]["active"] == true
+            && facts.runner["timer"]["active"] == true;
+        let fix = if both_active {
+            format!(
+                "disable one runner: systemctl --user disable --now {} to keep the keeper, \
+                 or systemctl --user disable --now {KEEPER_UNIT} to keep the timer, \
+                 then rerun agentctl tabs check",
+                facts.runner["timer"]["unit"]
+                    .as_str()
+                    .unwrap_or("the tab-hygiene timer")
+            )
+        } else {
+            ENABLE_FIX.to_owned()
+        };
         violations.push(CheckRow::new(
             "hygiene-daemon-dead",
             format!("{problem}; {}", facts.verdict.detail),
-            Some(ENABLE_FIX.to_owned()),
+            Some(fix),
         ));
     } else if let Some(reason) = &facts.verdict.unknown_reason {
         unproven.push(CheckRow::new(
@@ -1650,6 +1806,57 @@ fn state_command(registry: &Path) -> String {
     format!("agentctl --registry {} tabs check", registry.display())
 }
 
+/// Clear the other runner's boot presence (#2878 M3): remove it from
+/// `restore.json` units and systemd-disable it, so enabling one
+/// runner never leaves both to start at boot. The active-other case
+/// refuses earlier; a keeper serving another registry is never
+/// disabled (only this registry's restore listing is dropped).
+fn clear_other_runner(
+    registry: &Path,
+    host: &dyn Host,
+    facts: &RunnerFacts,
+    want_timer: bool,
+) -> std::result::Result<(), String> {
+    if want_timer {
+        remove_restore_units(registry, &[KEEPER_UNIT])
+            .map_err(|error| format!("removing {KEEPER_UNIT} from restore.json units failed: {error}"))?;
+        match (facts.keeper_enabled, facts.keeper_serves) {
+            (Some(true), Some(true)) => systemctl_ok(
+                &systemctl(host, &["disable", KEEPER_UNIT]),
+                "disabling the keeper for boot",
+            ),
+            (Some(true), None) => Err(format!(
+                "{KEEPER_UNIT} is enabled for boot but cannot be proven to serve this registry; \
+                 next: inspect it with systemctl --user show {KEEPER_UNIT} -p ExecStart, \
+                 disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+            )),
+            (None, _) => Err(format!(
+                "cannot prove whether {KEEPER_UNIT} is enabled for boot; \
+                 next: run systemctl --user is-enabled {KEEPER_UNIT}, \
+                 disable it if it serves this registry, then rerun agentctl tabs enable --timer"
+            )),
+            _ => Ok(()),
+        }
+    } else {
+        let timer = timer_unit(registry);
+        let service = timer_service_unit(registry);
+        remove_restore_units(registry, &[&timer, &service])
+            .map_err(|error| format!("removing {timer} from restore.json units failed: {error}"))?;
+        match facts.timer_enabled {
+            Some(true) => systemctl_ok(
+                &systemctl(host, &["disable", &timer]),
+                "disabling the timer for boot",
+            ),
+            None => Err(format!(
+                "cannot prove whether {timer} is enabled for boot; \
+                 next: run systemctl --user is-enabled {timer}, \
+                 disable it if it is enabled, then rerun agentctl tabs enable"
+            )),
+            Some(false) => Ok(()),
+        }
+    }
+}
+
 fn systemctl_ok(outcome: &CommandOutcome, what: &str) -> std::result::Result<(), String> {
     if outcome.status == Some(0) {
         return Ok(());
@@ -1850,6 +2057,25 @@ fn finish_enable(
         return refused(format!(
             "a proposed close fails the close-time re-check rules: {reason}"
         ));
+    }
+    // Exactly one runner at boot too (#2878 M3): a stopped other
+    // runner that is systemd-enabled or restore-listed would
+    // resurrect beside the new one, so clear its boot presence
+    // before installing. A failure here reports like any post-gate
+    // failure and starts nothing.
+    if let Err(error) = clear_other_runner(registry, host, &facts, options.timer) {
+        return CommandReport {
+            document: json!({
+                "schema": ENABLE_SCHEMA,
+                "enabled": false,
+                "error": error,
+                "dry_run": dry.listing,
+                "unit": desired_unit,
+                "runner": runner_name,
+                "tab_hygiene": status_object(&facts, &verdict),
+            }),
+            exit_code: 1,
+        };
     }
     let install_options = crate::units::InstallOptions {
         dest: options.dest.clone(),
@@ -2292,6 +2518,9 @@ mod tests {
         health_path: PathBuf,
         keeper_active: std::cell::Cell<bool>,
         timer_active: std::cell::Cell<bool>,
+        keeper_enabled: std::cell::Cell<bool>,
+        timer_enabled: std::cell::Cell<bool>,
+        keeper_state_dir: std::cell::RefCell<Option<PathBuf>>,
         timer_pass_done: std::cell::Cell<bool>,
         write_health_on_start: std::cell::Cell<bool>,
         fail_systemctl: std::cell::Cell<bool>,
@@ -2306,6 +2535,9 @@ mod tests {
                 health_path: health_path.to_path_buf(),
                 keeper_active: std::cell::Cell::new(false),
                 timer_active: std::cell::Cell::new(false),
+                keeper_enabled: std::cell::Cell::new(false),
+                timer_enabled: std::cell::Cell::new(false),
+                keeper_state_dir: std::cell::RefCell::new(None),
                 timer_pass_done: std::cell::Cell::new(false),
                 write_health_on_start: std::cell::Cell::new(true),
                 fail_systemctl: std::cell::Cell::new(false),
@@ -2352,6 +2584,7 @@ mod tests {
 
         fn keeper_healthy(&self) {
             self.keeper_active.set(true);
+            self.keeper_enabled.set(true);
             self.write_health(NOW);
         }
     }
@@ -2399,16 +2632,43 @@ mod tests {
                         }
                     }
                 }
+                "is-enabled" => {
+                    let enabled = (unit == KEEPER_UNIT && self.keeper_enabled.get())
+                        || (unit == timer_unit(&self.registry) && self.timer_enabled.get());
+                    if enabled {
+                        ok("enabled\n")
+                    } else {
+                        CommandOutcome {
+                            status: Some(1),
+                            stdout: "disabled\n".to_owned(),
+                            stderr: String::new(),
+                        }
+                    }
+                }
                 "show" if unit == KEEPER_UNIT => ok(&format!(
-                    "ExecStart={{ path=/bin/agentctl ; argv[]=/bin/agentctl --registry {} watch ; }}\n",
-                    self.registry.display()
+                    "ExecStart={{ path=/bin/agentctl ; argv[]=/bin/agentctl --registry {} watch{} ; }}\n",
+                    self.registry.display(),
+                    self.keeper_state_dir
+                        .borrow()
+                        .as_ref()
+                        .map(|dir| format!(" --state-dir {}", dir.display()))
+                        .unwrap_or_default()
                 )),
                 "show" => ok(if self.timer_pass_done.get() {
                     "Result=success\nExecMainStatus=0\nExecMainStartTimestamp=2026-12-08 00:00:00 UTC\n"
                 } else {
                     "Result=success\nExecMainStatus=0\nExecMainStartTimestamp=\n"
                 }),
-                "daemon-reload" | "enable" => ok(""),
+                "daemon-reload" => ok(""),
+                "enable" => {
+                    if unit == KEEPER_UNIT {
+                        self.keeper_enabled.set(true);
+                    }
+                    if unit == timer_unit(&self.registry) {
+                        self.timer_enabled.set(true);
+                    }
+                    ok("")
+                }
                 "start" | "restart" if unit == KEEPER_UNIT => {
                     self.keeper_active.set(true);
                     if self.write_health_on_start.get() {
@@ -2438,7 +2698,17 @@ mod tests {
                     ok("")
                 }
                 "disable" => {
-                    self.timer_active.set(false);
+                    // The unit is the last word: `disable --now UNIT`
+                    // and `disable UNIT` both land here.
+                    let disabled = argv.last().map(String::as_str).unwrap_or_default();
+                    if disabled == KEEPER_UNIT {
+                        self.keeper_active.set(false);
+                        self.keeper_enabled.set(false);
+                    }
+                    if disabled == timer_unit(&self.registry) {
+                        self.timer_active.set(false);
+                        self.timer_enabled.set(false);
+                    }
                     ok("")
                 }
                 _ => ok(""),
@@ -2596,6 +2866,9 @@ mod tests {
             keeper: UnitProbe::Inactive,
             timer: UnitProbe::Inactive,
             keeper_serves: None,
+            keeper_enabled: None,
+            timer_enabled: None,
+            restore_units: Vec::new(),
             health: None,
             duty_on: true,
             duty_known: true,
@@ -2699,6 +2972,33 @@ mod tests {
         let verdict = runner_verdict(&both, registry);
         assert_eq!(verdict.state, "on");
         assert!(verdict.problem.unwrap().contains("exactly one runner"));
+        // Boot presence alone is the same conflict (#2878 M3): a
+        // healthy keeper beside a boot-enabled timer reads on with
+        // the boot problem, and a timer pass beside a restore-listed
+        // keeper does too.
+        let mut boot_both = on.clone();
+        boot_both.timer_enabled = Some(true);
+        let verdict = runner_verdict(&boot_both, registry);
+        assert_eq!(verdict.state, "on", "{verdict:?}");
+        assert!(
+            verdict.problem.as_deref().unwrap().contains("enabled for boot"),
+            "{verdict:?}"
+        );
+        let mut timer_boot_both = facts();
+        timer_boot_both.timer = UnitProbe::Active;
+        timer_boot_both.timer_last_pass = Some(NOW - 60.0);
+        timer_boot_both.timer_pass_boot = Some(BOOT.to_owned());
+        timer_boot_both.restore_units = vec![KEEPER_UNIT.to_owned()];
+        let verdict = runner_verdict(&timer_boot_both, registry);
+        assert_eq!(verdict.state, "on", "{verdict:?}");
+        assert!(
+            verdict.problem.as_deref().unwrap().contains("enabled for boot"),
+            "{verdict:?}"
+        );
+        // A keeper enabled for another registry is no boot conflict.
+        timer_boot_both.keeper_serves = Some(false);
+        timer_boot_both.keeper_enabled = Some(true);
+        assert_eq!(runner_verdict(&timer_boot_both, registry).problem, None);
         // Pin: pinned-off, no problem, no warning.
         let mut pinned = facts();
         pinned.pin = PinState::Present("manual layout".to_owned());
@@ -2822,6 +3122,26 @@ mod tests {
         let (violations, _, _, exit) = evaluate_check(&dead);
         assert_eq!(exit, 1);
         assert_eq!(names(&violations), ["hygiene-daemon-dead"]);
+        assert_eq!(violations[0].fix.as_deref(), Some(ENABLE_FIX));
+        // Both runners active: the fix disables one runner, because
+        // `tabs enable` refuses in that state (#2878 S7).
+        let mut both_active = check_facts();
+        let mut both_facts = facts();
+        both_facts.keeper = UnitProbe::Active;
+        both_facts.keeper_serves = Some(true);
+        both_facts.timer = UnitProbe::Active;
+        both_active.verdict = runner_verdict(&both_facts, Path::new("/reg"));
+        both_active.runner = json!({
+            "via": "watch",
+            "keeper": {"unit": KEEPER_UNIT, "active": true},
+            "timer": {"unit": "agentctl-tab-hygiene-x.timer", "active": true},
+        });
+        let (violations, _, _, exit) = evaluate_check(&both_active);
+        assert_eq!(exit, 1);
+        let fix = violations[0].fix.as_deref().unwrap();
+        assert!(fix.contains("disable one runner"), "{fix}");
+        assert!(fix.contains("agentctl-tab-hygiene-x.timer"), "{fix}");
+        assert!(fix.contains(KEEPER_UNIT), "{fix}");
         // Unproven alone exits 2; a proven violation wins over it.
         let mut unproven_only = check_facts();
         unproven_only.incomplete = vec!["record lane-a unreadable".to_owned()];
@@ -3212,6 +3532,97 @@ mod tests {
         );
         assert_eq!(report.exit_code, 1);
         assert!(host.mutating_calls().is_empty());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enable_switch_clears_the_other_runners_boot_presence() {
+        // Keeper stopped but boot-present; enable --timer clears it.
+        let (root, registry, client) = clean_fixture("switch-timer");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        record_restore_unit(&registry, KEEPER_UNIT).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_enabled.set(true);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, true),
+        );
+        assert_eq!(report.exit_code, 0, "{}", report.document);
+        let units = RestoreConfig::load(&registry).unwrap().units;
+        assert!(!units.contains(&KEEPER_UNIT.to_owned()), "{units:?}");
+        assert!(units.contains(&timer_unit(&registry)), "{units:?}");
+        assert!(!host.keeper_enabled.get(), "keeper still boot-enabled");
+        assert!(
+            host.mutating_calls().iter().any(|argv| {
+                argv.iter().any(|arg| arg == "disable")
+                    && argv.last().map(String::as_str) == Some(KEEPER_UNIT)
+            }),
+            "{:?}",
+            host.calls.borrow()
+        );
+        let _ = fs::remove_dir_all(root);
+        // Timer stopped but boot-present; enable (keeper) clears it.
+        let (root, registry, client) = clean_fixture("switch-keeper");
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        record_restore_unit(&registry, &timer_unit(&registry)).unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.timer_enabled.set(true);
+        let report = tabs_enable(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            &enable_options(&root, false),
+        );
+        assert_eq!(report.exit_code, 0, "{}", report.document);
+        let units = RestoreConfig::load(&registry).unwrap().units;
+        assert!(!units.contains(&timer_unit(&registry)), "{units:?}");
+        assert!(units.contains(&KEEPER_UNIT.to_owned()), "{units:?}");
+        assert!(!host.timer_enabled.get(), "timer still boot-enabled");
+        assert!(
+            host.mutating_calls().iter().any(|argv| {
+                argv.iter().any(|arg| arg == "disable")
+                    && argv.last().map(String::as_str) == Some(timer_unit(&registry).as_str())
+            }),
+            "{:?}",
+            host.calls.borrow()
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn status_reads_health_from_the_keepers_state_dir() {
+        // The default health path holds nothing; the keeper unit
+        // names a custom state directory holding fresh health.
+        let (root, registry, _client) = clean_fixture("state-dir");
+        let custom = root.join("custom-watch");
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(
+            custom.join("health.json"),
+            json!({
+                "schema": "agentctl-watch-health/v1",
+                "checked_at": NOW,
+                "boot_id": BOOT,
+                "duties": {"tab_hygiene": true},
+                "ok": true,
+                "closed_bare_shells": [],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_active.set(true);
+        host.keeper_enabled.set(true);
+        *host.keeper_state_dir.borrow_mut() = Some(custom);
+        let (_facts, verdict, object) =
+            status_for(&registry, &host, Some(&root.join("watch/health.json")));
+        assert_eq!(verdict.state, "on", "{verdict:?}");
+        assert_eq!(object["via"], "watch");
         let _ = fs::remove_dir_all(root);
     }
 

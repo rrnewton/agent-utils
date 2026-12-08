@@ -73,12 +73,16 @@ def _show(unit: str, properties: str) -> dict[str, str] | None:
 
 
 def _exec_registry(exec_start: str) -> str | None:
+    return _exec_flag_value(exec_start, "--registry")
+
+
+def _exec_flag_value(exec_start: str, flag: str) -> str | None:
     words = iter(exec_start.split())
     for word in words:
-        if word == "--registry":
+        if word == flag:
             return next(words, None)
-        if word.startswith("--registry="):
-            return word[len("--registry=") :]
+        if word.startswith(flag + "="):
+            return word[len(flag) + 1 :]
     return None
 
 
@@ -492,17 +496,25 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
     keeper_active = keeper == "active"
     timer_active = timer == "active"
     keeper_serves: bool | None = None
+    keeper_state_dir: str | None = None
     if keeper_active:
         props = _show(KEEPER_UNIT, "ExecStart")
         if props is not None:
             served = _exec_registry(props.get("ExecStart", ""))
             if served is not None:
                 keeper_serves = _same_path(served, registry)
+            keeper_state_dir = _exec_flag_value(props.get("ExecStart", ""), "--state-dir")
     keeper_ours = keeper_active and keeper_serves is True
     health: dict[str, object] | None = None
     health_path = _health_path()
     if health_path is not None:
         _ok, document = _read_json(health_path)
+        if isinstance(document, dict):
+            health = {str(key): value for key, value in document.items()}
+    if health is None and keeper_state_dir:
+        # A keeper with a custom watch state directory writes its
+        # health there, not at the default path.
+        _ok, document = _read_json(Path(keeper_state_dir) / "health.json")
         if isinstance(document, dict):
             health = {str(key): value for key, value in document.items()}
     duty_on, duty_known = _duty(registry)

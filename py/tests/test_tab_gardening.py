@@ -280,6 +280,26 @@ def test_invalid_configs_the_rust_loader_rejects_are_unknown(
     assert tab_hygiene_status(registry)["state"] == "unknown"
 
 
+def test_status_reads_health_from_the_keepers_state_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    custom = tmp_path / "custom-watch"
+    custom.mkdir()
+    (custom / "health.json").write_text(json.dumps({
+        "checked_at": time.time(),
+        "boot_id": _boot(),
+        "duties": {"tab_hygiene": True},
+        "closed_bare_shells": [],
+    }))
+    _fake_systemctl(
+        tmp_path, monkeypatch, keeper=True, registry=registry,
+        keeper_state_dir=custom,
+    )
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    assert tab_hygiene_status(registry)["state"] == "on"
+
+
 def test_relative_xdg_state_home_falls_back_to_home(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
