@@ -62,7 +62,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import offline_cache_browser as fixture
-from offline_cache_browser import TOKEN, FakeApi, check, handler_for, said
+from offline_cache_browser import TOKEN, FakeApi, Json, check, handler_for, said
 import page_sources
 
 if TYPE_CHECKING:
@@ -528,7 +528,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 check(num(frame, "mountHeight") > 80
                       and num(frame, "mountBottom") <= num(frame, "bandBottom") + 2
                       and (num(frame, "mountTop") >= num(frame, "bandTop") - 2
-                           or (frame["footDocked"] and num(frame, "mountBottom") >= num(frame, "bandBottom") - 2)),
+                           or (bool(frame["footDocked"]) and num(frame, "mountBottom") >= num(frame, "bandBottom") - 2)),
                       f"{label} {phase}: the box is not visible in the column: {frame}")
                 # Two lines in the band, a pixel's tolerance: a minimum-height box in
                 # a band shorter than itself clips its first line by a hair.
