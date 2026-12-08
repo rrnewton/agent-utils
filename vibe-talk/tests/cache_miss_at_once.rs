@@ -93,6 +93,7 @@ fn thread_record(root: &MessageId, is_root: bool, count: Option<u64>) -> Message
         pinned: None,
         root_done: None,
         replies_done: None,
+        binding: None,
     }
 }
 
@@ -450,6 +451,10 @@ async fn threads_being_read_answers_at_once_and_the_event_folds_the_list() {
         .expect("the event is readable");
     assert_eq!(event.channel_id, chan());
     assert_eq!(event.threads.len(), 2, "{event:?}");
+    assert!(
+        event.threads.iter().all(|summary| summary.pinned.is_some()),
+        "the event's summaries carry the serve-time facts a list read stamps: {event:?}"
+    );
     assert!(event.next_before.is_some(), "the way back rides the event");
     assert!(event.has_more);
     assert_eq!(d.reads(TimelineView::Threads), 1, "no further page request");
@@ -468,6 +473,9 @@ async fn threads_being_read_answers_at_once_and_the_event_folds_the_list() {
 #[tokio::test]
 async fn a_counts_miss_keeps_its_fail_fast_error() {
     let d = deployment("miss-counts", true).await;
+    // Held upstream, so the counts deadline passes with the read still running: the
+    // fail-fast error is the contract, not a race against a prompt answer.
+    let held = d.chat.hold_next_timeline();
     let (status, body) = tokio::time::timeout(
         WAIT,
         call(
@@ -485,6 +493,7 @@ async fn a_counts_miss_keeps_its_fail_fast_error() {
         "the fail-fast error, not an empty page: {body}"
     );
     assert_eq!(d.reads(TimelineView::Flat), 1, "one upstream read was started");
+    held.release.send(()).expect("the upstream read is waiting");
 }
 
 #[tokio::test]

@@ -2614,7 +2614,6 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<DeleteComposerDraftRequest>(),
         // `#2264 vibe-talk-all-view-older-load-stuck`. Appended, for the same reason.
         generator.subschema_for::<LiveOlderEvent>(),
-        generator.subschema_for::<LiveThreadsEvent>(),
         // `#2279 vibe-talk-post-facto-labels`. Appended, for the same reason.
         generator.subschema_for::<LiveLabelsEvent>(),
         generator.subschema_for::<MessageLabelRequest>(),
@@ -2630,6 +2629,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<PinnedThreadsResponse>(),
         // `#2927 goto-message`. Appended, for the same reason.
         generator.subschema_for::<ShortRefResponse>(),
+        // `#2848 cache-miss-at-once`. Appended, for the same reason.
+        generator.subschema_for::<LiveThreadsEvent>(),
     ]
 }
 

@@ -40,6 +40,9 @@ mod bookmark;
 #[path = "cache_bench.rs"]
 mod cache_bench;
 
+#[path = "cache_miss_at_once.rs"]
+mod cache_miss_at_once;
+
 #[path = "cache_source.rs"]
 mod cache_source;
 

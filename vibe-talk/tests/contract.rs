@@ -20,7 +20,8 @@ use vibe_talk::contract::{
     ClientSettings, CommittedPostResponse, ComposerDraft, ComposerDrafts,
     DeleteComposerDraftRequest, DraftScope, LabelCount, LabelGroupRequest, LabelGroupsResponse,
     LabelsResponse, LiveDeleteEvent, LiveDelivery, LiveLabelsEvent, LiveMessageEvent,
-    LiveOlderEvent, LiveResetEvent, LiveSummariesHealthEvent, MessageCacheHistory,
+    LiveOlderEvent, LiveResetEvent, LiveSummariesHealthEvent, LiveThreadsEvent,
+    MessageCacheHistory,
     MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest,
     MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost, PendingPostResponse,
     PinChangeResponse, PinnedThreadsResponse, PinsResponse, ProposalSettled, ProviderDescription,
@@ -1006,6 +1007,23 @@ fn samples() -> Value {
                 kind: "message".into(),
                 message: Some("900100000000000001".into()),
                 thread: None,
+            }),
+        ],
+        // `#2848 cache-miss-at-once`: the landed list with its way back, and an empty one.
+        "LiveThreadsEvent": [
+            to(&LiveThreadsEvent {
+                channel_id: vibe_talk::model::ChannelId("100".into()),
+                threads: vec![thread_summary(Some(plain.clone()))],
+                next_before: Some("vt-served.cursor".into()),
+                has_more: true,
+                observed_ms: 1_790_000_000_000,
+            }),
+            to(&LiveThreadsEvent {
+                channel_id: vibe_talk::model::ChannelId("100".into()),
+                threads: Vec::new(),
+                next_before: None,
+                has_more: false,
+                observed_ms: 1_790_000_000_000,
             }),
         ],
         "MessageLabelsResponse": [

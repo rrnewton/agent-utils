@@ -1731,6 +1731,40 @@ declare namespace VibeTalk {
   }
 
   /**
+   * The data of a live stream `threads` event: an upstream thread-list read begun behind a
+   * dated answer landed, and these are its summaries. `#2848 cache-miss-at-once`: a list
+   * read the copy could not answer (or could answer only without a way back) is answered
+   * at once saying older threads are being read, and this event carries what the behind
+   * read brought — summaries and the way back — so the page folds them into its list with
+   * no further request. Carried with no `id`, as a settings or older event has none, so it
+   * never moves a resume cursor; a page that missed it learns the same list from its next
+   * list read, which the copy then answers.
+   */
+  interface LiveThreadsEvent {
+    /**
+     * Channel whose thread list was read.
+     */
+    channel_id: ChannelId;
+    /**
+     * Whether older threads exist past `next_before`.
+     */
+    has_more: boolean;
+    /**
+     * The list's way back to older threads, when it has one.
+     */
+    next_before?: string | null;
+    /**
+     * When the read that brought these began, local milliseconds: what the summaries
+     * are as of.
+     */
+    observed_ms: number;
+    /**
+     * The summaries the read brought, oldest activity first.
+     */
+    threads: ThreadSummary[];
+  }
+
+  /**
    * One chat message as the rest of the server sees it.
    */
   interface Message {
@@ -3226,42 +3260,6 @@ declare namespace VibeTalk {
   }
 
   /**
-   * What a typed reference names: `GET /api/v1/channels/{id}/short-refs/resolve`.
-   * `#2927 goto-message`.
-   *
-   * The "Go to message" modal's one read: a short-reference number, a thread
-   * slug, or a pasted chat link resolved to the message or thread it names, in
-   * this server's ids, so the page can take the same jump a tapped short
-   * reference takes. Numbers resolve strictly in the channel named; a pasted
-   * link names its own channel, which the answer carries. A reference that
-   * resolves to nothing is refused with plain words for the modal, never a
-   * guess.
-   */
-  interface ShortRefResponse {
-    /**
-     * The channel the reference names, as configured here.
-     */
-    channel: ChannelInfo;
-    /**
-     * `message` or `thread`: which jump the page takes.
-     */
-    kind: string;
-    /**
-     * The message's id here; absent for a thread reference.
-     */
-    message: string | null;
-    /**
-     * The chat service's key (`slack`, `discord`, `gchat`), as a drawn
-     * link's mark names it.
-     */
-    service: string;
-    /**
-     * The thread's root id; absent for a message on the channel's timeline.
-     */
-    thread: string | null;
-  }
-
-  /**
    * How the voice page holds its own messages while the owner is speaking. `#512
    * voice-recap-private-stack`.
    *
@@ -4537,7 +4535,7 @@ declare namespace VibeTalk {
     ChannelLayoutResponse: ChannelLayoutResponse;
     LiveSummariesHealthEvent: LiveSummariesHealthEvent;
     PinnedThreadsResponse: PinnedThreadsResponse;
-    ShortRefResponse: ShortRefResponse;
+    LiveThreadsEvent: LiveThreadsEvent;
   }
 
   /** A contract type a peer may extend with new `type` tags. */

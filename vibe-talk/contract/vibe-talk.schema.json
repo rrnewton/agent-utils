@@ -2294,6 +2294,45 @@
       ],
       "type": "object"
     },
+    "LiveThreadsEvent": {
+      "description": "The data of a live stream `threads` event: an upstream thread-list read begun behind a\ndated answer landed, and these are its summaries. `#2848 cache-miss-at-once`: a list\nread the copy could not answer (or could answer only without a way back) is answered\nat once saying older threads are being read, and this event carries what the behind\nread brought — summaries and the way back — so the page folds them into its list with\nno further request. Carried with no `id`, as a settings or older event has none, so it\nnever moves a resume cursor; a page that missed it learns the same list from its next\nlist read, which the copy then answers.",
+      "properties": {
+        "channel_id": {
+          "$ref": "#/$defs/ChannelId",
+          "description": "Channel whose thread list was read."
+        },
+        "has_more": {
+          "description": "Whether older threads exist past `next_before`.",
+          "type": "boolean"
+        },
+        "next_before": {
+          "description": "The list's way back to older threads, when it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "observed_ms": {
+          "description": "When the read that brought these began, local milliseconds: what the summaries\nare as of.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "threads": {
+          "description": "The summaries the read brought, oldest activity first.",
+          "items": {
+            "$ref": "#/$defs/ThreadSummary"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "channel_id",
+        "threads",
+        "has_more",
+        "observed_ms"
+      ],
+      "type": "object"
+    },
     "Message": {
       "description": "One chat message as the rest of the server sees it.",
       "properties": {
@@ -4105,45 +4144,6 @@
         "transport",
         "system_prompt_applied",
         "instructions_applied"
-      ],
-      "type": "object"
-    },
-    "ShortRefResponse": {
-      "description": "What a typed reference names: `GET /api/v1/channels/{id}/short-refs/resolve`.\n`#2927 goto-message`.\n\nThe \"Go to message\" modal's one read: a short-reference number, a thread\nslug, or a pasted chat link resolved to the message or thread it names, in\nthis server's ids, so the page can take the same jump a tapped short\nreference takes. Numbers resolve strictly in the channel named; a pasted\nlink names its own channel, which the answer carries. A reference that\nresolves to nothing is refused with plain words for the modal, never a\nguess.",
-      "properties": {
-        "channel": {
-          "$ref": "#/$defs/ChannelInfo",
-          "description": "The channel the reference names, as configured here."
-        },
-        "kind": {
-          "description": "`message` or `thread`: which jump the page takes.",
-          "type": "string"
-        },
-        "message": {
-          "description": "The message's id here; absent for a thread reference.",
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "service": {
-          "description": "The chat service's key (`slack`, `discord`, `gchat`), as a drawn\nlink's mark names it.",
-          "type": "string"
-        },
-        "thread": {
-          "description": "The thread's root id; absent for a message on the channel's timeline.",
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "channel",
-        "service",
-        "kind",
-        "message",
-        "thread"
       ],
       "type": "object"
     },
@@ -6133,7 +6133,7 @@
       "$ref": "#/$defs/PinnedThreadsResponse"
     },
     {
-      "$ref": "#/$defs/ShortRefResponse"
+      "$ref": "#/$defs/LiveThreadsEvent"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

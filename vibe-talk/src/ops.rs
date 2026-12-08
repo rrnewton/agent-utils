@@ -3143,6 +3143,7 @@ async fn read_or_stand_in(
                         next_before: None,
                         notice: list.then(|| THREADS_BEING_READ.to_owned()),
                         reaches_start: false,
+                        incomplete: None,
                     },
                     why: Some(CACHE_MISS),
                     dated: true,
@@ -3307,7 +3308,12 @@ fn behind_read_wanted(
 /// request (`#2848 cache-miss-at-once`). A message already out is not published again (the
 /// hub remembers what it published); a summary's root goes out as a message first, so Main
 /// gains the row the card stands on.
-fn publish_behind_page(
+/// Publish what a behind read brought that the dated answer had not: its new messages
+/// as message events, and for a Threads read the landed list as a `threads` event.
+/// The page is stamped with the serve-time thread facts first (`#2919`: binding,
+/// pinned, root_done), as a served list read stamps its summaries, so the event's
+/// summaries order and mark exactly as the read that brought them would have.
+async fn publish_behind_page(
     state: &AppState,
     channel: &ChannelId,
     request: &crate::threads::TimelineRequest,
@@ -3315,6 +3321,9 @@ fn publish_behind_page(
     served: &[Message],
     observed_ms: i64,
 ) {
+    let mut stamped = page.clone();
+    attach_thread_facts(state, channel, &mut stamped).await;
+    let page = &stamped;
     for message in &page.messages {
         if served.iter().any(|was| was.id == message.id) {
             continue;
@@ -3398,7 +3407,8 @@ fn spawn_behind_cache_first(
                 Ok((page, position)) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
                     note_upstream_read(&state.message_cache, &channel, &request, &page, noted_ms);
-                    publish_behind_page(&state, &channel, &request, &page, &served, noted_ms);
+                    publish_behind_page(&state, &channel, &request, &page, &served, noted_ms)
+                        .await;
                     let owed = page.owed_threads.clone();
                     let retry_served = page.messages.clone();
                     let retry_key = key.clone();
@@ -3595,7 +3605,8 @@ fn spawn_behind_refresh_retry(
                 Ok(page) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
                     note_upstream_read(&state.message_cache, &channel, &request, &page, began_ms);
-                    publish_behind_page(&state, &channel, &request, &page, &served, began_ms);
+                    publish_behind_page(&state, &channel, &request, &page, &served, began_ms)
+                        .await;
                     let owed = page.owed_threads.clone();
                     let retry_served = page.messages.clone();
                     let retry_key = key.clone();

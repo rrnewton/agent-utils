@@ -1138,6 +1138,40 @@
       "overall": "ok"
     }
   ],
+  "LiveThreadsEvent": [
+    {
+      "channel_id": "100",
+      "has_more": true,
+      "next_before": "vt-served.cursor",
+      "observed_ms": 1790000000000,
+      "threads": [
+        {
+          "id": "t1",
+          "reply_count": null,
+          "reply_count_exact": false,
+          "root": {
+            "author": "someone",
+            "author_id": "7",
+            "author_is_bot": false,
+            "channel_id": "100",
+            "content": "hello",
+            "id": "300",
+            "reply_to": null,
+            "spoken_time": "",
+            "timestamp": "2026-09-25T12:00:00+00:00"
+          },
+          "title": "a thread",
+          "updated_at": "2026-09-25T12:00:00+00:00"
+        }
+      ]
+    },
+    {
+      "channel_id": "100",
+      "has_more": false,
+      "observed_ms": 1790000000000,
+      "threads": []
+    }
+  ],
   "Message": [
     {
       "author": "someone",

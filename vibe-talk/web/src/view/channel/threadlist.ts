@@ -1332,8 +1332,14 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       dismissed: [...((deps.currentCanon() as { dismissed?: Set<string> }).dismissed ?? [])],
     };
     deps.foldTimelinePage(payload, false, "threads", null);
-    noteNewestThreadPage(String(landed.channel_id), payload);
+    noteNewestThreadPage(String(landed.channel_id), {
+      has_more: payload.has_more,
+      next_before: typeof landed.next_before === "string" ? landed.next_before : undefined,
+    });
     noteThreadListLanded(String(landed.channel_id));
+    // `#2919`: the copy now holds this list, so fetched pinned pages may miss a
+    // pinned thread it brought; refetch them while the filter stands open.
+    invalidatePinnedPages();
     deps.saveChannelScope();
     renderThreadSelect();
     renderThreadHeading();
