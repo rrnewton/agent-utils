@@ -279,10 +279,8 @@ fn call_tool(
     // MCP tool text stays the command's JSON (the tab_hygiene object
     // inside it already carries the state and fix), so the warning
     // line does not ride into the tool result.
-    let stderr = String::from_utf8_lossy(&output.stderr).replace(
-        &format!("{}\n", crate::tab_gardening::OFF_WARNING),
-        "",
-    );
+    let stderr = String::from_utf8_lossy(&output.stderr)
+        .replace(&format!("{}\n", crate::tab_gardening::OFF_WARNING), "");
     rendered.push_str(&stderr);
     Ok(json!({
         "content": [{"type": "text", "text": rendered}],
