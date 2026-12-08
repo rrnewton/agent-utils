@@ -1854,15 +1854,9 @@ fn submit_verified_typed(
         // that flipped to an approval after `wait_ready` is refused
         // here, approval dialogs included, not only classified forms.
         if blocked(harness, &screen) {
-            let detail = if let Some(line) = crate::agent_watch::approval_prompt_line(&screen) {
-                format!("approval prompt: {line}; answer it in the pane")
-            } else if let Some(adapter) = crate::harness_tui::followup_tui(Some(harness)) {
-                crate::harness_tui::blocked_hint(&adapter.classify(&screen))
-            } else {
-                "answer it in the pane".to_owned()
-            };
             return refuse(format!(
-                "pane {pane_id} is blocked; {detail}; nothing was typed"
+                "pane {pane_id} is blocked; {}; nothing was typed",
+                crate::agent::blocked_screen_detail(Some(harness), &screen)
             ));
         }
         if let Some(before) = composer_view(harness, &screen) {

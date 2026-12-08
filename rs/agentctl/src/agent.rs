@@ -5852,16 +5852,34 @@ pub(crate) fn screen_blocks_typing(harness: Option<&str>, screen: &str) -> bool 
         })
 }
 
-/// The refusal for a pane whose screen shows a person's decision.
-fn blocked_typing_error(pane_id: &str, harness: Option<&str>, screen: &str) -> AgentError {
-    let detail = if let Some(line) = crate::agent_watch::approval_prompt_line(screen) {
+/// What a blocked screen is called in a refusal: the decision it
+/// shows, in the words its own flow already uses. A Codex Replace-goal
+/// picker keeps its established refusal (#1939) — the gate now refuses
+/// it before the goal flow can, and the wording a caller acts on must
+/// not change with which layer refused.
+pub(crate) fn blocked_screen_detail(harness: Option<&str>, screen: &str) -> String {
+    if harness == Some("codex")
+        && crate::goal_command::CodexReplacement::read(&crate::harness_tui::plain(screen)).is_some()
+    {
+        return "a Codex Replace-goal picker is already open; answer it with \
+                `agentctl answer` or in the pane, then resend"
+            .to_owned();
+    }
+    if let Some(line) = crate::agent_watch::approval_prompt_line(screen) {
         format!("approval prompt: {line}; answer it in the pane")
     } else if let Some(adapter) = crate::harness_tui::followup_tui(harness) {
         crate::harness_tui::blocked_hint(&adapter.classify(screen))
     } else {
         "answer it in the pane".to_owned()
-    };
-    AgentError::delivery(format!("pane {pane_id} is blocked; {detail}"))
+    }
+}
+
+/// The refusal for a pane whose screen shows a person's decision.
+fn blocked_typing_error(pane_id: &str, harness: Option<&str>, screen: &str) -> AgentError {
+    AgentError::delivery(format!(
+        "pane {pane_id} is blocked; {}",
+        blocked_screen_detail(harness, screen)
+    ))
 }
 
 /// Re-read `info`'s screen at the typing gate and refuse a decision
