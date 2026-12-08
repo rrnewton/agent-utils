@@ -23,7 +23,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import offline_cache_browser as fixture
@@ -60,7 +60,7 @@ class GotoApi(fixture.FakeApi):
             "updated_at": self.messages[2]["timestamp"],
         }]
 
-    def resolve(self, query: dict) -> tuple[int, Json]:
+    def resolve(self, query: dict[str, list[str]]) -> tuple[int, Json]:
         kind = (query.get("kind") or [""])[0]
         n = (query.get("n") or [""])[0]
         if kind == "message" and n == "1863":
@@ -183,7 +183,7 @@ def main() -> int:
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str,
-         width: int, height: int, touch: bool, scheme: str) -> str:
+         width: int, height: int, touch: bool, scheme: Literal["light", "dark"]) -> str:
     api = GotoApi()
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
     server.daemon_threads = True

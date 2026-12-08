@@ -32,6 +32,7 @@ const SUITES: &[&str] = &[
     "tests/js/core/transcripts.test.mjs",
     "tests/js/core/speech.test.mjs",
     "tests/js/core/sync.test.mjs",
+    "tests/js/foundation/gotoref.test.mjs",
     "tests/js/foundation/index.test.mjs",
     "tests/js/platform/web.test.mjs",
     "tests/js/present/call.test.mjs",
