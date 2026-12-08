@@ -804,10 +804,7 @@ fn the_urgent_exit_judge_names_a_state_it_cannot_read() {
         .judge_urgent_exit(&queue, "judge-r", false, false, "checking")
         .unwrap()
         .unwrap_err();
-    assert!(
-        matches!(error, AgentError::PossiblySubmitted(_)),
-        "{error}"
-    );
+    assert!(matches!(error, AgentError::PossiblySubmitted(_)), "{error}");
     assert!(error.to_string().contains("could not be read"), "{error}");
     assert!(
         !error.to_string().contains("disappeared"),
@@ -1326,8 +1323,7 @@ fn an_urgent_send_queues_but_types_nothing_when_the_screen_cannot_be_read() {
         Some(agent::QueueMessageState::Pending),
         "the prompt queued although its screen could not be read"
     );
-    let document =
-        agent::read_private_json(&queue.join("inbox/urgent-unreadable.json")).unwrap();
+    let document = agent::read_private_json(&queue.join("inbox/urgent-unreadable.json")).unwrap();
     assert!(
         document["delivery_error"]
             .as_str()

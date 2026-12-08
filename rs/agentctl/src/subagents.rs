@@ -16655,9 +16655,7 @@ its drain would also type, so it was not queued",
         let system = agent::SystemRuntime::default();
         let runtime: &dyn agent::AgentRuntime = &system;
         let started = runtime.monotonic();
-        let total = options
-            .deadline
-            .unwrap_or_else(|| self.send_deadline());
+        let total = options.deadline.unwrap_or_else(|| self.send_deadline());
         let first = self.send_holding_no_lock_while_waiting(
             agent_name,
             text,
