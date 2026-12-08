@@ -381,9 +381,10 @@ fn a_missing_row_never_changes_the_watch_verdict() {
             .is_some_and(|rows| rows.iter().any(|row| {
                 row["check"] == "unit"
                     && row["subject"] == "agentctl-team-mode-absent-unit-xyz.service"
-                    && row["ok"] == false
+                    && row["ok"] != true
             })),
-        "the control finding is present and failing: {}",
+        "the control finding is present and not ok (false, or null where \
+         systemctl cannot answer): {}",
         control_health["findings"]
     );
     assert_eq!(control_health["ok"], false, "the control finding fails ok");
