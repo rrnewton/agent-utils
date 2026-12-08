@@ -38,6 +38,8 @@ export interface LiveStreamDependencies {
   onOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void;
   /** `#2279`: a message's labels changed from a message menu (a `LiveLabelsEvent`). */
   onLabelsEvent?(event: unknown): void;
+  /** `#2884 vibe-talk-scheduled-send-and-drafts-list`: a scheduled send changed, here or on another device. */
+  onScheduledEvent?(event: unknown): void;
   /** `#2722`: the summariser-health standing changed (a `LiveSummariesHealthEvent`). */
   onSummariesHealthEvent?(event: { overall?: unknown; headline?: unknown }): void;
   hiddenNow(): boolean;
@@ -240,6 +242,18 @@ function onStreamFrame(frame: LiveFrame): void {
       return;
     }
     if (deps.contractIs("LiveLabelsEvent", event)) deps.onLabelsEvent?.(event);
+    return;
+  }
+  // `#2884 vibe-talk-scheduled-send-and-drafts-list`. A scheduled send changed (scheduled, edited,
+  // sent, refused, cancelled), on this device or another: the whole send, carrying no cursor.
+  if (frame.event === "scheduled") {
+    let event = null;
+    try {
+      event = JSON.parse(frame.data || "null");
+    } catch (_error) {
+      return;
+    }
+    if (deps.contractIs("LiveScheduledEvent", event)) deps.onScheduledEvent?.(event);
     return;
   }
   // `#2722 vibe-talk-summaries-health-live-push`. The summariser-health standing changed:

@@ -31,6 +31,16 @@ export interface ChannelSendDependencies {
   onComposerRestored?(): void;
   /** `#1840`: the draft went out or was discarded. */
   onDraftCleared?(): void;
+  /**
+   * `#2884 vibe-talk-scheduled-send-and-drafts-list`: the time Send later armed for this one press,
+   * taken (so it is used once), or null for a plain Send.
+   */
+  takeScheduleArm?(): { readonly at: number } | null;
+  /**
+   * `#2884`: hand `request` to the server to post at `arm.at` in place of the outbox; resolves
+   * whether the server holds it. Refused, the words stay in the box.
+   */
+  scheduleRequest?(request: { channel: string; threadId: string | null; replyTo: null; text: string; raw?: boolean }, arm: { readonly at: number }): Promise<boolean>;
   noteDraft(kind: string, key: string, channel: string, held: boolean): void;
   fitBox(box: HTMLElement): void;
   /** The writing in the box that held the view (`#1839`) is over, until more is typed. */
@@ -100,11 +110,21 @@ async function sendChannelMessage() {
   const raw = el("channel-raw").checked === true;
   // `#300 reply-marks-read`. The first reply in a thread nobody has answered marks its root, as Reply
   // on the root would; a later one marks nothing, and the main channel's box never does.
-  const completion = queueOutgoingMessage({
+  const request = {
     channel, threadId: selection().threadId, replyTo: null, text,
     marksRead: rootThisStarts(channel, selection().threadId),
     ...(raw ? { raw: true } : {}),
-  });
+  };
+  // `#2884`: Send later armed this press: the server holds the words for its time, and only once it
+  // does does the box clear; refused, the words stay where they are.
+  const arm = deps.takeScheduleArm?.() ?? null;
+  let completion: Promise<unknown>;
+  if (arm && deps.scheduleRequest) {
+    if (!await deps.scheduleRequest(request, arm)) return;
+    completion = Promise.resolve();
+  } else {
+    completion = queueOutgoingMessage(request);
+  }
   channelDrafts.delete(key);
   deps.onDraftCleared?.();
   // A failed outbox write leaves the previous durable draft available as a last resort.

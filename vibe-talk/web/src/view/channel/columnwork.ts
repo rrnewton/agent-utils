@@ -104,6 +104,8 @@ export const COLUMN_IDS = {
   // `#1135 raw-message-page`: the row under the box and Cancel's question, in each column.
   "channel-raw": "side-raw",
   "channel-cancel": "side-cancel",
+  // `#2884`: Send later, between them in each column.
+  "channel-later": "side-later",
   "channel-discard": "side-discard",
   "channel-discard-text": "side-discard-text",
   "channel-discard-yes": "side-discard-yes",

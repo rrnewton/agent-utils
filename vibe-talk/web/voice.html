@@ -1059,6 +1059,10 @@
                     Send raw message
                   </label>
                   <button id="channel-cancel" class="secondary" type="button">Cancel</button>
+                  <!-- `#2884 vibe-talk-scheduled-send-and-drafts-list`: Send later, between Cancel and Send
+                       (owner: "a small clock+send ... icon ... between cancel and Send"). It opens the time
+                       picker and posts nothing itself; the server holds the send and posts it at its time. -->
+                  <button id="channel-later" class="icon-button secondary send-later" type="button" aria-label="Send later" title="Send later" aria-haspopup="dialog" aria-expanded="false" aria-controls="send-later-panel"><svg class="icon send-later-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 19 4l-3.2 7.4" /><path d="M3 11l6.2 2.1 2.1 6.2 1.4-3.2" /><circle cx="17.5" cy="17.5" r="4.2" /><path d="M17.5 15.4v2.2l1.4 1" /></svg></button>
                   <button id="channel-send" type="button">Send</button>
                   <!-- `#340 composer-grow-box`: see #compose-grow. After Send in the markup, so Tab
                        goes from the box to the row's buttons first; drawn at the row's start. -->
@@ -1120,6 +1124,7 @@
                       Post to main
                     </label>
                     <button id="reply-cancel" class="secondary" type="button">Cancel</button>
+                    <button id="reply-later" class="icon-button secondary send-later" type="button" aria-label="Send later" title="Send later" aria-haspopup="dialog" aria-expanded="false" aria-controls="send-later-panel"><svg class="icon send-later-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 19 4l-3.2 7.4" /><path d="M3 11l6.2 2.1 2.1 6.2 1.4-3.2" /><circle cx="17.5" cy="17.5" r="4.2" /><path d="M17.5 15.4v2.2l1.4 1" /></svg></button>
                     <button id="reply-send" type="button">Send reply</button>
                     <!-- `#410 inline-reply-editor`, `#340 composer-grow-box`: the composers' Grow, the one
                          choice for every box (see #compose-grow). After Send in the markup, so Tab goes from
@@ -1341,6 +1346,7 @@
                       Send raw message
                     </label>
                     <button id="side-cancel" class="secondary" type="button">Cancel</button>
+                    <button id="side-later" class="icon-button secondary send-later" type="button" aria-label="Send later" title="Send later" aria-haspopup="dialog" aria-expanded="false" aria-controls="send-later-panel"><svg class="icon send-later-icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11 19 4l-3.2 7.4" /><path d="M3 11l6.2 2.1 2.1 6.2 1.4-3.2" /><circle cx="17.5" cy="17.5" r="4.2" /><path d="M17.5 15.4v2.2l1.4 1" /></svg></button>
                     <button id="side-send" type="button">Send</button>
                     <!-- `#340 composer-grow-box`: see #compose-grow. -->
                     <label class="composer-grow" title="Let the box grow with what you type or paste, up to about 60% of the window">
@@ -4687,6 +4693,28 @@ writable = true</pre>
         <button id="drafts-list-close" class="drafts-list-close" type="button" aria-label="Close drafts" title="Close">×</button>
       </div>
       <ul id="drafts-list-rows" class="drafts-list-rows" aria-label="Unsent drafts, newest first"></ul>
+    </div>
+
+    <!--
+      `#2884 vibe-talk-scheduled-send-and-drafts-list`: the Send later picker. Quick times (each
+      showing the time it resolves to; a tap schedules at once) and a date and time of the reader's
+      own with Schedule. The words go to the server, which posts them then with no page open. In the
+      top layer while open (popover), fixed like the label picker. Drawn by
+      web/src/view/composer/sendlater.ts.
+    -->
+    <div id="send-later-panel" class="send-later-panel" role="dialog" aria-labelledby="send-later-title" popover="manual" hidden>
+      <div class="send-later-head">
+        <h2 id="send-later-title" class="send-later-title">Send later</h2>
+        <button id="send-later-close" class="send-later-close" type="button" aria-label="Close" title="Close">×</button>
+      </div>
+      <div id="send-later-quick" class="send-later-quick" role="group" aria-label="Quick times"></div>
+      <label class="send-later-label" for="send-later-at">Or pick a date and time</label>
+      <input id="send-later-at" class="send-later-at" type="datetime-local" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" />
+      <p id="send-later-preview" class="hint send-later-preview" aria-live="polite"></p>
+      <p id="send-later-error" class="hint send-later-error" role="alert"></p>
+      <div class="send-later-actions">
+        <button id="send-later-schedule" class="send-later-schedule" type="button">Schedule</button>
+      </div>
     </div>
 
     <!--

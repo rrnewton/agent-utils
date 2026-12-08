@@ -209,7 +209,8 @@
 }
 
 #screen-main[data-draft] #compose-text:placeholder-shown ~ #send-text,
-#screen-main[data-draft] #channel-compose-text:placeholder-shown ~ .composer-actions #channel-send {
+#screen-main[data-draft] #channel-compose-text:placeholder-shown ~ .composer-actions #channel-send,
+#screen-main[data-draft] #channel-compose-text:placeholder-shown ~ .composer-actions #channel-later {
   display: none;
 }
 

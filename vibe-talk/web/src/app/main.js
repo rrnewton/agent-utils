@@ -166,8 +166,8 @@ import {headingLength, headingOf} from "../present/rows/index.ts";
 import {createCardLines, createReadingBookmark, createSpeakers} from "../view/channel/index.ts";
 import {createCardRefresh} from "../view/channel/index.ts";
 import {createPinnedMessages, createServerSearchCopy} from "../view/channel/index.ts";
-import {createChannelSend} from "../view/composer/index.ts";
-import {createDraftQueries, createOutboxLoads} from "../core/outbox/index.ts";
+import {createChannelSend, createSendLater} from "../view/composer/index.ts";
+import {createDraftQueries, createOutboxLoads, createScheduledStore, scheduledId} from "../core/outbox/index.ts";
 import {createOutboxDispatch} from "../core/outbox/index.ts";
 import {createSendTakeBack} from "../view/channel/index.ts";
 import {createThreadList as createThreadListView} from "../view/channel/index.ts";
@@ -1094,6 +1094,20 @@ const BACK_SESSION = `${Date.now().toString(36)}.${Math.random().toString(36).sl
 /** `#2884`: the Drafts list, made after the reply session; navigation reads it late. */
 /** @type {import("../view/channel/index.ts").DraftsList | null} */
 let draftsListRef = null;
+/** `#2884`: the Send later picker, made after the composers; navigation reads it late. */
+/** @type {import("../view/composer/index.ts").SendLater | null} */
+let sendLaterRef = null;
+/**
+ * `#2884`: the page's copy of the server's scheduled sends (web/src/core/outbox `createScheduledStore`).
+ * The server owns them; this is what the Drafts list and the rows in place draw.
+ */
+const scheduledStore = createScheduledStore();
+/**
+ * `#2884`: the time Send later armed for the one Send press it makes, or null. Taken (and cleared)
+ * by that press's own send path, in the same task, so it never outlives the press.
+ * @type {{ at: number, settle: (why: string) => void } | null}
+ */
+let scheduleArm = null;
 const shellNavigation = createPageNavigation({
   createBackStack, createVisits, createDeepLinks, createLinkJumps, visitKey, deepLinkQuery,
   clock: clockOnUse(),
@@ -1144,6 +1158,9 @@ const shellNavigation = createPageNavigation({
   reopenDraftsList: () => {
     if (screens.screen() === "main" && screens.view() === "discord") draftsListRef?.reopen();
   },
+  // `#2884`: the Send later picker's `menu:send-later` level. Made after the composers; read late.
+  sendLaterOpen: () => Boolean(sendLaterRef?.isOpen()),
+  closeSendLater: () => Boolean(sendLaterRef?.close(true)),
   closeDocument: () => documentsView.showList(),
   threadListBack: () => threadListBack(),
   leaveThread: () => leaveThread(),
@@ -7032,6 +7049,8 @@ const replySession = createReplySession({
   jumpToDrawnMessage: (ref, opts) => shellNavigation.jumpToDrawnMessage(/** @type {any} */ (ref), { drafts: opts?.drafts === true }),
   jumpToThread: (channel, thread, opts) => shellNavigation.jumpToThread(channel, thread, { drafts: opts?.drafts === true }),
   jumpToChannel: (channel, opts) => shellNavigation.jumpToChannel(channel, { drafts: opts?.drafts === true }),
+  takeScheduleArm: () => takeScheduleArm(),
+  scheduleRequest: (request, arm) => scheduleRequest(/** @type {any} */ (request), /** @type {any} */ (arm)),
   // `#2884`: the chip's answer to several drafts; a second tap on the chip puts the list away.
   openDraftsList: () => {
     if (draftsListRef?.isOpen()) draftsListRef.close(true);
@@ -7105,6 +7124,126 @@ const draftsList = createDraftsList({
 draftsListRef = draftsList;
 // The keyboard opening or closing moves what the list may cover: place it again.
 window.visualViewport?.addEventListener("resize", () => draftsList.refresh());
+
+/** `#2884`: take the armed Send later time for this press (once), or null for a plain Send. */
+function takeScheduleArm() {
+  const arm = scheduleArm;
+  scheduleArm = null;
+  return arm;
+}
+
+/**
+ * `#2884 vibe-talk-scheduled-send-and-drafts-list`: hand a composer's request to the server to post
+ * at `arm.at` (POST /api/v1/scheduled); true once the server holds it. The id is new for each press,
+ * so a retry the browser makes of the same request schedules it once.
+ * @param {{ channel: string, threadId: string | null, replyTo: string | null, text: string, raw?: boolean, postToMain?: boolean }} request
+ * @param {{ at: number, settle: (why: string) => void }} arm
+ */
+async function scheduleRequest(request, arm) {
+  try {
+    const send = await apiDecoded("ScheduledSend", "/api/v1/scheduled", {
+      method: "POST",
+      body: {
+        id: scheduledId(Date.now()),
+        channel_id: request.channel,
+        thread_id: request.threadId || null,
+        reply_to: request.replyTo || null,
+        post_to_main: request.postToMain === true,
+        raw: request.raw === true,
+        text: request.text,
+        send_at_ms: arm.at,
+        device_label: draftDeviceLabel(
+          ("ontouchstart" in globalThis || (globalThis.navigator?.maxTouchPoints ?? 0) > 0)
+            ? (Math.min(document.documentElement.clientWidth || 9999, document.documentElement.clientHeight || 9999) < 600 ? "Mobile" : "Tablet")
+            : "",
+        ),
+      },
+    });
+    scheduledStore.apply(/** @type {any} */ (send));
+    arm.settle("");
+    return true;
+  } catch (refusal) {
+    const why = /** @type {any} */ (refusal);
+    arm.settle(String(why?.detail || why?.message || "The server did not take it; your words are still in the box."));
+    return false;
+  }
+}
+
+/**
+ * `#2884`: schedule `source`'s words for `at`: arm the time, then press that composer's own Send,
+ * whose send path hands the words to the server in place of the outbox. Resolves "" once the server
+ * holds them, else why not (the words left in the box).
+ * @param {"channel" | "side" | "reply"} source
+ * @param {number} at
+ */
+function scheduleFrom(source, at) {
+  return new Promise((resolve) => {
+    scheduleArm = { at, settle: resolve };
+    const press = source === "reply"
+      ? () => sendReply()
+      : () => inColumn(/** @type {any} */ (source === "side" ? columns.side : columns.main), () => channelSend.sendChannelMessage());
+    Promise.resolve()
+      .then(press)
+      .catch(() => {})
+      .finally(() => {
+        // A press that never reached its send path (an empty box, a read-only channel) took nothing.
+        if (scheduleArm) {
+          scheduleArm = null;
+          resolve("Nothing was scheduled: write something in the box first.");
+        }
+      });
+  });
+}
+
+/**
+ * `#2884`: read the server's scheduled sends again (on load, coming back to the page, back online).
+ * Nothing is read before /client-config has proved a write token; on load it asks again shortly,
+ * `attempts` times, as the synced-draft offer does.
+ */
+async function refreshScheduled(attempts = 0) {
+  if (!serverFacts.configApplied() || serverFacts.tokenScope() !== "write") {
+    if (attempts > 0) setTimeout(() => void refreshScheduled(attempts - 1), 500);
+    return;
+  }
+  try {
+    const answer = await apiDecoded("ScheduledSends", "/api/v1/scheduled");
+    scheduledStore.replace(/** @type {any} */ (answer).sends);
+  } catch (_error) {
+    // Unreachable now: the copy held stays, and the next connect reads it again.
+  }
+}
+scheduledStore.onChange(() => {
+  renderDraftChip();
+  if (draftsList.isOpen()) draftsList.refresh();
+});
+
+/** `#2884`: the Send later picker the composers' clock+send icons open (web/src/view/composer/sendlater.ts). */
+const sendLater = createSendLater({
+  byId: (id) => el(id),
+  now: () => Date.now(),
+  narrow: () => document.documentElement.clientWidth < 700,
+  visibleViewport: () => {
+    const view = window.visualViewport;
+    return view
+      ? { top: view.offsetTop, height: view.height, width: view.width }
+      : { top: 0, height: window.innerHeight, width: document.documentElement.clientWidth };
+  },
+  schedule: (source, at) => scheduleFrom(source, at),
+  changed: () => scheduleBackSync(),
+});
+sendLaterRef = sendLater;
+window.visualViewport?.addEventListener("resize", () => sendLater.refresh());
+for (const [id, source] of /** @type {const} */ ([["channel-later", "channel"], ["side-later", "side"], ["reply-later", "reply"]])) {
+  el(id).addEventListener("click", () => {
+    if (sendLater.isOpen()) sendLater.close(true);
+    else sendLater.open(source, el(id));
+  });
+}
+globalThis.addEventListener?.("online", () => void refreshScheduled());
+void refreshScheduled(40);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") void refreshScheduled();
+});
 // Which kept drafts were left with "Start a new thread" ticked is the reply drafts' (`startsThread`).
 
 const dictation = createDictation({
@@ -8467,6 +8606,7 @@ const liveStream = createLiveStream({
   reportUnrelayed: (messages, reason) => voiceCall().reportUnrelayed(/** @type {any} */ (messages), /** @type {any} */ (reason)),
   refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => timelineView.takeOlderEvent(event),
   onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
+  onScheduledEvent: (event) => scheduledStore.apply(/** @type {any} */ (event).send),
   onSummariesHealthEvent: (event) => summariesHealthRef?.(/** @type {any} */ (event)), hiddenNow: () => document.hidden,
   noteHiddenMessage: () => hiddenStream.noteMessage(),
   relayToAgent: (message, selfPosted, replayed, arrival) => voiceCall().relayToAgent(message, selfPosted, replayed, arrival),
@@ -8644,6 +8784,9 @@ const { outgoingInView, renderOutgoingMessages, renderOutgoingEverywhere, withPe
  * @type {import("../view/composer/index.ts").ChannelSend}
  */
 const channelSend = createChannelSend({
+  // `#2884`: Send later's armed time for this press, and the server's taking of it.
+  takeScheduleArm: () => takeScheduleArm(),
+  scheduleRequest: (request, arm) => scheduleRequest(/** @type {any} */ (request), /** @type {any} */ (arm)),
   composerState, composerKeys: /** @type {any} */ (composerKeys), el: /** @type {any} */ (el), selectedChannelId, selectionThreadId: () => selection().threadId,
   setHiddenIfChanged: (node, hidden) => setHiddenIfChanged(node, hidden),
   knownWritable: (channel) => knownChannel(channel)?.writable !== false,
@@ -10613,6 +10756,7 @@ postFactoLabelsRef = postFactoLabels;
 application.track(postFactoLabels.picker);
 // `#2884`: the Drafts list, made before the application; tracked here, where it exists.
 application.track(draftsList);
+application.track(sendLater);
 // The keyboard opening or closing moves what the picker may cover: place it again.
 window.visualViewport?.addEventListener("resize", () => { if (postFactoLabels.picker.isOpen()) postFactoLabels.picker.refresh(); });
 

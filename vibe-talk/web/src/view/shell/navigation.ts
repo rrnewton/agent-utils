@@ -302,6 +302,9 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   draftsListOpen?(): boolean;
   closeDraftsList?(): boolean;
   reopenDraftsList?(): void;
+  /** `#2884`: whether the Send later picker is up, and its close (`menu:send-later`). Unwired, there is none. */
+  sendLaterOpen?(): boolean;
+  closeSendLater?(): boolean;
   /** Close the open document one step: the previous one, or its list. */
   closeDocument(): void;
   threadListBack(): void;
@@ -641,6 +644,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (deps.glossaryOpen?.()) open.push("menu:glossary");
     // `#2884 vibe-talk-scheduled-send-and-drafts-list`. The Drafts list, over all of it.
     if (deps.draftsListOpen?.()) open.push("menu:drafts");
+    // `#2884`. The Send later picker, over its composer.
+    if (deps.sendLaterOpen?.()) open.push("menu:send-later");
     return open;
   }
 
@@ -676,6 +681,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (name === "menu:dismissed" && !el("dismissed-send-popout").hidden) return deps.closeDismissedPopout();
     if (name === "menu:glossary") return deps.glossaryOpen?.() ? Boolean(deps.closeGlossary?.()) : false;
     if (name === "menu:drafts") return deps.draftsListOpen?.() ? Boolean(deps.closeDraftsList?.()) : false;
+    if (name === "menu:send-later") return deps.sendLaterOpen?.() ? Boolean(deps.closeSendLater?.()) : false;
     if (name === "menu:outline") {
       if (deps.closeDocumentOutline) return deps.closeDocumentOutline();
       const toggle = el("doc-outline-open");

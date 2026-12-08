@@ -1251,7 +1251,8 @@ li[data-labels-below] > .meta > .label-chips {
    placed by labelpicker.ts under the row's ⋯ on a desktop, full width at the top
    of the visible viewport on a phone; its own list scrolls in what is left. */
 #label-picker,
-#drafts-list {
+#drafts-list,
+#send-later-panel {
   position: fixed;
   inset: auto;
   margin: 0;
@@ -1272,25 +1273,29 @@ li[data-labels-below] > .meta > .label-chips {
 }
 
 #label-picker[hidden],
-#drafts-list[hidden] {
+#drafts-list[hidden],
+#send-later-panel[hidden] {
   display: none;
 }
 
 .label-picker-head,
-.drafts-list-head {
+.drafts-list-head,
+.send-later-head {
   display: flex;
   align-items: center;
   gap: 0.5rem;
 }
 
 .label-picker-title,
-.drafts-list-title {
+.drafts-list-title,
+.send-later-title {
   margin: 0;
   font-size: 1rem;
 }
 
 .label-picker-close,
-.drafts-list-close {
+.drafts-list-close,
+.send-later-close {
   margin-left: auto;
   min-width: var(--toggle-hit);
   min-height: var(--toggle-hit);
@@ -1454,6 +1459,85 @@ li[data-labels-below] > .meta > .label-chips {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
+}
+
+/* `#2884 vibe-talk-scheduled-send-and-drafts-list`: Send later, between Cancel and Send in each
+   composer row. Quiet, so Send stays the row's one prominent button (R3); a full 48 px target with
+   the row's own gap to its neighbours (R9). */
+.composer-actions > .send-later,
+.reply-actions > .send-later {
+  width: 48px;
+  min-width: 48px;
+  height: 48px;
+  min-height: 48px;
+  color: var(--ink);
+  border: 1px solid var(--edge);
+}
+
+.send-later[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.send-later .send-later-icon {
+  width: 1.4rem;
+  height: 1.4rem;
+}
+
+/* The picker: the label picker's top-layer panel, with quick-time chips, a date and time of the
+   reader's own, the time it resolves to, and one Schedule. */
+#send-later-panel {
+  width: min(22rem, calc(100vw - 1rem));
+  gap: 0.5rem;
+}
+
+.send-later-quick {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.send-later-quick > .chip {
+  min-height: 48px;
+  padding: 0 0.9rem;
+  color: var(--ink);
+}
+
+.send-later-label {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.send-later-at {
+  width: 100%;
+  min-height: 48px;
+  box-sizing: border-box;
+}
+
+.send-later-preview:empty,
+.send-later-error:empty {
+  display: none;
+}
+
+.send-later-preview,
+.send-later-error {
+  margin: 0;
+  font-size: 0.85rem;
+}
+
+.send-later-actions {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.send-later-schedule {
+  min-height: 48px;
+  padding: 0 1.2rem;
+  border: none;
+  border-radius: 999px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
 }
 
 /* `#251 author-filter`. Whose messages, left of Links: its square abuts Links' as Pinned's does, on

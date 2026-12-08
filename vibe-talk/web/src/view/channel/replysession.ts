@@ -124,6 +124,10 @@ export interface ReplySessionDependencies {
   jumpToChannel(channel: string, opts?: DraftJumpOptions): Promise<boolean>;
   /** `#2884`: open the Drafts list, the chip's answer when it offers more than one draft. */
   openDraftsList(): void;
+  /** `#2884`: the time Send later armed for this one press, taken, or null for a plain Send. */
+  takeScheduleArm?(): { readonly at: number } | null;
+  /** `#2884`: hand the reply to the server to post at `arm.at`; resolves whether the server holds it. */
+  scheduleRequest?(request: { channel: string; threadId: string | null; replyTo: string; text: string; postToMain?: boolean }, arm: { readonly at: number }): Promise<boolean>;
   /** `#2864`: the page's one jump, staying in the view on screen where that view can show the message. */
   jumpToMessageInPlace(ref: { service: string; channel: string; message: string; thread: null }): Promise<unknown>;
   /** `#2864`: open the folded read run `row` stands in, in place. */
@@ -984,7 +988,17 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // `#1052 post-to-main`: ticked where offered, the reply lands in the main channel as a new
     // thread answering this message, so it draws there, not in place under it here.
     const toMain = !deps.el("reply-to-main-row").hidden && deps.el("reply-to-main").checked;
-    const completion = deps.queueOutgoingMessage({
+    // `#2884 vibe-talk-scheduled-send-and-drafts-list`: Send later armed this press: the server holds
+    // the reply for its time, and only once it does does the box clear; refused, the words stay.
+    const arm = deps.takeScheduleArm?.() ?? null;
+    if (arm && deps.scheduleRequest) {
+      const held = await deps.scheduleRequest({
+        channel, threadId: toMain ? null : branch || route.into || route.thread, replyTo: String(target.id), text,
+        ...(toMain ? { postToMain: true } : {}),
+      }, arm);
+      if (!held) return;
+    }
+    const completion = arm ? Promise.resolve() : deps.queueOutgoingMessage({
       channel, threadId: toMain ? null : branch || route.into || route.thread, replyTo: String(target.id), text,
       ...(toMain ? { postToMain: true } : {}),
       // `#467 inline-send-in-place`. Sent from the box in the stream: its row is drawn where that box was,
