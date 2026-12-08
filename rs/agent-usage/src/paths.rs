@@ -46,6 +46,14 @@ pub fn codex_dir(env: Env) -> Result<PathBuf, String> {
     Ok(home(env)?.join(".codex"))
 }
 
+/// Antigravity CLI's configuration directory: `$AGY_CONFIG_DIR`, else `~/.gemini/antigravity-cli`.
+pub fn agy_dir(env: Env) -> Result<PathBuf, String> {
+    if let Some(dir) = env("AGY_CONFIG_DIR") {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(home(env)?.join(".gemini").join("antigravity-cli"))
+}
+
 /// When `AGENT_USAGE_RAW_DIR` is set, write a provider's raw reply there as `<kind>-<ts>.json`,
 /// for recording real replies as test fixtures. Replies carry usage figures, not credentials.
 /// Failures are ignored: recording must never break a reading.
@@ -147,12 +155,18 @@ mod tests {
         let e = env_of(&[("HOME", "/h")]);
         assert_eq!(claude_dir(&e).unwrap(), PathBuf::from("/h/.claude"));
         assert_eq!(codex_dir(&e).unwrap(), PathBuf::from("/h/.codex"));
+        assert_eq!(
+            agy_dir(&e).unwrap(),
+            PathBuf::from("/h/.gemini/antigravity-cli")
+        );
         let e = env_of(&[
             ("HOME", "/h"),
             ("CLAUDE_CONFIG_DIR", "/c"),
             ("CODEX_HOME", "/d"),
+            ("AGY_CONFIG_DIR", "/a"),
         ]);
         assert_eq!(claude_dir(&e).unwrap(), PathBuf::from("/c"));
         assert_eq!(codex_dir(&e).unwrap(), PathBuf::from("/d"));
+        assert_eq!(agy_dir(&e).unwrap(), PathBuf::from("/a"));
     }
 }

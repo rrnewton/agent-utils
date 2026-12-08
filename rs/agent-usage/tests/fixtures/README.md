@@ -26,5 +26,6 @@ made-up values. They contain no account data and no credentials.
   weekly row.
 - `claude-usage-legacy.json`: a reply with only the legacy named windows and extra usage.
 - `codex-ratelimits.jsonl`: a fake app-server conversation (one JSON-RPC message per line).
+- `agy-usage.json`: a synthetic `agy usage --json` reply with Gemini and third-party model groups, including an untouched bucket whose reset timestamp is the Unix epoch.
 - `claude-transcript.jsonl`: Claude Code transcript lines: one message split over two lines, an
   API error without a status, and an exhausted-retries HTTP 429 in a gateway's per-user wording.

@@ -3,10 +3,10 @@
 //! poll: the second one waits, re-reads the history and finds the first one's fresh sample.
 
 use crate::history::{self, Lock};
-use crate::model::Sample;
+use crate::model::{Sample, Status};
 use crate::paths::{claude_dir, codex_dir, ensure_dir, CachePaths, Env};
 use crate::transcripts::{Index, ScanStats};
-use crate::{claude, codex};
+use crate::{agy, claude, codex};
 
 /// What to do.
 #[derive(Debug, Clone)]
@@ -40,7 +40,13 @@ pub struct PollResult {
 pub fn read_provider(provider: &str, env: Env, now: i64) -> Sample {
     match provider {
         "claude" => claude::read(env, now),
-        _ => codex::read(env, now),
+        "codex" => codex::read(env, now),
+        "agy" => agy::read(env, now),
+        _ => {
+            let mut s = Sample::new(provider, now, Status::Error);
+            s.detail = Some(format!("unknown provider {provider:?}"));
+            s
+        }
     }
 }
 

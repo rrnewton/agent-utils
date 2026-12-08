@@ -1,6 +1,6 @@
 # agent-usage
 
-Plan usage, reset times and burn rate for the Claude Code and Codex CLIs, without a model call.
+Plan usage, reset times and burn rate for the Claude Code, Codex and Antigravity (`agy`) CLIs, without a model call.
 
 ```bash
 cargo build --release --manifest-path rs/Cargo.toml -p agent-usage
@@ -24,6 +24,8 @@ burn only, and the report says why instead of showing an error.
 | Claude Code on an API key, Bedrock, Vertex, Foundry or a gateway | no (`unavailable`; there are no plan limits) | yes |
 | Codex, ChatGPT login | yes: 5-hour and weekly windows, extra buckets | yes (thread totals) |
 | Codex on an API key or a gateway | no (`unavailable`) | yes |
+| Antigravity (`agy`), signed-in OAuth login | yes: 5-hour and weekly windows per model group | no |
+| Antigravity (`agy`), not signed in | no (`unavailable`) | no |
 
 In practice: personal machines logged in to claude.ai or ChatGPT get percentages; shared
 development servers whose harnesses run through a provider gateway get local burn only.
@@ -34,6 +36,7 @@ development servers whose harnesses run through a provider gateway get local bur
 | --- | --- | --- |
 | Claude Code | `GET /api/oauth/usage` with the stored claude.ai login, the endpoint behind `/status` → Usage | one `curl` process (≈6 ms locally) plus one HTTPS round trip; at most one request per 300 s, and none during a 429 `Retry-After` |
 | Codex | `codex app-server`, JSON-RPC `account/rateLimits/read` | ≈0.6-0.8 s wall, ≈1.2-1.4 s CPU, ≈410 MB peak RSS (the app-server), freed on exit |
+| Antigravity (`agy`) | `agy usage --json` | ≈2 s wall, no model call or session |
 | Local tokens | Claude transcripts (incremental index), Codex `threads.tokens_used` via `sqlite3` | included in the `status` numbers below |
 
 Neither source uses tokens. Hosts whose harnesses run on an API key, a cloud provider or a

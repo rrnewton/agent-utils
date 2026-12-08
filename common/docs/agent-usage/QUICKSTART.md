@@ -1,6 +1,6 @@
 # agent-usage quickstart
 
-**Problem.** Claude Code and Codex agents cannot see their own budgets. A person types
+**Problem.** Claude Code, Codex and Antigravity (`agy`) agents cannot see their own budgets. A person types
 `/status` and pages to the Usage tab ("Current session 8% used, resets 8:10am; Current week
 22% used, resets Oct 11"), but an agent has no cheap way to read that, and no idea how fast it
 is spending. Starting a throwaway harness to type `/status` costs a full start-up, and probing
@@ -9,7 +9,8 @@ with a model call costs tokens.
 **What agent-usage does.** One command prints, for each harness:
 
 - every plan window the provider reports (Claude: current session, current week, per-model
-  weeks such as Fable; Codex: the 5-hour and weekly windows), its percentage used and its reset
+  weeks such as Fable; Codex: the 5-hour and weekly windows; Antigravity: the 5-hour and weekly
+  windows per model group), its percentage used and its reset
   time;
 - the burn over the last 15 minutes, 1 hour, 3 hours and 24 hours, and whether the window
   would fill before it resets at the current rate;
@@ -19,9 +20,10 @@ with a model call costs tokens.
   Claude transcripts and Codex's logs, classified as a gateway's per-user limit or a provider
   quota, and this host's recent request rate.
 
-It reads the same structured sources the CLIs' own `/status` screens use: Claude's claude.ai
-usage endpoint (one HTTPS GET with the stored login) and Codex's app-server
-`account/rateLimits/read` request. No model call, no session, no tokens.
+It reads the same structured sources the CLIs' own status commands use: Claude's claude.ai
+usage endpoint (one HTTPS GET with the stored login), Codex's app-server
+`account/rateLimits/read` request and Antigravity's `agy usage --json` subcommand. No model call,
+no session, no tokens.
 
 **Dependencies.** Linux or macOS, `curl`, `sqlite3` (optional, for Codex token totals and retry logs), and a
 Rust toolchain to build. Plan windows need a subscription login (claude.ai for Claude, ChatGPT

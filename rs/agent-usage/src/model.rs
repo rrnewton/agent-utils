@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const SAMPLE_VERSION: u32 = 1;
 
 /// The harnesses this tool reads.
-pub const PROVIDERS: [&str; 2] = ["claude", "codex"];
+pub const PROVIDERS: [&str; 3] = ["claude", "codex", "agy"];
 
 /// Whether a reading produced plan meters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,11 +94,11 @@ pub struct Sample {
     pub v: u32,
     /// Unix seconds when the reading was taken.
     pub ts: i64,
-    /// `claude` or `codex`.
+    /// `claude`, `codex` or `agy`.
     pub provider: String,
     /// Outcome of the plan-usage read.
     pub status: Status,
-    /// Where the meters came from (`oauth-usage`, `app-server`), or why there are none.
+    /// Where the meters came from (`oauth-usage`, `app-server`, `agy-usage`), or why there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
     /// Human-readable reason for `unavailable` or `error`.
