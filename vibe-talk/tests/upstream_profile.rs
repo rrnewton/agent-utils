@@ -402,6 +402,9 @@ impl ChatClient for Recorder {
     fn forget_channel_directory(&self) {
         self.note("forget_channel_directory");
     }
+    async fn refresh_channel_directory(&self) {
+        self.note("refresh_channel_directory");
+    }
     fn added_channels_writable(&self) -> Option<bool> {
         self.note("added_channels_writable");
         Some(true)

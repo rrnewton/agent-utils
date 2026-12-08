@@ -1641,7 +1641,17 @@ impl ChatClient for ProfiledClient {
     }
 
     async fn refresh_channel_directory(&self) {
-        self.inner.refresh_channel_directory().await;
+        let _ = self
+            .timed(
+                "refresh_channel_directory",
+                Direction::Other,
+                About::default(),
+                async {
+                    self.inner.refresh_channel_directory().await;
+                    Ok::<(), ChatError>(())
+                },
+            )
+            .await;
     }
 
     fn added_channels_writable(&self) -> Option<bool> {
