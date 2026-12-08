@@ -347,6 +347,23 @@ steps:
 
 
 
+  # #2943 tick-hub-python-suite-in-dag: the Python edition stays archived in
+  # validation/editions.json (no resolver use and no parity differential), but
+  # direct py/bin/tick-hub consumers still execute it and both editions have
+  # been edited for the same behaviour since archival. Run its complete
+  # component suite, not only engine and probes. The shared component boundary
+  # also selects this step for rs/tick-hub changes, as it already did for the
+  # Rust and package steps; do not add a tick-specific prefix rule.
+  - group: tick-hub
+    job: test
+    desc: tick-hub Python tests
+    cmd: python3 scripts/run_component_tests.py --component tick-hub -- -q
+    jobs_flag: ""
+    labels: [validation-workspace, validation-python-component-tests, component-tick-hub]
+    timeout: 7200
+    cpu_timeout: 900
+    hint: *python_test_hint
+
   # Sixteen shards (was eight), balanced by recorded family durations
   # (`scripts/pytest_shard_weights.json`, regenerated with `scripts/case_timings.py weights`):
   # on 2026-11-18 a shard died at its 2400 CPU-s cap at ~48% with no failing test, on this

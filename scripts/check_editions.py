@@ -18,7 +18,7 @@ loudly in CI; it proves, offline:
 * a `parity` mirror names a parity check that exists as a job in
   `validation/cross.dag.yaml`, and a paused mirror names a commit-shaped
   `paused_at`;
-* an `archived` mirror (a retired edition kept frozen in place, #2139
+* an `archived` mirror (a retired edition, #2139
   python-editions-archive-and-parity-retirement) names the full archive
   metadata - `archived_at` and `equivalent_rust_commit` (commit-shaped),
   `equivalent_rust_version`, `archive_tag`, and `tracking_issue`

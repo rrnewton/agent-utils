@@ -461,7 +461,7 @@ def selection_for(
                 continue
             if path_separate:
                 # Classified to a separate suite with no component lane of its
-                # own (the frozen tick-hub Python edition): no DAG node runs
+                # own (the frozen planner Python edition): no DAG node runs
                 # it, so it owes only the always-on hygiene group.
                 continue
             # Fail safe. A path nobody has classified is a path nobody has reasoned about.
@@ -2072,8 +2072,9 @@ def self_test() -> int:
     )
     expect(
         ["py/tests/test_tickhub_cli.py"],
-        set(),
-        "a frozen separate test is classified to its frozen suite and selects no running lane",
+        {PYTHON},
+        "an archived but still executed Python tick-hub test selects its component lane",
+        {"tick-hub"},
     )
     expect(
         ["py/tests/test_planner_cli.py"],

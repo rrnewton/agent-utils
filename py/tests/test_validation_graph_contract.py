@@ -780,6 +780,22 @@ def test_python_source_selection_reaches_cross_package_cli_surface() -> None:
     assert "python.repository-infrastructure.test" not in selected
 
 
+def test_tick_hub_python_tests_run_for_both_editions() -> None:
+    """#2943 tick-hub-python-suite-in-dag: archived is not ungated.
+
+    The shared tick-hub component selects the complete Python suite for its
+    Python source, entrypoint and tests, and for Rust source too.
+    """
+
+    for path in (
+        "py/tick_hub/cli.py",
+        "py/bin/tick-hub",
+        "py/tests/test_tickhub_engine.py",
+        "rs/tick-hub/src/lib.rs",
+    ):
+        assert "python.tick-hub.test" in _selected_tags_for_paths([path]), path
+
+
 def test_cross_cutting_python_contracts_follow_every_observed_input() -> None:
     by_tag = dag_from_path(REPO_ROOT / "validation.dag.yaml").by_tag()
     expected_commands = {
@@ -1591,7 +1607,7 @@ def test_every_package_build_declares_a_cpu_budget_above_the_small_step_default(
 
     config = dag_from_path(REPO_ROOT / "validation.dag.yaml")
     packages = [step for step in config.steps if step.tag.startswith("packages.python.")]
-    # Frozen Python editions stay registered AND packaged (Scheme A archive):
+    # Archived Python editions stay registered AND packaged (Scheme A archive):
     # tick-hub and pr-landing-planner keep their package builds.
     assert len(packages) == 10
     for step in packages:

@@ -94,7 +94,7 @@ EXPECTED_COMPONENTS = frozenset(
 )
 
 RUST_ONLY_COMPONENTS = frozenset(
-    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "gh-paced", "merge-queue", "planner", "tick-hub"}
+    {"agent-teams", "agent-usage", "change-classifier", "dirsize", "gh-paced", "merge-queue", "planner"}
 )
 
 
@@ -310,7 +310,7 @@ def separate_suites_for_paths(
 
     Separate files are classified inventory, not component tests. A live suite
     runs through its own DAG node, selected via the owning component's source
-    prefixes; a suite with no DAG node (the frozen tick-hub Python edition)
+    prefixes; a suite with no DAG node (the frozen planner Python edition)
     runs nowhere. Either way the file is classified, so the validation planner
     must not treat it as an unknown path that selects everything.
     """
@@ -500,8 +500,10 @@ def _exercise_inventory_guards(manifest: Manifest, discovered: frozenset[str]) -
     for paths, expected in (
         (("py/dagrun/io.py",), {"dagrun", "experiment-runner"}),
         (("rs/dagrun/src/io.rs",), {"dagrun", "experiment-runner"}),
+        # The archived but still executed Python tick-hub suite is ordinary
+        # component ownership (#2943 tick-hub-python-suite-in-dag).
+        (("py/tests/test_tickhub_cli.py",), {"tick-hub"}),
         # A frozen separate file owns no component: no DAG node runs it.
-        (("py/tests/test_tickhub_cli.py",), set()),
         (("py/tests/test_planner_cli.py",), set()),
         # A live separate file still routes to its DAG node's component.
         (("py/tests/test_packaging_infrastructure.py",), {"repository-infrastructure"}),
@@ -514,9 +516,6 @@ def _exercise_inventory_guards(manifest: Manifest, discovered: frozenset[str]) -
                 f"expected {sorted(expected)}, got {sorted(actual)}"
             )
 
-    frozen = separate_suites_for_paths(("py/tests/test_tickhub_cli.py",), manifest)
-    if frozen != {"py/tests/test_tickhub_cli.py": "tick-hub-frozen-python-edition"}:
-        raise AssertionError(f"frozen separate-suite routing mismatch: {frozen}")
     frozen_planner = separate_suites_for_paths(
         ("py/tests/test_planner_cli.py",), manifest
     )
