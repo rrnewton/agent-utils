@@ -1238,43 +1238,55 @@ pub(crate) fn pinned_threads(
             .collect();
         root_ids.sort();
         root_ids.dedup();
-        let by_message: Vec<String> = root_ids.iter().map(|(_, root_id)| root_id.clone()).collect();
-        for (sql, keys) in [
-            (
-                format!(
-                    "SELECT {MESSAGE_COLUMNS}, m.thread_id FROM message m
-                     WHERE m.chan = ? AND m.is_root = 1 AND m.thread_id IN ({marks})"
-                ),
-                chunk.to_vec(),
-            ),
-            (
-                format!(
-                    "SELECT {MESSAGE_COLUMNS}, m.message_id FROM message m
-                     WHERE m.chan = ? AND m.message_id IN ({})",
-                    by_message.iter().map(|_| "?").collect::<Vec<_>>().join(",")
-                ),
-                by_message.clone(),
-            ),
-        ] {
-            if keys.is_empty() {
-                continue;
-            }
-            let mut statement = snapshot.prepare(&sql)?;
-            let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
-            values.extend(keys.iter().map(|id| rusqlite::types::Value::from(id.clone())));
-            let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
-                Ok((cached(&chan.channel_id, row)?, row.get::<_, String>(10)?))
-            })?;
-            for row in rows {
-                let (root, key) = row?;
-                let thread_id = root_ids
-                    .iter()
-                    .find(|(_, root_id)| root_id == &key)
-                    .map(|(id, _)| id.clone())
-                    .unwrap_or(key);
-                if candidates.contains(&thread_id) {
-                    roots.entry(thread_id).or_insert(root);
-                }
+        // A held root names its thread three ways, and a read must try them
+        // all: the thread_id column (replies carry it; a root's row may not),
+        // its own message id (the thread id on Slack and Discord), and the
+        // thread id in its `extra` (an unanswered root's). Record and bang
+        // root ids join the message-id arm.
+        let mut by_message: Vec<String> = chunk.to_vec();
+        by_message.extend(root_ids.iter().map(|(_, root_id)| root_id.clone()));
+        by_message.sort();
+        by_message.dedup();
+        let message_marks = by_message.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+        let mut statement = snapshot.prepare(&format!(
+            "SELECT {MESSAGE_COLUMNS}, m.thread_id, m.message_id, m.extra FROM message m
+             WHERE m.chan = ? AND m.is_root = 1
+               AND (m.thread_id IN ({marks}) OR m.message_id IN ({message_marks})
+                    OR json_extract(m.extra, '$.thread.id') IN ({marks}))"
+        ))?;
+        let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
+        values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+        values.extend(by_message.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+        values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+        let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
+            Ok((
+                cached(&chan.channel_id, row)?,
+                row.get::<_, Option<String>>(10)?,
+                row.get::<_, String>(11)?,
+                row.get::<_, String>(12)?,
+            ))
+        })?;
+        for row in rows {
+            let (root, thread_id, message_id, extra) = row?;
+            let thread_id = root_ids
+                .iter()
+                .find(|(_, root_id)| root_id == &message_id)
+                .map(|(id, _)| id.clone())
+                .or_else(|| thread_id.filter(|id| !id.is_empty()))
+                .or_else(|| {
+                    serde_json::from_str::<serde_json::Value>(&extra)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("thread")
+                                .and_then(|thread| thread.get("id"))
+                                .and_then(serde_json::Value::as_str)
+                                .map(str::to_owned)
+                        })
+                })
+                .unwrap_or(message_id);
+            if candidates.contains(&thread_id) {
+                roots.entry(thread_id).or_insert(root);
             }
         }
     }
