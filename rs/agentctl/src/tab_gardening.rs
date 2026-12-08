@@ -4173,7 +4173,7 @@ mod tests {
         );
         let _ = fs::remove_dir_all(root);
         // A missing viewer: one keeper pass creates it.
-        let (root, registry, mut client) = clean_fixture("viewer-pass");
+        let (root, registry, client) = clean_fixture("viewer-pass");
         write_agent(
             &registry,
             "head",
