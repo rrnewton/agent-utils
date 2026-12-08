@@ -7331,6 +7331,69 @@ class ManagedAgents:
             self._save(record)
             return self._goal_result(record, goal_command)
 
+    def _assert_slot_retireable(self, record: AgentRecord) -> None:
+        """Refuse retirement while the lane's wrkslots slot cannot be removed (#2945).
+
+        Agent teardown and slot teardown move hand in hand: stopping a
+        lane that holds a slot either leaves a slot `wrkslots remove`
+        can take, or refuses by name listing the blockers (unpushed
+        commits, dirty tree, live processes, missing handoff). The
+        judgement is wrkslots' own (`slot-blockers`), never a second
+        implementation here; when it cannot be made, stopping refuses
+        rather than retiring the lane and stranding the slot.
+        """
+        slot = record.slot
+        if not slot:
+            return
+        project = record.slot_project or discovered_slot_project(record.cwd)
+        executable = wrkslots_executable(self.registry)
+        if not executable or not project:
+            raise AgentDeliveryError(
+                f"refusing to stop {record.name!r}: it holds wrkslots slot {slot!r} "
+                "but the slot's blockers cannot be judged (no wrkslots executable "
+                "or project root); resolve the slot first, then stop"
+            )
+        try:
+            judged = subprocess.run(
+                [executable, "--project-root", project, "slot-blockers", slot, "--json"],
+                cwd=project, capture_output=True, text=True, timeout=600, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AgentDeliveryError(
+                f"refusing to stop {record.name!r}: judging wrkslots slot {slot!r} "
+                f"failed: {exc}; resolve the slot first, then stop"
+            ) from exc
+        if judged.returncode != 0:
+            if "is not an active slot" in judged.stderr:
+                return
+            raise AgentDeliveryError(
+                f"refusing to stop {record.name!r}: judging wrkslots slot {slot!r} "
+                f"failed: {judged.stderr.strip()}; resolve the slot first, then stop"
+            )
+        try:
+            document = json.loads(judged.stdout)
+            blockers = document["blockers"]
+            if not isinstance(blockers, list):
+                raise TypeError("blockers is not a list")
+        except (ValueError, KeyError, TypeError) as exc:
+            raise AgentDeliveryError(
+                f"refusing to stop {record.name!r}: wrkslots slot {slot!r} "
+                f"blocker judgement was unreadable: {exc}"
+            ) from exc
+        if blockers:
+            listing = "; ".join(
+                f"{item.get('kind', 'blocker')}: {item.get('detail', '')}"
+                for item in blockers
+                if isinstance(item, dict)
+            )
+            raise AgentDeliveryError(
+                f"refusing to stop {record.name!r}: wrkslots slot {slot!r} cannot "
+                f"be removed yet: {listing}. Clear the blockers (land or publish "
+                "the commits, clean the tree, stop the processes, record a "
+                f"handoff), or remove the slot first with 'wrkslots remove {slot}', "
+                "then stop"
+            )
+
     def stop(
         self, name: str, *, expected_token: str | None = None,
         recover_legacy_adoption: bool = False,
@@ -7408,6 +7471,7 @@ class ManagedAgents:
                 raise _with_recovery(AgentDeliveryError(
                     f"refusing to stop {name!r}: move is incomplete"
                 ), RecoveryAction("move", name=name, token=record.token))
+            self._assert_slot_retireable(record)
             if retire_dead_native:
                 assert expected_token is not None and expected_record_sha256 is not None
                 return self._retire_dead_native(

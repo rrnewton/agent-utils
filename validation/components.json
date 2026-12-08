@@ -110,7 +110,8 @@
         "py/tests/test_herdr_codex_goal.py",
         "py/tests/test_herdr_subagents.py",
         "py/tests/test_load_quarantine_agentctl.py",
-        "py/tests/test_rust_binary.py"
+        "py/tests/test_rust_binary.py",
+        "py/tests/test_agentctl_slot_retire.py"
       ]
     },
     "change-classifier": {
@@ -624,7 +625,8 @@
         "py/wrkslots/tests/test_worktrees_image_status_rust.py",
         "py/wrkslots/tests/test_worktrees_image_writers_rust.py",
         "py/wrkslots/tests/test_yamlconfig.py",
-        "py/wrkslots/tests/test_yamlconfig_rust.py"
+        "py/wrkslots/tests/test_yamlconfig_rust.py",
+        "py/wrkslots/tests/test_slot_blockers.py"
       ]
     },
     "wrkviz": {

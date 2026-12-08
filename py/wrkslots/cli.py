@@ -46955,6 +46955,167 @@ def _remove_preconditions(
     return slot_path, final_checkouts
 
 
+def _blocker_kind(detail: str) -> str:
+    """The blocker class one checkout refusal names (#2945)."""
+
+    if "is dirty" in detail:
+        return "dirty-checkout"
+    if "branch changed" in detail:
+        return "branch-changed"
+    if "unfinished Git operation" in detail:
+        return "unfinished-operation"
+    if "gitignored files changed" in detail:
+        return "ignored-files-changed"
+    return "checkout-unsafe"
+
+
+def _slot_blockers(
+    config: Config, record: ActiveRecord, vcs: _GitVcs
+) -> list[dict[str, object]]:
+    """Every reason ``wrkslots remove`` would refuse this slot now (#2945).
+
+    The collector mirrors `_remove_preconditions` step for step but
+    records blockers instead of raising at the first one, so a caller
+    (agentctl stop coupling a lane's retirement to its slot) can name
+    them all. An empty list means remove's preconditions pass.
+    """
+
+    blockers: list[dict[str, object]] = []
+    try:
+        _assert_record_paths(config, record)
+        slot_path = _assert_slot_contents(config, record)
+    except Refusal as exc:
+        return [{"kind": "slot-inconsistent", "detail": str(exc)}]
+    if record.handoff is None:
+        blockers.append(
+            {
+                "kind": "no-handoff",
+                "detail": (
+                    f"slot {record.slot} has no owner-alive handoff; "
+                    "record one before removal"
+                ),
+            }
+        )
+    accounting_sink: list[dict[str, object]] = []
+    expected_ignored = (
+        _handoff_ignored_by_checkout(config, record.handoff)
+        if record.handoff is not None and record.handoff.ignored_files
+        else None
+    )
+    final_checkouts: list[Checkout] = []
+    all_safe = True
+    for item in record.checkouts:
+        try:
+            final_checkouts.append(
+                _assert_checkout_safe(
+                    config,
+                    item,
+                    vcs,
+                    accounting=record.handoff is not None,
+                    accounting_sink=accounting_sink,
+                    expected_ignored=(
+                        None
+                        if expected_ignored is None
+                        else expected_ignored.get(item.name, ())
+                    ),
+                    eden_slot=record.slot,
+                    eden_generation=record.generation,
+                    eden_created_at=record.created_at,
+                    eden_candidates_since=(
+                        None if record.handoff is None else record.handoff.recorded_at
+                    ),
+                    removal_eden=True,
+                )
+            )
+        except Refusal as exc:
+            all_safe = False
+            blockers.append(
+                {
+                    "kind": _blocker_kind(str(exc)),
+                    "checkout": item.name,
+                    "detail": str(exc),
+                }
+            )
+    if record.handoff is not None:
+        if all_safe:
+            try:
+                _nested_worktree_accounting(
+                    config, record, slot_path, vcs, accounting_sink
+                )
+            except Refusal as exc:
+                blockers.append({"kind": "checkout-unsafe", "detail": str(exc)})
+        _landed, _opened, unaccounted = _accounting_totals(accounting_sink)
+        allowed = frozenset(record.handoff.discarded_unaccounted)
+        remaining = [
+            {"sha": sha, "subject": subject}
+            for sha, subject in unaccounted
+            if sha not in allowed
+        ]
+        if remaining:
+            blockers.append(
+                {
+                    "kind": "unpushed-commits",
+                    "detail": _accounting_refusal(record.slot, accounting_sink),
+                    "commits": remaining,
+                }
+            )
+        if all_safe and [item.head for item in final_checkouts] != [
+            item.head for item in record.checkouts
+        ]:
+            blockers.append(
+                {
+                    "kind": "heads-changed-since-handoff",
+                    "detail": (
+                        f"slot {record.slot} changed after its handoff was "
+                        "recorded; preserve it for inspection"
+                    ),
+                }
+            )
+    try:
+        _assert_slot_unused(
+            slot_path,
+            _record_for_slot_use_check(
+                record,
+                validate_complete=False,
+                allow_live_validate_owner=False,
+            ),
+        )
+    except Refusal as exc:
+        blockers.append({"kind": "live-processes", "detail": str(exc)})
+    return blockers
+
+
+def _cmd_slot_blockers(args: argparse.Namespace) -> int:
+    """List why remove would refuse one slot, without changing anything (#2945)."""
+
+    config = _load_config(args.project_root, args.machine)
+    _validate_name(args.slot, "slot")
+    state = _load_active(config, require_repository=False)
+    record = next((item for item in state.slots if item.slot == args.slot), None)
+    if record is None:
+        raise Refusal(f"slot {args.slot} is not an active slot on {config.machine}")
+    mirror_root = config.control / _PROOF_MIRROR_DIRECTORY
+    with _remote_containment_scope(mirror_root):
+        blockers = _slot_blockers(config, record, _GitVcs())
+    document: dict[str, object] = {
+        "slot": record.slot,
+        "generation": record.generation,
+        "removable": not blockers,
+        "blockers": blockers,
+    }
+    if args.json:
+        print(json.dumps(document, indent=2, sort_keys=True))
+    elif not blockers:
+        print(f"slot {record.slot}: no blockers; wrkslots remove would proceed")
+    else:
+        print(f"slot {record.slot}: {len(blockers)} blocker(s) to removal:")
+        for blocker in blockers:
+            checkout = blocker.get("checkout")
+            where = f" [{checkout}]" if isinstance(checkout, str) else ""
+            print(f"- {blocker['kind']}{where}: {blocker['detail']}")
+    return 0
+
+
 def _checkout_registration_gone(vcs: _GitVcs, repository: Path, path: Path) -> bool:
     """Whether `path`'s Git admin registration is gone while its files remain.
 
@@ -114667,6 +114828,28 @@ usage or audit gate unknown, 3 fail-closed refusal.
     recover_ownerless_agent.set_defaults(
         handler=_cmd_recover_ownerless_agent_worktree
     )
+
+    slot_blockers = subparsers.add_parser(
+        "slot-blockers",
+        help="list why remove would refuse one slot, changing nothing",
+        description=(
+            "Report every reason `wrkslots remove` would refuse the named slot right now: "
+            "no owner-alive handoff, unpushed (unaccounted) commits, dirty checkouts, "
+            "heads changed since the handoff, and live processes using the slot. "
+            "Read-only: nothing is salvaged, retired, or removed. `agentctl stop` "
+            "consults this before retiring a lane that holds a slot (#2945 "
+            "lane-retire-slot-coupling), so a lane never retires leaving its slot "
+            "behind. Exit 0 whenever the slot is readable; the blockers list, not "
+            "the exit code, carries the verdict."
+        ),
+    )
+    slot_blockers.add_argument("slot", help="active slot name to judge")
+    slot_blockers.add_argument(
+        "--json",
+        action="store_true",
+        help="print {slot, generation, removable, blockers} as JSON (default: human list)",
+    )
+    slot_blockers.set_defaults(handler=_cmd_slot_blockers)
 
     capture_remote_proof = subparsers.add_parser(
         "capture-remote-proof",
