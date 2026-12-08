@@ -1,6 +1,6 @@
 ---
 title: 'thread-picker-pinned-paging: a Pinned filter and Back/Forward paging in the vibe-talk thread picker'
-status: open
+status: closed
 priority: 0
 issue_type: feature
 assignee: lane-2919
@@ -140,3 +140,11 @@ Checked at lane-2862's tip `7b001e84ec` against this base (`00f829fdc9`, the mer
 Owner request 2026-12-07 4:08 PM ET (verbatim in the Description). Filed by lane-2919 from the coordinator's order; the number was reserved by the coordinator. This file is the design deliverable of the design task; implementation follows in the same slot under the same slug.
 
 Related: #1550 thread-list-pins (the pins this filters), #1887 vibe-talk-thread-picker-overhaul and #2071 vibe-talk-thread-picker-grid-toggle (the pop-up's current shape), #281 view-keys (the threads walk the paging reuses), #2843 vibe-talk-decoupling-invariant-audit (the cache-only rule the route obeys) and its #2845 discord-all-cache-answer (the threads view's own cache answer, not needed here), #1986 vibe-talk-one-page-complete-rows (serve-time thread facts), #2812 vibe-talk-thread-card-bound-agent (bindings on the summaries), #2862 vibe-talk-windowed-lists-setting (checked for overlap; no stack required), #2298 vibe-talk-ui-rules-and-design-review (the UI rules cited as R5/R7/R9–R12/R16/R17).
+
+# Resolution
+
+Delivered as designed, on github/main `4f5bbe5609` (rebased; overlaps with #2864's fixture and composition-root edits merged cleanly). The picker pages its eight-thread shortlist in activity order with Back/Forward, a page label and the place kept per channel; the Pinned toggle beside THREADS lists effective pins from the new cache-only `GET /api/v1/channels/{id}/pinned-threads` route (ReadScope, keyset cursor, total, notice when short, no upstream call on or behind the answer). The route recheck statement is in the land package's BUILD.txt: before-read predicates match the timeline route's, the after-read recheck is stricter (key, shape and Verified), and no credential material is touched.
+
+Checks, all on the landed tree: `cargo check --tests` clean; thread_pins 7 passed (red on the tests commit first: the three new tests 404); the cache reader's pinned test passed (it caught a real bug — a zero-reply root missed by the root lookup — fixed and re-proved); contract 6 passed with the regen committed and `generate --check` clean; clippy clean; voice_page and page_build passed; the full page suite passed (2698 tests); typecheck rc 0 on all four tsconfigs; browser walks in Chromium 149 at 390×852 and 1280×800, dark and light — paging both ways on the server cursor, the pinned thread found off page 1 and opened, the place kept across close/reopen, the reading row unmoved across turns — plus the existing pin-picker walk green. Stills for page 1, a later page, the filter, Discuss open and the phone keyboard were taken and looked at.
+
+Unverified, stated plainly: the place across a channel switch and back is by construction (per-channel state) but no test switches channels; `updated_ms` is asserted on served records but has no store-reopen round-trip test; the filter-empty, loading and failure states are asserted in the page suite but have no stills; the browser walk has no red-on-main run (the JS and server reds stand). `make validate` was superseded by the focused checks above plus the async gate after land, per the coordinator's correction.
