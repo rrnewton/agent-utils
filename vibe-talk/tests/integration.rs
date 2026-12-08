@@ -51,6 +51,7 @@ mod catchup;
 
 #[path = "glossary_lookup.rs"]
 mod glossary_lookup;
+
 #[path = "goto_refs.rs"]
 mod goto_refs;
 

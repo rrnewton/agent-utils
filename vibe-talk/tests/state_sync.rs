@@ -509,6 +509,42 @@ async fn pinned_threads_answer_while_the_provider_is_held_and_begin_no_call() {
 }
 
 #[tokio::test]
+async fn short_ref_resolve_answers_while_the_provider_is_held_and_begins_no_call() {
+    // `#2927 goto-message`: what a typed reference names, from this server's own
+    // short-reference tables. Answered while the next provider call is held, and no
+    // call begun at all. The resolution itself is `goto_refs`' tests'.
+    let refs_dir = TempDir::new("state-sync-short-refs");
+    let refs_path = refs_dir.path().join("short-refs.json");
+    // The same tables `goto_refs` seeds (the setting is process-wide): whichever
+    // case writes last, every lookup below and there resolves the same.
+    std::fs::write(
+        &refs_path,
+        format!(
+            r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{READ_CHANNEL}","root_ts":"9000","root_message":"9000"}}],"messages":[{{"n":1863,"channel":"{READ_CHANNEL}","message":"9001","thread_root_ts":"9000"}},{{"n":1864,"channel":"{READ_CHANNEL}","message":"9002"}},{{"n":77,"channel":"{WRITE_CHANNEL}","message":"9101"}}]}}"#
+        ),
+    )
+    .expect("short refs");
+    vibe_talk::short_refs::set_short_refs(vec![refs_path], None);
+    let d = deployment("state-sync-short-ref-resolve").await;
+    for token in [WRITE_TOKEN, READ_TOKEN] {
+        let before = d.counting.calls().len();
+        let body = ok_while_held_as(
+            &d,
+            &path(READ_CHANNEL, "/short-refs/resolve?kind=message&n=1863"),
+            token,
+        )
+        .await;
+        assert_eq!(body["message"], "9001", "{body}");
+        assert_eq!(body["thread"], "9000", "{body}");
+        assert_eq!(
+            calls_since(&d, before),
+            Vec::<String>::new(),
+            "the resolve began a provider call"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_step_back_from_a_served_page_answers_while_the_provider_is_held() {
     // As `message_cache_serve`'s cursor walk, through the counting hold: a proven page
     // first (hours later, serving on), then its own cursor back into held history.
