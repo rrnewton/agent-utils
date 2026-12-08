@@ -3535,8 +3535,9 @@ straight into `--expected-token`: it is accepted wherever a raw token is,
 and it refuses after the record is replaced, exactly as a mismatched raw
 token refuses. `--show-tokens` prints the exact values instead, for
 debugging only; whole replies are often saved or shared, so do not share
-`--show-tokens` output. Printed recovery commands and revive hints carry
-the marker, never the value. A printed archive path carries the marker in
+`--show-tokens` output. The flag covers printed results on stdout only:
+error messages, hints and recovery commands on stderr always carry the
+marker, never the value. A printed archive path carries the marker in
 place of the token, so it does not name a directory on disk; rerun with
 `--show-tokens` when you need the exact archive path.
 

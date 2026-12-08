@@ -184,8 +184,9 @@ Send these to whoever maintains your agent-utils install:
 - `agentctl --registry "$R" doctor`, `agentctl --registry "$R" list`, `herdr agent list`, and
   `agentctl chat health --bridge NAME --json` for each bridge.
 
-The manifest, `list` and `status` print token markers (`sha256:<12 hex>`),
-not token values, and leave out launch argument values. Don't send raw
+The manifest prints no token values at all; `list` and `status` print
+token markers (`sha256:<12 hex>`), not token values, and leave out launch
+argument values. Don't send raw
 `agent.json` records: they hold tokens. `--show-tokens` and
 `status --show-argv` output print exact values; don't share them.
 
