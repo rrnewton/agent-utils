@@ -356,22 +356,6 @@ def _marker_of(token: str) -> str:
     return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
 
 
-def _digits_generation_at_end(body: str) -> int | None:
-    """Index of the ``-`` before a trailing ``<digits>-<digits>`` generation."""
-    index = len(body)
-    while index > 0 and body[index - 1].isdigit():
-        index -= 1
-    if index == len(body) or index == 0 or body[index - 1] != "-":
-        return None
-    head_end = index - 1
-    head_start = head_end
-    while head_start > 0 and body[head_start - 1].isdigit():
-        head_start -= 1
-    if head_start == head_end or head_start == 0 or body[head_start - 1] != "-":
-        return None
-    return head_start - 1
-
-
 def _mask_archive_segment(segment: str) -> str:
     """An archive directory segment (``NAME-<token>``) as it may be shown.
 
@@ -399,18 +383,11 @@ def _mask_archive_segment(segment: str) -> str:
         digest = body[at + len("-stale-"):]
         if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
             return segment
-    first_dash = body.find("-")
-    last_dash = body.rfind("-")
-    tail = body[last_dash + 1:]
-    if len(tail) == 32 and all(c in "0123456789abcdef" for c in tail):
-        split = last_dash
-    elif (generation := _digits_generation_at_end(body)) is not None:
-        split = generation
-    elif tail and any(c.isdigit() for c in tail) and all(
-            c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in tail):
-        split = last_dash
-    else:
-        split = first_dash
+    # Standalone scan fails closed on the first `-` (#2743 r8): a
+    # right-located split partially leaks dashed tokens. Name-aware
+    # passes produce the token's own marker first, and the
+    # idempotence guard above preserves it.
+    split = body.find("-")
     token = body[split + 1:]
     if not token or token.startswith("sha256:"):
         return segment

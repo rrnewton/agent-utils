@@ -130,51 +130,16 @@ fn mask_archive_segment(segment: &str) -> String {
             return segment.to_owned();
         }
     }
-    // Token part from the right: 32 hex tail, then a digits-digits
-    // generation at the end, then a digit-bearing tail.
-    let last_dash = body.rfind('-').unwrap_or(first_dash);
-    let tail = &body[last_dash + 1..];
-    let split = if tail.len() == 32 && tail.bytes().all(is_hex) {
-        last_dash
-    } else if let Some(generation) = digits_generation_at_end(body) {
-        generation
-    } else if !tail.is_empty()
-        && tail.bytes().any(|b| b.is_ascii_digit())
-        && tail
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    {
-        last_dash
-    } else {
-        first_dash
-    };
+    // Standalone scan fails closed on the first `-` (#2743 r8): a
+    // right-located split partially leaks dashed tokens
+    // (worker-abc-123xy). Name-aware passes produce the token's own
+    // marker first, and the idempotence guard above preserves it.
+    let split = first_dash;
     let (head, token) = (&body[..split], &body[split + 1..]);
     if token.is_empty() || token.starts_with("sha256:") {
         return segment.to_owned();
     }
     format!("{head}-{}{suffix}", marker_of(token))
-}
-
-/// The byte index of the `-` before a trailing `<digits>-<digits>`
-/// generation in `body`, when the body ends with one.
-fn digits_generation_at_end(body: &str) -> Option<usize> {
-    let bytes = body.as_bytes();
-    let mut index = bytes.len();
-    while index > 0 && bytes[index - 1].is_ascii_digit() {
-        index -= 1;
-    }
-    if index == bytes.len() || index == 0 || bytes[index - 1] != b'-' {
-        return None;
-    }
-    let head_end = index - 1;
-    let mut head_start = head_end;
-    while head_start > 0 && bytes[head_start - 1].is_ascii_digit() {
-        head_start -= 1;
-    }
-    if head_start == head_end || head_start == 0 || bytes[head_start - 1] != b'-' {
-        return None;
-    }
-    Some(head_start - 1)
 }
 
 /// One token-bearing path component as it may be shown, failing closed:
