@@ -3030,7 +3030,12 @@ async fn a_view_the_cache_has_never_seen_answers_at_once_and_the_read_lands_behi
         .await
         .expect("the read behind it reached the provider");
     held.release.send(()).expect("the read is still out");
-    landed(&d.state, &newest_key(READ_CHANNEL, TimelineView::Main, 50), None).await;
+    landed(
+        &d.state,
+        &newest_key(READ_CHANNEL, TimelineView::Main, 50),
+        None,
+    )
+    .await;
     let body = ok(
         &d.state,
         &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
