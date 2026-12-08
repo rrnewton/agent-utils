@@ -560,7 +560,7 @@ fn ops_state_header() -> String {
 /// shared by [`run_tick`] and [`plan_due`], so the two cannot drift.
 ///
 /// A disabled ops-state plans nothing. A due reminder whose
-/// `requires_flags` are not all truthy is not runnable: it is planned as
+/// `requires_flags` are not all truthy is not runnable: it is held as
 /// suppressed only when `report_pending` asks for that record, and omitted
 /// otherwise. Cadence itself, including phased offsets and windows, is
 /// [`is_due`]'s alone.
