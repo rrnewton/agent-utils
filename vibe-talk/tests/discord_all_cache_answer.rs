@@ -215,7 +215,7 @@ fn thread_ids(body: &Value) -> Vec<String> {
 
 struct Deployment {
     state: AppState,
-    fake: Arc<FakeDiscord>,
+    _fake: Arc<FakeDiscord>,
     chat: Arc<TimelineChat>,
     counting: Arc<CountingChat>,
     _dir: TempDir,
@@ -399,7 +399,7 @@ async fn deployment(tag: &str, fixture: Fixture) -> Deployment {
     }
     Deployment {
         state,
-        fake,
+        _fake: fake,
         chat,
         counting,
         _dir: dir,
