@@ -1454,6 +1454,35 @@ li[data-labels-below] > .meta > .label-chips {
   white-space: nowrap;
 }
 
+/* `#2884`: the Scheduled and Drafts headings, and a scheduled row's own actions under it. */
+.drafts-list-section {
+  margin: 0.25rem 0 0;
+  font-size: 0.8rem;
+  color: var(--muted);
+  font-weight: 700;
+}
+
+.drafts-list-section[hidden] {
+  display: none;
+}
+
+.drafts-list-actions {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0 0.6rem 0.5rem;
+}
+
+.drafts-list-actions > .chip {
+  min-height: 48px;
+  padding: 0 0.9rem;
+  color: var(--ink);
+}
+
+.drafts-list-age[data-needs-owner] {
+  color: var(--accent);
+  font-weight: 700;
+}
+
 .drafts-list-words {
   display: block;
   overflow: hidden;

@@ -167,7 +167,7 @@ import {createCardLines, createReadingBookmark, createSpeakers} from "../view/ch
 import {createCardRefresh} from "../view/channel/index.ts";
 import {createPinnedMessages, createServerSearchCopy} from "../view/channel/index.ts";
 import {createChannelSend, createSendLater} from "../view/composer/index.ts";
-import {createDraftQueries, createOutboxLoads, createScheduledStore, scheduledId} from "../core/outbox/index.ts";
+import {createDraftQueries, createOutboxLoads, createScheduledStore, scheduledId, scheduledOpen} from "../core/outbox/index.ts";
 import {createOutboxDispatch} from "../core/outbox/index.ts";
 import {createSendTakeBack} from "../view/channel/index.ts";
 import {createThreadList as createThreadListView} from "../view/channel/index.ts";
@@ -7051,6 +7051,7 @@ const replySession = createReplySession({
   jumpToChannel: (channel, opts) => shellNavigation.jumpToChannel(channel, { drafts: opts?.drafts === true }),
   takeScheduleArm: () => takeScheduleArm(),
   scheduleRequest: (request, arm) => scheduleRequest(/** @type {any} */ (request), /** @type {any} */ (arm)),
+  scheduledCount: () => scheduledStore.list().filter((send) => scheduledOpen(send)).length,
   // `#2884`: the chip's answer to several drafts; a second tap on the chip puts the list away.
   openDraftsList: () => {
     if (draftsListRef?.isOpen()) draftsListRef.close(true);
@@ -7120,10 +7121,64 @@ const draftsList = createDraftsList({
   },
   changed: () => scheduleBackSync(),
   guard: (run) => { void guardQuietly(run)(); },
+  // `#2884`: the Scheduled section: the server's sends the owner still has business with.
+  scheduled: () => scheduledStore.list().filter((send) => scheduledOpen(send)),
+  now: () => Date.now(),
+  openScheduled: (send, opts) => openScheduledSend(/** @type {any} */ (send), opts),
+  actOnScheduled: (send, act) => actOnScheduledSend(/** @type {any} */ (send), act),
 });
 draftsListRef = draftsList;
 // The keyboard opening or closing moves what the list may cover: place it again.
 window.visualViewport?.addEventListener("resize", () => draftsList.refresh());
+
+/**
+ * `#2884`: go to where scheduled send `send` will appear, as its Drafts list row asks: the message
+ * it answers, its thread, or its channel, by the Draft chip's own jumps (Back returns to the list).
+ * @param {import("../core/outbox/index.ts").ScheduledSendLike} send
+ * @param {{ drafts: true }} opts
+ */
+async function openScheduledSend(send, opts) {
+  if (send.reply_to && !send.post_to_main) {
+    await jumpToMessageLink(/** @type {any} */ ({ service: "", channel: send.channel_id, message: send.reply_to, thread: send.thread_id || null }),
+      null, { readStart: false, linked: false, drafts: opts.drafts });
+  } else if (send.thread_id) {
+    await shellNavigation.jumpToThread(send.channel_id, send.thread_id, { drafts: opts.drafts });
+  } else if (send.channel_id !== String(selectedChannelId() || "")) {
+    await shellNavigation.jumpToChannel(send.channel_id, { drafts: opts.drafts });
+  }
+}
+
+/**
+ * `#2884`: send a scheduled send now, cancel it, or let go of it (POST /api/v1/scheduled/{id}/{act}),
+ * as of the version this page holds; a cancelled one's words go back to their box as a draft, so
+ * nothing written is lost. Resolves "" or the server's reason.
+ * @param {import("../core/outbox/index.ts").ScheduledSendLike} send
+ * @param {"send-now" | "cancel" | "dismiss"} act
+ */
+async function actOnScheduledSend(send, act) {
+  try {
+    const answer = await apiDecoded("ScheduledSend", `/api/v1/scheduled/${encodeURIComponent(send.id)}/${act}`,
+      { method: "POST", body: { version: send.version } });
+    scheduledStore.apply(/** @type {any} */ (answer));
+    if (act === "cancel") {
+      if (send.reply_to && !send.post_to_main) {
+        replyDrafts.set(send.reply_to, send.text);
+        replyDrafts.save();
+        noteDraft("reply", send.reply_to, send.channel_id, true);
+      } else {
+        const key = JSON.stringify([send.channel_id, send.thread_id || null]);
+        channelDrafts.set(key, send.text);
+        saveChannelDrafts();
+        noteDraft("composer", key, send.channel_id, true);
+      }
+    }
+    return "";
+  } catch (refusal) {
+    const why = /** @type {any} */ (refusal);
+    void refreshScheduled();
+    return String(why?.detail || why?.message || "The server did not answer.");
+  }
+}
 
 /** `#2884`: take the armed Send later time for this press (once), or null for a plain Send. */
 function takeScheduleArm() {

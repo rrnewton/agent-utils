@@ -124,6 +124,8 @@ export interface ReplySessionDependencies {
   jumpToChannel(channel: string, opts?: DraftJumpOptions): Promise<boolean>;
   /** `#2884`: open the Drafts list, the chip's answer when it offers more than one draft. */
   openDraftsList(): void;
+  /** `#2884`: how many scheduled sends the owner still has business with (the list shows them). */
+  scheduledCount?(): number;
   /** `#2884`: the time Send later armed for this one press, taken, or null for a plain Send. */
   takeScheduleArm?(): { readonly at: number } | null;
   /** `#2884`: hand the reply to the server to post at `arm.at`; resolves whether the server holds it. */
@@ -480,12 +482,13 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   function renderDraftChip(): void {
     deps.replySight.keep(Boolean(replyState.docked) && inSight(deps.el("reply-text"), replyPane().scroller()));
     const chip = deps.leftEl("draft-chip");
-    const count = draftsOffScreen().length;
+    // `#2884`: the scheduled sends the owner still has business with count too; the list shows them.
+    const count = draftsOffScreen().length + (deps.scheduledCount?.() ?? 0);
     const hidden = count === 0;
     if (chip.hidden !== hidden) chip.hidden = hidden;
     deps.setTextIfChanged(deps.leftEl("draft-chip-label"), count > 1 ? `Drafts (${count})` : "Draft");
     const title = count > 1
-      ? `${count} replies or messages you started and have not sent. Tap for the list.`
+      ? `${count} replies or messages you started or scheduled and have not sent. Tap for the list.`
       : "A reply or message you started and have not sent. Tap to open it.";
     if (chip.getAttribute("title") !== title) chip.setAttribute("title", title);
   }
@@ -665,7 +668,8 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // A quick reply open is put away, its words kept as its draft (not put down into the stream as a tap
     // elsewhere would): the chip goes on from it.
     if (deps.quoteOwner().quickReplyOpen()) deps.quoteOwner().closeQuickReply();
-    if (draftsOffScreen().length > 1) {
+    const scheduled = deps.scheduledCount?.() ?? 0;
+    if (draftsOffScreen().length > 1 || scheduled > 0) {
       deps.openDraftsList();
       return;
     }

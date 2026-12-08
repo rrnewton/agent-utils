@@ -10,6 +10,8 @@
 // It is a menu level (`menu:drafts`): Back, Esc, its × and a tap outside close it. The drafts, their words
 // and the jump are the reply session's; this owner only lists them and asks for the one picked.
 
+import { needsOwner, scheduledChangeable, timeWords } from "../../core/outbox/index.ts";
+import type { ScheduledSendLike } from "../../core/outbox/index.ts";
 import { briefAge } from "../../present/time/index.ts";
 
 /** A draft as the list reads it (the reply session's `OfferedDraft`). */
@@ -58,6 +60,35 @@ export interface DraftsListDependencies extends DraftsListDescribing {
   changed(): void;
   /** Run `run`, its failure reported where the page reports them. */
   guard(run: () => Promise<void>): void;
+  /** `#2884`: the scheduled sends the owner still has business with, as the server holds them. */
+  scheduled?(): ScheduledSendLike[];
+  /** `#2884`: the time now, for a scheduled send's words. */
+  now?(): number;
+  /** `#2884`: go to where `send` will appear, in place, as asked from the list. */
+  openScheduled?(send: ScheduledSendLike, opts: { drafts: true }): Promise<void>;
+  /** `#2884`: send it now, cancel it, or let go of it; resolves "" or why the server refused. */
+  actOnScheduled?(send: ScheduledSendLike, act: "send-now" | "cancel" | "dismiss"): Promise<string>;
+}
+
+/** `#2884`: what a scheduled row says in place of an age: its time, or what it waits on. */
+export function scheduledStatusWords(send: ScheduledSendLike, nowMs: number): string {
+  switch (send.state) {
+    case "failed": return "Not sent";
+    case "uncertain": return "May have sent";
+    case "missed": return "Missed";
+    case "held": return "Held";
+    case "partial": return "Part sent";
+    case "sending": return "Sending…";
+    default: return timeWords(send.send_at_ms, nowMs);
+  }
+}
+
+/** `#2884`: where a scheduled send will appear, as its row's place line says it. */
+export function scheduledPlace(send: ScheduledSendLike, describe: DraftsListDescribing): string {
+  if (send.reply_to && !send.post_to_main) {
+    return draftPlace({ kind: "reply", key: send.reply_to, channel: send.channel_id }, describe);
+  }
+  return draftPlace({ kind: "composer", key: JSON.stringify([send.channel_id, send.thread_id || null]), channel: send.channel_id }, describe);
 }
 
 /** The list's commands and questions. */
@@ -146,8 +177,79 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
       .filter((button): button is HTMLElement => Boolean(button));
   }
 
+  /** `#2884`: the Scheduled section: needing the owner first, then soonest. */
+  function drawScheduled(): number {
+    const now = deps.now ? deps.now() : Date.now();
+    const sends = (deps.scheduled ? deps.scheduled() : [])
+      .slice()
+      .sort((a, b) => Number(needsOwner(b)) - Number(needsOwner(a)) || a.send_at_ms - b.send_at_ms);
+    const items = sends.map((send, index) => {
+      const item = document.createElement("li");
+      item.className = "drafts-list-row drafts-list-scheduled-row";
+      const button = document.createElement("button");
+      button.className = "drafts-list-open";
+      button.setAttribute("type", "button");
+      button.setAttribute("id", `drafts-list-scheduled-${index}`);
+      button.setAttribute("data-scheduled", send.id);
+      const place = scheduledPlace(send, deps);
+      const status = scheduledStatusWords(send, now);
+      const words = oneLine(send.text);
+      button.setAttribute("aria-label", [`Scheduled for ${place}`, status, oneLine(words, LABEL_WORDS_MAX)].join(", "));
+      const meta = document.createElement("span");
+      meta.className = "drafts-list-meta";
+      const placeNode = document.createElement("span");
+      placeNode.className = "drafts-list-place";
+      placeNode.textContent = place;
+      const when = document.createElement("span");
+      when.className = "drafts-list-age";
+      if (needsOwner(send)) when.setAttribute("data-needs-owner", "");
+      when.textContent = status;
+      meta.append(placeNode, when);
+      const wordsNode = document.createElement("span");
+      wordsNode.className = "drafts-list-words";
+      wordsNode.textContent = words;
+      button.append(meta, wordsNode);
+      button.addEventListener("click", () => {
+        picked = send.id;
+        close(false);
+        if (deps.openScheduled) deps.guard(() => deps.openScheduled!(send, { drafts: true }));
+      });
+      button.addEventListener("keydown", onKey as EventListener);
+      item.append(button);
+      const acts: Array<["send-now" | "cancel" | "dismiss", string]> = [];
+      if (scheduledChangeable(send) || send.state === "uncertain" || send.state === "partial") acts.push(["send-now", send.state === "partial" ? "Send the rest" : "Send now"]);
+      if (scheduledChangeable(send)) acts.push(["cancel", "Cancel"]);
+      else if (needsOwner(send)) acts.push(["dismiss", "Dismiss"]);
+      if (acts.length > 0 && deps.actOnScheduled) {
+        const strip = document.createElement("div");
+        strip.className = "drafts-list-actions";
+        for (const [act, label] of acts) {
+          const chip = document.createElement("button");
+          chip.className = "chip";
+          chip.setAttribute("type", "button");
+          chip.setAttribute("data-act", act);
+          chip.textContent = label;
+          chip.addEventListener("click", () => deps.guard(async () => {
+            const why = await deps.actOnScheduled!(send, act);
+            if (why) when.textContent = why;
+          }));
+          chip.addEventListener("keydown", onKey as EventListener);
+          strip.append(chip);
+        }
+        item.append(strip);
+      }
+      return item;
+    });
+    el("drafts-list-scheduled").replaceChildren(...items);
+    el("drafts-list-scheduled").hidden = items.length === 0;
+    el("drafts-list-scheduled-title").hidden = items.length === 0;
+    return items.length;
+  }
+
   function draw(): void {
+    const scheduledCount = drawScheduled();
     drawn = draftsListRows(deps.offered(), deps);
+    el("drafts-list-drafts-title").hidden = scheduledCount === 0 || drawn.length === 0;
     const items = drawn.map((row, index) => {
       const item = document.createElement("li");
       item.className = "drafts-list-row";
@@ -213,7 +315,8 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
 
   function show(focusOn: string): void {
     draw();
-    if (drawn.length === 0) return;
+    const scheduledButtons = [...el("drafts-list-scheduled").children].map((item) => (item as HTMLElement).children[0] as HTMLElement | undefined);
+    if (drawn.length === 0 && scheduledButtons.length === 0) return;
     opened = true;
     const list = el("drafts-list") as TopLayer;
     list.hidden = false;
@@ -227,8 +330,10 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
     el("draft-chip").setAttribute("aria-expanded", "true");
     place();
     const buttons = rowButtons();
-    const at = Math.max(0, drawn.findIndex((row) => draftsListIdentity(row.draft) === focusOn));
-    buttons[at]?.focus({ preventScroll: true });
+    const at = drawn.findIndex((row) => draftsListIdentity(row.draft) === focusOn);
+    const scheduledAt = scheduledButtons.findIndex((button) => button?.getAttribute("data-scheduled") === focusOn);
+    if (scheduledAt >= 0) scheduledButtons[scheduledAt]?.focus({ preventScroll: true });
+    else (buttons[Math.max(0, at)] ?? scheduledButtons[0])?.focus({ preventScroll: true });
     deps.changed();
   }
 
@@ -309,7 +414,9 @@ export function createDraftsList(deps: DraftsListDependencies): DraftsList {
       show(picked);
     },
     refresh() {
-      if (opened) place();
+      if (!opened) return;
+      draw();
+      place();
     },
     unmount() {
       for (const cleanup of cleanups.splice(0)) cleanup();

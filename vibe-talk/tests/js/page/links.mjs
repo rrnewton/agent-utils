@@ -796,7 +796,7 @@ test("`#2884 vibe-talk-scheduled-send-and-drafts-list` D1: with two drafts off s
   // NEGATIVE CONTROL: without the list branch, the chip steps to a draft as before (`#2815`).
   const round = await threadAPage({ stored: twoDrafts(),
     script: await brokenModule([{ file: "src/view/channel/replysession.ts",
-      find: "    if (draftsOffScreen().length > 1) {\n      deps.openDraftsList();\n      return;\n    }\n", replace: "" }]) });
+      find: "    if (draftsOffScreen().length > 1 || scheduled > 0) {\n      deps.openDraftsList();\n      return;\n    }\n", replace: "" }]) });
   await tapDraftChip(round);
   await untilDeepLink(round, () => round.el("channel-compose-text").value === "composer draft for B");
   assert.equal(round.el("drafts-list").hidden, true, "the control without the list branch opened a list");
