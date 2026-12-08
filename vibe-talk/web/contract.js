@@ -387,7 +387,7 @@ return errors === 0;
 validate22.evaluated = {"props":{"added":true,"alias":true,"id":true,"label":true,"provider":true,"writable":true,"write_source":true},"dynamicProps":false,"dynamicItems":false};
 
 const schema39 = {"properties":{"available":{"type":"boolean"},"bytes":{"format":"uint64","minimum":0,"type":"integer"},"channels":{"format":"uint64","minimum":0,"type":"integer"},"enabled":{"type":"boolean"},"history":{"anyOf":[{"$ref":"#/$defs/MessageCacheHistory"},{"type":"null"}]},"max_days":{"format":"uint16","maximum":65535,"minimum":0,"type":"integer"},"max_megabytes":{"format":"uint32","minimum":0,"type":"integer"},"messages":{"format":"uint64","minimum":0,"type":"integer"},"oldest_covered":{"type":["string","null"]},"reason":{"type":["string","null"]}},"required":["available","enabled","bytes","messages","channels","max_days","max_megabytes"],"type":"object"};
-const schema40 = {"properties":{"channels":{"format":"uint64","minimum":0,"type":"integer"},"complete":{"format":"uint64","minimum":0,"type":"integer"},"mode":{"type":"string"},"paused":{"type":["string","null"]},"reached":{"type":["string","null"]},"stuck":{"default":0,"format":"uint64","minimum":0,"type":"integer"}},"required":["mode","channels","complete","stuck"],"type":"object"};
+const schema40 = {"properties":{"channels":{"format":"uint64","minimum":0,"type":"integer"},"complete":{"format":"uint64","minimum":0,"type":"integer"},"mode":{"type":"string"},"paused":{"type":["string","null"]},"reached":{"type":["string","null"]},"stuck":{"format":"uint64","minimum":0,"type":"integer"}},"required":["mode","channels","complete"],"type":"object"};
 
 function validate25(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
 let vErrors = null;
@@ -483,7 +483,7 @@ const _errs12 = errors;
 if(errors === _errs12){
 if(data4 && typeof data4 == "object" && !Array.isArray(data4)){
 let missing1;
-if(((((data4.mode === undefined) && (missing1 = "mode")) || ((data4.channels === undefined) && (missing1 = "channels"))) || ((data4.complete === undefined) && (missing1 = "complete"))) || ((data4.stuck === undefined) && (missing1 = "stuck"))){
+if((((data4.mode === undefined) && (missing1 = "mode")) || ((data4.channels === undefined) && (missing1 = "channels"))) || ((data4.complete === undefined) && (missing1 = "complete"))){
 const err0 = {instancePath:instancePath+"/history",schemaPath:"#/$defs/MessageCacheHistory/required",keyword:"required",params:{missingProperty: missing1},message:"must have required property '"+missing1+"'"};
 if(vErrors === null){
 vErrors = [err0];
@@ -16438,7 +16438,7 @@ const _errs12 = errors;
 if(errors === _errs12){
 if(data4 && typeof data4 == "object" && !Array.isArray(data4)){
 let missing1;
-if(((((data4.mode === undefined) && (missing1 = "mode")) || ((data4.channels === undefined) && (missing1 = "channels"))) || ((data4.complete === undefined) && (missing1 = "complete"))) || ((data4.stuck === undefined) && (missing1 = "stuck"))){
+if((((data4.mode === undefined) && (missing1 = "mode")) || ((data4.channels === undefined) && (missing1 = "channels"))) || ((data4.complete === undefined) && (missing1 = "complete"))){
 const err0 = {instancePath:instancePath+"/history",schemaPath:"#/$defs/MessageCacheHistory/required",keyword:"required",params:{missingProperty: missing1},message:"must have required property '"+missing1+"'"};
 if(vErrors === null){
 vErrors = [err0];

@@ -2495,8 +2495,7 @@
           ]
         },
         "stuck": {
-          "default": 0,
-          "description": "Of those channels, how many have a full-history walk that counts as stuck:\nended with gaps still open, complete too long ago to count, or under way\nwithout proving a page for longer than a walk may go unproven. Counts\nonly, as `channels` says: no channel is named. Absent from an older\nserver, read as none.",
+          "description": "Of those channels, how many have a full-history walk that counts as stuck:\nended with gaps still open, complete too long ago to count, or under way\nwithout proving a page for longer than a walk may go unproven. Counts\nonly, as `channels` says: no channel is named. Absent when none is stuck,\nand from an older server; either way it reads as none.",
           "format": "uint64",
           "minimum": 0,
           "type": "integer"
@@ -2505,8 +2504,7 @@
       "required": [
         "mode",
         "channels",
-        "complete",
-        "stuck"
+        "complete"
       ],
       "type": "object"
     },

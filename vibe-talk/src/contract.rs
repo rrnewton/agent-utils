@@ -31,6 +31,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::model::{ChannelId, ChannelInfo, Message, MessageId};
 
+/// Whether a count is zero, for `skip_serializing_if` on counts absent when none.
+fn u64_is_zero(value: &u64) -> bool {
+    *value == 0
+}
+
 /// A JSON error body.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ApiErrorBody {
@@ -590,9 +595,9 @@ pub struct MessageCacheHistory {
     /// Of those channels, how many have a full-history walk that counts as stuck:
     /// ended with gaps still open, complete too long ago to count, or under way
     /// without proving a page for longer than a walk may go unproven. Counts
-    /// only, as `channels` says: no channel is named. Absent from an older
-    /// server, read as none.
-    #[serde(default)]
+    /// only, as `channels` says: no channel is named. Absent when none is stuck,
+    /// and from an older server; either way it reads as none.
+    #[serde(default, skip_serializing_if = "u64_is_zero")]
     pub stuck: u64,
     /// The oldest message a full walk still under way has reached, RFC 3339 UTC. Absent when none
     /// is under way.

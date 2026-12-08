@@ -1727,7 +1727,10 @@ mod measure {
         let replies = vec![(format!("{}.000000", wall_secs() - 30), "a reply".to_owned())];
         super::slack_fake::thread(&mut fixture, CH, &mut list[20], &replies);
         fixture.history.insert(CH.to_owned(), list);
-        fixture.fail_threads.insert(root_ts, 500);
+        // A failure that will not pass: transient thread failures wait and never give
+        // up since `#2855` step 1 (step 2's repair queue replaces that bound), so the
+        // give-up this case pins is the non-transient one.
+        fixture.fail_threads.insert(root_ts, 400);
         let fake = Fake::start(fixture, 100).await;
         let (state, clock, _dir) = cached(&fake, "full-gave-up", FULL).await;
         let mut backfill = Backfill::new();

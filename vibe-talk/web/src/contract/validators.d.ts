@@ -2028,10 +2028,10 @@ export interface MessageCacheHistory {
    * Of those channels, how many have a full-history walk that counts as stuck:
    * ended with gaps still open, complete too long ago to count, or under way
    * without proving a page for longer than a walk may go unproven. Counts
-   * only, as `channels` says: no channel is named. Absent from an older
-   * server, read as none.
+   * only, as `channels` says: no channel is named. Absent when none is stuck,
+   * and from an older server; either way it reads as none.
    */
-  stuck: number;
+  stuck?: number;
 }
 
 /**
