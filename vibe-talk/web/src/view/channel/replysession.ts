@@ -1429,7 +1429,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (!closeSpacer) return;
     const { list, scroller, baseInline, onScroll } = closeSpacer;
     closeSpacer = null;
-    scroller.removeEventListener("scroll", onScroll);
+    if (typeof scroller.removeEventListener === "function") scroller.removeEventListener("scroll", onScroll);
     if (baseInline) list.style.paddingBottom = baseInline;
     else list.style.removeProperty("padding-bottom");
   }
@@ -1448,7 +1448,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         list, scroller, added: 0, baseInline: list.style.paddingBottom,
         basePx: style ? Number.parseFloat(style.paddingBottom) || 0 : 0, onScroll,
       };
-      scroller.addEventListener("scroll", onScroll, { passive: true });
+      if (typeof scroller.addEventListener === "function") scroller.addEventListener("scroll", onScroll, { passive: true });
     }
     closeSpacer.added += needed;
     list.style.paddingBottom = `${closeSpacer.basePx + closeSpacer.added}px`;
