@@ -431,7 +431,7 @@ def main_scroll_samples(desk: Desk, seconds: float) -> list[float]:
 def open_card(desk: Desk, thread_id: str) -> Json:
     """The thread of card `thread_id` opened by its replies button, and the card at the top once it has
     come to rest at the top of the column."""
-    desk.page.click(f"#side-cards > li[data-id='{thread_id}'] .side-card-open")
+    desk.page.click(f"#side-cards > li[data-id='{thread_id}'] :is(.side-card-open-count, button.side-card-open)")
     desk.wait_for(f"() => !document.getElementById('side-pane').hidden"
                   f" && document.querySelectorAll('#side-log > li[data-id]').length === {THREAD_ROWS[thread_id]}"
                   f" && document.getElementById('side-thread-card').getAttribute('data-thread') === '{thread_id}'",
@@ -690,8 +690,12 @@ def list_card(desk: Desk, thread_id: str) -> tuple[dict[str, float], str]:
 
 
 def into_list_thread(desk: Desk, thread_id: str, tap: bool = False) -> None:
-    """Card `thread_id`'s replies button, in the thread list: its thread across the window."""
-    selector = f"#side-cards > li[data-id='{thread_id}'] .side-card-open"
+    """Card `thread_id`'s replies button, in the thread list: its thread across the window.
+
+    The replies words are the press (`#2691`: the chip is a pair where the thread has
+    unreads — the replies count opens, "N unread" unpacks at the unreads — so the
+    press aimed at the whole chip's middle can land on the unread press)."""
+    selector = f"#side-cards > li[data-id='{thread_id}'] :is(.side-card-open-count, button.side-card-open)"
     if tap:
         box = desk.page.locator(selector).bounding_box()
         desk.check(box is not None, f"the replies button of {thread_id} is not drawn")

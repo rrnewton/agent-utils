@@ -471,7 +471,8 @@ def desk_walk(desk: Desk) -> None:
     check_greyed(desk, state(desk, "side-cards"), REPLICA, "the mouse over another card")
 
     # Its replies button: its thread. <- back out to the cards, on that card, still highlighted.
-    page.mouse.click(*card_point(desk, "side-cards", REPLICA, ".side-card-open"))
+    # The replies words are the press (`#2691` pair chip: "N unread" unpacks instead).
+    page.mouse.click(*card_point(desk, "side-cards", REPLICA, ":is(.side-card-open-count, button.side-card-open)"))
     desk.wait_for(f"() => !document.getElementById('side-pane').hidden"
                   f" && document.querySelectorAll('#side-log > li[data-id]').length === {THREAD_ROWS[REPLICA]}",
                   "the replies button did not enter the card's thread")
@@ -636,7 +637,7 @@ def phone_list_walk(desk: Desk) -> None:
     desk.shot("5-thread-list-card-whole")
 
     # Its replies button: the thread, across the window. Back: the thread list, the card still whole.
-    page.touchscreen.tap(*card_point(desk, "side-cards", REPLICA, ".side-card-open"))
+    page.touchscreen.tap(*card_point(desk, "side-cards", REPLICA, ":is(.side-card-open-count, button.side-card-open)"))
     desk.wait_for("() => !document.getElementById('thread-heading').hidden"
                   " && !document.getElementById('screen-main').hasAttribute('data-columns')"
                   f" && document.querySelectorAll('#discord-log > li[data-id]').length === {THREAD_ROWS[REPLICA]}",
