@@ -65,6 +65,10 @@ pub struct FakeState {
     pub requests: Vec<(String, HashMap<String, String>)>,
     /// Method → Slack `error` answered with `ok:false`, every time.
     pub fail: HashMap<String, String>,
+    /// Method → (Slack `error`, remaining count) answered with `ok:false` only to requests
+    /// carrying a continuation (`cursor` or `latest`): a dead continuation, for reads
+    /// that resume (`#2855`).
+    pub fail_latest: HashMap<String, (String, usize)>,
     /// Thread root `ts` → HTTP status answered to every `conversations.replies` request for that
     /// thread, as a bridge answers when its command fails on one thread's content.
     pub fail_threads: HashMap<String, u16>,
@@ -630,6 +634,15 @@ fn handle(shared: &Mutex<FakeState>, uri: &Uri, headers: &HeaderMap, body: &[u8]
     }
     if method == "chat.postMessage" && state.fail_posts.contains(&state.calls[&method]) {
         return (StatusCode::BAD_GATEWAY, "upstream send timed out").into_response();
+    }
+    if params.contains_key("latest") || params.contains_key("cursor") {
+        if let Some((error, left)) = state.fail_latest.get_mut(&method) {
+            if *left > 0 {
+                *left -= 1;
+                let error = error.clone();
+                return axum::Json(json!({"ok": false, "error": error})).into_response();
+            }
+        }
     }
     if let Some(error) = state.fail.get(&method) {
         let mut answer = json!({"ok": false, "error": error});

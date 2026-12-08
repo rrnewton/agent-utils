@@ -18,6 +18,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::Value;
 use tower::ServiceExt as _;
+use vibe_talk::backfill::{Backfill, BackfillStep};
 use vibe_talk::cache::shadow::ConsumerCounts;
 use vibe_talk::cache::sink::Verification;
 use vibe_talk::cache::{ChanKey, RefreshKey};
@@ -4967,6 +4968,361 @@ writable = true
     settled(&state).await;
     clock.advance(SECOND);
     (state, fake, clock, dir)
+}
+
+/// `#2855 full-history-walk`, steps 1+5: a 250-message channel (threads on six roots)
+/// under full history, driven step by step on a manual clock. Counts and order only:
+/// frontier fields, fake call counts, log line counts, manual-time spacing. Tokio time
+/// is paused so the provider budget's windows slide with the manual clock; the longest allowed
+/// request timeout keeps idle auto-advance from firing it mid-response.
+async fn full_walk_deployment(
+    tag: &str,
+) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    let mut fixture = slack_fake::FakeState::default();
+    let total = 250;
+    let mut history: Vec<Value> = (0..total)
+        .map(|n| {
+            slack_fake::profiled(
+                &slack_fake::ts(n * 60, 0),
+                "UADA00001",
+                "Ada",
+                &format!("history message {n}"),
+            )
+        })
+        .collect();
+    for n in [10_i64, 60, 110, 160, 210, 240] {
+        let index = usize::try_from(n).expect("index");
+        slack_fake::thread(
+            &mut fixture,
+            SLACK_CH,
+            &mut history[index],
+            &[
+                (slack_fake::ts(n * 60 + 10, 0), format!("reply a to {n}")),
+                (slack_fake::ts(n * 60 + 20, 0), format!("reply b to {n}")),
+            ],
+        );
+    }
+    fixture.history.insert(SLACK_CH.to_owned(), history);
+    let fake = slack_fake::Fake::start(fixture, 100).await;
+    let dir = TempDir::new(tag);
+    let clock = ManualClock::at(slack_ms(total * 60 + 3_600));
+    let text = format!(
+        r#"
+[auth]
+read_token = "{READ_TOKEN}"
+write_token = "{WRITE_TOKEN}"
+
+[[providers]]
+key = "{SLACK}"
+kind = "slack"
+api_base = "{base}"
+token = "{token}"
+request_timeout_seconds = 120
+
+[[channels]]
+id = "{SLACK_CH}"
+label = "team"
+writable = true
+{FULL_HISTORY}rewalk_hot_minutes = 1440
+rewalk_recent_hours = 168
+"#,
+        base = fake.base,
+        token = slack_fake::TOKEN,
+    );
+    let (mut state, _discord, _store) = testing::state_with_store_from_toml(&text);
+    let router = ChatRouter::from_config(&state.config).expect("providers build");
+    state.replace_providers(Arc::new(router));
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    ok(
+        &state,
+        &path(SLACK_CH, "/timeline?view=main&limit=100"),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&state).await;
+    (state, fake, clock, dir)
+}
+
+struct DriveRecord {
+    failed_starts: Vec<i64>,
+    cycle_transitions: usize,
+    held_calls_moved: bool,
+    steps: usize,
+}
+
+/// Drive the walk until `done` accepts the frontier (manual time passed beside it), at
+/// most 2000 steps, advancing manual and tokio time by the outcome.
+async fn drive_full_walk(
+    state: &AppState,
+    clock: &ManualClock,
+    fake: &slack_fake::Fake,
+    backfill: &mut Backfill,
+    done: impl Fn(&vibe_talk::cache::Frontier, i64) -> bool,
+) -> (DriveRecord, vibe_talk::cache::Frontier) {
+    let cache = state.message_cache.cache().expect("a cache");
+    let chan = ChanKey::new(SLACK, SLACK_CH);
+    let mut record = DriveRecord {
+        failed_starts: Vec::new(),
+        cycle_transitions: 0,
+        held_calls_moved: false,
+        steps: 0,
+    };
+    let mut cycle_started: Option<i64> = None;
+    loop {
+        record.steps += 1;
+        assert!(record.steps <= 2000, "the walk never finished");
+        let started = clock.now();
+        let history_calls = fake.calls("conversations.history");
+        let reply_calls = fake.calls("conversations.replies");
+        let outcome = backfill.step(state, 50, Duration::ZERO).await;
+        assert!(cache.quiesce_blocking(WAIT), "the writer quiesced");
+        let advance_ms = match outcome {
+            BackfillStep::Read => 11 * SECOND,
+            BackfillStep::Failed => {
+                record.failed_starts.push(started);
+                61 * SECOND
+            }
+            BackfillStep::Waiting | BackfillStep::Idle => 61 * SECOND,
+            BackfillStep::Held => {
+                if fake.calls("conversations.history") != history_calls
+                    || fake.calls("conversations.replies") != reply_calls
+                {
+                    record.held_calls_moved = true;
+                }
+                301 * SECOND
+            }
+            BackfillStep::Busy => 3 * SECOND,
+            BackfillStep::Unchecked | BackfillStep::Off => {
+                panic!("the walk cannot run: {outcome:?}")
+            }
+        };
+        clock.advance(advance_ms);
+        tokio::time::advance(Duration::from_millis(advance_ms.unsigned_abs())).await;
+        let Some(frontier) = cache.frontier(&chan).served().expect("served") else {
+            continue;
+        };
+        match cycle_started {
+            None => cycle_started = Some(frontier.cycle_started_ms),
+            Some(seen) if seen != frontier.cycle_started_ms => {
+                record.cycle_transitions += 1;
+                cycle_started = Some(frontier.cycle_started_ms);
+            }
+            Some(_) => {}
+        }
+        if done(&frontier, clock.now()) {
+            return (record, frontier);
+        }
+    }
+}
+
+fn walk_complete(frontier: &vibe_talk::cache::Frontier, _now: i64) -> bool {
+    frontier.cursor.is_none() && frontier.complete_ms.is_some()
+}
+
+fn oldest_held(dir: &TempDir, now_ms: i64) -> Option<String> {
+    let measured = vibe_talk::cache::stats::measure(
+        &dir.path()
+            .join("message-cache")
+            .join("message-cache.sqlite3"),
+        now_ms,
+    )
+    .expect("the file measures");
+    measured
+        .channels
+        .iter()
+        .find(|channel| channel.channel == SLACK_CH)
+        .and_then(|channel| channel.oldest.clone())
+}
+
+#[tokio::test]
+async fn full_walk_reaches_beginning_under_rate_limit_refusals() {
+    // `#2855` step 1: pre-send rate-limit refusals restarted whole cycles (105 of 106
+    // restarts in the live log). Transient failures now wait and never count, so the
+    // walk reaches the beginning with its cycle intact.
+    let (state, fake, clock, dir) = full_walk_deployment("full-walk-rate-limited").await;
+    fake.with(|fixture| {
+        fixture
+            .rate_limit_many
+            .insert("conversations.history".to_owned(), (2, 6));
+        fixture
+            .rate_limit_many
+            .insert("conversations.replies".to_owned(), (2, 4));
+    });
+    tokio::time::pause();
+    let capture = vibe_talk::testing::LogCapture::start();
+    let history_before = fake.calls("conversations.history");
+    let replies_before = fake.calls("conversations.replies");
+    let mut backfill = Backfill::new();
+    let (record, frontier) =
+        drive_full_walk(&state, &clock, &fake, &mut backfill, walk_complete).await;
+    assert_eq!(frontier.cycle_gaps, 0, "{frontier:?}");
+    assert_eq!(
+        oldest_held(&dir, clock.now()).as_deref(),
+        Some(vibe_talk::clock::iso_from_ms(slack_ms(0)).as_str()),
+        "the walk reached the channel's first message"
+    );
+    assert_eq!(record.cycle_transitions, 0, "no cycle restarted");
+    assert_eq!(
+        capture
+            .text()
+            .matches("starts again from the newest page")
+            .count(),
+        0,
+        "no restart was logged"
+    );
+    for pair in record.failed_starts.windows(2) {
+        assert!(
+            pair[1] - pair[0] >= 60 * SECOND,
+            "failed steps at least 60s apart in manual time: {:?}",
+            record.failed_starts
+        );
+    }
+    assert!(!record.held_calls_moved, "no calls moved across Held steps");
+    let history_calls = fake.calls("conversations.history") - history_before;
+    let reply_calls = fake.calls("conversations.replies") - replies_before;
+    // Pinned from the run: the recent and hot walks' pages and thread reads, the full
+    // walk's three pages and six thread reads, the scripted refusals (6 history, 4
+    // replies), and the client's sub-requests per page. No restart re-reads any of it.
+    assert_eq!(
+        (history_calls, reply_calls),
+        (16, 16),
+        "history and replies calls for one uninterrupted walk"
+    );
+}
+
+#[tokio::test]
+async fn dead_continuation_restarts_once_and_completes() {
+    // `#2855` step 1: only a dead continuation restarts. Two scripted non-transient
+    // failures of resumed reads restart the cycle exactly once, then it completes.
+    let (state, fake, clock, dir) = full_walk_deployment("full-walk-dead-continuation").await;
+    tokio::time::pause();
+    let capture = vibe_talk::testing::LogCapture::start();
+    let mut backfill = Backfill::new();
+    let (_record, _frontier) = drive_full_walk(&state, &clock, &fake, &mut backfill, |f, _| {
+        f.cycle_pages >= 1 && f.cursor.is_some()
+    })
+    .await;
+    fake.with(|fixture| {
+        fixture.fail_latest.insert(
+            "conversations.history".to_owned(),
+            ("fatal_error".to_owned(), 2),
+        );
+    });
+    let (record, frontier) =
+        drive_full_walk(&state, &clock, &fake, &mut backfill, walk_complete).await;
+    assert_eq!(
+        capture
+            .text()
+            .matches("starts again from the newest page")
+            .count(),
+        1,
+        "exactly one restart"
+    );
+    assert_eq!(
+        record.cycle_transitions, 1,
+        "the cycle changed exactly once"
+    );
+    assert_eq!(frontier.cycle_gaps, 0, "{frontier:?}");
+    assert_eq!(
+        oldest_held(&dir, clock.now()).as_deref(),
+        Some(vibe_talk::clock::iso_from_ms(slack_ms(0)).as_str()),
+        "the restarted walk reached the beginning"
+    );
+}
+
+#[tokio::test]
+async fn stuck_walk_reports_reason() {
+    // `#2855` step 5: a walk held by rate limits for 25 hours of manual time names its
+    // stall in every surface, with its cursor and progress frozen; clearing the limits
+    // completes it with no reason left.
+    let (state, fake, clock, dir) = full_walk_deployment("full-walk-stuck").await;
+    tokio::time::pause();
+    let capture = vibe_talk::testing::LogCapture::start();
+    let mut backfill = Backfill::new();
+    let (_record, before) = drive_full_walk(&state, &clock, &fake, &mut backfill, |f, _| {
+        f.cycle_pages >= 1 && f.cursor.is_some()
+    })
+    .await;
+    let held_from = clock.now();
+    fake.with(|fixture| {
+        fixture
+            .rate_limit_many
+            .insert("conversations.history".to_owned(), (2, usize::MAX));
+        fixture
+            .rate_limit_many
+            .insert("conversations.replies".to_owned(), (2, usize::MAX));
+    });
+    let (record, frontier) = drive_full_walk(&state, &clock, &fake, &mut backfill, |_, now| {
+        now >= held_from + 25 * HOUR
+    })
+    .await;
+    assert_eq!(frontier.cursor, before.cursor, "the cursor froze");
+    assert_eq!(
+        frontier.last_progress_ms, before.last_progress_ms,
+        "progress froze"
+    );
+    assert_eq!(
+        frontier.cycle_started_ms, before.cycle_started_ms,
+        "no restart while held"
+    );
+    assert_eq!(record.cycle_transitions, 0);
+    assert_eq!(
+        capture
+            .text()
+            .matches("starts again from the newest page")
+            .count(),
+        0,
+        "no restart was logged"
+    );
+    let effective = frontier.effective_progress_ms();
+    assert_eq!(
+        vibe_talk::backfill::stuck_reason(Some(&frontier), effective, clock.now()),
+        Some("no_progress")
+    );
+    let cache = state.message_cache.cache().expect("a cache");
+    let chan = ChanKey::new(SLACK, SLACK_CH);
+    let stats = cache
+        .channel_stats_of(&chan)
+        .served()
+        .expect("served")
+        .expect("stats");
+    let history = vibe_talk::backfill::channel_history(&stats, Some(&frontier), clock.now());
+    assert_eq!(history.stuck_reason, Some("no_progress"), "{history:?}");
+    assert_eq!(
+        history.last_progress.as_deref(),
+        Some(vibe_talk::clock::iso_from_ms(effective).as_str())
+    );
+    let measured = vibe_talk::cache::stats::measure(
+        &dir.path()
+            .join("message-cache")
+            .join("message-cache.sqlite3"),
+        clock.now(),
+    )
+    .expect("the file measures");
+    let channel = measured
+        .channels
+        .iter()
+        .find(|channel| channel.channel == SLACK_CH)
+        .expect("the channel measures");
+    assert_eq!(channel.stuck_reason, Some("no_progress"));
+    assert_eq!(channel.last_progress_ms, Some(effective));
+
+    fake.with(|fixture| fixture.rate_limit_many.clear());
+    let (_record, frontier) =
+        drive_full_walk(&state, &clock, &fake, &mut backfill, walk_complete).await;
+    assert_eq!(
+        vibe_talk::backfill::stuck_reason(
+            Some(&frontier),
+            frontier.effective_progress_ms(),
+            clock.now()
+        ),
+        None,
+        "a completed walk is not stuck"
+    );
+    assert_eq!(
+        oldest_held(&dir, clock.now()).as_deref(),
+        Some(vibe_talk::clock::iso_from_ms(slack_ms(0)).as_str())
+    );
 }
 
 #[tokio::test]

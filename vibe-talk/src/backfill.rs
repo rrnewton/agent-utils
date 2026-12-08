@@ -127,6 +127,9 @@ pub const THREAD_ATTEMPTS: u8 = 3;
 pub const RESUME_ATTEMPTS: u8 = 2;
 /// How long after a failed resumed read the full walk tries it again.
 const RESUME_RETRY: Duration = Duration::from_secs(60);
+/// How long a full walk may go without proving a page before it counts as stuck
+/// ([`stuck_reason`]).
+const STUCK_AFTER_MS: i64 = 24 * HOUR_MS;
 /// The first wait after a backfill read of a provider failed in a way that may pass; it doubles
 /// with each such failure in a row. `#602 history-settings-and-limits`.
 pub const BACKOFF_FIRST: Duration = Duration::from_secs(30);
@@ -189,6 +192,9 @@ struct ThreadJob {
     /// `None` before the thread's newest page has been read.
     next: Option<(String, i64)>,
     failures: u8,
+    /// The class of its latest failure, so a failure in a new class logs at info and a retry in
+    /// the same class at debug.
+    last_failure_class: Option<FailureClass>,
 }
 
 /// A page of the full walk whose threads are still being read: where the walk will stand once
@@ -215,6 +221,9 @@ struct Cycle {
     pending: Option<Pending>,
     /// Reads resumed from the record that failed in a row.
     resume_failures: u8,
+    /// Whether this run of transient resumed failures has logged at info: once per episode,
+    /// reset by a success or a restart.
+    resume_transient_logged: bool,
 }
 
 impl Cycle {
@@ -243,6 +252,9 @@ struct Channel {
     /// Not before this local time, after a failure.
     retry_at_ms: Option<i64>,
     cycle: Cycle,
+    /// Local time the full walk last proved a page or a thread page this session, seeded from
+    /// the record at load; 0 is none.
+    last_progress_ms: i64,
 }
 
 /// What one backfill step did.
@@ -322,6 +334,7 @@ fn threads_of(shape: Shape, page: &TimelinePage) -> VecDeque<ThreadJob> {
             id,
             next: None,
             failures: 0,
+            last_failure_class: None,
         })
         .collect()
 }
@@ -370,7 +383,31 @@ struct ProviderPace {
 struct Failure {
     transient: bool,
     rate_limited: bool,
+    never_sent: bool,
+    cursor_expired: bool,
     retry_after: Option<Duration>,
+}
+
+/// The class of a backfill failure, for its log lines: a request this server's own budget
+/// refused without sending, a rate limit the provider answered, another failure that may pass,
+/// or one that will not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailureClass {
+    NeverSent,
+    RateLimited,
+    Transient,
+    NonTransient,
+}
+
+impl FailureClass {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::NeverSent => "never_sent",
+            Self::RateLimited => "rate_limited",
+            Self::Transient => "transient",
+            Self::NonTransient => "non_transient",
+        }
+    }
 }
 
 impl Failure {
@@ -382,9 +419,44 @@ impl Failure {
                 error.cause(),
                 ChatError::RateLimited(_) | ChatError::Status { status: 429, .. }
             ),
+            never_sent: error.never_sent(),
+            cursor_expired: matches!(error.cause(), ChatError::CursorExpired(_)),
             retry_after: error.retry_after(),
         }
     }
+
+    fn class(&self) -> FailureClass {
+        if self.never_sent {
+            FailureClass::NeverSent
+        } else if self.rate_limited {
+            FailureClass::RateLimited
+        } else if self.transient {
+            FailureClass::Transient
+        } else {
+            FailureClass::NonTransient
+        }
+    }
+
+    /// The `class` of its log lines: a dead continuation is named, the rest by class.
+    fn log_class(&self) -> &'static str {
+        if self.cursor_expired {
+            "cursor_expired"
+        } else {
+            self.class().as_str()
+        }
+    }
+}
+
+/// Whether a resumed read's failure counts toward restarting the full walk: only a failure that
+/// will not pass says the continuation is dead.
+fn counts_toward_restart(error: &crate::chat::ChatError) -> bool {
+    !error.is_transient()
+}
+
+/// Whether a thread read's failure counts toward giving the thread up: only a failure that will
+/// not pass.
+fn counts_toward_thread_attempt(error: &crate::chat::ChatError) -> bool {
+    !error.is_transient()
 }
 
 /// The wait after `failures` backfill reads of `provider` in a row failed in a way that may pass:
@@ -432,6 +504,32 @@ fn complete_at(frontier: &Frontier, now_ms: i64) -> bool {
     frontier
         .complete_started_ms
         .is_some_and(|began| now_ms.saturating_sub(began) < crate::cache::REVALIDATE_WITHIN_MS)
+}
+
+/// Why a channel's full walk counts as stuck at `now_ms`, given where it stands and when it last
+/// proved a page (`last_progress_ms`, local time; the record's own progress counts too): no
+/// record, nothing to call stuck; a walk that ended with gaps still open; one whose completion
+/// is older than the week's revalidation; or one under way that has proved nothing for
+/// [`STUCK_AFTER_MS`].
+#[must_use]
+pub fn stuck_reason(
+    frontier: Option<&Frontier>,
+    last_progress_ms: i64,
+    now_ms: i64,
+) -> Option<&'static str> {
+    let frontier = frontier?;
+    if frontier.cursor.is_none() {
+        if frontier.cycle_gaps > 0 {
+            Some("gaps_open")
+        } else if !complete_at(frontier, now_ms) {
+            Some("complete_stale")
+        } else {
+            None
+        }
+    } else {
+        let effective = last_progress_ms.max(frontier.effective_progress_ms());
+        (now_ms.saturating_sub(effective) > STUCK_AFTER_MS).then_some("no_progress")
+    }
 }
 
 impl Backfill {
@@ -538,6 +636,12 @@ impl Backfill {
                 },
             );
         }
+        // Each channel's last progress, on the cache clock the record's times use.
+        for (id, entry) in &self.channels {
+            if entry.last_progress_ms > 0 {
+                control.set_progress(id, entry.last_progress_ms);
+            }
+        }
     }
 
     /// Read the next page some channel's walks have due, if its provider is idle.
@@ -581,6 +685,7 @@ impl Backfill {
             // So does the full walk, from what the file says once the erase has been applied.
             if !current(chan, entry.cycle.stamp) {
                 entry.cycle = Cycle::default();
+                entry.last_progress_ms = 0;
             }
         }
         // `#602 history-settings-and-limits`: each channel's own mode, and the channels the owner
@@ -909,8 +1014,9 @@ impl Backfill {
         let page = match answer {
             Ok(page) => page,
             Err(error) => {
-                self.failure = Some(Failure::of(&error));
-                tracing::debug!(channel = %channel, %error, "a backfill read failed; it is tried again later");
+                let failure = Failure::of(&error);
+                self.failure = Some(failure);
+                tracing::debug!(channel = %channel, %error, class = failure.log_class(), transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, "a backfill read failed; it is tried again later");
                 entry.retry_at_ms = Some(now_ms.saturating_add(millis(BACKFILL_RETRY)));
                 return BackfillStep::Failed;
             }
@@ -975,6 +1081,12 @@ impl Backfill {
                 limit: FULL_LIMIT,
                 ..TimelineRequest::default()
             };
+            // Begun before the read, like the record fill, so progress lands under this
+            // read's stamp.
+            let mut progress_fill = state
+                .message_cache
+                .begin(&FillGrant::server(ServerFill::Backfill), channel)
+                .filter(Fill::writes_rows);
             self.fetched = true;
             let answer = ReadReason::Backfill
                 .scope(state.providers.fetch_timeline(channel, &request))
@@ -982,11 +1094,32 @@ impl Backfill {
             let page = match answer {
                 Ok(page) => page,
                 Err(error) => {
-                    self.failure = Some(Failure::of(&error));
-                    job.failures += 1;
-                    tracing::debug!(channel = %channel, %error, failures = job.failures, "a full-history thread read failed");
-                    give_up_or_requeue(pending, job);
-                    entry.retry_at_ms = Some(now_ms.saturating_add(millis(BACKFILL_RETRY)));
+                    let failure = Failure::of(&error);
+                    self.failure = Some(failure);
+                    if counts_toward_thread_attempt(&error) {
+                        job.failures += 1;
+                    }
+                    // A transient failure retries without an attempt limit here: the
+                    // provider's hold and this channel's retry bound how often it is sent.
+                    // The repair queue replaces that bound.
+                    let class = failure.class();
+                    if job.last_failure_class != Some(class) {
+                        job.last_failure_class = Some(class);
+                        tracing::info!(channel = %channel, thread = %job.id, %error, class = class.as_str(), failures = job.failures, transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, "a full-history thread read failed");
+                    } else {
+                        tracing::debug!(channel = %channel, thread = %job.id, %error, class = class.as_str(), failures = job.failures, transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, "a full-history thread read failed");
+                    }
+                    if give_up_or_requeue(pending, job, channel) {
+                        note_progress(
+                            &mut pending.next,
+                            &mut entry.last_progress_ms,
+                            progress_fill.take(),
+                            now_ms,
+                        );
+                    }
+                    entry.retry_at_ms = Some(now_ms.saturating_add(millis(
+                        BACKFILL_RETRY.max(failure.retry_after.unwrap_or_default()),
+                    )));
                     return BackfillStep::Failed;
                 }
             };
@@ -1003,26 +1136,48 @@ impl Backfill {
             if !queued {
                 // The cache had no room for it: read it again, as after a failure.
                 job.failures += 1;
-                give_up_or_requeue(pending, job);
+                if give_up_or_requeue(pending, job, channel) {
+                    note_progress(
+                        &mut pending.next,
+                        &mut entry.last_progress_ms,
+                        progress_fill.take(),
+                        now_ms,
+                    );
+                }
                 return BackfillStep::Read;
             }
             if !proven {
                 pending.next.cycle_gaps += 1;
+                tracing::info!(channel = %channel, thread = %job.id, cause = "thread_unproven", gaps = pending.next.cycle_gaps, "a thread page proved nothing; the full-history walk counts a gap");
             }
             let below = oldest_ms(&page.messages).or(job.next.as_ref().map(|&(_, below)| below));
+            let mut requeued = false;
             match (page.next_before.clone().filter(|_| page.has_more), below) {
                 // A continuation that does not move would read the same page for ever.
                 (Some(next), _) if request.before.as_deref() == Some(next.as_str()) => {
-                    tracing::warn!(channel = %channel, "a thread's continuation did not move; the full walk goes on without the rest of it");
+                    tracing::warn!(channel = %channel, thread = %job.id, cause = "thread_stuck", gaps = pending.next.cycle_gaps + 1, "a thread's continuation did not move; the full walk goes on without the rest of it");
                     pending.next.cycle_gaps += 1;
                 }
                 (Some(next), Some(below)) => {
                     job.next = Some((next, below));
                     pending.threads.push_front(job);
+                    requeued = true;
                 }
                 // More, but no message to step back below: nothing older can be proven.
-                (Some(_), None) => pending.next.cycle_gaps += 1,
+                (Some(_), None) => {
+                    pending.next.cycle_gaps += 1;
+                    tracing::info!(channel = %channel, thread = %job.id, cause = "thread_no_message", gaps = pending.next.cycle_gaps, "a thread read could not step back; the full-history walk counts a gap");
+                }
                 (None, _) => {}
+            }
+            // A proven page, or a thread job that is over, is progress.
+            if proven || !requeued {
+                note_progress(
+                    &mut pending.next,
+                    &mut entry.last_progress_ms,
+                    progress_fill.take(),
+                    now_ms,
+                );
             }
             if pending.threads.is_empty() {
                 finish_pending(&mut entry.cycle, channel);
@@ -1045,6 +1200,12 @@ impl Backfill {
             .message_cache
             .begin(&FillGrant::server(ServerFill::Backfill), channel)
             .filter(Fill::writes_rows);
+        // Begun before the read, like the record fill, so progress lands under this
+        // read's stamp.
+        let mut progress_fill = state
+            .message_cache
+            .begin(&FillGrant::server(ServerFill::Backfill), channel)
+            .filter(Fill::writes_rows);
         let request = TimelineRequest {
             view: full_view(shape),
             before: resume.as_ref().map(|(cursor, _)| cursor.clone()),
@@ -1063,27 +1224,50 @@ impl Backfill {
             Ok(page) => page,
             Err(error) if resume.is_some() => {
                 // A continuation may not outlive the provider's memory of it (a snapshot that
-                // expires, a restart, a view that changed): after a second failure in a row the
-                // walk starts again from the newest page rather than asking for ever.
-                entry.cycle.resume_failures += 1;
-                if entry.cycle.resume_failures >= RESUME_ATTEMPTS {
-                    tracing::info!(channel = %channel, %error, "the full-history walk could not go on from where it stopped; it starts again from the newest page");
+                // expires, a restart, a view that changed). A failure that may pass says
+                // nothing about the continuation, so the walk waits and tries it again; a dead
+                // continuation restarts at once, and another failure that will not pass
+                // restarts after a second in a row rather than asking for ever.
+                let failure = Failure::of(&error);
+                if failure.cursor_expired {
+                    let failures = entry.cycle.resume_failures + 1;
+                    tracing::info!(channel = %channel, %error, class = failure.log_class(), failures, "the full-history walk could not go on from where it stopped; it starts again from the newest page");
                     entry.cycle.restart = true;
                     entry.cycle.resume_failures = 0;
+                    entry.cycle.resume_transient_logged = false;
+                } else if !counts_toward_restart(&error) {
+                    let wait = RESUME_RETRY.max(failure.retry_after.unwrap_or_default());
+                    entry.retry_at_ms = Some(now_ms.saturating_add(millis(wait)));
+                    if entry.cycle.resume_transient_logged {
+                        tracing::debug!(channel = %channel, %error, class = failure.log_class(), transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, failures = entry.cycle.resume_failures, "a full-history read failed; it is tried again shortly");
+                    } else {
+                        entry.cycle.resume_transient_logged = true;
+                        tracing::info!(channel = %channel, %error, class = failure.log_class(), transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, failures = entry.cycle.resume_failures, "a full-history read failed; it is tried again shortly");
+                    }
                 } else {
-                    tracing::debug!(channel = %channel, %error, "a full-history read failed; it is tried again shortly");
-                    entry.retry_at_ms = Some(now_ms.saturating_add(millis(RESUME_RETRY)));
+                    entry.cycle.resume_failures += 1;
+                    if entry.cycle.resume_failures >= RESUME_ATTEMPTS {
+                        tracing::info!(channel = %channel, %error, class = failure.log_class(), failures = entry.cycle.resume_failures, "the full-history walk could not go on from where it stopped; it starts again from the newest page");
+                        entry.cycle.restart = true;
+                        entry.cycle.resume_failures = 0;
+                        entry.cycle.resume_transient_logged = false;
+                    } else {
+                        tracing::debug!(channel = %channel, %error, class = failure.log_class(), transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, failures = entry.cycle.resume_failures, "a full-history read failed; it is tried again shortly");
+                        entry.retry_at_ms = Some(now_ms.saturating_add(millis(RESUME_RETRY)));
+                    }
                 }
                 return BackfillStep::Failed;
             }
             Err(error) => {
-                tracing::debug!(channel = %channel, %error, "a full-history read failed; it is tried again later");
+                let failure = Failure::of(&error);
+                tracing::debug!(channel = %channel, %error, class = failure.log_class(), transient = failure.transient, rate_limited = failure.rate_limited, never_sent = failure.never_sent, "a full-history read failed; it is tried again later");
                 entry.retry_at_ms = Some(now_ms.saturating_add(millis(BACKFILL_RETRY)));
                 return BackfillStep::Failed;
             }
         };
         entry.retry_at_ms = None;
         entry.cycle.resume_failures = 0;
+        entry.cycle.resume_transient_logged = false;
         let (queued, proven) = match &resume {
             // A walk whose newest page held no message has nothing to step back below: its
             // older pages are rows only.
@@ -1113,10 +1297,11 @@ impl Backfill {
         };
         if !proven {
             gaps += 1;
+            tracing::info!(channel = %channel, cause = "unproven_page", gaps, "a full-history page proved nothing; the walk counts a gap");
         }
         let mut cursor = page.next_before.clone().filter(|_| page.has_more);
         if cursor.is_some() && cursor == request.before {
-            tracing::warn!(channel = %channel, "the channel's continuation did not move; this full-history walk ends here, incomplete");
+            tracing::warn!(channel = %channel, cause = "stuck_cursor", gaps = gaps + 1, "the channel's continuation did not move; this full-history walk ends here, incomplete");
             gaps += 1;
             cursor = None;
         }
@@ -1135,6 +1320,9 @@ impl Backfill {
         // A channel kept for a limited time is complete once the walk is past its age limit.
         let cutoff = crate::cache::Limits::from_config(config).cutoff_ms(channel.as_str(), now_ms);
         let cursor = cursor.filter(|_| below == UNKNOWN_BELOW || below >= cutoff);
+        let carried = previous
+            .as_ref()
+            .map_or(0, |previous| previous.effective_progress_ms());
         let next = Frontier {
             cursor,
             below_ms: below,
@@ -1145,7 +1333,14 @@ impl Backfill {
             complete_started_ms: previous.as_ref().and_then(|p| p.complete_started_ms),
             complete_pages: previous.as_ref().and_then(|p| p.complete_pages),
             updated_ms: now_ms,
+            last_progress_ms: if proven { carried.max(now_ms) } else { carried },
         };
+        if proven {
+            entry.last_progress_ms = entry.last_progress_ms.max(now_ms);
+            if let Some(fill) = progress_fill.take() {
+                fill.offer_progress(now_ms);
+            }
+        }
         let threads = if request.view == TimelineView::Main {
             threads_of(shape, &page)
         } else {
@@ -1189,12 +1384,25 @@ fn oldest_and_newest(messages: &[Message]) -> Option<(i64, i64)> {
 }
 
 /// Put a thread job back to be read again, or give it up after [`THREAD_ATTEMPTS`] failures,
-/// counting a gap in the walk.
-fn give_up_or_requeue(pending: &mut Pending, job: ThreadJob) {
+/// counting a gap in the walk. Returns whether it was given up.
+fn give_up_or_requeue(pending: &mut Pending, job: ThreadJob, channel: &ChannelId) -> bool {
     if job.failures < THREAD_ATTEMPTS {
         pending.threads.push_front(job);
+        false
     } else {
         pending.next.cycle_gaps += 1;
+        tracing::info!(channel = %channel, thread = %job.id, cause = "thread_gave_up", gaps = pending.next.cycle_gaps, failures = job.failures, "a thread read failed too often; the full-history walk goes on without it and counts a gap");
+        true
+    }
+}
+
+/// Record progress at `now_ms`: where the walk will stand, this session's copy of it, and the
+/// file, through `fill` when there is one.
+fn note_progress(next: &mut Frontier, channel_progress: &mut i64, fill: Option<Fill>, now_ms: i64) {
+    next.last_progress_ms = next.last_progress_ms.max(now_ms);
+    *channel_progress = (*channel_progress).max(now_ms);
+    if let Some(fill) = fill {
+        fill.offer_progress(now_ms);
     }
 }
 
@@ -1279,6 +1487,9 @@ fn full_due(
             }
         }
         cycle.frontier = frontier;
+        if let Some(frontier) = &cycle.frontier {
+            entry.last_progress_ms = entry.last_progress_ms.max(frontier.effective_progress_ms());
+        }
     }
     if cycle.pending.is_some() || cycle.restart {
         return true;
@@ -1415,6 +1626,12 @@ pub struct ChannelHistory {
     /// Its reads that proved nothing or were given up: a walk with any does not make the channel
     /// complete.
     pub cycle_gaps: i64,
+    /// When the walk last proved a page or a thread page; absent when none is recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_progress: Option<String>,
+    /// Why the walk counts as stuck ([`stuck_reason`]); absent when it does not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stuck_reason: Option<&'static str>,
     /// See `cycle_pages`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pages_per_hour: Option<f64>,
@@ -1474,6 +1691,7 @@ pub fn channel_history(
         let rate = pages_per_hour?;
         (rate > 0.0).then(|| round1((total - f.cycle_pages).max(0) as f64 / rate))
     });
+    let effective_progress = frontier.map_or(0, |f| f.effective_progress_ms());
     ChannelHistory {
         channel: stats.chan.channel_id.clone(),
         label: None,
@@ -1492,6 +1710,8 @@ pub fn channel_history(
             .map(|f| iso(f.below_ms)),
         cycle_pages: frontier.map_or(0, |f| f.cycle_pages),
         cycle_gaps: frontier.map_or(0, |f| f.cycle_gaps),
+        last_progress: (effective_progress != 0).then(|| iso(effective_progress)),
+        stuck_reason: stuck_reason(frontier, effective_progress, now_ms),
         pages_per_hour,
         days_per_hour,
         last_cycle_pages: frontier.and_then(|f| f.complete_pages),
@@ -1527,6 +1747,21 @@ pub fn history(state: &AppState) -> Option<HistoryReport> {
         channel.mode_override = own.map(HistoryMode::as_str);
         channel.mode = effective_mode(config.backfill, own);
         channel.queue_position = control.position(&id);
+        // This session's progress, when it is newer than the record's: the file's copy lands a
+        // page at a time, this one as each page or thread is proved.
+        if let Some(live) = control.progress(&id) {
+            let frontier = state
+                .message_cache
+                .chan_key(&id)
+                .and_then(|chan| cache.frontier(&chan).served().flatten());
+            let stored = frontier
+                .as_ref()
+                .map_or(0, |frontier| frontier.effective_progress_ms());
+            if live > stored {
+                channel.last_progress = Some(crate::clock::iso_from_ms(live));
+                channel.stuck_reason = stuck_reason(frontier.as_ref(), live, cache.now_ms());
+            }
+        }
     }
     report.providers = control.paces();
     report.pressure = state
@@ -1612,10 +1847,16 @@ impl HistoryReport {
             .iter()
             .filter(|channel| channel.complete)
             .count();
+        let stuck = self
+            .channels
+            .iter()
+            .filter(|channel| channel.stuck_reason.is_some())
+            .count();
         crate::contract::MessageCacheHistory {
             mode: self.mode,
             channels: u64::try_from(self.channels.len()).unwrap_or(u64::MAX),
             complete: u64::try_from(complete).unwrap_or(u64::MAX),
+            stuck: u64::try_from(stuck).unwrap_or(u64::MAX),
             reached: self
                 .channels
                 .iter()
@@ -1706,5 +1947,184 @@ pub fn channel_state(
         requests_per_minute: key.as_deref().map(|key| ceiling_of(state, key)),
         requests_last_minute: pace.as_ref().map(|pace| pace.requests_last_minute),
         now_ms: wall_ms,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::chat::{ChatError, RateLimitExhausted};
+
+    fn rate_limited(attempts: u32) -> ChatError {
+        ChatError::RateLimited(RateLimitExhausted {
+            provider: "test",
+            route: "history".to_owned(),
+            attempts,
+            waited: Duration::ZERO,
+            budget: Duration::from_secs(5),
+            retry_after: Duration::from_secs(2),
+            global: false,
+        })
+    }
+
+    fn status(status: u16) -> ChatError {
+        ChatError::Status {
+            status,
+            body: String::new(),
+        }
+    }
+
+    #[test]
+    fn classifiers_count_only_failures_that_will_not_pass() {
+        // name, error, counts toward restart and thread attempts, class, log class, never_sent
+        let rows: Vec<(&str, ChatError, bool, FailureClass, &str, bool)> = vec![
+            (
+                "rate limited, never sent",
+                rate_limited(0),
+                false,
+                FailureClass::NeverSent,
+                "never_sent",
+                true,
+            ),
+            (
+                "rate limited, sent",
+                rate_limited(1),
+                false,
+                FailureClass::RateLimited,
+                "rate_limited",
+                false,
+            ),
+            (
+                "status 429",
+                status(429),
+                false,
+                FailureClass::RateLimited,
+                "rate_limited",
+                false,
+            ),
+            (
+                "status 500",
+                status(500),
+                false,
+                FailureClass::Transient,
+                "transient",
+                false,
+            ),
+            (
+                "status 408",
+                status(408),
+                false,
+                FailureClass::Transient,
+                "transient",
+                false,
+            ),
+            (
+                "transport",
+                ChatError::Transport("down".to_owned()),
+                false,
+                FailureClass::Transient,
+                "transient",
+                false,
+            ),
+            (
+                "status 400",
+                status(400),
+                true,
+                FailureClass::NonTransient,
+                "non_transient",
+                false,
+            ),
+            (
+                "cursor expired",
+                ChatError::CursorExpired("gone".to_owned()),
+                true,
+                FailureClass::NonTransient,
+                "cursor_expired",
+                false,
+            ),
+            (
+                "refused",
+                ChatError::Refused("no".to_owned()),
+                true,
+                FailureClass::NonTransient,
+                "non_transient",
+                false,
+            ),
+            (
+                "shape",
+                ChatError::Shape("bad".to_owned()),
+                true,
+                FailureClass::NonTransient,
+                "non_transient",
+                false,
+            ),
+        ];
+        for (name, error, counts, class, log_class, never_sent) in rows {
+            assert_eq!(counts_toward_restart(&error), counts, "{name}");
+            assert_eq!(counts_toward_thread_attempt(&error), counts, "{name}");
+            let failure = Failure::of(&error);
+            assert_eq!(failure.class(), class, "{name}");
+            assert_eq!(failure.log_class(), log_class, "{name}");
+            assert_eq!(failure.never_sent, never_sent, "{name}");
+            assert_eq!(
+                failure.cursor_expired,
+                log_class == "cursor_expired",
+                "{name}"
+            );
+            assert_eq!(failure.transient, !counts, "{name}");
+        }
+    }
+
+    fn frontier(
+        cursor: Option<&str>,
+        cycle_gaps: i64,
+        complete_started_ms: Option<i64>,
+        updated_ms: i64,
+        last_progress_ms: i64,
+    ) -> Frontier {
+        Frontier {
+            cursor: cursor.map(str::to_owned),
+            below_ms: 0,
+            cycle_started_ms: updated_ms,
+            cycle_pages: 1,
+            cycle_gaps,
+            complete_ms: complete_started_ms,
+            complete_started_ms,
+            complete_pages: complete_started_ms.map(|_| 1),
+            updated_ms,
+            last_progress_ms,
+        }
+    }
+
+    #[test]
+    fn stuck_reason_names_why_a_walk_is_stuck() {
+        let now = 100 * DAY_MS;
+        assert_eq!(stuck_reason(None, now, now), None);
+        let gappy = frontier(None, 2, Some(now - HOUR_MS), now, now);
+        assert_eq!(stuck_reason(Some(&gappy), now, now), Some("gaps_open"));
+        let stale = frontier(None, 0, Some(now - 8 * DAY_MS), now, now);
+        assert_eq!(stuck_reason(Some(&stale), now, now), Some("complete_stale"));
+        let fresh = frontier(None, 0, Some(now - HOUR_MS), now, now);
+        assert_eq!(stuck_reason(Some(&fresh), now, now), None);
+        let walking =
+            |effective_ms: i64| frontier(Some("next"), 0, None, effective_ms, effective_ms);
+        assert_eq!(
+            stuck_reason(Some(&walking(now - (STUCK_AFTER_MS - 1))), 0, now),
+            None
+        );
+        assert_eq!(
+            stuck_reason(Some(&walking(now - STUCK_AFTER_MS)), 0, now),
+            None
+        );
+        assert_eq!(
+            stuck_reason(Some(&walking(now - (STUCK_AFTER_MS + 1))), 0, now),
+            Some("no_progress")
+        );
+        // A record from before last progress was kept: its update time is its progress.
+        let legacy = frontier(Some("next"), 0, None, now - 25 * HOUR_MS, 0);
+        assert_eq!(stuck_reason(Some(&legacy), 0, now), Some("no_progress"));
+        assert_eq!(stuck_reason(Some(&legacy), now - HOUR_MS, now), None);
     }
 }

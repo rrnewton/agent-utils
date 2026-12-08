@@ -16,6 +16,9 @@
 //!   memory only: a restart forgets it, and the full walk goes on in its usual order.
 //! * **What each provider's pace stands at** ([`PaceReport`]): the backfill writes it, the routes
 //!   and the diagnostics read it, so Settings can say why a walk is waiting.
+//! * **When each channel's full walk last proved a page** ([`HistoryControl::progress`]), on the
+//!   cache clock: the backfill writes it as it steps, and the history report reads it, so a walk
+//!   that has stopped proving pages says so between the file's own updates.
 //!
 //! None of it is reachable from an MCP tool, for the `#39` reason the other owner settings give:
 //! what this server reads of the owner's channels, and how hard, is his to decide.
@@ -80,6 +83,10 @@ struct Inner {
     touched: std::collections::BTreeSet<ChannelId>,
     queue: VecDeque<Priority>,
     paces: BTreeMap<String, PaceReport>,
+    /// When each channel's full walk last proved a page or a thread page, on the cache clock:
+    /// the same clock the walk's record uses, not the wall clock. The backfill writes it as it
+    /// steps; the history report reads it.
+    progress: BTreeMap<ChannelId, i64>,
 }
 
 /// See the module documentation.
@@ -121,7 +128,8 @@ impl HistoryControl {
         inner.loaded = true;
     }
 
-    /// Forget every channel's own mode and the queue: the store was purged.
+    /// Forget every channel's own mode and the queue: the store was purged. The paces and the
+    /// progress stand: they describe the cache file, not the store.
     pub fn clear(&self) {
         let mut inner = self.lock();
         inner.modes.clear();
@@ -201,9 +209,12 @@ impl HistoryControl {
             .position(|entry| &entry.channel == channel)
     }
 
-    /// Keep only the queued channels `keep` admits: a channel no longer listed leaves the queue.
+    /// Keep only the queued channels `keep` admits: a channel no longer listed leaves the queue
+    /// and the progress map.
     pub fn retain(&self, keep: impl Fn(&ChannelId) -> bool) {
-        self.lock().queue.retain(|entry| keep(&entry.channel));
+        let mut inner = self.lock();
+        inner.queue.retain(|entry| keep(&entry.channel));
+        inner.progress.retain(|channel, _| keep(channel));
     }
 
     /// Record where `provider`'s pace stands.
@@ -221,6 +232,19 @@ impl HistoryControl {
     #[must_use]
     pub fn paces(&self) -> BTreeMap<String, PaceReport> {
         self.lock().paces.clone()
+    }
+
+    /// Record when `channel`'s full walk last proved a page or a thread page. `ms` is on the
+    /// cache clock, the clock the walk's record uses, not the wall clock.
+    pub fn set_progress(&self, channel: &ChannelId, ms: i64) {
+        self.lock().progress.insert(channel.clone(), ms);
+    }
+
+    /// When `channel`'s full walk last proved a page or a thread page, on the cache clock, once
+    /// the backfill has stepped.
+    #[must_use]
+    pub fn progress(&self, channel: &ChannelId) -> Option<i64> {
+        self.lock().progress.get(channel).copied()
     }
 
     /// Wait `pause`, or less when a channel is prioritized or its mode changes meanwhile.
