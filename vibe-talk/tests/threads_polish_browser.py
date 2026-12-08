@@ -773,7 +773,7 @@ def pack_walk(desk: Desk) -> None:
                f"Last 3 did not stand the root, the fold line and the newest three replies: {shown}")
     line = page.evaluate(f"""() => {{ const head = document.querySelector("#side-cards > li[data-unpack-thread='{RUNNER}'][data-read-run='head']");
         return head ? head.querySelector('.read-run').textContent : null; }}""")
-    desk.check(line is not None and "5 folded messages, 3 unread" in str(line),
+    desk.check(line is not None and "5 folded messages, 5 unread" in str(line),
                f"the Last 3 fold line: {line!r}")
     replica_shown = page.evaluate(f"""() => [...document.querySelectorAll("#side-cards > li[data-unpack-thread='{REPLICA}']")]
         .filter((li) => li.getAttribute('data-read-run') !== 'member' && !li.hidden)
@@ -893,16 +893,23 @@ def pack_walk(desk: Desk) -> None:
     desk.wait_for(f"() => document.querySelector(\"#side-cards > li[data-card][data-id='{RUNNER}']\").getAttribute('data-card-state') === 'unreads'",
                   "the N unread press did not unpack at the unreads")
     desk.settled()
+    # The runner's replies are all unread here, so the press stands every one open and
+    # folds nothing; the read-folding half is pinned where read replies exist (the page
+    # suite's mixed thread, and the Last scope's count above).
     folded = page.evaluate(f"""() => [...document.querySelectorAll("#side-cards > li[data-unpack-thread='{RUNNER}']")]
         .filter((li) => li.hasAttribute('data-read-run')).map((li) => li.getAttribute('data-id'))""")
-    desk.check(folded == ["208", "211"], f"the unreads press folded {folded}, not the read replies")
+    desk.check(folded == [], f"the unreads press folded {folded} of an all-unread thread")
+    shown = page.evaluate(f"""() => [...document.querySelectorAll("#side-cards > li[data-unpack-thread='{RUNNER}']")]
+        .filter((li) => !li.hidden).map((li) => li.getAttribute('data-id'))""")
+    desk.check(shown == ["202", "204", "206", "208", "211", "213", "217", "219", "221"],
+               f"the unreads press did not stand every reply open: {shown}")
     desk.shot("8-unreads")
     unpack_to(desk, "false")
     state(desk)
     desk.notes.append("Packed: no rows, no scope; Unpacked All: every thread open; Last 3: the runner's older "
-                      "replies behind one line (5 folded, 3 unread), the replica whole, no card moved; the "
+                      "replies behind one line (5 folded, 5 unread), the replica whole, no card moved; the "
                       f"triangle packed the replica, its card moved {moved:.1f}px; card clicks went whole, last K, "
-                      "collapsed; the N unread press folded only the read replies")
+                      "collapsed; the N unread press stood every reply of the all-unread runner open")
 
 
 if __name__ == "__main__":
