@@ -377,6 +377,13 @@ body {
   overflow-anchor: none;
 }
 
+/* The right column's scroller is held by the same owner (`keepingCardStill` and the place
+   holders): native anchoring off in every regime, not only at a desk — on a phone the browser's
+   own adjustment otherwise undoes a held card's compensation when its block collapses. */
+#side-scroll {
+  overflow-anchor: none;
+}
+
 /* `hidden` has to beat the layout modes below, all of which set `display`.
 
    `#346 settings-collapsible`. EXCEPT `hidden="until-found"`, a folded part of Settings: the browser

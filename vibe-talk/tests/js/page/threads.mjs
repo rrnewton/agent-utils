@@ -2854,6 +2854,12 @@ test("`#440 thread-card-pack-toggle`: a click or Enter on a card goes collapsed,
   }
 });
 
+test("`#1251 scroll-single-owner`: the side scroller's native anchoring is off in the base rules, not only at a desk, so a held card's compensation is the only correction", () => {
+  assert.match(cssBlock("#side-scroll"), /overflow-anchor:\s*none/,
+    "the side scroller leaves native anchoring on outside the desk regime");
+  assert.match(cssBlock("#scroll-area"), /overflow-anchor:\s*none/);
+});
+
 test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: Unpack is one Packed/Unpacked toggle; Unpacked unpacks every thread, read or unread, and no state greys a read card's edge", async () => {
   // The summarized thread read whole (703 too), the raw one with an unread reply.
   const { page } = await unpackPage(null, ["703"]);

@@ -865,7 +865,14 @@ def pack_walk(desk: Desk) -> None:
     before = packs(desk)["replica"]
     assert isinstance(before, dict)
     desk.shot("8-triangle")
-    page.click(f"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack")
+    # A raw tap at the triangle's centre on the phone: Playwright's tap first scrolls the
+    # target to the viewport's centre, which resets this list's scrollTop to 0 and would
+    # move the card before the pack is even asked to hold it. The owner's tap does not.
+    tri_box = page.locator(f"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack").bounding_box()
+    if "phone" in desk.label and tri_box:
+        page.touchscreen.tap(tri_box["x"] + tri_box["width"] / 2, tri_box["y"] + tri_box["height"] / 2)
+    else:
+        page.click(f"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack")
     desk.wait_for(f"() => document.querySelectorAll(\"#side-cards > li[data-unpack-thread='{REPLICA}']\").length === 0",
                   "the triangle did not pack the replica")
     desk.settled()
