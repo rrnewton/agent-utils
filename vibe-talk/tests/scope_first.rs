@@ -276,6 +276,13 @@ fn inventory() -> Vec<Route> {
         ),
         // `#2426` R5a: a read, from the server's copy alone.
         route("GET", "/api/v1/channels/{channel_id}/layout", Read, limit),
+        // `#2919 thread-picker-pinned-paging`: a read, from the server's records and copy.
+        route(
+            "GET",
+            "/api/v1/channels/{channel_id}/pinned-threads",
+            Read,
+            limit,
+        ),
         // `#1608 agent-transcripts-timeline`: reads, store/cache only.
         route("GET", "/api/v1/transcripts", Read, limit),
         route(

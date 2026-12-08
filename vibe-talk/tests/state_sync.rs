@@ -464,6 +464,55 @@ async fn a_channels_layout_answers_while_the_provider_is_held_and_begins_no_call
 }
 
 #[tokio::test]
+async fn pinned_threads_answer_while_the_provider_is_held_and_begin_no_call() {
+    // `#2919 thread-picker-pinned-paging`: the picker reads the channel's pinned threads
+    // from this server's records and copy alone. Answered while the next provider call
+    // is held, and no call begun at all, behind included. The paging itself is
+    // `thread_pins`' and the cache's own tests'.
+    let d = deployment("state-sync-pinned-threads").await;
+    let root = d.ids[5].clone();
+    d.fake.seed_reply(
+        &ChannelId(READ_CHANNEL.to_owned()),
+        "Ada",
+        "thread reply",
+        &root,
+    );
+    d.fill_timeline().await;
+    d.fill_thread(&root).await;
+    let pin = Request::builder()
+        .method("PUT")
+        .uri(path(READ_CHANNEL, &format!("/thread-pins/{root}")))
+        .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+        .body(Body::empty())
+        .expect("request");
+    let pinned = vibe_talk::http::router(d.state.clone())
+        .oneshot(pin)
+        .await
+        .expect("the router answers");
+    assert_eq!(pinned.status(), StatusCode::OK, "the pin is stored");
+    d.clock.advance(2 * HOUR);
+    d.state.message_cache.set_serve(true);
+    for token in [WRITE_TOKEN, READ_TOKEN] {
+        let before = d.counting.calls().len();
+        let body = ok_while_held_as(
+            &d,
+            &path(READ_CHANNEL, "/pinned-threads?limit=5"),
+            token,
+        )
+        .await;
+        let threads = body["threads"].as_array().expect("summaries");
+        assert_eq!(threads.len(), 1, "{body}");
+        assert_eq!(threads[0]["id"], root.0.as_str(), "{body}");
+        assert_eq!(body["total"], 1, "{body}");
+        assert_eq!(
+            calls_since(&d, before),
+            Vec::<String>::new(),
+            "the pinned read began a provider call"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_step_back_from_a_served_page_answers_while_the_provider_is_held() {
     // As `message_cache_serve`'s cursor walk, through the counting hold: a proven page
     // first (hours later, serving on), then its own cursor back into held history.
@@ -1573,6 +1622,12 @@ fn classification() -> Vec<Entry> {
         ),
         // `#2426` R5a: from the copy alone, as the thread's; its case requires no call begun.
         e("GET", "/api/v1/channels/{channel_id}/layout", Class::Held),
+        // `#2919 thread-picker-pinned-paging`: from the server's records and copy alone.
+        e(
+            "GET",
+            "/api/v1/channels/{channel_id}/pinned-threads",
+            Class::Held,
+        ),
         e("GET", "/api/v1/channels/{channel_id}/search", Class::Held),
         e("GET", "/api/v1/search", Class::Held),
         e(
@@ -2031,6 +2086,7 @@ const HELD_TEMPLATES: &[(&str, &str)] = &[
         "/api/v1/channels/{channel_id}/threads/{thread_id}/layout",
     ),
     ("GET", "/api/v1/channels/{channel_id}/layout"),
+    ("GET", "/api/v1/channels/{channel_id}/pinned-threads"),
 ];
 
 /// Every `(METHOD, path)` the router source registers with a literal path. The same
