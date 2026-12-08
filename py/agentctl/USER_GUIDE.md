@@ -1959,7 +1959,21 @@ unknown; via watch, timer, or none) and print one stderr warning naming
 `agentctl tabs enable` while the state is off. `team verify` delegates its
 `tab-hygiene` check to the same evaluator, and `services turnover --report`
 names a registry with no runner and no pin behind with the enable fix,
-without ever installing a keeper silently.
+without ever installing a keeper silently. Switching runners is safe at
+boot too: enabling one runner while the other is stopped but still
+systemd-enabled or listed in `restore.json` units disables the other and
+removes its restore listing, so exactly one runner starts at boot.
+
+A `dead-viewer` row names the remedy that recreates the viewer today,
+which depends on how it died. A missing viewer tab, a viewer tab with no
+live pane, and a stale tail viewer are recreated by the keeper's next
+pass, or at once with `agentctl watch --once`. A viewer pane proven to
+be an idle shell is recreated today only by `agentctl restore`, whose
+headless-viewer rows recreate dead viewers; per-agent viewer healing
+for that class lands with #2791 headless-viewer-heal, and the row says
+so. `agentctl repair NAME` is not the viewer remedy: it recreates a
+turn-runner worker's presentation and refuses harness-wrapper headless
+records, the class the viewer proof judges.
 
 Tab hygiene acts only inside the registry's own workspace (#2807): the
 `workspace` label of the project's `.agentctl/profiles.json`, resolved to

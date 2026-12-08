@@ -991,7 +991,9 @@ struct StrayFact {
     pane_id: String,
     tab_id: String,
     why: String,
+    /// Total idle time (now minus first seen), not time past grace.
     idle_seconds: f64,
+    grace_seconds: f64,
 }
 
 struct OrphanFact {
@@ -1006,10 +1008,23 @@ enum ViewerState {
     Unprobed(String),
 }
 
+/// What recreates a dead viewer today (#2878 M4): a keeper pass
+/// creates a missing or stale viewer, while an idle-shell viewer is
+/// recreated only by restore's headless-viewer rows until per-agent
+/// viewer healing lands (#2791). `agentctl repair` is never the
+/// remedy here: it refuses harness-wrapper headless records, the
+/// class this proof judges.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ViewerHeal {
+    KeeperPass,
+    RestoreOnly,
+}
+
 struct ViewerFact {
     agent: String,
     tab: Option<String>,
     state: ViewerState,
+    heal: ViewerHeal,
 }
 
 struct CoordinatorFact {
@@ -1184,8 +1199,8 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
         violations.push(CheckRow::new(
             "stray-bare-shells",
             format!(
-                "pane {} in tab {}: {}; idle {:.0}s past grace",
-                stray.pane_id, stray.tab_id, stray.why, stray.idle_seconds
+                "pane {} in tab {}: {}; idle {:.0}s, past the {:.0}s grace",
+                stray.pane_id, stray.tab_id, stray.why, stray.idle_seconds, stray.grace_seconds
             ),
             Some(APPLY_FIX.to_owned()),
         ));
@@ -1217,10 +1232,18 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
                     viewer.agent,
                     viewer.tab.as_deref().unwrap_or("none")
                 ),
-                Some(format!(
-                    "recreate the viewer: agentctl repair {}",
-                    viewer.agent
-                )),
+                Some(match viewer.heal {
+                    ViewerHeal::KeeperPass => {
+                        "recreate the viewer with one keeper pass: agentctl watch --once"
+                            .to_owned()
+                    }
+                    ViewerHeal::RestoreOnly => {
+                        "recreate the viewer with agentctl restore (its headless-viewer rows \
+                         recreate dead viewers today); per-agent viewer healing lands with \
+                         #2791 headless-viewer-heal"
+                            .to_owned()
+                    }
+                }),
             )),
             ViewerState::Unprobed(reason) => unproven.push(CheckRow::new(
                 "viewer-unprobed",
@@ -1496,6 +1519,7 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 agent: agent.name.clone(),
                 tab: None,
                 state: ViewerState::Dead("no recorded viewer tab".to_owned()),
+                heal: ViewerHeal::KeeperPass,
             });
             continue;
         };
@@ -1518,6 +1542,7 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 } else {
                     ViewerState::Unprobed(format!("{reason} (census incomplete)"))
                 },
+                heal: ViewerHeal::KeeperPass,
             });
             continue;
         }
@@ -1526,6 +1551,7 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 agent: agent.name.clone(),
                 tab: Some(tab),
                 state: ViewerState::Unprobed("viewer tab is outside the own workspace".to_owned()),
+                heal: ViewerHeal::KeeperPass,
             });
             continue;
         }
@@ -1547,19 +1573,29 @@ fn viewer_facts<A: ManagedApi + ?Sized>(
                 }
             }
         }
-        let state = if alive && agent.viewer_is_tail {
-            ViewerState::Dead("viewer is a stale tail viewer".to_owned())
+        let (state, heal) = if alive && agent.viewer_is_tail {
+            (
+                ViewerState::Dead("viewer is a stale tail viewer".to_owned()),
+                ViewerHeal::KeeperPass,
+            )
         } else if alive {
-            ViewerState::Alive
+            (ViewerState::Alive, ViewerHeal::KeeperPass)
         } else if let Some(reason) = unprobed {
-            ViewerState::Unprobed(reason)
+            (ViewerState::Unprobed(reason), ViewerHeal::KeeperPass)
         } else {
-            ViewerState::Dead("viewer pane is a proven idle shell".to_owned())
+            // An idle-shell viewer tab still holds a pane, so the
+            // planner sees the viewer as present and no keeper pass
+            // recreates it today (#2878 M4).
+            (
+                ViewerState::Dead("viewer pane is a proven idle shell".to_owned()),
+                ViewerHeal::RestoreOnly,
+            )
         };
         viewers.push(ViewerFact {
             agent: agent.name.clone(),
             tab: Some(tab),
             state,
+            heal,
         });
     }
     viewers
@@ -1722,6 +1758,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
                             .get(&pane_id)
                             .map(|since| facts.now - since)
                             .unwrap_or(grace),
+                        grace_seconds: grace,
                         pane_id,
                         tab_id,
                         why,
@@ -1940,11 +1977,13 @@ pub fn tabs_enable<A: ManagedApi + ?Sized>(
     let dry = match crate::restore::tabs_dry_run(client, registry, config, host, socket) {
         Ok(dry) => dry,
         Err(error) => {
+            let next = "run agentctl tabs check; rerun agentctl tabs enable when Herdr answers";
             return CommandReport {
                 document: json!({
                     "schema": ENABLE_SCHEMA,
                     "enabled": false,
-                    "refused": format!("the dry run cannot be taken: {error}"),
+                    "refused": format!("the dry run cannot be taken: {error}; next: {next}"),
+                    "next_command": next,
                     "dry_run": Value::Null,
                     "unit": desired_unit,
                     "runner": runner_name,
@@ -1955,11 +1994,14 @@ pub fn tabs_enable<A: ManagedApi + ?Sized>(
     };
     let facts = detect_runner(registry, host, options.health_path.as_deref());
     let verdict = runner_verdict(&facts, registry);
-    let refused = |reason: String| CommandReport {
+    // Every refusal names its next command (#2878 S2), as the help
+    // promises: in the refused text and as its own field.
+    let refused = |reason: String, next: String| CommandReport {
         document: json!({
             "schema": ENABLE_SCHEMA,
             "enabled": false,
-            "refused": reason,
+            "refused": format!("{reason}; next: {next}"),
+            "next_command": next,
             "dry_run": dry.listing,
             "unit": desired_unit,
             "runner": runner_name,
@@ -1968,10 +2010,16 @@ pub fn tabs_enable<A: ManagedApi + ?Sized>(
         exit_code: 1,
     };
     if let Some(reason) = facts.pin.display_reason() {
-        return refused(format!(
-            "tab hygiene is pinned off by {} ({reason}); remove the pin file deliberately to opt back in",
-            registry.join(PIN_FILE).display()
-        ));
+        return refused(
+            format!(
+                "tab hygiene is pinned off by {} ({reason})",
+                registry.join(PIN_FILE).display()
+            ),
+            format!(
+                "delete {} deliberately, then rerun agentctl tabs enable",
+                registry.join(PIN_FILE).display()
+            ),
+        );
     }
     finish_enable(registry, host, options, dry, facts, verdict)
 }
@@ -1990,11 +2038,12 @@ fn finish_enable(
         KEEPER_UNIT.to_owned()
     };
     let runner_name = if options.timer { "timer" } else { "watch" };
-    let refused = |reason: String| CommandReport {
+    let refused = |reason: String, next: String| CommandReport {
         document: json!({
             "schema": ENABLE_SCHEMA,
             "enabled": false,
-            "refused": reason,
+            "refused": format!("{reason}; next: {next}"),
+            "next_command": next,
             "dry_run": dry.listing,
             "unit": desired_unit,
             "runner": runner_name,
@@ -2004,20 +2053,34 @@ fn finish_enable(
     };
     // Exactly one runner: the other runner active refuses.
     if options.timer && facts.keeper == UnitProbe::Active && facts.keeper_serves != Some(false) {
-        return refused(format!(
-            "{KEEPER_UNIT} is already active for this registry; exactly one runner may garden it (disable the keeper's tab_hygiene duty or stop it first)"
-        ));
+        return refused(
+            format!(
+                "{KEEPER_UNIT} is already active for this registry; exactly one runner may garden it"
+            ),
+            format!(
+                "stop the keeper (systemctl --user stop {KEEPER_UNIT}), then rerun agentctl tabs enable --timer; or keep the keeper and run agentctl tabs enable"
+            ),
+        );
     }
     if !options.timer && facts.timer == UnitProbe::Active {
-        return refused(format!(
-            "{} is already active; exactly one runner may garden a registry (disable the timer first)",
-            timer_unit(registry)
-        ));
+        return refused(
+            format!(
+                "{} is already active; exactly one runner may garden a registry",
+                timer_unit(registry)
+            ),
+            format!(
+                "disable the timer (systemctl --user disable --now {}), then rerun agentctl tabs enable",
+                timer_unit(registry)
+            ),
+        );
     }
     if !options.timer && facts.keeper == UnitProbe::Active && facts.keeper_serves == Some(false) {
-        return refused(format!(
-            "{KEEPER_UNIT} serves another registry; refusing to take its unit over"
-        ));
+        return refused(
+            format!("{KEEPER_UNIT} serves another registry; refusing to take its unit over"),
+            format!(
+                "stop that keeper first (systemctl --user stop {KEEPER_UNIT}), or enable the timer instead: agentctl tabs enable --timer"
+            ),
+        );
     }
     // Idempotent rerun: the desired runner already gardens healthily.
     let already = verdict.state == "on" && verdict.problem.is_none() && verdict.via == runner_name;
@@ -2040,23 +2103,33 @@ fn finish_enable(
     // complete, and every proposed close passing the close-time
     // re-check rules against the dry-run facts.
     if dry.own_workspace.is_none() {
-        return refused(format!(
-            "the own workspace does not resolve: {}",
-            dry.own_reason
-                .clone()
-                .unwrap_or_else(|| "no reason recorded".to_owned())
-        ));
+        return refused(
+            format!(
+                "the own workspace does not resolve: {}",
+                dry.own_reason
+                    .clone()
+                    .unwrap_or_else(|| "no reason recorded".to_owned())
+            ),
+            "run agentctl profiles to check the workspace label, register an agent in that workspace (agentctl start NAME), then rerun agentctl tabs enable"
+                .to_owned(),
+        );
     }
     if !dry.incomplete.is_empty() {
-        return refused(format!(
-            "the records census is incomplete: {}",
-            dry.incomplete.join("; ")
-        ));
+        return refused(
+            format!(
+                "the records census is incomplete: {}",
+                dry.incomplete.join("; ")
+            ),
+            "run agentctl tabs check, fix the census evidence it names, then rerun agentctl tabs enable"
+                .to_owned(),
+        );
     }
     if let Err(reason) = recheck_proposed_closes(&dry) {
-        return refused(format!(
-            "a proposed close fails the close-time re-check rules: {reason}"
-        ));
+        return refused(
+            format!("a proposed close fails the close-time re-check rules: {reason}"),
+            "run agentctl tabs --dry-run to inspect the proposed closes, resolve the named target, then rerun agentctl tabs enable"
+                .to_owned(),
+        );
     }
     // Exactly one runner at boot too (#2878 M3): a stopped other
     // runner that is systemd-enabled or restore-listed would
@@ -2127,6 +2200,14 @@ fn finish_enable(
     if let Err(error) = record_restore_unit(registry, &desired_unit) {
         return failed(format!(
             "recording {desired_unit} in restore.json units failed: {error}"
+        ));
+    }
+    // Re-check the pin immediately before starting: an opt-out
+    // recorded while the units were installing wins over this run.
+    if let Some(reason) = read_pin(registry).display_reason() {
+        return failed(format!(
+            "tab hygiene was pinned off during enable ({reason}); the units are installed but the runner was not started; next: delete {} deliberately, then rerun agentctl tabs enable",
+            registry.join(PIN_FILE).display()
         ));
     }
     let started_at = host.now();
@@ -2274,7 +2355,9 @@ pub fn tabs_disable(
             "disabled": errors.is_empty(),
             "pin": registry.join(PIN_FILE),
             "reason": reason,
-            "duty_tab_hygiene": false,
+            // The read-back duty (#2878 S1): a failed duty write
+            // reports the duty as it stands, never a hardcoded off.
+            "duty_tab_hygiene": if after.duty_known { json!(after.duty_on) } else { Value::Null },
             "timer_disabled": timer_disabled,
             "errors": errors,
             "tab_hygiene": status_object(&after, &after_verdict),
@@ -2425,7 +2508,11 @@ mod tests {
             _environment: &[String],
         ) -> crate::error::Result<(String, String)> {
             self.write("create_tab_with_pane");
-            Err(crate::error::AdapterError::unavailable("fake"))
+            Ok(("w1:tnew".to_owned(), "w1:pnew".to_owned()))
+        }
+        fn send_text(&self, pane_id: &str, _text: &str) -> crate::error::Result<()> {
+            self.write(&format!("send_text {pane_id}"));
+            Ok(())
         }
         fn close_pane(&self, pane: &str) -> crate::error::Result<()> {
             self.write(&format!("close_pane {pane}"));
@@ -3100,6 +3187,7 @@ mod tests {
             tab_id: "w1:t9".to_owned(),
             why: "close (bare idle shell)".to_owned(),
             idle_seconds: 900.0,
+            grace_seconds: 600.0,
         });
         stray.orphans.push(OrphanFact {
             tab_id: "w1:t8".to_owned(),
@@ -3109,6 +3197,7 @@ mod tests {
             agent: "head".to_owned(),
             tab: Some("w1:t5".to_owned()),
             state: ViewerState::Dead("viewer pane is a proven idle shell".to_owned()),
+            heal: ViewerHeal::RestoreOnly,
         });
         let (violations, _, _, exit) = evaluate_check(&stray);
         assert_eq!(exit, 1);
@@ -3116,6 +3205,24 @@ mod tests {
             names(&violations),
             ["stray-bare-shells", "orphan-tabs", "dead-viewer"]
         );
+        // Evidence names total idle time and the grace it passed.
+        assert!(
+            violations[0].evidence.contains("idle 900s, past the 600s grace"),
+            "{}",
+            violations[0].evidence
+        );
+        // An idle-shell viewer's fix names restore and #2791, never
+        // `agentctl repair` (#2878 M4).
+        let viewer_fix = violations[2].fix.as_deref().unwrap();
+        assert!(viewer_fix.contains("agentctl restore"), "{viewer_fix}");
+        assert!(viewer_fix.contains("#2791"), "{viewer_fix}");
+        assert!(!viewer_fix.contains("repair"), "{viewer_fix}");
+        // A missing viewer's fix names one keeper pass.
+        stray.viewers[0].heal = ViewerHeal::KeeperPass;
+        stray.viewers[0].state = ViewerState::Dead("viewer tab no longer exists".to_owned());
+        let (violations, _, _, _) = evaluate_check(&stray);
+        let viewer_fix = violations[2].fix.as_deref().unwrap();
+        assert!(viewer_fix.contains("agentctl watch --once"), "{viewer_fix}");
         // Dead daemon.
         let mut dead = check_facts();
         dead.verdict = runner_verdict(&facts(), Path::new("/reg"));
@@ -3185,6 +3292,7 @@ mod tests {
             agent: "head".to_owned(),
             tab: Some("w1:t5".to_owned()),
             state: ViewerState::Unprobed("proof failed".to_owned()),
+            heal: ViewerHeal::KeeperPass,
         });
         let (_, _, unproven, exit) = evaluate_check(&unprobed);
         assert_eq!(exit, 2);
@@ -3415,6 +3523,23 @@ mod tests {
             "{}",
             report.document
         );
+        // Every refusal names its next command (#2878 S2).
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("rerun agentctl tabs enable"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("; next: "),
+            "{}",
+            report.document
+        );
         assert!(host.mutating_calls().is_empty());
         assert_eq!(dir_snapshot(&root), before);
         let _ = fs::remove_dir_all(root);
@@ -3426,6 +3551,7 @@ mod tests {
                 .to_string(),
         );
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let before = dir_snapshot(&root);
         let report = tabs_enable(
             &client,
             &registry,
@@ -3443,8 +3569,16 @@ mod tests {
             "{}",
             report.document
         );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("agentctl profiles"),
+            "{}",
+            report.document
+        );
         assert!(host.mutating_calls().is_empty());
-        assert!(!root.join("units").exists());
+        assert_eq!(dir_snapshot(&root), before);
         let _ = fs::remove_dir_all(root);
         // Census incomplete: an unreadable record.
         let (root, registry, client) = clean_fixture("refuse-census");
@@ -3455,6 +3589,7 @@ mod tests {
         fs::set_permissions(broken.join("agent.json"), fs::Permissions::from_mode(0o600)).unwrap();
         let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let before = dir_snapshot(&root);
         let report = tabs_enable(
             &client,
             &registry,
@@ -3472,14 +3607,23 @@ mod tests {
             "{}",
             report.document
         );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("agentctl tabs check"),
+            "{}",
+            report.document
+        );
         assert!(host.mutating_calls().is_empty());
-        assert!(!root.join("units").exists());
+        assert_eq!(dir_snapshot(&root), before);
         let _ = fs::remove_dir_all(root);
         // The other runner is active.
         let (root, registry, client) = clean_fixture("refuse-runner");
         let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
         host.timer_active.set(true);
+        let before = dir_snapshot(&root);
         let report = tabs_enable(
             &client,
             &registry,
@@ -3497,7 +3641,98 @@ mod tests {
             "{}",
             report.document
         );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("disable --now"),
+            "{}",
+            report.document
+        );
         assert!(host.mutating_calls().is_empty());
+        assert_eq!(dir_snapshot(&root), before);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn enable_recheck_refusal_through_finish_enable_changes_nothing() {
+        // The re-check gate driven through enable's finishing path
+        // (#2878 S5): a planner proposal its own re-checks refuse
+        // never installs, starts, or writes.
+        let (root, registry, _client) = clean_fixture("refuse-recheck");
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let pane_fact = crate::tabs::PaneFacts {
+            pane_id: "w1:p9".to_owned(),
+            tab_id: "w1:t9".to_owned(),
+            workspace_id: "w1".to_owned(),
+            label: Some("shell".to_owned()),
+            idle_shell: true,
+            composer_text: false,
+            foreground: "bash".to_owned(),
+            cwd: "/work/slot".to_owned(),
+            terminal_id: None,
+        };
+        let claimed = crate::tabs::AgentFacts {
+            name: "lane-a".to_owned(),
+            pane_id: Some("w1:p9".to_owned()),
+            viewer_tab_id: None,
+            lifecycle: "running".to_owned(),
+            headless: false,
+            viewer_is_tail: false,
+            cwd: "/work/slot".to_owned(),
+            live_proven: true,
+            workspace_id: Some("w1".to_owned()),
+            terminal_id: None,
+        };
+        let dry = DryRunFacts {
+            listing: json!({"own_workspace": "w1"}),
+            own_workspace: Some("w1".to_owned()),
+            own_reason: None,
+            incomplete: Vec::new(),
+            proposed: vec![crate::tabs::TabAction::ClosePane {
+                pane_id: "w1:p9".to_owned(),
+                tab_id: "w1:t9".to_owned(),
+                why: "close (bare idle shell)".to_owned(),
+            }],
+            pane_facts: vec![pane_fact],
+            agents: vec![claimed],
+            evidence: crate::tabs::Evidence::complete("w1"),
+            panes: vec![pane("w1:p9", "w1:t9")],
+            order_tabs: vec![("w1".to_owned(), "w1:t9".to_owned())],
+            order_from_socket: true,
+            ranked: Vec::new(),
+            unreadable_panes: Vec::new(),
+        };
+        let runner_facts = facts();
+        let verdict = runner_verdict(&runner_facts, &registry);
+        let before = dir_snapshot(&root);
+        let report = finish_enable(
+            &registry,
+            &host,
+            &enable_options(&root, false),
+            dry,
+            runner_facts,
+            verdict,
+        );
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert!(
+            report.document["refused"]
+                .as_str()
+                .unwrap()
+                .contains("re-check"),
+            "{}",
+            report.document
+        );
+        assert!(
+            report.document["next_command"]
+                .as_str()
+                .unwrap()
+                .contains("tabs --dry-run"),
+            "{}",
+            report.document
+        );
+        assert!(host.mutating_calls().is_empty());
+        assert_eq!(dir_snapshot(&root), before);
         let _ = fs::remove_dir_all(root);
     }
 
@@ -3675,6 +3910,7 @@ mod tests {
             report.document["tab_hygiene"]["pin_reason"],
             "manual layout"
         );
+        assert_eq!(report.document["duty_tab_hygiene"], false);
         // The keeper keeps running (other duties); a standalone pass
         // is report-only and writes no state.
         assert!(host.keeper_active.get());
@@ -3697,6 +3933,144 @@ mod tests {
         assert_eq!(report.exit_code, 0, "{}", report.document);
         assert_eq!(report.document["timer_disabled"], true);
         assert!(!host.timer_active.get());
+        let _ = fs::remove_dir_all(root);
+        // A failed duty write reports the read-back duty (#2878 S1):
+        // the pin lands, the broken watch config keeps the duty
+        // unreadable, and the report says null, never a hardcoded
+        // false.
+        let (root, registry, _client) = clean_fixture("disable-duty-fail");
+        fs::write(registry.join("watch.json"), "{not json").unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let report = tabs_disable(&registry, &host, "off for now", Some(&host.health_path));
+        assert_eq!(report.exit_code, 1, "{}", report.document);
+        assert_eq!(report.document["disabled"], false);
+        assert!(registry.join(PIN_FILE).exists(), "pin must still land");
+        assert_eq!(report.document["duty_tab_hygiene"], Value::Null);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dead_viewer_remedies_recreate_the_fixture_record_class() {
+        // The dead-viewer row judges harness-wrapper headless
+        // records, which `agentctl repair` refuses (#2878 M4). The
+        // remedies the row names must accept that class: restore's
+        // headless-viewer row recreates an idle-shell viewer, and
+        // one keeper pass creates a missing one.
+        let (root, registry, mut client) = clean_fixture("viewer-heal");
+        write_agent(
+            &registry,
+            "head",
+            json!({
+                "mode": "headless",
+                "adapter": "harness-wrapper",
+                "pane_id": null,
+                "tab_id": null,
+                "viewer_tab_id": "w1:t5",
+            }),
+        );
+        client.panes.push(pane("w1:p5", "w1:t5"));
+        client.idle.insert("w1:p5".to_owned(), true);
+        client.labels.insert("w1:t5".to_owned(), "head".to_owned());
+        client.tab_infos.insert(
+            "w1:t5".to_owned(),
+            crate::client::TabInfo {
+                workspace_id: Some("w1".to_owned()),
+                pane_count: Some(1),
+                agent_status: None,
+            },
+        );
+        let socket = fake_socket(
+            &root,
+            vec!["w1:t1".to_owned(), "w1:t5".to_owned(), "w1:t2".to_owned()],
+        );
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_healthy();
+        let report = tabs_check(
+            &client,
+            &registry,
+            &config(&registry),
+            &host,
+            Some(&socket),
+            Some(&host.health_path),
+        );
+        let viewer = report.document["violations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["name"] == "dead-viewer")
+            .expect("dead-viewer row");
+        let fix = viewer["fix"].as_str().unwrap();
+        assert!(fix.contains("agentctl restore"), "{fix}");
+        assert!(fix.contains("#2791"), "{fix}");
+        assert!(!fix.contains("repair"), "{fix}");
+        // The named remedy accepts the fixture: restore's viewer
+        // row recreates the idle-shell viewer in place.
+        let manager = crate::subagents::ManagedAgents::new(&client, &registry).unwrap();
+        let row = manager
+            .restore_headless_viewer_with_close("head", false, true)
+            .expect("viewer row");
+        assert_eq!(row["state"], "recreated", "{row}");
+        // Recreation types the console into the idle pane in place,
+        // or replaces the tab through the ensure path; either is the
+        // named remedy recreating the viewer.
+        assert!(
+            client.writes.lock().unwrap().iter().any(|write| {
+                write.contains("w1:p5") || write == "create_tab_with_pane"
+            }),
+            "{:?}",
+            client.writes.lock().unwrap()
+        );
+        let _ = fs::remove_dir_all(root);
+        // A missing viewer: one keeper pass creates it.
+        let (root, registry, mut client) = clean_fixture("viewer-pass");
+        write_agent(
+            &registry,
+            "head",
+            json!({
+                "mode": "headless",
+                "adapter": "harness-wrapper",
+                "pane_id": null,
+                "tab_id": null,
+                "viewer_tab_id": "w1:t5",
+            }),
+        );
+        // No t5 label: the viewer tab is gone, and a label naming
+        // it would make the CLI and socket listings disagree.
+        let socket = fake_socket(&root, vec!["w1:t1".to_owned(), "w1:t2".to_owned()]);
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        let state_dir = root.join("watch");
+        fs::create_dir_all(&state_dir).unwrap();
+        crate::restore::watch(
+            &client,
+            &registry,
+            &host,
+            &config(&registry),
+            &crate::restore::WatchOptions {
+                interval: Duration::from_secs(60),
+                once: true,
+                check_only: false,
+                wrkslots: None,
+                state_dir: Some(state_dir),
+                queue_stale: Duration::from_secs(3600),
+            },
+            Some(&socket),
+        )
+        .unwrap();
+        assert!(
+            client
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|write| write == "create_tab_with_pane"),
+            "{:?}",
+            client.writes.lock().unwrap()
+        );
+        let record: Value = serde_json::from_str(
+            &fs::read_to_string(registry.join("agents/head/agent.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(record["viewer_tab_id"], "w1:tnew", "{record}");
         let _ = fs::remove_dir_all(root);
     }
 
