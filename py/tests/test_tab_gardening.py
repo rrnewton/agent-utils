@@ -212,10 +212,14 @@ def test_both_runners_active_is_on_via_watch(
         tmp_path, monkeypatch, keeper=True, timer=True, registry=registry
     )
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot=_boot(), checked_at=time.time())
     status = tab_hygiene_status(registry)
     assert status["state"] == "on"
     assert status["via"] == "watch"
     assert status["detail"] == "both the keeper and the timer are active"
+    # The keeper is the judged runner and names no pass without a
+    # health file; the conflicting timer's pass is not borrowed.
+    assert status["last_pass"] is None
 
 
 def test_stale_health_and_boolean_checked_at_are_off(

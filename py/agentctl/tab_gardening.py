@@ -549,14 +549,19 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
         closed = timer_state.get("closed_bare_shells")
         if isinstance(closed, list):
             timer_closed = len(closed)
+    # The last pass comes from the judged runner's own evidence:
+    # the keeper's health when the keeper is ours, else the timer's
+    # state. A keeper with no readable health names no pass, even
+    # when a conflicting timer has one.
     last_pass = None
-    if keeper_ours and health is not None:
-        checked = _number_value(health.get("checked_at"))
-        if checked is not None:
-            last_pass = {"checked_at": checked}
-            closed = health.get("closed_bare_shells")
-            if isinstance(closed, list):
-                last_pass["closed_bare_shells"] = len(closed)
+    if keeper_ours:
+        if health is not None:
+            checked = _number_value(health.get("checked_at"))
+            if checked is not None:
+                last_pass = {"checked_at": checked}
+                closed = health.get("closed_bare_shells")
+                if isinstance(closed, list):
+                    last_pass["closed_bare_shells"] = len(closed)
     elif timer_active and timer_last_pass is not None:
         last_pass = {"checked_at": timer_last_pass}
         if timer_closed is not None:
