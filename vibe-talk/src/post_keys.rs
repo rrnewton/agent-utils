@@ -302,6 +302,47 @@ pub struct PostKeys {
     /// Moved by every [`PostKeys::forget_settled`]: a claim made before it settles into memory,
     /// but is not filed in the store. `#471 replication-c5-post-keys`.
     generation: std::sync::atomic::AtomicU64,
+    /// This process's boot identity (`#2869 vibe-talk-sends-not-stuck-offline` leg A):
+    /// named in the client configuration and in every no-record outcome answer, so a
+    /// page can tell an answer from the process that was up before its attempt from
+    /// one whose memory starts after it.
+    boot_id: String,
+    /// Keys whose posts this process once held and no longer does: the tombstones
+    /// that keep a no-record answer from proving more than it can.
+    forgotten: Mutex<Forgotten>,
+    /// Moved by every claim taken: an outcome ask waits on it rather than polling,
+    /// so a claim still being made is never outrun.
+    claims: watch::Sender<u64>,
+}
+
+/// The bounded memory of keys this process held and dropped (`#2869` leg A): a key
+/// evicted, purged, or forgotten after posting began may have posted, so its
+/// no-record answer must not claim it never arrived. Bounded by [`MAX_KEPT`], the
+/// kept-post cap it shadows; past the bound the proof is disabled for the process's
+/// life rather than let a dropped tombstone prove a post that may have landed.
+#[derive(Default)]
+struct Forgotten {
+    keys: std::collections::HashSet<String>,
+    overflowed: bool,
+}
+
+impl Forgotten {
+    fn tombstone(&mut self, key: &str) {
+        if self.overflowed {
+            return;
+        }
+        if self.keys.len() >= MAX_KEPT {
+            self.overflowed = true;
+            self.keys.clear();
+            return;
+        }
+        self.keys.insert(key.to_owned());
+    }
+
+    /// Whether `key`'s absence proves this process never received it.
+    fn proves_never(&self, key: &str) -> bool {
+        !self.overflowed && !self.keys.contains(key)
+    }
 }
 
 impl std::fmt::Debug for PostKeys {
@@ -339,7 +380,14 @@ pub enum Lookup {
     InFlight(Waiting),
     /// Not remembered: never asked for, forgotten because it certainly posted nothing or may have
     /// posted only its one uncertain part, or asked for before a restart.
-    Unknown,
+    Unknown {
+        /// Whether the absence proves this process never received the post
+        /// (`#2869` leg A): the key names nothing here under any words, was
+        /// never tombstoned, and the tombstones have not overflowed. Proof
+        /// about a post still needs the boot identity beside it: this process
+        /// must be the one that was up before the attempt.
+        never_received: bool,
+    },
 }
 
 /// A post somebody else is making.
@@ -436,6 +484,14 @@ impl Pending {
             }
             None => {
                 slots.remove(&self.fingerprint.key);
+                // Posting had begun: a part may have landed with its answer
+                // lost, so the key's absence must never prove it never
+                // arrived (`#2869` leg A). Forgotten before the post was cut
+                // — refused, or the caller gone — nothing was sent, and the
+                // absence still proves it.
+                if self.progress.get().1 > 0 {
+                    self.keys.forgotten().tombstone(&self.fingerprint.key);
+                }
             }
         }
     }
@@ -459,13 +515,39 @@ impl PostKeys {
     /// Nothing remembered, each post that lands kept for `keep`.
     #[must_use]
     pub fn with_keep(keep: Duration) -> Self {
+        let mut boot = [0_u8; 16];
+        getrandom::fill(&mut boot).expect("the system CSPRNG must be available to name a boot");
         Self {
             slots: Mutex::new(HashMap::new()),
             timings: Mutex::new(HashMap::new()),
             failures: Mutex::new(HashMap::new()),
             keep,
             generation: std::sync::atomic::AtomicU64::new(0),
+            boot_id: boot.iter().map(|byte| format!("{byte:02x}")).collect(),
+            forgotten: Mutex::new(Forgotten::default()),
+            claims: watch::channel(0).0,
         }
+    }
+
+    /// This process's boot identity (`#2869` leg A): minted once, named in the
+    /// client configuration and in every no-record outcome answer.
+    #[must_use]
+    pub fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// A receiver moved by every claim taken, for an outcome ask to wait on
+    /// rather than outrun a claim still being made. Subscribe before looking
+    /// up: a claim taken after subscribing wakes the wait.
+    #[must_use]
+    pub fn claims_watch(&self) -> watch::Receiver<u64> {
+        self.claims.subscribe()
+    }
+
+    fn forgotten(&self) -> std::sync::MutexGuard<'_, Forgotten> {
+        self.forgotten
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Record the server-accept phase for `key`. `#621 send-double-check`.
@@ -500,6 +582,10 @@ impl PostKeys {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
         if failures.len() >= MAX_KEPT {
             failures.clear();
+            // The cleared records may have named posts that posted a part:
+            // with their reasons gone, no absence proves anything (`#2869`
+            // leg A).
+            self.forgotten().overflowed = true;
         }
         failures.insert(key.to_owned(), detail);
     }
@@ -557,6 +643,7 @@ impl PostKeys {
         };
         let (sender, settled) = watch::channel(None);
         let progress = Arc::new(Progress::default());
+        self.claims.send_modify(|claims| *claims += 1);
         slots.insert(
             fingerprint.key.clone(),
             Slot {
@@ -590,7 +677,12 @@ impl PostKeys {
                     progress: Arc::clone(progress),
                 }),
             },
-            _ => Lookup::Unknown,
+            // The key names another post here, or nothing: only a key that
+            // names nothing, and was never tombstoned, proves its post never
+            // arrived (`#2869` leg A).
+            other => Lookup::Unknown {
+                never_received: other.is_none() && self.forgotten().proves_never(&fingerprint.key),
+            },
         }
     }
 
@@ -635,8 +727,17 @@ impl PostKeys {
     pub fn forget_settled(&self) {
         self.generation
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.lock()
-            .retain(|_, slot| matches!(slot.state, State::InFlight { .. }));
+        let mut slots = self.lock();
+        let purged: Vec<String> = slots
+            .iter()
+            .filter(|(_, slot)| matches!(slot.state, State::Done { .. }))
+            .map(|(key, _)| key.clone())
+            .collect();
+        slots.retain(|_, slot| matches!(slot.state, State::InFlight { .. }));
+        let mut forgotten = self.forgotten();
+        for key in &purged {
+            forgotten.tombstone(key);
+        }
     }
 
     /// The generation [`PostKeys::forget_settled`] moves.
@@ -661,10 +762,19 @@ impl PostKeys {
     /// flight is never forgotten here: its claim settles it.
     fn prune(&self, slots: &mut HashMap<String, Slot>) {
         let now = Instant::now();
-        slots.retain(|_, slot| match slot.state {
-            State::Done { at, .. } => now.duration_since(at) < self.keep,
-            State::InFlight { .. } => true,
-        });
+        let aged: Vec<String> = slots
+            .iter()
+            .filter(|(_, slot)| match slot.state {
+                State::Done { at, .. } => now.duration_since(at) >= self.keep,
+                State::InFlight { .. } => false,
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut forgotten = self.forgotten();
+        for key in &aged {
+            slots.remove(key);
+            forgotten.tombstone(key);
+        }
         if slots.len() <= MAX_KEPT {
             return;
         }
@@ -679,6 +789,7 @@ impl PostKeys {
         let excess = slots.len() - MAX_KEPT;
         for (_, key) in landed.into_iter().take(excess) {
             slots.remove(&key);
+            forgotten.tombstone(&key);
         }
     }
 
@@ -889,7 +1000,12 @@ mod tests {
         assert!(matches!(keys.claim(fingerprint("k", "bye")), Claim::Reused));
         let elsewhere = Fingerprint::new("k", "C2", None, None, "hello");
         assert!(matches!(keys.claim(elsewhere.clone()), Claim::Reused));
-        assert!(matches!(keys.lookup(&elsewhere), Lookup::Unknown));
+        assert!(matches!(
+            keys.lookup(&elsewhere),
+            Lookup::Unknown {
+                never_received: false
+            }
+        ));
         // The rest the 207 handed back is the one other post the key may name; forgotten, the key
         // still answers for the part that landed.
         let Claim::Mine(rest) = keys.claim(fingerprint("k", "rest")) else {
@@ -916,7 +1032,9 @@ mod tests {
         assert!(waiter.await.unwrap().is_none());
         assert!(matches!(
             keys.lookup(&fingerprint("k", "a")),
-            Lookup::Unknown
+            Lookup::Unknown {
+                never_received: true
+            }
         ));
         let Claim::Mine(pending) = keys.claim(fingerprint("k", "a")) else {
             panic!("a dropped claim still held the post");
@@ -934,7 +1052,9 @@ mod tests {
         pending.settle(Some(partial(1)));
         assert!(matches!(
             keys.lookup(&fingerprint("k", "a")),
-            Lookup::Unknown
+            Lookup::Unknown {
+                never_received: false
+            }
         ));
     }
 
@@ -951,5 +1071,101 @@ mod tests {
             panic!();
         };
         assert_eq!(waiting.progress(), (1, 3));
+    }
+
+    fn never_received(keys: &PostKeys, key: &str) -> bool {
+        match keys.lookup(&fingerprint(key, "a")) {
+            Lookup::Unknown { never_received } => never_received,
+            _ => panic!("{key} was remembered"),
+        }
+    }
+
+    fn settle(keys: &Arc<PostKeys>, key: &str) {
+        let Claim::Mine(pending) = keys.claim(fingerprint(key, "a")) else {
+            panic!("{key} was not the caller's");
+        };
+        pending.settle(Some(partial(1)));
+    }
+
+    #[test]
+    fn a_never_claimed_key_proves_it_never_arrived_and_boots_differ() {
+        // `#2869` leg A.
+        let keys = Arc::new(PostKeys::new());
+        assert!(never_received(&keys, "fresh"));
+        assert_ne!(keys.boot_id(), PostKeys::new().boot_id());
+        assert_eq!(keys.boot_id(), keys.boot_id());
+        assert_eq!(keys.boot_id().len(), 32);
+    }
+
+    #[test]
+    fn a_purged_or_count_evicted_key_proves_nothing() {
+        // `#2869` leg A.
+        let keys = Arc::new(PostKeys::new());
+        settle(&keys, "purged");
+        keys.forget_settled();
+        assert!(!never_received(&keys, "purged"));
+
+        let keys = Arc::new(PostKeys::new());
+        for n in 0..=MAX_KEPT {
+            settle(&keys, &format!("k{n}"));
+        }
+        assert!(!never_received(&keys, "k0"), "the oldest was evicted");
+        assert!(never_received(&keys, "fresh"));
+    }
+
+    #[test]
+    fn a_claim_forgotten_after_posting_began_proves_nothing() {
+        // `#2869` leg A.
+        let keys = Arc::new(PostKeys::new());
+        let Claim::Mine(pending) = keys.claim(fingerprint("begun", "a")) else {
+            panic!();
+        };
+        pending.progress().begin(2);
+        drop(pending);
+        assert!(!never_received(&keys, "begun"));
+        let Claim::Mine(pending) = keys.claim(fingerprint("unbegun", "a")) else {
+            panic!();
+        };
+        drop(pending);
+        assert!(never_received(&keys, "unbegun"));
+        // Forgotten by settling nothing, after the post was cut: the same.
+        let Claim::Mine(pending) = keys.claim(fingerprint("settled-none", "a")) else {
+            panic!();
+        };
+        pending.progress().begin(1);
+        pending.settle(None);
+        assert!(!never_received(&keys, "settled-none"));
+    }
+
+    #[test]
+    fn tombstone_overflow_and_cleared_failures_disable_the_proof() {
+        // `#2869` leg A.
+        let keys = Arc::new(PostKeys::new());
+        for n in 0..(MAX_KEPT + 2) {
+            settle(&keys, &format!("k{n}"));
+        }
+        keys.forget_settled();
+        assert!(
+            !never_received(&keys, "fresh"),
+            "past the tombstone bound nothing proves"
+        );
+
+        let keys = Arc::new(PostKeys::new());
+        for n in 0..=MAX_KEPT {
+            keys.note_failure(&format!("k{n}"), "boom".to_owned());
+        }
+        assert!(!never_received(&keys, "fresh"));
+    }
+
+    #[tokio::test]
+    async fn a_claim_taken_wakes_the_claims_watch() {
+        // `#2869` leg A: the outcome ask's wait.
+        let keys = Arc::new(PostKeys::new());
+        let mut watch = keys.claims_watch();
+        let Claim::Mine(pending) = keys.claim(fingerprint("k", "a")) else {
+            panic!("a fresh post was not the caller's");
+        };
+        watch.changed().await.expect("the claim woke the watch");
+        drop(pending);
     }
 }

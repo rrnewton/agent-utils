@@ -217,6 +217,9 @@ fn client_config(
         // `#343 pwa-app-name`. Present in the full sample, absent in the other, as from an older
         // server.
         app_name: full.then(|| "vibe-talk at work".into()),
+        // `#2869` leg A. Present in the full sample, absent in the other, as from an older
+        // server.
+        boot_id: full.then(|| "0123456789abcdef0123456789abcdef".into()),
         chat_provider_name: "Chat".into(),
         channels: vec![
             channel(),
@@ -551,7 +554,11 @@ fn samples() -> Value {
     let plain = message("300");
     let threaded = threaded_message("301");
     json!({
-        "ApiErrorBody": [to(&ApiErrorBody { error: "bad_request", detail: "why".into() })],
+        "ApiErrorBody": [
+            to(&ApiErrorBody { error: "bad_request", detail: "why".into(), boot_id: None, never_received: false }),
+            // `#2869` leg A: the no-record answer's proof fields, present together.
+            to(&ApiErrorBody { error: "post_unknown", detail: "no record".into(), boot_id: Some("0123456789abcdef0123456789abcdef".into()), never_received: true }),
+        ],
         "ClientConfigResponse": [
             to(&client_config(TokenScope::Write, LiveDelivery::Push, true)),
             to(&client_config(TokenScope::Read, LiveDelivery::Poll, false)),

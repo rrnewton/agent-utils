@@ -254,9 +254,53 @@ async fn a_post_this_server_never_saw_is_unknown_and_the_outcome_posts_nothing()
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{answer}");
     assert_eq!(answer["error"], "post_unknown");
+    // `#2869` leg A: the no-record answer names this boot and proves the post
+    // never arrived here — the boot the client configuration names.
+    assert_eq!(answer["never_received"], true, "{answer}");
+    let config = vibe_talk::http::router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/client-config")
+                .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router responds");
+    assert_eq!(config.status(), StatusCode::OK);
+    let config: Value =
+        serde_json::from_slice(&config.into_body().collect().await.expect("body").to_bytes())
+            .expect("config json");
+    assert_eq!(answer["boot_id"], config["boot_id"], "{config}");
+    assert!(config["boot_id"].is_string(), "{config}");
     let (status, answer) = call(&state, &outcome(0), json!({ "text": "no key" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
     assert_eq!(fake.requests("chat.postMessage").len(), 0);
+}
+
+#[tokio::test]
+async fn an_outcome_ask_never_outruns_a_claim_still_being_made() {
+    // `#2869` leg A: the ask starts before the post is claimed; wherever the
+    // claim lands inside its wait, the answer is the post's, never a
+    // no-record proof against a post that did arrive.
+    let fake = Fake::start(fixture(), 20).await;
+    let state = slack(&fake, 600).await;
+    let body = json!({ "text": "claimed while asked", "idempotency_key": KEY });
+    let asked = tokio::spawn({
+        let state = state.clone();
+        let body = body.clone();
+        async move { call(&state, &outcome(20), body).await }
+    });
+    let (status, posted) = call(&state, &reply(), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{posted}");
+    let (status, answer) = asked.await.expect("the ask finished");
+    assert!(
+        status == StatusCode::OK || status == StatusCode::ACCEPTED,
+        "the ask outran the claim: {status} {answer}"
+    );
+    let (status, settled) = call(&state, &outcome(5), body).await;
+    assert_eq!(status, StatusCode::OK, "{settled}");
+    assert_eq!(ids(&settled), ids(&posted));
 }
 
 #[tokio::test]

@@ -36,6 +36,10 @@ pub struct ApiError {
     detail: String,
     /// How long the caller is asked to wait before trying again, sent as `Retry-After`.
     retry_after: Option<std::time::Duration>,
+    /// The answering process's boot identity, on a `post_unknown` answer (`#2869` leg A).
+    boot_id: Option<String>,
+    /// On a `post_unknown` answer: this process never received the post.
+    never_received: bool,
 }
 
 impl ApiError {
@@ -45,7 +49,18 @@ impl ApiError {
             code,
             detail: detail.into(),
             retry_after: None,
+            boot_id: None,
+            never_received: false,
         }
+    }
+
+    /// The same error, naming the answering boot and whether it never
+    /// received the post: the `post_unknown` answer's proof fields
+    /// (`#2869` leg A).
+    pub(crate) fn with_boot_proof(mut self, boot_id: String, never_received: bool) -> Self {
+        self.boot_id = Some(boot_id);
+        self.never_received = never_received;
+        self
     }
 
     /// The same error, asking the caller to wait `wait` before trying again: a `Retry-After`
@@ -87,6 +102,8 @@ impl IntoResponse for ApiError {
             Json(ApiErrorBody {
                 error: self.code,
                 detail: self.detail,
+                boot_id: self.boot_id,
+                never_received: self.never_received,
             }),
         )
             .into_response();
@@ -1240,6 +1257,7 @@ pub async fn client_config(
     };
     Ok(Json(ClientConfigResponse {
         app_name: Some(state.config.app_name.clone()),
+        boot_id: Some(state.post_keys.boot_id().to_owned()),
         chat_provider_name: state.chat.provider_name().to_owned(),
         channels: ops::channels(&state).await,
         hidden_channels: if scope >= Scope::Write {
@@ -6735,12 +6753,16 @@ pub async fn reply_outcome(
             }),
         )
             .into_response()),
-        ops::PostOutcome::Unknown => Err(ApiError::new(
+        ops::PostOutcome::Unknown {
+            boot_id,
+            never_received,
+        } => Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "post_unknown",
             "this server has no record of that post: it was never received, it certainly posted \
              nothing, or it was sent before a restart",
-        )),
+        )
+        .with_boot_proof(boot_id, never_received)),
     }
 }
 

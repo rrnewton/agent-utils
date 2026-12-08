@@ -73,6 +73,8 @@ pub async fn json_errors(request: Request, next: Next) -> Response {
         Json(ApiErrorBody {
             error: code_for(parts.status),
             detail,
+            boot_id: None,
+            never_received: false,
         }),
     )
         .into_response();

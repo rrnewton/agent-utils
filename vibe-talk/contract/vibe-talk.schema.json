@@ -3,6 +3,13 @@
     "ApiErrorBody": {
       "description": "A JSON error body.",
       "properties": {
+        "boot_id": {
+          "description": "The answering process's boot identity, on a `post_unknown` answer\n(`#2869` leg A): always named there, absent from every other error.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "detail": {
           "description": "Human-readable detail. Never contains a secret.",
           "type": "string"
@@ -10,6 +17,10 @@
         "error": {
           "description": "Stable machine-readable code.",
           "type": "string"
+        },
+        "never_received": {
+          "description": "On a `post_unknown` answer: this process never received the post\n(`#2869` leg A). Present only when true; absent proves nothing.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -1147,6 +1158,13 @@
       "properties": {
         "app_name": {
           "description": "What this deployment calls its installed app, `[server] app_name`. `#343 pwa-app-name`.\n\nThe page's title, its sign-in heading and its install manifest carry it already, written by\nthe server; it is here so the page can use it once signed in. Always sent by this server;\nabsent from an older one, whose app was always `vibe-talk`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "boot_id": {
+          "description": "The answering process's boot identity (`#2869` leg A): the page records\nit at a send attempt's start, so a later no-record outcome answer can\nprove the post never reached this process. Always sent by this\nserver; absent from an older one, whose no-record answers prove\nnothing.",
           "type": [
             "string",
             "null"

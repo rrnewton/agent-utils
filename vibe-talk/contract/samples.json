@@ -3,6 +3,12 @@
     {
       "detail": "why",
       "error": "bad_request"
+    },
+    {
+      "boot_id": "0123456789abcdef0123456789abcdef",
+      "detail": "no record",
+      "error": "post_unknown",
+      "never_received": true
     }
   ],
   "BookmarkResponse": [
@@ -488,6 +494,7 @@
   "ClientConfigResponse": [
     {
       "app_name": "vibe-talk at work",
+      "boot_id": "0123456789abcdef0123456789abcdef",
       "broadcast_supported": true,
       "channel_discovery_supported": true,
       "channel_registration_supported": true,

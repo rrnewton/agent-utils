@@ -43,6 +43,14 @@ pub struct ApiErrorBody {
     pub error: &'static str,
     /// Human-readable detail. Never contains a secret.
     pub detail: String,
+    /// The answering process's boot identity, on a `post_unknown` answer
+    /// (`#2869` leg A): always named there, absent from every other error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
+    /// On a `post_unknown` answer: this process never received the post
+    /// (`#2869` leg A). Present only when true; absent proves nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub never_received: bool,
 }
 
 /// The account this server posts as, as the provider reported it (`#2723`).
@@ -68,6 +76,13 @@ pub struct ClientConfigResponse {
     /// absent from an older one, whose app was always `vibe-talk`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_name: Option<String>,
+    /// The answering process's boot identity (`#2869` leg A): the page records
+    /// it at a send attempt's start, so a later no-record outcome answer can
+    /// prove the post never reached this process. Always sent by this
+    /// server; absent from an older one, whose no-record answers prove
+    /// nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     /// Source chat service's human-readable name, supplied by the selected backend.
     pub chat_provider_name: String,
     /// Configured channels.

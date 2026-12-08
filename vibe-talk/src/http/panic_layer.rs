@@ -62,6 +62,8 @@ pub async fn catch_panics(request: Request, next: Next) -> Response {
                 Json(ApiErrorBody {
                     error: PANIC_CODE,
                     detail: PANIC_DETAIL.to_owned(),
+                    boot_id: None,
+                    never_received: false,
                 }),
             )
                 .into_response()

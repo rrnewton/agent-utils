@@ -10,6 +10,11 @@ declare namespace VibeTalk {
    */
   interface ApiErrorBody {
     /**
+     * The answering process's boot identity, on a `post_unknown` answer
+     * (`#2869` leg A): always named there, absent from every other error.
+     */
+    boot_id?: string | null;
+    /**
      * Human-readable detail. Never contains a secret.
      */
     detail: string;
@@ -17,6 +22,11 @@ declare namespace VibeTalk {
      * Stable machine-readable code.
      */
     error: string;
+    /**
+     * On a `post_unknown` answer: this process never received the post
+     * (`#2869` leg A). Present only when true; absent proves nothing.
+     */
+    never_received?: boolean;
   }
 
   /**
@@ -780,6 +790,14 @@ declare namespace VibeTalk {
      * absent from an older one, whose app was always `vibe-talk`.
      */
     app_name?: string | null;
+    /**
+     * The answering process's boot identity (`#2869` leg A): the page records
+     * it at a send attempt's start, so a later no-record outcome answer can
+     * prove the post never reached this process. Always sent by this
+     * server; absent from an older one, whose no-record answers prove
+     * nothing.
+     */
+    boot_id?: string | null;
     /**
      * Whether the selected provider has the thread-plus-broadcast concept: a thread reply can
      * also be sent to the channel, marked as such by the provider (`#1165

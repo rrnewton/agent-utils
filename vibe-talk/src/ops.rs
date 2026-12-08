@@ -7121,35 +7121,60 @@ pub async fn post_outcome(
         fingerprint
     };
     let fingerprint = if raw { fingerprint.raw() } else { fingerprint };
-    let waiting = match state.post_keys.lookup(&fingerprint) {
-        crate::post_keys::Lookup::Known(outcome) => {
-            return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
-        }
-        crate::post_keys::Lookup::Unknown => {
-            return Ok(match state.post_keys.failure(idempotency_key) {
-                Some(detail) => PostOutcome::Failed(detail),
-                None => PostOutcome::Unknown,
-            })
-        }
-        crate::post_keys::Lookup::InFlight(waiting) => waiting,
+    // `#2869` leg A: an ask must not outrun a claim still being made. The
+    // claims watch is subscribed before the first look, so a claim taken at
+    // any point inside the wait wakes this ask to look again; only when the
+    // whole budget passes with no claim appearing does the no-record answer
+    // stand.
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut claims = state.post_keys.claims_watch();
+    let unknown = |never_received: bool| match state.post_keys.failure(idempotency_key) {
+        Some(detail) => PostOutcome::Failed(detail),
+        None => PostOutcome::Unknown {
+            boot_id: state.post_keys.boot_id().to_owned(),
+            never_received,
+        },
     };
-    match tokio::time::timeout(wait, waiting.settled()).await {
-        Ok(Some(outcome)) => Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome)))),
-        // Forgotten as it settled: it posted nothing anyone can confirm.
-        Ok(None) => Ok(match state.post_keys.failure(idempotency_key) {
-            Some(detail) => PostOutcome::Failed(detail),
-            None => PostOutcome::Unknown,
-        }),
-        Err(_) => {
-            // Read again: it may have moved on while this waited.
-            let (posted, parts) = match state.post_keys.lookup(&fingerprint) {
-                crate::post_keys::Lookup::InFlight(waiting) => waiting.progress(),
-                crate::post_keys::Lookup::Known(outcome) => {
-                    return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+    loop {
+        let waiting = match state.post_keys.lookup(&fingerprint) {
+            crate::post_keys::Lookup::Known(outcome) => {
+                return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+            }
+            crate::post_keys::Lookup::Unknown { never_received } => {
+                if tokio::time::Instant::now() >= deadline {
+                    return Ok(unknown(never_received));
                 }
-                crate::post_keys::Lookup::Unknown => return Ok(PostOutcome::Unknown),
-            };
-            Ok(PostOutcome::Posting { posted, parts })
+                // Wait for a claim to appear, then look again. A watch that
+                // closed cannot happen while the state lives; if it did, the
+                // last look's answer stands.
+                match tokio::time::timeout_at(deadline, claims.changed()).await {
+                    Ok(Ok(())) => continue,
+                    _ => return Ok(unknown(never_received)),
+                }
+            }
+            crate::post_keys::Lookup::InFlight(waiting) => waiting,
+        };
+        match tokio::time::timeout_at(deadline, waiting.settled()).await {
+            Ok(Some(outcome)) => {
+                return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+            }
+            // Forgotten as it settled: it posted nothing anyone can confirm.
+            // Look again: a failure record may name it, or a successor claim
+            // may already stand under the key.
+            Ok(None) => continue,
+            Err(_) => {
+                // Read again: it may have moved on while this waited.
+                let (posted, parts) = match state.post_keys.lookup(&fingerprint) {
+                    crate::post_keys::Lookup::InFlight(waiting) => waiting.progress(),
+                    crate::post_keys::Lookup::Known(outcome) => {
+                        return Ok(PostOutcome::Settled(Box::new(remembered_answer(&outcome))))
+                    }
+                    crate::post_keys::Lookup::Unknown { never_received } => {
+                        return Ok(unknown(never_received))
+                    }
+                };
+                return Ok(PostOutcome::Posting { posted, parts });
+            }
         }
     }
 }
@@ -7172,8 +7197,15 @@ pub enum PostOutcome {
         parts: usize,
     },
     /// Not remembered: never asked for, certainly not posted, its one part's answer lost, or asked
-    /// for before this server restarted. Proves nothing either way.
-    Unknown,
+    /// for before this server restarted. With `never_received` and a `boot_id` matching the
+    /// boot the attempt started under, it proves the post never reached this server
+    /// (`#2869` leg A); without the marker it proves nothing either way.
+    Unknown {
+        /// The boot answering: the answering process's identity, always named.
+        boot_id: String,
+        /// Whether this process never received the post.
+        never_received: bool,
+    },
 }
 
 /// The parts `text` is posted as through a provider whose limit is `limit`, and the text they were
