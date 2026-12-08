@@ -6494,13 +6494,6 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                         selected_backend.as_str()
                     )));
                 }
-                let brief = match value.file {
-                    Some(path) => Some(
-                        fs::read_to_string(path)
-                            .map_err(|error| Failure::Usage(error.to_string()))?,
-                    ),
-                    None => value.brief,
-                };
                 let (slot, unboxed_reason) = resolve_boxing(
                     &value,
                     profile_write_sandbox,
@@ -6508,6 +6501,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     &harness,
                     manager.registry(),
                 )?;
+                let brief = match value.file {
+                    Some(path) => Some(
+                        fs::read_to_string(path)
+                            .map_err(|error| Failure::Usage(error.to_string()))?,
+                    ),
+                    None => value.brief,
+                };
                 let options = StartOptions {
                     workspace_id: value.workspace_id,
                     reuse_pane: None,
