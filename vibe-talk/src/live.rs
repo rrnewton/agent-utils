@@ -2571,7 +2571,11 @@ fn threads_event(event: &crate::contract::LiveThreadsEvent) -> axum::response::s
         .json_data(event)
         // Summaries serialize as every timeline page's do; if it ever could fail, the
         // page's next list read answers from the copy the read filled.
-        .unwrap_or_else(|_| axum::response::sse::Event::default().event(EVENT_THREADS).data("{}"))
+        .unwrap_or_else(|_| {
+            axum::response::sse::Event::default()
+                .event(EVENT_THREADS)
+                .data("{}")
+        })
 }
 
 fn older_event(event: &crate::contract::LiveOlderEvent) -> axum::response::sse::Event {

@@ -44,6 +44,7 @@ export interface CardRunsDependencies {
   markReplyMatch(row: HTMLElement, inReplies: boolean): void;
   markSearchHits(row: HTMLElement, terms: readonly string[]): void;
   olderThreadsFailure(): string;
+  threadListNotice(): string;
   allLoaded(): boolean;
   setCardsCount(cards: number, shown: number): void;
   threadListOnScreen(): boolean;
@@ -198,7 +199,7 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       deps.markSearchHits(row, typed && hit ? marking : []);
     }
     // `#281 view-keys`. A failed read of older threads is said over the cards it left as they were.
-    const state = [deps.olderThreadsFailure(), sideListState(rows.length, unread, shown)].filter((part) => part !== "").join(" ");
+    const state = [deps.olderThreadsFailure(), deps.threadListNotice(), sideListState(rows.length, unread, shown)].filter((part) => part !== "").join(" ");
     setTextIfChanged(deps.leftById("side-list-state"), state);
     if (deps.leftById("side-list-state").hidden !== (state === "")) deps.leftById("side-list-state").hidden = state === "";
     deps.setCardsCount(rows.length, shown);

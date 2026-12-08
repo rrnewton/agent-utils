@@ -3002,37 +3002,44 @@ async fn a_catch_up_read_the_cache_holds_is_answered_at_once_and_its_cursor_land
 }
 
 #[tokio::test]
-async fn a_view_the_cache_has_never_seen_goes_to_the_provider_first() {
+async fn a_view_the_cache_has_never_seen_answers_at_once_and_the_read_lands_behind_it() {
+    // `#2848 cache-miss-at-once`: a cold newest read answers dated and empty at once
+    // instead of waiting for the provider; the one behind read lands for the next.
     let d = deployment("cache-first-miss").await;
     d.state.message_cache.set_serve(true);
     let reads = d.chat.timeline_reads();
     let held = d.chat.hold_next_timeline();
-    let capture = vibe_talk::testing::LogCapture::start();
-    let state = d.state.clone();
-    let request = tokio::spawn(async move {
+    let body = tokio::time::timeout(
+        AT_ONCE,
         ok(
-            &state,
+            &d.state,
             &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
             WRITE_TOKEN,
-        )
-        .await
-    });
-    held.entered.await.expect("the read went upstream");
-    tokio::time::sleep(vibe_talk::ops::FIRST_PAINT_WAIT + Duration::from_millis(500)).await;
-    assert!(
-        !request.is_finished(),
-        "nothing to answer with: the read waits for the provider"
+        ),
+    )
+    .await
+    .expect("the miss answered while upstream was held");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(
+        body["refresh_failed"].as_str(),
+        Some("This server holds nothing of this view yet; it is being read."),
+        "{body}"
     );
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    held.entered
+        .await
+        .expect("the read behind it reached the provider");
     held.release.send(()).expect("the read is still out");
-    let body = request.await.expect("the request ran");
+    landed(&d.state, &newest_key(READ_CHANNEL, TimelineView::Main, 50), None).await;
+    let body = ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
     assert_eq!(texts(&body).len(), 12, "{body}");
     assert!(body.get("refresh_failed").is_none(), "{body}");
     assert_eq!(d.chat.timeline_reads(), reads + 1);
-    assert!(
-        capture.text().contains(" served_from=\"upstream\""),
-        "{}",
-        capture.text()
-    );
 }
 
 // --- `#688 vt-timeline-latency`: no page read the cache can answer waits on Slack ---------------

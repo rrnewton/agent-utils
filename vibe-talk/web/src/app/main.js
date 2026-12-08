@@ -5371,7 +5371,7 @@ const {
   noteThreadListLanded, threadWords, threadName, threadChoices, openThreadChoice,
   knownThreadChoice, openThreadName, olderThreadsOnServer, renderThreadSelect, refreshOpenPicker,
   renderThreadHeading, onThreadSelect, refreshThreadDirectory, openThread, closeThread,
-  olderThreadsToRead, loadOlderThreads, olderThreadsFailure, threadCards, addThreadDecoration, gatherCount,
+  olderThreadsToRead, loadOlderThreads, olderThreadsFailure, threadListNotice, threadCards, addThreadDecoration, gatherCount,
   noteNewestThreadPage,
 } = threadList;
 
@@ -7480,6 +7480,7 @@ const cardRuns = createCardRuns({
   markReplyMatch: (row, inReplies) => markReplyMatch(row, inReplies),
   markSearchHits: (row, terms) => markSearchHits(row, /** @type {any} */ (terms)),
   olderThreadsFailure: () => olderThreadsFailure(),
+  threadListNotice: () => threadListNotice(),
   allLoaded: () => allLoaded(),
   setCardsCount: (cards, shown) => cardsDrawn.setCount(cards, shown),
   threadListOnScreen: () => threadListOnScreen(),

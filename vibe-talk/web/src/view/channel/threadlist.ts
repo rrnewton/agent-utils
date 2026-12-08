@@ -145,6 +145,8 @@ export interface ThreadList {
   /** `#2848`: fold a landed thread list from its live event, with no further request. */
   takeThreadsEvent(event: unknown): void;
   olderThreadsFailure(): string;
+  /** `#2848`: the being-read notice the last list answer carried, or "". */
+  threadListNotice(): string;
   threadCards(summaries: readonly unknown[]): HTMLElement[];
   addThreadDecoration(meta: HTMLElement, message: Message, row: HTMLElement, everyThread?: boolean): void;
   gatherCount(id: string, message: Message, held?: number): { count: number | null; exact: boolean };
@@ -171,6 +173,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     };
   })();
   const threadListFailures = new Map<string, string>();
+  // `#2848`: the notice a being-read list answer carried, per channel, until a landed
+  // answer or its event clears it. Rendered from here, not only by the fold that
+  // brought it, so a redraw from held rows cannot clear it.
+  const listNotices = new Map<string, string>();
   const threadListLandedAt = new Map<string, number>();
   /**
    * The thread index built this turn, and the canon it was built from (`#2066
@@ -669,6 +675,14 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
   }
 
   function renderThreadSelect(): void {
+    // `#2848`: in the one-column list the being-read notice stands over the cards,
+    // written from list state so a redraw from held rows cannot clear it.
+    if (deps.layoutThreadList()) {
+      const notice = listNotices.get(String(deps.selectedChannelId())) || "";
+      const noticeEl = el("timeline-notice");
+      noticeEl.textContent = notice;
+      noticeEl.hidden = !notice;
+    }
     const select = el("thread-select") as HTMLSelectElement;
     const options: Array<[string, string]> = [["main", "Main"]];
     if (deps.threading()) {
@@ -1195,6 +1209,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       if (sent && (payload as { delta?: boolean }).delta) {
         if (!deps.foldTimelineDelta(payload, sent as string, "threads", null)) return;
       } else {
+        const notice = (payload as { notice?: unknown }).notice;
+        if (typeof notice === "string" && notice) listNotices.set(channel, notice);
+        else listNotices.delete(channel);
         deps.foldTimelinePage(payload, false, "threads", null);
         if (!deps.refreshFailed(payload) || (payload as { next_before?: string }).next_before) noteNewestThreadPage(channel, payload as { has_more?: boolean; next_before?: string });
       }
@@ -1337,6 +1354,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       next_before: typeof landed.next_before === "string" ? landed.next_before : undefined,
     });
     noteThreadListLanded(String(landed.channel_id));
+    listNotices.delete(String(landed.channel_id));
     // `#2919`: the copy now holds this list, so fetched pinned pages may miss a
     // pinned thread it brought; refetch them while the filter stands open.
     invalidatePinnedPages();
@@ -1522,6 +1540,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     forgetDirectoryRead: (channel: string) => { threadDirectoryReadAt.delete(channel); },
     directoryReadAt: threadDirectoryReadAt,
     threadListFailure: (channel: string) => threadListFailures.get(channel) || "",
+    threadListNotice: () => listNotices.get(String(deps.selectedChannelId())) || "",
     threadListLandedAt: (channel: string) => threadListLandedAt.get(channel),
   };
 }

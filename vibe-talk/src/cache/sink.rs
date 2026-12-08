@@ -3109,9 +3109,7 @@ impl Sink {
             return None;
         }
         let Ask::Timeline {
-            view,
-            limit: asked,
-            ..
+            view, limit: asked, ..
         } = ask
         else {
             return None;

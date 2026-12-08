@@ -3010,8 +3010,7 @@ async fn read_or_stand_in(
         // cursorless being-read answer (`#2848 cache-miss-at-once`), whose one behind
         // read publishes the older threads and their way back by live event.
         let being_read = request.view == crate::threads::TimelineView::Threads
-            && crate::read_reason::ReadReason::current()
-                == crate::read_reason::ReadReason::Threads;
+            && crate::read_reason::ReadReason::current() == crate::read_reason::ReadReason::Threads;
         if let Some(mut held) = held_for(state, channel, request).await.filter(|held| {
             crate::cache_first::answers(request, held.next_before.as_deref(), being_read)
         }) {
@@ -3083,8 +3082,7 @@ async fn read_or_stand_in(
         // starts it; what it brings is published by live event and kept for the next
         // read. Counts keeps its fail-fast error below: an empty page would lie about
         // unread counts, and nobody waits on a counts read.
-        if crate::read_reason::ReadReason::current() != crate::read_reason::ReadReason::Counts
-        {
+        if !fails_fast() {
             let ask = Ask::Timeline {
                 view: request.view,
                 thread: request.thread_id.clone(),
@@ -3100,11 +3098,8 @@ async fn read_or_stand_in(
                     }
                     None => {}
                 }
-                let view_key = RefreshKey::view(
-                    channel.clone(),
-                    request.view,
-                    request.thread_id.as_deref(),
-                );
+                let view_key =
+                    RefreshKey::view(channel.clone(), request.view, request.thread_id.as_deref());
                 match state.message_cache.claim_refresh(key.clone()) {
                     Some(claim) if state.refresh_schedule.try_schedule(&view_key) => {
                         spawn_behind_cache_first(
@@ -3343,13 +3338,15 @@ async fn publish_behind_page(
                 }
             }
         }
-        state.live.publish_threads(crate::contract::LiveThreadsEvent {
-            channel_id: channel.clone(),
-            threads: page.threads.clone(),
-            next_before: page.next_before.clone(),
-            has_more: page.has_more,
-            observed_ms,
-        });
+        state
+            .live
+            .publish_threads(crate::contract::LiveThreadsEvent {
+                channel_id: channel.clone(),
+                threads: page.threads.clone(),
+                next_before: page.next_before.clone(),
+                has_more: page.has_more,
+                observed_ms,
+            });
     }
 }
 
@@ -3407,11 +3404,12 @@ fn spawn_behind_cache_first(
                 Ok((page, position)) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
                     note_upstream_read(&state.message_cache, &channel, &request, &page, noted_ms);
-                    publish_behind_page(&state, &channel, &request, &page, &served, noted_ms)
-                        .await;
                     let owed = page.owed_threads.clone();
                     let retry_served = page.messages.clone();
                     let retry_key = key.clone();
+                    // Kept before publishing: a page that folds the event and reads
+                    // again at once must find the landed answer already kept.
+                    let publish_page = page.clone();
                     state.landed.keep(
                         key,
                         request.after.clone(),
@@ -3425,6 +3423,15 @@ fn spawn_behind_cache_first(
                             },
                         )),
                     );
+                    publish_behind_page(
+                        &state,
+                        &channel,
+                        &request,
+                        &publish_page,
+                        &served,
+                        noted_ms,
+                    )
+                    .await;
                     publish_serve_corrections(&state, &channel, served).await;
                     // `#2278`: threads this read left out are re-read on the schedule,
                     // not by the next poll happening to reach them.
@@ -3605,11 +3612,11 @@ fn spawn_behind_refresh_retry(
                 Ok(page) => {
                     state.refresh_schedule.note_outcome(&view_key, true);
                     note_upstream_read(&state.message_cache, &channel, &request, &page, began_ms);
-                    publish_behind_page(&state, &channel, &request, &page, &served, began_ms)
-                        .await;
                     let owed = page.owed_threads.clone();
                     let retry_served = page.messages.clone();
                     let retry_key = key.clone();
+                    // Kept before publishing, as in the refresh this retries.
+                    let publish_page = page.clone();
                     state.landed.keep(
                         key,
                         request.after.clone(),
@@ -3623,6 +3630,15 @@ fn spawn_behind_refresh_retry(
                             },
                         )),
                     );
+                    publish_behind_page(
+                        &state,
+                        &channel,
+                        &request,
+                        &publish_page,
+                        &served,
+                        began_ms,
+                    )
+                    .await;
                     publish_serve_corrections(&state, &channel, served).await;
                     if !owed.is_empty() {
                         state.refresh_schedule.note_refusal(&view_key);

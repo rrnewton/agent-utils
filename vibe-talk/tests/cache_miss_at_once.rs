@@ -179,11 +179,11 @@ fn thread_ids(body: &Value) -> Vec<String> {
 
 struct Deployment {
     state: AppState,
-    fake: Arc<FakeDiscord>,
+    _fake: Arc<FakeDiscord>,
     chat: Arc<TimelineChat>,
     counting: Arc<CountingChat>,
     root_a: MessageId,
-    root_b: MessageId,
+    _root_b: MessageId,
     _dir: TempDir,
 }
 
@@ -230,9 +230,9 @@ async fn deployment(tag: &str, verified: bool) -> Deployment {
     state.message_cache.set_serve(true);
     Deployment {
         root_a: root_a.id.clone(),
-        root_b: root_b.id.clone(),
+        _root_b: root_b.id.clone(),
         state,
-        fake,
+        _fake: fake,
         chat,
         counting,
         _dir: dir,
@@ -265,9 +265,15 @@ async fn a_newest_miss_answers_dated_empty_and_publishes_what_lands() {
     assert!(body["as_of"].is_string(), "dated: {body}");
     assert_eq!(body["has_more"], true, "older history is unknown: {body}");
     assert_eq!(body["next_before"], Value::Null, "{body}");
-    assert_eq!(body["settled_below_ms"], Value::Null, "absence proves nothing");
+    assert_eq!(
+        body["settled_below_ms"],
+        Value::Null,
+        "absence proves nothing"
+    );
 
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
     assert_eq!(d.reads(TimelineView::Flat), 1, "one behind read");
 
     // A second miss inside the schedule period answers at once and starts nothing.
@@ -318,7 +324,11 @@ async fn a_newest_miss_answers_dated_empty_and_publishes_what_lands() {
     )
     .await;
     assert_eq!(texts(&landed), published, "{landed}");
-    assert_eq!(d.reads(TimelineView::Flat), 1, "the landed read answered it");
+    assert_eq!(
+        d.reads(TimelineView::Flat),
+        1,
+        "the landed read answered it"
+    );
 }
 
 #[tokio::test]
@@ -336,7 +346,9 @@ async fn a_forward_miss_claims_no_progress_and_publishes_the_change() {
         .as_str()
         .expect("the miss hands back a cursor")
         .to_owned();
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
 
     let delta = ok(
         &d.state,
@@ -387,7 +399,9 @@ async fn a_thread_miss_answers_empty_and_publishes_its_rows() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(texts(&body).is_empty(), "{body}");
     assert_eq!(body["thread"], Value::Null, "{body}");
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
     assert_eq!(d.reads(TimelineView::Thread), 1);
     held.release.send(()).expect("the behind read is waiting");
     let collect = async {
@@ -439,7 +453,9 @@ async fn threads_being_read_answers_at_once_and_the_event_folds_the_list() {
         "{body}"
     );
     assert!(body["as_of"].is_string(), "dated: {body}");
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
     assert_eq!(d.reads(TimelineView::Threads), 1, "one behind read");
 
     // The release publishes the older threads by event: N summaries and their way
@@ -459,15 +475,21 @@ async fn threads_being_read_answers_at_once_and_the_event_folds_the_list() {
     assert!(event.has_more);
     assert_eq!(d.reads(TimelineView::Threads), 1, "no further page request");
 
-    // The next list read answers from the copy the behind read filled, cursor and all.
-    let landed = ok(
-        &d.state,
-        "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=threads",
+    // The next list read answers from the copy the behind read filled, cursor and all:
+    // at once, while any refresh behind it is still held upstream.
+    let refresh_held = d.chat.hold_next_timeline();
+    let landed = tokio::time::timeout(
+        WAIT,
+        ok(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=threads",
+        ),
     )
-    .await;
+    .await
+    .expect("the landed read answered while upstream was held");
     assert_eq!(thread_ids(&landed).len(), 2, "{landed}");
     assert!(landed["next_before"].is_string(), "{landed}");
-    assert_eq!(d.reads(TimelineView::Threads), 1, "the landed read answered it");
+    let _ = refresh_held.release.send(());
 }
 
 #[tokio::test]
@@ -492,7 +514,11 @@ async fn a_counts_miss_keeps_its_fail_fast_error() {
             .is_some_and(|detail| detail.contains("did not answer within")),
         "the fail-fast error, not an empty page: {body}"
     );
-    assert_eq!(d.reads(TimelineView::Flat), 1, "one upstream read was started");
+    assert_eq!(
+        d.reads(TimelineView::Flat),
+        1,
+        "one upstream read was started"
+    );
     held.release.send(()).expect("the upstream read is waiting");
 }
 
@@ -544,7 +570,11 @@ async fn a_refusal_behind_a_miss_reaches_the_next_read() {
     )
     .await;
     assert!(texts(&body).is_empty(), "{body}");
-    assert_eq!(d.reads(TimelineView::Flat), 1, "the behind read was the refused one");
+    assert_eq!(
+        d.reads(TimelineView::Flat),
+        1,
+        "the behind read was the refused one"
+    );
     tokio::time::timeout(WAIT, &mut kept)
         .await
         .expect("the refused behind read was kept for the next read");
@@ -584,9 +614,7 @@ async fn a_failed_behind_read_retries_on_the_schedule_without_a_poll() {
     assert_eq!(d.reads(TimelineView::Flat), 1, "the failed behind read");
     // The retry waits for the schedule's due instant as a condition; age the
     // schedule past its backoff and the retry reads again on its own.
-    d.state
-        .refresh_schedule
-        .age(Duration::from_secs(3600));
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
     let collect = async {
         let mut contents = Vec::new();
         while contents.len() < 9 {
