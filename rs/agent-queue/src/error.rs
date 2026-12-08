@@ -96,35 +96,85 @@ fn marker_of(token: &str) -> String {
     )
 }
 
-/// An archive directory segment (`NAME-<token>`) as it may be shown: the
-/// segment after the first `-` is a token by construction, so it masks
-/// regardless of shape — except a `stale-<record sha256>` segment, which
-/// holds a digest, not a token, and stays readable.
+/// An archive directory segment (`NAME-<token>`) as it may be shown.
+/// The token part masks fail-closed, and the mask is idempotent: an
+/// already-masked segment (`NAME-sha256:<12 hex>`) is left alone, so
+/// a name-aware pass and this scan produce the token's one marker
+/// (#2743 r7). The token part is located from the right when it has a
+/// recognisable shape (32 hex, a `<digits>-<digits>` generation, or a
+/// digit-bearing tail), so dashed agent names keep their marker;
+/// otherwise it falls back to masking after the first `-` (no leak,
+/// marker informational). A `-stale-<record sha256>` segment holds a
+/// digest, not a token, and stays readable.
 fn mask_archive_segment(segment: &str) -> String {
-    let Some(dash) = segment.find('-') else {
-        return segment.to_owned();
-    };
-    let (head, rest) = (&segment[..dash], &segment[dash + 1..]);
-    if rest.is_empty() || rest.starts_with("sha256:") {
-        return segment.to_owned();
-    }
-    if let Some(digest) = rest.strip_prefix("stale-") {
-        if digest.len() == 64
-            && digest
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
+    let is_hex = |b: u8| b.is_ascii_digit() || (b'a'..=b'f').contains(&b);
+    // Already masked: NAME-sha256:<12 hex>[-adopt-failed].
+    if let Some(at) = segment.rfind("-sha256:") {
+        let tail = &segment[at + "-sha256:".len()..];
+        let digits = tail.strip_suffix("-adopt-failed").unwrap_or(tail);
+        if digits.len() == 12 && digits.bytes().all(is_hex) {
             return segment.to_owned();
         }
     }
-    let (token, suffix) = match rest.strip_suffix("-adopt-failed") {
-        Some(token) => (token, "-adopt-failed"),
-        None => (rest, ""),
+    let Some(first_dash) = segment.find('-') else {
+        return segment.to_owned();
     };
-    if token.is_empty() {
+    let (body, suffix) = match segment.strip_suffix("-adopt-failed") {
+        Some(body) => (body, "-adopt-failed"),
+        None => (segment, ""),
+    };
+    // A stale entry: -stale-<64 hex> at the end, under any dashed name.
+    if let Some(at) = body.rfind("-stale-") {
+        let digest = &body[at + "-stale-".len()..];
+        if digest.len() == 64 && digest.bytes().all(is_hex) {
+            return segment.to_owned();
+        }
+    }
+    // Token part from the right: 32 hex tail, then a digits-digits
+    // generation at the end, then a digit-bearing tail.
+    let last_dash = body.rfind('-').unwrap_or(first_dash);
+    let tail = &body[last_dash + 1..];
+    let split = if tail.len() == 32 && tail.bytes().all(is_hex) {
+        last_dash
+    } else if let Some(generation) = digits_generation_at_end(body) {
+        generation
+    } else if !tail.is_empty()
+        && tail.bytes().any(|b| b.is_ascii_digit())
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        last_dash
+    } else {
+        first_dash
+    };
+    let (head, token) = (&body[..split], &body[split + 1..]);
+    if token.is_empty() || token.starts_with("sha256:") {
         return segment.to_owned();
     }
     format!("{head}-{}{suffix}", marker_of(token))
+}
+
+/// The byte index of the `-` before a trailing `<digits>-<digits>`
+/// generation in `body`, when the body ends with one.
+fn digits_generation_at_end(body: &str) -> Option<usize> {
+    let bytes = body.as_bytes();
+    let mut index = bytes.len();
+    while index > 0 && bytes[index - 1].is_ascii_digit() {
+        index -= 1;
+    }
+    if index == bytes.len() || index == 0 || bytes[index - 1] != b'-' {
+        return None;
+    }
+    let head_end = index - 1;
+    let mut head_start = head_end;
+    while head_start > 0 && bytes[head_start - 1].is_ascii_digit() {
+        head_start -= 1;
+    }
+    if head_start == head_end || head_start == 0 || bytes[head_start - 1] != b'-' {
+        return None;
+    }
+    Some(head_start - 1)
 }
 
 /// One token-bearing path component as it may be shown, failing closed:
@@ -199,18 +249,32 @@ pub fn display_token_shapes(text: &str) -> String {
             masked.push_str(rest);
             break;
         };
-        let segment_start = at + needle_len;
-        let segment_end = rest[segment_start..]
-            .find(|c: char| {
-                c.is_whitespace() || matches!(c, '/' | ')' | ']' | '"' | '\'' | ',' | ';')
-            })
-            .map_or(rest.len(), |end| segment_start + end);
-        masked.push_str(&rest[..segment_start]);
-        masked.push_str(&mask_bearing_component(
-            &rest[segment_start..segment_end],
-            bearing,
-        ));
-        rest = &rest[segment_end..];
+        masked.push_str(&rest[..at + needle_len]);
+        rest = &rest[at + needle_len..];
+        // A token-bearing directory nested under another
+        // (.revives/.abandoned/<token>-<secs>) re-arms the masking:
+        // the directory name itself is not the token (#2743 r7).
+        let mut bearing = bearing;
+        loop {
+            let segment_end = rest
+                .find(|c: char| {
+                    c.is_whitespace() || matches!(c, '/' | ')' | ']' | '"' | '\'' | ',' | ';')
+                })
+                .unwrap_or(rest.len());
+            let segment = &rest[..segment_end];
+            if matches!(segment, ".revives" | ".renames" | ".abandoned" | "archive")
+                && rest[segment_end..].starts_with('/')
+            {
+                masked.push_str(segment);
+                masked.push('/');
+                bearing = segment;
+                rest = &rest[segment_end + 1..];
+                continue;
+            }
+            masked.push_str(&mask_bearing_component(segment, bearing));
+            rest = &rest[segment_end..];
+            break;
+        }
     }
     let text = masked.as_str();
     let is_hex = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);

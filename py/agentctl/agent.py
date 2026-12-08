@@ -356,24 +356,65 @@ def _marker_of(token: str) -> str:
     return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
 
 
+def _digits_generation_at_end(body: str) -> int | None:
+    """Index of the ``-`` before a trailing ``<digits>-<digits>`` generation."""
+    index = len(body)
+    while index > 0 and body[index - 1].isdigit():
+        index -= 1
+    if index == len(body) or index == 0 or body[index - 1] != "-":
+        return None
+    head_end = index - 1
+    head_start = head_end
+    while head_start > 0 and body[head_start - 1].isdigit():
+        head_start -= 1
+    if head_start == head_end or head_start == 0 or body[head_start - 1] != "-":
+        return None
+    return head_start - 1
+
+
 def _mask_archive_segment(segment: str) -> str:
     """An archive directory segment (``NAME-<token>``) as it may be shown.
 
-    The segment after the first ``-`` is a token by construction and
-    masks regardless of shape, except a ``stale-<record sha256>``
-    segment, which holds a digest and stays readable.
+    The token part masks fail-closed, and the mask is idempotent: an
+    already-masked segment (``NAME-sha256:<12 hex>``) is left alone, so
+    a name-aware pass and this scan produce the token's one marker.
+    The token part is located from the right when it has a
+    recognisable shape (32 hex, a digits-digits generation, or a
+    digit-bearing tail), so dashed agent names keep their marker;
+    otherwise it falls back to masking after the first ``-``. A
+    ``-stale-<record sha256>`` segment holds a digest and stays
+    readable.
     """
-    head, dash, rest = segment.partition("-")
-    if not dash or not rest or rest.startswith("sha256:"):
+    at = segment.rfind("-sha256:")
+    if at >= 0:
+        tail = segment[at + len("-sha256:"):]
+        digits = tail[:-len("-adopt-failed")] if tail.endswith("-adopt-failed") else tail
+        if len(digits) == 12 and all(c in "0123456789abcdef" for c in digits):
+            return segment
+    if "-" not in segment:
         return segment
-    if rest.startswith("stale-"):
-        digest = rest[len("stale-"):]
+    body, suffix = (segment[:-len("-adopt-failed")], "-adopt-failed") if segment.endswith("-adopt-failed") else (segment, "")
+    at = body.rfind("-stale-")
+    if at >= 0:
+        digest = body[at + len("-stale-"):]
         if len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
             return segment
-    token, suffix = (rest[:-len("-adopt-failed")], "-adopt-failed") if rest.endswith("-adopt-failed") else (rest, "")
-    if not token:
+    first_dash = body.find("-")
+    last_dash = body.rfind("-")
+    tail = body[last_dash + 1:]
+    if len(tail) == 32 and all(c in "0123456789abcdef" for c in tail):
+        split = last_dash
+    elif (generation := _digits_generation_at_end(body)) is not None:
+        split = generation
+    elif tail and any(c.isdigit() for c in tail) and all(
+            c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in tail):
+        split = last_dash
+    else:
+        split = first_dash
+    token = body[split + 1:]
+    if not token or token.startswith("sha256:"):
         return segment
-    return f"{head}-{_marker_of(token)}{suffix}"
+    return f"{body[:split]}-{_marker_of(token)}{suffix}"
 
 
 def _mask_bearing_component(component: str, bearing: str) -> str:
@@ -426,12 +467,24 @@ def display_token_shapes(name: str) -> str:
             masked.append(rest)
             break
         at, needle_len, bearing = found
-        segment_start = at + needle_len
-        end_match = _SEGMENT_END.search(rest, segment_start)
-        segment_end = end_match.start() if end_match else len(rest)
-        masked.append(rest[:segment_start])
-        masked.append(_mask_bearing_component(rest[segment_start:segment_end], bearing))
-        rest = rest[segment_end:]
+        masked.append(rest[:at + needle_len])
+        rest = rest[at + needle_len:]
+        # A token-bearing directory nested under another
+        # (.revives/.abandoned/<token>-<secs>) re-arms the masking:
+        # the directory name itself is not the token (#2743 r7).
+        while True:
+            end_match = _SEGMENT_END.search(rest)
+            segment_end = end_match.start() if end_match else len(rest)
+            segment = rest[:segment_end]
+            if segment in (".revives", ".renames", ".abandoned", "archive") and rest[segment_end:].startswith("/"):
+                masked.append(segment)
+                masked.append("/")
+                bearing = segment
+                rest = rest[segment_end + 1:]
+                continue
+            masked.append(_mask_bearing_component(segment, bearing))
+            rest = rest[segment_end:]
+            break
     name = "".join(masked)
     out: list[str] = []
     index = 0
