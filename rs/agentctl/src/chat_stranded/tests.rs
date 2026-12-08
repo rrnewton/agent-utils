@@ -1230,3 +1230,73 @@ fn stranded_unparsed_record_tokens_mask_in_stored_errors() {
         assert!(!report.text.contains(token), "{}", report.text);
     }
 }
+
+#[test]
+fn stranded_nested_and_extension_tokens_mask_in_stored_errors() {
+    // #2743 r10 R10-1: token values collect by meaning from every
+    // record document, parsed or not, mirroring the JSON redactor:
+    // a nested takeover mark, extension token fields, a token list,
+    // and a chain entry all mask in stored error text, while a
+    // token-naming field whose value is not loader-valid does not.
+    let fixture = Fixture::new("nestedcand");
+    let (state, registry) = (fixture.state(), fixture.registry());
+    bridge(&state, "coord");
+    agent(&registry, "coord", "1-1", json!({}));
+    agent(
+        &registry,
+        "lane",
+        "base111",
+        json!({
+            "headless": {"takeover": {"schema": "takeover/v1", "token": "takeover9x"}},
+            "extensions": {
+                "sync": {"auth_token": "exttoken42"},
+                "token_list": ["extlist77"],
+                "chain": ["chaintok5"],
+                "token_note": "NotALoaderToken!"
+            }
+        }),
+    );
+    let old = NOW - 24 * 60 * MINUTE;
+    let stuck = key(34);
+    write_json(
+        &state.join("requests").join(format!("{stuck}.json")),
+        &bound(
+            request(
+                &stuck,
+                "submitting",
+                old,
+                Some(
+                    "takeover takeover9x stalled; exttoken42, extlist77 and chaintok5 named; \
+                     NotALoaderToken! is prose",
+                ),
+            ),
+            "lane",
+            "base111",
+        ),
+    );
+    let report = report(&state, &registry, &options(true));
+    let entry = report.document["stranded"]
+        .as_array()
+        .expect("stranded")
+        .iter()
+        .find(|entry| entry["key"] == stuck)
+        .expect("entry");
+    let last_error = entry["last_error"].as_str().expect("last_error");
+    for token in ["takeover9x", "exttoken42", "extlist77", "chaintok5"] {
+        assert!(
+            last_error.contains(&crate::subagents::token_marker(token)),
+            "{last_error}"
+        );
+        assert!(!last_error.contains(token), "{last_error}");
+        assert!(!report.text.contains(token), "{}", report.text);
+        assert!(
+            report.text.contains(&crate::subagents::token_marker(token)),
+            "{}",
+            report.text
+        );
+    }
+    assert!(
+        last_error.contains("NotALoaderToken! is prose"),
+        "{last_error}"
+    );
+}

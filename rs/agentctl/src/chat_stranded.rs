@@ -399,27 +399,81 @@ impl Generation {
     }
 }
 
-/// The generation tokens an agent record carries, parsed or not: its
-/// `token`, its revive edge, and its former tokens (#2743 r9). A
-/// record that fails generation parsing still names generations a
-/// stored error may quote.
-fn record_tokens(value: &Value) -> Vec<String> {
+/// Every token value a record document carries, classified by
+/// meaning exactly as the JSON redactor classifies (#2743 r10,
+/// mirroring `redact_token_value_tree`): a key whose normalized
+/// form ends in `token` holds a token, one ending in `tokens`
+/// holds a token list, a `chain` list holds generation tokens, and
+/// any other token-naming key holds one when its value has the
+/// loader-valid token charset. The walk covers the whole document,
+/// so nested marks (`headless.takeover.token`) and extension token
+/// fields collect like top-level generation tokens, parsed or not.
+/// The revive edge (`revived_from`) names a generation too.
+fn document_tokens(value: &Value) -> Vec<String> {
+    fn normalized(key: &str) -> String {
+        key.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .map(|c| c.to_ascii_lowercase())
+            .collect()
+    }
+    fn loader_valid(value: &str) -> bool {
+        !value.is_empty()
+            && value.len() <= 80
+            && !value.starts_with("sha256:")
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    }
+    fn collect(value: &Value, tokens: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                for (key, item) in map {
+                    let name = normalized(key);
+                    if name.ends_with("token") || key == "revived_from" {
+                        if let Some(token) = item.as_str().filter(|t| !t.is_empty()) {
+                            tokens.push(token.to_owned());
+                        }
+                    } else if name.ends_with("tokens") {
+                        if let Some(items) = item.as_array() {
+                            for item in items {
+                                if let Some(token) = item.as_str().filter(|t| !t.is_empty()) {
+                                    tokens.push(token.to_owned());
+                                }
+                            }
+                        }
+                    } else if key == "chain" {
+                        if let Some(items) = item.as_array() {
+                            for item in items {
+                                if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                                    tokens.push(token.to_owned());
+                                }
+                            }
+                        }
+                    } else if name.contains("token") {
+                        if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                            tokens.push(token.to_owned());
+                        }
+                        if let Some(items) = item.as_array() {
+                            for item in items {
+                                if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                                    tokens.push(token.to_owned());
+                                }
+                            }
+                        }
+                    }
+                    collect(item, tokens);
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    collect(item, tokens);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut tokens = Vec::new();
-    if let Some(token) = text(value, "token") {
-        tokens.push(token.to_owned());
-    }
-    if let Some(token) = text(value, "revived_from") {
-        tokens.push(token.to_owned());
-    }
-    if let Some(former) = value.get("former_tokens").and_then(Value::as_array) {
-        tokens.extend(
-            former
-                .iter()
-                .filter_map(Value::as_str)
-                .filter(|token| !token.is_empty())
-                .map(str::to_owned),
-        );
-    }
+    collect(value, &mut tokens);
     tokens
 }
 
@@ -445,9 +499,9 @@ pub(crate) struct Registry {
     pub(crate) revive_journals: Vec<(String, String)>,
     /// Incomplete restarts: (agent name, old token).
     pub(crate) restart_journals: Vec<(String, String)>,
-    /// Generation tokens no structured entry carries, collected for masking
-    /// (#2743 r9): journal `new_token`s, abandoned revive attempts' tokens,
-    /// and token fields whose structured parse failed.
+    /// Token values collected by meaning from every record document
+    /// the snapshot reads (#2743 r9/r10, see [`document_tokens`]):
+    /// nested marks and extension fields included, parsed or not.
     pub(crate) loose_tokens: Vec<String>,
     /// Whether the registry directory does not exist, so no agent can be resolved.
     pub(crate) missing_root: bool,
@@ -456,13 +510,15 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    /// Every generation token this snapshot carries (#2743 r8/r9): live
+    /// Every token value this snapshot carries (#2743 r8-r10): live
     /// and archived generations with their former and revive-edge
     /// tokens, journal tokens (old and new), abandoned attempts'
-    /// tokens, alias tokens, and token fields of records that did not
-    /// parse as generations. Stored error text masks against all of
-    /// them, so a candidate's token cannot print raw. Longest first,
-    /// so a dashed token replaces before any shorter token it contains.
+    /// tokens, alias tokens, and every token value collected by
+    /// meaning from the record documents themselves (nested marks
+    /// and extension fields included). Stored error text masks
+    /// against all of them, so a candidate's token cannot print
+    /// raw. Longest first, so a dashed token replaces before any
+    /// shorter token it contains.
     fn known_tokens(&self) -> Vec<String> {
         let mut tokens: Vec<String> = Vec::new();
         for generation in self.live.iter().chain(&self.archived) {
@@ -504,18 +560,16 @@ impl Registry {
                     };
                     match read_document(&directory.join("agent.json")) {
                         Ok(value) => {
+                            registry.loose_tokens.extend(document_tokens(&value));
                             match Generation::from_document(
                                 &value,
                                 Some(directory.join("queue")),
                                 None,
                             ) {
                                 Some(generation) => registry.live.push(generation),
-                                None => {
-                                    registry.loose_tokens.extend(record_tokens(&value));
-                                    registry.problems.push(format!(
-                                        "agent {name}: its record has no name or token"
-                                    ));
-                                }
+                                None => registry
+                                    .problems
+                                    .push(format!("agent {name}: its record has no name or token")),
                             }
                         }
                         Err(error) => registry.problems.push(format!("agent {name}: {error}")),
@@ -539,9 +593,11 @@ impl Registry {
                         (path.clone(), None)
                     };
                     if let Ok(value) = read_document(&record) {
-                        match Generation::from_document(&value, queue, Some(entry.clone())) {
-                            Some(generation) => registry.archived.push(generation),
-                            None => registry.loose_tokens.extend(record_tokens(&value)),
+                        registry.loose_tokens.extend(document_tokens(&value));
+                        if let Some(generation) =
+                            Generation::from_document(&value, queue, Some(entry.clone()))
+                        {
+                            registry.archived.push(generation);
                         }
                     }
                 }
@@ -556,9 +612,7 @@ impl Registry {
                 for name in names {
                     match read_document(&aliases.join(&name)) {
                         Ok(value) => {
-                            if let Some(token) = text(&value, "token") {
-                                registry.loose_tokens.push(token.to_owned());
-                            }
+                            registry.loose_tokens.extend(document_tokens(&value));
                             if let (Some(old), Some(new), Some(token), Some(expires)) = (
                                 text(&value, "old"),
                                 text(&value, "new"),
@@ -586,9 +640,7 @@ impl Registry {
             Ok(names) => {
                 for name in names {
                     if let Ok(value) = read_document(&renames.join(&name)) {
-                        if let Some(token) = text(&value, "token") {
-                            registry.loose_tokens.push(token.to_owned());
-                        }
+                        registry.loose_tokens.extend(document_tokens(&value));
                         if let (Some(old), Some(new), Some(token)) = (
                             text(&value, "old"),
                             text(&value, "new"),
@@ -613,14 +665,11 @@ impl Registry {
                 Ok(names) => {
                     for name in names {
                         if let Ok(value) = read_document(&journals.join(&name)) {
-                            // The candidate generation is `new_token`; collect both
-                            // journal tokens for masking even when the structured
-                            // journal entry cannot be formed (#2743 r9).
-                            for key in ["old_token", "new_token"] {
-                                if let Some(token) = text(&value, key) {
-                                    registry.loose_tokens.push(token.to_owned());
-                                }
-                            }
+                            // The candidate generation is `new_token`; the
+                            // document walk collects it (and `old_token`)
+                            // even when the structured journal entry cannot
+                            // be formed (#2743 r9/r10).
+                            registry.loose_tokens.extend(document_tokens(&value));
                             if let (Some(agent), Some(old_token)) =
                                 (text(&value, "name"), text(&value, "old_token"))
                             {
@@ -656,16 +705,12 @@ impl Registry {
                         }
                         for file in ["abandoned.json", "journal.json"] {
                             if let Ok(value) = read_document(&attempt.join(file)) {
-                                for key in ["old_token", "new_token"] {
-                                    if let Some(token) = text(&value, key) {
-                                        registry.loose_tokens.push(token.to_owned());
-                                    }
-                                }
+                                registry.loose_tokens.extend(document_tokens(&value));
                             }
                         }
                         if let Ok(value) = read_document(&attempt.join("operation/new/agent.json"))
                         {
-                            registry.loose_tokens.extend(record_tokens(&value));
+                            registry.loose_tokens.extend(document_tokens(&value));
                         }
                     }
                 }
