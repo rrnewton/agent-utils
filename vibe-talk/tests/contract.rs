@@ -24,6 +24,7 @@ use vibe_talk::contract::{
     MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest,
     MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost, PendingPostResponse,
     PinChangeResponse, PinnedThreadsResponse, PinsResponse, ProposalSettled, ProviderDescription,
+    ShortRefResponse,
     ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope, ThreadLayoutEntry,
     ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse,
     TimelineAround, TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo,
@@ -980,6 +981,31 @@ fn samples() -> Value {
                 total: 0,
                 revision: 0,
                 notice: None,
+            }),
+        ],
+        // `#2927 goto-message`: a message in its thread, a thread alone, and a
+        // message on the timeline (each optional field present and omitted).
+        "ShortRefResponse": [
+            to(&ShortRefResponse {
+                channel: channel(),
+                service: "slack".into(),
+                kind: "message".into(),
+                message: Some("1700000000.000200".into()),
+                thread: Some("1700000000.000100".into()),
+            }),
+            to(&ShortRefResponse {
+                channel: channel(),
+                service: "slack".into(),
+                kind: "thread".into(),
+                message: None,
+                thread: Some("1700000000.000100".into()),
+            }),
+            to(&ShortRefResponse {
+                channel: channel(),
+                service: "discord".into(),
+                kind: "message".into(),
+                message: Some("900100000000000001".into()),
+                thread: None,
             }),
         ],
         "MessageLabelsResponse": [

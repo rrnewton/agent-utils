@@ -1964,6 +1964,50 @@
       "upstream": "none"
     }
   ],
+  "ShortRefResponse": [
+    {
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "kind": "message",
+      "message": "1700000000.000200",
+      "service": "slack",
+      "thread": "1700000000.000100"
+    },
+    {
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "kind": "thread",
+      "message": null,
+      "service": "slack",
+      "thread": "1700000000.000100"
+    },
+    {
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "kind": "message",
+      "message": "900100000000000001",
+      "service": "discord",
+      "thread": null
+    }
+  ],
   "ThreadLayoutResponse": [
     {
       "channel_id": "100",

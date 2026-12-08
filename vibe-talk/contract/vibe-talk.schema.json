@@ -4095,6 +4095,45 @@
       ],
       "type": "object"
     },
+    "ShortRefResponse": {
+      "description": "What a typed reference names: `GET /api/v1/channels/{id}/short-refs/resolve`.\n`#2927 goto-message`.\n\nThe \"Go to message\" modal's one read: a short-reference number, a thread\nslug, or a pasted chat link resolved to the message or thread it names, in\nthis server's ids, so the page can take the same jump a tapped short\nreference takes. Numbers resolve strictly in the channel named; a pasted\nlink names its own channel, which the answer carries. A reference that\nresolves to nothing is refused with plain words for the modal, never a\nguess.",
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/ChannelInfo",
+          "description": "The channel the reference names, as configured here."
+        },
+        "kind": {
+          "description": "`message` or `thread`: which jump the page takes.",
+          "type": "string"
+        },
+        "message": {
+          "description": "The message's id here; absent for a thread reference.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "The chat service's key (`slack`, `discord`, `gchat`), as a drawn\nlink's mark names it.",
+          "type": "string"
+        },
+        "thread": {
+          "description": "The thread's root id; absent for a message on the channel's timeline.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "channel",
+        "service",
+        "kind",
+        "message",
+        "thread"
+      ],
+      "type": "object"
+    },
     "SpeechHold": {
       "description": "How the voice page holds its own messages while the owner is speaking. `#512\nvoice-recap-private-stack`.\n\nA relayed chat message, or the page's word on a send card, is said by closing the microphone's\nsegment with `audio_end`; closed under the owner's speech, the speech service took the message\nand never answered it, and the call was lost. The page judged speech only from transcripts,\nwhich that service may drop. So it also reads the microphone's level, and holds while it is at\nor above `level_dbfs`, or while his transcript grew in the last moments — never longer than\n`cap_ms`.",
       "properties": {
@@ -6079,6 +6118,9 @@
     },
     {
       "$ref": "#/$defs/PinnedThreadsResponse"
+    },
+    {
+      "$ref": "#/$defs/ShortRefResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

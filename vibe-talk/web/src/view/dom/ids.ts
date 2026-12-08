@@ -330,6 +330,14 @@ export interface ElementById {
   "glossary-popover-open": HTMLButtonElement;
   "glossary-popover-source": HTMLParagraphElement;
   "glossary-popover-term": HTMLParagraphElement;
+  "goto-message": HTMLDivElement;
+  "goto-message-close": HTMLButtonElement;
+  "goto-message-error": HTMLParagraphElement;
+  "goto-message-field": HTMLInputElement;
+  "goto-message-go": HTMLButtonElement;
+  "goto-message-hint": HTMLParagraphElement;
+  "goto-message-open": HTMLButtonElement;
+  "goto-message-title": HTMLSpanElement;
   "hang-up": HTMLButtonElement;
   "hangup-label": HTMLSpanElement;
   "help-auto-read": HTMLDetailsElement;
