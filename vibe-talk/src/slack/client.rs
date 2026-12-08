@@ -499,8 +499,12 @@ impl HttpSlackClient {
                         );
                     // The provider is limiting now: a read that makes one try meanwhile gives up
                     // here rather than waiting out the `Retry-After` and being paused after it.
+                    // The add check is one such read (`#2797`): the add's own one wait is
+                    // the only one it makes, though its ceiling share is a person's
+                    // (`#2949 vibe-talk-channel-add-slow-slack-timeout`).
                     let one_try = super::budget::gives_way(method)
-                        && super::budget::one_try_while_limiting(priority);
+                        && (super::budget::one_try_while_limiting(priority)
+                            || reason == ReadReason::AddCheck);
                     // `#699 vt-send-priority`: a write tries again on its own short schedule; a
                     // bucket shared by every method refills in well under the `Retry-After` it
                     // names, and the reads that would take the refill are giving way meanwhile.
@@ -582,7 +586,10 @@ impl HttpSlackClient {
             .limiting(now)
             .filter(|_| super::budget::gives_way(method))
         {
-            if super::budget::one_try_while_limiting(priority) {
+            if super::budget::one_try_while_limiting(priority)
+                || crate::read_reason::ReadReason::current()
+                    == crate::read_reason::ReadReason::AddCheck
+            {
                 patience = Patience::BestEffort;
             }
             let in_flight = self.writes_in_flight() > 0;
