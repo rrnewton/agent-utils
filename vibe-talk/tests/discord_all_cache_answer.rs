@@ -427,7 +427,15 @@ async fn discord_all_answers_from_the_copy_while_upstream_is_held() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         texts(&body),
-        ["root a", "root b", "a one", "a two", "b one", "plain ten"],
+        [
+            "plain zero",
+            "root a",
+            "root b",
+            "a one",
+            "a two",
+            "b one",
+            "plain ten"
+        ],
         "the copy's Main rows with their held replies; the outside thread's reply and \
          the unheld new reply are not in it: {body}"
     );
@@ -693,8 +701,8 @@ async fn a_step_back_from_a_synthesised_all_page_answers_from_the_file() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         texts(&body),
-        ["root c", "plain zero"],
-        "the step is Main's older rows from the file: {body}"
+        ["root c"],
+        "the step is Main's older rows from the file, below the page's oldest row: {body}"
     );
     assert_eq!(
         d.flat_reads(),

@@ -1205,7 +1205,7 @@ fn synthesise_flat(
             replies.drain(..replies.len() - STALE_FLAT_REPLIES);
         }
         match cache.thread_shortfall(chan, thread).served().flatten() {
-            Some((counted, held, short_root_ms)) => {
+            Some((held, counted, short_root_ms)) => {
                 short_threads += 1;
                 short_counted = short_counted.saturating_add(counted);
                 short_held = short_held.saturating_add(held);
@@ -3009,13 +3009,12 @@ impl Sink {
             if flat_synthesis {
                 // Main's stretch, by the serve rule's own gap test (`shadow::newest`): coverage
                 // contiguous from the window's bottom to the head's settled top, and the band
-                // above it vouched for by the latest listing. A gap here labels the synthesis
+                // above it vouched for by the latest listing. The window's bottom is its oldest
+                // row shown: the serve rule's epoch bottom for a short window encodes its
+                // proven-current strictness about age clipping below the window, which a dated
+                // copy answer states through `has_more` instead. A gap here labels the synthesis
                 // incomplete; it never sends the read upstream (`#2845`).
-                let bottom = if view.rows.len() >= asked {
-                    view.rows[view.rows.len() - asked].created_ms
-                } else {
-                    0
-                };
+                let bottom = view.rows.first().map_or(0, |row| row.created_ms);
                 let dropped = view.dropped_ms.max(cache.last_drop_ms(&chan));
                 let gap = match view.head {
                     None => true,
