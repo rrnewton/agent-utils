@@ -61,7 +61,7 @@ function fakeDeps(log, overrides = {}) {
     combinedContent: () => "text", renderedHtmlOf: () => "<p>text</p>", rawTextOf: () => "text",
     writeClipboardText: async () => true,
     closeSettings: () => {}, showMajorView: () => {}, chooseView: () => {}, cycleReadMode: () => {},
-    readModeSaid: () => "said", searchOpen: () => false, setSearchOpen: () => {}, setPinnedOnly: () => {},
+    readModeSaid: () => "said", searchOpen: () => false, setSearchOpen: () => {}, openGotoMessage: () => true, setPinnedOnly: () => {},
     linksOnly: () => false, setLinksOnly: () => {}, cycleAuthorFilter: () => {},
     doneOffer: () => null, undoDismissal: () => {}, sendOffer: () => null, sendHeld: () => false,
     putBackDismissedSend: () => {}, bookmarkOffer: () => null, currentChannelId: () => "c1",

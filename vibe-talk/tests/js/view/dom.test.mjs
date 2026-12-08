@@ -954,6 +954,7 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
     byId: () => field,
     searchOpen: () => state.search,
     setSearchOpen: (open) => { log.push(`search ${open}`); state.search = open; },
+    openGotoMessage: () => { log.push("goto opened"); return true; },
     openMenus: () => state.menus,
     closeOpenMenu: (name) => { const open = state.menus.includes(name); if (open) log.push(`closed ${name}`); state.menus = state.menus.filter((one) => one !== name); return open; },
     closeRowMenuOnEscape: () => state.rowMenu,
@@ -992,6 +993,21 @@ test("`#624 voice-page-modularity`: the search, Settings, Help, Back and Escape 
   assert.deepStrictEqual(run(() => keys.searchFromKeyboard()), [false], "/ searched off the main screen");
   state.menus = ["menu:pace", "menu:row"];
   assert.deepStrictEqual(run(() => keys.searchFromAnywhere()), [true, "closed menu:pace", "closed menu:row"], "Ctrl+/ left a menu open, or was not taken off the main screen");
+  // `#2927 goto-message`: the chord closes menus (not its own box), leaves Settings, and opens the box.
+  screen = "main";
+  state.menus = ["menu:actions", "menu:goto"];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "closed menu:actions", "goto opened"],
+    "the Go to message chord closed its own box, or did not open it");
+  screen = "settings";
+  state.menus = [];
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true, "close settings", "goto opened"],
+    "the Go to message chord did not leave Settings for the box");
+  screen = "signin";
+  assert.deepStrictEqual(run(() => keys.gotoMessageFromKeyboard()), [true], "the Go to message chord was not taken on sign-in");
+  screen = "main";
+  state.menus = ["menu:goto", "menu:pace"];
+  assert.deepStrictEqual(run(() => keys.onEscape({}, {})), [true, "closed menu:goto"],
+    "Escape did not close the Go to message box before the rest");
   screen = "signin";
   assert.deepStrictEqual(run(() => keys.settingsFromKeyboard()), [true, "show settings"]);
   assert.deepStrictEqual(run(() => keys.settingsFromKeyboard()), [true, "close settings"], ", in Settings did not leave it");
