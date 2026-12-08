@@ -2808,9 +2808,494 @@ fn wait_for_certificate(host: &dyn Host, config: &RestoreConfig, dry_run: bool) 
     }
 }
 
+/// A proven own workspace: its id, every record's status by name,
+/// and its scoped pane listing.
+type OwnWorkspaceProof = (String, Vec<(String, Value)>, Vec<crate::client::Pane>);
+
+/// The registry's own workspace, proven as the tidy and hygiene
+/// prove it (#2807, #2882): the `workspace` policy label resolves to
+/// exactly one Herdr workspace, every record reads, the workspace
+/// holds a verified claim of this registry, and the designated
+/// coordinator's workspace agrees.
+fn prove_own_workspace<A: ManagedApi + ?Sized>(
+    client: &A,
+    manager: &ManagedAgents<'_, A>,
+    registry: &Path,
+    config: &RestoreConfig,
+    names: &[String],
+) -> std::result::Result<OwnWorkspaceProof, String> {
+    let own = resolve_own_label(client, registry)?;
+    let records: Vec<(String, Value)> = names
+        .iter()
+        .map(|name| {
+            manager
+                .census_record(name)
+                .map(|status| (name.clone(), status))
+                .map_err(|error| format!("record {name} unreadable: {error}"))
+        })
+        .collect::<std::result::Result<_, _>>()?;
+    let panes = client
+        .panes_in_workspace(&own)
+        .map_err(|error| format!("workspace pane listing unreadable: {error}"))?;
+    if !records.iter().any(|(_, status)| {
+        status["workspace_id"].as_str() == Some(own.as_str())
+            && status["pane_id"]
+                .as_str()
+                .is_some_and(|pane| panes.iter().any(|found| found.pane_id == pane))
+    }) {
+        return Err(format!("workspace {own} holds no verified claim of ours"));
+    }
+    if config
+        .coordinator
+        .as_deref()
+        .and_then(|name| records.iter().find(|(record, _)| record == name))
+        .and_then(|(_, status)| status["workspace_id"].as_str())
+        .is_some_and(|workspace| workspace != own)
+    {
+        return Err("policy label and the coordinator's workspace disagree".to_owned());
+    }
+    Ok((own, records, panes))
+}
+
+/// Whether a fresh registry reload claims `pane`/`tab` against a
+/// sweep close (#2882): any other record naming the pane or tab (seat
+/// or viewer), the restoring record naming the pane, or the restoring
+/// record newly naming the tab it did not record at classification
+/// time. The restoring record's own recorded tab, unchanged, does
+/// not block closing a replacement pane inside it.
+fn sweep_claimed_now<A: ManagedApi + ?Sized>(
+    client: &A,
+    manager: &ManagedAgents<'_, A>,
+    registry: &Path,
+    restoring: &str,
+    planned_recorded_tab: Option<&str>,
+    pane: &str,
+    tab: &str,
+) -> std::result::Result<bool, String> {
+    let (seats, viewers) = reload_seats(client, manager, registry, None)?;
+    Ok(seats.iter().any(|seat| {
+        if seat.agent == restoring {
+            seat.pane_id.as_deref() == Some(pane)
+                || (seat.tab_id.as_deref() == Some(tab) && planned_recorded_tab != Some(tab))
+        } else {
+            seat.pane_id.as_deref() == Some(pane) || seat.tab_id.as_deref() == Some(tab)
+        }
+    }) || viewers.iter().any(|(_, viewer)| viewer == tab))
+}
+
+/// Replace the dead same-named tabs Herdr auto-restored for `name`
+/// before revive launches it (#2882): classify every own-workspace
+/// tab labelled with the agent's name, leave the chosen reusable
+/// shell for revive, close dead panes, dead tabs and non-chosen
+/// duplicates with no grace under fresh close-time re-checks, and
+/// report every tab. A same-named tab in another workspace is
+/// reported only. Returns the report rows and, when classification
+/// could not run, the reason closes were skipped.
+#[allow(clippy::too_many_arguments)]
+fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
+    client: &A,
+    manager: &ManagedAgents<'_, A>,
+    registry: &Path,
+    config: &RestoreConfig,
+    names: &[String],
+    name: &str,
+    dry_run: bool,
+) -> (Vec<Value>, Option<String>) {
+    let (own, records, scoped) = match prove_own_workspace(client, manager, registry, config, names)
+    {
+        Ok(proven) => proven,
+        Err(reason) => return (Vec::new(), Some(reason)),
+    };
+    let Some((_, record)) = records.iter().find(|(record, _)| record == name) else {
+        return (Vec::new(), Some(format!("record {name} unreadable")));
+    };
+    let record = record.clone();
+    let planned_recorded_tab = record["tab_id"].as_str().map(str::to_owned);
+    let labels = match client.tab_labels(&own) {
+        Ok(labels) => labels,
+        Err(error) => return (Vec::new(), Some(format!("tab listing unreadable: {error}"))),
+    };
+    let (seats, viewers) = match reload_seats(client, manager, registry, Some(&scoped)) {
+        Ok(reloaded) => reloaded,
+        Err(reason) => return (Vec::new(), Some(reason)),
+    };
+    let viewer_tabs: Vec<String> = viewers.iter().map(|(_, tab)| tab.clone()).collect();
+    // Shown order: first appearance in the scoped listing, then the
+    // remaining labelled tabs in listing order.
+    let mut tab_order: Vec<String> = Vec::new();
+    for pane in &scoped {
+        if labels.get(&pane.tab_id).map(String::as_str) == Some(name)
+            && !tab_order.contains(&pane.tab_id)
+        {
+            tab_order.push(pane.tab_id.clone());
+        }
+    }
+    for tab in labels.keys() {
+        if labels.get(tab).map(String::as_str) == Some(name) && !tab_order.contains(tab) {
+            tab_order.push(tab.clone());
+        }
+    }
+    let mut classified: Vec<(crate::tabs::DeadNamedTabFacts, crate::tabs::DeadNamedClass)> =
+        Vec::new();
+    for tab in &tab_order {
+        let occupants: Vec<&crate::client::Pane> =
+            scoped.iter().filter(|pane| &pane.tab_id == tab).collect();
+        let mut pane_facts = Vec::new();
+        for occupant in &occupants {
+            let info = client.pane_info(&occupant.pane_id).ok();
+            let claimed_by_other = seats.iter().any(|seat| {
+                seat.agent != name
+                    && (seat.pane_id.as_deref() == Some(occupant.pane_id.as_str())
+                        || seat.tab_id.as_deref() == Some(tab.as_str()))
+            }) || viewers
+                .iter()
+                .any(|(owner, viewer)| owner != name && viewer == tab);
+            let agent_reported = info.as_ref().is_some_and(|info| info.agent.is_some());
+            let probe = info.is_some() && !claimed_by_other && !agent_reported;
+            let (idle_shell, composer_text, composer_readable) = if probe {
+                let idle = client
+                    .pane_is_idle_shell(&occupant.pane_id)
+                    .map_err(|error| error.to_string());
+                let (text, readable) = match client.read_screen_with_runtime(
+                    &occupant.pane_id,
+                    &crate::agent::SystemRuntime::default(),
+                ) {
+                    Ok(screen) => (crate::tabs::composer_holds_text(&screen), true),
+                    Err(_) => (false, false),
+                };
+                (idle, text, readable)
+            } else {
+                (Err("not probed".to_owned()), false, false)
+            };
+            pane_facts.push(crate::tabs::DeadNamedPaneFacts {
+                pane_id: occupant.pane_id.clone(),
+                terminal_id: info.as_ref().and_then(|info| info.terminal_id.clone()),
+                cwd: info
+                    .as_ref()
+                    .map(|info| info.cwd.clone())
+                    .unwrap_or_default(),
+                agent_reported,
+                idle_shell,
+                process_missing: client
+                    .pane_process_missing(&occupant.pane_id)
+                    .unwrap_or(false),
+                composer_text,
+                composer_readable,
+            });
+        }
+        let tab_report = occupants
+            .is_empty()
+            .then(|| client.tab_info(tab).map_err(|error| error.to_string()));
+        let facts = crate::tabs::DeadNamedTabFacts {
+            tab_id: tab.clone(),
+            panes: pane_facts,
+            is_recorded_tab: planned_recorded_tab.as_deref() == Some(tab.as_str()),
+            is_viewer_tab: record["viewer_tab_id"].as_str() == Some(tab.as_str()),
+            listed: true,
+            tab_report,
+            seats: seats.clone(),
+            viewer_tabs: viewer_tabs.clone(),
+            restoring: name.to_owned(),
+            record_cwd: record["cwd"].as_str().unwrap_or_default().to_owned(),
+        };
+        let class = crate::tabs::classify_dead_named_tab(&facts, &own);
+        classified.push((facts, class));
+    }
+    let pairs: Vec<(
+        &crate::tabs::DeadNamedTabFacts,
+        &crate::tabs::DeadNamedClass,
+    )> = classified
+        .iter()
+        .map(|(facts, class)| (facts, class))
+        .collect();
+    // The chosen reusable tab is the one revive relaunches into:
+    // revive's orphan search runs only when the recorded pane is
+    // missing, so a present recorded pane leaves only its own tab
+    // reusable and every other reusable duplicate closes.
+    let recorded_present = seats.iter().any(|seat| {
+        seat.agent == name && matches!(seat.fate, Some(crate::tabs::PaneFate::Live { .. }))
+    });
+    let chosen = if recorded_present {
+        classified
+            .iter()
+            .find(|(facts, class)| {
+                facts.is_recorded_tab && *class == crate::tabs::DeadNamedClass::Reusable
+            })
+            .map(|(facts, _)| facts.tab_id.clone())
+    } else {
+        crate::tabs::choose_reusable(&pairs).map(str::to_owned)
+    };
+    let snapshotting = client.snapshots_reads();
+    let mut rows = Vec::new();
+    for (facts, class) in &classified {
+        let tab = facts.tab_id.clone();
+        let pane = facts.panes.first().map(|pane| pane.pane_id.clone());
+        let mut row = json!({
+            "tab_id": tab,
+            "class": class.name(),
+            "reason": class.reason(),
+        });
+        if let Some(pane) = &pane {
+            row["pane_id"] = json!(pane);
+        }
+        let close_kind = match class {
+            crate::tabs::DeadNamedClass::Reusable if chosen.as_deref() == Some(tab.as_str()) => {
+                row["action"] = json!("reused");
+                row["reason"] = json!(format!(
+                    "{}; left for revive to relaunch into",
+                    class.reason()
+                ));
+                if dry_run {
+                    row["dry_run"] = json!(true);
+                }
+                rows.push(row);
+                continue;
+            }
+            crate::tabs::DeadNamedClass::Reusable => Some("idle"),
+            crate::tabs::DeadNamedClass::DeadPane => Some("dead-pane"),
+            crate::tabs::DeadNamedClass::DeadTab => Some("dead-tab"),
+            _ => None,
+        };
+        let Some(kind) = close_kind else {
+            row["action"] = json!("kept");
+            rows.push(row);
+            continue;
+        };
+        // Closes follow the hygiene switches (#2882); reuse above is
+        // revive launch mechanics and stays.
+        let gated = if dry_run {
+            None
+        } else if !config.duties.tab_hygiene {
+            Some("tab_hygiene duty off".to_owned())
+        } else if !config.close_bare_shells {
+            Some("close_bare_shells is off".to_owned())
+        } else if snapshotting {
+            Some("the client snapshots reads".to_owned())
+        } else {
+            None
+        };
+        if let Some(reason) = gated {
+            row["action"] = json!("kept");
+            row["reason"] = json!(reason);
+            rows.push(row);
+            continue;
+        }
+        if dry_run {
+            row["action"] = json!("closed");
+            row["dry_run"] = json!(true);
+            rows.push(row);
+            continue;
+        }
+        // Re-decide from fresh reads that are not the sweep's
+        // listing; a changed target is kept and reported.
+        tidy_before_act(pane.as_deref().unwrap_or(&tab));
+        let recheck: std::result::Result<(), String> = match kind {
+            "idle" => {
+                let pane_id = pane.clone().unwrap_or_default();
+                let fact = &facts.panes[0];
+                let planned = crate::tabs::PaneFacts {
+                    pane_id: pane_id.clone(),
+                    tab_id: tab.clone(),
+                    workspace_id: own.clone(),
+                    label: None,
+                    idle_shell: true,
+                    composer_text: false,
+                    foreground: String::new(),
+                    cwd: fact.cwd.clone(),
+                    terminal_id: fact.terminal_id.clone(),
+                };
+                let info = client.pane_info(&pane_id);
+                let fresh = crate::tabs::FreshPane {
+                    claimed: sweep_claimed_now(
+                        client,
+                        manager,
+                        registry,
+                        name,
+                        planned_recorded_tab.as_deref(),
+                        &pane_id,
+                        &tab,
+                    ),
+                    located: info
+                        .as_ref()
+                        .map(|info| {
+                            (
+                                info.workspace_id.clone(),
+                                info.tab_id.clone(),
+                                info.terminal_id.clone(),
+                            )
+                        })
+                        .map_err(|error| error.to_string()),
+                    idle_shell: client
+                        .pane_is_idle_shell(&pane_id)
+                        .map_err(|error| error.to_string()),
+                    composer_text: match client
+                        .read_screen_with_runtime(&pane_id, &crate::agent::SystemRuntime::default())
+                    {
+                        Ok(screen) => crate::tabs::composer_holds_text(&screen),
+                        Err(_) => true,
+                    },
+                };
+                crate::tabs::recheck_close_pane(&planned, &own, &fresh)
+            }
+            "dead-pane" => {
+                let pane_id = pane.clone().unwrap_or_default();
+                let fact = &facts.panes[0];
+                let planned = crate::tabs::PaneFacts {
+                    pane_id: pane_id.clone(),
+                    tab_id: tab.clone(),
+                    workspace_id: own.clone(),
+                    label: None,
+                    idle_shell: false,
+                    composer_text: false,
+                    foreground: String::new(),
+                    cwd: fact.cwd.clone(),
+                    terminal_id: fact.terminal_id.clone(),
+                };
+                let scoped_sole = client
+                    .panes_in_workspace(&own)
+                    .map(|panes| {
+                        let in_tab: Vec<&crate::client::Pane> =
+                            panes.iter().filter(|found| found.tab_id == tab).collect();
+                        in_tab.len() == 1 && in_tab[0].pane_id == pane_id
+                    })
+                    .map_err(|error| error.to_string());
+                let (composer_text, composer_readable) = match client
+                    .read_screen_with_runtime(&pane_id, &crate::agent::SystemRuntime::default())
+                {
+                    Ok(screen) => (crate::tabs::composer_holds_text(&screen), true),
+                    Err(_) => (false, false),
+                };
+                let fresh = crate::tabs::FreshDeadPane {
+                    claimed: sweep_claimed_now(
+                        client,
+                        manager,
+                        registry,
+                        name,
+                        planned_recorded_tab.as_deref(),
+                        &pane_id,
+                        &tab,
+                    ),
+                    scoped_sole_pane: scoped_sole,
+                    located: client
+                        .pane_info(&pane_id)
+                        .map(|info| {
+                            (
+                                info.workspace_id.clone(),
+                                info.tab_id.clone(),
+                                info.terminal_id.clone(),
+                                info.agent.is_some(),
+                            )
+                        })
+                        .map_err(|error| error.to_string()),
+                    process_missing: client
+                        .pane_process_missing(&pane_id)
+                        .map_err(|error| error.to_string()),
+                    composer_text,
+                    composer_readable,
+                };
+                crate::tabs::recheck_close_dead_pane(&planned, &own, &fresh)
+            }
+            _ => {
+                // The tab report is read last (#2807).
+                let scoped_fresh = client.panes_in_workspace(&own);
+                let listed = client
+                    .tab_labels(&own)
+                    .map(|labels| labels.keys().cloned().collect())
+                    .map_err(|error| error.to_string());
+                let seats_fresh =
+                    reload_seats(client, manager, registry, scoped_fresh.as_deref().ok()).map(
+                        |(seats, viewers)| {
+                            (
+                                seats,
+                                viewers.into_iter().map(|(_, viewer)| viewer).collect(),
+                            )
+                        },
+                    );
+                let report = client.tab_info(&tab).map_err(|error| error.to_string());
+                let fresh = crate::tabs::FreshTab {
+                    seats: seats_fresh,
+                    scoped_panes: scoped_fresh.map_err(|error| error.to_string()),
+                    listed,
+                    report,
+                };
+                crate::tabs::recheck_close_dead_named_tab(&tab, &own, name, &fresh)
+            }
+        };
+        match recheck {
+            Err(reason) => {
+                row["action"] = json!("kept");
+                row["reason"] = json!(reason);
+            }
+            Ok(()) => {
+                let closed = if kind == "dead-tab" {
+                    client.close_tab(&tab)
+                } else {
+                    client.close_pane(pane.as_deref().unwrap_or_default())
+                };
+                match closed {
+                    Ok(()) => {
+                        row["action"] = json!("closed");
+                        if kind == "idle" {
+                            row["reason"] = json!(
+                                "duplicate idle shell; the chosen reusable tab was left for revive"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        row["action"] = json!("kept");
+                        row["reason"] = json!(format!("close failed: {error}"));
+                    }
+                }
+            }
+        }
+        rows.push(row);
+    }
+    // Foreign same-named tabs: reported only, never probed for
+    // closing or touched.
+    if let Ok(all_panes) = client.panes() {
+        let mut workspaces: Vec<String> = Vec::new();
+        for pane in &all_panes {
+            if pane.workspace_id != own && !workspaces.contains(&pane.workspace_id) {
+                workspaces.push(pane.workspace_id.clone());
+            }
+        }
+        for workspace in workspaces {
+            let Ok(labels) = client.tab_labels(&workspace) else {
+                continue;
+            };
+            for (tab, label) in &labels {
+                if label != name {
+                    continue;
+                }
+                let mut row = json!({
+                    "tab_id": tab,
+                    "workspace_id": workspace,
+                    "action": "kept",
+                    "class": "foreign",
+                    "reason": format!(
+                        "foreign duplicate in workspace {workspace}; reported only"
+                    ),
+                });
+                let in_tab: Vec<&crate::client::Pane> = all_panes
+                    .iter()
+                    .filter(|pane| &pane.tab_id == tab)
+                    .collect();
+                if let [only] = in_tab.as_slice() {
+                    row["pane_id"] = json!(only.pane_id);
+                }
+                rows.push(row);
+            }
+        }
+    }
+    (rows, None)
+}
+
 /// Bring one agent back: revive it when dead, promote it when its failed launch runs.
 fn recover_agent<A: ManagedApi + ?Sized>(
     manager: &ManagedAgents<'_, A>,
+    client: &A,
+    config: &RestoreConfig,
+    names: &[String],
     name: &str,
     options: &RestoreOptions,
 ) -> Value {
@@ -2844,7 +3329,24 @@ fn recover_agent<A: ManagedApi + ?Sized>(
     } else {
         None
     };
-    match plan["action"].as_str().unwrap_or_default() {
+    // #2882: a plan that will launch first replaces the dead
+    // same-named tabs Herdr auto-restored, so the launch never opens
+    // a second tab beside a dead one. Promote and skip open nothing
+    // and run no sweep; a dry run previews the sweep's rows.
+    let sweep = if matches!(plan["action"].as_str(), Some("revive" | "recover")) {
+        Some(replace_dead_named_tabs(
+            client,
+            manager,
+            manager.registry(),
+            config,
+            names,
+            name,
+            options.dry_run,
+        ))
+    } else {
+        None
+    };
+    let mut row = match plan["action"].as_str().unwrap_or_default() {
         "revive" if options.dry_run && unresumable.is_some() => json!({
             "name": name, "action": "revive-fresh", "dry_run": true, "reason": unresumable,
         }),
@@ -2876,7 +3378,14 @@ fn recover_agent<A: ManagedApi + ?Sized>(
         }
         "skip" => json!({"name": name, "action": "skipped", "reason": plan["reason"]}),
         _ => json!({"name": name, "action": "refused", "reason": plan["reason"]}),
+    };
+    if let Some((rows, reason)) = sweep {
+        row["dead_named_tabs"] = json!(rows);
+        if let Some(reason) = reason {
+            row["dead_named_tabs_reason"] = json!(reason);
+        }
     }
+    row
 }
 
 /// Revive `name` on a fresh conversation because `reason` says its own cannot be resumed; warn
@@ -3704,6 +4213,46 @@ fn notice_text(report: &Value, boot_time: Option<u64>, path: &Path) -> String {
         ),
         format!("Slot images: {}.", describe_slot_images(images)),
     ];
+    // #2882: replaced dead tabs are counted, and a kept live
+    // same-named pane is named, never silence.
+    {
+        let dead_named = agents
+            .iter()
+            .flat_map(|row| {
+                row["dead_named_tabs"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(move |tab| (row["name"].as_str().unwrap_or("?"), tab))
+            })
+            .collect::<Vec<_>>();
+        let replaced = dead_named
+            .iter()
+            .filter(|(_, tab)| matches!(tab["action"].as_str(), Some("closed" | "reused")))
+            .count();
+        if replaced > 0 {
+            lines.push(format!(
+                "Dead same-named tabs replaced before launch: {replaced}."
+            ));
+        }
+        let kept_live = dead_named
+            .iter()
+            .filter(|(_, tab)| tab["action"] == "kept" && tab["class"] == "live")
+            .map(|(name, tab)| {
+                format!(
+                    "{name} (tab {}, pane {})",
+                    tab["tab_id"].as_str().unwrap_or("?"),
+                    tab["pane_id"].as_str().unwrap_or("?")
+                )
+            })
+            .collect::<Vec<_>>();
+        if !kept_live.is_empty() {
+            lines.push(format!(
+                "Kept live same-named panes (never touched): {}.",
+                kept_live.join("; ")
+            ));
+        }
+    }
     // #1977: Eden refusals are visible in the notice without ever
     // changing the restore exit class; the lanes still revived.
     let mut eden_refused_slots: Vec<String> = Vec::new();
@@ -4345,7 +4894,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
             } else if let Some(Err(reason)) = &bind {
                 json!({"name": name, "action": "refused", "reason": reason, "slot_bind": {"action": "refused"}})
             } else {
-                recover_agent(&manager, name, options)
+                recover_agent(&manager, client, config, &names, name, options)
             };
             if let Some(Ok(verified)) = &bind {
                 row["slot_bind"] = verified.clone();
@@ -4479,7 +5028,7 @@ pub fn restore<A: ManagedApi + ?Sized>(
                 }
             }
             eprintln!("agentctl restore: restoring {name}");
-            let mut row = recover_agent(&manager, name, options);
+            let mut row = recover_agent(&manager, client, config, &names, name, options);
             if let Some(Ok(verified)) = &bind {
                 row["slot_bind"] = verified.clone();
             }
@@ -4548,14 +5097,21 @@ pub fn restore<A: ManagedApi + ?Sized>(
     // duplicates a revived lane's tab is closed. Registered panes and
     // running programs are never touched.
     if !options.dry_run {
+        // The coordinator's disposition is read beside the lanes'
+        // (#2882): its duplicate closes under the same rules.
+        let disposition_of_row = |row: &Value| match row["action"].as_str().unwrap_or_default() {
+            "revived" | "promoted" => "resumed-in-place",
+            "revived-fresh" => "resumed-fresh",
+            "excluded" | "skipped" => "parked",
+            _ => "failed",
+        };
+        if report["coordinator"].is_object() {
+            let disposition = disposition_of_row(&report["coordinator"]);
+            report["coordinator"]["disposition"] = json!(disposition);
+        }
         if let Some(rows) = report["agents"].as_array_mut() {
             for row in rows.iter_mut() {
-                let disposition = match row["action"].as_str().unwrap_or_default() {
-                    "revived" | "promoted" => "resumed-in-place",
-                    "revived-fresh" => "resumed-fresh",
-                    "excluded" | "skipped" => "parked",
-                    _ => "failed",
-                };
+                let disposition = disposition_of_row(row);
                 row["disposition"] = json!(disposition);
             }
         }
@@ -4563,208 +5119,413 @@ pub fn restore<A: ManagedApi + ?Sized>(
         let mut tidy = Vec::new();
         // The tidy is tab hygiene on the auto-restored shells (#2807 M3): it
         // follows the tab_hygiene duty, acts only in the registry's own
-        // workspace, reads every record or nothing, needs label AND cwd to
-        // call a shell a duplicate, and re-checks each close from fresh reads.
+        // workspace, reads every record or nothing, classifies dead
+        // panes and dead tabs with the sweep's rules (#2882), and
+        // re-checks each close from fresh reads.
         let own = if config.duties.tab_hygiene {
-            resolve_own_label(client, registry)
+            prove_own_workspace(client, &manager, registry, config, &names)
         } else {
             Err("tab_hygiene duty off".to_owned())
         };
-        let records: std::result::Result<Vec<(String, Value)>, String> = names
-            .iter()
-            .map(|name| {
-                manager
-                    .census_record(name)
-                    .map(|status| (name.clone(), status))
-                    .map_err(|error| format!("record {name} unreadable: {error}"))
-            })
-            .collect();
-        match (own, records) {
-            (Err(reason), _) | (_, Err(reason)) => tidy.push(tidy_skip(&reason)),
-            (Ok(own), Ok(records)) => match client.panes_in_workspace(&own) {
-                Err(error) => tidy.push(tidy_skip(&format!(
-                    "workspace pane listing unreadable: {error}"
-                ))),
-                Ok(panes)
-                    if !records.iter().any(|(_, status)| {
-                        status["workspace_id"].as_str() == Some(own.as_str())
-                            && status["pane_id"]
-                                .as_str()
-                                .is_some_and(|pane| panes.iter().any(|found| found.pane_id == pane))
-                    }) =>
-                {
-                    tidy.push(tidy_skip(&format!(
-                        "workspace {own} holds no verified claim of ours"
-                    )));
-                }
-                Ok(_)
-                    if config
-                        .coordinator
-                        .as_deref()
-                        .and_then(|name| records.iter().find(|(record, _)| record == name))
-                        .and_then(|(_, status)| status["workspace_id"].as_str())
-                        .is_some_and(|workspace| workspace != own) =>
-                {
-                    tidy.push(tidy_skip(
-                        "policy label and the coordinator's workspace disagree",
-                    ));
-                }
-                Ok(panes) => {
-                    let claimed: std::collections::BTreeSet<String> = records
+        match own {
+            Err(reason) => tidy.push(tidy_skip(&reason)),
+            Ok((own, records, panes)) => {
+                let claimed: std::collections::BTreeSet<String> = records
+                    .iter()
+                    .filter_map(|(_, status)| status["pane_id"].as_str().map(str::to_owned))
+                    .collect();
+                // A tab a record names as its tab or headless viewer is
+                // claimed (#2214, #2807 S18): the tidy never parks or
+                // closes in it, so a duplicate sharing a resumed lane's
+                // own tab is kept too.
+                let claimed_tabs: std::collections::BTreeSet<String> = records
+                    .iter()
+                    .flat_map(|(_, status)| {
+                        [status["viewer_tab_id"].as_str(), status["tab_id"].as_str()]
+                    })
+                    .flatten()
+                    .map(str::to_owned)
+                    .collect();
+                let cwd_of = |name: &str| {
+                    records
                         .iter()
-                        .filter_map(|(_, status)| status["pane_id"].as_str().map(str::to_owned))
-                        .collect();
-                    // A tab a record names as its tab or headless viewer is
-                    // claimed (#2214, #2807 S18): the tidy never parks or
-                    // closes in it, so a duplicate sharing a resumed lane's
-                    // own tab is kept too.
-                    let claimed_tabs: std::collections::BTreeSet<String> = records
+                        .find(|(record, _)| record == name)
+                        .and_then(|(_, s)| s["cwd"].as_str().map(str::to_owned))
+                };
+                let pane_of = |name: &str| {
+                    records
                         .iter()
-                        .flat_map(|(_, status)| {
-                            [status["viewer_tab_id"].as_str(), status["tab_id"].as_str()]
-                        })
-                        .flatten()
-                        .map(str::to_owned)
-                        .collect();
-                    let cwd_of = |name: &str| {
-                        records
-                            .iter()
-                            .find(|(record, _)| record == name)
-                            .and_then(|(_, s)| s["cwd"].as_str().map(str::to_owned))
+                        .find(|(record, _)| record == name)
+                        .and_then(|(_, s)| s["pane_id"].as_str().map(str::to_owned))
+                };
+                let disposition_of = |name: &str| {
+                    std::iter::once(&report["coordinator"])
+                        .chain(report["agents"].as_array().into_iter().flatten())
+                        .find(|row| row["name"].as_str() == Some(name))
+                        .and_then(|row| row["disposition"].as_str().map(str::to_owned))
+                };
+                // One tidy action: park-label a pane, or close a
+                // duplicate idle shell, a dead pane, or a dead tab
+                // (#2882), each re-checked from fresh reads below.
+                enum TidyAction {
+                    Park(crate::client::Pane, String, String),
+                    ClosePane {
+                        pane: crate::client::Pane,
+                        cwd: String,
+                        terminal: Option<String>,
+                        lane: String,
+                        dead: bool,
+                    },
+                    CloseTab {
+                        tab: String,
+                        lane: String,
+                    },
+                }
+                let mut actions: Vec<TidyAction> = Vec::new();
+                // Parked labelling keeps its existing rule: an idle
+                // shell naming a parked lane in its exact directory.
+                for pane in &panes {
+                    if claimed.contains(&pane.pane_id) || claimed_tabs.contains(&pane.tab_id) {
+                        continue;
+                    }
+                    if !client.pane_is_idle_shell(&pane.pane_id).unwrap_or(false) {
+                        continue;
+                    }
+                    let Ok(info) = client.pane_info(&pane.pane_id) else {
+                        continue;
                     };
-                    let pane_of = |name: &str| {
-                        records
-                            .iter()
-                            .find(|(record, _)| record == name)
-                            .and_then(|(_, s)| s["pane_id"].as_str().map(str::to_owned))
-                    };
-                    let related = |left: &str, right: &str| {
-                        !left.is_empty()
-                            && !right.is_empty()
-                            && (left == right
-                                || left.starts_with(&format!("{right}/"))
-                                || right.starts_with(&format!("{left}/")))
-                    };
-                    let disposition_of = |name: &str| {
-                        report["agents"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .find(|row| row["name"].as_str() == Some(name))
-                            .and_then(|row| row["disposition"].as_str().map(str::to_owned))
-                    };
-                    // (pane, cwd, terminal at plan time, lane, close?)
-                    type TidyAction = (crate::client::Pane, String, Option<String>, String, bool);
-                    let mut actions: Vec<TidyAction> = Vec::new();
-                    for pane in panes {
-                        if claimed.contains(&pane.pane_id) || claimed_tabs.contains(&pane.tab_id) {
-                            continue;
-                        }
-                        if !client.pane_is_idle_shell(&pane.pane_id).unwrap_or(false) {
-                            continue;
-                        }
-                        let Ok(info) = client.pane_info(&pane.pane_id) else {
-                            continue;
-                        };
-                        // The label is read from the tab the listing named,
-                        // and only when `pane get` agrees (#2807 S2).
-                        if info.tab_id.as_deref() != Some(pane.tab_id.as_str()) {
-                            continue;
-                        }
-                        let label = client.tab_label(&pane.tab_id).unwrap_or_default();
-                        if label.starts_with("parked:") {
-                            continue;
-                        }
-                        // Parked labelling is only for lanes that did not
-                        // come back (excluded/skipped); a duplicate of a lane
-                        // that DID resume must be closed below, not labelled.
-                        let parked_lane = names.iter().find(|name| {
-                            label == **name
-                                && cwd_of(name).as_deref() == Some(info.cwd.as_str())
-                                && disposition_of(name).as_deref() == Some("parked")
-                        });
-                        if let Some(name) = parked_lane {
-                            actions.push((pane, info.cwd, info.terminal_id, name.clone(), false));
-                            continue;
-                        }
-                        let duplicate = names.iter().find(|name| {
-                            label == **name
-                                && cwd_of(name).is_some_and(|cwd| related(&info.cwd, &cwd))
-                                && pane_of(name).is_some_and(|pane| claimed.contains(&pane))
-                                && matches!(
-                                    disposition_of(name).as_deref(),
-                                    Some("resumed-in-place" | "resumed-fresh")
-                                )
-                        });
-                        if let Some(name) = duplicate {
-                            actions.push((pane, info.cwd, info.terminal_id, name.clone(), true));
+                    // The label is read from the tab the listing named,
+                    // and only when `pane get` agrees (#2807 S2).
+                    if info.tab_id.as_deref() != Some(pane.tab_id.as_str()) {
+                        continue;
+                    }
+                    let label = client.tab_label(&pane.tab_id).unwrap_or_default();
+                    if label.starts_with("parked:") {
+                        continue;
+                    }
+                    let parked_lane = names.iter().find(|name| {
+                        label == **name
+                            && cwd_of(name).as_deref() == Some(info.cwd.as_str())
+                            && disposition_of(name).as_deref() == Some("parked")
+                    });
+                    if let Some(name) = parked_lane {
+                        actions.push(TidyAction::Park(pane.clone(), info.cwd, name.clone()));
+                    }
+                }
+                // Duplicates, dead panes and dead tabs of resumed
+                // lanes (the coordinator included) classify with
+                // the sweep's rules (#2882).
+                if let Ok(labels) = client.tab_labels(&own) {
+                    if let Ok((seats, viewers)) =
+                        reload_seats(client, &manager, registry, Some(&panes))
+                    {
+                        let viewer_tabs: Vec<String> =
+                            viewers.iter().map(|(_, tab)| tab.clone()).collect();
+                        for name in &names {
+                            if !matches!(
+                                disposition_of(name).as_deref(),
+                                Some("resumed-in-place" | "resumed-fresh")
+                            ) || !pane_of(name).is_some_and(|pane| claimed.contains(&pane))
+                            {
+                                continue;
+                            }
+                            let Some((_, record)) =
+                                records.iter().find(|(record, _)| record == name)
+                            else {
+                                continue;
+                            };
+                            let mut tab_order: Vec<String> = Vec::new();
+                            for pane in &panes {
+                                if labels.get(&pane.tab_id).map(String::as_str)
+                                    == Some(name.as_str())
+                                    && !tab_order.contains(&pane.tab_id)
+                                {
+                                    tab_order.push(pane.tab_id.clone());
+                                }
+                            }
+                            for tab in labels.keys() {
+                                if labels.get(tab).map(String::as_str) == Some(name.as_str())
+                                    && !tab_order.contains(tab)
+                                {
+                                    tab_order.push(tab.clone());
+                                }
+                            }
+                            for tab in tab_order {
+                                if labels
+                                    .get(&tab)
+                                    .is_some_and(|label| label.starts_with("parked:"))
+                                {
+                                    continue;
+                                }
+                                let occupants: Vec<&crate::client::Pane> =
+                                    panes.iter().filter(|pane| pane.tab_id == tab).collect();
+                                // A tab holding a claimed seat is
+                                // never closed in.
+                                if occupants.iter().any(|pane| claimed.contains(&pane.pane_id)) {
+                                    continue;
+                                }
+                                let mut pane_facts = Vec::new();
+                                for occupant in &occupants {
+                                    let info = client.pane_info(&occupant.pane_id).ok();
+                                    let claimed_by_other = seats.iter().any(|seat| {
+                                        seat.agent != *name
+                                            && (seat.pane_id.as_deref()
+                                                == Some(occupant.pane_id.as_str())
+                                                || seat.tab_id.as_deref() == Some(tab.as_str()))
+                                    }) || viewers
+                                        .iter()
+                                        .any(|(owner, viewer)| owner != name && viewer == &tab);
+                                    let agent_reported =
+                                        info.as_ref().is_some_and(|info| info.agent.is_some());
+                                    let probe =
+                                        info.is_some() && !claimed_by_other && !agent_reported;
+                                    let (idle_shell, composer_text, composer_readable) = if probe {
+                                        let idle = client
+                                            .pane_is_idle_shell(&occupant.pane_id)
+                                            .map_err(|error| error.to_string());
+                                        let (text, readable) = match client
+                                            .read_screen_with_runtime(
+                                                &occupant.pane_id,
+                                                &crate::agent::SystemRuntime::default(),
+                                            ) {
+                                            Ok(screen) => {
+                                                (crate::tabs::composer_holds_text(&screen), true)
+                                            }
+                                            Err(_) => (false, false),
+                                        };
+                                        (idle, text, readable)
+                                    } else {
+                                        (Err("not probed".to_owned()), false, false)
+                                    };
+                                    pane_facts.push(crate::tabs::DeadNamedPaneFacts {
+                                        pane_id: occupant.pane_id.clone(),
+                                        terminal_id: info
+                                            .as_ref()
+                                            .and_then(|info| info.terminal_id.clone()),
+                                        cwd: info
+                                            .as_ref()
+                                            .map(|info| info.cwd.clone())
+                                            .unwrap_or_default(),
+                                        agent_reported,
+                                        idle_shell,
+                                        process_missing: client
+                                            .pane_process_missing(&occupant.pane_id)
+                                            .unwrap_or(false),
+                                        composer_text,
+                                        composer_readable,
+                                    });
+                                }
+                                let tab_report = occupants.is_empty().then(|| {
+                                    client.tab_info(&tab).map_err(|error| error.to_string())
+                                });
+                                let facts = crate::tabs::DeadNamedTabFacts {
+                                    tab_id: tab.clone(),
+                                    panes: pane_facts,
+                                    is_recorded_tab: record["tab_id"].as_str()
+                                        == Some(tab.as_str()),
+                                    is_viewer_tab: record["viewer_tab_id"].as_str()
+                                        == Some(tab.as_str()),
+                                    listed: true,
+                                    tab_report,
+                                    seats: seats.clone(),
+                                    viewer_tabs: viewer_tabs.clone(),
+                                    restoring: name.clone(),
+                                    record_cwd: cwd_of(name).unwrap_or_default(),
+                                };
+                                let class = crate::tabs::classify_dead_named_tab(&facts, &own);
+                                match class {
+                                    crate::tabs::DeadNamedClass::Reusable
+                                    | crate::tabs::DeadNamedClass::DeadPane => {
+                                        let fact = &facts.panes[0];
+                                        let pane = occupants[0].clone();
+                                        actions.push(TidyAction::ClosePane {
+                                            pane,
+                                            cwd: fact.cwd.clone(),
+                                            terminal: fact.terminal_id.clone(),
+                                            lane: name.clone(),
+                                            dead: class == crate::tabs::DeadNamedClass::DeadPane,
+                                        });
+                                    }
+                                    crate::tabs::DeadNamedClass::DeadTab => {
+                                        actions.push(TidyAction::CloseTab {
+                                            tab,
+                                            lane: name.clone(),
+                                        });
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
                     }
-                    let snapshotting = client.snapshots_reads();
-                    for (pane, cwd, terminal, lane, close) in actions {
-                        tidy_before_act(&pane.pane_id);
-                        let tab = pane.tab_id.clone();
-                        // Re-check from fresh reads, the volatile ones last
-                        // (#2807 §5.E): records, `pane get`, idle shell, screen.
-                        let claimed_now = reload_seats(client, &manager, registry, None).map(
-                            |(seats, viewers)| {
-                                seats.iter().any(|seat| {
-                                    seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
-                                        || seat.tab_id.as_deref() == Some(tab.as_str())
-                                }) || viewers.iter().any(|(_, viewer)| *viewer == tab)
-                            },
-                        );
-                        if !close {
-                            let refused = match claimed_now {
-                                Ok(false) => None,
-                                Ok(true) => {
-                                    Some("a record now names the pane or its tab".to_owned())
-                                }
-                                Err(error) => Some(format!("registry reload failed: {error}")),
-                            };
-                            // Re-read the pane's tab just before renaming
-                            // (#2807 S2).
-                            let refused = refused.or_else(|| {
-                                (!client
-                                    .pane_info(&pane.pane_id)
-                                    .is_ok_and(|info| info.tab_id.as_deref() == Some(tab.as_str())))
-                                .then(|| "the pane left its tab".to_owned())
+                }
+                let snapshotting = client.snapshots_reads();
+                for action in actions {
+                    let (pane, cwd, terminal, lane, close, dead) = match action {
+                        TidyAction::Park(pane, cwd, lane) => (pane, cwd, None, lane, false, false),
+                        TidyAction::ClosePane {
+                            pane,
+                            cwd,
+                            terminal,
+                            lane,
+                            dead,
+                        } => (pane, cwd, terminal, lane, true, dead),
+                        TidyAction::CloseTab { tab, lane } => {
+                            tidy_before_act(&tab);
+                            if !config.close_bare_shells || snapshotting {
+                                tidy.push(json!({
+                                    "tab_id": tab, "action": "kept",
+                                    "reason": (if snapshotting {
+                                        "the client snapshots reads"
+                                    } else {
+                                        "close_bare_shells is off"
+                                    }),
+                                }));
+                                continue;
+                            }
+                            // The tab report is read last (#2807).
+                            let scoped_fresh = client.panes_in_workspace(&own);
+                            let listed = client
+                                .tab_labels(&own)
+                                .map(|labels| labels.keys().cloned().collect())
+                                .map_err(|error| error.to_string());
+                            let seats_fresh = reload_seats(
+                                client,
+                                &manager,
+                                registry,
+                                scoped_fresh.as_deref().ok(),
+                            )
+                            .map(|(seats, viewers)| {
+                                (
+                                    seats,
+                                    viewers.into_iter().map(|(_, viewer)| viewer).collect(),
+                                )
                             });
-                            if let Some(reason) = refused {
-                                tidy.push(json!({
-                                    "pane_id": pane.pane_id, "tab_id": tab,
-                                    "action": "kept", "reason": reason,
-                                }));
-                            } else if client.rename_tab(&tab, &format!("parked: {lane}")).is_ok() {
-                                tidy.push(json!({
-                                    "pane_id": pane.pane_id, "tab_id": tab, "cwd": cwd,
-                                    "action": "labelled-parked", "lane": lane,
-                                }));
+                            let report_read =
+                                client.tab_info(&tab).map_err(|error| error.to_string());
+                            let fresh = crate::tabs::FreshTab {
+                                seats: seats_fresh,
+                                scoped_panes: scoped_fresh.map_err(|error| error.to_string()),
+                                listed,
+                                report: report_read,
+                            };
+                            match crate::tabs::recheck_close_dead_named_tab(
+                                &tab, &own, &lane, &fresh,
+                            ) {
+                                Err(reason) => tidy.push(json!({
+                                    "tab_id": tab, "action": "kept", "reason": reason,
+                                })),
+                                Ok(()) => {
+                                    if client.close_tab(&tab).is_ok() {
+                                        tidy.push(json!({
+                                            "tab_id": tab,
+                                            "action": "closed-duplicate", "lane": lane,
+                                            "proof": crate::tabs::DeadNamedClass::DeadTab.reason(),
+                                        }));
+                                    }
+                                }
                             }
                             continue;
                         }
-                        if !config.close_bare_shells || snapshotting {
-                            tidy.push(json!({
-                                "pane_id": pane.pane_id, "tab_id": tab, "action": "kept",
-                                "reason": (if snapshotting {
-                                    "the client snapshots reads"
-                                } else {
-                                    "close_bare_shells is off"
-                                }),
-                            }));
-                            continue;
-                        }
-                        let planned = crate::tabs::PaneFacts {
-                            pane_id: pane.pane_id.clone(),
-                            tab_id: tab.clone(),
-                            workspace_id: own.clone(),
-                            label: None,
-                            idle_shell: true,
-                            composer_text: false,
-                            foreground: String::new(),
-                            cwd: cwd.clone(),
-                            terminal_id: terminal.clone(),
+                    };
+                    tidy_before_act(&pane.pane_id);
+                    let tab = pane.tab_id.clone();
+                    // Re-check from fresh reads, the volatile ones last
+                    // (#2807 §5.E): records, `pane get`, idle shell, screen.
+                    let claimed_now =
+                        reload_seats(client, &manager, registry, None).map(|(seats, viewers)| {
+                            seats.iter().any(|seat| {
+                                seat.pane_id.as_deref() == Some(pane.pane_id.as_str())
+                                    || seat.tab_id.as_deref() == Some(tab.as_str())
+                            }) || viewers.iter().any(|(_, viewer)| *viewer == tab)
+                        });
+                    if !close {
+                        let refused = match claimed_now {
+                            Ok(false) => None,
+                            Ok(true) => Some("a record now names the pane or its tab".to_owned()),
+                            Err(error) => Some(format!("registry reload failed: {error}")),
                         };
+                        // Re-read the pane's tab just before renaming
+                        // (#2807 S2).
+                        let refused = refused.or_else(|| {
+                            (!client
+                                .pane_info(&pane.pane_id)
+                                .is_ok_and(|info| info.tab_id.as_deref() == Some(tab.as_str())))
+                            .then(|| "the pane left its tab".to_owned())
+                        });
+                        if let Some(reason) = refused {
+                            tidy.push(json!({
+                                "pane_id": pane.pane_id, "tab_id": tab,
+                                "action": "kept", "reason": reason,
+                            }));
+                        } else if client.rename_tab(&tab, &format!("parked: {lane}")).is_ok() {
+                            tidy.push(json!({
+                                "pane_id": pane.pane_id, "tab_id": tab, "cwd": cwd,
+                                "action": "labelled-parked", "lane": lane,
+                            }));
+                        }
+                        continue;
+                    }
+                    if !config.close_bare_shells || snapshotting {
+                        tidy.push(json!({
+                            "pane_id": pane.pane_id, "tab_id": tab, "action": "kept",
+                            "reason": (if snapshotting {
+                                "the client snapshots reads"
+                            } else {
+                                "close_bare_shells is off"
+                            }),
+                        }));
+                        continue;
+                    }
+                    let planned = crate::tabs::PaneFacts {
+                        pane_id: pane.pane_id.clone(),
+                        tab_id: tab.clone(),
+                        workspace_id: own.clone(),
+                        label: None,
+                        idle_shell: !dead,
+                        composer_text: false,
+                        foreground: String::new(),
+                        cwd: cwd.clone(),
+                        terminal_id: terminal.clone(),
+                    };
+                    let recheck = if dead {
+                        let scoped_sole = client
+                            .panes_in_workspace(&own)
+                            .map(|panes| {
+                                let in_tab: Vec<&crate::client::Pane> =
+                                    panes.iter().filter(|found| found.tab_id == tab).collect();
+                                in_tab.len() == 1 && in_tab[0].pane_id == pane.pane_id
+                            })
+                            .map_err(|error| error.to_string());
+                        let (composer_text, composer_readable) = match client
+                            .read_screen_with_runtime(
+                                &pane.pane_id,
+                                &crate::agent::SystemRuntime::default(),
+                            ) {
+                            Ok(screen) => (crate::tabs::composer_holds_text(&screen), true),
+                            Err(_) => (false, false),
+                        };
+                        let fresh = crate::tabs::FreshDeadPane {
+                            claimed: claimed_now,
+                            scoped_sole_pane: scoped_sole,
+                            located: client
+                                .pane_info(&pane.pane_id)
+                                .map(|info| {
+                                    (
+                                        info.workspace_id.clone(),
+                                        info.tab_id.clone(),
+                                        info.terminal_id.clone(),
+                                        info.agent.is_some(),
+                                    )
+                                })
+                                .map_err(|error| error.to_string()),
+                            process_missing: client
+                                .pane_process_missing(&pane.pane_id)
+                                .map_err(|error| error.to_string()),
+                            composer_text,
+                            composer_readable,
+                        };
+                        crate::tabs::recheck_close_dead_pane(&planned, &own, &fresh)
+                    } else {
                         let info = client.pane_info(&pane.pane_id);
                         let fresh = crate::tabs::FreshPane {
                             claimed: claimed_now,
@@ -4789,23 +5550,27 @@ pub fn restore<A: ManagedApi + ?Sized>(
                                 Err(_) => true,
                             },
                         };
-                        if let Err(reason) = crate::tabs::recheck_close_pane(&planned, &own, &fresh)
-                        {
-                            tidy.push(json!({
-                                "pane_id": pane.pane_id, "tab_id": tab,
-                                "action": "kept", "reason": reason,
-                            }));
-                            continue;
+                        crate::tabs::recheck_close_pane(&planned, &own, &fresh)
+                    };
+                    if let Err(reason) = recheck {
+                        tidy.push(json!({
+                            "pane_id": pane.pane_id, "tab_id": tab,
+                            "action": "kept", "reason": reason,
+                        }));
+                        continue;
+                    }
+                    if client.close_pane(&pane.pane_id).is_ok() {
+                        let mut row = json!({
+                            "pane_id": pane.pane_id, "tab_id": tab, "cwd": cwd,
+                            "action": "closed-duplicate", "lane": lane,
+                        });
+                        if dead {
+                            row["proof"] = json!(crate::tabs::DeadNamedClass::DeadPane.reason());
                         }
-                        if client.close_pane(&pane.pane_id).is_ok() {
-                            tidy.push(json!({
-                                "pane_id": pane.pane_id, "tab_id": tab, "cwd": cwd,
-                                "action": "closed-duplicate", "lane": lane,
-                            }));
-                        }
+                        tidy.push(row);
                     }
                 }
-            },
+            }
         }
         report["tidy"] = json!(tidy);
     }
@@ -4876,6 +5641,13 @@ pub fn restore<A: ManagedApi + ?Sized>(
         .map(|row| row["warning"].clone())
         .collect();
     report["fresh_starts"] = json!(fresh_starts);
+    // #2882: the summary counts the dead same-named tabs the sweep
+    // replaced (closed before launch or reused for the launch).
+    report["replaced_dead_tabs"] = json!(std::iter::once(&report["coordinator"])
+        .chain(report["agents"].as_array().into_iter().flatten())
+        .flat_map(|row| row["dead_named_tabs"].as_array().into_iter().flatten())
+        .filter(|row| matches!(row["action"].as_str(), Some("closed" | "reused")))
+        .count());
     // Lanes carried forward from the killed attempt's partial report
     // (#1934), named so the boot log shows the restart resumed.
     report["resumed_lanes"] = json!(report["agents"]

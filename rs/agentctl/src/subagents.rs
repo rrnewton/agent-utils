@@ -20779,6 +20779,15 @@ pub(crate) mod tests {
         /// from now on, set by a test hook that cannot reach the Fake (#2807).
         pub(crate) static TERMINAL_SWAP: std::cell::RefCell<Option<(String, String)>> =
             const { std::cell::RefCell::new(None) };
+        /// Panes a foreground process started in, set by a test hook
+        /// that cannot reach the Fake (#2882): the idle-shell proofs
+        /// stop proving them.
+        pub(crate) static PROCESS_STARTED_PANES: std::cell::RefCell<BTreeSet<String>> =
+            const { std::cell::RefCell::new(BTreeSet::new()) };
+        /// Panes whose composer gained unsent text, set by a test
+        /// hook that cannot reach the Fake (#2882).
+        pub(crate) static COMPOSER_TEXT_PANES: std::cell::RefCell<BTreeSet<String>> =
+            const { std::cell::RefCell::new(BTreeSet::new()) };
     }
 
     pub(crate) struct Fake {
@@ -21440,6 +21449,11 @@ pub(crate) mod tests {
             }
             self.read_sources.lock().unwrap().push(source.to_owned());
             self.read_instants.lock().unwrap().push(Instant::now());
+            if source == "visible"
+                && COMPOSER_TEXT_PANES.with(|panes| panes.borrow().contains(pane))
+            {
+                return Ok("❯ half-typed message\n".to_owned());
+            }
             if self.fail_read.load(Ordering::Relaxed) {
                 return Err(AdapterError::unavailable("capture failed"));
             }
@@ -22313,9 +22327,12 @@ pub(crate) mod tests {
                 ))
             }
         }
-        fn pane_is_idle_shell(&self, _: &str) -> AdapterResult<bool> {
-            Ok(!self.custom_alive.load(Ordering::Relaxed)
-                && self.custom_at_idle_shell.load(Ordering::Relaxed))
+        fn pane_is_idle_shell(&self, pane: &str) -> AdapterResult<bool> {
+            Ok(
+                !PROCESS_STARTED_PANES.with(|panes| panes.borrow().contains(pane))
+                    && !self.custom_alive.load(Ordering::Relaxed)
+                    && self.custom_at_idle_shell.load(Ordering::Relaxed),
+            )
         }
         fn pane_foreground_argv(&self, pane: &str) -> AdapterResult<Vec<Vec<String>>> {
             if let Some(argv) = self.foreground_argv.lock().unwrap().get(pane) {
@@ -22381,10 +22398,11 @@ pub(crate) mod tests {
             if self.fail_shell_proof.load(Ordering::Relaxed) {
                 return Err(AdapterError::unavailable("injected procfs proof failure"));
             }
-            let proof = (self.dead_panes.lock().unwrap().contains(pane)
-                || (!self.custom_alive.load(Ordering::Relaxed)
-                    && self.custom_at_idle_shell.load(Ordering::Relaxed))
-                    && !self.fresh_presentations.load(Ordering::Relaxed))
+            let proof = (!PROCESS_STARTED_PANES.with(|panes| panes.borrow().contains(pane))
+                && (self.dead_panes.lock().unwrap().contains(pane)
+                    || (!self.custom_alive.load(Ordering::Relaxed)
+                        && self.custom_at_idle_shell.load(Ordering::Relaxed))
+                        && !self.fresh_presentations.load(Ordering::Relaxed)))
             .then(|| PaneShellProof {
                 identity: self.foreign_shell_identity.lock().unwrap().clone(),
                 executable_path: self.foreign_shell_path.lock().unwrap().clone(),

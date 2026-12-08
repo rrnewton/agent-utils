@@ -743,7 +743,13 @@ arguments and conversation (`split_conversation`, `fresh_arguments`,
 `replay_arguments` in `rs/agentctl/src/harness/mod.rs`; replay in
 `rs/agentctl/src/subagents/launch_spec.rs`, revive in
 `rs/agentctl/src/subagents/revive.rs`, team restore in
-`rs/agentctl/src/restore.rs`).
+`rs/agentctl/src/restore.rs`). Before each launch, restore replaces
+the dead same-named tabs Herdr auto-restored (#2882
+agentctl-restore-replaces-dead-named-tabs): a proven idle shell is
+reused, dead panes and zero-pane tabs close, and live, composer-held
+or unproven tabs are kept and reported. That sweep is
+harness-neutral terminal mechanics, identical for every harness
+below, so it changes no cell.
 
 - **Claude Code**: supported — selectors (`--session-id`, `--resume`,
   `--continue`, `-r`, `-c`) are split, refused when ambiguous, and
