@@ -51533,6 +51533,7 @@ def _eden_manager_runner(
 #: Socket-connect seam for the daemon probe (#2758): a plain Unix
 #: socket connect, never a signal to the daemon pid.
 _eden_socket_connect = eden.socket_connect
+
 #: Sapling configuration that keeps a removal-path call off commit
 #: cloud and prefetch (#2827). Every key exists in Sapling 4.4.2
 #: (help text, ``sl config`` readback, and the extension-disable
@@ -56243,7 +56244,9 @@ def _wait_or_default(args: argparse.Namespace, default: float) -> float:
     including 0, now means exactly what it says everywhere.
     """
 
-    if getattr(args, "wait_lock_defaulted", False):
+    if getattr(args, "wait_lock_defaulted", False) or (
+        getattr(args, "wait_lock", None) is None
+    ):
         return default
     return float(args.wait_lock)
 
@@ -79365,7 +79368,7 @@ def _cmd_remove_in_scope(
     # gets one here.
     remove_budget = getattr(args, "_remove_lock_budget", None)
     if remove_budget is None and (agent_batch is None or single_item):
-        remove_budget = _RemoveLockBudget(total=float(args.wait_lock))
+        remove_budget = _RemoveLockBudget(total=_resolved_wait_seconds(args.wait_lock))
         if wait_deadline is not None:
             remove_budget.spent_waiting = max(
                 0.0,
@@ -81046,7 +81049,7 @@ def _remove_validate_batch_in_scope(
     # the post-fence takes wait their own fenced bound instead.
     remove_budget = getattr(args, "_remove_lock_budget", None)
     if remove_budget is None:
-        remove_budget = _RemoveLockBudget(total=float(args.wait_lock))
+        remove_budget = _RemoveLockBudget(total=_resolved_wait_seconds(args.wait_lock))
         preset_deadline = getattr(args, "_wait_deadline", None)
         if preset_deadline is not None:
             remove_budget.spent_waiting = max(
