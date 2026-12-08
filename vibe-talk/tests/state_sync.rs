@@ -2296,11 +2296,12 @@ fn every_condition_has_a_bound_and_a_step() {
         );
     }
     assert!(
-        CONDITIONS
+        !CONDITIONS
             .iter()
             .any(|(name, _, _)| name.starts_with("cold view")),
-        "the cold-view condition the cold test executes is listed"
+        "the cold-view condition is fixed, not listed"
     );
     // S2 removed the behind-failure and flat-owed conditions by fixing them; the
-    // retry cases above are their proof now, not entries here.
+    // retry cases above are their proof now, not entries here. S1's cold step
+    // (`#2848`) did the same for the cold view: the cold test above is its proof.
 }
