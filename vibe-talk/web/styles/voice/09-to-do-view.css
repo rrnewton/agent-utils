@@ -1930,6 +1930,9 @@ li[data-labels-below] > .meta > .label-chips {
    wide, it spans the bar exactly. No scrollbar is drawn, because one would add to its height and
    cover the first row; the button cut off at its end says there is more. */
 #link-kinds {
+  /* Stood by measurement in `placeLinkKinds` (rowlinks.ts): centred under
+     Links where the row fits centred, aligned to the bar end it would cross
+     where it does not. This formula is the standing before that measure. */
   --links-mid: calc(2px + var(--search-disc) + var(--glass-clear) + var(--bar-gap) + 1.5 * var(--toggle-hit) + 4.5rem);
   position: absolute;
   top: calc(100% + 1px + var(--kinds-gap));

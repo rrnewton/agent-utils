@@ -197,7 +197,13 @@ test("`#2927 goto-message`: what resolves to nothing stays in the open modal wit
 test("`#2927 goto-message`: the bar button opens the modal, carries the chord for assistive tech, and the list of keys names the chord on the reader's keyboard", async () => {
   const page = await gotoPage();
   const button = page.el("goto-message-open");
-  assert.equal(button.hidden, false, "the Go to message button is not on the bar");
+  // The button stands in the open search bar, not floating beside the closed
+  // glass: floating there it took the glass's corner and stood the glass over
+  // the thread list's heading.
+  assert.equal(button.hidden, true, "the Go to message button floats beside the closed glass");
+  await page.el("search-toggle").dispatch("click");
+  await page.settle();
+  assert.equal(button.hidden, false, "the Go to message button is not on the open bar");
   assert.match(button.getAttribute("aria-keyshortcuts") || "", /Control\+Meta\+M/, "the button does not carry the chord");
   await button.dispatch("click");
   await page.settle();

@@ -1864,7 +1864,7 @@ LINK_VIEW_JS = """() => {""" + FLOAT_HELPERS_JS + """
 
 # `#212 link-filter`. The kinds of link under Links, as drawn: shown, PRs, Commits, Actions, Issues, Files
 # then Other (`#266 link-filter-kinds`), in a row below the bar and under the Links icon — centred on it,
-# or right-aligned under the bar's end where centred would run past that end, and only then — wholly
+# or aligned under the bar's end where centred would run past that end, and only then — wholly
 # inside the viewport and never wider than the bar, scrolling sideways where its buttons are wider than
 # that, and the page never wider than the screen; each, once scrolled to as a swipe or the focus would
 # scroll it, wholly inside the row and the screen, a target at least 44px each way every point of which
@@ -1884,10 +1884,18 @@ KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
     if (r.top - b.bottom > 8) problems.push(`the kinds float ${(r.top - b.bottom).toFixed(1)}px below the bar, not under it`);
     if (r.left > mid || r.right < mid) problems.push('the kinds are not under the Links icon');
     const centred = Math.abs(rowMid - mid) <= 1;
-    if (!centred && Math.abs(r.right - b.right) > 2) {
+    // Centred where the row fits centred inside the bar; where centred would
+    // cross a bar end, aligned to that end (the right end as drawn, the left
+    // where Links stands far enough left that centred runs off the screen).
+    const crossesRight = mid + r.width / 2 > b.right + 1;
+    const crossesLeft = mid - r.width / 2 < b.left - 1;
+    if (!centred && crossesRight && Math.abs(r.right - b.right) > 2) {
         problems.push(`the kinds are ${(rowMid - mid).toFixed(1)}px off Links' middle and not right-aligned under the bar's end`);
     }
-    if (!centred && mid + r.width / 2 < b.right - 2 && mid - r.width / 2 >= b.left - 0.5) problems.push('the kinds are right-aligned where centred under Links would fit');
+    if (!centred && crossesLeft && Math.abs(r.left - b.left) > 2) {
+        problems.push(`the kinds are ${(rowMid - mid).toFixed(1)}px off Links' middle and not left-aligned under the bar's end`);
+    }
+    if (!centred && !crossesRight && !crossesLeft) problems.push('the kinds are aligned to a bar end where centred under Links would fit');
     if (r.left < -0.5 || r.right > width + 0.5) problems.push(`the kinds run off the screen: ${r.left.toFixed(1)}..${r.right.toFixed(1)} of ${width}`);
     if (r.width > b.width + 0.5) problems.push(`the kinds are ${r.width.toFixed(1)}px wide under a ${b.width.toFixed(1)}px bar`);
     if (document.documentElement.scrollWidth > width + 0.5) problems.push(`the page is ${document.documentElement.scrollWidth}px wide on a ${width}px screen`);
@@ -1912,7 +1920,7 @@ KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
         for (const fx of [0.04, 0.5, 0.96]) {
             for (const fy of [0.04, 0.5, 0.96]) {
                 const hit = document.elementFromPoint(c.left + c.width * fx, c.top + c.height * fy);
-                if (!hit || !chip.contains(hit)) problems.push(`a tap at (${fx}, ${fy}) of ${label} lands on ${name(hit)}`);
+                if (!hit || !chip.contains(hit)) problems.push(`a tap at (${fx}, ${fy}) of ${label} lands on ${name(hit)} chip ${c.left.toFixed(0)},${c.top.toFixed(0)} ${c.width.toFixed(0)}x${c.height.toFixed(0)} hit ${hit ? JSON.stringify([box(hit).left, box(hit).top, box(hit).width, box(hit).height]) : 'none'} row ${r.left.toFixed(0)},${r.top.toFixed(0)}`);
             }
         }
     });
@@ -1922,7 +1930,9 @@ KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
     document.getElementById('scroll-area').scrollTop = 0;
     const first = [...document.querySelectorAll('#discord-log > li[data-id], #transcript > li')].find(shown);
     if (first && box(first).top < r.bottom - 0.5) problems.push(`the kinds cover ${(r.bottom - box(first).top).toFixed(1)}px of the first row`);
-    return {problems, placement: centred ? 'centred' : 'right-aligned', scrolls, span,
+    const placement = centred ? 'centred' : (crossesRight ? 'right-aligned' : 'left-aligned');
+    const expected = crossesRight ? 'right-aligned' : (crossesLeft ? 'left-aligned' : 'centred');
+    return {problems, placement, expected, scrolls, span,
             chips: chips.map((chip, i) => [said[i], chip.getAttribute('aria-pressed'), chip.querySelector('.link-kind-count')])
                 .filter(([, , count]) => count).map(([name, pressed, count]) => [name, pressed, count.textContent])};
 }"""
@@ -4883,7 +4893,11 @@ def kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
             call = page.evaluate(KINDS_JS, {"pinned": False})
             shot("4-call-view")
             check(not call["problems"], f"{shape}, over the call view: {call['problems']}")
-            check(call["placement"] == "right-aligned", f"{shape}: over the call view the kinds are {call['placement']}")
+            # Centred where centred fits inside the bar, aligned to the end it
+            # would cross where it does not: Links' place beside the glass and
+            # the goto button decides which, shape by shape.
+            check(call["placement"] == call["expected"],
+                  f"{shape}: over the call view the kinds are {call['placement']}, not {call['expected']}")
             tap("#search-toggle")
             until("() => document.getElementById('link-kinds').hidden", "folding the bar over the call left the kinds up")
             check(not errors, f"{shape}: the page threw: {errors}")

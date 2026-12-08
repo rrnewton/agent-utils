@@ -259,11 +259,35 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     });
   }
 
+  /**
+   * Stand the kinds row under Links' own middle, measured: centred on Links
+   * where the row fits centred inside the bar, aligned to the bar end it
+   * would cross where it does not. The bar's buttons wrap to a second row at
+   * narrow widths and the cluster right of Links changes with them (the goto
+   * button beside the glass, `#2927`), which no one CSS formula tracks: at
+   * the narrowest widths Links stands far enough left that a centred row
+   * would run off the screen's left edge.
+   */
+  function placeLinkKinds(): void {
+    const row = el("link-kinds");
+    const links = el("links-filter");
+    if (row.hidden || links.hidden) return;
+    const bar = el("search-float").getBoundingClientRect();
+    const at = links.getBoundingClientRect();
+    const width = row.getBoundingClientRect().width;
+    if (!bar.width || !at.width || !width) return;
+    const centredRight = bar.right - (at.left + at.right) / 2 - width / 2;
+    const right = Math.min(Math.max(centredRight, 0), Math.max(0, bar.width - width));
+    row.style.right = `${right}px`;
+    row.style.transform = "none";
+  }
+
   function renderLinkKinds(): void {
     const up = deps.linksOn() && !el("links-filter").hidden;
     el("link-kinds").hidden = !up;
     if (up) el("screen-main").setAttribute("data-link-kinds", "");
     else el("screen-main").removeAttribute("data-link-kinds");
+    placeLinkKinds();
     for (const { kind, chip } of LINK_KINDS) {
       el(chip).setAttribute("aria-pressed", linkKinds.hidden().has(kind) ? "false" : "true");
     }
@@ -274,10 +298,18 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     for (const { kind, chip } of LINK_KINDS) {
       el(`${chip}-count`).textContent = linkKindCountText(kinds.get(kind) || 0) as string;
     }
+    // The counts widen their chips: the row stands again at its new width.
+    placeLinkKinds();
   }
 
   function hiddenKindNames(counts: Map<string, number>): string {
     return hiddenKindWords(linkKinds.hidden(), counts as never) as string;
+  }
+
+  // The bar wraps and unwraps as the width changes: the kinds row follows
+  // Links' measured middle through it (`placeLinkKinds`).
+  if (typeof ResizeObserver === "function") {
+    new ResizeObserver(() => placeLinkKinds()).observe(el("search-float"));
   }
 
   return {

@@ -223,7 +223,7 @@ def goto_walk(desk: Desk, api: GotoApi) -> None:
             page.click("#welcome-start")
     except Exception:
         pass  # no first-run Welcome on this path
-    page.wait_for_selector("#goto-message-open", state="visible", timeout=10_000)
+    page.wait_for_selector("#search-toggle", state="visible", timeout=10_000)
     desk.wait_for("() => document.querySelectorAll('#discord-log > li[data-id]').length >= 3",
                   "the channel did not open")
     desk.settled()
@@ -262,7 +262,10 @@ def goto_walk(desk: Desk, api: GotoApi) -> None:
     desk.shot("back")
 
     # The bar button and Ctrl+Alt+M open it too; an unknown number stays
-    # in the box with plain words.
+    # in the box with plain words. The button stands in the open search bar,
+    # beside the glass, so the reader opens the bar first.
+    page.click("#search-toggle")
+    page.wait_for_selector("#goto-message-open", state="visible", timeout=10_000)
     page.click("#goto-message-open")
     desk.wait_for("() => !document.getElementById('goto-message').hidden",
                   "the bar button did not open the box")
