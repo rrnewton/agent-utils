@@ -2341,16 +2341,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             // caller's cancellation cut short is named as itself, never
             // blamed on a queue lock nobody held.
             let detail = error.to_string();
-            let waited = if detail.contains("cannot invoke Herdr") {
-                "cancelled while waiting for Herdr (pane resolution or readiness); \
-                 nothing was typed"
+            let waited = if detail.contains("cannot invoke Herdr")
+                || detail.contains("Herdr control operation was cancelled")
+            {
+                CANCELLED_WAITING_HERDR
             } else if detail.contains("composer") {
-                "cancelled while waiting for the composer to clear; nothing was typed"
+                CANCELLED_WAITING_COMPOSER
             } else if detail.contains(TARGET_LOCK_WAIT) {
                 // #2575: the pane's host-wide target lock is not a lock of this queue.
-                "cancelled while waiting for the pane's host-wide target lock; nothing was typed"
+                CANCELLED_WAITING_TARGET_LOCK
             } else {
-                "cancelled while waiting for a lock of queue; nothing was typed"
+                CANCELLED_WAITING_QUEUE_LOCK
             };
             let queue = if waited.contains("lock of queue") {
                 format!(" {}", root.display())
@@ -2544,7 +2545,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
         }
         if deadline.is_some_and(|deadline| runtime.monotonic() >= deadline) {
             blocked = Some(format!(
-                "the drain's {}s deadline passed; the rest stay pending",
+                "the drain's {}s {DRAIN_DEADLINE_PASSED}",
                 options.deadline.unwrap_or_default().as_secs_f64()
             ));
             break 'message;
@@ -2560,7 +2561,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 && deadline.is_some_and(|deadline| runtime.monotonic() >= deadline)
             {
                 blocked = Some(format!(
-                    "the drain's {}s deadline passed; the rest stay pending",
+                    "the drain's {}s {DRAIN_DEADLINE_PASSED}",
                     options.deadline.unwrap_or_default().as_secs_f64()
                 ));
                 break 'message;
@@ -2789,10 +2790,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     let detail = if deadline.is_some_and(|deadline| runtime.monotonic() >= deadline)
                     {
                         format!(
-                            "the send deadline passed while waiting for the pane to become \
-                             ready; the prompt stays pending, safe to send again (agentctl send \
-                             --deadline, or send_deadline_seconds in the registry's \
-                             settings.json; default 600 s): {error}"
+                            "{DEADLINE_PASSED_WAITING_READY}; the prompt stays pending, safe to \
+                             send again (agentctl send --deadline, or send_deadline_seconds in \
+                             the registry's settings.json; default 600 s): {error}"
                         )
                     } else {
                         error.to_string()
@@ -4981,6 +4981,25 @@ pub(crate) fn redrain_for_send_managed<A: AgentApi + ?Sized>(
 
 /// The words a drain's readiness timeout uses: the pane was not ready yet.
 const NOT_READY: &str = "did not become idle/done within";
+/// The words a drain wraps a readiness wait in when the send's hard deadline
+/// cut it short: the pane was not ready yet, exactly as [`NOT_READY`] says.
+const DEADLINE_PASSED_WAITING_READY: &str =
+    "the send deadline passed while waiting for the pane to become ready";
+/// The words a drain uses when its deadline passes before it starts the
+/// next prompt: nothing was typed, and no readiness verdict was reached.
+const DRAIN_DEADLINE_PASSED: &str = "deadline passed; the rest stay pending";
+/// The words a drain uses when the caller's cancellation cuts a wait short
+/// before anything was typed: each names the real wait (#1775), and
+/// [`classify_pending`] reads the same constants, so writer and reader
+/// cannot drift apart.
+const CANCELLED_WAITING_HERDR: &str =
+    "cancelled while waiting for Herdr (pane resolution or readiness); nothing was typed";
+const CANCELLED_WAITING_COMPOSER: &str =
+    "cancelled while waiting for the composer to clear; nothing was typed";
+const CANCELLED_WAITING_TARGET_LOCK: &str =
+    "cancelled while waiting for the pane's host-wide target lock; nothing was typed";
+const CANCELLED_WAITING_QUEUE_LOCK: &str =
+    "cancelled while waiting for a lock of queue; nothing was typed";
 /// The words a drain uses when another holder kept the queue or pane lock past its bound.
 const LOCK_BOUND_HELD: &str = "stayed held for the drain's";
 
@@ -5023,13 +5042,23 @@ pub(crate) const YIELDING_TO_A_PRIORITY_WAITER: &str =
     "yielding the agent lock to a priority waiter";
 
 pub(crate) fn classify_pending(detail: &str) -> PendingReason {
-    if detail.contains(LOCK_BOUND_HELD)
+    // The deadline wrapper is the drain's own verdict on the wait it cut
+    // short — a readiness wait — so it outranks whatever the inner error
+    // names (a cancelled lock wait included): the pane was not ready.
+    if detail.contains(DEADLINE_PASSED_WAITING_READY)
+        || detail.contains(DRAIN_DEADLINE_PASSED)
+        || detail.contains(NOT_READY)
+        || detail.contains(CANCELLED_WAITING_HERDR)
+        || detail.contains(CANCELLED_WAITING_COMPOSER)
+    {
+        PendingReason::NotReady
+    } else if detail.contains(LOCK_BOUND_HELD)
         || detail.contains(LOCKED_BY_ANOTHER_OPERATION)
         || detail.contains(YIELDING_TO_A_PRIORITY_WAITER)
+        || detail.contains(CANCELLED_WAITING_TARGET_LOCK)
+        || detail.contains(CANCELLED_WAITING_QUEUE_LOCK)
     {
         PendingReason::LockWait
-    } else if detail.contains(NOT_READY) {
-        PendingReason::NotReady
     } else {
         PendingReason::Other
     }
@@ -12308,6 +12337,38 @@ mod tests {
         );
         assert_eq!(
             classify_pending(YIELDING_TO_A_PRIORITY_WAITER),
+            PendingReason::LockWait
+        );
+        // A readiness wait the hard deadline cut short is a busy pane, even
+        // when the inner error it wraps names a cancelled lock wait.
+        assert_eq!(
+            classify_pending(&format!(
+                "{DEADLINE_PASSED_WAITING_READY}; the prompt stays pending: \
+                 cancelled while waiting for a lock of queue; nothing was typed"
+            )),
+            PendingReason::NotReady
+        );
+        assert_eq!(
+            classify_pending(&format!("the drain's 0.001s {DRAIN_DEADLINE_PASSED}")),
+            PendingReason::NotReady
+        );
+        // A wait the caller's own deadline cancelled before typing: a Herdr
+        // or composer wait is a pane that was not ready; a lock wait is a
+        // lock wait, which a key cannot help.
+        assert_eq!(
+            classify_pending(CANCELLED_WAITING_HERDR),
+            PendingReason::NotReady
+        );
+        assert_eq!(
+            classify_pending(CANCELLED_WAITING_COMPOSER),
+            PendingReason::NotReady
+        );
+        assert_eq!(
+            classify_pending(CANCELLED_WAITING_TARGET_LOCK),
+            PendingReason::LockWait
+        );
+        assert_eq!(
+            classify_pending(CANCELLED_WAITING_QUEUE_LOCK),
             PendingReason::LockWait
         );
         assert_eq!(

@@ -16602,6 +16602,22 @@ its drain would also type, so it was not queued",
         self.send_urgent_prioritized(agent_name, text, options, message_id, boundary_wait)
     }
 
+    /// Whether `screen` shows a person's decision — an approval prompt or
+    /// another blocking question — that no urgent key or typed prompt may
+    /// answer (#2683). The same detectors the interrupt re-checks under its
+    /// own lock, so the pre-typing probe and the interrupt cannot disagree
+    /// about a blocked pane.
+    fn screen_blocks_interrupt(record: &AgentRecord, screen: &str) -> bool {
+        crate::agent_watch::approval_prompt_line(screen).is_some()
+            || crate::harness_tui::harness_tui(Some(&record.harness)).is_some_and(|adapter| {
+                matches!(
+                    adapter.classify(screen).state,
+                    crate::harness_tui::State::BlockingQuestion
+                        | crate::harness_tui::State::MenuOrPicker
+                )
+            })
+    }
+
     fn send_urgent_prioritized(
         &self,
         agent_name: &str,
@@ -16614,10 +16630,21 @@ its drain would also type, so it was not queued",
         // pending for the normal paced path (#697 send-muse-while-working). The
         // pre-typing readiness probe is bounded by the boundary wait (#2683): a
         // busy pane that never reads as ready goes to the interrupt below instead
-        // of waiting out the send deadline.
+        // of waiting out the send deadline. A pane already showing a person's
+        // decision is never typed into at all: its probe only queues the prompt
+        // (idle-only readiness fails before any typing), and the interrupt path
+        // below names the blocked pane and presses nothing.
+        let blocked_pane = self
+            .load(agent_name)
+            .and_then(|record| {
+                self.turn_screen(&record)
+                    .map(|screen| Self::screen_blocks_interrupt(&record, &screen))
+            })
+            .unwrap_or(false);
         let probe_options = DrainOptions {
             ready_timeout: options.ready_timeout.min(boundary_wait),
             deliver_while_working: true,
+            idle_only: options.idle_only || blocked_pane,
             ..options
         };
         let system = agent::SystemRuntime::default();
@@ -16781,7 +16808,26 @@ its drain would also type, so it was not queued",
         pressed: bool,
         detail: &str,
     ) -> Option<Result<Value>> {
-        let state = agent::message_state(queue, identifier).ok().flatten();
+        // A state that cannot be read proves nothing either way, so it is
+        // judged like a disappearance — possibly submitted, never safe to
+        // resend — but named as the read failure it is.
+        let state = match agent::message_state(queue, identifier) {
+            Ok(state) => state,
+            Err(error) => {
+                return Some(Err(AgentError::PossiblySubmitted(
+                    agent::UndeliveredMessage {
+                        message: format!(
+                            "urgent interrupted={interrupted} pressed={pressed}: {detail}; message \
+                             {identifier}'s queue state could not be read ({error}), so it may \
+                             have been delivered — do NOT resend it (a resend dedupes on its \
+                             request id)"
+                        ),
+                        message_id: identifier.to_owned(),
+                        artifact: queue.to_path_buf(),
+                    },
+                )));
+            }
+        };
         match state {
             Some(agent::QueueMessageState::Pending) => None,
             Some(agent::QueueMessageState::Processed) => Some(Ok(json!({
@@ -16991,17 +17037,9 @@ its drain would also type, so it was not queued",
                 );
             }
         };
-        // The same approval detector the interrupt uses under its lock, so
-        // the two checks cannot disagree about a blocked pane.
-        if crate::agent_watch::approval_prompt_line(&screen).is_some()
-            || crate::harness_tui::harness_tui(Some(&record.harness)).is_some_and(|adapter| {
-                matches!(
-                    adapter.classify(&screen).state,
-                    crate::harness_tui::State::BlockingQuestion
-                        | crate::harness_tui::State::MenuOrPicker
-                )
-            })
-        {
+        // The same blocked-pane detectors as the pre-typing probe and the
+        // interrupt under its lock, so the checks cannot disagree.
+        if Self::screen_blocks_interrupt(&record, &screen) {
             return still_pending(
                 false,
                 false,

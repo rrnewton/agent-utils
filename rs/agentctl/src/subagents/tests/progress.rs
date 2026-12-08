@@ -752,7 +752,10 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
             .ends_with("inflight/judge-p.json"),
         "{inflight}"
     );
-    fs::create_dir_all(queue.join("cancelled")).unwrap();
+    // The cancelled lane is created private, as the queue's own set-aside
+    // creates it: a plain create_dir_all under a 022 umask makes a lane
+    // every queue read then refuses as not private.
+    agent_queue::queue::prepare_lane(&queue, &queue.join("cancelled")).unwrap();
     fs::rename(file("inflight"), file("cancelled")).unwrap();
     // Merge the cancel fields into the original document: message_state
     // needs its id and text, so a bare {cancel_reason} document reads as
