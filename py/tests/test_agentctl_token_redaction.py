@@ -404,7 +404,7 @@ def test_rename_journal_exists_error_masks_the_token(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions, _token, _registry = _adopt(tmp_path, monkeypatch)
-    journal = {
+    journal: dict[str, object] = {
         "schema": "agentctl-rename/v1", "token": "abc123xy", "old": "worker",
         "new": "reviewer", "adapter": "herdr", "pane_id": "w1:p1",
         "tab_id": "w1:t1", "terminal_id": None, "workspace_id": "w1",
