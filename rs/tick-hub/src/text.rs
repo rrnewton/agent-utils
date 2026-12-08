@@ -12,8 +12,7 @@ pub(crate) fn trim(value: &str) -> &str {
 
 /// Collapse every run of contract whitespace to one ordinary space.
 ///
-/// This is the `" ".join(value.split())` cleaning the Python edition
-/// applies; the contract set is wider than `split_whitespace`, which
+/// This is whitespace-collapse cleaning; the contract set is wider than `split_whitespace`, which
 /// leaves the ASCII information separators in the text.
 pub(crate) fn collapse_whitespace(value: &str) -> String {
     value
