@@ -249,11 +249,14 @@ struct Fixture {
     live_poll: bool,
     /// A newer reply only the fake holds, for the behind read to publish.
     new_reply: bool,
+    /// Full-history retention, so a step that reaches the scope start is proven by its
+    /// claims rather than clipped at the age limit (as the Slack step tests run).
+    full_history: bool,
 }
 
 async fn deployment(tag: &str, fixture: Fixture) -> Deployment {
     let dir = TempDir::new(tag);
-    let toml = if fixture.live_poll {
+    let mut toml = if fixture.live_poll {
         testing::config_toml().replace(
             "bot_token = \"test-bot-token\"",
             "bot_token = \"test-bot-token\"\nlive_poll_seconds = 60",
@@ -261,6 +264,9 @@ async fn deployment(tag: &str, fixture: Fixture) -> Deployment {
     } else {
         testing::config_toml()
     };
+    if fixture.full_history {
+        toml.push_str("\n[message_cache]\nbackfill = \"full\"\n");
+    }
     let (mut state, fake, _voice) = testing::state_from_toml(&toml);
     let chat = Arc::new(TimelineChat::new(fake.clone()));
     let counting = Arc::new(CountingChat::new(chat.clone()));
@@ -662,6 +668,7 @@ async fn a_step_back_from_a_synthesised_all_page_answers_from_the_file() {
         "discord-all-step-back",
         Fixture {
             outside: true,
+            full_history: true,
             ..Fixture::default()
         },
     )
