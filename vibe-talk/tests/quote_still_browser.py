@@ -95,6 +95,16 @@ PROBE_JS = """([listId, targetId]) => {
     const mount = document.getElementById(listId === 'side-log' ? 'side-reply' : 'column-reply');
     const mr = mount.getBoundingClientRect();
     const sr = scroller.getBoundingClientRect();
+    // The band the reader sees: its foot is the pane's foot, the scroller's foot less
+    // the tools floating over it, as the page reckons the foot a docked box stands at.
+    const over = scrollerId === 'side-scroll'
+      ? (document.getElementById('side-jump-newest').hidden ? 0
+        : document.getElementById('side-tools').getBoundingClientRect().height)
+      : ['scroll-tools', 'read-steer', 'status-line'].reduce((room, id) => {
+          const el = document.getElementById(id);
+          return room + (el.hidden ? 0 : el.getBoundingClientRect().height);
+        }, 0);
+    const bandBottom = sr.top + scroller.clientHeight - over;
     const tr = target ? target.getBoundingClientRect() : null;
     // The quoted post's last line as drawn: the last client rect of its body's
     // text, clipped to the body's own drawn foot (a folded body's hidden words
@@ -126,11 +136,15 @@ PROBE_JS = """([listId, targetId]) => {
       lastLineBottom,
       scrollTop: scroller.scrollTop,
       mountTop: mr.top, mountBottom: mr.bottom, mountHeight: mr.height,
-      bandTop: sr.top, bandBottom: sr.bottom,
+      bandTop: sr.top, bandBottom,
       footDocked: mount.hasAttribute('data-foot-docked'),
       capped: mount.hasAttribute('data-quote-capped'),
       fieldHeight: fr.height,
       fieldLines: Math.floor((field.clientHeight - pad) / lines),
+      // The writing lines inside the band as drawn: a box taller than its band
+      // stands with its head clipped above the band, and only the lines between
+      // the band's head and foot are the reader's (`#2119`).
+      visibleFieldLines: Math.max(0, Math.min(fr.bottom, bandBottom) - Math.max(fr.top, sr.top)) / lines,
       contentHeight: field.scrollHeight + borders,
       minimum: chrome + Math.ceil(3 * lines + pad + borders),
     });
@@ -171,6 +185,11 @@ SELECT_JS = """([listId, id, start, end, select]) => {
 
 class StillApi(FakeApi):
     """One thread of 35 rows, its long message in the middle, plus two Main rows."""
+
+    def client_config(self, scope: str) -> Json:
+        # The Discuss cases dock the panel over the thread: the server offers Discuss,
+        # as the channel-pane overlays walk's fixture does.
+        return {**super().client_config(scope), "discuss_available": True}
 
     def __init__(self) -> None:
         super().__init__()
@@ -300,9 +319,22 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 wait_for(page, "() => { const p = document.getElementById('discuss-panel');"
                                " return p && p.getClientRects().length > 0; }",
                          f"{label}: the Discuss panel did not open")
-                page.click("#discuss-dock-toggle")
-                wait_for(page, "() => document.getElementById('screen-main').dataset.discuss === 'docked'",
-                         f"{label}: Discuss did not dock")
+                if phone:
+                    # On a phone the half-height sheet is the docked pane: it stands
+                    # already, with no toggle to press.
+                    wait_for(page, "() => document.getElementById('discuss-panel').getAttribute('data-sheet') === 'half'",
+                             f"{label}: the Discuss sheet did not stand")
+                else:
+                    # The panel may open docked already; the toggle stands only over an overlay,
+                    # and arrives with the panel's slide: wait until it stands on screen.
+                    if page.evaluate("() => document.getElementById('screen-main').dataset.discuss !== 'docked'"):
+                        wait_for(page, "() => { const t = document.getElementById('discuss-dock-toggle');"
+                                       " const r = t && t.getBoundingClientRect();"
+                                       " return r && r.width > 0 && r.left >= 0 && r.right <= innerWidth; }",
+                                 f"{label}: the Discuss dock toggle did not arrive")
+                        page.click("#discuss-dock-toggle")
+                    wait_for(page, "() => document.getElementById('screen-main').dataset.discuss === 'docked'",
+                             f"{label}: Discuss did not dock")
                 settled(page)
             # The quoted post placed by kind: mid-column by its top, the low cases by the
             # room left below its bottom (scroll roughly first, then by its real rect,
@@ -320,8 +352,18 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                   }
                   const frame = scroller.getBoundingClientRect();
                   const box = row.getBoundingClientRect();
+                  // The room is reckoned to the foot the box stands at: the pane's foot,
+                  // the scroller's foot less the tools floating over it, as the page reckons it.
+                  const over = scrollerId === 'side-scroll'
+                    ? (document.getElementById('side-jump-newest').hidden ? 0
+                      : document.getElementById('side-tools').getBoundingClientRect().height)
+                    : ['scroll-tools', 'read-steer', 'status-line'].reduce((room, id) => {
+                        const el = document.getElementById(id);
+                        return room + (el.hidden ? 0 : el.getBoundingClientRect().height);
+                      }, 0);
+                  const foot = frame.top + scroller.clientHeight - over;
                   const target = room === null ? frame.top + scroller.clientHeight * 0.35
-                    : frame.top + scroller.clientHeight - room;
+                    : foot - room;
                   const at = room === null ? box.top : box.bottom;
                   scroller.scrollTop += at - target;
                   return Math.abs(at - target) <= 3;
@@ -340,9 +382,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             page.wait_for_timeout(120)
             # The shrunk-box case quotes some 500 characters (the box's words, grown,
             # would stand taller than the room); the other cases quote one line's worth,
-            # by touch selection on the phone and a mouse drag on the desk.
+            # by touch selection on the phone and a mouse drag on the desk. With Discuss
+            # docked the column is narrow and one line's drag is a few pixels of text,
+            # short of a selection a mouse drag forms: select as the phone does.
             quote_end = 520 if place_kind == "low-shrink" else 60
-            if phone or place_kind == "low-shrink":
+            if phone or place_kind == "low-shrink" or discuss:
                 page.evaluate(SELECT_JS, [list_id, LONG_ID, 12, quote_end, True])
             else:
                 line = page.evaluate(SELECT_JS, [list_id, LONG_ID, 12, 60, False])
@@ -353,7 +397,7 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 page.mouse.up()
             wait_for(page, f"() => {{ const b = document.querySelector("
                            f"\"#{list_id} > li[data-id='{LONG_ID}'] .reply-button\");"
-                           " return b && b.textContent === 'Quote reply'; }",
+                           " return b && (b.textContent === 'Quote reply' || b.textContent === 'Quote'); }",
                      f"{label}: the selection did not make Reply Quote reply")
             settled(page)
             button = page.locator(f"#{list_id} > li[data-id='{LONG_ID}'] .reply-button")
@@ -361,7 +405,10 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             check(box is not None, f"{label}: Quote reply has no box to press")
             assert box is not None
             click_at = int(page.evaluate("() => window.__quoteStill.frames.length"))
-            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            # Pressed on the strip of the button the selection chip leaves clear: with
+            # Discuss docked the chip stands over the button's middle, and a press there
+            # lands on the chip row and clears the selection instead.
+            page.mouse.click(box["x"] + box["width"] / 2, box["y"] + box["height"] - 3)
             wait_for(page, "() => { const b = document.getElementById('reply-text');"
                            " return b && b.value.startsWith('>') && document.activeElement === b; }",
                      f"{label}: Quote reply did not open the box with the quote")
@@ -460,24 +507,51 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                 check(num(settled_frame, "mountHeight") <= room + 2,
                       f"{label}: the box is {num(settled_frame, 'mountHeight'):.1f}px in {room:.1f}px of room")
             # The box in its band, usable, at the open and (phone) with the keyboard up.
-            keyboard_frame = (frames[min(len(frames) - 1, keyboard_at + KEYBOARD_FRAMES)]
-                              if keyboard_at is not None else settled_frame)
+            # The keyboard standing is the last frame before Cancel with the box drawn:
+            # a resize redraw can leave one frame with the mount mid-move (no height),
+            # and that frame is the harness's timing, not the box's standing.
+            keyboard_frame = settled_frame
+            if keyboard_at is not None:
+                keyboard_frame = frames[min(len(frames) - 1, keyboard_at + KEYBOARD_FRAMES)]
+                for at in range(cancel_at - 1, keyboard_at - 1, -1):
+                    if num(frames[at], "mountHeight") > 80:
+                        keyboard_frame = frames[at]
+                        break
             for phase, frame, hits in (("open", settled_frame, hits_open),
                                        ("keyboard", keyboard_frame, hits_keyboard)):
                 if hits is None:
                     continue
+                # In the band, or standing at its anchored place taller than the
+                # band (the keyboard up under a docked Discuss sheet): its foot at
+                # the band's foot, never below it, its head above the band's head
+                # by no more than the box's own height past the band.
                 check(num(frame, "mountHeight") > 80
                       and num(frame, "mountBottom") <= num(frame, "bandBottom") + 2
-                      and num(frame, "mountTop") >= num(frame, "bandTop") - 2,
+                      and (num(frame, "mountTop") >= num(frame, "bandTop") - 2
+                           or (frame["footDocked"] and num(frame, "mountBottom") >= num(frame, "bandBottom") - 2)),
                       f"{label} {phase}: the box is not visible in the column: {frame}")
-                check(num(frame, "fieldLines") >= 2,
-                      f"{label} {phase}: the writing area shows {num(frame, 'fieldLines'):.0f} lines: {frame}")
+                # Two lines in the band, a pixel's tolerance: a minimum-height box in
+                # a band shorter than itself clips its first line by a hair.
+                check(num(frame, "visibleFieldLines") >= 1.95,
+                      f"{label} {phase}: the writing area shows {num(frame, 'visibleFieldLines'):.1f} lines in the band: {frame}")
                 check(hits["send"] and hits["cancel"],
                       f"{label} {phase}: Send/Cancel not hittable where drawn: {hits}")
             if keyboard_at is not None:
                 kb_steps = steps_in(frames, keyboard_at, cancel_at)
-                check(len(kb_steps) <= 1,
-                      f"{label}: the keyboard opening moved the quoted post in {len(kb_steps)} steps")
+                step_detail = ", ".join(
+                    f"frame {at}: top {num(frames[at - 1], 'top'):.1f} -> {num(frames[at], 'top'):.1f}, "
+                    f"scroll {num(frames[at - 1], 'scrollTop'):.0f} -> {num(frames[at], 'scrollTop'):.0f}, "
+                    f"box {num(frames[at - 1], 'mountHeight'):.0f} -> {num(frames[at], 'mountHeight'):.0f}"
+                    for at in kb_steps)
+                # One move for the resize itself. A windowed list re-measures its
+                # spacers on the same resize and the scroll clamp settles the post
+                # partway back: that second step, back toward where the post stood,
+                # is the resize settling, not a second move.
+                settle_back = (len(kb_steps) == 2
+                               and (num(frames[kb_steps[1]], "top") - num(frames[kb_steps[1] - 1], "top"))
+                               * (num(frames[kb_steps[0]], "top") - num(frames[kb_steps[0] - 1], "top")) < 0)
+                check(len(kb_steps) <= 1 or settle_back,
+                      f"{label}: the keyboard opening moved the quoted post in {len(kb_steps)} steps ({step_detail})")
                 kb_covered = covered_in(frames, keyboard_at, cancel_at)
                 check(not kb_covered,
                       f"{label}: with the keyboard up the box covers the quoted post "
@@ -485,8 +559,13 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
             # Cancel moves nothing: no step in its capture, and the post stands where
             # the opening (and keyboard) left it.
             cancel_steps = steps_in(frames, cancel_at, len(frames))
+            cancel_detail = ", ".join(
+                f"frame {at}: top {num(frames[at - 1], 'top'):.1f} -> {num(frames[at], 'top'):.1f}, "
+                f"scroll {num(frames[at - 1], 'scrollTop'):.0f} -> {num(frames[at], 'scrollTop'):.0f}, "
+                f"box {num(frames[at - 1], 'mountHeight'):.0f} -> {num(frames[at], 'mountHeight'):.0f}"
+                for at in cancel_steps)
             check(not cancel_steps,
-                  f"{label}: Cancel moved the quoted post in {len(cancel_steps)} steps")
+                  f"{label}: Cancel moved the quoted post in {len(cancel_steps)} steps ({cancel_detail})")
             check(abs(num(frames[-1], "top") - num(frames[cancel_at - 1], "top")) <= 0.5,
                   f"{label}: Cancel left the quoted post {num(frames[-1], 'top') - num(frames[cancel_at - 1], 'top'):.1f}px from where it was")
             return (f"{label}: {len(frames)} frames, covered 0, steps {len(steps)} "

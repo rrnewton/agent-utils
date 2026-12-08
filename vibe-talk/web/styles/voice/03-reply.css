@@ -115,6 +115,18 @@
   justify-content: flex-end;
 }
 
+/* The reply's row wraps as the composers' does (`#1135`): in a column narrowed by a
+   docked Discuss panel the row's buttons would otherwise stand past the box's own
+   edge, Send under the panel where no press reaches it (`#2119`). */
+.reply-actions {
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.reply-actions > button {
+  min-width: 0;
+}
+
 /* `#1135 raw-message-page`: the channel boxes' row holds one line at a phone's width — its choice
    gives up room first, its words wrapping, and Send sizes to its word as the reply's does. At a
    large type size the row wraps to a second line instead of widening the composer past its

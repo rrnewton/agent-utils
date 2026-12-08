@@ -913,12 +913,13 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // `#267 quote-reply`. A quote put in the box and left as it was is not a reply begun: the draft
     // that was there before it is what is kept.
     if (replyState.quote && deps.el("reply-text").value === replyState.quote.opened) deps.el("reply-text").value = replyState.quote.draft;
+    const quoted = replyState.quote !== null;
     replyState.quote = null;
     rememberDraft();
     const id = replyState.target ? String(replyState.target.id) : null;
     replyState.target = null;
     deps.setHiddenIfChanged(deps.el("reply-discard"), true);
-    if (replyState.docked && id !== null) leaveDockedReply(id, { restore, refocus });
+    if (replyState.docked && id !== null) leaveDockedReply(id, { restore, refocus, quoted });
     // `#846 draft-chip-honest`. The draft is off screen now, and the box at the foot back.
     renderDraftChip();
   }
@@ -1023,7 +1024,7 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // joins what Reply gathered under it as it lands. A reply that does not go says so where the reader
     // is, the outbox row that offers Retry being down at the column's foot (`reportColumnReply`).
     if (replyState.docked) {
-      leaveDockedReply(String(target.id), { sent: true });
+      leaveDockedReply(String(target.id), { sent: true, quoted: replyState.quote !== null });
       // `#467 inline-send-in-place`. Its row takes the place the box has just left.
       // `#1251 scroll-single-owner`: that redraw draws every row in the undocked state
       // (the docked margins go, and bodies rewrap taller), which moves the reader's row
@@ -1205,6 +1206,11 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     if (anchor !== null && !anchor.hasAttribute("data-inline-reply")) anchor.setAttribute("data-inline-reply", "");
     if (mount.hasAttribute("data-anchored") !== (anchor !== null)) mount.toggleAttribute("data-anchored", anchor !== null);
     fitInlineRoom();
+    // A box handed back to the stream when it fit under its row stands at the foot
+    // again where a redraw or a resize has since carried it below the foot (the
+    // keyboard rising under a docked Discuss sheet, say): the dock is re-checked
+    // wherever the box is stood again, not only where it opens (`#2119`).
+    if (!footDock && replyState.target) dockAtFootIfBelow(list, String(replyState.target.id));
     // `#467 inline-send-in-place`. A reply's row drawn where the box now is goes to the foot, and back.
     placeRowsInPlaceAgain();
   }
@@ -1237,6 +1243,9 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * @param {HTMLElement | null} from
    */
   function dockReply(from: Element | null): void {
+    // A reply opening stands the list again: room kept from a put-down goes first,
+    // before the answered row's place is taken (`#2119`).
+    collapseCloseSpacer();
     const list = replyListOf(from);
     const id = String(replyState.target?.id);
     const top = from && from.parentNode && deps.shownNode(from) ? from.getBoundingClientRect().top : NaN;
@@ -1399,6 +1408,45 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
   let footDock: { mount: HTMLElement; scroller: HTMLElement; release: () => void; place: (fromScroll?: boolean) => void; watcher?: ResizeObserver | null; onScroll?: () => void; onResize?: () => void } | null = null;
 
   /**
+   * Scroll room kept under a list after a reply put down at its foot (`#2119`): closing
+   * the box takes its room out of the stream, and at the foot the scroll clamp would
+   * carry the answered post down by that room. The room stays as list padding instead,
+   * the post where it was, until the reader has scrolled up far enough that taking it
+   * away moves nothing, or a reply opens again.
+   */
+  let closeSpacer: { list: HTMLElement; scroller: HTMLElement; added: number; baseInline: string; basePx: number; onScroll: () => void } | null = null;
+
+  /** Take the close spacer away, moving nothing where the scroll allows it. */
+  function collapseCloseSpacer(): void {
+    if (!closeSpacer) return;
+    const { list, scroller, baseInline, onScroll } = closeSpacer;
+    closeSpacer = null;
+    scroller.removeEventListener("scroll", onScroll);
+    if (baseInline) list.style.paddingBottom = baseInline;
+    else list.style.removeProperty("padding-bottom");
+  }
+
+  /** Keep `needed` px of scroll room under `list` (see `closeSpacer`). */
+  function keepCloseSpacer(list: HTMLElement, scroller: HTMLElement, needed: number): void {
+    if (closeSpacer && closeSpacer.list !== list) collapseCloseSpacer();
+    if (!closeSpacer) {
+      const onScroll = (): void => {
+        if (!closeSpacer) return;
+        // Scrolled up past the kept room: taking it away clamps nothing.
+        if (scroller.scrollTop <= scroller.scrollHeight - closeSpacer.added - scroller.clientHeight + 0.5) collapseCloseSpacer();
+      };
+      const style = typeof getComputedStyle === "function" ? getComputedStyle(list) : null;
+      closeSpacer = {
+        list, scroller, added: 0, baseInline: list.style.paddingBottom,
+        basePx: style ? Number.parseFloat(style.paddingBottom) || 0 : 0, onScroll,
+      };
+      scroller.addEventListener("scroll", onScroll, { passive: true });
+    }
+    closeSpacer.added += needed;
+    list.style.paddingBottom = `${closeSpacer.basePx + closeSpacer.added}px`;
+  }
+
+  /**
    * `#2119 vibe-talk-quote-reply-dock-keeps-post-visible`: the writing area's least height in a
    * capped quote box, in px: three lines at the field's own line height, with its padding and
    * borders, measured as the tall-row reckoning measures a row (`answeredTopFoot`).
@@ -1439,7 +1487,12 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         if (!quoted) return { floor: pane.head(), shown: false };
         const row = deps.rowIn(quoted.list, quoted.id);
         if (!row || !deps.shownNode(row)) return { floor: pane.head(), shown: false };
-        return { floor: Math.max(pane.head(), row.getBoundingClientRect().bottom + quoted.gap), shown: true };
+        // The post's last line is the cap, wherever it stands: clamping it to the
+        // pane's head would stand the box's foot below the band where the band is
+        // shorter than the box (the keyboard up under a docked Discuss sheet),
+        // its buttons under the sheet. The shortfall move below carries the post
+        // up instead, its last lines above the box (`#2119`).
+        return { floor: row.getBoundingClientRect().bottom + quoted.gap, shown: true };
       };
       let { floor, shown } = quotedFloor();
       if (quoted) {
@@ -1450,25 +1503,29 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         const field = (found || deps.el("reply-text")) as HTMLElement;
         const chrome = mount.getBoundingClientRect().height - field.getBoundingClientRect().height;
         const minimum = chrome + quoteFieldMinimum(field);
-        // The tall case: the least box cannot fit below the quoted post's last line, so
-        // the list goes up by exactly the shortfall and the post's last lines stand above
-        // the box. Once per standing that finds the shortfall, and not under a scroll.
-        if (!fromScroll && shown && pane.foot() - floor < minimum - 0.5) {
+        // The standing settles in this one pass: the box shrinks to the room below
+        // the post rather than covering it (its writing area takes what the room
+        // leaves over the box's fixed parts and scrolls inside itself, its least
+        // height lowered with the cap so it can stand below its usual three lines
+        // only where the room leaves no more), and where the least box cannot fit
+        // below the quoted post's last line the list goes up by exactly the
+        // shortfall, the post's last lines above the box. The cap's shrink can
+        // clamp the scroll back, which reopens the shortfall, so cap and move
+        // repeat until the floor stands: one painted move, not two (`#2119`).
+        for (let pass = 0; pass < 3; pass++) {
+          const desired = Math.max(0, Math.floor(pane.foot() - floor - chrome));
+          if (cappedField === null || Math.abs(desired - cappedField) >= 1) {
+            const style = typeof getComputedStyle === "function" ? getComputedStyle(field) : null;
+            const baseMin = style ? Number.parseFloat(style.minHeight) : Number.NaN;
+            const least = Number.isFinite(baseMin) ? baseMin : field.getBoundingClientRect().height;
+            field.style.maxHeight = `${desired}px`;
+            field.style.minHeight = `${Math.min(least, desired)}px`;
+            cappedField = desired;
+          }
+          ({ floor, shown } = quotedFloor());
+          if (fromScroll || !shown || pane.foot() - floor >= minimum - 0.5) break;
           deps.nudge(pane.scroller(), minimum - (pane.foot() - floor));
           ({ floor, shown } = quotedFloor());
-        }
-        // The box shrinks to the room below the post rather than covering it: its writing
-        // area takes what the room leaves over the box's fixed parts and scrolls inside
-        // itself, its least height lowered with the cap so it can stand below its usual
-        // three lines only where the room leaves no more.
-        const desired = Math.max(0, Math.floor(pane.foot() - floor - chrome));
-        if (cappedField === null || Math.abs(desired - cappedField) >= 1) {
-          const style = typeof getComputedStyle === "function" ? getComputedStyle(field) : null;
-          const baseMin = style ? Number.parseFloat(style.minHeight) : Number.NaN;
-          const least = Number.isFinite(baseMin) ? baseMin : field.getBoundingClientRect().height;
-          field.style.maxHeight = `${desired}px`;
-          field.style.minHeight = `${Math.min(least, desired)}px`;
-          cappedField = desired;
         }
         mount.setAttribute("data-quote-capped", "");
       }
@@ -1494,8 +1551,31 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     // scroll of the page's own (a keeper following the foot) never undocks it unseen.
     const onScroll = (): void => {
       if (!footDock) return;
-      const naturalBottom = mount.getBoundingClientRect().bottom - lift;
-      if (naturalBottom <= pane.foot() + 1) releaseFootDock();
+      // The box drawn under its row at its natural height: a capped quote box's drawn
+      // bottom stands at the foot by construction, so judging by it would hand the box
+      // back on the dock's own shortfall nudge scroll. The cap's held-back height counts.
+      let naturalBottom = mount.getBoundingClientRect().bottom - lift;
+      if (quoted && cappedField !== null) {
+        const found = typeof mount.querySelector === "function" ? mount.querySelector("#reply-text") : null;
+        const field = (found || deps.el("reply-text")) as HTMLElement;
+        // The height its words take uncapped, measured with the cap lifted for this
+        // reading and put back in the same task: `scrollHeight` under
+        // `field-sizing: content` reports the capped height, not the words'.
+        const cappedHeight = field.getBoundingClientRect().height;
+        const maxHeight = field.style.maxHeight;
+        const minHeight = field.style.minHeight;
+        field.style.maxHeight = "none";
+        field.style.minHeight = "0px";
+        const naturalHeight = field.getBoundingClientRect().height;
+        field.style.maxHeight = maxHeight;
+        field.style.minHeight = minHeight;
+        naturalBottom += Math.max(0, naturalHeight - cappedHeight);
+      }
+      // Handed back only where the box would stand on the screen under its row: a
+      // resize clamp can carry the row above the band for a scroll or two, and a
+      // hand-back there leaves the box in the stream to be carried below the foot
+      // (under a docked Discuss sheet, say) with nothing to dock it again.
+      if (naturalBottom <= pane.foot() + 1 && naturalBottom > pane.head()) releaseFootDock();
       // Followed, never fought: a scroll-caused standing moves no list (`#2119`).
       else place(true);
     };
@@ -1590,10 +1670,10 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
    * elsewhere.
    *
    * @param {string} id
-   * @param {{sent?: boolean, restore?: boolean, refocus?: boolean}} [how]
+   * @param {{sent?: boolean, restore?: boolean, refocus?: boolean, quoted?: boolean}} [how]
    */
-  function leaveDockedReply(id: string, how: { sent?: boolean; restore?: boolean; refocus?: boolean } = {}): void {
-    const { sent = false, restore = true, refocus = true } = how;
+  function leaveDockedReply(id: string, how: { sent?: boolean; restore?: boolean; refocus?: boolean; quoted?: boolean } = {}): void {
+    const { sent = false, restore = true, refocus = true, quoted = false } = how;
     const box = deps.leftEl("reply-compose");
     const held = document.activeElement;
     const inside = Boolean(held) && deps.nodeWithin(box, held);
@@ -1606,10 +1686,23 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
     const footed = restore && sent && deps.atBottom(area);
     const row = list ? deps.rowIn(list, id) : null;
     const rect = row && deps.shownNode(row) ? row.getBoundingClientRect() : null;
-    const top = rect && rect.bottom > pane.head() && rect.top < pane.foot() ? rect.top : NaN;
+    // A Quote reply's post is held where it stands wherever it stands (`#2119`):
+    // docked at the foot under a keyboard the post can stand above the band, and
+    // holding the scroll's anchor row instead would carry the post by the room
+    // and the scatter. Other replies hold the answered row only on screen, the
+    // reader's own anchor otherwise.
+    const top = rect && (quoted || (rect.bottom > pane.head() && rect.top < pane.foot())) ? rect.top : NaN;
     const mark = restore && !footed && !Number.isFinite(top) && pane === columnPane(column) ? deps.inColumn(column, deps.captureScroll) : null;
     const scatter = replyState.gathered && !sent;
     replyState.gathered = false;
+    const scrollBefore = area.scrollTop;
+    // The room the box stands in under its row, read before it goes: the scroll
+    // shrink when it leaves can settle a frame after the redraw (a windowed list
+    // re-measures), so the room itself, not the shrink measured now, sizes the
+    // spacer below.
+    const roomPx = replyState.anchor
+      ? Number.parseFloat(replyState.anchor.style.getPropertyValue("--inline-reply-room")) || 0
+      : 0;
     undockReply();
     deps.inColumn(column, () => {
       const settledGathered = deps.gatherState().gathered;
@@ -1621,6 +1714,18 @@ export function createReplySession(deps: ReplySessionDependencies): ReplySession
         } else deps.putRepliesBack();
       }
     });
+    // At the foot, the box's room leaving the stream would clamp the scroll and
+    // carry the answered post down: keep the room as list padding so the restore
+    // below can stand the scroll where it was (`#2119`). The clamp can only take
+    // the room and the stream gap around it, so the room plus a gap's slack is
+    // kept; where the scroll has room to spare the spacer collapses on the next
+    // scroll, having moved nothing.
+    if (restore && !footed && list && roomPx > 0.5) {
+      const needed = scrollBefore + area.clientHeight - area.scrollHeight;
+      if (needed > 0.5 || scrollBefore >= area.scrollHeight - area.clientHeight - roomPx) {
+        keepCloseSpacer(list, area, Math.ceil(roomPx) + 16);
+      }
+    }
     if (footed) deps.followFoot(area);
     else if (restore && list && Number.isFinite(top)) holdRowAt(pane, list, id, top);
     else if (mark) deps.inColumn(column, () => deps.restoreScroll(mark));
