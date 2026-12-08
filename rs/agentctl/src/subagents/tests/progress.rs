@@ -781,6 +781,47 @@ fn the_urgent_exit_judge_maps_every_queue_state() {
 }
 
 #[test]
+fn the_urgent_exit_judge_names_a_state_it_cannot_read() {
+    // #2683 d8 MUST 3: a queue state that cannot be read (here the id
+    // sits in two phases at once) is possibly submitted and named as a
+    // read failure — never a disappearance, which would read as safe
+    // to resend exactly when nothing proves the prompt untyped.
+    let fixture = Fixture::new();
+    let manager = start(&fixture, "codex");
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "judge me", Some("judge-r")).unwrap();
+    fs::create_dir_all(queue.join("processed")).unwrap();
+    fs::copy(
+        queue.join("inbox/judge-r.json"),
+        queue.join("processed/judge-r.json"),
+    )
+    .unwrap();
+    assert!(
+        agent::message_state(&queue, "judge-r").is_err(),
+        "the duplicate-phase artifact must make the state unreadable"
+    );
+    let error = manager
+        .judge_urgent_exit(&queue, "judge-r", false, false, "checking")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(error, AgentError::PossiblySubmitted(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("could not be read"), "{error}");
+    assert!(
+        !error.to_string().contains("disappeared"),
+        "an unreadable state is not a disappearance: {error}"
+    );
+    assert!(error.to_string().contains("do NOT resend"), "{error}");
+    assert_eq!(
+        error.undelivered().unwrap().message_id,
+        "judge-r",
+        "{error}"
+    );
+}
+
+#[test]
 fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
     // #2683 delta review 5: called directly with the prompt already in
     // processed/ — no threads, no sleeps. Only the entry judge can return
