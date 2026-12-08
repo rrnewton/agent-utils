@@ -83,6 +83,10 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
     if isinstance(value, str) and value in conversations:
         return "<CONVERSATION_UUID>"
     if isinstance(value, str):
+        # The per-registry timer unit hashes the registry path, which
+        # differs between the two case roots by construction (#2878).
+        if re.fullmatch(r"agentctl-tab-hygiene-[0-9a-f]{12}\.(timer|service)", value):
+            return "<TAB_HYGIENE_UNIT>"
         # A receipt command names its own edition's surface (#2874): the
         # Rust edition prints `agentctl receipt NAME ID`, the Python
         # edition (which has no receipt command) prints its receipt
@@ -886,6 +890,167 @@ def _ordering(harness: Harness, report: Report) -> None:
     _pair(harness, report, case, "ordering/status-lead", ("status", "lead", *_COMMON))
 
 
+def _tab_hygiene_states(harness: Harness, report: Report, case: PairCase, kind: str) -> None:
+    """Pin the tab_hygiene states both editions judge alike (#2878).
+
+    A fake systemctl (the AGENTCTL_SYSTEMCTL seam both editions read)
+    answers from a mode file this function rewrites between phases;
+    its keeper ExecStart names $PWD/registry, which is the querying
+    edition's own case root. Timer state lives in each registry, the
+    health file in one shared XDG state directory.
+    """
+    label = f"primary/{kind}"
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    scratch = Path(tempfile.mkdtemp(prefix="agentctl-tab-hygiene-differential-"))
+    mode_file = scratch / "mode"
+    script = scratch / "systemctl"
+    script.write_text(
+        "#!/bin/sh\n"
+        f'mode=$(cat "{mode_file}")\n'
+        'if [ "$2" = "is-active" ]; then\n'
+        '  case "$3" in\n'
+        '    agent-watch.service) '
+        'if [ "$mode" = keeper ] || [ "$mode" = both ]; then echo active; else echo inactive; fi;;\n'
+        '    *.timer) '
+        'if [ "$mode" = timer ] || [ "$mode" = timer-never ] || [ "$mode" = both ]; '
+        "then echo active; else echo inactive; fi;;\n"
+        "    *) echo inactive;;\n"
+        "  esac\n"
+        "  exit 0\n"
+        "fi\n"
+        'if [ "$2" = "show" ] && [ "$3" = "agent-watch.service" ]; then\n'
+        '  echo "ExecStart={ path=/bin/agentctl ; argv[]=/bin/agentctl '
+        '--registry $PWD/registry watch ; }"\n'
+        "  exit 0\n"
+        "fi\n"
+        'echo "Result=success"\n'
+        'echo "ExecMainStatus=0"\n'
+        'if [ "$mode" = timer-never ]; then echo "ExecMainStartTimestamp="; '
+        'else echo "ExecMainStartTimestamp=2026-12-08 00:00:00 UTC"; fi\n'
+    )
+    script.chmod(0o700)
+    prior_systemctl = os.environ.get("AGENTCTL_SYSTEMCTL")
+    prior_state = os.environ.get("XDG_STATE_HOME")
+    os.environ["AGENTCTL_SYSTEMCTL"] = str(script)
+    registries = [root / "registry" for root in (case.python_root, case.rust_root)]
+
+    def timer_state(boot_id: str, checked_at: float) -> None:
+        for registry in registries:
+            (registry / "tab-hygiene.json").write_text(json.dumps({
+                "schema": "agentctl-tab-hygiene/v1",
+                "checked_at": checked_at,
+                "boot_id": boot_id,
+                "closed_bare_shells": [],
+            }))
+
+    def status_of(outcome: Outcome) -> dict[str, object]:
+        status = _json(outcome)
+        hygiene = status.get("tab_hygiene") if isinstance(status, dict) else None
+        return hygiene if isinstance(hygiene, dict) else {}
+
+    try:
+        # Off: no runner active.
+        mode_file.write_text("off")
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-off-status",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-off",
+                       hygiene.get("state") == "off" and hygiene.get("via") == "none"
+                       and hygiene.get("fix") == "agentctl tabs enable",
+                       f"off state not reported: {hygiene!r}")
+        # Timer on: same-boot fresh pass.
+        mode_file.write_text("timer")
+        timer_state(boot, time.time())
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-timer-status",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-timer-on",
+                       hygiene.get("state") == "on" and hygiene.get("via") == "timer",
+                       f"timer-on state not reported: {hygiene!r}")
+        # Other-boot timer pass: never ran this boot.
+        mode_file.write_text("timer-never")
+        timer_state("other-boot", time.time())
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-timer-other-boot",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-timer-other-boot-off",
+                       hygiene.get("state") == "off"
+                       and "another boot" in str(hygiene.get("detail")),
+                       f"other-boot timer not off: {hygiene!r}")
+        # Both runners active.
+        mode_file.write_text("both")
+        timer_state(boot, time.time())
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-both-status",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-both-on",
+                       hygiene.get("state") == "on" and hygiene.get("via") == "watch"
+                       and hygiene.get("detail") == "both the keeper and the timer are active",
+                       f"both-runners state not reported: {hygiene!r}")
+        # Stale keeper health: the detail carries a seconds-ago count
+        # computed at run time, so pin the judged state per edition
+        # rather than byte equality of that count.
+        mode_file.write_text("keeper")
+        state_home = scratch / "state"
+        health = state_home / "agentctl" / "watch" / "health.json"
+        health.parent.mkdir(parents=True)
+        os.environ["XDG_STATE_HOME"] = str(state_home)
+        health.write_text(json.dumps({
+            "checked_at": time.time() - 10_000,
+            "boot_id": boot,
+            "duties": {"tab_hygiene": True},
+            "closed_bare_shells": [],
+        }))
+        outcomes = harness.invoke(case, ("status", "worker", *_COMMON))
+        report.require(f"{label}/tab-hygiene-stale-health",
+                       all(outcome.returncode == 0
+                           and status_of(outcome).get("state") == "off"
+                           and status_of(outcome).get("via") == "watch"
+                           and "stale" in str(status_of(outcome).get("detail"))
+                           for outcome in outcomes),
+                       f"stale health not off in both editions: {outcomes!r}")
+        # A boolean checked_at names no pass time in either edition.
+        health.write_text(json.dumps({
+            "checked_at": True,
+            "boot_id": boot,
+            "duties": {"tab_hygiene": True},
+            "closed_bare_shells": [],
+        }))
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-boolean-checked-at",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-boolean-checked-at-off",
+                       hygiene.get("state") == "off"
+                       and hygiene.get("detail") == "the watch health file names no pass time",
+                       f"boolean checked_at not rejected: {hygiene!r}")
+        # A config the Rust loader rejects reads unknown in both.
+        for registry in registries:
+            (registry / "watch.json").write_text(json.dumps({
+                "schema": "agentctl-watch/v1",
+                "duties": {"bogus": True},
+            }))
+        python, _ = _pair(harness, report, case, f"{label}/tab-hygiene-invalid-config",
+                          ("status", "worker", *_COMMON))
+        hygiene = status_of(python)
+        report.require(f"{label}/tab-hygiene-invalid-config-unknown",
+                       hygiene.get("state") == "unknown"
+                       and hygiene.get("duty_tab_hygiene") is None,
+                       f"invalid config not unknown: {hygiene!r}")
+    finally:
+        for registry in registries:
+            (registry / "watch.json").unlink(missing_ok=True)
+            (registry / "tab-hygiene.json").unlink(missing_ok=True)
+        if prior_systemctl is None:
+            os.environ.pop("AGENTCTL_SYSTEMCTL", None)
+        else:
+            os.environ["AGENTCTL_SYSTEMCTL"] = prior_systemctl
+        if prior_state is None:
+            os.environ.pop("XDG_STATE_HOME", None)
+        else:
+            os.environ["XDG_STATE_HOME"] = prior_state
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def _lifecycle(harness: Harness, report: Report) -> None:
     for kind in ("codex", "claude"):
         case = harness.case(f"primary-{kind}")
@@ -947,6 +1112,7 @@ def _lifecycle(harness: Harness, report: Report) -> None:
         _pair(harness, report, case, f"primary/{kind}/tab-hygiene-pinned-list", ("list", *_COMMON))
         for root in (case.python_root, case.rust_root):
             (root / "registry" / "tab-hygiene.pin").unlink()
+        _tab_hygiene_states(harness, report, case, kind)
         _pair(harness, report, case, f"primary/{kind}/bind", ("bind-session", "worker", "session-1", *_GOAL_COMMAND, *_COMMON))
         _pair(harness, report, case, f"primary/{kind}/goal-absent", ("goal", "worker", *_COMMON))
         python, _ = _pair(harness, report, case, f"primary/{kind}/set-goal", ("goal", "worker", "finish review", *_COMMON))

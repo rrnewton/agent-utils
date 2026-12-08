@@ -18,10 +18,16 @@ def _fake_systemctl(
     keeper: bool = False,
     timer: bool = False,
     registry: Path | None = None,
+    timer_failed: bool = False,
+    timer_started: bool = True,
+    keeper_state_dir: Path | None = None,
 ) -> None:
     script = tmp_path / "systemctl"
     keeper_active = "active" if keeper else "inactive"
     timer_active = "active" if timer else "inactive"
+    result = "exit-code" if timer_failed else "success"
+    started = "2026-12-08 00:00:00 UTC" if timer_started else ""
+    state_dir = f" --state-dir {keeper_state_dir}" if keeper_state_dir else ""
     script.write_text(
         "#!/bin/sh\n"
         'if [ "$2" = "is-active" ]; then\n'
@@ -29,12 +35,12 @@ def _fake_systemctl(
         "  exit 0\n"
         "fi\n"
         'if [ "$2" = "show" ] && [ "$3" = "agent-watch.service" ]; then\n'
-        f'  echo "ExecStart={{ path=/bin/agentctl ; argv[]=/bin/agentctl --registry {registry} watch ; }}"\n'
+        f'  echo "ExecStart={{ path=/bin/agentctl ; argv[]=/bin/agentctl --registry {registry} watch{state_dir} ; }}"\n'
         "  exit 0\n"
         "fi\n"
-        'echo "Result=success"\n'
+        f'echo "Result={result}"\n'
         'echo "ExecMainStatus=0"\n'
-        'echo "ExecMainStartTimestamp=2026-12-08 00:00:00 UTC"\n'
+        f'echo "ExecMainStartTimestamp={started}"\n'
     )
     script.chmod(script.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("AGENTCTL_SYSTEMCTL", str(script))
@@ -125,3 +131,168 @@ def test_missing_systemctl_is_unknown_not_off(
     assert status["state"] == "unknown"
     assert status["fix"] is None
     assert os.path.basename(str(registry)) == ".agentctl"
+
+
+def _boot() -> str:
+    return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+
+
+def _timer_state(registry: Path, *, boot: str, checked_at: float) -> None:
+    (registry / "tab-hygiene.json").write_text(json.dumps({
+        "schema": "agentctl-tab-hygiene/v1",
+        "checked_at": checked_at,
+        "boot_id": boot,
+        "closed_bare_shells": [],
+    }))
+
+
+def test_timer_same_boot_fresh_pass_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, timer=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot=_boot(), checked_at=time.time())
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on"
+    assert status["via"] == "timer"
+
+
+def test_timer_other_boot_pass_counts_as_never_ran(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(
+        tmp_path, monkeypatch, timer=True, registry=registry, timer_started=False
+    )
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot="other-boot", checked_at=time.time())
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "off"
+    assert "another boot" in str(status["detail"])
+
+
+def test_timer_failed_and_stale_passes_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot=_boot(), checked_at=time.time())
+    _fake_systemctl(
+        tmp_path, monkeypatch, timer=True, registry=registry, timer_failed=True
+    )
+    assert tab_hygiene_status(registry)["state"] == "off"
+    _fake_systemctl(tmp_path, monkeypatch, timer=True, registry=registry)
+    _timer_state(registry, boot=_boot(), checked_at=time.time() - 10_000)
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "off"
+    assert "stale" in str(status["detail"])
+
+
+def test_timer_unreadable_duty_is_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, timer=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    _timer_state(registry, boot=_boot(), checked_at=time.time())
+    (registry / "watch.json").write_text(
+        json.dumps({"schema": "agentctl-watch/v1", "duties": {"bogus": True}})
+    )
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "unknown"
+    assert status["duty_tab_hygiene"] is None
+
+
+def test_both_runners_active_is_on_via_watch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(
+        tmp_path, monkeypatch, keeper=True, timer=True, registry=registry
+    )
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "on"
+    assert status["via"] == "watch"
+    assert status["detail"] == "both the keeper and the timer are active"
+
+
+def test_stale_health_and_boolean_checked_at_are_off(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
+    state = tmp_path / "state"
+    monkeypatch.setenv("XDG_STATE_HOME", str(state))
+    health = state / "agentctl" / "watch" / "health.json"
+    health.parent.mkdir(parents=True)
+    health.write_text(json.dumps({
+        "checked_at": time.time() - 10_000,
+        "boot_id": _boot(),
+        "duties": {"tab_hygiene": True},
+    }))
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "off"
+    assert "stale" in str(status["detail"])
+    health.write_text(json.dumps({
+        "checked_at": True,
+        "boot_id": _boot(),
+        "duties": {"tab_hygiene": True},
+    }))
+    status = tab_hygiene_status(registry)
+    assert status["state"] == "off"
+    assert status["detail"] == "the watch health file names no pass time"
+    assert status["last_pass"] is None
+
+
+def test_invalid_configs_the_rust_loader_rejects_are_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    invalid = [
+        ("watch.json", {"schema": "agentctl-watch/v1", "duties": {"tab_hygiene": "yes"}}),
+        ("watch.json", {"schema": "agentctl-watch/v1", "surprise": 1}),
+        ("watch.json", {"duties": {"tab_hygiene": True}}),
+        ("restore.json", {"schema": "agentctl-restore/v1", "units": "agent-watch.service"}),
+        ("restore.json", {"schema": "agentctl-restore/v1", "units": ["not a unit"]}),
+        ("restore.json", {"schema": "agentctl-restore/v1", "coordinator": "Bad Name"}),
+        ("restore.json", {"units": []}),
+    ]
+    for name, document in invalid:
+        for other in ("watch.json", "restore.json"):
+            (registry / other).unlink(missing_ok=True)
+        (registry / name).write_text(json.dumps(document))
+        status = tab_hygiene_status(registry)
+        assert status["state"] == "unknown", (name, document, status)
+        assert status["duty_tab_hygiene"] is None
+    # A watch key in both files refuses, as load_for_watch does.
+    (registry / "watch.json").write_text(json.dumps({
+        "schema": "agentctl-watch/v1",
+        "timers": [{"unit": "tick.timer", "max_age_seconds": 60}],
+    }))
+    (registry / "restore.json").write_text(json.dumps({
+        "schema": "agentctl-restore/v1",
+        "timers": [{"unit": "tick.timer", "max_age_seconds": 60}],
+    }))
+    assert tab_hygiene_status(registry)["state"] == "unknown"
+
+
+def test_relative_xdg_state_home_falls_back_to_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    registry = _registry(tmp_path)
+    _fake_systemctl(tmp_path, monkeypatch, keeper=True, registry=registry)
+    monkeypatch.setenv("XDG_STATE_HOME", "relative/state")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    health = tmp_path / "home" / ".local" / "state" / "agentctl" / "watch" / "health.json"
+    health.parent.mkdir(parents=True)
+    health.write_text(json.dumps({
+        "checked_at": time.time(),
+        "boot_id": _boot(),
+        "duties": {"tab_hygiene": True},
+        "closed_bare_shells": [],
+    }))
+    assert tab_hygiene_status(registry)["state"] == "on"

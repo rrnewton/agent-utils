@@ -100,34 +100,327 @@ def _read_json(path: Path) -> tuple[bool, object]:
         return False, None
 
 
+_DUTY_NAMES = {
+    "notify", "status_requests", "tab_hygiene", "unit_repair",
+    "herdr", "slot_images", "restore_check", "queue_drain",
+}
+_WATCH_KEYS = {"duties", "herdr_unit", "timers", "bare_shell_grace_seconds", "close_bare_shells"}
+_RESUME_BRIEF_VARIABLES = {
+    "boot_id", "boot_time", "finished_at", "agent",
+    "coordinator", "slot", "slot_outcome", "report",
+}
+
+
+class _ConfigObject(dict):  # type: ignore[type-arg]
+    """A JSON object remembering which keys it repeated."""
+
+    duplicates: set[str]
+
+
+def _config_pairs(pairs: list[tuple[str, object]]) -> _ConfigObject:
+    found = _ConfigObject()
+    found.duplicates = set()
+    for key, value in pairs:
+        if key in found:
+            found.duplicates.add(key)
+        found[key] = value
+    return found
+
+
+def _read_config(path: Path) -> tuple[bool, _ConfigObject | None]:
+    """(readable, document); a missing file reads as (True, None)."""
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return True, None
+    except OSError:
+        return False, None
+    try:
+        document = json.loads(text, object_pairs_hook=_config_pairs)
+    except json.JSONDecodeError:
+        return False, None
+    if not isinstance(document, _ConfigObject):
+        return False, None
+    return True, document
+
+
+def _is_u64(value: object) -> bool:
+    return type(value) is int and value >= 0
+
+
+def _is_str(value: object) -> bool:
+    return isinstance(value, str)
+
+
+def _is_opt_str(value: object) -> bool:
+    return value is None or isinstance(value, str)
+
+
+def _is_opt_u64(value: object) -> bool:
+    return value is None or _is_u64(value)
+
+
+def _is_str_list(value: object) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
+
+
+def _agent_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 32
+        and value[0] in "abcdefghijklmnopqrstuvwxyz"
+        and all(c in "abcdefghijklmnopqrstuvwxyz0123456789-" for c in value)
+        and value != "archive"
+    )
+
+
+def _unit_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 256
+        and not value.startswith("-")
+        and "." in value
+        and all(c.isascii() and (c.isalnum() or c in "@._-:\\") for c in value)
+    )
+
+
+def _calendar_schedule(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= 128
+        and value.strip() == value
+        and all(c.isascii() and (c.isalnum() or c in " -,.:/*_+") for c in value)
+    )
+
+
+def _no_duplicates(document: dict, known: set[str]) -> bool:  # type: ignore[type-arg]
+    duplicates = getattr(document, "duplicates", set())
+    return not (duplicates & known)
+
+
+def _valid_duties(value: object) -> bool:
+    """WatchDuties: an object of known duty names to booleans only."""
+    return (
+        isinstance(value, dict)
+        and _no_duplicates(value, _DUTY_NAMES)
+        and set(value) <= _DUTY_NAMES
+        and all(type(item) is bool for item in value.values())
+    )
+
+
+def _valid_timer(value: object) -> bool:
+    if not isinstance(value, dict):
+        return False
+    if not _no_duplicates(value, {"unit", "max_age_seconds", "repair_stopped"}):
+        return False
+    if not _unit_name(value.get("unit")):
+        return False
+    unit = value.get("unit")
+    if not isinstance(unit, str) or not unit.endswith(".timer"):
+        return False
+    if not _is_u64(value.get("max_age_seconds")) or value.get("max_age_seconds") == 0:
+        return False
+    return type(value.get("repair_stopped", False)) is bool
+
+
+def _valid_timers(value: object) -> bool:
+    return isinstance(value, list) and all(_valid_timer(item) for item in value)
+
+
+def _valid_scheduled(value: object) -> bool:
+    if not isinstance(value, list):
+        return False
+    names: set[str] = set()
+    known = {"name", "on_calendar", "command", "timeout_start_seconds",
+              "environment", "after", "success_exit_status"}
+    for entry in value:
+        if not isinstance(entry, dict) or not _no_duplicates(entry, known):
+            return False
+        name = entry.get("name")
+        if not _agent_name(name) or name in names:
+            return False
+        names.add(str(name))
+        if not _calendar_schedule(entry.get("on_calendar")):
+            return False
+        command = entry.get("command")
+        if not _is_str_list(command) or not command:
+            return False
+        assert isinstance(command, list)
+        if not Path(command[0]).is_absolute():
+            return False
+        if any(not arg or any(ord(c) < 32 or ord(c) == 127 for c in arg) for arg in command):
+            return False
+        timeout = entry.get("timeout_start_seconds")
+        if timeout is not None and (not _is_u64(timeout) or timeout == 0 or timeout > 86_400):
+            return False
+        after = entry.get("after", [])
+        if not _is_str_list(after) or any(not _unit_name(unit) for unit in after):  # type: ignore[union-attr]
+            return False
+        codes = entry.get("success_exit_status", [])
+        if not isinstance(codes, list) or any(
+            type(code) is not int or not 0 <= code <= 255 for code in codes
+        ):
+            return False
+        environment = entry.get("environment", {})
+        if not isinstance(environment, dict):
+            return False
+        for key, item in environment.items():
+            if not key or not all(c.isascii() and (c.isalnum() or c == "_") for c in key):
+                return False
+            if not isinstance(item, str) or any(
+                ord(c) < 32 or ord(c) == 127 or c in '"\\' for c in item
+            ):
+                return False
+    return True
+
+
+def _valid_resume_brief(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, str):
+        return False
+    rest = value
+    while "{{" in rest:
+        after = rest.split("{{", 1)[1]
+        if "}}" not in after:
+            return False
+        name, rest = after.split("}}", 1)
+        if name.strip() not in _RESUME_BRIEF_VARIABLES:
+            return False
+    return True
+
+
+def _valid_restore(document: _ConfigObject) -> bool:
+    """Mirror RestoreConfig::load plus validate, field by field."""
+    known = {
+        "schema", "coordinator", "also_registered", "units", "exclude",
+        "agents", "certificate_file", "certificate_fetch",
+        "certificate_wait_seconds", "herdr_version", "startup_delay_seconds",
+        "herdr_wait_seconds", "report_dir", "herdr_unit", "timers",
+        "scheduled", "bare_shell_grace_seconds", "close_bare_shells",
+        "resume_brief", "duties",
+    }
+    if not _no_duplicates(document, known):
+        return False
+    if document.get("schema") != "agentctl-restore/v1":
+        return False
+    coordinator = document.get("coordinator")
+    if coordinator is not None and not _agent_name(coordinator):
+        return False
+    exclude = document.get("exclude", [])
+    if not _is_str_list(exclude):
+        return False
+    assert isinstance(exclude, list)
+    if any(not _agent_name(name) or name == coordinator for name in exclude):
+        return False
+    agents = document.get("agents")
+    if agents is not None and (
+        not _is_str_list(agents) or any(not _agent_name(name) for name in agents)  # type: ignore[union-attr]
+    ):
+        return False
+    also = document.get("also_registered", [])
+    if not isinstance(also, list):
+        return False
+    for entry in also:
+        if not isinstance(entry, dict):
+            return False
+        if not _no_duplicates(entry, {"registry", "name"}):
+            return False
+        registry = entry.get("registry")
+        if not isinstance(registry, str) or not Path(registry).is_absolute():
+            return False
+        if not _agent_name(entry.get("name")):
+            return False
+    units = document.get("units", [])
+    if not _is_str_list(units) or any(not _unit_name(unit) for unit in units):  # type: ignore[union-attr]
+        return False
+    herdr_unit = document.get("herdr_unit")
+    if herdr_unit is not None and not _unit_name(herdr_unit):
+        return False
+    if not _valid_timers(document.get("timers", [])):
+        return False
+    if not _valid_scheduled(document.get("scheduled", [])):
+        return False
+    if not _is_opt_str(document.get("certificate_file")):
+        return False
+    if not _is_opt_str(document.get("certificate_fetch")):
+        return False
+    if not _is_opt_str(document.get("herdr_version")):
+        return False
+    certificate_wait = document.get("certificate_wait_seconds")
+    if not _is_opt_u64(certificate_wait) or (
+        isinstance(certificate_wait, int) and certificate_wait > 3600
+    ):
+        return False
+    startup_delay = document.get("startup_delay_seconds", 20)
+    if not _is_u64(startup_delay) or startup_delay > 600:  # type: ignore[operator]
+        return False
+    herdr_wait = document.get("herdr_wait_seconds", 300)
+    if not _is_u64(herdr_wait) or herdr_wait > 3600:  # type: ignore[operator]
+        return False
+    report_dir = document.get("report_dir")
+    if report_dir is not None and (
+        not isinstance(report_dir, str) or not Path(report_dir).is_absolute()
+    ):
+        return False
+    if not _valid_resume_brief(document.get("resume_brief")):
+        return False
+    if not _is_u64(document.get("bare_shell_grace_seconds", 600)):
+        return False
+    if type(document.get("close_bare_shells", True)) is not bool:
+        return False
+    if "duties" in document and not _valid_duties(document["duties"]):
+        return False
+    return True
+
+
+def _valid_watch(document: _ConfigObject) -> bool:
+    """Mirror WatchFile (deny_unknown_fields) plus merged validation."""
+    if not _no_duplicates(document, {"schema"} | _WATCH_KEYS):
+        return False
+    if set(document) - ({"schema"} | _WATCH_KEYS):
+        return False
+    if document.get("schema") != "agentctl-watch/v1":
+        return False
+    duties = document.get("duties")
+    if duties is not None and not _valid_duties(duties):
+        return False
+    herdr_unit = document.get("herdr_unit")
+    if herdr_unit is not None and not _unit_name(herdr_unit):
+        return False
+    timers = document.get("timers")
+    if timers is not None and not _valid_timers(timers):
+        return False
+    if not _is_opt_u64(document.get("bare_shell_grace_seconds")):
+        return False
+    close = document.get("close_bare_shells")
+    if close is not None and type(close) is not bool:
+        return False
+    return True
+
+
 def _duty(registry: Path) -> tuple[bool, bool]:
-    """(tab_hygiene duty, known), mirroring load_for_watch's homes."""
-    watch_ok, watch = _read_json(registry / "watch.json")
-    restore_ok, restore = _read_json(registry / "restore.json")
+    """(tab_hygiene duty, known), mirroring load_for_watch's rejections."""
+    watch_ok, watch = _read_config(registry / "watch.json")
+    restore_ok, restore = _read_config(registry / "restore.json")
     if not watch_ok or not restore_ok:
         return False, False
-    for document, schema in (
-        (watch, "agentctl-watch/v1"),
-        (restore, "agentctl-restore/v1"),
-    ):
-        if document is not None:
-            if not isinstance(document, dict):
-                return False, False
-            if document.get("schema") not in (None, schema):
-                return False, False
-    watch_duties = watch.get("duties") if isinstance(watch, dict) else None
-    restore_duties = restore.get("duties") if isinstance(restore, dict) else None
-    if watch_duties is not None and restore_duties is not None:
+    if restore is not None and not _valid_restore(restore):
         return False, False
-    duties = watch_duties if watch_duties is not None else restore_duties
+    if watch is not None and not _valid_watch(watch):
+        return False, False
+    if watch is not None and restore is not None:
+        if (set(watch) & _WATCH_KEYS) & (set(restore) & _WATCH_KEYS):
+            return False, False
+    duties: object = None
+    if watch is not None and isinstance(watch.get("duties"), dict):
+        duties = watch["duties"]
+    elif restore is not None and isinstance(restore.get("duties"), dict):
+        duties = restore["duties"]
     if duties is None:
         return True, True
-    if not isinstance(duties, dict):
-        return False, False
-    value = duties.get("tab_hygiene", True)
-    if not isinstance(value, bool):
-        return False, False
-    return value, True
+    assert isinstance(duties, dict)
+    return bool(duties.get("tab_hygiene", True)), True
 
 
 def _pin_reason(registry: Path) -> str | None:
@@ -141,9 +434,15 @@ def _pin_reason(registry: Path) -> str | None:
     return reason if reason else "pin names no reason"
 
 
+def _is_number(value: object) -> bool:
+    """A JSON number; a boolean is not one (serde's as_f64 agrees)."""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
 def _health_path() -> Path | None:
+    # A relative XDG_STATE_HOME is ignored, as the Rust default does.
     state = os.environ.get("XDG_STATE_HOME")
-    if state:
+    if state and Path(state).is_absolute():
         return Path(state) / "agentctl" / "watch" / "health.json"
     home = os.environ.get("HOME")
     if not home:
@@ -165,10 +464,12 @@ def _health_problem(health: dict[str, object] | None, boot_id: str | None, now: 
     if health is None:
         return "the keeper is active but no watch health file is readable"
     health_boot = health.get("boot_id")
+    if not isinstance(health_boot, str):
+        health_boot = None
     if boot_id and health_boot and boot_id != health_boot:
         return "the watch health file belongs to another boot"
     checked = health.get("checked_at")
-    if not isinstance(checked, (int, float)):
+    if not _is_number(checked):
         return "the watch health file names no pass time"
     if now - checked > HEALTH_FRESH_SECONDS:
         return f"the watch health file is stale (last pass {now - checked:.0f}s ago)"
@@ -222,18 +523,22 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             ) not in (None, "0")
     _ok, timer_state = _read_json(registry / "tab-hygiene.json")
     timer_last_pass = None
+    timer_pass_boot = None
     timer_closed = None
     if isinstance(timer_state, dict):
         checked = timer_state.get("checked_at")
-        if isinstance(checked, (int, float)):
-            timer_last_pass = float(checked)
+        if _is_number(checked):
+            timer_last_pass = float(checked)  # type: ignore[arg-type]
+        pass_boot = timer_state.get("boot_id")
+        if isinstance(pass_boot, str):
+            timer_pass_boot = pass_boot
         closed = timer_state.get("closed_bare_shells")
         if isinstance(closed, list):
             timer_closed = len(closed)
     last_pass = None
     if keeper_ours and health is not None:
         checked = health.get("checked_at")
-        if isinstance(checked, (int, float)):
+        if _is_number(checked):
             last_pass = {"checked_at": float(checked)}
             closed = health.get("closed_bare_shells")
             if isinstance(closed, list):
@@ -291,12 +596,38 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             "the keeper unit is active but cannot be proven to serve this registry",
         )
     if timer_active:
-        if duty_known and not duty_on:
+        # Mirror the keeper rule: an unreadable duty is unknown.
+        if not duty_known:
+            return verdict(
+                "unknown", "timer", timer_name, "the tab_hygiene duty cannot be read"
+            )
+        if not duty_on:
             return verdict("off", "timer", timer_name, "the tab_hygiene duty is off")
         if timer_failed:
             return verdict("off", "timer", timer_name, "the timer's last pass failed")
-        if timer_never_ran and timer_last_pass is None:
-            return verdict("off", "timer", timer_name, "the timer's pass has never run")
+        # A pass from another boot never ran this boot.
+        other_boot = bool(
+            boot_id and timer_pass_boot and boot_id != timer_pass_boot
+        )
+        same_boot_pass = None if other_boot else timer_last_pass
+        if same_boot_pass is None:
+            if other_boot:
+                detail = (
+                    "the timer's last pass belongs to another boot; "
+                    "it has not run this boot"
+                )
+            elif timer_never_ran:
+                detail = "the timer's pass has never run"
+            else:
+                detail = "the timer has not completed a pass this boot"
+            return verdict("off", "timer", timer_name, detail)
+        if now - same_boot_pass > HEALTH_FRESH_SECONDS:
+            return verdict(
+                "off",
+                "timer",
+                timer_name,
+                f"the timer's last pass is stale (last pass {now - same_boot_pass:.0f}s ago)",
+            )
         return verdict(
             "on",
             "timer",

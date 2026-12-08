@@ -631,7 +631,22 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
         };
     }
     if timer_active {
-        if facts.duty_known && !facts.duty_on {
+        // Mirror the keeper rule (#2878 S4): an unreadable duty is
+        // unknown, never on.
+        if !facts.duty_known {
+            return RunnerVerdict {
+                state: "unknown",
+                via: "timer",
+                unit: Some(timer_name.clone()),
+                detail: "the tab_hygiene duty cannot be read".to_owned(),
+                problem: None,
+                unknown_reason: Some(
+                    "the tab_hygiene duty cannot be read from the watch configuration".to_owned(),
+                ),
+                last_pass,
+            };
+        }
+        if !facts.duty_on {
             return RunnerVerdict {
                 state: "off",
                 via: "timer",
@@ -658,16 +673,51 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
                 last_pass,
             };
         }
-        if facts.timer_never_ran && facts.timer_last_pass.is_none() {
+        // A pass from another boot never ran this boot (#2878 M2):
+        // only a same-boot pass counts, the way the keeper's health
+        // boot check judges. A pass naming no boot counts when fresh,
+        // as health does.
+        let other_boot = matches!(
+            (&facts.boot_id, &facts.timer_pass_boot),
+            (Some(boot), Some(pass_boot)) if boot != pass_boot
+        );
+        let same_boot_pass = facts.timer_last_pass.filter(|_| !other_boot);
+        let Some(passed_at) = same_boot_pass else {
+            let detail = if other_boot {
+                "the timer's last pass belongs to another boot; it has not run this boot"
+                    .to_owned()
+            } else if facts.timer_never_ran {
+                "the timer's pass has never run".to_owned()
+            } else {
+                "the timer has not completed a pass this boot".to_owned()
+            };
             return RunnerVerdict {
                 state: "off",
                 via: "timer",
                 unit: Some(timer_name.clone()),
-                detail: "the timer's pass has never run".to_owned(),
+                detail,
                 problem: Some(format!(
-                    "{} has never completed a pass",
+                    "{} has not completed a pass this boot",
                     timer_service_unit(registry)
                 )),
+                unknown_reason: None,
+                last_pass,
+            };
+        };
+        // Bound timer pass staleness like keeper health (#2878 S4):
+        // the timer fires every five minutes, so the keeper's bound
+        // allows two missed firings before the pass reads stale.
+        if facts.now - passed_at > HEALTH_FRESH_SECONDS {
+            let detail = format!(
+                "the timer's last pass is stale (last pass {:.0}s ago)",
+                facts.now - passed_at
+            );
+            return RunnerVerdict {
+                state: "off",
+                via: "timer",
+                unit: Some(timer_name.clone()),
+                detail: detail.clone(),
+                problem: Some(detail),
                 unknown_reason: None,
                 last_pass,
             };
@@ -2619,6 +2669,30 @@ mod tests {
         timer.timer_never_ran = true;
         timer.timer_last_pass = None;
         assert_eq!(runner_verdict(&timer, registry).state, "off");
+        // A pass from another boot counts as never ran this boot
+        // (#2878 M2), even with a state file present and the service
+        // answering; a same-boot pass counts.
+        timer.timer_never_ran = true;
+        timer.timer_last_pass = Some(NOW - 60.0);
+        timer.timer_pass_boot = Some("other-boot".to_owned());
+        let verdict = runner_verdict(&timer, registry);
+        assert_eq!(verdict.state, "off", "{verdict:?}");
+        assert!(verdict.problem.as_deref().unwrap().contains("this boot"));
+        assert!(verdict.detail.contains("another boot"), "{}", verdict.detail);
+        timer.timer_never_ran = false;
+        timer.timer_pass_boot = Some(BOOT.to_owned());
+        assert_eq!(runner_verdict(&timer, registry).state, "on");
+        // A stale same-boot pass is off, bounded like keeper health.
+        timer.timer_last_pass = Some(NOW - HEALTH_FRESH_SECONDS - 1.0);
+        let verdict = runner_verdict(&timer, registry);
+        assert_eq!(verdict.state, "off", "{verdict:?}");
+        assert!(verdict.detail.contains("stale"), "{}", verdict.detail);
+        // An unreadable duty is unknown for the timer too, never on.
+        timer.timer_last_pass = Some(NOW - 60.0);
+        timer.duty_known = false;
+        let verdict = runner_verdict(&timer, registry);
+        assert_eq!(verdict.state, "unknown", "{verdict:?}");
+        assert!(verdict.unknown_reason.is_some());
         // Both runners: on, but a proven conflict problem.
         let mut both = on.clone();
         both.timer = UnitProbe::Active;
