@@ -7563,10 +7563,9 @@ impl BridgeState {
                         continue;
                     }
                     let bodies = stored_bodies(self, record);
-                    if bodies
-                        .iter()
-                        .any(|body| body == &block.body || same_rendered_text(body, &block.body))
-                    {
+                    // The capture gate's view (chat-fallback-dedup): a block held joined,
+                    // split, in parts or under a warning is held, not unsent.
+                    if StoredBodyIndex::new(&bodies).matches(&block.body) {
                         continue;
                     }
                     // Posting and resending use the request's assigned ID, never the
@@ -7595,9 +7594,7 @@ impl BridgeState {
                             !record.reply_closed && record.phase == RequestPhase::Delivered
                         })
                         .any(|record| {
-                            stored_bodies(self, record).iter().any(|body| {
-                                body == &block.body || same_rendered_text(body, &block.body)
-                            })
+                            StoredBodyIndex::new(&stored_bodies(self, record)).matches(&block.body)
                         });
                     if !held_anywhere {
                         unsent.push(PrintedUnsent {
@@ -7667,9 +7664,12 @@ impl BridgeState {
             if record.reply_closed || record.next_reply_ordinal <= 1 {
                 continue;
             }
-            let stored = (1..record.next_reply_ordinal)
+            let bodies: Vec<String> = (1..record.next_reply_ordinal)
                 .filter_map(|ordinal| self.read_reply(&record.key, ordinal).ok())
-                .any(|reply| reply.body == block.body);
+                .map(|reply| reply.body)
+                .collect();
+            // As the capture gate judges it (chat-fallback-dedup), not byte equality.
+            let stored = StoredBodyIndex::new(&bodies).matches(&block.body);
             if stored {
                 continue;
             }
@@ -14429,11 +14429,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         }
         let (ordinal, already_stored) = match capture.ordinals.first() {
             Some(ordinal) => (*ordinal, false),
-            // A reply stored in parts is found by its first part (#2439).
-            None => (
-                self.stored_ordinal_locked(key, &split_reply_body(body)[0])?,
-                true,
-            ),
+            // A reply stored in parts is found by its first part (#2439); the lookup
+            // takes the whole text and weighs its first part itself.
+            None => (self.stored_ordinal_locked(key, body)?, true),
         };
         let phase = reply_phase_name(&self.read_reply(key, ordinal)?.phase);
         Ok(ReplyStoreOutcome::Stored(StoredReply {
@@ -14457,6 +14455,17 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             if same_reply_rendered(&self.read_reply(key, ordinal)?.body, body) {
                 return Ok(ordinal);
             }
+        }
+        // The capture gate's matches (chat-fallback-dedup): held as parts, joined with a
+        // neighbour, split at a paragraph, or under a screen-table warning. The ordinal
+        // given is the first of the match, as a multi-part reply is found by its first
+        // part.
+        let mut bodies = Vec::new();
+        for ordinal in 1..request.next_reply_ordinal {
+            bodies.push(self.read_reply(key, ordinal)?.body);
+        }
+        if let Some(ordinal) = StoredBodyIndex::new(&bodies).match_ordinal(body) {
+            return Ok(ordinal);
         }
         Err(ChatRuntimeError::invalid(
             "the reply was neither stored nor found among the request's replies",
@@ -15437,6 +15446,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         // The texts this request stored before this capture, read only when a block that only
         // the transcript holds is about to be stored.
         let mut stored_bodies: Option<Vec<String>> = None;
+        // The content-addressed index of those texts (chat-fallback-dedup), extended with
+        // each reply this capture stores.
+        let mut stored_index: Option<StoredBodyIndex> = None;
 
         'blocks: for block in blocks {
             let identity = ReplyIdentity::of(&block.body);
@@ -15500,7 +15512,19 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 for ordinal in 1..request.next_reply_ordinal {
                     bodies.push(self.read_reply(key, ordinal)?.body);
                 }
+                stored_index = Some(StoredBodyIndex::new(&bodies));
                 stored_bodies = Some(bodies);
+            }
+            // The hard gate (chat-fallback-dedup): a candidate whose body hash meets any
+            // stored reply record of this request — sent or pending, however it was split,
+            // joined or prefixed when stored — is that reply again, whatever the
+            // transcript's offsets or this process's settled marks say. It is skipped
+            // without consuming an ordinal. The identity and rendered checks around it
+            // stay as defence in depth.
+            if let Some(index) = stored_index.as_ref() {
+                if index.matches(body) || (body != &block.body && index.matches(&block.body)) {
+                    continue;
+                }
             }
             let earlier = stored_bodies
                 .iter()
@@ -15618,6 +15642,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                 {
                     refused.push(refusal(&"chat reply population limit reached"));
                     continue 'blocks;
+                }
+                // The gate indexes this record at once, so a later block of this same
+                // capture that re-emits it (joined with its neighbours, say) is skipped.
+                if let Some(index) = stored_index.as_mut() {
+                    index.push(&reply.body);
                 }
                 if !exists {
                     unwritten.push((path, reply));
@@ -21107,6 +21136,262 @@ impl KnownReplies {
             self.unread -= 1;
         }
         Ok(Some(IdentityMatch::Text))
+    }
+}
+
+/// Whether `text` holds a Markdown table row, as `same_reply_rendered` reads it: the
+/// source form of a table, against a screen's box-drawn form.
+fn markdown_table(text: &str) -> bool {
+    text.lines().any(|line| {
+        let line = line.trim();
+        line.len() > 1 && line.starts_with('|') && line.ends_with('|')
+    })
+}
+
+/// The hashes one body text is deduped by (chat-fallback-dedup): its exact bytes and the
+/// SHA-256 of each view a re-rendering preserves — the plain view and the rendered and
+/// label keys, each tagged by view so one view's text never stands for another's. For a
+/// table, the sorted rendered and label keys a wrapped cell order preserves, tagged by
+/// the form they may match: a Markdown source's sorted keys match only a box-drawn
+/// screen form's, and the reverse, as `same_reply_rendered` allows the reordered reading
+/// only between a source and its rendering — two screen tables whose cells trade places
+/// are different replies, and a column-view match alone never proves sameness (a redraw
+/// at other widths is the logged refusal `KnownReplies` already gives). `stored` says
+/// which side of the gate the text sits on, which fixes the sorted tag. An empty view
+/// names nothing, so it is left out.
+fn body_view_hashes(text: &str, stored: bool) -> BTreeSet<[u8; 32]> {
+    use agent_harness::replies::{has_table, label_key, rendered_key};
+    let mut hashes = BTreeSet::new();
+    let mut add = |tag: &str, view: &str| {
+        if !view.is_empty() {
+            let mut hasher = Sha256::new();
+            hasher.update(tag.as_bytes());
+            hasher.update([0]);
+            hasher.update(view.as_bytes());
+            hashes.insert(hasher.finalize().into());
+        }
+    };
+    add("exact", text);
+    add("plain", &plain_view(text));
+    let rendered = rendered_key(text);
+    let label = label_key(text);
+    add("rendered", &rendered);
+    add("rendered", &label);
+    if has_table(text) {
+        let sorted_tag = match (markdown_table(text), stored) {
+            (true, true) | (false, false) => "sorted:markdown",
+            (true, false) | (false, true) => "sorted:box",
+        };
+        let sorted = |key: &str| {
+            let mut chars: Vec<char> = key.chars().collect();
+            chars.sort_unstable();
+            chars.into_iter().collect::<String>()
+        };
+        add(sorted_tag, &sorted(&rendered));
+        add(sorted_tag, &sorted(&label));
+    }
+    hashes
+}
+
+/// `body` without the screen-table warning line a stored screen table carries.
+fn strip_screen_warning(body: &str) -> &str {
+    body.strip_prefix(SCREEN_TABLE_WARNING)
+        .and_then(|rest| rest.strip_prefix('\n'))
+        .unwrap_or(body)
+}
+
+/// `body` without the `(part k/N)` line a stored reply part opens with.
+fn strip_part_header(body: &str) -> &str {
+    let Some(rest) = body.strip_prefix("(part ") else {
+        return body;
+    };
+    let Some((header, text)) = rest.split_once(")\n\n") else {
+        return body;
+    };
+    let part = header.split_once('/').is_some_and(|(part, total)| {
+        !part.is_empty()
+            && !total.is_empty()
+            && part.bytes().all(|byte| byte.is_ascii_digit())
+            && total.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if part {
+        text
+    } else {
+        body
+    }
+}
+
+/// The reply text a stored body holds: without its screen-table warning and part line,
+/// the two prefixes storage adds that a later capture of the same reply does not carry.
+fn stored_content_form(body: &str) -> &str {
+    strip_part_header(strip_screen_warning(body))
+}
+
+/// The paragraphs of `text`: blank-line-separated groups of lines, each joined as written.
+fn paragraph_texts(text: &str) -> Vec<String> {
+    let mut paragraphs: Vec<Vec<&str>> = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            if paragraphs
+                .last()
+                .is_some_and(|last: &Vec<&str>| !last.is_empty())
+            {
+                paragraphs.push(Vec::new());
+            }
+        } else {
+            match paragraphs.last_mut() {
+                Some(current) => current.push(line),
+                None => paragraphs.push(vec![line]),
+            }
+        }
+    }
+    paragraphs
+        .iter()
+        .filter(|lines| !lines.is_empty())
+        .map(|lines| lines.join("\n"))
+        .collect()
+}
+
+/// Content-addressed index of one request's stored reply bodies (chat-fallback-dedup):
+/// the capture gate that keeps a re-scanned reply from being stored again however the
+/// transcript re-emits it. Built from every stored record (sent and pending, in ordinal
+/// order) and extended with each record a capture stores, so it never depends on
+/// transcript offsets, process-local settled marks, or how a reply was split or joined
+/// when it was stored. A candidate matches when its hashes meet a stored body's hashes
+/// (each stored body also hashed without its warning and part prefixes, and by each
+/// paragraph window of its text, so a split re-emission matches), its first part's hashes
+/// meet a stored body's, or its view hashes meet a join of consecutive stored bodies (so
+/// a joined re-emission and a multi-part reply's whole text match).
+struct StoredBodyIndex {
+    /// Hashes of each stored body, in ordinal order.
+    per_body: Vec<BTreeSet<[u8; 32]>>,
+    /// Each stored body's content form, in ordinal order (for a join's table form).
+    contents: Vec<String>,
+    /// The plain view of each stored body's content form, in ordinal order.
+    plain_views: Vec<String>,
+    /// The rendered key of each stored body's content form.
+    rendered_views: Vec<String>,
+    /// The label key of each stored body's content form.
+    label_views: Vec<String>,
+}
+
+impl StoredBodyIndex {
+    fn new(bodies: &[String]) -> Self {
+        let mut index = Self {
+            per_body: Vec::new(),
+            contents: Vec::new(),
+            plain_views: Vec::new(),
+            rendered_views: Vec::new(),
+            label_views: Vec::new(),
+        };
+        for body in bodies {
+            index.push(body);
+        }
+        index
+    }
+
+    fn push(&mut self, body: &str) {
+        use agent_harness::replies::{label_key, rendered_key};
+        let mut hashes = BTreeSet::new();
+        for form in [body, strip_screen_warning(body), stored_content_form(body)] {
+            hashes.extend(body_view_hashes(form, true));
+        }
+        // A split re-emission of this body, at a paragraph boundary, is this body again:
+        // hash each paragraph window (never the whole, hashed above) long enough to be
+        // this reply's and no other's.
+        let content = stored_content_form(body);
+        let paragraphs = paragraph_texts(content);
+        if paragraphs.len() > 1 {
+            for start in 0..paragraphs.len() {
+                for end in start + 1..=paragraphs.len() {
+                    if start == 0 && end == paragraphs.len() {
+                        continue;
+                    }
+                    let joined = paragraphs[start..end].join("\n\n");
+                    if rendered_key(&joined).chars().count() >= MIN_VISIBLE_KEY_CHARS {
+                        hashes.extend(body_view_hashes(&joined, true));
+                    }
+                }
+            }
+        }
+        self.per_body.push(hashes);
+        self.contents.push(content.to_owned());
+        self.plain_views.push(plain_view(content));
+        self.rendered_views.push(rendered_key(content));
+        self.label_views.push(label_key(content));
+    }
+
+    /// The ordinal whose stored body holds `candidate`'s text: the newest body whose
+    /// hashes meet the candidate's (or its first part's), else the first ordinal of a
+    /// join of consecutive stored bodies whose views read as the candidate.
+    fn match_ordinal(&self, candidate: &str) -> Option<u32> {
+        use agent_harness::replies::{has_table, label_key, rendered_key};
+        let mut candidate_hashes = body_view_hashes(candidate, false);
+        let parts = split_reply_body(candidate);
+        if parts.len() > 1 {
+            candidate_hashes.extend(body_view_hashes(&parts[0], false));
+            candidate_hashes.extend(body_view_hashes(stored_content_form(&parts[0]), false));
+        }
+        for (index, hashes) in self.per_body.iter().enumerate().rev() {
+            if !hashes.is_disjoint(&candidate_hashes) {
+                return u32::try_from(index + 1).ok();
+            }
+        }
+        // Joins of consecutive stored bodies: a candidate that is several stored replies
+        // (or one reply's parts) re-emitted as one block. Views concatenate across a
+        // join, so a window matches when its concatenated view hashes as the candidate's.
+        let views: [(&[String], String); 3] = [
+            (&self.plain_views, plain_view(candidate)),
+            (&self.rendered_views, rendered_key(candidate)),
+            (&self.label_views, label_key(candidate)),
+        ];
+        for (stored_views, candidate_view) in views {
+            if candidate_view.is_empty() {
+                continue;
+            }
+            let wanted: [u8; 32] = Sha256::digest(candidate_view.as_bytes()).into();
+            let mut prefix = vec![0_usize; stored_views.len() + 1];
+            for (index, view) in stored_views.iter().enumerate() {
+                prefix[index + 1] = prefix[index] + view.len();
+            }
+            for start in 0..stored_views.len() {
+                let target = prefix[start] + candidate_view.len();
+                let mut end = prefix.partition_point(|sum| *sum < target);
+                while end <= stored_views.len() && prefix[end] == target {
+                    if end - start >= 2 {
+                        let joined: String = stored_views[start..end].concat();
+                        let digest: [u8; 32] = Sha256::digest(joined.as_bytes()).into();
+                        if digest == wanted {
+                            return u32::try_from(start + 1).ok();
+                        }
+                        // A table's cells wrap into another order across a join too,
+                        // but only between a Markdown source and its box-drawn
+                        // rendering, as in `body_view_hashes`.
+                        let window_markdown =
+                            self.contents[start..end].iter().any(|c| markdown_table(c));
+                        let window_table = self.contents[start..end].iter().any(|c| has_table(c));
+                        if (has_table(candidate) || window_table)
+                            && markdown_table(candidate) != window_markdown
+                        {
+                            let mut chars: Vec<char> = joined.chars().collect();
+                            chars.sort_unstable();
+                            let sorted: String = chars.into_iter().collect();
+                            let mut wanted_chars: Vec<char> = candidate_view.chars().collect();
+                            wanted_chars.sort_unstable();
+                            if sorted == wanted_chars.into_iter().collect::<String>() {
+                                return u32::try_from(start + 1).ok();
+                            }
+                        }
+                    }
+                    end += 1;
+                }
+            }
+        }
+        None
+    }
+
+    fn matches(&self, candidate: &str) -> bool {
+        self.match_ordinal(candidate).is_some()
     }
 }
 
@@ -37411,6 +37696,343 @@ opening line for, the reply block marked {nonce}_2, so that block was not sent.\
             .capture_snapshot(&reply_block(&id, DRAWN))
             .expect("screen again");
         assert!(capture.replies.is_empty(), "{capture:?}");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// Publish every reply `key` has waiting; gives how many sends that took.
+    fn publish_waiting(
+        state: &BridgeState,
+        key: &str,
+        transport: &mut FakeReplyTransport,
+    ) -> usize {
+        let before = transport.submissions.len();
+        while state
+            .publish_one(key, transport)
+            .expect("publish")
+            .is_some()
+        {}
+        transport.submissions.len() - before
+    }
+
+    /// A fresh process over `root` (settled and held-screen memory empty, as at bridge
+    /// startup) reading `blocks` as its transcript.
+    fn reopened_with_transcript(
+        root: &Path,
+        blocks: Vec<TranscriptBlock>,
+        following: bool,
+    ) -> BridgeState {
+        BridgeState::open(root)
+            .expect("reopen")
+            .with_transcript_replies(Box::new(FixedTranscript {
+                blocks,
+                following,
+                ..FixedTranscript::default()
+            }))
+    }
+
+    /// chat-fallback-dedup: two replies stored under one marker ID in separate turns, sent,
+    /// then re-emitted by a rewritten transcript as one joined block (as after a session
+    /// compaction resets the transcript reader) must post once. The joined block matched no
+    /// stored reply one by one, so every restart stored and sent it again.
+    #[test]
+    fn a_joined_transcript_rewrite_does_not_store_or_send_the_replies_again() {
+        let (state, key, nonce, root) = open_request("fallback-joined");
+        let id = format!("{nonce}_1");
+        let first = "First status update: the build finished and its checks passed on the \
+                     shared host.";
+        let second = "Second status update: the deploy finished and the service answers \
+                      health checks again.";
+        let joined = format!("{first}\n\n{second}");
+        let at = Some(unix_millis() + 5_000);
+        let state = with_transcript(
+            &state,
+            vec![
+                transcript_block(&id, first, at),
+                transcript_block(&id, second, at),
+            ],
+        );
+        let capture = state.capture_snapshot("").expect("capture");
+        assert_eq!(capture.replies, [(key.clone(), vec![1, 2])]);
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 2);
+        // The transcript is rewritten (a new file after compaction) and now yields the two
+        // replies as one joined block under the same ID. Repeated startup scans store and
+        // send nothing more.
+        for _ in 0..2 {
+            let reopened =
+                reopened_with_transcript(&root, vec![transcript_block(&id, &joined, at)], false);
+            let capture = reopened.capture_snapshot("").expect("startup scan");
+            assert!(
+                capture.replies.is_empty(),
+                "the joined rewrite was stored again: {capture:?}"
+            );
+            assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+            assert_eq!(
+                reopened
+                    .read_request(&key)
+                    .expect("request")
+                    .next_reply_ordinal,
+                3,
+                "no ordinal is consumed by the rewrite"
+            );
+        }
+        assert_eq!(transport.submissions.len(), 2);
+        // A second, distinct reply under the same marker ID still stores and posts.
+        let third = "Third status update: the queue drained and every runner is idle now.";
+        let reopened = reopened_with_transcript(
+            &root,
+            vec![
+                transcript_block(&id, &joined, at),
+                transcript_block(&id, third, at),
+            ],
+            false,
+        );
+        let capture = reopened.capture_snapshot("").expect("distinct capture");
+        assert_eq!(capture.replies, [(key.clone(), vec![3])]);
+        assert_eq!(publish_waiting(&reopened, &key, &mut transport), 1);
+        assert!(
+            transport.submissions[2].2.contains(third),
+            "{:?}",
+            transport.submissions
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: one reply stored and sent, then re-emitted by a rewritten
+    /// transcript as two split blocks, must post once. A transcript block is never judged a
+    /// paragraph subset of a stored reply, so each split half was stored and sent again.
+    #[test]
+    fn a_split_transcript_rewrite_does_not_store_or_send_the_reply_again() {
+        let (state, key, nonce, root) = open_request("fallback-split");
+        let id = format!("{nonce}_1");
+        let first = "First status update: the build finished and its checks passed on the \
+                     shared host.";
+        let second = "Second status update: the deploy finished and the service answers \
+                      health checks again.";
+        let whole = format!("{first}\n\n{second}");
+        let at = Some(unix_millis() + 5_000);
+        let state = with_transcript(&state, vec![transcript_block(&id, &whole, at)]);
+        assert_eq!(
+            state.capture_snapshot("").expect("capture").replies,
+            [(key.clone(), vec![1])]
+        );
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 1);
+        for _ in 0..2 {
+            let reopened = reopened_with_transcript(
+                &root,
+                vec![
+                    transcript_block(&id, first, at),
+                    transcript_block(&id, second, at),
+                ],
+                false,
+            );
+            let capture = reopened.capture_snapshot("").expect("startup scan");
+            assert!(
+                capture.replies.is_empty(),
+                "a split half was stored again: {capture:?}"
+            );
+            assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+            assert_eq!(
+                reopened
+                    .read_request(&key)
+                    .expect("request")
+                    .next_reply_ordinal,
+                2
+            );
+        }
+        assert_eq!(transport.submissions.len(), 1);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: a screen table stored with its warning line must post once,
+    /// across restarts. The stored body carries the warning the candidate lacks, so no
+    /// stored-body comparison matched it; only the process-local held-screen mark stopped a
+    /// second store, and each restart stored and sent it again.
+    #[test]
+    fn a_screen_table_reply_is_not_stored_again_after_a_restart() {
+        let (state, key, nonce, root) = open_request("fallback-warning");
+        let id = format!("{nonce}_1");
+        let state = with_followed_transcript(&state, Vec::new());
+        state
+            .capture_snapshot(&reply_block(&id, DRAWN))
+            .expect("held");
+        state.age_screen_holds(SCREEN_FALLBACK_AFTER);
+        assert_eq!(
+            state
+                .capture_snapshot(&reply_block(&id, DRAWN))
+                .expect("past the wait")
+                .replies,
+            [(key.clone(), vec![1])]
+        );
+        assert!(state
+            .read_reply(&key, 1)
+            .expect("reply")
+            .body
+            .starts_with(SCREEN_TABLE_WARNING));
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 1);
+        for _ in 0..2 {
+            let reopened = reopened_with_transcript(&root, Vec::new(), true);
+            reopened
+                .capture_snapshot(&reply_block(&id, DRAWN))
+                .expect("held after restart");
+            reopened.age_screen_holds(SCREEN_FALLBACK_AFTER);
+            let capture = reopened
+                .capture_snapshot(&reply_block(&id, DRAWN))
+                .expect("past the wait after restart");
+            assert!(
+                capture.replies.is_empty(),
+                "the warned table was stored again: {capture:?}"
+            );
+            assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+            assert_eq!(
+                reopened
+                    .read_request(&key)
+                    .expect("request")
+                    .next_reply_ordinal,
+                2
+            );
+        }
+        // The transcript's clean text of the same table is the same reply too.
+        let at = Some(unix_millis() + 5_000);
+        let reopened =
+            reopened_with_transcript(&root, vec![transcript_block(&id, WRITTEN, at)], true);
+        let capture = reopened
+            .capture_snapshot(&reply_block(&id, DRAWN))
+            .expect("clean text after restart");
+        assert!(
+            capture.replies.is_empty(),
+            "the clean text was stored again: {capture:?}"
+        );
+        assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+        assert_eq!(transport.submissions.len(), 1);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: a multi-part reply whose re-emission changes only a link
+    /// target (so its parts split at another line) must post once. The whole candidate
+    /// matched no stored part, and its first part no longer matched the stored first part.
+    #[test]
+    fn a_multipart_reply_whose_link_target_changed_is_not_stored_again() {
+        let line = |index: u32| {
+            let base = format!("step {index:04} checks the shared host and records the result");
+            format!("{base}{}", ".".repeat(98 - base.len()))
+        };
+        let lines = (1..=420).map(line).collect::<Vec<_>>().join("\n");
+        let written = format!(
+            "See [status](https://example.com/{}) for details.\n{lines}",
+            "a".repeat(100)
+        );
+        let rewritten = format!("See [status](https://example.com/s) for details.\n{lines}");
+        let written_parts = split_reply_body(&written);
+        let rewritten_parts = split_reply_body(&rewritten);
+        assert_eq!(written_parts.len(), 2, "the fixture splits in two");
+        assert_eq!(rewritten_parts.len(), 2, "the rewrite splits in two");
+        assert_ne!(
+            written_parts[0], rewritten_parts[0],
+            "the link target moves the split, so first parts differ"
+        );
+        let (state, key, nonce, root) = open_request("fallback-multipart");
+        let id = format!("{nonce}_1");
+        let at = Some(unix_millis() + 5_000);
+        let state = with_transcript(&state, vec![transcript_block(&id, &written, at)]);
+        assert_eq!(
+            state.capture_snapshot("").expect("capture").replies,
+            [(key.clone(), vec![1, 2])]
+        );
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 2);
+        for _ in 0..2 {
+            let reopened =
+                reopened_with_transcript(&root, vec![transcript_block(&id, &rewritten, at)], false);
+            let capture = reopened.capture_snapshot("").expect("startup scan");
+            assert!(
+                capture.replies.is_empty(),
+                "the rewritten multi-part reply was stored again: {capture:?}"
+            );
+            assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+            assert_eq!(
+                reopened
+                    .read_request(&key)
+                    .expect("request")
+                    .next_reply_ordinal,
+                3
+            );
+        }
+        assert_eq!(transport.submissions.len(), 2);
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup, startup path: sent replies on disk, a pending duplicate
+    /// quarantined (its record removed, so startup recovery rewinds the next ordinal onto
+    /// it), and a transcript holding the same replies joined. The startup scan must store
+    /// and send nothing: dedup is by stored body, sent and pending alike, so removing the
+    /// pending duplicate cannot resurrect it. The late line an earlier send carried is
+    /// added at send time (`late_reply_prefix`), never stored, so the stored sent bodies
+    /// the scan compares against are the replies' own texts.
+    #[test]
+    fn startup_scan_after_quarantining_a_pending_duplicate_stores_nothing() {
+        let (state, key, nonce, root) = open_request("fallback-startup");
+        let id = format!("{nonce}_1");
+        let first = "First status update: the build finished and its checks passed on the \
+                     shared host.";
+        let second = "Second status update: the deploy finished and the service answers \
+                      health checks again.";
+        let joined = format!("{first}\n\n{second}");
+        let at = Some(unix_millis() + 5_000);
+        let state = with_transcript(
+            &state,
+            vec![
+                transcript_block(&id, first, at),
+                transcript_block(&id, second, at),
+            ],
+        );
+        assert_eq!(
+            state.capture_snapshot("").expect("capture").replies,
+            [(key.clone(), vec![1, 2])]
+        );
+        let mut transport = FakeReplyTransport::default();
+        assert_eq!(publish_waiting(&state, &key, &mut transport), 2);
+        assert_eq!(state.read_reply(&key, 1).expect("sent").body, first);
+        assert_eq!(state.read_reply(&key, 2).expect("sent").body, second);
+        // A pending duplicate of the joined text, as a pre-fix capture left it, then
+        // quarantined: its record is removed and startup recovery rewinds onto its ordinal.
+        let duplicate = ReplyRecord::new(&key, 3, joined.clone()).expect("duplicate record");
+        write_document(&state.reply_path(&key, 3), &duplicate).expect("write duplicate");
+        let reopened = BridgeState::open(&root).expect("reopen with duplicate");
+        assert_eq!(
+            reopened
+                .read_request(&key)
+                .expect("request")
+                .next_reply_ordinal,
+            4
+        );
+        fs::remove_file(reopened.reply_path(&key, 3)).expect("quarantine the duplicate");
+        let reopened =
+            reopened_with_transcript(&root, vec![transcript_block(&id, &joined, at)], false);
+        assert_eq!(
+            reopened
+                .read_request(&key)
+                .expect("request")
+                .next_reply_ordinal,
+            3,
+            "startup recovery rewound onto the quarantined ordinal"
+        );
+        let capture = reopened.capture_snapshot("").expect("startup scan");
+        assert!(
+            capture.replies.is_empty(),
+            "the startup scan re-created the quarantined duplicate: {capture:?}"
+        );
+        assert_eq!(publish_waiting(&reopened, &key, &mut transport), 0);
+        assert_eq!(transport.submissions.len(), 2);
+        assert_eq!(
+            reopened
+                .read_request(&key)
+                .expect("request")
+                .next_reply_ordinal,
+            3
+        );
         fs::remove_dir_all(root).expect("cleanup");
     }
 
