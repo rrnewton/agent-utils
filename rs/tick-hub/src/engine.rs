@@ -277,16 +277,10 @@ fn repeated_render_failure_action(
     )
 }
 
-fn interpolate(mut text: String, values: &IndexMap<String, String>) -> String {
-    for (key, value) in values {
-        text = text.replace(&format!("{{{key}}}"), value);
-    }
-    text
-}
-
-fn unresolved_placeholders(text: &str) -> BTreeSet<String> {
+/// Placeholder spans in one template: (start, end inclusive, name).
+fn placeholder_spans(text: &str) -> Vec<(usize, usize, String)> {
     let bytes = text.as_bytes();
-    let mut found = BTreeSet::new();
+    let mut found = Vec::new();
     let mut index = 0;
     while index < bytes.len() {
         if bytes[index] != b'{' || (index > 0 && bytes[index - 1] == b'{') {
@@ -308,7 +302,7 @@ fn unresolved_placeholders(text: &str) -> BTreeSet<String> {
             && bytes[end] == b'}'
             && (end + 1 == bytes.len() || bytes[end + 1] != b'}')
         {
-            found.insert(text[index..=end].to_string());
+            found.push((index, end, text[first..end].to_string()));
             index = end + 1;
         } else {
             index += 1;
@@ -317,26 +311,62 @@ fn unresolved_placeholders(text: &str) -> BTreeSet<String> {
     found
 }
 
+/// Expand placeholders in one template, in one pass (#2937). Only `text` is
+/// scanned: a captured value is a leaf, copied byte for byte even if it
+/// spells a placeholder; a configured field is itself a template, with a
+/// cycle left unresolved; an unknown name is recorded in `unresolved`.
+fn render_template(
+    text: &str,
+    fields: &IndexMap<String, String>,
+    captured: &IndexMap<String, String>,
+    unresolved: &mut BTreeSet<String>,
+    stack: &[String],
+) -> String {
+    let mut out = String::new();
+    let mut last = 0;
+    for (start, end, key) in placeholder_spans(text) {
+        out.push_str(&text[last..start]);
+        if let Some(value) = captured.get(&key) {
+            out.push_str(value);
+        } else if let Some(value) = fields.get(&key).filter(|_| !stack.contains(&key)) {
+            let mut next = stack.to_vec();
+            next.push(key);
+            out.push_str(&render_template(value, fields, captured, unresolved, &next));
+        } else {
+            unresolved.insert(text[start..=end].to_string());
+            out.push_str(&text[start..=end]);
+        }
+        last = end + 1;
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Render a fired emission, including captured-field interpolation.
+/// Captured values are literal data, never templates (#2937).
 pub fn render_emit(
     emit: &Emit,
     captured: &IndexMap<String, String>,
 ) -> Result<String, UnresolvedPlaceholderError> {
-    let mut merged = emit.fields.clone();
+    let mut unresolved = BTreeSet::new();
+    let mut merged = IndexMap::new();
+    for (key, value) in &emit.fields {
+        let rendered = match captured.get(key) {
+            Some(captured_value) => captured_value.clone(),
+            None => render_template(
+                value,
+                &emit.fields,
+                captured,
+                &mut unresolved,
+                std::slice::from_ref(key),
+            ),
+        };
+        merged.insert(key.clone(), rendered);
+    }
     for (key, value) in captured {
-        merged.insert(key.clone(), value.clone());
+        merged.entry(key.clone()).or_insert_with(|| value.clone());
     }
-    for key in emit.fields.keys() {
-        if !captured.contains_key(key) {
-            let value = merged.get(key).cloned().unwrap_or_default();
-            merged.insert(key.clone(), interpolate(value, &merged));
-        }
-    }
-    let title = interpolate(emit.title.clone(), &merged);
-    let mut unresolved = unresolved_placeholders(&title);
-    for value in merged.values() {
-        unresolved.extend(unresolved_placeholders(value));
-    }
+    let title = render_template(&emit.title, &emit.fields, captured, &mut unresolved, &[]);
     if !unresolved.is_empty() {
         return Err(UnresolvedPlaceholderError {
             placeholders: unresolved.into_iter().collect(),
@@ -1273,6 +1303,27 @@ mod tests {
         assert_eq!(
             render_emit(&emit, &captured).unwrap(),
             "ACTION: triage base=7 copy=7 live=3 count=3 title=\"7/3\""
+        );
+    }
+
+    #[test]
+    fn captured_brace_value_is_literal_data() {
+        // #2937: a filename holding {case} is data, not a template.
+        let mut emit = Emit::action("triage", "failed {file}");
+        emit.fields.insert("copy".into(), "{file}".into());
+        emit.fields.insert("count".into(), "3".into());
+        let captured = IndexMap::from([
+            ("file".into(), "data/{case}.json".into()),
+            ("case".into(), "should-not-expand".into()),
+        ]);
+        assert_eq!(
+            render_emit(&emit, &captured).unwrap(),
+            "ACTION: triage copy=data/{case}.json count=3 file=data/{case}.json case=should-not-expand title=\"failed data/{case}.json\""
+        );
+        let unknown = Emit::note("hi {missing}");
+        assert_eq!(
+            render_emit(&unknown, &captured).unwrap_err().placeholders,
+            vec!["{missing}".to_string()]
         );
     }
 

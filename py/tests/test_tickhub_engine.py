@@ -418,6 +418,27 @@ def test_static_fields_interpolate_static_and_captured_values() -> None:
     )
 
 
+def test_captured_brace_value_is_literal_data() -> None:
+    """#2937: a filename holding {case} is data, not a template."""
+    emit = Emit(
+        EmitKind.ACTION,
+        title="failed {file}",
+        skill="triage",
+        fields={"copy": "{file}", "count": "3"},
+    )
+    captured = {"file": "data/{case}.json", "case": "should-not-expand"}
+    assert render_emit(emit, captured) == (
+        "ACTION: triage copy=data/{case}.json count=3 "
+        'file=data/{case}.json case=should-not-expand title="failed data/{case}.json"'
+    )
+
+
+def test_unknown_template_placeholder_still_fails_closed() -> None:
+    emit = Emit(EmitKind.NOTE, title="hi {missing}")
+    with pytest.raises(ValueError, match=r"\{missing\}"):
+        render_emit(emit, {"file": "data/{case}.json"})
+
+
 # --- COULD-NOT-DETERMINE, BOTH DIRECTIONS ------------------------------------
 #
 # The negative half is the point: a gate that cannot determine its condition

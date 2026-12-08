@@ -177,7 +177,8 @@ A due reminder may run one shell gate. `when` selects the fire condition:
 
 With `capture: true`, lines in the form `key=value` become action fields.
 Configured field values and titles may fill `{key}` placeholders from both
-configured and captured fields:
+configured and captured fields. Only those templates are scanned: a captured
+value is literal data, copied as written even when it contains braces.
 
 ```yaml
 - name: queue_depth

@@ -75,7 +75,7 @@ class UnresolvedPlaceholderError(ValueError):
 
 
 _UNRESOLVED_PLACEHOLDER = re.compile(
-    r"(?<!\{)\{[A-Za-z_][A-Za-z0-9_.-]*\}(?!\})"
+    r"(?<!\{)\{([A-Za-z_][A-Za-z0-9_.-]*)\}(?!\})"
 )
 
 
@@ -198,28 +198,55 @@ def _interpret_gate_result(
     return (GateOutcome.FIRE if fires else GateOutcome.QUIET), captured, None
 
 
-def _interpolate(text: str, captured: Mapping[str, str]) -> str:
-    for key, value in captured.items():
-        text = text.replace("{" + key + "}", value)
-    return text
+def _render_template(
+    text: str,
+    fields: Mapping[str, str],
+    captured: Mapping[str, str],
+    unresolved: set[str],
+    stack: tuple[str, ...] = (),
+) -> str:
+    """Expand placeholders in one template, in one pass (#2937).
+
+    Only ``text`` is scanned. A captured value is a leaf and is copied byte
+    for byte, even if it spells a placeholder; a configured field is itself
+    a template and is resolved in turn, with a cycle left unresolved. An
+    unknown name stays in place and is recorded in ``unresolved``.
+    """
+
+    def replace(match: re.Match[str]) -> str:
+        key = match.group(1)
+        if key in captured:
+            return captured[key]
+        if key in fields and key not in stack:
+            return _render_template(
+                fields[key], fields, captured, unresolved, (*stack, key)
+            )
+        unresolved.add(match.group(0))
+        return match.group(0)
+
+    return _UNRESOLVED_PLACEHOLDER.sub(replace, text)
 
 
 def render_emit(emit: Emit, captured: Mapping[str, str]) -> str:
     """Render a fired reminder's :class:`~tick_hub.model.Emit` into a line.
 
     Captured gate values override matching static fields; then ``{key}`` placeholders in the title
-    and in each field value are resolved from the merged set (static fields + captured), so a title
-    can reference both a static ``{threshold}`` and a captured ``{count}``."""
-    merged = dict(emit.fields)
+    and in each configured field value are resolved, so a title can reference both a static
+    ``{threshold}`` and a captured ``{count}``. Captured values are literal data, never templates
+    (#2937)."""
+    # Templates are the title and the configured fields a captured value did
+    # not override. Captured values are never scanned (#2937).
+    unresolved: set[str] = set()
+    merged: dict[str, str] = {}
+    for key, value in emit.fields.items():
+        merged[key] = (
+            captured[key]
+            if key in captured
+            else _render_template(value, emit.fields, captured, unresolved, (key,))
+        )
     for key, value in captured.items():
-        merged[key] = value
-    for key in emit.fields:
-        if key not in captured:
-            merged[key] = _interpolate(merged[key], merged)
-    title = _interpolate(emit.title, merged)
-    unresolved: set[str] = set(_UNRESOLVED_PLACEHOLDER.findall(title))
-    for value in merged.values():
-        unresolved.update(_UNRESOLVED_PLACEHOLDER.findall(value))
+        merged.setdefault(key, value)
+    title = _render_template(emit.title, emit.fields, captured, unresolved)
     if unresolved:
         names = ", ".join(sorted(unresolved))
         raise UnresolvedPlaceholderError(
