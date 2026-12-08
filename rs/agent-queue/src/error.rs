@@ -177,8 +177,8 @@ fn mask_bearing_component(component: &str, bearing: &str) -> String {
 /// contexts (`archive/`, `.revives/`, `.renames/`, `.abandoned/`,
 /// `archived as `) the segment after the marker is a token by
 /// construction and masks regardless of shape, because loaders accept
-/// unshaped `[a-z0-9-]{1,80}` tokens. This is the one scan both
-/// agentctl editions and this crate share.
+/// unshaped `[a-z0-9-]{1,80}` tokens. This is the one scan every
+/// consumer of this crate shares.
 #[must_use]
 pub fn display_token_shapes(text: &str) -> String {
     // Context pass first: mask token-bearing segments fail-closed, then

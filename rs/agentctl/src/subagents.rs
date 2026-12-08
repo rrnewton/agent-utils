@@ -7457,7 +7457,7 @@ pub(crate) fn token_matches(expected: &str, actual: &str) -> bool {
 }
 
 /// A directory or file name as it may be shown: token-shaped segments
-/// become markers (the one shared scan in agent-queue).
+/// become markers (the one shared scan in the queue crate).
 pub(crate) fn display_token_shapes(name: &str) -> String {
     agent_queue::error::display_token_shapes(name)
 }
