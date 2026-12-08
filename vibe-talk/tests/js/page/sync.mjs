@@ -2704,7 +2704,12 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
   // is, so it hangs off nothing in the list. Exactly that selector.
   assert.match(cssBlock(".key-tooltip"), /position:\s*fixed/, "the shortcut hint is not fixed in the top layer");
   const withoutHint = withoutPicker.replace(/\.key-tooltip\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
-  assert.doesNotMatch(withoutHint, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
+  // The Go to message box's exception (`#2927 goto-message`): a modal over the whole page,
+  // standing outside #scroll-area as the glossary's panel does, fixed to the viewport so the
+  // list's scroll cannot carry it. Exactly that selector.
+  assert.match(cssBlock("#goto-message"), /position:\s*fixed/, "the Go to message box is not fixed over the page");
+  const withoutGoto = withoutHint.replace(/#goto-message\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
+  assert.doesNotMatch(withoutGoto, /position:\s*(fixed|sticky)/, "something now escapes the scroller's containment");
 });
 
 test("A HIDDEN PAGE POLLS NOTHING: the poll waits for it to come back, and one that came due meanwhile runs then", async () => {
