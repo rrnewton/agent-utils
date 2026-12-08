@@ -1062,11 +1062,10 @@ pub(crate) struct TeamAgentSnapshot {
     pub dead_evidence: String,
     /// Newest activity evidence as `(unix time, source)`.
     pub last_activity: Option<(f64, String)>,
-    /// The record's pane, workspace, terminal, and viewer tab, for the
-    /// duty's unregistered-tab scan.
+    /// The record's pane, workspace, and viewer tab, for the duty's
+    /// unregistered-tab scan.
     pub pane_id: Option<String>,
     pub workspace_id: Option<String>,
-    pub terminal_id: Option<String>,
     pub viewer_tab_id: Option<String>,
 }
 
@@ -1709,7 +1708,6 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 last_activity,
                 pane_id: record.and_then(|record| record.pane_id.clone()),
                 workspace_id: record.and_then(|record| record.workspace_id.clone()),
-                terminal_id: record.and_then(|record| record.terminal_id.clone()),
                 viewer_tab_id: record.and_then(|record| record.viewer_tab()),
             });
         }

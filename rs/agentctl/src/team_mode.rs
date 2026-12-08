@@ -39,21 +39,30 @@ const KNOWN_KEYS: [&str; 8] = [
 /// pinged as orphans forever.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExternalManager {
+    /// The external manager agent's name.
     pub agent: String,
+    /// The absolute registry path that manager is registered in.
     pub registry: String,
 }
 
 /// Team-mode configuration, with the design's defaults applied.
 #[derive(Clone, Debug)]
 pub struct TeamModeConfig {
+    /// Whether team mode's duties and warnings are on for this registry.
     pub enabled: bool,
+    /// Most live direct reports one manager may hold before warnings fire.
     pub direct_report_cap: usize,
+    /// Hours without activity evidence before a report counts idle.
     pub idle_hours: f64,
     /// `(hour, minute)` Eastern wall time the daily row is due.
     pub report_due_et: (u32, u32),
+    /// Hours past the due time before a missing row is reported.
     pub missing_row_grace_hours: f64,
+    /// The lieutenant one-off workers are moved under.
     pub misc_lieutenant: String,
+    /// Days of report archive kept before days list as prunable.
     pub retention_days: i64,
+    /// Managers in other registries acknowledged for orphan purposes.
     pub external_managers: Vec<ExternalManager>,
 }
 
@@ -77,7 +86,9 @@ impl Default for TeamModeConfig {
 /// Loading never fails the caller.
 #[derive(Clone, Debug)]
 pub struct TeamModeLoad {
+    /// The configuration in force (defaults when the file is unusable).
     pub config: TeamModeConfig,
+    /// Why the file could not be used, when it could not.
     pub error: Option<String>,
 }
 
