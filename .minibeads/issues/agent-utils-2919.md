@@ -141,7 +141,7 @@ Owner request 2026-12-07 4:08 PM ET (verbatim in the Description). Filed by lane
 
 Related: #1550 thread-list-pins (the pins this filters), #1887 vibe-talk-thread-picker-overhaul and #2071 vibe-talk-thread-picker-grid-toggle (the pop-up's current shape), #281 view-keys (the threads walk the paging reuses), #2843 vibe-talk-decoupling-invariant-audit (the cache-only rule the route obeys) and its #2845 discord-all-cache-answer (the threads view's own cache answer, not needed here), #1986 vibe-talk-one-page-complete-rows (serve-time thread facts), #2812 vibe-talk-thread-card-bound-agent (bindings on the summaries), #2862 vibe-talk-windowed-lists-setting (checked for overlap; no stack required), #2298 vibe-talk-ui-rules-and-design-review (the UI rules cited as R5/R7/R9–R12/R16/R17).
 
-# Resolution
+## Resolution
 
 Delivered as designed, on github/main `4f5bbe5609` (rebased; overlaps with #2864's fixture and composition-root edits merged cleanly). The picker pages its eight-thread shortlist in activity order with Back/Forward, a page label and the place kept per channel; the Pinned toggle beside THREADS lists effective pins from the new cache-only `GET /api/v1/channels/{id}/pinned-threads` route (ReadScope, keyset cursor, total, notice when short, no upstream call on or behind the answer). The route recheck statement is in the land package's BUILD.txt: before-read predicates match the timeline route's, the after-read recheck is stricter (key, shape and Verified), and no credential material is touched.
 
