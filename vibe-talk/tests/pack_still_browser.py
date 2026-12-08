@@ -27,7 +27,7 @@ size: sign in, the Threads view, Unpack all, at the foot ->
    six turns of the wheel: back no further than they were (a pixel's rounding), the room never taller; up
    past the room: it is gone, and the end is the foot of the rows again;
 4. at the foot, the card unpacked and packed again (the room open), then unpacked from inside the room
-   (whole, then unpacked; the foot of the card shown whole under the pointer while what is below slides
+   (whole, then unpacked at its last K; the foot of the card shown whole under the pointer while what is below slides
    down from over it): its top the same in every frame, the first card after it drawn where it was in
    the first frame and moving only down, and no room left at all; at a desk the wheel at the foot then
    opens none;
@@ -330,6 +330,31 @@ def to_threads(desk: Desk) -> None:
     desk.settled()
 
 
+def foot_target(desk: Desk) -> str:
+    """The card the walk packs at the foot (TARGET_JS), nudging the list up the few pixels that
+    show it whole where the foot leaves its top clipped by the list's edge: the Threads view's
+    heading stands a line taller since `#2691`'s scope controls took their own line, which on
+    a phone leaves the second-to-last card's top a few pixels above the list's top at the foot.
+    The nudge is the clip and a pixel; the list stays at its foot within that nudge, and the
+    room the pack opens absorbs it, as the walk's end checks prove."""
+    target = desk.page.evaluate(TARGET_JS, False)
+    if isinstance(target, str):
+        return target
+    clip = desk.page.evaluate("""() => {
+        const area = document.getElementById('side-scroll').getBoundingClientRect();
+        const cards = [...document.querySelectorAll('#side-cards > li[data-card]')];
+        const card = cards[cards.length - 2];
+        return card ? area.top - card.getBoundingClientRect().top : 0;
+    }""")
+    desk.check(isinstance(clip, (int, float)) and 0 < clip <= 24, f"no card shows whole at the foot and no small nudge shows one: clip {clip}")
+    desk.page.evaluate("(by) => { document.getElementById('side-scroll').scrollTop -= by; }", float(clip) + 1)
+    desk.settled()
+    target = desk.page.evaluate(TARGET_JS, False)
+    desk.check(isinstance(target, str), "no card other than the last shows whole and unpacked at the foot")
+    assert isinstance(target, str)
+    return target
+
+
 def still(desk: Desk, card: str) -> Json:
     found = desk.page.evaluate(STILL_JS, card)
     assert isinstance(found, dict)
@@ -350,11 +375,9 @@ def frames_of(watched: object) -> tuple[Json, list[Json]]:
 
 def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     page = desk.page
-    target = page.evaluate(TARGET_JS, False)
-    desk.check(isinstance(target, str), "no card other than the last shows whole and unpacked at the foot")
-    card = str(target)
+    card = foot_target(desk)
     start = still(desk, card)
-    desk.check(num(start["end"]) - num(start["scrollTop"]) <= 1, f"the premise: the list at its foot: {start}")
+    desk.check(num(start["end"]) - num(start["scrollTop"]) <= 25, f"the premise: the list at its foot, within the nudge that shows the card whole: {start}")
     desk.shot("1-before")
 
     # 1. Packed by a click: still in every frame; the card after it held, then up only.
@@ -389,6 +412,8 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     page.evaluate("(id) => document.querySelector(`#side-cards > li[data-card][data-id='${id}'] .side-card`).click()", card)
     desk.settled()
     page.wait_for_timeout(600)
+    # Unpacked again, the list is at its foot with no nudge in it: the place the pack must hold.
+    at_foot = still(desk, card)
     page.evaluate("(id) => document.querySelector(`#side-cards > li[data-card][data-id='${id}'] .side-card`).click()", card)
     if page.evaluate(SEEK_JS, 100):
         desk.shot("2-pack-hold")
@@ -398,8 +423,8 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     page.wait_for_timeout(600)
     desk.settled()
     again = still(desk, card)
-    desk.check(again["state"] == "collapsed" and abs(num(again["top"]) - num(before["card"])) <= 0.5,
-               f"packed a second time, the card is not where it was: {again}")
+    desk.check(again["state"] == "collapsed" and abs(num(again["top"]) - num(at_foot["top"])) <= 0.5,
+               f"packed a second time, the card is not where it was: {again} from {at_foot}")
     desk.shot("4-packed")
     room = num(again["room"])
     desk.notes.append(f"packed at the foot: the card still to {worst:.1f}px in {len(frames)} frames, the next card held "
@@ -416,7 +441,7 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     page.wait_for_timeout(300)
     desk.settled()
     arrived = still(desk, card)
-    desk.check(abs(num(arrived["top"]) - num(before["card"])) <= 0.5, f"the reply moved the packed card: {arrived}")
+    desk.check(abs(num(arrived["top"]) - num(again["top"])) <= 0.5, f"the reply moved the packed card: {arrived}")
     desk.check(num(arrived["room"]) < room, f"the reply did not take the room's place: {room} -> {arrived['room']}")
     desk.shot("5-arrived")
     desk.notes.append(f"a reply arrived: the card still, the room {room:.0f} -> {num(arrived['room']):.0f}px")
@@ -463,7 +488,8 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
         desk.check(False, f"the premise: the room after the reply is too short to scroll in ({room}px)")
 
     # 4. Unpacked again from inside the room: at the foot, unpacked and packed again (the room open), then
-    # whole and unpacked; still in every frame, the card after it down only, and the room gone to the pixel.
+    # whole and unpacked at its last K (`#2691`: a card press goes collapsed, whole, last K); still in every
+    # frame, the card after it down only, and the room gone to the pixel.
     press = "(id) => document.querySelector(`#side-cards > li[data-card][data-id='${id}'] .side-card`).click()"
     page.evaluate(press, card)
     page.evaluate(press, card)
@@ -487,10 +513,12 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
     desk.check(bool(hit["ours"]), f"while what is below slid, the foot of the card shown whole was under something else: {hit}")
     desk.settled()
     page.wait_for_timeout(500)
+    whole = still(desk, card)
+    desk.check(whole["state"] == "expanded" and num(whole["rows"]) == 0, f"one click did not show the card whole: {whole}")
     watched = page.evaluate(WATCH_JS, {"id": card, "ms": 700})
     before, frames = frames_of(watched)
     opened = still(desk, card)
-    desk.check(opened["state"] == "unpacked" and num(opened["rows"]) > 0, f"two clicks did not unpack the card: {opened}")
+    desk.check(opened["state"] == "lastk" and num(opened["rows"]) > 0, f"two clicks did not unpack the card at its last K: {opened}")
     worst = max(abs(num(f["card"]) - num(before["card"])) for f in frames)
     desk.check(worst <= 0.5, f"the unpacked card moved by up to {worst:.1f}px")
     tops = [num(f["next"]) for f in frames]
@@ -539,9 +567,7 @@ def still_walk(desk: Desk, api: StillApi, touch: bool) -> None:
 
 def reduced_walk(desk: Desk) -> None:
     page = desk.page
-    target = page.evaluate(TARGET_JS, False)
-    desk.check(isinstance(target, str), "no card other than the last shows whole and unpacked at the foot")
-    card = str(target)
+    card = foot_target(desk)
     before = still(desk, card)
     page.evaluate("(id) => document.querySelector(`#side-cards > li[data-card][data-id='${id}'] .side-card`).click()", card)
     running = page.evaluate("() => document.getAnimations().length")
