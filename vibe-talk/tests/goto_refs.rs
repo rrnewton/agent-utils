@@ -35,11 +35,34 @@ fn seed_refs(dir: &testing::TempDir) {
     vibe_talk::short_refs::set_short_refs(vec![path], None);
 }
 
+/// A channel id in Discord's snowflake shape, for the link tests: the shared
+/// harness's ids are ten digits, which no chat link recognises.
+const SNOW_CHANNEL: &str = "111111111111111111";
+const SNOW_GUILD: &str = "100000000000000009";
+const SNOW_MESSAGE: &str = "900100000000000001";
+
 impl Harness {
     fn new() -> Self {
         let dir = testing::TempDir::new("gotorefs");
         seed_refs(&dir);
         let (state, _discord, _store) = testing::state_with_store();
+        Self {
+            router: router(state),
+            _dir: dir,
+        }
+    }
+
+    /// The harness over a snowflake-shaped channel, as a pasted Discord
+    /// link names one.
+    fn snowflake() -> Self {
+        let dir = testing::TempDir::new("gotorefs-snow");
+        seed_refs(&dir);
+        let toml = format!(
+            "[server]\nbind = \"127.0.0.1:0\"\n\n[discord]\nbot_token = \"test-bot-token\"\n\n[auth]\nread_token = \"{}\"\nwrite_token = \"{}\"\n\n[[channels]]\nid = \"{SNOW_CHANNEL}\"\nlabel = \"snow channel\"\nwritable = false\n",
+            testing::READ_TOKEN,
+            testing::WRITE_TOKEN,
+        );
+        let (state, _discord, _store) = testing::state_with_store_from_toml(&toml);
         Self {
             router: router(state),
             _dir: dir,
@@ -164,28 +187,26 @@ async fn an_unauthenticated_resolve_is_refused() {
 
 #[tokio::test]
 async fn a_pasted_chat_link_resolves_to_its_message() {
-    let harness = Harness::new();
-    let url = format!(
-        "https://discord.com/channels/100000000000000009/{}/9001",
-        READ_CHANNEL
-    );
+    let harness = Harness::snowflake();
+    let url = format!("https://discord.com/channels/{SNOW_GUILD}/{SNOW_CHANNEL}/{SNOW_MESSAGE}");
     let query = format!("url={}", urlencoding(&url));
     let (status, body) = harness
-        .resolve(READ_CHANNEL, &query, Some(READ_TOKEN))
+        .resolve(SNOW_CHANNEL, &query, Some(READ_TOKEN))
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(body["channel"]["id"], READ_CHANNEL);
-    assert_eq!(body["message"], "9001");
+    assert_eq!(body["channel"]["id"], SNOW_CHANNEL);
+    assert_eq!(body["message"], SNOW_MESSAGE);
     assert_eq!(body["service"], "discord");
 }
 
 #[tokio::test]
 async fn a_link_to_an_unread_channel_says_so() {
-    let harness = Harness::new();
-    let url = "https://discord.com/channels/100000000000000009/3333333333/9001";
-    let query = format!("url={}", urlencoding(url));
+    let harness = Harness::snowflake();
+    let url =
+        format!("https://discord.com/channels/{SNOW_GUILD}/333333333333333333/{SNOW_MESSAGE}");
+    let query = format!("url={}", urlencoding(&url));
     let (status, body) = harness
-        .resolve(READ_CHANNEL, &query, Some(READ_TOKEN))
+        .resolve(SNOW_CHANNEL, &query, Some(READ_TOKEN))
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
     assert!(

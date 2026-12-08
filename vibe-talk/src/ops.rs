@@ -9923,7 +9923,12 @@ pub struct ResolvedRef {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RefQuery {
     /// A short-reference number of the given kind (`message` or `thread`).
-    Number { kind: &'static str, n: u64 },
+    Number {
+        /// `message` or `thread`.
+        kind: &'static str,
+        /// The number typed.
+        n: u64,
+    },
     /// A thread's filed slug.
     Slug(String),
     /// A chat message link, read by [`crate::message_links::recognize`].
