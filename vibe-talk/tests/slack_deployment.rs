@@ -688,14 +688,24 @@ async fn a_rate_limited_slack_does_not_block_page_reads() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{first}");
+    // `#2848 cache-miss-at-once`: the cold read answers dated and empty at once; the
+    // read behind it fills the copy the rest of this case reads from.
     assert_eq!(
         first["messages"].as_array().map(Vec::len),
-        Some(2),
+        Some(0),
         "{first}"
     );
+    assert!(first["refresh_failed"].is_string(), "{first}");
     // The priming read fills the server's copy behind its answer; wait until
     // the cache writer has caught up (a condition, not a delay).
     if let Some(cache) = state.message_cache.cache() {
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while cache.counts().served().expect("counts").messages != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the read behind the priming answer filled the copy");
         assert!(
             cache.quiesce_blocking(std::time::Duration::from_secs(20)),
             "the cache writer caught up"

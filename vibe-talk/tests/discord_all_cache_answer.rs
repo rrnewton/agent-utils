@@ -576,29 +576,54 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
     )
     .await;
     // "Older threads…" first: the copy's list carries no way back and no upstream list
-    // is kept, so this read waits for upstream — the one place the copy may not answer.
-    let held = d.chat.hold_next_timeline();
-    let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
-    let state = d.state.clone();
-    tokio::spawn(async move {
-        let _ = answer_tx.send(
-            call(
-                &state,
-                "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=threads",
-            )
-            .await,
-        );
-    });
-    held.entered.await.expect("the upstream list read started");
-    assert!(
-        answer_rx.try_recv().is_err(),
-        "with no way back held, the older-threads read waited for upstream"
+    // is kept, so `#2848` answers it dated and incomplete at once — the being-read
+    // notice stands, no way back is claimed — and the read behind it brings the
+    // upstream list's way back for the next read.
+    let mut held = d.chat.hold_next_timeline();
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=threads",
+        ),
+    )
+    .await
+    .expect("the list answered while upstream was held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["notice"].as_str(),
+        Some("Older threads are being read."),
+        "{body}"
     );
-    held.release.send(()).expect("the upstream read is waiting");
-    let (status, body) = tokio::time::timeout(WAIT, answer_rx)
+    assert!(body["next_before"].is_null(), "no way back claimed: {body}");
+    assert!(
+        body["refresh_failed"]
+            .as_str()
+            .is_some_and(|why| why.contains("may be missing threads")),
+        "the unlisted thread is named, not hidden: {body}"
+    );
+    tokio::time::timeout(WAIT, &mut held.entered)
         .await
-        .expect("the upstream list answered")
-        .expect("the request ran");
+        .unwrap_or_else(|_| {
+            panic!(
+                "the upstream list read started (threads reads: {})",
+                d.threads_reads()
+            )
+        })
+        .expect("the upstream list read started");
+    held.release.send(()).expect("the upstream read is waiting");
+    tokio::time::timeout(WAIT, d.state.landed.kept_notified())
+        .await
+        .expect("the behind list read kept its answer");
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=threads",
+        ),
+    )
+    .await
+    .expect("the landed list answered");
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(d.threads_reads(), 1);
     assert!(
@@ -607,7 +632,9 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
     );
 
     // Now the side list answers from the records at once, merged with the kept upstream
-    // list, while the next upstream read is held; the schedule starts no second one.
+    // list, while the next upstream read is held. The first answer's behind read
+    // spent the schedule's attempt for this view, so inside its period the side
+    // answer starts no second one.
     let held = d.chat.hold_next_timeline();
     let answer = d.spawn_call(
         "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=side".to_owned(),
@@ -627,12 +654,15 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
         refresh_failed.contains("may be missing threads"),
         "the rootless and zero-reply records are named, not hidden: {refresh_failed}"
     );
-    // The behind read the schedule owes the list is the held one — exactly one more.
-    held.entered
-        .await
-        .expect("the behind list read reached upstream");
-    assert_eq!(d.threads_reads(), 2, "one upstream list, one behind read");
-    held.release.send(()).expect("the behind read is waiting");
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        d.threads_reads(),
+        1,
+        "inside the schedule's period no second list read begins"
+    );
+    let _ = held.release.send(());
 }
 
 #[tokio::test]

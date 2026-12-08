@@ -821,40 +821,44 @@ async fn store_only_reads_begin_no_upstream_call() {
 }
 
 #[tokio::test]
-async fn a_cold_timeline_waits_for_the_provider_the_allowlisted_exception() {
-    // The discriminator's other side, and `CONDITIONS`' cold-view entry made executable:
-    // with nothing held there is nothing to answer with, so the read must still be waiting
-    // while its provider call is held, then complete from upstream once released. When the
-    // cold step (S1) answers from state instead, this test is rewritten with it.
+async fn a_cold_timeline_answers_dated_empty_at_once() {
+    // `#2848 cache-miss-at-once` (S1's cold step): with nothing held the cold read
+    // answers dated and empty from state while its provider call is held, and the
+    // read behind it lands for the next read — no condition goes provider-first.
     let d = deployment("state-sync-cold").await;
     d.state.message_cache.set_serve(true);
     let mut held = d.counting.hold_next_any();
-    let state = d.state.clone();
-    let mut task = tokio::spawn(async move {
+    let (status, body) = tokio::time::timeout(
+        WAIT,
         call(
-            &state,
+            &d.state,
             &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
             WRITE_TOKEN,
-        )
-        .await
-    });
+        ),
+    )
+    .await
+    .expect("the cold read answered while the provider was held");
+    assert_eq!(status, StatusCode::OK, "cold timeline: {body}");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(
+        body["refresh_failed"].as_str(),
+        Some("This server holds nothing of this view yet; it is being read."),
+        "{body}"
+    );
+    assert!(body["as_of"].is_string(), "dated: {body}");
     tokio::time::timeout(WAIT, &mut held.entered)
         .await
-        .expect("the cold read reached the provider")
+        .expect("the read behind the answer reached the provider")
         .expect("the held call's entered side is open");
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
-    assert!(
-        !task.is_finished(),
-        "nothing to answer with: the cold read waits for the provider"
-    );
     held.release.send(()).expect("the read is still out");
-    let (status, body) = tokio::time::timeout(WAIT, &mut task)
-        .await
-        .expect("the cold read answered after release")
-        .expect("the request ran");
-    assert_eq!(status, StatusCode::OK, "cold timeline: {body}");
+    claim_free(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
+    let (status, body) = call(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cold timeline landed: {body}");
     assert_eq!(texts(&body).len(), 12, "{body}");
     assert!(body.get("refresh_failed").is_none(), "{body}");
     settled(&d.state).await;
@@ -2057,11 +2061,6 @@ fn classification() -> Vec<Entry> {
 /// the step that removes it. The asserted cases above prime the route out of these
 /// conditions; naming them here is what keeps that priming honest.
 const CONDITIONS: &[(&str, &str, &str)] = &[
-    (
-        "cold view: cache holds nothing of the view",
-        "stand-in wait (enter 1.5s, else 10s default) then unbounded in ops",
-        "S1",
-    ),
     (
         "timeline with serving off or a read-scope caller",
         "provider-first, no stand-in timer",
