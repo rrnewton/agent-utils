@@ -19,7 +19,7 @@ from agentctl.client import HerdrClient
 from agentctl.errors import AgentPending, AgentPossiblySubmitted, HerdrRunError
 from agentctl.legacy_cli import _ascii_float, _bounded_uint
 from agentctl.profiles import (
-    AGENTCLOUD_HARNESS,
+    AGENTCLOUD_HARNESS, LaunchProfile,
     configuration_root, effort_levels, load_configuration, load_profiles,
     permission_bypass_flag, slot_box_config,
     validate_raw_harness_arguments,
@@ -577,6 +577,60 @@ def _auto_migrate(registry: Path) -> None:
         print(notice, file=sys.stderr)
 
 
+def _resolve_boxing(
+    args: argparse.Namespace, profile: LaunchProfile | None, registry: str, harness: str,
+) -> tuple[str | None, str | None, str | None, str | None]:
+    """Resolve one interactive start's boxing (#2889).
+
+    Returns (slot, isolation, source, reason): source names the step
+    that boxed the launch (flag, profile, team-default), reason names
+    why an unboxed launch is unboxed. Resolution order: --slot /
+    --no-slot, then the profile's write_sandbox, then the team
+    slot_box.by_default. A boxed start whose cwd names no slot
+    refuses by name; it never starts unboxed by accident.
+    """
+    slot, slot_isolation = args.slot, args.slot_isolation
+    if args.no_slot:
+        return slot, slot_isolation, None, "explicit-opt-out"
+    if slot is not None:
+        if slot_isolation is None and profile is not None:
+            slot_isolation = profile.slot_isolation
+        source = "flag"
+    elif slot_isolation is not None or args.slot_project is not None:
+        slot = slot_from_cwd(args.cwd)
+        if slot is None:
+            raise ValueError(
+                "--slot-isolation and --slot-project need a slot: pass --slot, "
+                "or pass --cwd inside a slot (worktrees/slots/<name>)"
+            )
+        source = "flag"
+    elif profile is not None and profile.write_sandbox:
+        slot = slot_from_cwd(args.cwd)
+        if slot is None:
+            raise ValueError(
+                f"profile {profile.name!r} has write_sandbox: pass --cwd inside a slot "
+                "(worktrees/slots/<name>) or drop the flag"
+            )
+        slot_isolation = profile.slot_isolation
+        source = "profile"
+    elif slot_box_config(args.cwd, registry).by_default:
+        slot = slot_from_cwd(args.cwd)
+        if slot is None:
+            raise ValueError(
+                "slot_box.by_default is on: pass --cwd inside a slot "
+                "(worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
+            )
+        source = "team-default"
+    else:
+        return slot, slot_isolation, None, "not-configured"
+    if harness not in ("claude", "codex", "muse"):
+        raise ValueError(
+            f"boxed launch supports claude, codex, muse, not {harness!r}; "
+            "pass --no-slot to launch unboxed"
+        )
+    return slot, slot_isolation, source, None
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the unified interface with explicit outcome exit statuses."""
     arguments = list(sys.argv[1:] if argv is None else argv)
@@ -784,52 +838,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "without it the harness can park on a permission prompt with nobody answering)"
                     )
             brief = Path(args.file).read_text(encoding="utf-8") if args.file else args.brief
-            # #2889: boxing resolution, in one order: --slot/--no-slot, the
-            # profile's write_sandbox, then the team slot_box.by_default.
-            # A boxed start whose cwd names no slot refuses by name; it
-            # never starts unboxed by accident.
-            slot, slot_isolation = args.slot, args.slot_isolation
-            boxed_source: str | None = None
-            unboxed_reason: str | None = None
-            if mode == "interactive":
-                if args.no_slot:
-                    unboxed_reason = "explicit-opt-out"
-                elif slot is not None:
-                    boxed_source = "flag"
-                    if slot_isolation is None and profile is not None:
-                        slot_isolation = profile.slot_isolation
-                elif slot_isolation is not None or args.slot_project is not None:
-                    slot = slot_from_cwd(args.cwd)
-                    if slot is None:
-                        raise ValueError(
-                            "--slot-isolation and --slot-project need a slot: pass --slot, "
-                            "or pass --cwd inside a slot (worktrees/slots/<name>)"
-                        )
-                    boxed_source = "flag"
-                elif profile is not None and profile.write_sandbox:
-                    slot = slot_from_cwd(args.cwd)
-                    if slot is None:
-                        raise ValueError(
-                            f"profile {profile.name!r} has write_sandbox: pass --cwd inside a slot "
-                            "(worktrees/slots/<name>) or drop the flag"
-                        )
-                    slot_isolation = profile.slot_isolation
-                    boxed_source = "profile"
-                elif slot_box_config(args.cwd, args.registry).by_default:
-                    slot = slot_from_cwd(args.cwd)
-                    if slot is None:
-                        raise ValueError(
-                            "slot_box.by_default is on: pass --cwd inside a slot "
-                            "(worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
-                        )
-                    boxed_source = "team-default"
-                else:
-                    unboxed_reason = "not-configured"
-                if slot is not None and harness not in ("claude", "codex", "muse"):
-                    raise ValueError(
-                        f"boxed launch supports claude, codex, muse, not {harness!r}; "
-                        "pass --no-slot to launch unboxed"
-                    )
+            slot, slot_isolation, boxed_source, unboxed_reason = (
+                _resolve_boxing(args, profile, args.registry, harness)
+                if mode == "interactive" else (args.slot, args.slot_isolation, None, None)
+            )
             result = sessions.start_session(name, cwd=args.cwd, mode=mode, backend=args.backend,
                 harness=harness, model=model, brief=brief, purpose=args.purpose, resume=args.resume,
                 reasoning_effort=reasoning_effort, harness_args=harness_args,

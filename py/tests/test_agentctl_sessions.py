@@ -1238,6 +1238,62 @@ def test_claude_userns_slot_is_refused_or_coerced_to_the_relay(
     assert not (sessions.registry / "agents" / "worker").exists()
 
 
+def test_resolve_boxing_matrix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # #2889: the resolution matrix, tested directly: flag, profile,
+    # team-default, --no-slot, cwd inference, each refusal by exact text.
+    from types import SimpleNamespace
+
+    from agentctl import cli as cli_module
+    from agentctl.profiles import LaunchProfile
+
+    slot = tmp_path / "worktrees" / "slots" / "s3"
+    slot.mkdir(parents=True)
+    registry = str(tmp_path / "registry")
+
+    def args(**over: object) -> SimpleNamespace:
+        base: dict[str, object] = {
+            "slot": None, "no_slot": False, "slot_isolation": None,
+            "slot_project": None, "cwd": str(slot),
+        }
+        base.update(over)
+        return SimpleNamespace(**base)
+
+    resolve = cli_module._resolve_boxing
+    assert resolve(args(slot="s9"), None, registry, "muse") == ("s9", None, "flag", None)
+    assert resolve(args(no_slot=True), None, registry, "muse") == (None, None, None, "explicit-opt-out")
+    assert resolve(args(slot_isolation="cgroup"), None, registry, "codex") == ("s3", "cgroup", "flag", None)
+    assert resolve(args(), None, registry, "muse") == (None, None, None, "not-configured")
+    profile = LaunchProfile("p", "muse", "interactive", None, None, (), (), None, {}, None, (), (), False, False, None, True, "root")
+    assert resolve(args(), profile, registry, "muse") == ("s3", "root", "profile", None)
+    assert resolve(args(slot="s9"), profile, registry, "muse") == ("s9", "root", "flag", None)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _write_slot_box_profiles(slot, {"by_default": True})
+    assert resolve(args(), None, registry, "claude") == ("s3", None, "team-default", None)
+    outside = args(cwd=str(tmp_path))
+    with pytest.raises(ValueError, match=re.escape(
+        "slot_box.by_default is on: pass --cwd inside a slot "
+        "(worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
+    )):
+        # The project cwd reads its own policy file.
+        _write_slot_box_profiles(tmp_path, {"by_default": True})
+        resolve(outside, None, registry, "muse")
+    with pytest.raises(ValueError, match=re.escape(
+        "--slot-isolation and --slot-project need a slot: pass --slot, "
+        "or pass --cwd inside a slot (worktrees/slots/<name>)"
+    )):
+        resolve(args(cwd=str(tmp_path), slot_isolation="cgroup"), None, registry, "muse")
+    with pytest.raises(ValueError, match=re.escape(
+        "profile 'p' has write_sandbox: pass --cwd inside a slot "
+        "(worktrees/slots/<name>) or drop the flag"
+    )):
+        resolve(args(cwd=str(tmp_path)), profile, registry, "muse")
+    with pytest.raises(ValueError, match=re.escape(
+        "boxed launch supports claude, codex, muse, not 'agy'; pass --no-slot to launch unboxed"
+    )):
+        resolve(args(slot="s9"), None, registry, "agy")
+    assert resolve(args(slot="s9"), None, registry, "agy".replace("agy", "muse"))[2] == "flag"
+
+
 def test_cli_boxing_resolution_team_default_and_no_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

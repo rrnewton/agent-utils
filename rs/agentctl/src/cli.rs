@@ -4642,6 +4642,104 @@ fn restore_teams_filters(raw: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
         .collect()
 }
 
+/// Resolve one interactive start's boxing (#2889): (slot launch,
+/// unboxed reason). Resolution order: --slot/--no-slot (and
+/// --project-box), then the profile's write_sandbox, then the team
+/// slot_box.by_default. A boxed start whose cwd names no slot refuses
+/// by name; it never starts unboxed by accident.
+fn resolve_boxing(
+    value: &Start,
+    profile_write_sandbox: bool,
+    profile_slot_isolation: Option<&str>,
+    harness: &str,
+    registry: &Path,
+) -> Result<(Option<SlotLaunch>, Option<String>), Failure> {
+    let mut unboxed_reason: Option<String> = None;
+    let slot = if value.project_box {
+        Some(SlotLaunch {
+            slot: value
+                .box_name
+                .clone()
+                .unwrap_or_else(|| value.agent.name.clone()),
+            isolation: value.box_isolation.clone(),
+            project: value.box_project.clone(),
+            project_box: true,
+            box_writable: value.box_writable.clone(),
+            write_sandbox: profile_write_sandbox,
+            source: Some("flag".to_owned()),
+            ..SlotLaunch::default()
+        })
+    } else if value.no_slot {
+        unboxed_reason = Some("explicit-opt-out".to_owned());
+        None
+    } else if let Some(slot) = value.slot.clone() {
+        Some(SlotLaunch {
+            slot,
+            isolation: value
+                .slot_isolation
+                .clone()
+                .or_else(|| profile_slot_isolation.map(str::to_owned)),
+            project: value.slot_project.clone(),
+            write_sandbox: profile_write_sandbox,
+            source: Some("flag".to_owned()),
+            ..SlotLaunch::default()
+        })
+    } else if value.slot_isolation.is_some() || value.slot_project.is_some() {
+        let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+            Failure::Usage(
+                "--slot-isolation and --slot-project need a slot: pass --slot, or pass --cwd inside a slot (worktrees/slots/<name>)"
+                    .to_owned(),
+            )
+        })?;
+        Some(SlotLaunch {
+            slot,
+            isolation: value.slot_isolation.clone(),
+            project: value.slot_project.clone(),
+            write_sandbox: profile_write_sandbox,
+            source: Some("flag".to_owned()),
+            ..SlotLaunch::default()
+        })
+    } else if profile_write_sandbox {
+        // #1205: the profile opted in and no --slot was given (a
+        // profile forbids it): box to the slot --cwd sits in.
+        let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+            Failure::Usage(format!(
+                "profile {:?} has write_sandbox: pass --cwd inside a slot (worktrees/slots/<name>) or drop the flag",
+                value.profile.as_deref().unwrap_or_default()
+            ))
+        })?;
+        Some(SlotLaunch {
+            slot,
+            isolation: profile_slot_isolation.map(str::to_owned),
+            write_sandbox: true,
+            source: Some("profile".to_owned()),
+            ..SlotLaunch::default()
+        })
+    } else if crate::profiles::slot_box_config(&value.cwd, registry)?.by_default {
+        let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+            Failure::Usage(
+                "slot_box.by_default is on: pass --cwd inside a slot (worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
+                    .to_owned(),
+            )
+        })?;
+        Some(SlotLaunch {
+            slot,
+            isolation: profile_slot_isolation.map(str::to_owned),
+            source: Some("team-default".to_owned()),
+            ..SlotLaunch::default()
+        })
+    } else {
+        unboxed_reason = Some("not-configured".to_owned());
+        None
+    };
+    if slot.is_some() && !matches!(harness, "claude" | "codex" | "muse") {
+        return Err(Failure::Usage(format!(
+            "boxed launch supports claude, codex, muse, not {harness:?}; pass --no-slot to launch unboxed"
+        )));
+    }
+    Ok((slot, unboxed_reason))
+}
+
 fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, Failure> {
     if args.userguide {
         print!("{}", crate::USER_GUIDE);
@@ -6403,95 +6501,13 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     ),
                     None => value.brief,
                 };
-                // #2889: boxing resolution, in one order: --slot/--no-slot,
-                // the profile's write_sandbox, then the team
-                // slot_box.by_default. A boxed start whose cwd names no slot
-                // refuses by name; it never starts unboxed by accident.
-                let mut unboxed_reason: Option<String> = None;
-                let slot = if value.project_box {
-                    Some(SlotLaunch {
-                        slot: value
-                            .box_name
-                            .clone()
-                            .unwrap_or_else(|| value.agent.name.clone()),
-                        isolation: value.box_isolation.clone(),
-                        project: value.box_project.clone(),
-                        project_box: true,
-                        box_writable: value.box_writable.clone(),
-                        write_sandbox: profile_write_sandbox,
-                        source: Some("flag".to_owned()),
-                        ..SlotLaunch::default()
-                    })
-                } else if value.no_slot {
-                    unboxed_reason = Some("explicit-opt-out".to_owned());
-                    None
-                } else if let Some(slot) = value.slot.clone() {
-                    Some(SlotLaunch {
-                        slot,
-                        isolation: value
-                            .slot_isolation
-                            .clone()
-                            .or_else(|| profile_slot_isolation.clone()),
-                        project: value.slot_project.clone(),
-                        write_sandbox: profile_write_sandbox,
-                        source: Some("flag".to_owned()),
-                        ..SlotLaunch::default()
-                    })
-                } else if value.slot_isolation.is_some() || value.slot_project.is_some() {
-                    let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
-                        Failure::Usage(
-                            "--slot-isolation and --slot-project need a slot: pass --slot, or pass --cwd inside a slot (worktrees/slots/<name>)"
-                                .to_owned(),
-                        )
-                    })?;
-                    Some(SlotLaunch {
-                        slot,
-                        isolation: value.slot_isolation.clone(),
-                        project: value.slot_project.clone(),
-                        write_sandbox: profile_write_sandbox,
-                        source: Some("flag".to_owned()),
-                        ..SlotLaunch::default()
-                    })
-                } else if profile_write_sandbox {
-                    // #1205: the profile opted in and no --slot was given (a
-                    // profile forbids it): box to the slot --cwd sits in.
-                    let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
-                        Failure::Usage(format!(
-                            "profile {:?} has write_sandbox: pass --cwd inside a slot (worktrees/slots/<name>) or drop the flag",
-                            value.profile.as_deref().unwrap_or_default()
-                        ))
-                    })?;
-                    Some(SlotLaunch {
-                        slot,
-                        isolation: profile_slot_isolation.clone(),
-                        write_sandbox: true,
-                        source: Some("profile".to_owned()),
-                        ..SlotLaunch::default()
-                    })
-                } else if crate::profiles::slot_box_config(&value.cwd, manager.registry())?
-                    .by_default
-                {
-                    let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
-                        Failure::Usage(
-                            "slot_box.by_default is on: pass --cwd inside a slot (worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
-                                .to_owned(),
-                        )
-                    })?;
-                    Some(SlotLaunch {
-                        slot,
-                        isolation: profile_slot_isolation.clone(),
-                        source: Some("team-default".to_owned()),
-                        ..SlotLaunch::default()
-                    })
-                } else {
-                    unboxed_reason = Some("not-configured".to_owned());
-                    None
-                };
-                if slot.is_some() && !matches!(harness.as_str(), "claude" | "codex" | "muse") {
-                    return Err(Failure::Usage(format!(
-                        "boxed launch supports claude, codex, muse, not {harness:?}; pass --no-slot to launch unboxed"
-                    )));
-                }
+                let (slot, unboxed_reason) = resolve_boxing(
+                    &value,
+                    profile_write_sandbox,
+                    profile_slot_isolation.as_deref(),
+                    &harness,
+                    manager.registry(),
+                )?;
                 let options = StartOptions {
                     workspace_id: value.workspace_id,
                     reuse_pane: None,
@@ -10687,6 +10703,150 @@ mod tests {
             ])
             .is_err());
         }
+    }
+
+    #[test]
+    fn resolve_boxing_matrix() {
+        use std::os::unix::fs::PermissionsExt;
+        // #2889: the resolution matrix, tested directly: flag, profile,
+        // team-default, --no-slot, cwd inference, each refusal by exact
+        // message.
+        fn start(arguments: &[&str]) -> Start {
+            let parsed = Cli::try_parse_from(arguments.iter().copied()).unwrap();
+            let Some(Commands::Start(start)) = parsed.command else {
+                panic!("expected start");
+            };
+            start
+        }
+        let root = std::env::temp_dir().join(format!(
+            "agentctl-resolve-boxing-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let slot = root.join("worktrees/slots/s3");
+        fs::create_dir_all(&slot).unwrap();
+        let registry = root.join(".agentctl");
+        let slot_arg = slot.to_str().unwrap();
+        let root_arg = root.to_str().unwrap();
+        let (launch, reason) = resolve_boxing(
+            &start(&["agentctl", "start", "w", "--slot", "s9", "--cwd", slot_arg]),
+            false,
+            None,
+            "muse",
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(launch.unwrap().source.as_deref(), Some("flag"));
+        assert_eq!(reason, None);
+        let (launch, reason) = resolve_boxing(
+            &start(&["agentctl", "start", "w", "--no-slot", "--cwd", slot_arg]),
+            true,
+            None,
+            "muse",
+            &registry,
+        )
+        .unwrap();
+        assert!(launch.is_none());
+        assert_eq!(reason.as_deref(), Some("explicit-opt-out"));
+        let (launch, _reason) = resolve_boxing(
+            &start(&[
+                "agentctl", "start", "w", "--slot-isolation", "cgroup", "--cwd", slot_arg,
+            ]),
+            false,
+            None,
+            "codex",
+            &registry,
+        )
+        .unwrap();
+        let launch = launch.unwrap();
+        assert_eq!((launch.slot.as_str(), launch.source.as_deref()), ("s3", Some("flag")));
+        let (launch, reason) = resolve_boxing(
+            &start(&["agentctl", "start", "w", "--cwd", slot_arg]),
+            false,
+            None,
+            "muse",
+            &registry,
+        )
+        .unwrap();
+        assert!(launch.is_none());
+        assert_eq!(reason.as_deref(), Some("not-configured"));
+        let (launch, _reason) = resolve_boxing(
+            &start(&["agentctl", "start", "w", "--cwd", slot_arg, "--profile", "p"]),
+            true,
+            Some("root"),
+            "muse",
+            &registry,
+        )
+        .unwrap();
+        let launch = launch.unwrap();
+        assert_eq!(
+            (launch.source.as_deref(), launch.isolation.as_deref()),
+            (Some("profile"), Some("root"))
+        );
+        // Team default: the policy file at the conventional registry.
+        std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&root)
+            .status()
+            .unwrap();
+        fs::write(root.join(".gitignore"), ".agentctl/\n").unwrap();
+        fs::create_dir_all(&registry).unwrap();
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+        let config = registry.join("profiles.json");
+        fs::write(
+            &config,
+            "{\"schema\": \"agentctl-profiles/v1\", \"profiles\": {}, \"slot_box\": {\"by_default\": true}}",
+        )
+        .unwrap();
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+        let (launch, _reason) = resolve_boxing(
+            &start(&["agentctl", "start", "w", "--cwd", slot_arg]),
+            false,
+            None,
+            "claude",
+            &registry,
+        )
+        .unwrap();
+        assert_eq!(launch.unwrap().source.as_deref(), Some("team-default"));
+        for (arguments, harness, profile, expected) in [
+            (
+                vec!["agentctl", "start", "w", "--cwd", root_arg],
+                "muse",
+                false,
+                "slot_box.by_default is on: pass --cwd inside a slot (worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed",
+            ),
+            (
+                vec![
+                    "agentctl", "start", "w", "--cwd", root_arg, "--slot-isolation", "cgroup",
+                ],
+                "muse",
+                false,
+                "--slot-isolation and --slot-project need a slot: pass --slot, or pass --cwd inside a slot (worktrees/slots/<name>)",
+            ),
+            (
+                vec!["agentctl", "start", "w", "--cwd", root_arg, "--profile", "p"],
+                "muse",
+                true,
+                "profile \"p\" has write_sandbox: pass --cwd inside a slot (worktrees/slots/<name>) or drop the flag",
+            ),
+            (
+                vec!["agentctl", "start", "w", "--cwd", slot_arg, "--slot", "s9"],
+                "agy",
+                false,
+                "boxed launch supports claude, codex, muse, not \"agy\"; pass --no-slot to launch unboxed",
+            ),
+        ] {
+            let error = match resolve_boxing(&start(&arguments), profile, None, harness, &registry)
+            {
+                Err(Failure::Usage(message)) => message,
+                Err(other) => panic!("expected usage refusal, got {}", other.message()),
+                Ok(_) => panic!("expected refusal for {arguments:?}"),
+            };
+            assert_eq!(error, expected, "{arguments:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
