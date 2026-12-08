@@ -240,7 +240,11 @@ async fn pinned_threads_lists_explicit_pins_and_unpin_removes_them() {
     assert_eq!(pinned_ids(&body), vec!["thread-a", "thread-b"]);
     for thread in body["threads"].as_array().expect("a list") {
         assert_eq!(thread["pinned"], json!(true), "{thread}");
-        assert_eq!(thread["title"], json!("Thread"), "a bare pin is named neutrally");
+        assert_eq!(
+            thread["title"],
+            json!("Thread"),
+            "a bare pin is named neutrally"
+        );
     }
     assert_eq!(
         harness.discord.fetch_count(),
@@ -315,7 +319,11 @@ async fn pinned_threads_is_read_scoped_and_refuses_bad_asks() {
     let (status, _) = harness.call("GET", &uri, Some("not-a-token")).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     let (status, _) = harness.call("GET", &uri, Some(WRITE_TOKEN)).await;
-    assert_eq!(status, StatusCode::OK, "a write token reads, as it reads the pins list");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a write token reads, as it reads the pins list"
+    );
     let (status, _) = harness
         .call(
             "GET",
@@ -324,7 +332,12 @@ async fn pinned_threads_is_read_scoped_and_refuses_bad_asks() {
         )
         .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    for bad in ["?before=soon", "?before=123%3A", "?before=-5%3Ax", "?before=%3Ax"] {
+    for bad in [
+        "?before=soon",
+        "?before=123%3A",
+        "?before=-5%3Ax",
+        "?before=%3Ax",
+    ] {
         let (status, body) = pinned_threads(&harness, bad).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }

@@ -2973,7 +2973,9 @@ impl MessageCache {
             .filter_map(|(_, key)| key.strip_prefix("thread:").map(str::to_owned))
             .collect();
         self.read_scope(chan, &Scope::Main.key(), |connection| {
-            reader::pinned_threads(connection, chan, explicit, excluded, &blocked, limit, before)
+            reader::pinned_threads(
+                connection, chan, explicit, excluded, &blocked, limit, before,
+            )
         })
     }
 

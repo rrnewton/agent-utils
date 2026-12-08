@@ -1062,8 +1062,7 @@ pub(crate) fn pinned_threads(
             Some((ms, id)) => rows
                 .into_iter()
                 .filter(|row| {
-                    row.activity_ms < ms
-                        || (row.activity_ms == ms && row.thread_id.as_str() < id)
+                    row.activity_ms < ms || (row.activity_ms == ms && row.thread_id.as_str() < id)
                 })
                 .collect(),
             None => rows,
@@ -1192,7 +1191,11 @@ pub(crate) fn pinned_threads(
                  FROM thread WHERE chan = ? AND thread_id IN ({marks})"
             ))?;
             let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
-            values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::from(id.clone())),
+            );
             let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok(ThreadRecord {
                     thread_id: row.get(0)?,
@@ -1215,7 +1218,11 @@ pub(crate) fn pinned_threads(
                  WHERE chan = ? AND thread_id IN ({marks}) GROUP BY thread_id"
             ))?;
             let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
-            values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|id| rusqlite::types::Value::from(id.clone())),
+            );
             let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
                 Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
             })?;
@@ -1255,9 +1262,21 @@ pub(crate) fn pinned_threads(
                     OR json_extract(m.extra, '$.thread.id') IN ({marks}))"
         ))?;
         let mut values: Vec<rusqlite::types::Value> = vec![chan_id.into()];
-        values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
-        values.extend(by_message.iter().map(|id| rusqlite::types::Value::from(id.clone())));
-        values.extend(chunk.iter().map(|id| rusqlite::types::Value::from(id.clone())));
+        values.extend(
+            chunk
+                .iter()
+                .map(|id| rusqlite::types::Value::from(id.clone())),
+        );
+        values.extend(
+            by_message
+                .iter()
+                .map(|id| rusqlite::types::Value::from(id.clone())),
+        );
+        values.extend(
+            chunk
+                .iter()
+                .map(|id| rusqlite::types::Value::from(id.clone())),
+        );
         let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
             Ok((
                 cached(&chan.channel_id, row)?,

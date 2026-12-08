@@ -23,14 +23,13 @@ use vibe_talk::contract::{
     LiveOlderEvent, LiveResetEvent, LiveSummariesHealthEvent, MessageCacheHistory,
     MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest,
     MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost, PendingPostResponse,
-    PinChangeResponse, PinsResponse, ProposalSettled, ProviderDescription, ReplayUnavailable,
-    ReplyDismissals, SearchResponse, SearchScope, ThreadLayoutEntry, ThreadLayoutFlags,
-    PinnedThreadsResponse, ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse,
-    TimelineAround,
-    TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo, TranscriptsResponse,
-    UpstreamClearAttemptView, UpstreamClearNowOutcome, UpstreamClearNowResponse,
-    UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame, VoicePostPrefix,
-    VoicePromptSettings, VoiceSend, VoiceSettings,
+    PinChangeResponse, PinnedThreadsResponse, PinsResponse, ProposalSettled, ProviderDescription,
+    ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope, ThreadLayoutEntry,
+    ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse,
+    TimelineAround, TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo,
+    TranscriptsResponse, UpstreamClearAttemptView, UpstreamClearNowOutcome,
+    UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame,
+    VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};

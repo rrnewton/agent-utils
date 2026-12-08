@@ -309,8 +309,14 @@ async fn deployment(tag: &str, fixture: Fixture) -> Deployment {
             CacheScope::Thread(root_a.id.as_str().to_owned()),
             vec![
                 (root_a.clone(), CacheScope::Main),
-                (a1.clone(), CacheScope::Thread(root_a.id.as_str().to_owned())),
-                (a2.clone(), CacheScope::Thread(root_a.id.as_str().to_owned())),
+                (
+                    a1.clone(),
+                    CacheScope::Thread(root_a.id.as_str().to_owned()),
+                ),
+                (
+                    a2.clone(),
+                    CacheScope::Thread(root_a.id.as_str().to_owned()),
+                ),
             ],
             listed,
         ),
@@ -329,7 +335,10 @@ async fn deployment(tag: &str, fixture: Fixture) -> Deployment {
             CacheScope::Thread(root_b.id.as_str().to_owned()),
             vec![
                 (root_b_listed, CacheScope::Main),
-                (b1.clone(), CacheScope::Thread(root_b.id.as_str().to_owned())),
+                (
+                    b1.clone(),
+                    CacheScope::Thread(root_b.id.as_str().to_owned()),
+                ),
             ],
             listed,
         ),
@@ -448,7 +457,8 @@ async fn discord_all_answers_from_the_copy_while_upstream_is_held() {
     // Dated, and the shortfall named in the pill's reason line — never shown as complete.
     let refresh_failed = body["refresh_failed"].as_str().expect("dated as the copy");
     assert!(
-        refresh_failed.contains("1 thread here counts more replies than this server holds (1 of 3 read)"),
+        refresh_failed
+            .contains("1 thread here counts more replies than this server holds (1 of 3 read)"),
         "{refresh_failed}"
     );
     assert!(
@@ -456,10 +466,16 @@ async fn discord_all_answers_from_the_copy_while_upstream_is_held() {
         "{refresh_failed}"
     );
     assert!(body["as_of"].is_string(), "dated: {body}");
-    assert_eq!(body["settled_below_ms"], Value::Null, "absence proves nothing");
+    assert_eq!(
+        body["settled_below_ms"],
+        Value::Null,
+        "absence proves nothing"
+    );
 
     // Exactly one upstream All read started, behind the answer.
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
     assert_eq!(d.flat_reads(), 1, "one behind read");
 
     // A second read inside the schedule period answers from the copy again and starts
@@ -521,7 +537,10 @@ async fn the_reply_cap_alone_is_bounded_wording_not_incompleteness() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let shown = texts(&body);
     assert_eq!(
-        shown.iter().filter(|text| text.starts_with("d reply")).count(),
+        shown
+            .iter()
+            .filter(|text| text.starts_with("d reply"))
+            .count(),
         20,
         "the newest twenty of the capped thread: {shown:?}"
     );
@@ -539,7 +558,9 @@ async fn the_reply_cap_alone_is_bounded_wording_not_incompleteness() {
         Some("Answered from this server's copy while the chat service is read."),
         "{body}"
     );
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
     assert_eq!(d.flat_reads(), 1);
     held.release.send(()).expect("the behind read is waiting");
 }
@@ -607,7 +628,9 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
         "the rootless and zero-reply records are named, not hidden: {refresh_failed}"
     );
     // The behind read the schedule owes the list is the held one — exactly one more.
-    held.entered.await.expect("the behind list read reached upstream");
+    held.entered
+        .await
+        .expect("the behind list read reached upstream");
     assert_eq!(d.threads_reads(), 2, "one upstream list, one behind read");
     held.release.send(()).expect("the behind read is waiting");
 }
@@ -684,7 +707,9 @@ async fn a_step_back_from_a_synthesised_all_page_answers_from_the_file() {
         .expect("the All read answered while upstream was held")
         .expect("the request ran");
     assert_eq!(status, StatusCode::OK, "{body}");
-    held.entered.await.expect("the behind read reached upstream");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
     held.release.send(()).expect("the behind read is waiting");
     tokio::time::timeout(WAIT, &mut kept)
         .await

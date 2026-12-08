@@ -494,12 +494,8 @@ async fn pinned_threads_answer_while_the_provider_is_held_and_begin_no_call() {
     d.state.message_cache.set_serve(true);
     for token in [WRITE_TOKEN, READ_TOKEN] {
         let before = d.counting.calls().len();
-        let body = ok_while_held_as(
-            &d,
-            &path(READ_CHANNEL, "/pinned-threads?limit=5"),
-            token,
-        )
-        .await;
+        let body =
+            ok_while_held_as(&d, &path(READ_CHANNEL, "/pinned-threads?limit=5"), token).await;
         let threads = body["threads"].as_array().expect("summaries");
         assert_eq!(threads.len(), 1, "{body}");
         assert_eq!(threads[0]["id"], root.0.as_str(), "{body}");

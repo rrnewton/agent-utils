@@ -9021,11 +9021,8 @@ pub async fn pinned_threads(
         Some(raw) => {
             let parsed = raw.split_once(':').and_then(|(ms, id)| {
                 let ms: i64 = ms.parse().ok()?;
-                (ms >= 0
-                    && !id.is_empty()
-                    && id.len() <= 1024
-                    && !id.chars().any(char::is_control))
-                .then(|| (ms, id.to_owned()))
+                (ms >= 0 && !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control))
+                    .then(|| (ms, id.to_owned()))
             });
             match parsed {
                 Some(before) => Some(before),

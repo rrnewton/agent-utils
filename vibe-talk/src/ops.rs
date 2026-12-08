@@ -9741,13 +9741,7 @@ pub async fn pinned_threads(
     let explicit: Vec<(String, bool, i64)> = pins
         .records
         .iter()
-        .map(|record| {
-            (
-                record.thread_id.clone(),
-                record.pinned,
-                record.updated_ms,
-            )
-        })
+        .map(|record| (record.thread_id.clone(), record.pinned, record.updated_ms))
         .collect();
     let excluded: std::collections::HashSet<String> = match state.store.transcript_threads().await {
         Ok(rows) => rows
@@ -9759,14 +9753,25 @@ pub async fn pinned_threads(
     };
     let from_copy = state
         .message_cache
-        .pinned_threads(&channel.id, explicit.clone(), excluded.clone(), limit, before.clone())
+        .pinned_threads(
+            &channel.id,
+            explicit.clone(),
+            excluded.clone(),
+            limit,
+            before.clone(),
+        )
         .await;
     let (rows, total, has_more, next_before, notice) = match from_copy {
         Some(page) => {
-            let notice = (!page.complete).then(|| {
-                "Some pinned threads may be missing from this server's copy.".to_owned()
-            });
-            (page.rows, page.total, page.has_more, page.next_before, notice)
+            let notice = (!page.complete)
+                .then(|| "Some pinned threads may be missing from this server's copy.".to_owned());
+            (
+                page.rows,
+                page.total,
+                page.has_more,
+                page.next_before,
+                notice,
+            )
         }
         None => {
             // The store half stands alone: explicit pins bare by their pin times.
