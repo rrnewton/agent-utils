@@ -666,9 +666,6 @@ class Drill:
                 return True, Path(cast(str, entry["socket_path"]))
         return True, None
 
-    def _session_socket(self) -> Path | None:
-        return self._session_socket_probe()[1]
-
     def _wait_session_socket(self, *, present: bool) -> Path | None:
         socket: Path | None = None
 

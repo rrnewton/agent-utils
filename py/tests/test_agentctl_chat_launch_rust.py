@@ -507,7 +507,9 @@ def _assert_launcher_saw_bridge_exit(process: subprocess.Popen[str], fixture: Fi
     harness_pid_file = fixture.control / "harness.pid"
     if harness_pid_file.exists():
         harness_pid = int(harness_pid_file.read_text())
-        assert _wait_for(lambda: _process_gone(harness_pid), 300)
+        assert _wait_for(lambda: _process_gone(harness_pid), 300), (
+            f"the harness (pid {harness_pid}) outlived the launcher's stop"
+        )
 
 
 def _stop_launcher(process: subprocess.Popen[str]) -> None:
@@ -586,12 +588,19 @@ def test_run_sigterm_with_a_delivery_in_flight_exits_within_five_seconds(
             + (log.read_text()[-3000:] if log.exists() else "no bridge log")
         )
         hung = fixture.control / "hung"
-        assert _wait_for(lambda: hung.exists(), 300), (
+
+        def typing_hung() -> bool:
+            # The fake writes the marker with write_text (truncate on
+            # open, flush on close), so existence alone can read back
+            # empty under load; the premise is the marker's content.
+            try:
+                return hung.read_text().startswith(("pane send-text", "pane send-keys"))
+            except OSError:
+                return False
+
+        assert _wait_for(typing_hung, 300), (
             "the typing call never started: "
             + (log.read_text()[-3000:] if log.exists() else "no bridge log")
-        )
-        assert hung.read_text().startswith(("pane send-text", "pane send-keys")), (
-            hung.read_text()
         )
         os.kill(bridge, signal.SIGTERM)
         _assert_stop_route(log, grace_s=CHAT_STOP_GRACE_S, expect="either")
