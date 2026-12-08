@@ -6325,6 +6325,9 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             .into_iter()
             .filter_map(|(present, flag)| present.then_some(flag))
             .collect::<Vec<_>>();
+            // #2889: copy boxing inputs before the start flow moves
+            // Start's fields apart below.
+            let boxing_inputs = BoxingInputs::from_start(&value);
             let mut record_edges = !value.no_edges;
             // #1342: --purpose is recorded for every harness; only an
             // agentcloud provisioning launch also forwards it (below).
@@ -6531,7 +6534,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     )));
                 }
                 let (slot, unboxed_reason) = resolve_boxing(
-                    &BoxingInputs::from_start(&value),
+                    &boxing_inputs,
                     profile_write_sandbox,
                     profile_slot_isolation.as_deref(),
                     &harness,
