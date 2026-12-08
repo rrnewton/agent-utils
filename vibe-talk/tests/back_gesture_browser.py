@@ -378,7 +378,7 @@ def gesture_walk(desk: Desk) -> None:
                   "the view picker did not show the thread list")
     at_entry(desk, 1, "list", "the thread list is not one entry above the page's base")
     desk.settled()
-    tap(desk, f"#side-cards > li[data-id='{REPLICA}'] .side-card-open")
+    tap(desk, f"#side-cards > li[data-id='{REPLICA}'] :is(button.side-card-open, .side-card-open-count)")
     desk.wait_for("() => !document.getElementById('thread-heading').hidden"
                   " && !document.getElementById('screen-main').hasAttribute('data-columns')",
                   "the card's replies did not open its thread across the window")
@@ -469,7 +469,7 @@ def open_list_thread(desk: Desk) -> None:
                   " && document.querySelectorAll('#side-cards > li[data-card]').length === 3",
                   "the view picker did not show the thread list")
     desk.settled()
-    tap(desk, f"#side-cards > li[data-id='{REPLICA}'] .side-card-open")
+    tap(desk, f"#side-cards > li[data-id='{REPLICA}'] :is(button.side-card-open, .side-card-open-count)")
     desk.wait_for("() => !document.getElementById('thread-heading').hidden"
                   " && !document.getElementById('screen-main').hasAttribute('data-columns')",
                   "the card's replies did not open its thread across the window")
@@ -593,7 +593,7 @@ def desk_walk(desk: Desk) -> None:
                   " && document.querySelectorAll('#side-cards > li[data-card]').length === 3",
                   "the layout button did not draw the right column and its cards")
     at_entry(desk, 0, "top", "two columns pushed an entry")
-    page.click(f"#side-cards > li[data-id='{RUNNER}'] .side-card-open")
+    page.click(f"#side-cards > li[data-id='{RUNNER}'] :is(button.side-card-open, .side-card-open-count)")
     desk.wait_for(f"() => document.querySelectorAll('#side-log > li[data-id]').length === {THREAD_ROWS[RUNNER]}",
                   "the card did not select its thread on the right")
     at_entry(desk, 1, "side", "the right column's thread is not one entry")

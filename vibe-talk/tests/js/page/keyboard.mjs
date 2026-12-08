@@ -4164,9 +4164,9 @@ test("`#2107 vibe-talk-shortcut-hover-hints`: every button with a shortcut shows
     for (let round = 0; round < 3; round += 1) {
       await press(unpacked, cardRow(unpacked, unpackCard.getAttribute("data-id")), "Enter");
       await unpacked.settle();
-      if (cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state") === "unpacked") break;
+      if (["lastk", "unpacked"].includes(cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state"))) break;
     }
-    assert.equal(cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state"), "unpacked",
+    assert.ok(["lastk", "unpacked"].includes(cardRow(unpacked, unpackCard.getAttribute("data-id")).getAttribute("data-card-state")),
       `${platform}: fixture: Enter did not unpack the card`);
     const pack = unpacked.el("side-cards").querySelectorAll(".unpack-pack")[0];
     assert.ok(pack, `${platform}: fixture: an unpacked card shows no pack triangle`);
@@ -5159,7 +5159,8 @@ test("`#532 shift-o-latency`: four Shift+O and four e in an unpacked Threads vie
     [["9532101"], ["9532102"], ["9532103"], ["9532104"]], "e did not mark four messages Done, stepping down");
   assert.deepStrictEqual(unpackRows(page, other).map((li) => li.getAttribute("data-archived")),
     ["true", "true", "true", "true", "false"], "the Done rows are not drawn read");
-  const counted = () => card.descendants().find((node) => node.hasClass("side-card-open-count") || node.hasClass("side-card-open")).getAttribute("aria-label");
+  const counted = () => (card.descendants().find((node) => node.hasClass("side-card-open-count"))
+    || card.descendants().find((node) => node.hasClass("side-card-open"))).getAttribute("aria-label");
   assert.match(counted(), /· 1 unread$/, `the card did not count the Dones: ${counted()}`);
   assertPressCpu("e", dones);
   // z puts back the last, on the row drawn, and the card counts it.

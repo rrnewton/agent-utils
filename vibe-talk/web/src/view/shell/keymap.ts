@@ -293,7 +293,7 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
       does: "Into the thread of the selected message. On the thread cards, into the highlighted card's thread, or " +
         "else the selected card's. In two columns it opens on the right, and the keys go with it; from the thread " +
         "list, across the window",
-      rowControls: ["thread-badge", "side-card-open", "thread-card-open"],
+      rowControls: ["thread-badge", "side-card-open", "thread-card-open", "side-card-open-count", "thread-card-open-count"],
       run: (_event, target) => threadFromKeyboard(target),
     },
     {

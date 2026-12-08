@@ -1391,7 +1391,7 @@ def replies_walk(desk: Desk, api: RepliesApi, touch: bool) -> None:
 
     # 4. A found thread opened shows the reply, marked.
     oldest = replies_thread(min(REPLIES_HITS))
-    page.click(f"#side-cards > li[data-id='{oldest}'] .side-card-open")
+    page.click(f"#side-cards > li[data-id='{oldest}'] :is(button.side-card-open, .side-card-open-count)")
     hit = str(200 + min(REPLIES_HITS))
     log = "side-log" if not touch else "discord-log"
     desk.wait_for(f"() => [...document.querySelectorAll('#{log} > li[data-id]')].some((li) => "

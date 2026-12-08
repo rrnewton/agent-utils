@@ -198,7 +198,10 @@ export function createRowKeys<Pane, Message>(deps: RowKeysDependencies<Pane, Mes
     pressRowButton,
     threadFromKeyboard(target) {
       const card = deps.cardForArrow(target);
-      const opener = card ? childByClass(card, card.hasAttribute("data-card") ? "side-card-open" : "thread-card-open") : null;
+      // `#2691`: where the way in is the pair, the count press opens the thread; the
+      // pair itself is a span and pressing it would only cycle the card.
+      const prefix = card && card.hasAttribute("data-card") ? "side-card" : "thread-card";
+      const opener = card ? childByClass(card, `${prefix}-open-count`) || childByClass(card, `${prefix}-open`) : null;
       if (opener) {
         opener.click();
         // In two columns the keys go into the thread with it, as from a message's tag; in one column the

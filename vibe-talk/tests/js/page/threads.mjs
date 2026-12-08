@@ -2468,7 +2468,7 @@ test("`#281 view-keys` x `#279 thread-card-focus`: the thread list's cards are t
   assert.deepStrictEqual([state(a), state(b)], ["expanded", "expanded"], "another card's click moved the first");
   await cardOf(page, a).click();
   await page.settle();
-  assert.equal(state(a), "unpacked", "the second click did not unpack the thread");
+  assert.equal(state(a), "lastk", "the second click did not unpack the thread at the last K");
   await cardOf(page, a).click();
   await page.settle();
   assert.equal(state(a), "collapsed", "the third click did not pack the thread");
@@ -3680,11 +3680,13 @@ async function bigCardPage({ summarized = false, storage = null, read = [], late
 
 /** Thread `id` unpacked by a click round its card's states. */
 async function unpackCard(page, id) {
-  for (let press = 0; press < 3 && cardRow(page, id).getAttribute("data-card-state") !== "unpacked"; press += 1) {
+  // `#2691`: a card press unpacks at the last K now; either drawn state has the block open.
+  for (let press = 0; press < 3 && !["lastk", "unpacked"].includes(cardRow(page, id).getAttribute("data-card-state")); press += 1) {
     await cardOf(page, id).click();
     await page.settle();
   }
-  assert.equal(cardRow(page, id).getAttribute("data-card-state"), "unpacked", `${id} did not unpack`);
+  assert.ok(["lastk", "unpacked"].includes(cardRow(page, id).getAttribute("data-card-state")),
+    `${id} did not unpack: ${cardRow(page, id).getAttribute("data-card-state")}`);
 }
 
 /** The card of thread `id` in the Threads view's list, its words' element. */

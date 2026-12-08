@@ -2249,6 +2249,12 @@ li.discord-message[data-root-continuation] .thread-replies {
     min-height: 2.75rem;
     padding-inline: 0.75rem;
   }
+
+  /* The pair's two presses are the thumb targets the chip was (`#2691`). */
+  #screen-main[data-columns="list"] .side-card-open-count,
+  #screen-main[data-columns="list"] .side-card-unread-press {
+    min-height: 2.75rem;
+  }
 }
 
 /* The divider inside the Channels group, between "this channel" and "add another".
