@@ -2599,6 +2599,51 @@ export interface PinChangeResponse {
 }
 
 /**
+ * One keyset page of a channel's pinned threads:
+ * `GET /api/v1/channels/{id}/pinned-threads`. `#2919 thread-picker-pinned-paging`.
+ *
+ * Answered from this server's own records and copy only, never by a read of the
+ * chat service: effective pins are the explicit records plus bang-bound defaults
+ * resolved against held roots, minus recorded unpins. Every pinned thread is
+ * listed at the best level the copy supports — with its root, rootless, or bare
+ * by its pin time — so a pinned thread gone quiet is always findable. Transcript-classed
+ * threads are excluded; their home is Transcripts.
+ */
+export interface PinnedThreadsResponse {
+  /**
+   * The channel, as configured here.
+   */
+  channel: ChannelInfo;
+  /**
+   * Whether an older page exists.
+   */
+  has_more: boolean;
+  /**
+   * The continuation for the older page, present exactly when one exists.
+   * Opaque: pass it back as `before` unchanged.
+   */
+  next_before: string | null;
+  /**
+   * Present when the list may be incomplete: one short sentence for the reader.
+   */
+  notice?: string | null;
+  /**
+   * The channel's thread-pin revision this answer is at.
+   */
+  revision: number;
+  /**
+   * The page's summaries, oldest activity first within the page, as the
+   * threads view orders its pages. Each carries the serve-time facts a
+   * timeline threads page carries.
+   */
+  threads: ThreadSummary[];
+  /**
+   * How many effectively pinned threads the answer's set holds.
+   */
+  total: number;
+}
+
+/**
  * One channel's pins: `GET /api/v1/channels/{id}/pins`. `#206 pin-message`.
  */
 export interface PinsResponse {
@@ -3421,6 +3466,12 @@ export interface ThreadPinRecord {
    * The thread, in the provider-neutral namespace the page was served it in.
    */
   thread_id: string;
+  /**
+   * When the owner last set this state, Unix milliseconds. `#2919
+   * thread-picker-pinned-paging`: the only activity a pinned thread the
+   * server's copy has never seen can be listed by.
+   */
+  updated_ms: number;
 }
 
 /**
@@ -4431,6 +4482,7 @@ export interface Contract {
   ThreadLayoutResponse: ThreadLayoutResponse;
   ChannelLayoutResponse: ChannelLayoutResponse;
   LiveSummariesHealthEvent: LiveSummariesHealthEvent;
+  PinnedThreadsResponse: PinnedThreadsResponse;
 }
 
 /** A contract type a peer may extend with new `type` tags. */

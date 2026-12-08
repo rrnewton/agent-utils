@@ -1641,6 +1641,59 @@
       "unpinned": []
     }
   ],
+  "PinnedThreadsResponse": [
+    {
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "has_more": true,
+      "next_before": "1790000000000:t1",
+      "notice": "Some pinned threads may be missing from this server's copy.",
+      "revision": 1790000000000,
+      "threads": [
+        {
+          "id": "t1",
+          "pinned": true,
+          "reply_count": null,
+          "reply_count_exact": false,
+          "root": {
+            "author": "someone",
+            "author_id": "7",
+            "author_is_bot": false,
+            "channel_id": "100",
+            "content": "hello",
+            "id": "300",
+            "reply_to": null,
+            "spoken_time": "",
+            "timestamp": "2026-09-25T12:00:00+00:00"
+          },
+          "title": "a thread",
+          "updated_at": "2026-09-25T12:00:00+00:00"
+        }
+      ],
+      "total": 9
+    },
+    {
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "has_more": false,
+      "next_before": null,
+      "revision": 0,
+      "threads": [],
+      "total": 0
+    }
+  ],
   "PinsResponse": [
     {
       "channel": {
@@ -1997,11 +2050,13 @@
       "records": [
         {
           "pinned": true,
-          "thread_id": "300"
+          "thread_id": "300",
+          "updated_ms": 1790000000000
         },
         {
           "pinned": false,
-          "thread_id": "301"
+          "thread_id": "301",
+          "updated_ms": 1790000100000
         }
       ],
       "revision": 1790000000000

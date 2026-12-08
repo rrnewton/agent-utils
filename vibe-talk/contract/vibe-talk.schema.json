@@ -3229,6 +3229,60 @@
       ],
       "type": "object"
     },
+    "PinnedThreadsResponse": {
+      "description": "One keyset page of a channel's pinned threads:\n`GET /api/v1/channels/{id}/pinned-threads`. `#2919 thread-picker-pinned-paging`.\n\nAnswered from this server's own records and copy only, never by a read of the\nchat service: effective pins are the explicit records plus bang-bound defaults\nresolved against held roots, minus recorded unpins. Every pinned thread is\nlisted at the best level the copy supports — with its root, rootless, or bare\nby its pin time — so a pinned thread gone quiet is always findable. Transcript-classed\nthreads are excluded; their home is Transcripts.",
+      "properties": {
+        "channel": {
+          "$ref": "#/$defs/ChannelInfo",
+          "description": "The channel, as configured here."
+        },
+        "has_more": {
+          "description": "Whether an older page exists.",
+          "type": "boolean"
+        },
+        "next_before": {
+          "description": "The continuation for the older page, present exactly when one exists.\nOpaque: pass it back as `before` unchanged.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notice": {
+          "description": "Present when the list may be incomplete: one short sentence for the reader.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "revision": {
+          "description": "The channel's thread-pin revision this answer is at.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "threads": {
+          "description": "The page's summaries, oldest activity first within the page, as the\nthreads view orders its pages. Each carries the serve-time facts a\ntimeline threads page carries.",
+          "items": {
+            "$ref": "#/$defs/ThreadSummary"
+          },
+          "type": "array"
+        },
+        "total": {
+          "description": "How many effectively pinned threads the answer's set holds.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "required": [
+        "channel",
+        "threads",
+        "has_more",
+        "next_before",
+        "total",
+        "revision"
+      ],
+      "type": "object"
+    },
     "PinsResponse": {
       "description": "One channel's pins: `GET /api/v1/channels/{id}/pins`. `#206 pin-message`.",
       "properties": {
@@ -4367,11 +4421,17 @@
         "thread_id": {
           "description": "The thread, in the provider-neutral namespace the page was served it in.",
           "type": "string"
+        },
+        "updated_ms": {
+          "description": "When the owner last set this state, Unix milliseconds. `#2919\nthread-picker-pinned-paging`: the only activity a pinned thread the\nserver's copy has never seen can be listed by.",
+          "format": "int64",
+          "type": "integer"
         }
       },
       "required": [
         "thread_id",
-        "pinned"
+        "pinned",
+        "updated_ms"
       ],
       "type": "object"
     },
@@ -6016,6 +6076,9 @@
     },
     {
       "$ref": "#/$defs/LiveSummariesHealthEvent"
+    },
+    {
+      "$ref": "#/$defs/PinnedThreadsResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",
