@@ -4302,7 +4302,7 @@ const gotoMessage = createGotoMessage({
       query.set("kind", ask.kind);
       query.set("n", String(ask.n));
     }
-    const body = await api(`/api/v1/channels/${encodeURIComponent(channel)}/short-refs/resolve?${query}`);
+    const body = /** @type {any} */ (await api(`/api/v1/channels/${encodeURIComponent(channel)}/short-refs/resolve?${query}`));
     return {
       service: String(body.service || ""),
       channelId: String(body.channel.id),

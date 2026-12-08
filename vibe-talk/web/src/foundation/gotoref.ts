@@ -65,25 +65,34 @@ function wholeAddress(text: string): string | null {
   return null;
 }
 
+/** One query part's value in `address`, percent-decoded; null when absent. The foundation is
+ * platform-neutral, so the query is read by hand rather than through `URL`. */
+function queryPart(address: string, name: string): string | null {
+  const at = address.indexOf("?");
+  if (at < 0) return null;
+  for (const pair of address.slice(at + 1).split("#")[0]!.split("&")) {
+    const eq = pair.indexOf("=");
+    if (eq < 0 || pair.slice(0, eq) !== name) continue;
+    try {
+      return decodeURIComponent(pair.slice(eq + 1).replace(/\+/g, " "));
+    } catch (_error) {
+      return pair.slice(eq + 1);
+    }
+  }
+  return null;
+}
+
 /** What a vibe-talk address names (its `m`, or its thread `c`/`t`), read here; null for any other address. */
 function vibeTalkRef(address: string): GotoReading | null {
-  let query: string | null = null;
-  try {
-    query = new URL(address, "https://vibe-talk.invalid/").search;
-  } catch (_error) {
-    return null;
-  }
-  if (!query) return null;
-  const params = new URLSearchParams(query);
-  const deep = deepLinkRefFrom(params.get("m"));
+  const deep = deepLinkRefFrom(queryPart(address, "m"));
   if (deep) {
     return {
       kind: "ref", shortKind: null,
       ref: { service: deep.provider, channel: deep.channel, message: deep.message, thread: deep.thread },
     };
   }
-  const channel = params.get("c");
-  const thread = params.get("t");
+  const channel = queryPart(address, "c");
+  const thread = queryPart(address, "t");
   if (channel && thread) {
     return { kind: "ref", shortKind: "thread", ref: { service: "", channel, message: null, thread } };
   }

@@ -218,7 +218,7 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
       // Every menu but the box itself: pressed again while it is open, the
       // box keeps its text and takes the focus back, as the search does.
       // `#2884`: over the Drafts list, the jump's Back reopens it.
-      const drafts = deps.openMenus().includes("menu:drafts");
+      const drafts = [...deps.openMenus()].includes("menu:drafts");
       for (const name of deps.openMenus()) if (name !== "menu:goto") deps.closeOpenMenu(name);
       if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
       if (screens.screen() === "main") deps.openGotoMessage(drafts);
