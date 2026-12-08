@@ -4486,10 +4486,28 @@ fn unit_herdr_path(given: &Path) -> Result<PathBuf, Failure> {
 
 /// Where `tabs enable` writes units without `--dest`.
 fn default_unit_dest() -> Result<PathBuf, Failure> {
-    if let Some(config) = std::env::var_os("XDG_CONFIG_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(config).join("systemd/user"));
+    unit_dest_from(
+        std::env::var_os("XDG_CONFIG_HOME"),
+        std::env::var_os("HOME"),
+    )
+}
+
+/// The unit destination from the XDG and home values: a relative
+/// `XDG_CONFIG_HOME` is ignored (the XDG specification requires
+/// absolute paths), so the destination never silently becomes a
+/// misleading relative directory.
+fn unit_dest_from(
+    xdg_config_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Result<PathBuf, Failure> {
+    if let Some(config) = xdg_config_home
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+    {
+        return Ok(config.join("systemd/user"));
     }
-    let home = std::env::var_os("HOME")
+    let home = home
         .filter(|value| !value.is_empty())
         .ok_or_else(|| Failure::Usage("HOME is not set; pass --dest DIR".to_owned()))?;
     Ok(PathBuf::from(home).join(".config/systemd/user"))
@@ -6024,19 +6042,40 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             });
         }
         Commands::Tabs(value) => {
-            let client = HerdrClient::with_executable("direct", &args.herdr_bin)
-                .map_err(AgentError::from)?;
-            // The effective watch configuration (#2878): the duty and
-            // grace a pass would run with, from watch.json with the
-            // restore.json fallback, so disable's duty write is honoured
-            // by the timer's `tabs --apply` too.
-            let config = crate::restore::RestoreConfig::load_for_watch(&args.registry)?;
             // Guarded socket (#1971 nit): only the Herdr serving the
             // --herdr-bin binary may have its tabs listed or moved; a
             // stand-in binary gets no socket at all.
             let socket = crate::tab_order::socket_for(&args.herdr_bin);
+            // The watch configuration loads per subcommand (#2878
+            // S3): a broken config must not block disable's pin or
+            // check's unproven report, so neither loads it up front.
             match value.command {
                 Some(TabsCommand::Enable(enable)) => {
+                    let config = match crate::restore::RestoreConfig::load_for_watch(
+                        &args.registry,
+                    ) {
+                        Ok(config) => config,
+                        Err(error) => {
+                            let next = "fix watch.json or restore.json in the registry, then rerun agentctl tabs enable";
+                            write_json(&json!({
+                                "schema": crate::tab_gardening::ENABLE_SCHEMA,
+                                "enabled": false,
+                                "refused": format!("the watch configuration cannot be read: {error}; next: {next}"),
+                                "next_command": next,
+                                "dry_run": Value::Null,
+                                "unit": if enable.timer {
+                                    crate::tab_gardening::timer_unit(&args.registry)
+                                } else {
+                                    crate::tab_gardening::KEEPER_UNIT.to_owned()
+                                },
+                                "runner": if enable.timer { "timer" } else { "watch" },
+                            }))
+                            .map_err(Failure::Output)?;
+                            return Ok(1);
+                        }
+                    };
+                    let client = HerdrClient::with_executable("direct", &args.herdr_bin)
+                        .map_err(AgentError::from)?;
                     let dest = match enable.dest {
                         Some(dest) => std::path::absolute(&dest)
                             .map_err(|error| Failure::Usage(error.to_string()))?,
@@ -6073,14 +6112,29 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     return Ok(report.exit_code);
                 }
                 Some(TabsCommand::Check(check)) => {
-                    let report = crate::tab_gardening::tabs_check(
-                        &client,
+                    let report = match crate::restore::RestoreConfig::load_for_watch(
                         &args.registry,
-                        &config,
-                        &crate::restore::SystemHost,
-                        socket.as_deref(),
-                        tabs_health_path(check.state_dir.as_deref()).as_deref(),
-                    );
+                    ) {
+                        Ok(config) => {
+                            let client =
+                                HerdrClient::with_executable("direct", &args.herdr_bin)
+                                    .map_err(AgentError::from)?;
+                            crate::tab_gardening::tabs_check(
+                                &client,
+                                &args.registry,
+                                &config,
+                                &crate::restore::SystemHost,
+                                socket.as_deref(),
+                                tabs_health_path(check.state_dir.as_deref()).as_deref(),
+                            )
+                        }
+                        Err(error) => crate::tab_gardening::tabs_check_config_error(
+                            &args.registry,
+                            &crate::restore::SystemHost,
+                            tabs_health_path(check.state_dir.as_deref()).as_deref(),
+                            error.to_string(),
+                        ),
+                    };
                     if check.json {
                         write_json(&report.document).map_err(Failure::Output)?;
                     } else {
@@ -6090,6 +6144,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                 }
                 None => {}
             }
+            // The listing and apply forms run a pass with the
+            // effective watch configuration (#2878): the duty and
+            // grace from watch.json with the restore.json fallback,
+            // so disable's duty write is honoured by the timer's
+            // `tabs --apply` too.
+            let client = HerdrClient::with_executable("direct", &args.herdr_bin)
+                .map_err(AgentError::from)?;
+            let config = crate::restore::RestoreConfig::load_for_watch(&args.registry)?;
             if value.apply {
                 if !config.duties.tab_hygiene {
                     write_json(&json!({
@@ -9716,6 +9778,32 @@ mod tests {
             "3601"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn unit_dest_ignores_a_relative_xdg_config_home() {
+        let home = Some(std::ffi::OsString::from("/home/tester"));
+        assert_eq!(
+            unit_dest_from(
+                Some(std::ffi::OsString::from("/xdg/config")),
+                home.clone()
+            )
+            .ok(),
+            Some(PathBuf::from("/xdg/config/systemd/user"))
+        );
+        assert_eq!(
+            unit_dest_from(
+                Some(std::ffi::OsString::from("relative/config")),
+                home.clone()
+            )
+            .ok(),
+            Some(PathBuf::from("/home/tester/.config/systemd/user"))
+        );
+        assert_eq!(
+            unit_dest_from(None, home).ok(),
+            Some(PathBuf::from("/home/tester/.config/systemd/user"))
+        );
+        assert!(unit_dest_from(None, None).is_err());
     }
 
     #[test]

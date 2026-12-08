@@ -1041,6 +1041,7 @@ struct CheckFacts {
     own_reason: Option<String>,
     incomplete: Vec<String>,
     herdr_error: Option<String>,
+    config_error: Option<String>,
     shown: Vec<String>,
     ranked: Vec<(String, crate::tab_order::OrderKey)>,
     order_proven: bool,
@@ -1100,6 +1101,20 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
             reason.clone(),
             Some("read the runner units with systemctl --user show".to_owned()),
         ));
+    }
+    if let Some(error) = &facts.config_error {
+        // The census and planner need the watch configuration, so
+        // live-tab rows cannot be judged; the runner rows above
+        // still stand (#2878 S3).
+        unproven.push(CheckRow::new(
+            "config-unreadable",
+            format!("the watch configuration cannot be read: {error}"),
+            Some(
+                "fix watch.json or restore.json in the registry, then rerun agentctl tabs check"
+                    .to_owned(),
+            ),
+        ));
+        return finish(violations, held, unproven);
     }
     if let Some(error) = &facts.herdr_error {
         unproven.push(CheckRow::new(
@@ -1713,6 +1728,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         own_reason: None,
         incomplete: Vec::new(),
         herdr_error,
+        config_error: None,
         shown: Vec::new(),
         ranked: Vec::new(),
         order_proven: false,
@@ -1797,6 +1813,7 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         own_reason: dry.own_reason.clone(),
         incomplete: dry.incomplete.clone(),
         herdr_error: None,
+        config_error: None,
         shown: dry.order_tabs.iter().map(|(_, tab)| tab.clone()).collect(),
         ranked: dry.ranked.clone(),
         order_proven: dry.order_from_socket,
@@ -1807,6 +1824,39 @@ pub fn tabs_check<A: ManagedApi + ?Sized>(
         verdict,
         pin: facts.pin.clone(),
         runner,
+        checked_at: facts.now,
+    })
+}
+
+/// The `tabs check` report when the watch configuration cannot be
+/// loaded (#2878 S3): runner detection still judges what it can,
+/// the config failure is an unproven row, and the report keeps the
+/// JSON shape and exit-code precedence instead of a bare load error.
+#[must_use]
+pub fn tabs_check_config_error(
+    registry: &Path,
+    host: &dyn Host,
+    health_path: Option<&Path>,
+    error: String,
+) -> CheckReport {
+    let facts = detect_runner(registry, host, health_path);
+    let verdict = runner_verdict(&facts, registry);
+    check_report(&CheckFacts {
+        own_workspace: None,
+        own_reason: None,
+        incomplete: Vec::new(),
+        herdr_error: None,
+        config_error: Some(error),
+        shown: Vec::new(),
+        ranked: Vec::new(),
+        order_proven: false,
+        coordinator: None,
+        strays: Vec::new(),
+        orphans: Vec::new(),
+        viewers: Vec::new(),
+        verdict: verdict.clone(),
+        pin: facts.pin.clone(),
+        runner: runner_json(&facts, &verdict, registry),
         checked_at: facts.now,
     })
 }
@@ -3120,6 +3170,7 @@ mod tests {
             own_reason: None,
             incomplete: Vec::new(),
             herdr_error: None,
+            config_error: None,
             shown: vec!["w1:t1".to_owned(), "w1:t2".to_owned()],
             ranked: vec![
                 (
@@ -4243,6 +4294,7 @@ mod tests {
         client.panes_error = true;
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
         host.keeper_healthy();
+        let before = dir_snapshot(&root);
         let report = tabs_check(
             &client,
             &registry,
@@ -4253,6 +4305,9 @@ mod tests {
         );
         assert_eq!(report.exit_code, 2, "{}", report.document);
         assert_eq!(report.document["unproven"][0]["name"], "herdr-unreachable");
+        assert_eq!(dir_snapshot(&root), before, "check wrote a file");
+        assert!(client.writes.lock().unwrap().is_empty());
+        assert!(host.mutating_calls().is_empty());
         let _ = fs::remove_dir_all(root);
         // Own workspace unresolved.
         let (root, registry, client) = clean_fixture("check-own");
@@ -4263,6 +4318,7 @@ mod tests {
         );
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
         host.keeper_healthy();
+        let before = dir_snapshot(&root);
         let report = tabs_check(
             &client,
             &registry,
@@ -4276,6 +4332,9 @@ mod tests {
             report.document["unproven"][0]["name"],
             "own-workspace-unresolved"
         );
+        assert_eq!(dir_snapshot(&root), before, "check wrote a file");
+        assert!(client.writes.lock().unwrap().is_empty());
+        assert!(host.mutating_calls().is_empty());
         let _ = fs::remove_dir_all(root);
         // Viewer pane unprobed.
         let (root, registry, mut client) = clean_fixture("check-viewer");
@@ -4293,6 +4352,7 @@ mod tests {
         );
         let host = FakeHost::new(&registry, &root.join("watch/health.json"));
         host.keeper_healthy();
+        let before = dir_snapshot(&root);
         let report = tabs_check(
             &client,
             &registry,
@@ -4311,6 +4371,35 @@ mod tests {
             "{}",
             report.document
         );
+        assert_eq!(dir_snapshot(&root), before, "check wrote a file");
+        assert!(client.writes.lock().unwrap().is_empty());
+        assert!(host.mutating_calls().is_empty());
+        let _ = fs::remove_dir_all(root);
+        // Watch config unreadable (#2878 S3): the check still
+        // reports JSON with a config-unreadable unproven row and
+        // exit 2, writing nothing.
+        let (root, registry, _client) = clean_fixture("check-config");
+        fs::write(registry.join("watch.json"), "{not json").unwrap();
+        let host = FakeHost::new(&registry, &root.join("watch/health.json"));
+        host.keeper_healthy();
+        let error = RestoreConfig::load_for_watch(&registry)
+            .unwrap_err()
+            .to_string();
+        let before = dir_snapshot(&root);
+        let report = tabs_check_config_error(&registry, &host, Some(&host.health_path), error);
+        assert_eq!(report.exit_code, 2, "{}", report.document);
+        assert_eq!(report.document["schema"], CHECK_SCHEMA);
+        assert!(
+            report.document["unproven"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["name"] == "config-unreadable"),
+            "{}",
+            report.document
+        );
+        assert_eq!(dir_snapshot(&root), before, "check wrote a file");
+        assert!(host.mutating_calls().is_empty());
         let _ = fs::remove_dir_all(root);
     }
 
