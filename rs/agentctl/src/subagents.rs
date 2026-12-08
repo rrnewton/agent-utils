@@ -1674,6 +1674,14 @@ pub trait ManagedApi: AgentApi {
             "Herdr tab listing is unavailable",
         ))
     }
+    /// Every workspace the backend lists, including ones holding no
+    /// pane. A backend that cannot list workspaces answers an
+    /// error, which callers treat as unknown.
+    fn workspace_ids(&self) -> crate::error::Result<Vec<String>> {
+        Err(AdapterError::unavailable(
+            "Herdr workspace listing is unavailable",
+        ))
+    }
     /// Herdr's report on one tab: workspace, pane count and agent status. A backend that
     /// cannot read it answers an error, which callers treat as unknown.
     fn tab_info(&self, _tab: &str) -> crate::error::Result<crate::client::TabInfo> {
@@ -2206,6 +2214,9 @@ impl ManagedApi for HerdrClient {
     }
     fn tab_labels(&self, workspace: &str) -> crate::error::Result<BTreeMap<String, String>> {
         HerdrClient::tab_labels(self, workspace)
+    }
+    fn workspace_ids(&self) -> crate::error::Result<Vec<String>> {
+        HerdrClient::workspace_ids(self)
     }
     fn tab_info(&self, tab: &str) -> crate::error::Result<crate::client::TabInfo> {
         HerdrClient::tab_info(self, tab)
@@ -20788,6 +20799,11 @@ pub(crate) mod tests {
         /// hook that cannot reach the Fake (#2882).
         pub(crate) static COMPOSER_TEXT_PANES: std::cell::RefCell<BTreeSet<String>> =
             const { std::cell::RefCell::new(BTreeSet::new()) };
+        /// Panes that appeared in a workspace-scoped listing, set by
+        /// a test hook that cannot reach the Fake (#2882): a sibling
+        /// pane joining a tab between classification and close.
+        pub(crate) static SCOPED_SIBLING_PANES: std::cell::RefCell<Vec<Pane>> =
+            const { std::cell::RefCell::new(Vec::new()) };
     }
 
     pub(crate) struct Fake {
@@ -21896,6 +21912,15 @@ pub(crate) mod tests {
                 .cloned()
                 .collect();
             panes.extend(self.scoped_extra.lock().unwrap().iter().cloned());
+            SCOPED_SIBLING_PANES.with(|siblings| {
+                panes.extend(
+                    siblings
+                        .borrow()
+                        .iter()
+                        .filter(|pane| pane.workspace_id == workspace)
+                        .cloned(),
+                );
+            });
             Ok(panes)
         }
         fn snapshots_reads(&self) -> bool {
@@ -21927,6 +21952,20 @@ pub(crate) mod tests {
                 }
             }
             Ok(listed)
+        }
+        fn workspace_ids(&self) -> AdapterResult<Vec<String>> {
+            let mut workspaces: Vec<String> = Vec::new();
+            for pane in self.panes.lock().unwrap().iter() {
+                if !workspaces.contains(&pane.workspace_id) {
+                    workspaces.push(pane.workspace_id.clone());
+                }
+            }
+            for (workspace, _, _) in self.extra_tabs.lock().unwrap().iter() {
+                if !workspaces.contains(workspace) {
+                    workspaces.push(workspace.clone());
+                }
+            }
+            Ok(workspaces)
         }
         fn harness_identity(
             &self,

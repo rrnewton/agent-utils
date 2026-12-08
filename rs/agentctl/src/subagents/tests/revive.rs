@@ -1987,6 +1987,121 @@ fn revive_orphan_candidate_failing_proof_falls_back_to_a_fresh_tab() {
 }
 
 #[test]
+fn revive_orphan_search_never_reuses_a_foreign_workspace_candidate() {
+    // #2882: the recorded pane is lost and the only idle candidate
+    // sits in another workspace. The orphan search restricts itself
+    // to the record's workspace before any probe, so the foreign
+    // pane is neither reused nor touched, and revive launches
+    // fresh in its own workspace.
+    let (fixture, old) = recoverable("claude", false);
+    orphan_candidate(&fixture, &old, "foreign", "foreign-tab");
+    for pane in fixture.client.panes.lock().unwrap().iter_mut() {
+        if pane.pane_id == "foreign" {
+            pane.workspace_id = "other-workspace".to_owned();
+        }
+    }
+    let _procs = super::pretend_processes(Vec::new());
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_ne!(result["pane_id"], "foreign", "{result}");
+    assert_eq!(result["workspace_id"], "workspace", "{result}");
+    let resumed = fixture.manager().load("worker").unwrap();
+    assert_eq!(resumed.workspace_id.as_deref(), Some("workspace"));
+    assert!(
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|pane| pane.pane_id == "foreign" && pane.workspace_id == "other-workspace"),
+        "the foreign pane still stands: {result}"
+    );
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"foreign".to_owned()),
+        "{result}"
+    );
+    assert!(
+        !fixture
+            .client
+            .idle_shell_proof_panes
+            .lock()
+            .unwrap()
+            .contains(&"foreign".to_owned()),
+        "the foreign pane paid an idle-shell proof"
+    );
+    assert!(
+        !fixture
+            .client
+            .literal_pastes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(pane, _)| pane == "foreign"),
+        "nothing was typed into the foreign pane"
+    );
+}
+
+#[test]
+fn revive_orphan_candidate_claimed_by_terminal_is_not_reused() {
+    // #2882: no record names the candidate pane or tab, but another
+    // record names its terminal. The chosen candidate must pass
+    // the terminal claim too, so revive launches fresh and leaves
+    // the candidate standing.
+    let (fixture, old) = recoverable("claude", false);
+    fixture
+        .manager()
+        .start(
+            "other",
+            &fixture.root,
+            StartOptions {
+                harness: "codex".to_owned(),
+                harness_args: vec!["--yolo".to_owned()],
+                ..StartOptions::default()
+            },
+        )
+        .unwrap();
+    let mut other = fixture.manager().load("other").unwrap();
+    other.terminal_id = Some("term-orphan".to_owned());
+    fixture.manager().save(&other).unwrap();
+    orphan_candidate(&fixture, &old, "orphan", "orphan-tab");
+    let _procs = super::pretend_processes(Vec::new());
+    let result = fixture
+        .manager()
+        .revive("worker", false, None, TIMEOUT)
+        .unwrap();
+    assert_eq!(result["revived"], true, "{result}");
+    assert_ne!(result["pane_id"], "orphan", "{result}");
+    assert!(
+        !fixture
+            .client
+            .closed
+            .lock()
+            .unwrap()
+            .contains(&"orphan".to_owned()),
+        "{result}"
+    );
+    assert!(
+        fixture
+            .client
+            .panes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|pane| pane.pane_id == "orphan"),
+        "{result}"
+    );
+}
+
+#[test]
 fn revive_dry_run_with_a_gone_pane_never_proves_unrelated_shells() {
     // #1737 agentctl-revive-dryrun-identity-poll-hang: with the recorded pane
     // gone, the missing-pane proof scans the census for an orphan idle shell.

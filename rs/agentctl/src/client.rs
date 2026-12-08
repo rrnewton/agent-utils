@@ -2092,6 +2092,13 @@ impl HerdrClient {
         let workspaces = self.workspace_entries()?;
         unique_label_id(&workspaces, "workspace_id", label, "workspace")
     }
+    /// Every workspace Herdr lists, including ones holding no pane.
+    pub fn workspace_ids(&self) -> Result<Vec<String>> {
+        self.workspace_entries()?
+            .iter()
+            .map(|entry| required_string(entry, "workspace_id", "workspace list entry"))
+            .collect()
+    }
     /// Invoke and validate the corresponding Herdr agent-control operation.
     pub fn create_workspace(
         &self,

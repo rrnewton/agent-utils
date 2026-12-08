@@ -359,6 +359,32 @@ pub struct FreshPane {
     pub composer_text: bool,
 }
 
+/// The close-time re-check of an idle-duplicate close (#2882): the
+/// bare-shell re-check, plus a fresh scoped listing still showing the
+/// pane as its tab's only pane in the own workspace, as a dead-pane
+/// close requires. A sibling pane appearing before the close keeps
+/// the target: the tab is no longer the one-pane duplicate the pass
+/// classified.
+///
+/// # Errors
+///
+/// The reason the close must be skipped.
+pub fn recheck_close_idle_duplicate_pane(
+    planned: &PaneFacts,
+    own: &str,
+    fresh: &FreshPane,
+    scoped_sole_pane: &Result<bool, String>,
+) -> Result<(), String> {
+    match scoped_sole_pane {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err("the pane is no longer its tab's only pane in the workspace".to_owned())
+        }
+        Err(error) => return Err(format!("workspace pane listing unreadable: {error}")),
+    }
+    recheck_close_pane(planned, own, fresh)
+}
+
 /// The close-time re-check of a bare-shell close (#2807): no record
 /// names the pane, it is still in the own workspace in the tab and on the
 /// terminal the pass saw, the kernel still proves an idle shell, and the
@@ -409,8 +435,9 @@ pub enum DeadNamedClass {
     /// The composer holds unsent text: kept.
     ComposerText,
     /// One proven idle shell with an empty composer, unclaimed, in the
-    /// recorded tab or a related directory: revive may relaunch into
-    /// it; a non-chosen reusable tab is a duplicate close.
+    /// recorded tab or the record's directory or under it: revive may
+    /// relaunch into it; a non-chosen reusable tab is a duplicate
+    /// close.
     Reusable,
     /// No agent reported and the shell process positively missing:
     /// close before launch, with no grace.
@@ -624,6 +651,14 @@ pub fn classify_dead_named_tab(tab: &DeadNamedTabFacts, own: &str) -> DeadNamedC
                         "the recorded pane entry has no process; the gone-entry proof owns it"
                             .to_owned(),
                     )
+                } else if !tab.is_recorded_tab && !cwd_related(&pane.cwd, &tab.record_cwd) {
+                    // A dead pane closes only with a tie to the record:
+                    // the recorded tab, or a directory related to the
+                    // record's. An unrelated directory outside the
+                    // recorded tab is unproven (#2882).
+                    DeadNamedClass::Unproven(
+                        "directory unrelated to the record outside the recorded tab".to_owned(),
+                    )
                 } else {
                     DeadNamedClass::DeadPane
                 };
@@ -634,7 +669,7 @@ pub fn classify_dead_named_tab(tab: &DeadNamedTabFacts, own: &str) -> DeadNamedC
                         DeadNamedClass::Unproven(
                             "screen unreadable, no process-missing proof".to_owned(),
                         )
-                    } else if tab.is_recorded_tab || cwd_related(&pane.cwd, &tab.record_cwd) {
+                    } else if tab.is_recorded_tab || same_or_under(&pane.cwd, &tab.record_cwd) {
                         DeadNamedClass::Reusable
                     } else {
                         DeadNamedClass::Unproven(
@@ -743,10 +778,12 @@ pub fn recheck_close_dead_pane(
                 return Err("Herdr now reports an agent in the pane".to_owned());
             }
         }
-        Err(_) => {
-            // The process-missing proof above stands in for the
-            // unreadable pane get.
+        Err(error) if error.contains("pane_not_found") => {
+            // Only a missing-target `pane get` failure is stood in
+            // for by the process-missing proof above; any other
+            // `pane get` error refuses the close.
         }
+        Err(error) => return Err(format!("pane unreadable: {error}")),
     }
     if fresh.composer_readable && fresh.composer_text {
         return Err("the composer holds text".to_owned());
@@ -1082,6 +1119,16 @@ pub fn composer_holds_text(screen: &str) -> bool {
     };
     let line = line.trim_end();
     !matches!(line.chars().last(), Some('$' | '#' | '%' | '>' | '❯' | '»'))
+}
+
+/// Whether `cwd` is `record_cwd` itself or sits under it (#2882): a
+/// reusable shell relaunches the harness in its own directory, so a
+/// parent of the record's directory never qualifies — only the
+/// recorded tab waives the directory tie.
+fn same_or_under(cwd: &str, record_cwd: &str) -> bool {
+    !cwd.is_empty()
+        && !record_cwd.is_empty()
+        && (cwd == record_cwd || cwd.starts_with(&format!("{record_cwd}/")))
 }
 
 /// Whether two directories are the same or nested either way: the only
@@ -2560,6 +2607,32 @@ mod tests {
             classify_dead_named_tab(&dead_named_tab("w1:t2", vec![elsewhere]), "w1").name(),
             "unproven"
         );
+        // A parent of the record's directory never reuses (#2882):
+        // the harness would relaunch above its recorded directory.
+        // The sweep keeps an unproven tab.
+        let mut parent_tab = dead_named_tab("w1:t2", vec![dead_named_pane("w1:p2")]);
+        parent_tab.record_cwd = "/work/sub".into();
+        let parent = classify_dead_named_tab(&parent_tab, "w1");
+        assert_eq!(parent.name(), "unproven");
+        assert!(
+            parent.reason().contains("directory unrelated"),
+            "{parent:?}"
+        );
+        // A dead pane in an unrelated directory outside the recorded
+        // tab is likewise unproven; the process-missing proof alone
+        // does not tie it to the record.
+        let mut dead_elsewhere = dead_named_pane("w1:p2");
+        dead_elsewhere.cwd = "/elsewhere".into();
+        dead_elsewhere.process_missing = true;
+        dead_elsewhere.idle_shell = Err("no process".into());
+        dead_elsewhere.composer_readable = false;
+        let dead_elsewhere =
+            classify_dead_named_tab(&dead_named_tab("w1:t2", vec![dead_elsewhere]), "w1");
+        assert_eq!(dead_elsewhere.name(), "unproven");
+        assert!(
+            dead_elsewhere.reason().contains("directory unrelated"),
+            "{dead_elsewhere:?}"
+        );
     }
 
     #[test]
@@ -2593,6 +2666,28 @@ mod tests {
         let mut changed = fresh.clone();
         changed.process_missing = Ok(false);
         assert!(recheck_close_dead_pane(&planned, "w1", &changed).is_err());
+        // A `pane get` failure that is not a missing target refuses,
+        // process-missing proof notwithstanding (#2882).
+        let mut unreadable = fresh.clone();
+        unreadable.located = Err("connection reset".into());
+        assert!(recheck_close_dead_pane(&planned, "w1", &unreadable).is_err());
+        // An idle-duplicate close refuses when a sibling pane has
+        // appeared in the tab since classification (#2882).
+        let idle = FreshPane {
+            claimed: Ok(false),
+            located: Ok(("w1".into(), Some("w1:t2".into()), None)),
+            idle_shell: Ok(true),
+            composer_text: false,
+        };
+        assert!(recheck_close_idle_duplicate_pane(&planned, "w1", &idle, &Ok(true)).is_ok());
+        assert!(recheck_close_idle_duplicate_pane(&planned, "w1", &idle, &Ok(false)).is_err());
+        assert!(recheck_close_idle_duplicate_pane(
+            &planned,
+            "w1",
+            &idle,
+            &Err("listing failed".into())
+        )
+        .is_err());
         let tab = FreshTab {
             seats: Ok((
                 vec![SeatClaim {

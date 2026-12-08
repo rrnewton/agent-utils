@@ -1714,13 +1714,17 @@ fn stopped_artifact(registry: &Path, journal: &Journal) -> Result<(AgentRecord, 
     };
     record.validate_loaded(&operation.path.join("stopped.json"), &journal.name)?;
     // The stopped record is the old generation stopped: for a missing
-    // proof its anchors are the proof's anchors. An idle-shell proof
-    // may instead name an orphan candidate pane (#2882), which the
+    // proof its anchors are the proof's anchors, and the same holds
+    // for an idle-shell proof naming the stopped record's own pane
+    // (the recorded-pane proof). Only an idle-shell proof naming a
+    // different pane may be an orphan candidate (#2882), which the
     // stopped record never held; there the token and the pinned
     // digest above bind the artifact to this journal.
+    let binds_anchors = journal.proof.kind == "missing"
+        || record.pane_id.as_deref() == Some(&journal.proof.pane_id);
     if record.token != journal.old_token
         || record.lifecycle != "stopped"
-        || (journal.proof.kind == "missing"
+        || (binds_anchors
             && (record.pane_id.as_deref() != Some(&journal.proof.pane_id)
                 || record.tab_id.as_deref() != Some(&journal.proof.tab_id)
                 || record.workspace_id.as_deref() != Some(&journal.proof.workspace_id)
@@ -3027,10 +3031,11 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             None => None,
         };
         // Every record must read: an unreadable record could claim a
-        // candidate, so no candidate proves reusable without it. Raw
-        // record reads, not census rows: a census row refuses while
-        // this revive's journal is open, which is exactly when the
-        // launch re-proves its candidate.
+        // candidate, so no candidate proves reusable without it. The
+        // reads are record reads, not status rows: the proof needs
+        // only each record's pane, tab and viewer fields, and a
+        // status row would probe panes this proof is still deciding
+        // about.
         let mut seats = Vec::new();
         let mut viewer_tabs = Vec::new();
         for name in self.registered_names().ok()? {
@@ -3064,15 +3069,25 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 fate,
             });
         }
-        let related = |cwd: &str| {
+        // Reuse relaunches in the candidate's directory, so only
+        // the record's directory or one under it qualifies (the
+        // recorded tab aside): a parent directory never does.
+        let same_or_under = |cwd: &str| {
             same_directory(cwd, &record.cwd)
-                || (!cwd.is_empty()
-                    && (cwd.starts_with(&format!("{}/", record.cwd))
-                        || record.cwd.starts_with(&format!("{cwd}/"))))
+                || (!cwd.is_empty() && cwd.starts_with(&format!("{}/", record.cwd)))
         };
+        // Candidates live in the record's own workspace only, and
+        // the restriction applies before any probe: nothing outside
+        // it is labelled, process-checked, screen-read or reused
+        // (#2882). A record with no workspace identity proves no
+        // candidate.
+        let own_workspace = record.workspace_id.as_deref()?;
         // Same-named tabs in census (shown) order.
         let mut tab_order: Vec<String> = Vec::new();
-        for pane in census {
+        for pane in census
+            .iter()
+            .filter(|pane| pane.workspace_id == own_workspace)
+        {
             if !tab_order.contains(&pane.tab_id) {
                 tab_order.push(pane.tab_id.clone());
             }
@@ -3088,7 +3103,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             if !labelled {
                 continue;
             }
-            let occupants: Vec<&Pane> = census.iter().filter(|pane| pane.tab_id == tab).collect();
+            let occupants: Vec<&Pane> = census
+                .iter()
+                .filter(|pane| pane.tab_id == tab && pane.workspace_id == own_workspace)
+                .collect();
             if occupants
                 .iter()
                 .any(|pane| exclude_pane.as_deref() == Some(pane.pane_id.as_str()))
@@ -3126,7 +3144,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     let probe = occupants.len() == 1
                         && !claimed
                         && !fact.agent_reported
-                        && (record.tab_id.as_deref() == Some(tab.as_str()) || related(&info.cwd));
+                        && info.workspace_id == own_workspace
+                        && (record.tab_id.as_deref() == Some(tab.as_str())
+                            || same_or_under(&info.cwd));
                     if probe {
                         fact.idle_shell =
                             match self.client.pane_idle_shell_identity(&occupant.pane_id) {
@@ -3161,11 +3181,10 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 tab_id: tab,
                 panes: pane_facts,
             };
-            let own = occupants
-                .first()
-                .map(|pane| pane.workspace_id.as_str())
-                .unwrap_or_default();
-            let class = crate::tabs::classify_dead_named_tab(&facts, own);
+            // The classification's own workspace is the record's,
+            // never the candidate's: a foreign candidate was already
+            // filtered out above and cannot make itself own.
+            let class = crate::tabs::classify_dead_named_tab(&facts, own_workspace);
             classified.push((facts, class));
         }
         let pairs: Vec<(
@@ -3180,12 +3199,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             .iter()
             .find(|(facts, _)| facts.tab_id == chosen)?;
         let candidate = census.iter().find(|pane| {
-            pane.tab_id == chosen && facts.panes.iter().any(|f| f.pane_id == pane.pane_id)
+            pane.tab_id == chosen
+                && pane.workspace_id == own_workspace
+                && facts.panes.iter().any(|f| f.pane_id == pane.pane_id)
         })?;
         let info = infos
             .iter()
             .find(|(pane, _)| pane == &candidate.pane_id)
             .map(|(_, info)| info.clone())?;
+        if info.workspace_id != own_workspace {
+            return None;
+        }
+        // The chosen candidate must also pass the terminal claim
+        // (#2882): a record naming its terminal owns it even when
+        // no record names the pane or tab, as `claim_owner` judges
+        // a recorded pane. Any claim, or a claim read that fails,
+        // refuses the candidate.
+        match self.claim_owner(
+            &candidate.pane_id,
+            info.terminal_id.as_deref(),
+            Some(&record.name),
+        ) {
+            Ok(None) => {}
+            _ => return None,
+        }
         // Re-prove the shell identity at proof time; a candidate that
         // fails now falls back to the missing proof.
         let shell = self
@@ -4084,6 +4121,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             && proof.reported_agent.is_none()
             && proof.reported_session_value.is_none()
             && record.environment_names.is_empty()
+            && record.workspace_id.as_deref() == Some(proof.workspace_id.as_str())
             && matches!(record.adapter.as_str(), "herdr-pane" | "herdr-relay"))
         .then(|| proof.pane_id.clone());
         let plan = self.revive_launch_plan(record, timeout, reuse_pane)?;
@@ -6132,7 +6170,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             self.revive_proof(old)?
         };
         // An adopted agent's pane was never agentctl's to close, even as an idle shell.
-        let keep_pane = reused || (old.is_foreign() && current.kind != "missing");
+        // Nor does cleanup close through a read-snapshotting client
+        // or outside the record's own workspace (#2882): the pane is
+        // left standing, as the restore sweep leaves its gated
+        // closes, rather than acted on through snapshot reads or in
+        // a foreign workspace.
+        let keep_pane = reused
+            || (old.is_foreign() && current.kind != "missing")
+            || (current.kind != "missing"
+                && (self.client.snapshots_reads()
+                    || old.workspace_id.as_deref() != Some(journal.proof.workspace_id.as_str())));
         if current.kind != "missing" && !keep_pane {
             if current != journal.proof {
                 return Err(fail(
@@ -6143,9 +6190,15 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             checkpoint("closed")?;
             // The closed pane must no longer prove present (#2882): a
             // fresh proof naming another orphan candidate is the
-            // non-chosen duplicate restore's sweep and tidy own.
+            // non-chosen duplicate restore's sweep and tidy own. A
+            // fresh proof naming the old recorded pane refuses too:
+            // the recorded seat proves present again, so the stale
+            // presentation cleanup guards is not gone.
             let after_close = self.revive_proof(old)?;
-            if after_close.kind != "missing" && after_close.pane_id == journal.proof.pane_id {
+            if after_close.kind != "missing"
+                && (after_close.pane_id == journal.proof.pane_id
+                    || old.pane_id.as_deref() == Some(after_close.pane_id.as_str()))
+            {
                 return Err(fail(
                     "stale pane closure is not verified; revive journal retained",
                 ));
