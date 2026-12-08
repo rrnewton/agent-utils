@@ -1381,6 +1381,7 @@
 }
 
 #side-unpack-k {
+  flex: 0 0 auto;
   width: 3em;
   min-height: 1.75rem;
   padding: 0.15rem 0.4rem;
