@@ -78,6 +78,35 @@ CERT_FETCH = "drill-fetch-user-certificate"
 PROFILE_VALUE = "profile-env-1133"
 FAKE_NAME = "drill-fake-muse"
 
+# Completion is an event, never a duration: a command finishing, the
+# scratch server answering, a session appearing or vanishing, a harness
+# pid going away, a pane set settling. Every timeout below is a hang
+# guard sized for a CPU-contained gate host, where fork/exec, the real
+# terminal server, RSA key generation, and the slot manager's host scans
+# can each take tens of seconds while behaving correctly; the tight
+# 15-120 s bounds this file used to carry expired on such a host and
+# surfaced as subprocess.TimeoutExpired with no record of which call
+# was slow (python.agentctl.shard-0, wrkbox gate 2). Probes inside an
+# event poll use PROBE_TIMEOUT_S and treat an expired probe as "not
+# yet", never as the verdict; one-shot commands keep their exit as the
+# event and gain a guard that names the command when it expires.
+PROBE_TIMEOUT_S = 30.0
+COMMAND_GUARD_S = 600.0
+BUILD_GUARD_S = 600.0
+AGENTCTL_GUARD_S = 900.0
+EVENT_GUARD_S = 600.0
+
+
+def _wait_until(predicate: Callable[[], bool], guard_s: float, what: str) -> None:
+    """Wait for `predicate` (the event); `guard_s` only reports a hang."""
+    deadline = time.monotonic() + guard_s
+    while True:
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            raise AssertionError(f"timed out waiting for {what}")
+        time.sleep(0.2)
+
 FAKE_SOURCE = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -149,7 +178,7 @@ def _certificate_pem(directory: Path) -> bytes:
             "-keyout", str(key), "-out", str(cert), "-days", "3650",
             "-subj", "/CN=restore-drill",
         ],
-        check=True, capture_output=True, timeout=120,
+        check=True, capture_output=True, timeout=BUILD_GUARD_S,
     )
     return cert.read_bytes()
 
@@ -160,7 +189,7 @@ def _build_fake_harness(directory: Path, compiler: Path) -> Path:
     source.write_text(FAKE_SOURCE, encoding="utf-8")
     subprocess.run(
         [str(compiler), "-O2", "-o", str(binary), str(source)],
-        check=True, capture_output=True, text=True, timeout=120,
+        check=True, capture_output=True, text=True, timeout=BUILD_GUARD_S,
     )
     binary.chmod(0o755)
     assert binary.read_bytes()[:4] == b"\x7fELF"
@@ -170,7 +199,7 @@ def _build_fake_harness(directory: Path, compiler: Path) -> Path:
 def _ps_comm(pid: int) -> str:
     result = subprocess.run(
         ["ps", "-o", "comm=", "-p", str(pid)],
-        capture_output=True, text=True, timeout=30,
+        capture_output=True, text=True, timeout=COMMAND_GUARD_S,
     )
     return result.stdout.strip()
 
@@ -407,7 +436,7 @@ class Drill:
         self.env_file.write_text("# drill launch env\n", encoding="utf-8")
         subprocess.run(
             ["git", "init", "-q", str(self.project)],
-            check=True, capture_output=True, text=True, timeout=60,
+            check=True, capture_output=True, text=True, timeout=COMMAND_GUARD_S,
         )
         (self.project / ".gitignore").write_text(".agentctl/\n", encoding="utf-8")
         self._prepare_slot_project(slot_representation)
@@ -452,7 +481,10 @@ class Drill:
             "schema": "agentctl-restore/v1",
             "coordinator": "coord",
             "startup_delay_seconds": 0,
-            "herdr_wait_seconds": 60,
+            # The product default: the drill restarts its scratch
+            # server before restore runs, so this wait only absorbs a
+            # loaded host's scheduling delay in answering.
+            "herdr_wait_seconds": 300,
             "report_dir": str(self.reports),
             "certificate_file": str(self.certificate),
             "certificate_fetch": CERT_FETCH,
@@ -473,17 +505,17 @@ class Drill:
         repository = self.project / "repo"
         subprocess.run(
             ["git", "init", "--bare", "--initial-branch=main", str(remote)],
-            check=True, capture_output=True, text=True, timeout=60,
+            check=True, capture_output=True, text=True, timeout=COMMAND_GUARD_S,
         )
         subprocess.run(
             ["git", "clone", str(remote), str(repository)],
-            check=True, capture_output=True, text=True, timeout=60,
+            check=True, capture_output=True, text=True, timeout=COMMAND_GUARD_S,
         )
 
         def git(*args: str) -> None:
             subprocess.run(
                 ["git", "-C", str(repository), *args],
-                check=True, capture_output=True, text=True, timeout=60,
+                check=True, capture_output=True, text=True, timeout=COMMAND_GUARD_S,
             )
 
         git("config", "user.name", "Drill Test")
@@ -537,21 +569,57 @@ class Drill:
         return env
 
     def run(
-        self, argv: list[str], *, timeout: float = 240,
+        self, argv: list[str], *, timeout: float = COMMAND_GUARD_S,
     ) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            argv, capture_output=True, text=True, env=self.env(), timeout=timeout,
-        )
+        # The command's exit is the event; the guard only reports a
+        # hang, and names the command and its partial output so a
+        # genuinely hung call is distinguishable from a slow one.
+        started = time.monotonic()
+        try:
+            return subprocess.run(
+                argv, capture_output=True, text=True, env=self.env(), timeout=timeout,
+            )
+        except subprocess.TimeoutExpired as expired:
+            def tail(value: str | bytes | None) -> str:
+                if value is None:
+                    return ""
+                if isinstance(value, bytes):
+                    value = value.decode("utf-8", "replace")
+                return value[-2000:]
+
+            raise AssertionError(
+                f"command did not exit within its {timeout:.0f}s hang guard "
+                f"({time.monotonic() - started:.0f}s elapsed): {argv}\n"
+                f"stdout tail: {tail(expired.stdout)}\n"
+                f"stderr tail: {tail(expired.stderr)}"
+            ) from expired
 
     def herdr_run(
-        self, *args: str, timeout: float = 30,
+        self, *args: str, timeout: float = COMMAND_GUARD_S,
     ) -> subprocess.CompletedProcess[str]:
         return self.run(
             [str(self.herdr), "--session", self.session, *args], timeout=timeout,
         )
 
+    def herdr_probe(
+        self, *args: str,
+    ) -> subprocess.CompletedProcess[str] | None:
+        """One bounded probe of the scratch server; None means not yet.
+
+        Event polls use this so a slow answer under load reads as
+        "not ready" instead of expiring the whole test.
+        """
+        try:
+            return subprocess.run(
+                [str(self.herdr), "--session", self.session, *args],
+                capture_output=True, text=True, env=self.env(),
+                timeout=PROBE_TIMEOUT_S,
+            )
+        except subprocess.TimeoutExpired:
+            return None
+
     def agentctl_run(
-        self, *args: str, timeout: float = 240,
+        self, *args: str, timeout: float = AGENTCTL_GUARD_S,
     ) -> subprocess.CompletedProcess[str]:
         return self.run(
             [
@@ -577,16 +645,43 @@ class Drill:
 
     # -- scratch terminal server --------------------------------------------
 
-    def _session_socket(self) -> Path | None:
-        listed = self.run(
-            [str(self.herdr), "session", "list", "--json"], timeout=30,
-        )
-        document = cast(dict[str, object], json.loads(listed.stdout))
-        sessions = cast(list[dict[str, object]], document["sessions"])
+    def _session_socket_probe(self) -> tuple[bool, Path | None]:
+        """One session-list probe: (the list answered, the socket if listed).
+
+        An expired or unparseable probe answers False, so "absent" is
+        only ever read from a list that actually answered.
+        """
+        try:
+            listed = subprocess.run(
+                [str(self.herdr), "session", "list", "--json"],
+                capture_output=True, text=True, env=self.env(),
+                timeout=PROBE_TIMEOUT_S,
+            )
+            document = cast(dict[str, object], json.loads(listed.stdout))
+            sessions = cast(list[dict[str, object]], document["sessions"])
+        except (subprocess.TimeoutExpired, json.JSONDecodeError, KeyError, TypeError):
+            return False, None
         for entry in sessions:
             if entry.get("name") == self.session:
-                return Path(cast(str, entry["socket_path"]))
-        return None
+                return True, Path(cast(str, entry["socket_path"]))
+        return True, None
+
+    def _session_socket(self) -> Path | None:
+        return self._session_socket_probe()[1]
+
+    def _wait_session_socket(self, *, present: bool) -> Path | None:
+        socket: Path | None = None
+
+        def reached() -> bool:
+            nonlocal socket
+            answered, socket = self._session_socket_probe()
+            return answered and (socket is not None) == present
+
+        _wait_until(
+            reached, EVENT_GUARD_S,
+            f"scratch session to be {'listed' if present else 'gone'}",
+        )
+        return socket
 
     def start_server(self) -> None:
         self._session_created = True
@@ -596,18 +691,29 @@ class Drill:
             [str(self.herdr), "--session", self.session, "server"],
             env=self.env(), stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         )
-        deadline = time.monotonic() + 30
-        while time.monotonic() < deadline:
-            answer = self.herdr_run("pane", "list")
-            if '"result"' in answer.stdout and '"error"' not in answer.stdout:
-                break
-            time.sleep(0.2)
-        else:
-            raise AssertionError(
-                "scratch terminal server never answered: "
-                + (self.root / "herdr-server.log").read_text(encoding="utf-8")[-1000:]
+
+        def answering() -> bool:
+            assert self.server is not None
+            if self.server.poll() is not None:
+                raise AssertionError(
+                    "scratch terminal server exited before answering: "
+                    + (self.root / "herdr-server.log").read_text(encoding="utf-8")[-1000:]
+                )
+            answer = self.herdr_probe("pane", "list")
+            return (
+                answer is not None
+                and '"result"' in answer.stdout
+                and '"error"' not in answer.stdout
             )
-        socket = self._session_socket()
+
+        try:
+            _wait_until(answering, EVENT_GUARD_S, "scratch terminal server to answer")
+        except AssertionError as error:
+            raise AssertionError(
+                f"{error}: "
+                + (self.root / "herdr-server.log").read_text(encoding="utf-8")[-1000:]
+            ) from error
+        socket = self._wait_session_socket(present=True)
         assert socket is not None, "scratch session missing from session list"
         assert self.session in str(socket), socket
         live_default = Path.home() / ".config/herdr/herdr.sock"
@@ -616,13 +722,31 @@ class Drill:
 
     def stop_server(self) -> None:
         assert self.server is not None
-        self.herdr_run("server", "stop")
+        server = self.server
+        # The stop request may itself block until the server is down;
+        # the server process exiting is the event, so an expired
+        # probe here means only that the exit has not been seen yet.
+        self.herdr_probe("server", "stop")
+
+        def exited() -> bool:
+            return server.poll() is not None
+
         try:
-            self.server.wait(timeout=15)
-        except subprocess.TimeoutExpired:
-            assert _ps_comm(self.server.pid) != "", "scratch server pid vanished"
-            self.server.terminate()
-            self.server.wait(timeout=10)
+            _wait_until(exited, EVENT_GUARD_S, "scratch terminal server to exit")
+        except AssertionError:
+            assert _ps_comm(server.pid) != "", "scratch server pid vanished"
+            server.terminate()
+            try:
+                _wait_until(
+                    exited, EVENT_GUARD_S,
+                    "scratch terminal server to exit after terminate",
+                )
+            except AssertionError:
+                server.kill()
+                _wait_until(
+                    exited, EVENT_GUARD_S,
+                    "scratch terminal server to exit after kill",
+                )
         self.server = None
         if self._server_log is not None:
             self._server_log.close()
@@ -663,13 +787,18 @@ class Drill:
         argv = [
             "start", name, "--profile", profile,
             "--cwd", str(cwd or self.project), "--resume", session,
+            # The product's startup-readiness deadline at its maximum:
+            # the fake harness printing its composer is the event, and
+            # a loaded host must not turn its scheduling delay into a
+            # readiness refusal.
+            "--startup-timeout", "300",
         ]
         if slot is not None:
             argv += [
                 "--slot", slot, "--slot-isolation", "cgroup",
                 "--slot-project", str(self.project),
             ]
-        started = self.agentctl_run(*argv, timeout=300)
+        started = self.agentctl_run(*argv, timeout=AGENTCTL_GUARD_S)
         assert started.returncode == 0, started.stderr
         return cast(dict[str, object], json.loads(started.stdout))
 
@@ -719,7 +848,9 @@ class Drill:
 
     def slot_owner_pid(self, slot: str) -> int | None:
         status = self.wrkslots_project(
-            "--wait-lock", "30", "status", "--slot", slot, "--format", "json",
+            # The lock wait is sized for a holder slowed by gate load;
+            # the status answer, not the wait, is the verdict.
+            "--wait-lock", "300", "status", "--slot", slot, "--format", "json",
         )
         assert status.returncode == 0, status.stderr
         document = cast(dict[str, object], json.loads(status.stdout))
@@ -766,12 +897,18 @@ class Drill:
             self.kill_harness(name)
         # Wait until each stub is verifiably gone: under load a pid still
         # exiting during the revive proof reads as an unparseable process
-        # stat and refuses a lane standalone runs revive.
-        deadline = time.monotonic() + 60
+        # stat and refuses a lane standalone runs revive. The pid being
+        # gone is the event; the guard only reports a hang.
         for name, pid in killed.items():
-            while _ps_comm(pid):
-                assert time.monotonic() < deadline, (name, pid)
-                time.sleep(0.2)
+
+            def gone(pid: int = pid) -> bool:
+                return _ps_comm(pid) == ""
+
+            _wait_until(
+                gone,
+                EVENT_GUARD_S,
+                f"killed harness {name} (pid {pid}) to be gone",
+            )
         self.stop_server()
         for name in names:
             self.plant_previous_boot(name)
@@ -781,21 +918,42 @@ class Drill:
         # Let auto-restored presentations settle before restore proofs read
         # them: under validation load a pane still settling reads as an
         # owned presentation changed during the proof and refuses a lane
-        # that standalone runs revive. Poll until the pane set is stable.
+        # that standalone runs revive. Settled is the event: a non-empty
+        # pane set, unchanged across two polls, with no pane reporting an
+        # agent. A probe that expires under load is an unsettled poll,
+        # not a failure; a transient agent report likewise only delays
+        # settling, and the returned set still asserts it at full
+        # strength.
         restored: dict[str, str] = {}
-        deadline = time.monotonic() + 60
-        while True:
+        settled = False
+
+        def poll_settled() -> bool:
+            nonlocal restored, settled
+            try:
+                panes = self.panes()
+            except (AssertionError, json.JSONDecodeError, KeyError, TypeError):
+                restored = {}
+                return False
             current: dict[str, str] = {}
-            for pane in self.panes():
+            for pane in panes:
+                if pane.get("agent") is not None:
+                    restored = {}
+                    return False
                 current[cast(str, pane["pane_id"])] = cast(
                     str, pane.get("cwd", ""),
                 )
-                assert pane.get("agent") is None, pane
-            if current == restored and current:
-                break
+            settled = bool(current) and current == restored
             restored = current
-            assert time.monotonic() < deadline, restored
-            time.sleep(1.0)
+            if not settled:
+                # Keep the sampling interval at a second: stability is
+                # judged across polls a second apart, as before.
+                time.sleep(0.8)
+            return settled
+
+        _wait_until(poll_settled, EVENT_GUARD_S, "auto-restored panes to settle")
+        assert restored and settled
+        for pane in self.panes():
+            assert pane.get("agent") is None, pane
         return restored
 
     def restore_teams(
@@ -806,7 +964,11 @@ class Drill:
                 str(self.agentctl), "--herdr-bin", str(self.wrapper),
                 "restore-teams", "--registry", str(self.registry),
                 "--cert-wait-seconds", str(cert_wait_seconds),
-                "--startup-timeout", "120",
+                # Startup readiness at the product maximum (300 s), for
+                # the same reason as start_lane: a revived harness
+                # printing its composer is the event, not a duration
+                # the host's load may consume.
+                "--startup-timeout", "300",
             ],
             timeout=1800,
         )
@@ -984,7 +1146,8 @@ class Drill:
         if self._session_created:
             try:
                 deleted = self.run(
-                    [str(self.herdr), "session", "delete", self.session], timeout=30,
+                    [str(self.herdr), "session", "delete", self.session],
+                    timeout=COMMAND_GUARD_S,
                 )
                 if deleted.returncode != 0:
                     problems.append(
@@ -993,8 +1156,7 @@ class Drill:
             except Exception as exc:
                 problems.append(f"deleting scratch session {self.session}: {exc}")
         try:
-            if self._session_socket() is not None:
-                problems.append(f"scratch session {self.session} still listed")
+            self._wait_session_socket(present=False)
         except Exception as exc:
             problems.append(f"checking scratch session {self.session}: {exc}")
         for name in names:
@@ -1002,10 +1164,16 @@ class Drill:
                 pid = self.harness_pid(name)
             except (OSError, KeyError, ValueError):
                 continue
-            deadline = time.monotonic() + 5
-            while _ps_comm(pid) != "" and time.monotonic() < deadline:
-                time.sleep(0.1)
-            if _ps_comm(pid) != "":
+            try:
+                _wait_until(
+                    lambda: _ps_comm(pid) == "",
+                    EVENT_GUARD_S,
+                    f"teardown harness {name} (pid {pid}) to be gone",
+                )
+            except Exception:
+                # _ps_comm itself can time out; like every other
+                # teardown step, that is collected, never propagated
+                # past the mount scan and the problems raise.
                 problems.append(f"stub harness {name} (pid {pid}) still running")
         try:
             remaining = _fuse_mounts_under([self.root])
@@ -1459,11 +1627,12 @@ def test_drill_close_lane_listing_failure_still_unmounts_and_restores_handler(
         swept.append(True)
         return []
 
-    def recording_socket() -> None:
+    def recording_probe() -> tuple[bool, None]:
         session_checked.append(True)
+        return True, None
 
     monkeypatch.setattr(drill, "_unmount_tracked", recording_unmount)
-    monkeypatch.setattr(drill, "_session_socket", recording_socket)
+    monkeypatch.setattr(drill, "_session_socket_probe", recording_probe)
 
     def raising_lane_names() -> list[str]:
         raise OSError("iterdir exploded")
@@ -1494,10 +1663,11 @@ def test_drill_close_unmount_failure_still_restores_and_continues(
     drill._install_sigterm_handler()
     session_checked: list[bool] = []
 
-    def recording_socket() -> None:
+    def recording_probe() -> tuple[bool, None]:
         session_checked.append(True)
+        return True, None
 
-    monkeypatch.setattr(drill, "_session_socket", recording_socket)
+    monkeypatch.setattr(drill, "_session_socket_probe", recording_probe)
 
     def failing_unmount() -> list[str]:
         raise supervise.SupervisedFailure("mountinfo read timed out")
