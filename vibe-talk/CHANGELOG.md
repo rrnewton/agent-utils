@@ -28,12 +28,12 @@ by default. Nothing here is released yet, and no version number moves until
 this work lands; its bump rides in its own change. When it lands, the entry
 will carry the upgrade note for the removed mode setting.
 
-## 0.2.0 — 2026-12-06
+## 0.2.0 — 2026-12-08
 
 What you get: search that covers the whole history honestly, a Discuss panel
 that remembers, documents you can read in the app, more voices for read-aloud,
-thread cards that say which agent a thread is pinned to, and a version number
-you can check in Settings.
+thread cards that say which agent a thread is pinned to, a go-to-message box,
+and a version number you can check in Settings.
 
 Upgrading from 0.1.0: replace the binary and restart. The message cache
 migrates itself on first start, and your settings carry over.
@@ -49,9 +49,14 @@ hashtags become labels you can filter by, from card chips, search and Settings
 (#1825 vibe-talk-hashtag-labels, #1853 vibe-talk-labels-dropdown-pinned-builtin,
 #2279 vibe-talk-post-facto-labels). Thread cards now say which agent a thread
 is pinned to, struck through when a newer thread took the pin (#2812
-vibe-talk-thread-card-bound-agent). A page left open across a deploy says it
-is running an older build and offers a reload, instead of quietly showing the
-old interface (#529 page-build-stale-notice).
+vibe-talk-thread-card-bound-agent). A thread selected in All says so in a
+floating mark naming it, whose × lets go (#2920
+vibe-talk-thread-selected-mark). How much history loads is a per-device
+choice — Lazy, Balanced or Eager (#2862). Quote-replying a post low on the
+screen keeps the post whole above the reply box, which shrinks to the room
+below it (#2119 vibe-talk-quote-reply-dock-keeps-post-visible). A page left
+open across a deploy says it is running an older build and offers a reload,
+instead of quietly showing the old interface (#529 page-build-stale-notice).
 
 **Search and catching up.** Search runs on the server over the folded text of
 the whole cached history, follows the view you are in, and says plainly what
@@ -59,7 +64,11 @@ was searched, where, and how far back, with no gaps (#603, #604, #605, #606,
 #607 and #608 server-side-search; #578 search-status-clarity). "Search further
 back" deepens the crawl for the channel you are searching (#608). The same
 history is searchable from the command line (#1338 vibe-talk-search-cli), and
-page links can name a view and one message (#462 webapp-deep-links).
+page links can name a view and one message (#462 webapp-deep-links). A
+go-to-message box (Ctrl+Cmd+M, or the button in the open search bar) takes a
+message number or link — including the mangled shapes agents produce — and
+lands on that message, with Back returning to where you were (#2927
+goto-message).
 
 **Voice.** Read-aloud gained voices: a Wit.ai voice (#552 wit-tts-provider), a
 local CPU voice (#561 local-tts-provider), and an ordered fallback chain so
@@ -80,7 +89,8 @@ discuss-unknown-terms-metric, #2189 vibe-talk-wtf-lookup-miss-diagnosis).
 Summary cards wait for a thread's third message (#484
 summary-card-threshold), and when summarising is degraded the page says so at
 once and clears the warning when it recovers, without a re-read (#2722
-vibe-talk-summaries-health-live-push).
+vibe-talk-summaries-health-live-push) — the banner coming and going no longer
+moves what you are reading (#2831 vibe-talk-summarizer-health-banner-jump).
 
 **Documents.** Documents linked in chat get their own view and reader: an
 index of what agents linked, fetched on demand, readable in the app with its
@@ -102,7 +112,10 @@ slack-live-ingest), and settings outside Screen and keys live on the server
 and follow you to every device (#457 settings-server-side). A send the chat
 service refuses says why and is never called unconfirmed (#444
 send-refusal-reason), and a slow send that only looks failed is not posted
-twice on Retry (#448 send-dedupe).
+twice on Retry (#448 send-dedupe). A send the server accepted whose
+confirmation is lost now asks again on its own instead of stopping, and
+waiting sends count down to their next try (#2869
+vibe-talk-sends-not-stuck-offline).
 
 **Settings and appearance.** Settings gained an Appearance choice — Light,
 Dark, System (#1845 vibe-talk-appearance-setting) — and a denser layout with
