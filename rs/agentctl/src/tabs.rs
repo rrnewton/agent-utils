@@ -734,8 +734,9 @@ pub struct FreshDeadPane {
 /// The close-time re-check of a dead-pane close (#2882): no record
 /// names the pane, a fresh scoped listing still shows it alone in
 /// its tab, `pane get` agrees on workspace, tab and terminal and
-/// reports no agent (or fails while the process-missing proof
-/// stands), the process is still positively missing, and no readable
+/// reports no agent (or fails with a missing-target error while the
+/// process-missing proof stands), the process is still positively
+/// missing, and no readable
 /// screen shows composer text.
 ///
 /// # Errors

@@ -3282,6 +3282,8 @@ fn replace_dead_named_tabs<A: ManagedApi + ?Sized>(
             .into_iter()
             .filter(|workspace| workspace != &own)
             .collect();
+        workspaces.sort_unstable();
+        workspaces.dedup();
         for pane in &all_panes {
             if pane.workspace_id != own && !workspaces.contains(&pane.workspace_id) {
                 workspaces.push(pane.workspace_id.clone());
