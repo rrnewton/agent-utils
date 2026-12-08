@@ -1225,15 +1225,14 @@ pub(crate) fn composer_draft(view: &ComposerView) -> Option<crate::stale_draft::
         .then(|| crate::stale_draft::Draft::from_composer(&view.composer))
 }
 
-/// Whether `screen` shows a question, a menu or a picker in place of `harness`'s composer, where
+/// Whether `screen` shows a person's decision in place of `harness`'s
+/// composer — an approval prompt, a question, a menu or a picker — where
 /// a submission key would choose an option instead of submitting text.
+/// The typing gate's detectors (`agent::screen_blocks_typing`, #2683 d8
+/// MUST 2), so the baseline and the gate cannot disagree: an approval
+/// dialog a harness classifies as no form at all (Codex's) still blocks.
 fn blocked(harness: &str, screen: &str) -> bool {
-    crate::harness_tui::harness_tui(Some(harness)).is_some_and(|adapter| {
-        matches!(
-            adapter.classify(screen).state,
-            crate::harness_tui::State::BlockingQuestion | crate::harness_tui::State::MenuOrPicker
-        )
-    })
+    crate::agent::screen_blocks_typing(Some(harness), screen)
 }
 
 /// Submit a draft that agentctl itself typed and `harness` left unsent in its composer, so that
@@ -1850,18 +1849,21 @@ fn submit_verified_typed(
                 ))
             }
         };
-        if let Some(adapter) = crate::harness_tui::harness_tui(Some(harness)) {
-            let view = adapter.classify(&screen);
-            if matches!(
-                view.state,
-                crate::harness_tui::State::BlockingQuestion
-                    | crate::harness_tui::State::MenuOrPicker
-            ) {
-                return refuse(format!(
-                    "pane {pane_id} is blocked; {}; nothing was typed",
-                    crate::harness_tui::blocked_hint(&view)
-                ));
-            }
+        // The baseline re-checks the typing gate's decision detectors on
+        // the screen it is about to type into (#2683 d8 MUST 2): a pane
+        // that flipped to an approval after `wait_ready` is refused
+        // here, approval dialogs included, not only classified forms.
+        if blocked(harness, &screen) {
+            let detail = if let Some(line) = crate::agent_watch::approval_prompt_line(&screen) {
+                format!("approval prompt: {line}; answer it in the pane")
+            } else if let Some(adapter) = crate::harness_tui::followup_tui(Some(harness)) {
+                crate::harness_tui::blocked_hint(&adapter.classify(&screen))
+            } else {
+                "answer it in the pane".to_owned()
+            };
+            return refuse(format!(
+                "pane {pane_id} is blocked; {detail}; nothing was typed"
+            ));
         }
         if let Some(before) = composer_view(harness, &screen) {
             // Stranded own paste for THIS prompt (a pending retry): press

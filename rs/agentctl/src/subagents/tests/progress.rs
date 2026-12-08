@@ -1147,6 +1147,7 @@ fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
     );
     show(&fixture, "working", &approval);
     fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
     let error = manager
         .send_urgent(
             "worker",
@@ -1169,6 +1170,150 @@ fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
         "{error}"
     );
     assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+    assert!(
+        fixture.client.runs.lock().unwrap().is_empty(),
+        "nothing was typed into the blocked pane: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+}
+
+#[test]
+fn an_urgent_send_types_nothing_when_the_pane_flips_to_an_approval_after_the_precheck() {
+    // #2683 d8 MUST 2: the pre-lock sample reads an idle composer, then
+    // the screen flips to an approval before typing. The typing gate
+    // re-reads under the locks and refuses: nothing typed (the typing
+    // record itself, not only the keys), no Escape, and the urgent
+    // outcome names the blocked pane.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-flip-2683");
+    let manager = start(&fixture, "codex");
+    let approval = CODEX_LONG.replace(
+        "» Ask Codex to do anything",
+        "Would you like to run the following command?\n  $ rm -rf target\n› 1. Yes",
+    );
+    show(&fixture, "idle", &approval);
+    // The first read (the pre-check) sees the idle composer; every read
+    // after it sees the approval the pane flipped to.
+    fixture.client.screens.lock().unwrap().extend([
+        "• done\n\n» Ask Codex to do anything\n".to_owned(),
+        approval.clone(),
+        approval.clone(),
+        approval.clone(),
+        approval.clone(),
+    ]);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: flipped to approval",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(10)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-flip"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        error.to_string().contains("blocked"),
+        "the outcome names the blocked pane: {error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("flipped to approval")),
+        "the prompt was typed after the flip: {:?}",
+        fixture.client.runs.lock().unwrap()
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed at the approval"
+    );
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-flip").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
+fn an_urgent_send_queues_but_types_nothing_when_the_screen_cannot_be_read() {
+    // #2683 d8 MUST 2: a pre-check screen read that fails must fail
+    // closed for typing while still queueing the prompt. The probe
+    // queues it idle-only and the typing gate refuses on the unreadable
+    // screen; the queue document carries the gate's refusal.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-unreadable-2683");
+    let manager = start(&fixture, "codex");
+    show(&fixture, "idle", "• done\n\n» Ask Codex to do anything\n");
+    fixture.client.fail_read.store(true, Ordering::SeqCst);
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: unreadable screen",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: Some(Duration::from_secs(10)),
+                ..DrainOptions::default()
+            },
+            Some("urgent-unreadable"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-unreadable").unwrap(),
+        Some(agent::QueueMessageState::Pending),
+        "the prompt queued although its screen could not be read"
+    );
+    let document =
+        agent::read_private_json(&queue.join("inbox/urgent-unreadable.json")).unwrap();
+    assert!(
+        document["delivery_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("screen could not be read before typing"),
+        "the typing gate refused on unproven state: {document}"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("unreadable screen")),
+        "the prompt was typed on an unreadable screen"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed on an unreadable screen"
+    );
 }
 
 #[test]

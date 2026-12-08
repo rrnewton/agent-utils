@@ -16608,14 +16608,7 @@ its drain would also type, so it was not queued",
     /// own lock, so the pre-typing probe and the interrupt cannot disagree
     /// about a blocked pane.
     fn screen_blocks_interrupt(record: &AgentRecord, screen: &str) -> bool {
-        crate::agent_watch::approval_prompt_line(screen).is_some()
-            || crate::harness_tui::harness_tui(Some(&record.harness)).is_some_and(|adapter| {
-                matches!(
-                    adapter.classify(screen).state,
-                    crate::harness_tui::State::BlockingQuestion
-                        | crate::harness_tui::State::MenuOrPicker
-                )
-            })
+        agent::screen_blocks_typing(Some(&record.harness), screen)
     }
 
     fn send_urgent_prioritized(
@@ -16633,14 +16626,20 @@ its drain would also type, so it was not queued",
         // of waiting out the send deadline. A pane already showing a person's
         // decision is never typed into at all: its probe only queues the prompt
         // (idle-only readiness fails before any typing), and the interrupt path
-        // below names the blocked pane and presses nothing.
+        // below names the blocked pane and presses nothing. This sample is
+        // only a pre-check: the drain's typing gate re-reads the screen
+        // under the locks (`agent::screen_blocks_typing`), so a pane that
+        // flips to a decision after this sample is still refused there.
+        // A sample that cannot be read fails closed for typing (#2683 d8
+        // MUST 2): the probe still queues the prompt, idle-only, and the
+        // gate types nothing on unproven state.
         let blocked_pane = self
             .load(agent_name)
             .and_then(|record| {
                 self.turn_screen(&record)
                     .map(|screen| Self::screen_blocks_interrupt(&record, &screen))
             })
-            .unwrap_or(false);
+            .unwrap_or(true);
         // One wall clock for the whole urgent send (#2683 d8 MUST 1): the
         // probe drain below resolves a missing deadline through the
         // registry's `send_deadline_seconds` (`with_send_deadline`), so the

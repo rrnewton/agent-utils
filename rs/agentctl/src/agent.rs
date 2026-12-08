@@ -5835,6 +5835,64 @@ fn composer_occupied_error<A: AgentApi + ?Sized>(
     }
 }
 
+/// Whether `screen` shows a person's decision — an approval prompt or
+/// another blocking question or picker — that no typed prompt or urgent
+/// key may answer (#2683). The one detector set the typing gate
+/// ([`wait_ready`], under the pane locks), the submission baseline and
+/// the urgent interrupt all read, so they cannot disagree about a
+/// blocked pane.
+pub(crate) fn screen_blocks_typing(harness: Option<&str>, screen: &str) -> bool {
+    crate::agent_watch::approval_prompt_line(screen).is_some()
+        || crate::harness_tui::followup_tui(harness).is_some_and(|adapter| {
+            matches!(
+                adapter.classify(screen).state,
+                crate::harness_tui::State::BlockingQuestion
+                    | crate::harness_tui::State::MenuOrPicker
+            )
+        })
+}
+
+/// The refusal for a pane whose screen shows a person's decision.
+fn blocked_typing_error(pane_id: &str, harness: Option<&str>, screen: &str) -> AgentError {
+    let detail = if let Some(line) = crate::agent_watch::approval_prompt_line(screen) {
+        format!("approval prompt: {line}; answer it in the pane")
+    } else if let Some(adapter) = crate::harness_tui::followup_tui(harness) {
+        crate::harness_tui::blocked_hint(&adapter.classify(screen))
+    } else {
+        "answer it in the pane".to_owned()
+    };
+    AgentError::delivery(format!("pane {pane_id} is blocked; {detail}"))
+}
+
+/// Re-read `info`'s screen at the typing gate and refuse a decision
+/// pane (#2683 d8 MUST 2): a screen sampled before the locks were taken
+/// may have flipped to an approval since, and a screen that cannot be
+/// read proves nothing, so both refuse — nothing is typed on unproven
+/// state. The prompt stays pending for a later drain.
+fn refuse_typing_into_blocked_screen<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    runtime: &dyn AgentRuntime,
+) -> AgentResult<()> {
+    let screen = client
+        .read_with_runtime(&info.pane_id, "visible", Some(200), runtime)
+        .map_err(|error| {
+            AgentError::delivery(format!(
+                "pane {} screen could not be read before typing ({error}); \
+                 nothing was typed",
+                info.pane_id
+            ))
+        })?;
+    if screen_blocks_typing(info.agent.as_deref(), &screen) {
+        return Err(blocked_typing_error(
+            &info.pane_id,
+            info.agent.as_deref(),
+            &screen,
+        ));
+    }
+    Ok(())
+}
+
 fn wait_ready<A: AgentApi + ?Sized>(
     client: &A,
     target: &Target,
@@ -5869,6 +5927,11 @@ fn wait_ready<A: AgentApi + ?Sized>(
             )));
         }
         if matches!(info.status.as_str(), "idle" | "done") {
+            // The typing gate re-reads the screen under the locks: an
+            // idle status alone never types into a decision pane whose
+            // approval appeared after any pre-lock sample (#2683 d8
+            // MUST 2).
+            refuse_typing_into_blocked_screen(client, &info, runtime)?;
             return Ok(info);
         }
         let adapter = crate::harness_tui::harness_tui(info.agent.as_deref());
@@ -5887,29 +5950,37 @@ fn wait_ready<A: AgentApi + ?Sized>(
             && info.status == "working"
             && followup.is_some_and(|a| a.working_followups())
         {
+            // Every working branch classifies the screen it would type
+            // into, the opt-in one included (#2683 d8 MUST 2): a
+            // decision pane is refused here, under the locks, whatever
+            // a pre-lock sample saw. A busy non-decision screen keeps
+            // its old path — opt-in panes type, the rest type on a
+            // working or idle composer and otherwise keep waiting.
+            let screen = client
+                .read_with_runtime(&info.pane_id, "visible", Some(200), runtime)
+                .map_err(|error| {
+                    AgentError::delivery(format!(
+                        "pane {} screen could not be read before typing ({error}); \
+                         nothing was typed",
+                        info.pane_id
+                    ))
+                })?;
+            if screen_blocks_typing(info.agent.as_deref(), &screen) {
+                return Err(blocked_typing_error(
+                    &info.pane_id,
+                    info.agent.as_deref(),
+                    &screen,
+                ));
+            }
             if policy == Some(crate::harness::FollowupPolicy::OptIn) {
                 return Ok(info);
             }
-            let view = followup
-                .expect("supported adapter")
-                .classify(&client.read_with_runtime(
-                    &info.pane_id,
-                    "visible",
-                    Some(200),
-                    runtime,
-                )?);
+            let view = followup.expect("supported adapter").classify(&screen);
             if matches!(
                 view.state,
                 crate::harness_tui::State::Working | crate::harness_tui::State::IdleComposer
             ) {
                 return Ok(info);
-            }
-            if view.state == crate::harness_tui::State::BlockingQuestion {
-                return Err(AgentError::delivery(format!(
-                    "pane {} is blocked; {}",
-                    info.pane_id,
-                    crate::harness_tui::blocked_hint(&view)
-                )));
             }
         }
         if info.status == "unknown"
@@ -5918,6 +5989,7 @@ fn wait_ready<A: AgentApi + ?Sized>(
                 .codex_idle_ready_with_runtime(&info, runtime)
                 .map_err(client_error)?
         {
+            refuse_typing_into_blocked_screen(client, &info, runtime)?;
             return Ok(info);
         }
         if info.status == "blocked" {
@@ -12408,6 +12480,127 @@ mod tests {
             classify_pending("pane w1:p1 is blocked; answer it in the pane"),
             PendingReason::Other
         );
+    }
+
+    #[test]
+    fn the_typing_gate_refuses_an_idle_pane_showing_an_approval() {
+        // #2683 d8 MUST 2: an idle status alone never types. The gate
+        // re-reads the screen under the locks, so an approval dialog on
+        // an idle pane is refused as blocked, nothing typed. This fake
+        // types through `run` with no submission baseline, so only the
+        // gate can refuse here.
+        let pane = "w1:p-gate-idle-approval";
+        let directory = TestDirectory::new("gate-idle-approval");
+        let fake = FakeAgent::with_pane(&["idle"], pane);
+        fake.state.lock().unwrap().visible = Some(
+            "Would you like to run the following command?\n  $ rm -rf target\n› 1. Yes\n"
+                .to_owned(),
+        );
+        let error = send_with_runtime(
+            &fake,
+            &target_for(pane),
+            directory.path(),
+            "typed at the approval",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                ..DrainOptions::default()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.outcome(), Some(QueueOutcome::Pending), "{error}");
+        assert!(error.to_string().contains("is blocked"), "{error}");
+        assert!(
+            error.to_string().contains("approval prompt"),
+            "the approval is named: {error}"
+        );
+        assert_eq!(
+            classify_pending(&error.to_string()),
+            PendingReason::Other,
+            "a blocked pane is never an interrupt reason: {error}"
+        );
+        assert!(fake.runs().is_empty(), "nothing was typed");
+        assert_eq!(
+            message_state(directory.path(), &error.undelivered().unwrap().message_id).unwrap(),
+            Some(QueueMessageState::Pending)
+        );
+    }
+
+    #[test]
+    fn the_typing_gate_refuses_a_working_pane_showing_an_approval() {
+        // #2683 d8 MUST 2: a working Codex follow-up classifies the
+        // screen it would type into; an approval dialog (which Codex
+        // classifies as no form) is blocked, not a readiness timeout an
+        // interrupt could act on.
+        let pane = "w1:p-gate-working-approval";
+        let directory = TestDirectory::new("gate-working-approval");
+        let fake = FakeAgent::with_pane(&["working"], pane);
+        fake.state.lock().unwrap().visible = Some(
+            "Would you like to run the following command?\n  $ rm -rf target\n› 1. Yes\n"
+                .to_owned(),
+        );
+        let error = send_with_runtime(
+            &fake,
+            &target_for(pane),
+            directory.path(),
+            "steer at the approval",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                deliver_while_working: true,
+                ..DrainOptions::default()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.outcome(), Some(QueueOutcome::Pending), "{error}");
+        assert!(error.to_string().contains("is blocked"), "{error}");
+        assert!(
+            !error.to_string().contains(NOT_READY),
+            "a decision pane is not a busy pane: {error}"
+        );
+        assert_eq!(classify_pending(&error.to_string()), PendingReason::Other);
+        assert!(fake.runs().is_empty(), "nothing was typed");
+    }
+
+    #[test]
+    fn the_typing_gate_refuses_an_opt_in_working_pane_showing_a_permission_prompt() {
+        // #2683 d8 MUST 2: the opt-in working branch (Claude Code with
+        // `deliver_while_working`) used to return ready unclassified. A
+        // permission prompt there is now refused at the gate; a busy
+        // non-decision Claude still steers (the while-working tests).
+        let pane = "w1:p-gate-optin-permission";
+        let directory = TestDirectory::new("gate-optin-permission");
+        let fake = FakeAgent::with_pane(&["working"], pane);
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.visible = Some(
+                "Bash command\n  rm -rf target\nDo you want to proceed?\n❯ 1. Yes\n  2. No\n"
+                    .to_owned(),
+            );
+            let info = state.infos.get_mut(pane).unwrap();
+            info.agent = Some("claude".to_owned());
+            info.session_agent = Some("claude".to_owned());
+        }
+        let mut target = target_for(pane);
+        target.session_agent = Some("claude".to_owned());
+        target.expected_agent = Some("claude".to_owned());
+        let error = send_with_runtime(
+            &fake,
+            &target,
+            directory.path(),
+            "steer at the permission prompt",
+            DrainOptions {
+                ready_timeout: Duration::ZERO,
+                deliver_while_working: true,
+                ..DrainOptions::default()
+            },
+            &FakeRuntime::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.outcome(), Some(QueueOutcome::Pending), "{error}");
+        assert!(error.to_string().contains("is blocked"), "{error}");
+        assert_eq!(classify_pending(&error.to_string()), PendingReason::Other);
+        assert!(fake.runs().is_empty(), "nothing was typed");
     }
 
     #[test]
