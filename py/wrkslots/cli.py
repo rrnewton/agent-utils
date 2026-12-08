@@ -7826,7 +7826,7 @@ def _registry_intent_path(subject: Path) -> Path | None:
     return subject.parent / "ACTIVE.global.intent.lock"
 
 
-def _open_lock_file(path: Path, label: str) -> int:
+def _open_lock_file(path: Path, label: str, *, shared: bool = False) -> int:
     if path.parent.is_symlink() or not path.parent.is_dir():
         raise Refusal(f"unsafe lock parent: {path.parent}")
     try:
@@ -7836,7 +7836,17 @@ def _open_lock_file(path: Path, label: str) -> int:
             0o600,
         )
     except OSError as exc:
-        raise Refusal(f"cannot open {label} {path}: {exc}") from exc
+        if not shared or exc.errno != errno.EROFS:
+            raise Refusal(f"cannot open {label} {path}: {exc}") from exc
+        # A shared take on a read-only mount (a slot box binds the
+        # control directory read-only) flocks through a read-only
+        # descriptor: flock works on one, and the file already
+        # exists because a host writer created it. Exclusive takes
+        # keep refusing, so in-box writers still fail fast.
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as retry_exc:
+            raise Refusal(f"cannot open {label} {path}: {retry_exc}") from retry_exc
     try:
         mode = os.fstat(fd).st_mode
     except OSError as exc:
@@ -7950,7 +7960,17 @@ def _enter_registry_turnstile(
     # behind a writer that waits for this very thread would only time out.
     if intent is None or _holds_lock(subject):
         return None
-    fd = _open_lock_file(intent, "state lock intent")
+    if not exclusive:
+        try:
+            fd = _open_lock_file(intent, "state lock intent", shared=True)
+        except Refusal:
+            if not intent.exists():
+                # Fairness only: no writer has ever queued here, and
+                # the registry lock itself still excludes writers.
+                return None
+            raise
+    else:
+        fd = _open_lock_file(intent, "state lock intent")
     if exclusive:
         if _flock_until(fd, fcntl.LOCK_EX, deadline):
             try:
@@ -7979,7 +7999,7 @@ def _enter_registry_turnstile(
 @contextlib.contextmanager
 def _locked(subject: Path, *, exclusive: bool, wait_seconds: float | None) -> Iterator[None]:
     path = _lock_path(subject)
-    fd = _open_lock_file(path, "state lock")
+    fd = _open_lock_file(path, "state lock", shared=not exclusive)
     operation = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
     deadline = time.monotonic() + _resolved_wait_seconds(wait_seconds)
     try:
@@ -8285,7 +8305,7 @@ def _adopt_held_config_lock(
 CONFIG_LOCK_NAME = "config.lock"
 
 
-def _open_config_lock_file(file_path: Path) -> int:
+def _open_config_lock_file(file_path: Path, *, shared: bool = False) -> int:
     """Open (creating with mode 0600) the dedicated config lock file."""
 
     try:
@@ -8295,7 +8315,14 @@ def _open_config_lock_file(file_path: Path) -> int:
             0o600,
         )
     except OSError as exc:
-        raise Refusal(f"cannot open configuration lock {file_path}: {exc}") from exc
+        if not shared or exc.errno != errno.EROFS:
+            raise Refusal(f"cannot open configuration lock {file_path}: {exc}") from exc
+        try:
+            fd = os.open(file_path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+        except OSError as retry_exc:
+            raise Refusal(
+                f"cannot open configuration lock {file_path}: {retry_exc}"
+            ) from retry_exc
     try:
         mode = os.fstat(fd).st_mode
     except OSError as exc:
@@ -8340,7 +8367,7 @@ def _locked_config(
             # same fixed order relative to the adopted one: the adopted
             # lock is already held, so acquiring the other cannot cycle.
             if file_path is not None and adopted == lock_path:
-                other_fd = _open_config_lock_file(file_path)
+                other_fd = _open_config_lock_file(file_path, shared=not exclusive)
                 if not _flock_until(other_fd, operation, deadline):
                     raise _LockBusy(
                         f"configuration lock is busy for {file_path}; retry after the "
@@ -8394,7 +8421,7 @@ def _locked_config(
         _lock_order_acquire("project-root")
         root_recorded = True
         if file_path is not None:
-            file_fd = _open_config_lock_file(file_path)
+            file_fd = _open_config_lock_file(file_path, shared=not exclusive)
             if not _flock_until(file_fd, operation, deadline):
                 raise _LockBusy(
                     f"configuration lock is busy for {file_path}; retry after the "

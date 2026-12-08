@@ -251,8 +251,15 @@ fn thread_holds(path: &Path) -> bool {
     HELD_LOCKS.with(|held| held.borrow().contains_key(path))
 }
 
-/// Open one lock file with the shared safety checks.
+/// Open one lock file with the shared safety checks. A shared
+/// take on a read-only mount (a slot box) falls back to a
+/// read-only descriptor: flock works on one, and exclusive takes
+/// keep refusing so in-box writers still fail fast.
 fn open_lock_file(path: &Path, subject: &Path) -> Result<std::fs::File> {
+    open_lock_file_shared(path, subject, false)
+}
+
+fn open_lock_file_shared(path: &Path, subject: &Path, shared: bool) -> Result<std::fs::File> {
     if let Some(parent) = path.parent() {
         if parent
             .symlink_metadata()
@@ -262,14 +269,31 @@ fn open_lock_file(path: &Path, subject: &Path) -> Result<std::fs::File> {
             return Err(format!("unsafe lock parent: {}", parent.display()));
         }
     }
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .mode(0o600)
         .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
         .open(path)
-        .map_err(|error| format!("cannot open state lock {}: {error}", path.display()))?;
+    {
+        Ok(file) => file,
+        Err(error) if shared && error.raw_os_error() == Some(libc::EROFS) => {
+            OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                .open(path)
+                .map_err(|retry| {
+                    format!("cannot open state lock {}: {retry}", path.display())
+                })?
+        }
+        Err(error) => {
+            return Err(format!(
+                "cannot open state lock {}: {error}",
+                path.display()
+            ));
+        }
+    };
     let metadata = file
         .metadata()
         .map_err(|error| format!("cannot inspect state lock {}: {error}", path.display()))?;
@@ -310,7 +334,17 @@ fn enter_turnstile(
         return Ok(None);
     };
     let intent_path = parent.join("ACTIVE.global.intent.lock");
-    let file = open_lock_file(&intent_path, &intent_path)?;
+    let file = match open_lock_file_shared(&intent_path, &intent_path, !exclusive) {
+        Ok(file) => file,
+        Err(error) => {
+            if !exclusive && !intent_path.exists() {
+                // Fairness only: no writer has ever queued here,
+                // and the registry lock still excludes writers.
+                return Ok(None);
+            }
+            return Err(error);
+        }
+    };
     if exclusive {
         match flock_wait(&file, deadline) {
             Ok(()) => {
@@ -383,7 +417,7 @@ pub(crate) fn acquire_lock_with_deadline(
 /// it any more (#2468); the turnstile tests still take it.
 #[cfg(test)]
 pub(crate) fn acquire_shared_lock(path: &Path, subject: &Path) -> Result<Flock> {
-    let file = open_lock_file(path, subject)?;
+    let file = open_lock_file_shared(path, subject, true)?;
     let deadline = std::time::Instant::now() + lock_wait();
     // Pass the writer-intent turnstile first (#1199/#1200): a
     // reader arriving after a waiting writer queues behind it.
