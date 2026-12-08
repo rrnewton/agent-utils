@@ -944,6 +944,17 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
              paced, never stopped"
         ));
     }
+    // Duplicate suppression (chat-fallback-dedup) holds only identical sends, distinctly
+    // from pacing: name it so a held duplicate is not read as a pacing stall.
+    let identical_holds = status["reply_breaker"]["identical_holds"]
+        .as_array()
+        .map_or(0, Vec::len);
+    if identical_holds > 0 {
+        problems.degraded.push(format!(
+            "{identical_holds} identical repl(ies) held by duplicate suppression (the same reply \
+             sent repeatedly to one thread); different replies still go out"
+        ));
+    }
     if let Some(pending) = status["repoint"]["pending"].as_object() {
         problems.degraded.push(format!(
             "a repoint to {} requested by {} is not applied yet",

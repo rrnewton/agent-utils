@@ -172,6 +172,15 @@ const THREAD_REPLY_WINDOW_MILLIS: u64 = 60_000;
 // (a `trips` event) lasts as long.
 const RUNAWAY_REPLIES: usize = 60;
 const RUNAWAY_WINDOW_MILLIS: u64 = 600_000;
+// Duplicate suppression (chat-fallback-dedup, owner P0): the third identical send to one
+// thread within the runaway window is held, not sent. Two identical sends may be honest
+// repeats (the same short answer to two requests in one thread); a third inside ten
+// minutes is the signature of the capture loop this breaker backstops, which produced
+// dozens of identical sends while the rate bound alone never tripped. #2420 D1's "never
+// hold" governs rate pacing — a busy thread's distinct replies are only ever paced —
+// while this hold suppresses duplicates, so distinct bodies are never held by it and an
+// identical body goes again once the oldest identical send leaves the window.
+const IDENTICAL_REPLY_THRESHOLD: usize = 3;
 // A reply paced longer than this is reported by `chat health` (liaison 1105: visible over ~30 s).
 pub(crate) const PACED_VISIBLE_AFTER_SECONDS: u64 = 30;
 const MAX_REPLY_BREAKER_EVENTS: usize = 4_096;
@@ -2791,6 +2800,26 @@ struct ThreadEvent {
     send_request_id: Option<String>,
     #[serde(default)]
     pending: bool,
+    // The sent reply body's hash (`reply_body_hash`), for the identical-send hold
+    // (chat-fallback-dedup). Old ledgers have none: those sends still consume rate
+    // budget but cannot count as identical to anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_hash: Option<String>,
+}
+
+/// The hash the reply breaker counts identical sends by (chat-fallback-dedup): SHA-256
+/// of the stored reply body's label key, without its screen-table warning. The label
+/// key is the strictest view the capture dedup already treats as the same reply — it
+/// survives re-wrapping, box-drawn tables, Markdown markup and link-target changes —
+/// so a duplicate that escaped capture in another rendering still counts as identical
+/// here. The plain view alone would miss those (it keeps markup characters and Markdown
+/// pipes). The stored body, not the wire text, is hashed, so the late tag's age line
+/// and link rendering at send time cannot split one reply into two hashes.
+fn reply_body_hash(body: &str) -> String {
+    format!(
+        "{:x}",
+        Sha256::digest(agent_harness::replies::label_key(strip_screen_warning(body)).as_bytes())
+    )
 }
 
 impl ThreadEvent {
@@ -2828,6 +2857,19 @@ impl ReplyBreakerRecord {
                     || paced.channel_id.is_empty()
                     || paced.thread_id.is_empty()
             })
+            || self
+                .sends
+                .iter()
+                .chain(&self.trips)
+                .chain(&self.paced)
+                .any(|event| {
+                    event.body_hash.as_ref().is_some_and(|hash| {
+                        hash.len() != 64
+                            || !hash
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    })
+                })
         {
             return Err(ChatRuntimeError::invalid(
                 "reply post-rate breaker record is inconsistent or outside protocol bounds",
@@ -2884,6 +2926,36 @@ impl ReplyBreakerRecord {
             .map(|send| send.at_millis.saturating_add(THREAD_REPLY_WINDOW_MILLIS))
             .min();
         (in_window.len(), frees_at)
+    }
+
+    /// The sends of one thread with body hash `body_hash` that count as identical at `now`
+    /// (pending, or within the runaway window), oldest first, and when an identical send
+    /// is next admitted: the moment enough of them have left the window for the count to
+    /// fall below the threshold (`None` while it already is).
+    fn identical_window_of(
+        &self,
+        channel_id: &str,
+        thread_id: &str,
+        body_hash: &str,
+        now: u64,
+    ) -> (usize, Option<u64>) {
+        let mut stamps: Vec<u64> = self
+            .sends
+            .iter()
+            .filter(|send| {
+                send.channel_id == channel_id
+                    && send.thread_id == thread_id
+                    && send.body_hash.as_deref() == Some(body_hash)
+                    && (send.pending || now.saturating_sub(send.at_millis) < RUNAWAY_WINDOW_MILLIS)
+            })
+            .map(|send| send.at_millis)
+            .collect();
+        stamps.sort_unstable();
+        let count = stamps.len();
+        let release = (count >= IDENTICAL_REPLY_THRESHOLD - 1).then(|| {
+            stamps[count - (IDENTICAL_REPLY_THRESHOLD - 1)].saturating_add(RUNAWAY_WINDOW_MILLIS)
+        });
+        (count, release)
     }
 }
 
@@ -13946,10 +14018,19 @@ still skipped, but a block under an old number that is out of view then could re
     /// never held for a cooldown: the reply is refused only until the window's oldest send
     /// frees its slot, so the sender retries it then, in order. Its wait is counted, and a
     /// thread past the runaway bound gets one runaway mark (an alarm) and keeps pacing.
+    ///
+    /// Duplicate suppression (chat-fallback-dedup) is the one hold: the
+    /// [`IDENTICAL_REPLY_THRESHOLD`]th send of one body (by `body_hash`, the hash of the
+    /// stored reply body being sent) to one thread inside the runaway window is refused
+    /// until the oldest identical send leaves that window, one trip is recorded, and the
+    /// owner is told once per (thread, body). #2420 D1's "never hold" governs rate
+    /// pacing; this hold is duplicate suppression, so a distinct body to the same thread
+    /// is never held by it.
     fn reserve_reply_send_locked(
         &self,
         message: &SavedMessage,
         send_request_id: &str,
+        body_hash: &str,
     ) -> Result<()> {
         let mut record = self.read_reply_breaker()?;
         let now = unix_millis();
@@ -13970,7 +14051,50 @@ still skipped, but a block under an old number that is out of view then could re
             }
             reservation.at_millis = now;
             reservation.pending = true;
+            if reservation.body_hash.is_none() {
+                reservation.body_hash = Some(body_hash.to_owned());
+            }
             return self.write_reply_breaker(&record);
+        }
+        // Duplicate suppression (chat-fallback-dedup): refuse the threshold-th identical
+        // send to this thread in the runaway window. A reservation above already passed
+        // this gate when it was made, so its retry is never held by its own send.
+        let (identical, identical_release) =
+            record.identical_window_of(&message.channel_id, &message.thread_id, body_hash, now);
+        if let Some(release) = identical_release {
+            let tripped = record
+                .trips
+                .iter()
+                .any(|trip| trip.is_for(message) && trip.body_hash.as_deref() == Some(body_hash));
+            if !tripped && record.trips.len() < MAX_REPLY_BREAKER_EVENTS {
+                record.trips.push(ThreadEvent {
+                    channel_id: message.channel_id.clone(),
+                    thread_id: message.thread_id.clone(),
+                    at_millis: now,
+                    send_request_id: None,
+                    pending: false,
+                    body_hash: Some(body_hash.to_owned()),
+                });
+                eprintln!(
+                    "agentctl: REPLY DUPLICATE HELD: thread {} already sent {identical} \
+                     identical replies in {} minutes (limit {IDENTICAL_REPLY_THRESHOLD} \
+                     identical sends); further identical replies are held until {release} ms \
+                     after the Unix epoch and the owner is told once; different replies to \
+                     this thread are not held",
+                    message.thread_id,
+                    RUNAWAY_WINDOW_MILLIS / 60_000,
+                );
+            }
+            self.write_reply_breaker(&record)?;
+            return Err(ChatRuntimeError::invalid(format!(
+                "chat reply held: duplicate suppression: thread {} already sent {identical} \
+identical replies in {} minutes (limit {IDENTICAL_REPLY_THRESHOLD} identical sends per {} \
+minutes); this identical reply goes at {release} ms after the Unix epoch, when the oldest \
+identical send leaves the window; a different reply to this thread is not held",
+                message.thread_id,
+                RUNAWAY_WINDOW_MILLIS / 60_000,
+                RUNAWAY_WINDOW_MILLIS / 60_000,
+            )));
         }
         let (recent, frees_at) = record.window_of(&message.channel_id, &message.thread_id, now);
         if recent < MAX_THREAD_REPLIES_PER_WINDOW {
@@ -13996,13 +14120,17 @@ still skipped, but a block under an old number that is out of view then could re
                 at_millis: now,
                 send_request_id: Some(send_request_id.to_owned()),
                 pending: true,
+                body_hash: Some(body_hash.to_owned()),
             });
             let in_runaway_window = record
                 .sends
                 .iter()
                 .filter(|send| send.is_for(message))
                 .count();
-            let marked = record.trips.iter().any(|trip| trip.is_for(message));
+            let marked = record
+                .trips
+                .iter()
+                .any(|trip| trip.is_for(message) && trip.body_hash.is_none());
             if in_runaway_window > RUNAWAY_REPLIES
                 && !marked
                 && record.trips.len() < MAX_REPLY_BREAKER_EVENTS
@@ -14013,6 +14141,7 @@ still skipped, but a block under an old number that is out of view then could re
                     at_millis: now,
                     send_request_id: None,
                     pending: false,
+                    body_hash: None,
                 });
                 eprintln!(
                     "agentctl: REPLY RUNAWAY: thread {} has sent {in_runaway_window} replies in \
@@ -14040,6 +14169,7 @@ still skipped, but a block under an old number that is out of view then could re
                 at_millis: now,
                 send_request_id: Some(send_request_id.to_owned()),
                 pending: false,
+                body_hash: Some(body_hash.to_owned()),
             });
         }
         self.write_reply_breaker(&record)?;
@@ -14060,6 +14190,7 @@ in about {} s, at {next_slot} ms after the Unix epoch, in order",
         &self,
         message: &SavedMessage,
         send_request_id: &str,
+        body_hash: Option<&str>,
     ) -> Result<()> {
         let mut record = self.read_reply_breaker()?;
         let reservation = record
@@ -14074,6 +14205,10 @@ in about {} s, at {next_slot} ms after the Unix epoch, in order",
         }
         reservation.pending = false;
         reservation.at_millis = unix_millis();
+        // A sent reply keeps (or gains, for a reservation an older build made) its body
+        // hash; a permanently failed one clears it, since nothing reached the thread to
+        // be identical to (chat-fallback-dedup).
+        reservation.body_hash = body_hash.map(str::to_owned);
         self.write_reply_breaker(&record)
     }
 
@@ -14130,6 +14265,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         let mut held_threads = Vec::new();
         let mut paced_waiting = Vec::new();
         let mut runaways = Vec::new();
+        let mut identical_holds = Vec::new();
         let mut last_paced_seconds = 0;
         let mut max_paced_seconds = 0;
         let error = match self.read_reply_breaker() {
@@ -14161,11 +14297,49 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     }));
                 }
                 for trip in &record.trips {
-                    runaways.push(serde_json::json!({
-                        "channel_id": trip.channel_id,
-                        "thread_id": trip.thread_id,
-                        "at_millis": trip.at_millis,
-                    }));
+                    if trip.body_hash.is_none() {
+                        runaways.push(serde_json::json!({
+                            "channel_id": trip.channel_id,
+                            "thread_id": trip.thread_id,
+                            "at_millis": trip.at_millis,
+                        }));
+                    }
+                }
+                // Identical-send holds (chat-fallback-dedup), distinct from pacing: each
+                // (thread, body) at the threshold, when it next admits an identical send.
+                let mut identical_groups = BTreeSet::new();
+                for send in &record.sends {
+                    if let Some(hash) = &send.body_hash {
+                        identical_groups.insert((
+                            send.channel_id.clone(),
+                            send.thread_id.clone(),
+                            hash.clone(),
+                        ));
+                    }
+                }
+                for (channel_id, thread_id, body_hash) in identical_groups {
+                    let (identical, release) =
+                        record.identical_window_of(&channel_id, &thread_id, &body_hash, now);
+                    if let Some(release) = release {
+                        let at_millis = record
+                            .trips
+                            .iter()
+                            .find(|trip| {
+                                trip.channel_id == channel_id
+                                    && trip.thread_id == thread_id
+                                    && trip.body_hash.as_deref() == Some(body_hash.as_str())
+                            })
+                            .map_or(now, |trip| trip.at_millis);
+                        identical_holds.push(serde_json::json!({
+                            "channel_id": channel_id,
+                            "thread_id": thread_id,
+                            "body_hash": body_hash,
+                            "at_millis": at_millis,
+                            "held_until_millis": release,
+                            "held_for_seconds": release.saturating_sub(now).div_ceil(1_000),
+                            "identical_sends": identical,
+                        }));
+                    }
                 }
                 last_paced_seconds = record.last_paced_seconds;
                 max_paced_seconds = record.max_paced_seconds;
@@ -14183,21 +14357,52 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             "last_paced_seconds": last_paced_seconds,
             "max_paced_seconds": max_paced_seconds,
             "runaways": runaways,
+            "identical_threshold": IDENTICAL_REPLY_THRESHOLD,
+            "identical_window_seconds": RUNAWAY_WINDOW_MILLIS / 1_000,
+            "identical_holds": identical_holds,
             "error": error,
         })
     }
 
-    /// When request `key`'s thread next has a free slot in its reply window, in milliseconds
-    /// after the Unix epoch: `None` when the thread is under its limit (#2420 D1: a thread over
-    /// it is paced, never held for a cooldown).
+    /// When request `key`'s next reply may next be sent, in milliseconds after the Unix
+    /// epoch: `None` when neither brake applies. Rate pacing (#2420 D1) releases when the
+    /// thread's window frees a slot; the identical-send hold (chat-fallback-dedup)
+    /// releases when the oldest identical send leaves the runaway window. The later of
+    /// the two governs.
     pub(crate) fn reply_breaker_release_for_key(&self, key: &str) -> Result<Option<u64>> {
         let request = self.read_request(key)?;
         let record = self.read_reply_breaker()?;
         let now = unix_millis();
         let (recent, frees_at) =
             record.window_of(&request.message.channel_id, &request.message.thread_id, now);
-        Ok((recent >= MAX_THREAD_REPLIES_PER_WINDOW)
-            .then(|| frees_at.unwrap_or(now.saturating_add(THREAD_REPLY_WINDOW_MILLIS))))
+        let paced = (recent >= MAX_THREAD_REPLIES_PER_WINDOW)
+            .then(|| frees_at.unwrap_or(now.saturating_add(THREAD_REPLY_WINDOW_MILLIS)));
+        let identical = if request.next_send_ordinal < request.next_reply_ordinal {
+            let reply = self.read_reply(key, request.next_send_ordinal)?;
+            // A reply already reserved (its send is in flight or reconciling) passed the
+            // identical gate when the reservation was made.
+            let reserved = record.sends.iter().any(|send| {
+                send.send_request_id.as_deref() == Some(reply.send_request_id.as_str())
+            });
+            if reserved {
+                None
+            } else {
+                record
+                    .identical_window_of(
+                        &request.message.channel_id,
+                        &request.message.thread_id,
+                        &reply_body_hash(&reply.body),
+                        now,
+                    )
+                    .1
+            }
+        } else {
+            None
+        };
+        Ok(match (paced, identical) {
+            (Some(paced), Some(identical)) => Some(paced.max(identical)),
+            (paced, identical) => paced.or(identical),
+        })
     }
 
     /// Build the bounded active route cache during startup or explicit recovery.
@@ -15903,7 +16108,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                         break;
                     }
                     // A tripped breaker holds the reply in its current phase; nothing is lost.
-                    self.reserve_reply_send_locked(&request.message, &reply.send_request_id)?;
+                    self.reserve_reply_send_locked(
+                        &request.message,
+                        &reply.send_request_id,
+                        &reply_body_hash(&reply.body),
+                    )?;
                     reply.phase = ReplyPhase::Sending;
                     write_document(&self.reply_path(key, reply.ordinal), &reply)?;
                     break;
@@ -16159,6 +16368,7 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         self.complete_reply_reservation_locked(
             &request_snapshot.message,
             &current.send_request_id,
+            Some(&reply_body_hash(&current.body)),
         )?;
         write_document(&self.reply_path(key, current.ordinal), &current)?;
         reply = current;
@@ -16258,9 +16468,11 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
         reply.validate(key, ordinal)?;
         // The reservation is bookkeeping for the breaker; a reply that will never be sent
         // must not hold its thread's window open.
-        if let Err(error) = self
-            .complete_reply_reservation_locked(&request_snapshot.message, &reply.send_request_id)
-        {
+        if let Err(error) = self.complete_reply_reservation_locked(
+            &request_snapshot.message,
+            &reply.send_request_id,
+            None,
+        ) {
             crate::chat_service::service_log(format_args!(
                 "agentctl: reply {ordinal} of request {key} failed permanently, but its \
                  breaker reservation could not be released: {error}"
@@ -39601,12 +39813,15 @@ k │\n\
             .admit_batch(&batch)
             .expect("admit requests")
             .new_request_keys;
-        for key in &keys {
+        for (index, key) in keys.iter().enumerate() {
             let nonce = state.read_request(key).expect("request").reply_nonce;
             state
                 .capture_replies(
                     key,
-                    &format!("<CHAT_REPLY_{nonce}_1>\nanswer\n</CHAT_REPLY_{nonce}_1>"),
+                    &format!(
+                        "<CHAT_REPLY_{nonce}_1>\nanswer {}\n</CHAT_REPLY_{nonce}_1>",
+                        index + 1
+                    ),
                 )
                 .expect("capture");
         }
@@ -39767,7 +39982,11 @@ k │\n\
             agent::open_private_lock(&root.join(".state.lock"), "fixture lock").expect("lock");
         lock.lock_exclusive().expect("exclusive");
         state
-            .complete_reply_reservation_locked(&request.message, &reply.send_request_id)
+            .complete_reply_reservation_locked(
+                &request.message,
+                &reply.send_request_id,
+                Some(&reply_body_hash(&reply.body)),
+            )
             .expect("receipt budget commit");
         let mut ledger = state.read_reply_breaker().expect("completed reservation");
         ledger.sends[0].at_millis = 1;
@@ -39820,6 +40039,7 @@ k │\n\
                     at_millis: unix_millis(),
                     send_request_id: None,
                     pending: false,
+                    body_hash: None,
                 })
                 .collect::<Vec<_>>()
         };
@@ -39898,6 +40118,7 @@ k │\n\
                 at_millis: unix_millis(),
                 send_request_id: None,
                 pending: false,
+                body_hash: None,
             };
             2_000
         ];
@@ -40047,12 +40268,13 @@ k │\n\
         let burst = parts.iter().sum::<usize>();
         assert!(burst <= limit);
         let counts = [parts[0], parts[1], parts[2], limit - burst + 2];
-        for (key, count) in keys.iter().zip(counts) {
+        for (key_index, (key, count)) in keys.iter().zip(counts).enumerate() {
             let nonce = state.read_request(key).expect("request").reply_nonce;
             let blocks = (2..=count)
                 .map(|ordinal| {
                     format!(
-                        "<CHAT_REPLY_{nonce}_{ordinal}>\npart {ordinal}\n</CHAT_REPLY_{nonce}_{ordinal}>\n"
+                        "<CHAT_REPLY_{nonce}_{ordinal}>\npart {ordinal} of answer {}\n</CHAT_REPLY_{nonce}_{ordinal}>\n",
+                        key_index + 1
                     )
                 })
                 .collect::<String>();
@@ -40264,7 +40486,7 @@ reply reservations (limit 8 per 60 s); this reply goes when the window frees a s
                 .iter()
                 .map(|submission| submission.2.clone())
                 .collect::<Vec<_>>(),
-            std::iter::once("[codex coordinator] answer".to_owned())
+            std::iter::once("[codex coordinator] answer 1".to_owned())
                 .chain((2..=11).map(|ordinal| format!("[codex coordinator] post {ordinal}")))
                 .collect::<Vec<_>>()
         );
@@ -40321,6 +40543,187 @@ reply reservations (limit 8 per 60 s); this reply goes when the window frees a s
         );
         fs::remove_dir_all(root).expect("cleanup");
     }
+
+    /// chat-fallback-dedup: the third identical send to one thread inside the runaway
+    /// window is held (duplicate suppression, not pacing): sends 1 and 2 pass, the 3rd is
+    /// refused naming its release, one trip is recorded however often it retries, a
+    /// distinct body passes while tripped, and the identical body passes again once the
+    /// oldest identical send leaves the window (aged, never slept).
+    #[test]
+    fn the_third_identical_send_to_a_thread_is_held_and_a_distinct_body_passes() {
+        let root = temporary("reply-breaker-identical");
+        let state = BridgeState::initialize(&root, config()).expect("initialize state");
+        let keys = same_thread_reply_requests(&state, 4);
+        // Give every request the same reply body in place of its fixture answer: capture
+        // dedup is per request, so each stores it; the breaker is what stops the repeats.
+        let body = "the deploy is green and every check passed";
+        for key in &keys[..3] {
+            let nonce = state.read_request(key).expect("request").reply_nonce;
+            state
+                .capture_replies(
+                    key,
+                    &format!("<CHAT_REPLY_{nonce}_2>\n{body}\n</CHAT_REPLY_{nonce}_2>"),
+                )
+                .expect("capture identical reply");
+        }
+        let mut transport = FakeReplyTransport::default();
+        // Each request's fixture answer goes first (distinct), then its identical reply.
+        for key in &keys[..2] {
+            assert!(state
+                .publish_one(key, &mut transport)
+                .expect("answer")
+                .is_some());
+            assert!(state
+                .publish_one(key, &mut transport)
+                .expect("identical send passes")
+                .is_some());
+        }
+        // The third identical send is held, naming its release.
+        assert!(state
+            .publish_one(&keys[2], &mut transport)
+            .expect("third answer")
+            .is_some());
+        let error = state
+            .publish_one(&keys[2], &mut transport)
+            .expect_err("the third identical send is held")
+            .to_string();
+        assert!(
+            error.contains("chat reply held: duplicate suppression"),
+            "{error}"
+        );
+        assert!(error.contains("ms after the Unix epoch"), "{error}");
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter(|submission| submission.2.contains(body))
+                .count(),
+            2,
+            "only the first two identical sends went out"
+        );
+        let record = state.read_reply_breaker().expect("breaker");
+        let identical_trips: Vec<&ThreadEvent> = record
+            .trips
+            .iter()
+            .filter(|trip| trip.body_hash.is_some())
+            .collect();
+        assert_eq!(identical_trips.len(), 1, "one identical trip: {record:?}");
+        assert_eq!(
+            identical_trips[0].body_hash.as_deref(),
+            Some(reply_body_hash(body).as_str())
+        );
+        let status = state.status().expect("status");
+        let breaker = &status["reply_breaker"];
+        assert_eq!(breaker["identical_threshold"], IDENTICAL_REPLY_THRESHOLD);
+        assert_eq!(
+            breaker["identical_window_seconds"],
+            RUNAWAY_WINDOW_MILLIS / 1_000
+        );
+        let holds = breaker["identical_holds"].as_array().expect("holds");
+        assert_eq!(holds.len(), 1, "{breaker}");
+        assert_eq!(holds[0]["identical_sends"], 2);
+        assert_eq!(holds[0]["body_hash"], reply_body_hash(body));
+        let release = holds[0]["held_until_millis"].as_u64().expect("release");
+        assert_eq!(
+            state
+                .reply_breaker_release_for_key(&keys[2])
+                .expect("release for held key"),
+            Some(release)
+        );
+        assert!(error.contains(&release.to_string()), "{error}");
+        // A retry while held records no second trip (the owner alarm keys on the trip).
+        assert!(state.publish_one(&keys[2], &mut transport).is_err());
+        assert_eq!(
+            state
+                .read_reply_breaker()
+                .expect("breaker")
+                .trips
+                .iter()
+                .filter(|trip| trip.body_hash.is_some())
+                .count(),
+            1
+        );
+        // A distinct body to the same thread passes while the identical hold stands:
+        // the fourth request's fixture answer, then a new distinct reply under it.
+        assert!(state
+            .publish_one(&keys[3], &mut transport)
+            .expect("distinct answer")
+            .is_some());
+        let nonce = state.read_request(&keys[3]).expect("request").reply_nonce;
+        state
+            .capture_replies(
+                &keys[3],
+                &format!(
+                    "<CHAT_REPLY_{nonce}_2>\nan entirely different update\n</CHAT_REPLY_{nonce}_2>"
+                ),
+            )
+            .expect("capture distinct reply");
+        assert!(state
+            .publish_one(&keys[3], &mut transport)
+            .expect("distinct reply passes while tripped")
+            .is_some());
+        assert!(state.publish_one(&keys[2], &mut transport).is_err());
+        // Once the identical sends age out of the runaway window, the held reply goes.
+        let_breaker_time_pass(&state, RUNAWAY_WINDOW_MILLIS);
+        assert_eq!(
+            state
+                .reply_breaker_release_for_key(&keys[2])
+                .expect("released"),
+            None
+        );
+        assert!(state
+            .publish_one(&keys[2], &mut transport)
+            .expect("identical send passes again")
+            .is_some());
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter(|submission| submission.2.contains(body))
+                .count(),
+            3
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: a breaker ledger written before body hashes existed loads,
+    /// its sends still pace by rate, and they cannot count as identical.
+    #[test]
+    fn an_old_breaker_ledger_without_body_hashes_loads_and_still_paces() {
+        let root = temporary("reply-breaker-old-ledger");
+        let state = BridgeState::initialize(&root, config()).expect("initialize state");
+        let keys = same_thread_reply_requests(&state, 2);
+        let message = state.read_request(&keys[0]).expect("request").message;
+        // Two sends an old build recorded, with no body-hash field at all.
+        let legacy = serde_json::json!({ "version": STATE_VERSION,
+            "sends": (0..2).map(|_| {
+            serde_json::json!({ "channel_id": message.channel_id,
+                "thread_id": message.thread_id, "at_millis": unix_millis() })
+        }).collect::<Vec<_>>(), "trips": [] });
+        write_document(&root.join("reply-breaker.json"), &legacy).expect("legacy ledger");
+        let record = state.read_reply_breaker().expect("legacy ledger loads");
+        assert!(record.sends.iter().all(|send| send.body_hash.is_none()));
+        let mut transport = FakeReplyTransport::default();
+        // The hashless sends do not make this send a third identical one.
+        assert!(state
+            .publish_one(&keys[0], &mut transport)
+            .expect("hashless sends count for rate, not identity")
+            .is_some());
+        // Fill the rate window with hashless sends: the next reply is paced as before.
+        let legacy = serde_json::json!({ "version": STATE_VERSION,
+            "sends": (0..MAX_THREAD_REPLIES_PER_WINDOW).map(|_| {
+            serde_json::json!({ "channel_id": message.channel_id,
+                "thread_id": message.thread_id, "at_millis": unix_millis() })
+        }).collect::<Vec<_>>(), "trips": [] });
+        write_document(&root.join("reply-breaker.json"), &legacy).expect("full legacy ledger");
+        let error = state
+            .publish_one(&keys[1], &mut transport)
+            .expect_err("hashless sends still pace")
+            .to_string();
+        assert!(error.contains("chat reply paced"), "{error}");
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
     #[test]
     fn thread_post_rate_breaker_lets_a_loop_of_eight_posts_a_minute_through() {
         // The cost of the budget: a loop never trips if each post starts at least 60 s after the
@@ -40449,6 +40852,7 @@ reply reservations (limit 8 per 60 s)"
             at_millis,
             send_request_id: None,
             pending: false,
+            body_hash: None,
         };
         let stamped_by_now = || {
             let now = unix_millis();

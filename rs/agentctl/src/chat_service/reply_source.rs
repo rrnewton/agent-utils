@@ -708,8 +708,35 @@ impl ReplySourceWatch {
             );
         }
         // A reply runaway is paced, never stopped (#2420 D1); the owner is told once per runaway.
+        // An identical-send hold (chat-fallback-dedup) is duplicate suppression, told once
+        // per (thread, body) trip, distinctly from pacing.
         {
             let breaker = state.reply_breaker_report();
+            for hold in breaker["identical_holds"].as_array().into_iter().flatten() {
+                let thread = hold["thread_id"].as_str().unwrap_or("?");
+                let handle = format!(
+                    "identical:{thread}:{}@{}",
+                    hold["body_hash"].as_str().unwrap_or("?"),
+                    hold["at_millis"]
+                );
+                if self.runaways_told.insert(handle) {
+                    service_log(format_args!(
+                        "agentctl: REPLY DUPLICATE HELD told: thread {thread} sent {} identical \
+                         replies in {} minutes; further identical replies are held until the \
+                         oldest leaves the window, different replies are not held",
+                        breaker["identical_threshold"], breaker["identical_window_seconds"]
+                    ));
+                    owner.push(format!(
+                        "[chat-bridge WARNING] {agent} sent the same reply repeatedly in one \
+                         thread, so further copies of that one reply are held back for up to \
+                         {} minutes; different replies still go out. Ask {agent} to look at \
+                         it if this is not expected.",
+                        breaker["identical_window_seconds"]
+                            .as_u64()
+                            .map_or(10, |seconds| seconds / 60)
+                    ));
+                }
+            }
             for runaway in breaker["runaways"].as_array().into_iter().flatten() {
                 let thread = runaway["thread_id"].as_str().unwrap_or("?");
                 let handle = format!("{thread}@{}", runaway["at_millis"]);

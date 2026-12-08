@@ -2019,6 +2019,18 @@ for a slot in `paced_waiting` with `waiting_seconds`, `last_paced_seconds` and
 `chat health` is DEGRADED while a reply has been paced for more than 30
 seconds, or while a runaway mark is live.
 
+Duplicate suppression is the one hold, distinct from pacing: the third send
+of one reply body to one thread within 10 minutes is held, not sent, until
+the oldest identical send leaves that window, and the owner is told once per
+(thread, body). Two identical sends may be honest repeats; a third is a
+loop's signature. A different reply to the same thread is never held by it,
+and the held reply goes again once the window passes. Attempts fail with a
+`chat reply held: duplicate suppression` error naming the release; `chat
+status` reports the bound as `identical_threshold` and
+`identical_window_seconds` and each live hold in `identical_holds` (thread,
+`body_hash`, `identical_sends`, `held_until_millis`). Deleting
+`reply-breaker.json` clears these holds with the rest of the budget history.
+
 To clear the pacing early, first confirm that no reply loop is running, then
 delete `reply-breaker.json` from the bridge state directory. This discards the
 budget history of every thread; paced replies go out at the next retry. If that file cannot be read or is outside its bounds, replies to
