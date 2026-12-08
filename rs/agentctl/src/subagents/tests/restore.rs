@@ -5236,9 +5236,11 @@ fn restore_replaces_auto_restored_dead_named_tabs() {
 fn restore_keeps_and_reports_a_live_same_named_pane() {
     // #2882 negative control: a live pane carrying the lane's name is
     // kept, reported kept-live in the row and the coordinator's
-    // notice, and never closed, renamed or typed into. Revive
-    // follows its live-harness rules: it does not reuse the live
-    // pane and launches the lane in a fresh tab.
+    // notice, and never closed, renamed or typed into. The recorded
+    // pane is missing, so revive's existing missing-pane rule
+    // launches the lane in a fresh tab; the live pane is not the
+    // recorded seat, so no live-harness refusal applies to it and
+    // it is never reused.
     let fixture = policy_fixture();
     dead_named(&fixture, "coord");
     let lane = dead_named(&fixture, "lane");
@@ -5275,6 +5277,41 @@ fn restore_keeps_and_reports_a_live_same_named_pane() {
         "{report}"
     );
     assert_eq!(fixture.client.labels.lock().unwrap()["live-tab"], "lane");
+    // The fresh launch went to a new pane in the own workspace,
+    // and nothing was typed into the live pane: no paste, no key,
+    // and no line in its scrollback.
+    assert_ne!(row["pane_id"], "live", "{report}");
+    assert_eq!(row["workspace_id"], "workspace", "{report}");
+    assert!(
+        !fixture
+            .client
+            .literal_pastes
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(pane, _)| pane == "live"),
+        "a paste reached the live pane"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(pane, _)| pane == "live"),
+        "a key reached the live pane"
+    );
+    assert!(
+        fixture
+            .client
+            .scrollback
+            .lock()
+            .unwrap()
+            .get("live")
+            .is_none_or(|lines| lines.is_empty()),
+        "the live pane's content changed"
+    );
     let runs = fixture.client.runs.lock().unwrap().join("\n");
     assert!(
         runs.contains("Kept live same-named panes (never touched): lane (tab live-tab, pane live)"),
@@ -5404,6 +5441,18 @@ fn restore_keeps_composer_multi_pane_viewer_and_foreign_named_tabs() {
             "lane",
             true,
         );
+        // Zero-pane foreign tabs, one in a workspace holding no
+        // pane at all: the workspace listing still finds them.
+        fixture.client.extra_tabs.lock().unwrap().push((
+            "other-workspace".to_owned(),
+            "foreign-empty-tab".to_owned(),
+            "lane".to_owned(),
+        ));
+        fixture.client.extra_tabs.lock().unwrap().push((
+            "empty-workspace".to_owned(),
+            "empty-foreign-tab".to_owned(),
+            "lane".to_owned(),
+        ));
         *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
         let host = ScriptedHost::new();
         let config = coordinator_config(&fixture, "coord");
@@ -5429,6 +5478,20 @@ fn restore_keeps_composer_multi_pane_viewer_and_foreign_named_tabs() {
             "{report}"
         );
         assert_eq!(fixture.client.labels.lock().unwrap()["foreign-tab"], "lane");
+        for (tab, workspace) in [
+            ("foreign-empty-tab", "other-workspace"),
+            ("empty-foreign-tab", "empty-workspace"),
+        ] {
+            let kept = dead_row(agent_row(&report, "lane"), tab);
+            assert_eq!(kept["action"], "kept", "{report}");
+            assert_eq!(kept["class"], "foreign", "{report}");
+            assert_eq!(kept["workspace_id"], workspace, "{report}");
+            assert!(kept.get("pane_id").is_none(), "{report}");
+        }
+        assert!(
+            fixture.client.closed_tabs.lock().unwrap().is_empty(),
+            "{report}"
+        );
     }
 }
 
@@ -5569,10 +5632,10 @@ fn restore_closes_dead_pane_and_zero_pane_tab_without_grace() {
 #[test]
 fn restore_sweep_skips_targets_changed_before_close() {
     // #2882: between classification and close, the before-act hook
-    // starts a process, claims the tab in a record, and types into
-    // the composer: each target is kept with the changed evidence
-    // named.
-    for case in ["process", "claim", "composer"] {
+    // starts a process, claims the tab in a record, types into
+    // the composer, and adds a sibling pane to the tab: each target
+    // is kept with the changed evidence named.
+    for case in ["process", "claim", "composer", "sibling"] {
         let fixture = policy_fixture();
         dead_named(&fixture, "coord");
         dead_named(&fixture, "lane");
@@ -5593,6 +5656,15 @@ fn restore_sweep_skips_targets_changed_before_close() {
                     "composer" => {
                         super::COMPOSER_TEXT_PANES.with(|panes| {
                             panes.borrow_mut().insert("orphan".to_owned());
+                        });
+                    }
+                    "sibling" => {
+                        super::SCOPED_SIBLING_PANES.with(|panes| {
+                            panes.borrow_mut().push(Pane {
+                                pane_id: "sibling".to_owned(),
+                                tab_id: "orphan-tab".to_owned(),
+                                workspace_id: "workspace".to_owned(),
+                            });
                         });
                     }
                     _ => {
@@ -5616,6 +5688,7 @@ fn restore_sweep_skips_targets_changed_before_close() {
         crate::restore::TIDY_BEFORE_ACT.with(|hook| *hook.borrow_mut() = None);
         super::PROCESS_STARTED_PANES.with(|panes| panes.borrow_mut().clear());
         super::COMPOSER_TEXT_PANES.with(|panes| panes.borrow_mut().clear());
+        super::SCOPED_SIBLING_PANES.with(|panes| panes.borrow_mut().clear());
         let report = report.unwrap();
         let kept = dead_row(agent_row(&report, "lane"), "orphan-tab");
         assert_eq!(kept["action"], "kept", "{case}: {report}");
@@ -5623,6 +5696,7 @@ fn restore_sweep_skips_targets_changed_before_close() {
         match case {
             "process" => assert!(reason.contains("process started"), "{case}: {report}"),
             "composer" => assert!(reason.contains("composer holds text"), "{case}: {report}"),
+            "sibling" => assert!(reason.contains("only pane"), "{case}: {report}"),
             _ => assert!(reason.contains("record now names"), "{case}: {report}"),
         }
         assert!(
@@ -5673,14 +5747,32 @@ fn restore_sweep_follows_hygiene_switches_and_dry_run_previews() {
         let kept = dead_row(row, "orphan-tab");
         assert_eq!(kept["action"], "kept", "{case}: {report}");
         assert_eq!(kept["reason"], reason, "{case}: {report}");
-        assert!(
-            row["dead_named_tabs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|dead| dead["action"] == "reused"),
-            "{case}: {report}"
-        );
+        if case == "snapshot" {
+            // Revive's cleanup close also refuses a snapshotting
+            // client, so the candidate is left standing and its row
+            // reads kept rather than reused; the launch still ran.
+            assert!(
+                row["dead_named_tabs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|dead| dead["action"] == "kept"
+                        && dead["reason"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains("left standing")),
+                "{case}: {report}"
+            );
+        } else {
+            assert!(
+                row["dead_named_tabs"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|dead| dead["action"] == "reused"),
+                "{case}: {report}"
+            );
+        }
         assert!(
             !fixture
                 .client
@@ -5688,6 +5780,45 @@ fn restore_sweep_follows_hygiene_switches_and_dry_run_previews() {
                 .lock()
                 .unwrap()
                 .contains(&"orphan".to_owned()),
+            "{case}: {report}"
+        );
+    }
+    // A dry run under each switch reads kept with the switch
+    // named, never closed: the preview applies the same gates.
+    for (case, reason) in [
+        ("duty", "tab_hygiene duty off"),
+        ("closes", "close_bare_shells is off"),
+        ("snapshot", "the client snapshots reads"),
+    ] {
+        let fixture = policy_fixture();
+        dead_named(&fixture, "coord");
+        dead_named(&fixture, "lane");
+        named_pane(&fixture, "orphan", "orphan-tab", "workspace", "lane", true);
+        *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
+        let mut config = coordinator_config(&fixture, "coord");
+        match case {
+            "duty" => config.duties.tab_hygiene = false,
+            "closes" => config.close_bare_shells = false,
+            _ => fixture.client.snapshotting.store(true, Ordering::Relaxed),
+        }
+        let host = ScriptedHost::new();
+        let mut dry = options(None);
+        dry.dry_run = true;
+        let report = restore(
+            &fixture.client,
+            &fixture.root.join(".agentctl"),
+            &host,
+            &config,
+            &dry,
+        )
+        .unwrap();
+        let kept = dead_row(agent_row(&report, "lane"), "orphan-tab");
+        assert_eq!(kept["action"], "kept", "{case}: {report}");
+        assert_eq!(kept["reason"], reason, "{case}: {report}");
+        assert_eq!(kept["dry_run"], true, "{case}: {report}");
+        assert_eq!(report["replaced_dead_tabs"], 0, "{case}: {report}");
+        assert!(
+            fixture.client.closed.lock().unwrap().is_empty(),
             "{case}: {report}"
         );
     }
@@ -5716,6 +5847,7 @@ fn restore_sweep_follows_hygiene_switches_and_dry_run_previews() {
     let preview = dead_row(row, "orphan-tab");
     assert_eq!(preview["action"], "closed", "{report}");
     assert_eq!(preview["dry_run"], true, "{report}");
+    assert_eq!(report["replaced_dead_tabs"], 0, "{report}");
     assert!(fixture.client.closed.lock().unwrap().is_empty(), "{report}");
     assert!(
         fixture.client.closed_tabs.lock().unwrap().is_empty(),
@@ -6702,37 +6834,88 @@ fn restore_tidy_keeps_a_duplicate_whose_composer_holds_text() {
 
 #[test]
 fn restore_tidy_skips_a_duplicate_a_record_claims_after_the_plan() {
-    // #2807 M3 (T10(c)): between the tidy's plan and its close, a record
-    // starts naming the duplicate's tab; the close-time re-check reloads
-    // the records and keeps the shell.
+    // #2807 M3 (T10(c)), on the tidy pass itself (#2882): the
+    // coordinator's sweep cannot prove the own workspace (every
+    // recorded pane is gone, so no verified claim stands yet), so
+    // its duplicate reaches the post-launch tidy. Between the
+    // tidy's plan and its close, another record starts naming the
+    // duplicate's tab; the tidy's close-time re-check reloads the
+    // records and keeps the shell, with the kept row to show it.
     let fixture = policy_fixture();
-    dead_agent(&fixture);
-    orphan_lane_pane(&fixture);
+    let coord = dead_named(&fixture, "coord");
+    lose_recorded_pane(&fixture, &coord);
+    let coord_tab = coord.tab_id.clone().unwrap();
+    named_pane(
+        &fixture,
+        "coord-repl",
+        &coord_tab,
+        "workspace",
+        "coord",
+        true,
+    );
+    named_pane(
+        &fixture,
+        "coord-orphan",
+        "coord-orphan-tab",
+        "workspace",
+        "coord",
+        true,
+    );
+    let lane = dead_named(&fixture, "lane");
+    lose_recorded_pane(&fixture, &lane);
+    let lane_tab = lane.tab_id.clone().unwrap();
+    named_pane(&fixture, "lane-repl", &lane_tab, "workspace", "lane", true);
     *fixture.client.screen.lock().unwrap() = Some("$ ".to_owned());
     let record = fixture.root.join(".agentctl/agents/lane/agent.json");
+    let claims = std::rc::Rc::new(std::cell::Cell::new(0));
+    let hook_claims = claims.clone();
     crate::restore::TIDY_BEFORE_ACT.with(|hook| {
         *hook.borrow_mut() = Some(Box::new(move |pane: &str| {
-            if pane == "orphan" {
+            if pane == "coord-orphan" {
+                hook_claims.set(hook_claims.get() + 1);
                 let mut value: Value =
                     serde_json::from_str(&fs::read_to_string(&record).unwrap()).unwrap();
-                rewrite_key(&mut value, "tab_id", &Some(json!("orphan-tab")));
+                rewrite_key(&mut value, "tab_id", &Some(json!("coord-orphan-tab")));
                 fs::write(&record, value.to_string()).unwrap();
             }
         }));
     });
     let host = ScriptedHost::new();
-    let config = policy_config(&fixture, true);
+    let config = coordinator_config(&fixture, "coord");
     let registry = fixture.root.join(".agentctl");
     let report = restore(&fixture.client, &registry, &host, &config, &options(None));
     crate::restore::TIDY_BEFORE_ACT.with(|hook| *hook.borrow_mut() = None);
     let report = report.unwrap();
+    // The sweep never reached the duplicate: the claim fired on
+    // the tidy pass, and only there.
+    assert_eq!(
+        report["coordinator"]["dead_named_tabs"],
+        json!([]),
+        "{report}"
+    );
+    assert_eq!(claims.get(), 1, "{report}");
+    let kept = report["tidy"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["pane_id"] == "coord-orphan")
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(kept["action"], "kept", "{report}");
+    assert!(
+        kept["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("a record now names"),
+        "{report}"
+    );
     assert!(
         !fixture
             .client
             .closed
             .lock()
             .unwrap()
-            .contains(&"orphan".to_owned()),
+            .contains(&"coord-orphan".to_owned()),
         "{report}"
     );
 }
