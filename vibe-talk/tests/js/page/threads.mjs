@@ -2991,8 +2991,14 @@ test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: a card press unpacks onl
   await unreadPress.click();
   await page.settle();
   assert.deepStrictEqual(cardSays(page, thread.id), ["unreads", true], "the N unread press did not unpack at the unreads");
-  assert.deepStrictEqual(shownIds(), ["901", "901", "902", "903", "904", "905", "906", "907", "908", "912"],
+  // Every unread stands open; the three read replies fold as one run, its line standing
+  // on the run's first row (909), as every fold run's line does.
+  assert.deepStrictEqual(shownIds(), ["901", "902", "903", "904", "905", "906", "907", "908", "909", "912"],
     "the N unread press did not stand every unread open");
+  assert.equal(rows().find((row) => row.getAttribute("data-read-run") === "head").getAttribute("data-id"), "909",
+    "the fold line does not stand on the folded run's first row");
+  assert.deepStrictEqual(rows().filter((row) => row.getAttribute("data-read-run") === "member").map((row) => row.getAttribute("data-id")),
+    ["910", "911"], "the folded run's members are not the other read replies");
   assert.match(lineOf(rows().find((row) => row.getAttribute("data-read-run") === "head")).textContent,
     /3 folded messages …/, "the read replies are not folded behind the line");
   assert.equal(cardTop(), topBefore, "unpacking at the unreads moved the card");

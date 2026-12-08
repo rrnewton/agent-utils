@@ -189,7 +189,8 @@ export function createLitCards(deps: LitCardsDependencies): LitCards {
       fresh.setAttribute("title", "Unpack this thread's unread messages");
       fresh.addEventListener("click", onUnread);
       for (const part of parts) {
-        if (part instanceof HTMLElement && part.classList.contains(`${prefix}-unread`)) fresh.append(part);
+        const el = part as HTMLElement;
+        if (el.classList && el.classList.contains(`${prefix}-unread`)) fresh.append(part);
         else count.append(part);
       }
       chip.append(count, fresh);
