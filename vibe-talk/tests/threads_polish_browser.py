@@ -689,6 +689,7 @@ TRIANGLE_JS = """(id) => {
     const r = button.getBoundingClientRect(); const s = getComputedStyle(button); const m = getComputedStyle(mark);
     return {width: r.width, height: r.height, color: s.color, background: s.backgroundColor,
             outline: s.outlineColor, title: button.getAttribute('title'),
+            aria: button.getAttribute('aria-keyshortcuts'),
             markBorder: m.borderTopWidth, markBackground: m.backgroundColor, markRadius: m.borderTopLeftRadius,
             triWidth: parseFloat(tri.borderLeftWidth) + parseFloat(tri.borderRightWidth),
             triHeight: parseFloat(tri.borderBottomWidth), triColor: tri.borderBottomColor,
@@ -780,7 +781,11 @@ def pack_walk(desk: Desk) -> None:
                f"the triangle's hit target is {drawn['width']}px by {drawn['height']}px")
     desk.check(drawn["color"] == drawn["edge"] and drawn["triColor"] == drawn["edge"],
                f"the triangle is {drawn['triColor']}, the replica's edge {drawn['edge']}")
-    desk.check("Pack" in str(drawn["title"]) and "^" in str(drawn["title"]), f"the triangle's tooltip: {drawn['title']!r}")
+    # `#2107 vibe-talk-shortcut-hover-hints`: the title names the act alone; the ^ is said by
+    # aria-keyshortcuts and, on a fine pointer, by the drawn hint below (in words: Caret) —
+    # both from the keymap, so neither can drift from the binding or outlive the single-key switch.
+    desk.check("Pack" in str(drawn["title"]) and drawn["aria"] == "^",
+               f"the triangle's title {drawn['title']!r}, aria-keyshortcuts {drawn['aria']!r}")
     # Its hover wash and keyboard ring are that same colour, where a pointer can hover (a desk).
     if page.evaluate("() => matchMedia('(hover: hover) and (pointer: fine)').matches"):
         tri_sel = f"#side-cards > li[data-unpack-thread='{REPLICA}'] .unpack-pack"
@@ -793,6 +798,25 @@ def pack_walk(desk: Desk) -> None:
             " return b ? getComputedStyle(b).backgroundColor : null; }")
         desk.check(hovered not in (None, "rgba(0, 0, 0, 0)", "transparent"),
                    f"a resting mouse lights no wash on the triangle: {hovered}")
+        # The drawn hint names the act and its key in words (`#2107`): the title's Pack
+        # sentence over "Caret", the ^ binding as the hint names punctuation keys. A rest
+        # is re-made until it shows: a render's scroll can dismiss a hint still waiting
+        # out its delay, as it dismisses a reader's, and a resting reader's hand re-rests.
+        hinted = ""
+        for _ in range(50):
+            box = page.locator(tri_sel).bounding_box()
+            if box:
+                # Out and back in: moving inside the mark raises no new pointerover.
+                page.mouse.move(box["x"] - 6, box["y"] - 6)
+                page.mouse.move(box["x"] + box["width"] / 2, box["y"] + box["height"] / 2)
+            page.wait_for_timeout(200)
+            hinted = str(page.evaluate(
+                "() => { const tip = document.querySelector('.key-tooltip');"
+                " return tip && !tip.hidden ? tip.textContent : ''; }"))
+            if "Caret" in hinted:
+                break
+        desk.check("Pack" in hinted and "Caret" in hinted, f"the triangle's hint: {hinted!r}")
+        desk.shot("8-triangle-hint")
         page.keyboard.press("Tab")
         page.locator(tri_sel).focus()
         desk.wait_for(f"() => document.activeElement === document.querySelector(\"{tri_sel}\") "
@@ -808,7 +832,8 @@ def pack_walk(desk: Desk) -> None:
         page.mouse.move(0, 0)
         desk.settled()
     desk.notes.append(f"the pack triangle {float(str(drawn['triWidth'])):.0f}px by {float(str(drawn['triHeight'])):.0f}px on a "
-                      f"{float(str(drawn['width'])):.0f}px target, in its card edge's colour {drawn['edge']}, grey {grey} under Unpack unread")
+                      f"{float(str(drawn['width'])):.0f}px target, in its card edge's colour {drawn['edge']}, grey {grey} under Unpack unread, "
+                      "its ^ said by aria-keyshortcuts and the drawn hint (Caret)")
     page.evaluate(f"() => document.querySelector(\"#side-cards > li[data-card][data-id='{REPLICA}']\").scrollIntoView({{block: 'start'}})")
     desk.settled()
     before = packs(desk)["replica"]
