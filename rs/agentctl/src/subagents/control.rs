@@ -3808,37 +3808,35 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 )
             })
             .collect();
-        fn build(
-            name: &str,
-            records: &[AgentRecord],
-            parents: &BTreeMap<String, Option<String>>,
-            notes: &BTreeMap<String, &'static str>,
-            designated: Option<&str>,
-            boot: Option<&str>,
-            restore_agents: &BTreeSet<String>,
-            live_children: &BTreeMap<String, usize>,
+        struct Build<'a> {
+            records: &'a [AgentRecord],
+            parents: &'a BTreeMap<String, Option<String>>,
+            notes: &'a BTreeMap<String, &'static str>,
+            designated: Option<&'a str>,
+            boot: Option<&'a str>,
+            restore_agents: &'a BTreeSet<String>,
+            live_children: &'a BTreeMap<String, usize>,
             team_cap: Option<usize>,
-        ) -> Value {
+        }
+        fn build(name: &str, ctx: &Build<'_>) -> Value {
+            let Build {
+                records,
+                parents,
+                notes,
+                designated,
+                boot,
+                restore_agents,
+                live_children,
+                team_cap,
+            } = ctx;
             let record = records.iter().find(|record| record.name == name);
             let children: Vec<Value> = parents
                 .iter()
                 .filter(|(_, parent)| parent.as_deref() == Some(name))
-                .map(|(child, _)| {
-                    build(
-                        child,
-                        records,
-                        parents,
-                        notes,
-                        designated,
-                        boot,
-                        restore_agents,
-                        live_children,
-                        team_cap,
-                    )
-                })
+                .map(|(child, _)| build(child, ctx))
                 .collect();
             let (pinned, pinned_source) = record.map_or((false, "none"), |record| {
-                pinned_classification(record, designated, restore_agents, !children.is_empty())
+                pinned_classification(record, *designated, restore_agents, !children.is_empty())
             });
             let live = live_children.get(name).copied().unwrap_or(0);
             let mut node = json!({
@@ -3846,8 +3844,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "token": record.map(|record| record.token.clone()),
                 "lifecycle": record.map(|record| record.lifecycle.clone()),
                 "harness": record.map(|record| record.harness.clone()),
-                "coordinator": Some(name) == designated,
-                "control": if Some(name) == designated { "designated-coordinator" } else { notes.get(name).copied().unwrap_or("unmanaged") },
+                "coordinator": Some(name) == *designated,
+                "control": if Some(name) == *designated { "designated-coordinator" } else { notes.get(name).copied().unwrap_or("unmanaged") },
                 "created_by": record.and_then(|record| record.edge(CREATED_BY)),
                 "managed_by": record.and_then(|record| record.edge(MANAGED_BY)),
                 // Whom this agent reports to in the tree: its resolved
@@ -3857,33 +3855,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "reports_to": parents.get(name).cloned().flatten(),
                 "team_roles": record.map(|record| record.team_roles()).unwrap_or_default(),
                 "live_children": live,
-                "harness_pid": record.and_then(|record| record.current_harness_pid(boot)),
+                "harness_pid": record.and_then(|record| record.current_harness_pid(*boot)),
                 "pinned": pinned,
                 "pinned_source": pinned_source,
                 "children": children,
             });
-            if let Some(cap) = team_cap {
+            if let Some(cap) = *team_cap {
                 node["over_cap"] = json!(live > cap);
             }
             node
         }
-        let team_cap = team.enabled().then_some(team.config.direct_report_cap);
+        let ctx = Build {
+            records: &records,
+            parents: &parents,
+            notes: &notes,
+            designated: designated.as_deref(),
+            boot: boot.as_deref(),
+            restore_agents: &restore_agents,
+            live_children: &live_children,
+            team_cap: team.enabled().then_some(team.config.direct_report_cap),
+        };
         let roots: Vec<Value> = parents
             .iter()
             .filter(|(_, parent)| parent.is_none())
-            .map(|(name, _)| {
-                build(
-                    name,
-                    &records,
-                    &parents,
-                    &notes,
-                    designated.as_deref(),
-                    boot.as_deref(),
-                    &restore_agents,
-                    &live_children,
-                    team_cap,
-                )
-            })
+            .map(|(name, _)| build(name, &ctx))
             .collect();
         Ok(json!({
             "registry": self.registry_text(),
