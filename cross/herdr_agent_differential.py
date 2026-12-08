@@ -1029,10 +1029,15 @@ HERDR_FREE_COMMANDS = frozenset((
     "--help", "-h", "--version", "-V", "--userguide",
     "capabilities", "profiles", "quickstart", "skill", "userguide",
 ))
+# Global flags either edition accepts before the command that take no value and name no
+# executable: command-finding skips them, so the command after one still faces herdr_refusal.
+# `--show-tokens` (#2743) only changes how printed tokens are shown.
+_GLOBAL_FLAG_OPTIONS = ("--show-tokens",)
 # Every option that either agentctl edition accepts before the command and that takes a value: the
 # Python root parser's three, and the Rust clap globals (rs/agentctl/src/cli.rs, `struct Cli`),
 # which add the agentcloud ones. A test reads both parsers so that a new one cannot hide the
-# command from herdr_refusal. Their other options before the command are in HERDR_FREE_COMMANDS.
+# command from herdr_refusal. Their other options before the command are in HERDR_FREE_COMMANDS
+# (terminal: help, version, userguide) or _GLOBAL_FLAG_OPTIONS (skipped while finding the command).
 _GLOBAL_VALUE_OPTIONS = (
     "--registry", "--state", "--herdr-bin", "--term-backend", "--tmux-bin", "--tmux-socket",
     "--agentcloudctl-bin", "--agentterm-bin",
@@ -1281,6 +1286,8 @@ def herdr_refusal(root: Path, arguments: Sequence[str]) -> str | None:
         elif index < options_end and arguments[index].startswith(
             tuple(f"{option}=" for option in _GLOBAL_VALUE_OPTIONS)
         ):
+            index += 1
+        elif index < options_end and arguments[index] in _GLOBAL_FLAG_OPTIONS:
             index += 1
         else:
             break

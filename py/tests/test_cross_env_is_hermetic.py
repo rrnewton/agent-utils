@@ -1768,7 +1768,23 @@ def test_the_guard_knows_every_option_either_agentctl_edition_accepts_before_the
     assert "--userguide" in flags["python"] & flags["rust"]
     known = set(herdr_agent._GLOBAL_VALUE_OPTIONS)
     assert values["python"] | values["rust"] == known
-    assert flags["python"] | flags["rust"] <= herdr_agent.HERDR_FREE_COMMANDS
+    # Terminal flags (help, version, userguide) are herdr-free; modifier flags such as
+    # --show-tokens are skipped while finding the command, which then still faces the guard.
+    assert flags["python"] | flags["rust"] <= (
+        herdr_agent.HERDR_FREE_COMMANDS | set(herdr_agent._GLOBAL_FLAG_OPTIONS)
+    )
+
+
+def test_show_tokens_is_skipped_while_finding_the_command(tmp_path: Path) -> None:
+    """`--show-tokens` (#2743) precedes the command without hiding it from the guard."""
+    herdr_agent = _cross_module("herdr_agent_differential")
+
+    refused = herdr_agent.herdr_refusal(tmp_path, ["--show-tokens", "send", "worker", "hi"])
+    assert refused is not None and "has no --herdr-bin" in refused
+    assert herdr_agent.herdr_refusal(
+        tmp_path, ["--show-tokens", "--herdr-bin", "/case/herdr", "send", "worker", "hi"]
+    ) is None
+    assert herdr_agent.herdr_refusal(tmp_path, ["--show-tokens"]) is None
 
 
 def test_a_stored_goal_command_reaches_the_transport_as_given_and_the_guard_refuses_it(
