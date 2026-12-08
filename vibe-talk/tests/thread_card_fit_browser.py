@@ -17,7 +17,7 @@ Threads view:
   summarised card says its short summary whole at its own height, not three lines of it ->
   the read cards are drawn at a read message row's opacity and desaturation and the unread
   ones at full strength; focusing a read card brings it back -> Unpacked keeps a read card's edge in its colour; a read
-  card's edge and unpacks only the unread threads; Unpack all shows the long card whole at
+  card's edge in its colour and opens the read thread too; it shows the long card whole at
   its natural height -> Fold read folds the two read cards behind one full-strength line and
   Hide read leaves them out -> the short thread open across the window is headed by a
   one-line card -> a card's way into its thread is a thumb's height on the phone -> no card

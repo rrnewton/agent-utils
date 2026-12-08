@@ -14,7 +14,7 @@ The owner, 2026-10-22, of the Threads view (Cmd+3) after `#419 threads-view-main
 * `#430 threads-main-own-sent`: "I still don't see the message that I just sent to the main channel":
   under Hide read the Threads view's main rows left the owner's own message out.
 * `#432 read-mode-unify`: one read mode for every view, the cards included, key h saying it; Fold read
-  (was Collapse read) folds runs of read threads into "... N read threads ...".
+  (was Collapse read) folds runs of read threads behind the one fold line ("… N folded messages …", `#2691`).
 * `#440 thread-card-pack-toggle`: each thread packed and unpacked from its card; an up triangle
   packing a thread in place. `#2691 vibe-talk-thread-list-pack-unpack-last-k`: Unpack one toggle
   (Packed/Unpacked) with an All | Last K scope, a card press unpacking at the last K, its
@@ -49,7 +49,7 @@ threads), two of Main's messages (220 and 223) the owner's, from one loopback or
    highlighted card still on screen; a reload keeps it; a press goes back; the chips beside the glass;
 6. Hide read, Main channel on: a message sent from the box at the foot is among the main rows at once;
 7. the replica and canary threads read on the server, reloaded: in All, h -> the button says Fold read, the
-   status line says so, and run lines are drawn; the Threads view -> "... 2 read threads" over their two
+   status line says so, and run lines are drawn; the Threads view -> "… 2 folded messages …" over their two
    cards, the runner's card (unread, newest) drawn; a tap on the line opens it; h -> Hide read: the two read
    cards gone, the runner's left; h -> Show read: all three;
 8. Packed: no rows, no scope controls, every edge its own colour; Unpacked (All): every thread
@@ -647,7 +647,7 @@ def read_mode_walk(desk: Desk, api: PolishApi) -> None:
     desk.shot("7-fold-read-all")
     to_threads(desk)
     found = read_mode(desk)
-    desk.check(found["lines"] == ["… 2 read threads"], f"the two read threads are not one line: {found}")
+    desk.check(found["lines"] == ["… 2 folded messages …"], f"the two read threads are not one line: {found}")
     desk.check(found["cards"] == [RUNNER], f"the unread runner's card is not the one card drawn whole: {found}")
     desk.shot("7-fold-read-threads")
     page.click(f"#side-cards > li[data-id='{REPLICA}'] .read-run")
@@ -663,7 +663,7 @@ def read_mode_walk(desk: Desk, api: PolishApi) -> None:
     desk.check(found["mode"] == "show" and found["cards"] == [REPLICA, CANARY, RUNNER], f"Show read did not bring every card back: {found}")
     desk.shot("7-show-read-threads")
     state(desk)
-    desk.notes.append("h in All: Fold read said and drawn; Threads view: '… 2 read threads' over the read cards, opened by a tap; "
+    desk.notes.append("h in All: Fold read said and drawn; Threads view: '… 2 folded messages …' over the read cards, opened by a tap; "
                       "Fold read leaves the runner behind its line; Show read all three")
 
 
