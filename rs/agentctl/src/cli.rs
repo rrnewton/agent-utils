@@ -10716,7 +10716,7 @@ mod tests {
             let Some(Commands::Start(start)) = parsed.command else {
                 panic!("expected start");
             };
-            start
+            *start
         }
         let root = std::env::temp_dir().join(format!(
             "agentctl-resolve-boxing-{}",
@@ -10841,7 +10841,8 @@ mod tests {
             let error = match resolve_boxing(&start(&arguments), profile, None, harness, &registry)
             {
                 Err(Failure::Usage(message)) => message,
-                Err(other) => panic!("expected usage refusal, got {}", other.message()),
+                Err(Failure::Agent(error)) => panic!("expected usage refusal, got {error}"),
+                Err(_) => panic!("expected usage refusal"),
                 Ok(_) => panic!("expected refusal for {arguments:?}"),
             };
             assert_eq!(error, expected, "{arguments:?}");
