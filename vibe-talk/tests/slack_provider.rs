@@ -1594,6 +1594,101 @@ async fn discovery_names_group_dms_concurrently() {
     );
 }
 
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: a browse that stops part-way through
+/// the listing leaves the rest warming behind it, so the search that follows is answered
+/// from kept pages instead of walking Slack page by page on the person's wait.
+#[tokio::test]
+async fn discovery_warms_the_rest_of_the_listing_behind_a_browse() {
+    let fake = Fake::start(directory_fixture(), 4).await;
+    let client = fake.client();
+    let listings =
+        || fake.with(|state| state.calls.get("users.conversations").copied().unwrap_or(0));
+    let page = client
+        .discover_channels(&DirectoryRequest {
+            query: None,
+            cursor: None,
+            limit: 5,
+        })
+        .await
+        .expect("page");
+    assert!(page.next_cursor.is_some(), "the browse ended the listing");
+    assert_eq!(listings(), 2, "the browse walked past its page");
+    // 21 memberships in pages of 4: six pages in all. The refresh the answer leaves
+    // behind walks the rest; a second refresh finds every page fresh and asks nothing.
+    client.refresh_channel_directory().await;
+    assert_eq!(listings(), 6, "the rest of the listing never warmed");
+    client.refresh_channel_directory().await;
+    assert_eq!(listings(), 6, "a warm listing was listed again");
+    let found = client
+        .discover_channels(&DirectoryRequest {
+            query: Some("team".to_owned()),
+            cursor: None,
+            limit: 50,
+        })
+        .await
+        .expect("search");
+    assert_eq!(found.entries.len(), 10);
+    assert_eq!(listings(), 6, "the warmed search asked Slack again");
+}
+
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: the add check's one read is a
+/// person's, so the live work's held-back share of the history ceiling does not make
+/// it wait; and given a budget, the check gives up at it as a rate limit would.
+#[tokio::test]
+async fn the_add_check_probe_spends_the_whole_history_ceiling() {
+    use vibe_talk::probe::probe_channel_with_wait;
+    use vibe_talk::read_reason::ReadReason;
+
+    let (state, _real) = linear(3);
+    let fake = Fake::start(state, 50).await;
+    let ceilings: std::collections::BTreeMap<String, u32> =
+        [("conversations.history".to_owned(), 4)].into();
+    let client = fake.client().with_calls_per_minute(&ceilings);
+    let info = ChannelInfo {
+        id: channel(),
+        label: "main".to_owned(),
+        writable: true,
+        alias: None,
+        added: true,
+        provider: Some("slack".to_owned()),
+        write_source: None,
+    };
+    // Spend the live share (three quarters of four) as the live poller would.
+    for _ in 0..3 {
+        ReadReason::LivePoll
+            .scope(client.probe_channel(&channel(), 1))
+            .await
+            .expect("live probe");
+    }
+    let (diagnosis, _) = tokio::time::timeout(
+        Duration::from_secs(2),
+        probe_channel_with_wait(&client, &info, Some(Duration::from_secs(5))),
+    )
+    .await
+    .expect("the add check waited out the live share");
+    assert!(
+        matches!(diagnosis, Diagnosis::Readable { .. }),
+        "{diagnosis:?}"
+    );
+    // The ceiling is spent now: a budgeted check answers in time, not after the window.
+    let began = Instant::now();
+    let (diagnosis, _) = probe_channel_with_wait(
+        &client,
+        &info,
+        Some(Duration::from_millis(300)),
+    )
+    .await;
+    assert!(
+        matches!(diagnosis, Diagnosis::TimedOut(_)),
+        "{diagnosis:?}"
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(2),
+        "the budgeted check took {:?}",
+        began.elapsed()
+    );
+}
+
 /// A failed listing is not kept: the next search asks Slack again.
 #[tokio::test]
 async fn a_failed_listing_is_not_kept() {
