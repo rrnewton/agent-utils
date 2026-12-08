@@ -1771,8 +1771,8 @@ land, or a stop.
   Eastern report day:
 
   ```sh
-  agentctl report write lane-a --state productive --deliverable 'landed abc1234' --next 'gate the follow-up'
-  agentctl report write lane-b --state blocked --blocked-on gate-queue --next 'waive or fix at 09:00 ET'
+  agentctl report write lane-a --status productive --deliverable 'landed abc1234' --next 'gate the follow-up'
+  agentctl report write lane-b --status blocked --blocked-on gate-queue --next 'waive or fix at 09:00 ET'
   agentctl report list --manager coordinator
   agentctl report prune --before 2026-01-01 --apply
   ```

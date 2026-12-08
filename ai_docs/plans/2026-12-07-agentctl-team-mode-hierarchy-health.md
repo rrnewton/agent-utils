@@ -132,8 +132,8 @@ One row per direct report per day, written by the report's manager:
 ### 3.2 Commands and storage
 
 ```
-agentctl report write NAME --state productive --deliverable "landed abc1234" --next "gate the follow-up"
-agentctl report write NAME --state blocked --blocked-on gate-queue --next "waive or fix at 09:00"
+agentctl report write NAME --status productive --deliverable "landed abc1234" --next "gate the follow-up"
+agentctl report write NAME --status blocked --blocked-on gate-queue --next "waive or fix at 09:00"
 agentctl report list [--date YYYY-MM-DD] [--manager NAME] [--json]
 ```
 

@@ -139,7 +139,7 @@ enum Commands {
     Tree(Tree),
     /// Team-mode daily report rows (#2923): write one row per direct report per Eastern report day, list a day's rows with its missing rows, or prune old report days. Rows are hand-filled by the manager (deliverables it verified, never wired to pushes) and stored at REGISTRY/reports/<date>/<report>.json; with team mode off (no REGISTRY/team-mode.json) report commands still work as plain record-keeping and no health duty or warning fires. Not the `team` recovery family
     #[command(
-        after_help = "Examples:\\n  agentctl report write lane-a --state productive --deliverable 'landed abc1234' --next 'gate the follow-up'\\n  agentctl report write lane-b --state blocked --blocked-on gate-queue --next 'waive or fix at 09:00 ET'\\n  agentctl report list --manager coord\\n  agentctl report prune --before 2026-01-01 --apply\\n\\nStates are productive, blocked (requires --blocked-on naming the holder), idle and dead. The manager is --manager, else the proved caller when it manages the report, else the report's recorded manager, else the designated coordinator; a cover-write records written_by. list names live direct reports with no row once the day's due time (default 21:00 ET) plus grace has passed. prune is a dry run unless --apply."
+        after_help = "Examples:\\n  agentctl report write lane-a --status productive --deliverable 'landed abc1234' --next 'gate the follow-up'\\n  agentctl report write lane-b --status blocked --blocked-on gate-queue --next 'waive or fix at 09:00 ET'\\n  agentctl report list --manager coord\\n  agentctl report prune --before 2026-01-01 --apply\\n\\nStates are productive, blocked (requires --blocked-on naming the holder), idle and dead. The manager is --manager, else the proved caller when it manages the report, else the report's recorded manager, else the designated coordinator; a cover-write records written_by. list names live direct reports with no row once the day's due time (default 21:00 ET) plus grace has passed. prune is a dry run unless --apply."
     )]
     Report(ReportArgs),
     /// Move a running owned native Herdr agent into an existing configured workspace; adopted, custom-pane, and multi-pane tabs are refused
@@ -603,10 +603,10 @@ enum ReportAction {
 struct ReportWrite {
     #[command(flatten)]
     agent: Named,
-    /// The report's state: productive, blocked, idle or dead
+    /// The report's state: productive, blocked, idle or dead (spelled --status because --state is the global registry alias)
     #[arg(long, value_name = "STATE")]
-    state: String,
-    /// Whom a blocked report is blocked on (the holder who must act next); required for --state blocked, refused for every other state
+    status: String,
+    /// Whom a blocked report is blocked on (the holder who must act next); required for --status blocked, refused for every other state
     #[arg(long, value_name = "NAME")]
     blocked_on: Option<String>,
     /// One deliverable the manager verified (a landed commit, a pull request, a closed issue, a delivered report); repeat for several. Hand-filled on purpose: never collected from pushes or transcripts
@@ -6733,7 +6733,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         Commands::Report(value) => match value.action {
             ReportAction::Write(write) => manager.report_write(
                 &write.agent.name,
-                &write.state,
+                &write.status,
                 write.blocked_on,
                 write.deliverable,
                 &write.next,

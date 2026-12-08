@@ -115,7 +115,7 @@ in the research this issue supersedes, for a later issue if the owner asks.
 
 # Acceptance Criteria
 
-- Daily record: `agentctl report write NAME --state productive --deliverable "..." --next "..."`
+- Daily record: `agentctl report write NAME --status productive --deliverable "..." --next "..."`
   writes `REGISTRY/reports/<date>/<report>.json` (schema `agentctl-report/v1`; `<date>` is
   the ET report day); rerunning the same day replaces that row atomically; `--date` writes
   a past day; a manager is resolved from the caller's proved identity or `--manager`;
