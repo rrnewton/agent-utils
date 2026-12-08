@@ -170,6 +170,36 @@ impl ShortRefs {
         })
     }
 
+    /// The thread `n` names in `channel` exactly, or nothing: the strict
+    /// lookup a typed number gets (`#2927 goto-message`). No fallback across
+    /// channels: a number typed into one channel must never borrow another
+    /// channel's numbering, however unambiguous it would be.
+    #[must_use]
+    pub fn thread_in(&self, channel: &str, n: u64) -> Option<Resolved> {
+        let entry = self.threads.get(&(channel.to_owned(), n))?;
+        Some(Resolved {
+            channel: entry.channel.clone(),
+            message: None,
+            thread: Some(entry.root_ts.clone()),
+        })
+    }
+
+    /// The message `n` names in `channel` exactly: [`ShortRefs::thread_in`]'s
+    /// strict rule for messages. `#2927 goto-message`.
+    #[must_use]
+    pub fn message_in(&self, channel: &str, n: u64) -> Option<Resolved> {
+        let entry = self.messages.get(&(channel.to_owned(), n))?;
+        let thread = entry
+            .thread_root_ts
+            .clone()
+            .filter(|root| root != &entry.message);
+        Some(Resolved {
+            channel: entry.channel.clone(),
+            message: Some(server_message_id(&entry.message)),
+            thread,
+        })
+    }
+
     /// Whether nothing is resolved (no files, or none readable).
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -514,6 +544,20 @@ mod tests {
         assert_eq!(reply.thread.as_deref(), Some("1700000000.000100"));
         assert_eq!(refs.thread(None, 999), None);
         assert_eq!(refs.message(None, 999), None);
+    }
+
+    #[test]
+    fn a_strict_lookup_never_borrows_another_channel() {
+        // `#2927 goto-message`: the typed-number lookup answers only in its
+        // own channel, where `thread`/`message` would fall back to a unique
+        // number elsewhere.
+        let refs = ShortRefs::parse(FIXTURE).expect("the fixture parses");
+        assert!(refs.thread_in("C0123ABCD", 60).is_some());
+        assert!(refs.message_in("C0123ABCD", 1847).is_some());
+        assert_eq!(refs.thread_in("C9999ZZZZ", 60), None);
+        assert_eq!(refs.message_in("C9999ZZZZ", 1847), None);
+        // The rendering lookup still falls back, as `#1915` has it.
+        assert!(refs.thread(Some("C9999ZZZZ"), 60).is_some());
     }
 
     #[test]

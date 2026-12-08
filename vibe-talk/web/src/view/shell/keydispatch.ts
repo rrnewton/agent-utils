@@ -89,7 +89,8 @@ export interface KeyDispatch<Target> {
    * every element's own listener, none of which answers a Ctrl or Cmd chord with "/" or S.
    *
    * Nothing fires while an input method composes. An AltGr chord (Ctrl and Alt together, as Windows sends
-   * it) matches no binding, so a "/" typed with AltGr is still a "/".
+   * it) matches no binding but Go to message's Ctrl+Alt+M (`#2927 goto-message`, whose AltGr
+   * trade is the owner's chord off a Mac), so a "/" typed with AltGr is still a "/".
    */
   onEverywhereKey(event: DispatchedKey | null | undefined): void;
   /** Whether `chord` of `binding` may fire with the focus on `target`. */

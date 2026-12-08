@@ -223,6 +223,8 @@ export interface KeyboardCompositionDependencies<
   readModeSaid(): string;
   searchOpen(): boolean;
   setSearchOpen(open: boolean): void;
+  /** Open the Go to message box (`#2927 goto-message`); whether it opened. `drafts`: it opened over the Drafts list. */
+  openGotoMessage(drafts?: boolean): boolean;
   setPinnedOnly(on: boolean): void;
   linksOnly(): boolean;
   setLinksOnly(on: boolean): void;
@@ -381,6 +383,7 @@ export interface KeyboardComposition<Column extends KeyboardColumn = KeyboardCol
   readonly screenKeys: ScreenKeys;
   readonly searchFromKeyboard: ScreenKeys["searchFromKeyboard"];
   readonly searchFromAnywhere: ScreenKeys["searchFromAnywhere"];
+  readonly gotoMessageFromKeyboard: ScreenKeys["gotoMessageFromKeyboard"];
   readonly settingsFromKeyboard: ScreenKeys["settingsFromKeyboard"];
   readonly closeHelp: ScreenKeys["closeHelp"];
   readonly keysFromKeyboard: ScreenKeys["keysFromKeyboard"];
@@ -781,6 +784,7 @@ export function createKeyboardComposition<
     byId: (id) => deps.el(id),
     searchOpen: () => deps.searchOpen(),
     setSearchOpen: (open) => deps.setSearchOpen(open),
+    openGotoMessage: (drafts) => deps.openGotoMessage(drafts),
     openMenus: () => deps.openMenus(),
     closeOpenMenu: (name) => deps.closeOpenMenu(name),
     closeRowMenuOnEscape: (event) => deps.closeRowMenuOnEscape(event),
@@ -804,7 +808,7 @@ export function createKeyboardComposition<
     clearAllThreadFocus: () => deps.clearAllThreadFocus(),
     clearLinkedMark: () => deps.clearLinkedMark(),
   });
-  const { searchFromKeyboard, searchFromAnywhere, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape } = screenKeys;
+  const { searchFromKeyboard, searchFromAnywhere, gotoMessageFromKeyboard, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape } = screenKeys;
 
   const KEYMAP = createKeymap<HTMLElement>({
     modKeyName: () => deps.modKeyName(),
@@ -821,6 +825,7 @@ export function createKeyboardComposition<
     jumpList: (target, end) => scrollKeys.jumpList(target, end),
     searchFromAnywhere: () => searchFromAnywhere(),
     searchFromKeyboard: () => searchFromKeyboard(),
+    gotoMessageFromKeyboard: () => gotoMessageFromKeyboard(),
     settingsFromKeyboard: () => settingsFromKeyboard(),
     keysFromKeyboard: () => keysFromKeyboard(),
     stepFromKeyboard: (...args) => stepFromKeyboard(...args),
@@ -957,7 +962,7 @@ export function createKeyboardComposition<
     highlightCopy, COPY_REFUSED, selectedText, channelOnScreen, viewKeys,
     voiceFromKeyboard, viewFromKeyboard, docsFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
     writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
-    screenKeys, searchFromKeyboard, searchFromAnywhere, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
+    screenKeys, searchFromKeyboard, searchFromAnywhere, gotoMessageFromKeyboard, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
     KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,
     mountKeyTooltip: mountTooltip,
   };

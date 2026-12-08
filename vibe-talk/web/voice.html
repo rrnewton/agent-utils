@@ -436,6 +436,16 @@
                   <path d="m15.3 15.3 4.2 4.2" />
                 </svg>
               </button>
+              <!-- `#2927 goto-message`. Beside the glass: opens the Go to message box, as
+                   Ctrl+Cmd+M (Ctrl+Alt+M off a Mac) does. Drawn by
+                   web/src/view/shell/gotomessage.ts. -->
+              <button id="goto-message-open" class="icon-button" type="button" aria-label="Go to message" title="Go to message" aria-haspopup="dialog" hidden>
+                <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M4 12h10" />
+                  <path d="m10 6 6 6-6 6" />
+                  <path d="M20 5v14" />
+                </svg>
+              </button>
               <!-- `#1968 vibe-talk-search-close-x`. A prominent X at the right-hand end of the open
                    bar: the magnifier is also its way out, but that is not obvious. It does exactly
                    what closing with the magnifier does, through the same close path. -->
@@ -732,6 +742,29 @@
             <p id="glossary-panel-state" class="glossary-panel-state" role="status" hidden></p>
             <button id="glossary-panel-retry" class="glossary-panel-retry" type="button" hidden>Retry</button>
             <div id="glossary-panel-list" class="glossary-panel-list"></div>
+          </div>
+
+          <!-- `#2927 goto-message`: the Go to message box. One field for a message number in
+               whatever shape it arrived — 1863, (:1863):, :thread:60, a pasted link — and
+               Enter jumps to it. Drawn and wired by web/src/view/shell/gotomessage.ts; the
+               chord is in the keymap. A tap on the backdrop, Esc, or the close button puts
+               it down with the focus back where it was. -->
+          <div id="goto-message" role="dialog" aria-modal="true" aria-labelledby="goto-message-title" hidden>
+            <div class="goto-message-card">
+              <div class="goto-message-head">
+                <span id="goto-message-title" class="goto-message-title">Go to message</span>
+                <button id="goto-message-close" class="icon-button" type="button" aria-label="Close Go to message" title="Close">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6 6 18" /></svg>
+                </button>
+              </div>
+              <label class="goto-message-label" for="goto-message-field">Message number, thread, or link</label>
+              <input id="goto-message-field" class="goto-message-field" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore="true" data-form-type="other" placeholder="1863" aria-describedby="goto-message-hint goto-message-error" />
+              <p id="goto-message-hint" class="goto-message-hint">A number like 1863, a reference like :thread:60, or a pasted message link. Enter jumps; Esc closes.</p>
+              <p id="goto-message-error" class="goto-message-error" role="alert" hidden></p>
+              <div class="goto-message-actions">
+                <button id="goto-message-go" class="goto-message-go" type="button">Go</button>
+              </div>
+            </div>
           </div>
 
           <!--

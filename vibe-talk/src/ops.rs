@@ -133,6 +133,11 @@ pub enum OpError {
     )]
     TestReadCacheOnly,
 
+    /// A typed reference resolved to nothing: the words are the whole
+    /// refusal, written for the reader who typed it. `#2927 goto-message`.
+    #[error("{0}")]
+    UnresolvedRef(String),
+
     /// The configured chat provider failed, or refused the request before it was sent.
     #[error(transparent)]
     Chat(#[from] ChatError),
@@ -161,6 +166,7 @@ impl OpError {
             Self::NotReadInTime => "not_read_in_time",
             Self::KeyReused => "key_reused",
             Self::TestReadCacheOnly => "test_read_cache_only",
+            Self::UnresolvedRef(_) => "unresolved_ref",
             Self::Chat(error) if matches!(error.cause(), ChatError::Refused(_)) => "refused",
             Self::Chat(error) if matches!(error.cause(), ChatError::CursorExpired(_)) => {
                 "cursor_expired"
@@ -9896,6 +9902,127 @@ pub async fn pinned_threads(
             notice,
         },
     ))
+}
+
+/// What a typed reference names, as the page jumps to it. `#2927 goto-message`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedRef {
+    /// The chat service's key (`slack`, `discord`, `gchat`), as a drawn link's
+    /// mark names it.
+    pub service: String,
+    /// `message` or `thread`: which jump the page takes.
+    pub kind: &'static str,
+    /// The message's id here; `None` for a thread reference.
+    pub message: Option<String>,
+    /// The thread's root id; `None` for a message on the channel's timeline.
+    pub thread: Option<String>,
+}
+
+/// What the resolve read was asked: one of a number, a thread slug, a pasted
+/// chat link. `#2927 goto-message`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefQuery {
+    /// A short-reference number of the given kind (`message` or `thread`).
+    Number { kind: &'static str, n: u64 },
+    /// A thread's filed slug.
+    Slug(String),
+    /// A chat message link, read by [`crate::message_links::recognize`].
+    Link(String),
+}
+
+/// Resolve a typed reference in `channel_id`. Read scope. `#2927 goto-message`.
+///
+/// Numbers and slugs resolve STRICTLY in the named channel
+/// ([`crate::short_refs::ShortRefs::message_in`]): the renderer's
+/// unique-across-channels fallback is for prose already written, and a number
+/// typed here must never borrow another channel's numbering. A pasted link
+/// names its own channel and resolves there when this server reads it. Every
+/// refusal is [`OpError::UnresolvedRef`] in plain words for the modal. The
+/// answer comes from this server's own tables and copy; no chat-service call.
+pub async fn resolve_short_ref(
+    state: &AppState,
+    channel_id: &str,
+    query: &RefQuery,
+) -> Result<(ChannelInfo, ResolvedRef), OpError> {
+    let channel = allowed(state, channel_id).await?;
+    match query {
+        RefQuery::Number { kind, n } => {
+            let refs = crate::short_refs::short_refs();
+            let resolved = if *kind == "thread" {
+                refs.thread_in(&channel.id.0, *n)
+            } else {
+                refs.message_in(&channel.id.0, *n)
+            };
+            let Some(resolved) = resolved else {
+                return Err(OpError::UnresolvedRef(if *kind == "thread" {
+                    format!("No thread {n} in this channel.")
+                } else {
+                    format!("No message {n} in this channel.")
+                }));
+            };
+            Ok((
+                channel,
+                ResolvedRef {
+                    // The numbers are the Slack bridge's, as the renderer marks
+                    // them (`render::short_ref_link`).
+                    service: "slack".to_owned(),
+                    kind,
+                    message: resolved.message,
+                    thread: resolved.thread,
+                },
+            ))
+        }
+        RefQuery::Slug(slug) => {
+            let threads = state.thread_names.threads_with_slug(&channel.id, slug);
+            match threads.as_slice() {
+                [thread] => Ok((
+                    channel,
+                    ResolvedRef {
+                        service: "slack".to_owned(),
+                        kind: "thread",
+                        message: None,
+                        thread: Some(thread.clone()),
+                    },
+                )),
+                [] => Err(OpError::UnresolvedRef(format!(
+                    "No thread in this channel is called {slug}."
+                ))),
+                _ => Err(OpError::UnresolvedRef(format!(
+                    "More than one thread in this channel is called {slug}; use its number."
+                ))),
+            }
+        }
+        RefQuery::Link(address) => {
+            let Some(target) = crate::message_links::recognize(address) else {
+                return Err(OpError::UnresolvedRef(
+                    "That link is not a message link this server recognises.".to_owned(),
+                ));
+            };
+            let Ok(named) = allowed(state, &target.channel).await else {
+                return Err(OpError::UnresolvedRef(
+                    "That link names a channel this server does not read.".to_owned(),
+                ));
+            };
+            if target.message.is_none() && target.thread.is_none() {
+                return Err(OpError::UnresolvedRef(
+                    "That link names a channel, not a message.".to_owned(),
+                ));
+            }
+            Ok((
+                named,
+                ResolvedRef {
+                    service: target.service.key().to_owned(),
+                    kind: if target.message.is_some() {
+                        "message"
+                    } else {
+                        "thread"
+                    },
+                    message: target.message,
+                    thread: target.thread,
+                },
+            ))
+        }
+    }
 }
 
 /// Every hashtag label in the loaded history, counted, with the groups

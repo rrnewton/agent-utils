@@ -191,7 +191,9 @@ impl From<OpError> for ApiError {
     fn from(value: OpError) -> Self {
         let code = value.code();
         let status = match value {
-            OpError::UnknownChannel | OpError::UnknownMessage => StatusCode::NOT_FOUND,
+            OpError::UnknownChannel | OpError::UnknownMessage | OpError::UnresolvedRef(_) => {
+                StatusCode::NOT_FOUND
+            }
             OpError::EmptyQuery
             | OpError::InvalidCursor
             | OpError::InvalidRange
@@ -9072,6 +9074,75 @@ pub async fn pinned_threads(
             .thread_pins_revision
             .unwrap_or(answered.revision),
         notice: answered.notice,
+    })))
+}
+
+/// The resolve read's query: one of a number, a slug, a pasted link.
+/// `#2927 goto-message`.
+#[derive(Debug, Deserialize)]
+pub struct ShortRefQuery {
+    /// `message` or `thread`, with `n`.
+    pub kind: Option<String>,
+    /// The short-reference number, digits.
+    pub n: Option<String>,
+    /// A thread's filed slug.
+    pub slug: Option<String>,
+    /// A pasted chat message link.
+    pub url: Option<String>,
+}
+
+/// What a typed reference names: read scope, answered from this server's own
+/// tables with no upstream call. `#2927 goto-message`.
+///
+/// Numbers resolve strictly in the named channel; a pasted link names its
+/// own. A reference that resolves to nothing is a 404 whose detail is plain
+/// words for the modal; a malformed query is a 400.
+pub async fn resolve_short_ref(
+    State(state): State<AppState>,
+    _scope: ReadScope,
+    Path(channel_id): Path<String>,
+    Query(query): Query<ShortRefQuery>,
+) -> Result<Response, ApiError> {
+    let asked = match (&query.url, &query.slug, &query.kind, &query.n) {
+        (Some(url), None, None, None) if !url.is_empty() => ops::RefQuery::Link(url.clone()),
+        (None, Some(slug), None, None) => {
+            if !crate::summarize::threads::valid_thread_slug(slug) {
+                return Err(ApiError::bad_request(
+                    "slug must be a thread slug: two to four hyphenated words",
+                ));
+            }
+            ops::RefQuery::Slug(slug.clone())
+        }
+        (None, None, Some(kind), Some(n)) => {
+            let kind: &'static str = match kind.as_str() {
+                "message" => "message",
+                "thread" => "thread",
+                _ => {
+                    return Err(ApiError::bad_request(
+                        "kind must be message or thread",
+                    ))
+                }
+            };
+            let number: u64 = n
+                .parse()
+                .ok()
+                .filter(|_| !n.is_empty() && n.bytes().all(|byte| byte.is_ascii_digit()))
+                .ok_or_else(|| ApiError::bad_request("n must be a whole number"))?;
+            ops::RefQuery::Number { kind, n: number }
+        }
+        _ => {
+            return Err(ApiError::bad_request(
+                "give kind and n, a slug, or a url",
+            ))
+        }
+    };
+    let (channel, resolved) = ops::resolve_short_ref(&state, &channel_id, &asked).await?;
+    Ok(no_store(Json(crate::contract::ShortRefResponse {
+        channel,
+        service: resolved.service,
+        kind: resolved.kind.to_owned(),
+        message: resolved.message,
+        thread: resolved.thread,
     })))
 }
 

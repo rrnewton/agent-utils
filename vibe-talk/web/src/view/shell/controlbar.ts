@@ -220,6 +220,10 @@ export function createControlBar(deps: ControlBarDependencies): ControlBar {
     // the glass and its field float over the top of the LIST, so they never compete with the bar
     // for width — in the dock or in the header.
     deps.el("search-toggle").hidden = deps.screen() !== "main";
+    // `#2927 goto-message`. Beside the glass, on the main screen as the
+    // search is: from the call's view or Documents the box still opens, and
+    // its jump brings the channel's view up.
+    deps.el("goto-message-open").hidden = deps.screen() !== "main";
     deps.el("search-field").hidden = deps.el("search-toggle").hidden || !deps.searchOpen();
     // `#1968 vibe-talk-search-close-x`. The X stands only while the bar is open.
     deps.el("search-close").hidden = deps.el("search-field").hidden;

@@ -619,6 +619,14 @@ fn routes(state: AppState) -> Router {
             "/api/v1/channels/{channel_id}/pinned-threads",
             get(api::pinned_threads),
         )
+        // `#2927 goto-message`. What a typed reference names: READ scope,
+        // answered from this server's own short-reference tables and filed
+        // thread names with no upstream call, and NO MCP TOOL, for the pins'
+        // reason.
+        .route(
+            "/api/v1/channels/{channel_id}/short-refs/resolve",
+            get(api::resolve_short_ref),
+        )
         // `#1825 vibe-talk-hashtag-labels`. READ to browse labels, WRITE to
         // combine/edit/dissolve groups, and NO MCP TOOL, for the pins' reason.
         .route("/api/v1/labels", get(api::labels))

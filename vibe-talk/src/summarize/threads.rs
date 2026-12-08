@@ -1082,6 +1082,27 @@ impl ThreadNames {
             .and_then(|record| record.as_ref().map(|record| record.name.clone()))
     }
 
+    /// The threads of `channel` held under the name `slug`, root ids in no
+    /// promised order. `#2927 goto-message`: the reverse of
+    /// [`ThreadNames::known_name`], over the names this process holds — which
+    /// is every name it has drawn (a drawn slug is read through
+    /// `known_name`), so a slug copied off the screen always answers. A name
+    /// filed but not yet read back this run answers once its thread is drawn.
+    #[must_use]
+    pub fn threads_with_slug(&self, channel: &ChannelId, slug: &str) -> Vec<String> {
+        self.lock()
+            .known
+            .iter()
+            .filter(|((held_channel, _), record)| {
+                held_channel == channel
+                    && record
+                        .as_ref()
+                        .is_some_and(|record| record.name == slug)
+            })
+            .map(|((_, thread), _)| thread.clone())
+            .collect()
+    }
+
     /// Forget the sentences remembered for `channel`'s threads and keep their names, as
     /// [`crate::store::StateStore::forget_channel_summaries`] does in the store. Called when the
     /// channel is taken off the list. `#208 persistent-cache`.

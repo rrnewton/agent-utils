@@ -80,7 +80,7 @@ import {childByClass,
   setHiddenIfChanged,
   setTextIfChanged,
   shownNode,} from "../view/dom/index.ts";
-import {SCREEN_TITLES, WELCOME_DISMISSED_KEY, createActionMenu, createChannelDirectoryView, createDeploymentWords, createChannelSelection, createChipsOverComposer, createControlBar, createEarlyTaps, createFreezeWatch, createClientDebug, CLIENT_DEBUG_COOKIE, createPromptsTray, createReaderRow, createReplySight, createPageNavigation, createScreens, createScreenShowing, createShellNotices, createPageVisibility, createUndoOffer, createUndoStamps, createWelcome, modHeld, mountDocumentListeners, mountKeyListeners, mountMenuOpeners, mountPageListeners, pageStep, swallow} from "../view/shell/index.ts";
+import {SCREEN_TITLES, WELCOME_DISMISSED_KEY, createActionMenu, createChannelDirectoryView, createDeploymentWords, createChannelSelection, createChipsOverComposer, createControlBar, createEarlyTaps, createFreezeWatch, createClientDebug, CLIENT_DEBUG_COOKIE, createPromptsTray, createReaderRow, createReplySight, createPageNavigation, createScreens, createScreenShowing, createGotoMessage, createShellNotices, createPageVisibility, createUndoOffer, createUndoStamps, createWelcome, modHeld, mountDocumentListeners, mountKeyListeners, mountMenuOpeners, mountPageListeners, pageStep, swallow} from "../view/shell/index.ts";
 import {KEYBOARD_SEND_PARTS,
   NEWLINE_KEYS,
   createComposerBoxes,
@@ -1146,6 +1146,9 @@ const shellNavigation = createPageNavigation({
   reopenDraftsList: () => {
     if (screens.screen() === "main" && screens.view() === "discord") draftsListRef?.reopen();
   },
+  // `#2927 goto-message`: read from the element, as the glossary's is; the box is made below.
+  gotoOpen: () => !el("goto-message").hidden,
+  closeGoto: () => gotoMessage.close(),
   closeDocument: () => documentsView.showList(),
   threadListBack: () => threadListBack(),
   leaveThread: () => leaveThread(),
@@ -1311,7 +1314,7 @@ const {
   deepLinkReaderMoved, deepLinkRefOf, deepLinkFromAddress, deepLinkFor, syncDeepLinkAddress,
   linkedRowShown, landOnDeepLink, waitForDeepLink, applyDeepLink, copyDeepLink, keepsInApp,
   messageLinkLabel, wireMessageLinks, onMessageLinkTap, linkJumpSpot, withLinkJumps,
-  arriveOnChannel, arriveAtPlace, jumpToMessageLink, jumpToSentMessage, returnFromLinkJump,
+  arriveOnChannel, arriveAtPlace, jumpToMessageLink, jumpToSentMessage, jumpToGotoRef, returnFromLinkJump,
   putBackOnSpot, pressViewSwitch, readEnteredChannel, changeSelectedChannel, showView,
 } = shellNavigation;
 
@@ -4168,6 +4171,7 @@ const keyboard = createKeyboardComposition({
   readModeSaid: () => READ_MODE_SAID[readModes.mode()],
   searchOpen: () => searchField.open(),
   setSearchOpen: (open) => setSearchOpen(open),
+  openGotoMessage: (drafts) => gotoMessage.open(drafts),
   setPinnedOnly: (on) => setPinnedOnly(on),
   linksOnly: () => searchField.links(),
   setLinksOnly: (on) => setLinksOnly(on),
@@ -4278,10 +4282,41 @@ const {
   highlightCopy, COPY_REFUSED, selectedText, channelOnScreen, viewKeys,
   voiceFromKeyboard, viewFromKeyboard, readModeFromKeyboard, filterFromKeyboard, undoFromKeyboard,
   writeKeys, composeFromKeyboard, writeFromKeyboard, newestFromComposer, channelKeys, stepChannel, pickChannel, channelPicked,
-  screenKeys, searchFromKeyboard, searchFromAnywhere, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
+  screenKeys, searchFromKeyboard, searchFromAnywhere, gotoMessageFromKeyboard, settingsFromKeyboard, closeHelp, keysFromKeyboard, replyOnScreen, onEscape,
   KEYMAP, singleKeys, keyDispatch, keyTimingInAddress, keyTiming, rowShortcuts, sayRowShortcut, keyHints,
   mountKeyTooltip,
 } = keyboard;
+
+// `#2927 goto-message`. The Go to message box: the server resolves the typed
+// reference (its tables live there), navigation takes the jump, and the box
+// is a `menu:goto` Back level through navigation's menu reading.
+const gotoMessage = createGotoMessage({
+  el: (id) => el(id),
+  selectedChannelId: () => String(selectedChannelId() || ""),
+  channelRead: (channel) => channelDirectory.channels().some((one) => String(one.id) === channel),
+  resolveRef: async (channel, ask) => {
+    const query = new URLSearchParams();
+    if ("url" in ask) query.set("url", ask.url);
+    else if ("slug" in ask) query.set("slug", ask.slug);
+    else {
+      query.set("kind", ask.kind);
+      query.set("n", String(ask.n));
+    }
+    const body = await api(`/api/v1/channels/${encodeURIComponent(channel)}/short-refs/resolve?${query}`);
+    return {
+      service: String(body.service || ""),
+      channelId: String(body.channel.id),
+      kind: String(body.kind || ""),
+      message: body.message ?? null,
+      thread: body.thread ?? null,
+    };
+  },
+  jump: (shortKind, ref, opts) => guardQuietly(jumpToGotoRef)(shortKind, ref, opts),
+  draftsOpen: () => Boolean(draftsListRef?.isOpen()),
+  scheduleBackSync: () => scheduleBackSync(),
+  settleFocus: () => settleFocus(),
+});
+gotoMessage.wire();
 
 // --- the canned prompts -------------------------------------------------------------------------
 //

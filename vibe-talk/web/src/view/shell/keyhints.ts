@@ -44,7 +44,9 @@ export const HINT_KEY_WORDS: Readonly<Record<string, string>> = {
  */
 export function chordWords(chord: KeyChord, mod: string, words: Readonly<Record<string, string>> = KEY_WORDS): string {
   const parts: string[] = [];
-  if (chord.mod) parts.push(mod);
+  // `#2927 goto-message`: Ctrl+Cmd on a Mac; off one, the way in is Ctrl+Alt.
+  if (chord.ctrlMeta) parts.push(appleKeyboard(mod) ? "Ctrl+Cmd" : "Ctrl+Alt");
+  else if (chord.mod) parts.push(mod);
   if (chord.alt) parts.push(appleKeyboard(mod) ? "Option" : "Alt");
   if (chord.shift) parts.push("Shift");
   const letter = /^[a-z]$/.test(chord.key);
@@ -54,6 +56,11 @@ export function chordWords(chord: KeyChord, mod: string, words: Readonly<Record<
 
 /** One chord as `aria-keyshortcuts` names it: "Control+S Meta+S" for a chord, as either key works. */
 export function chordShortcuts(chord: KeyChord): string[] {
+  // `#2927 goto-message`: both spellings of the chord, as both work.
+  if (chord.ctrlMeta) {
+    const key = /^[a-z]$/.test(chord.key) ? chord.key.toUpperCase() : chord.key;
+    return [`Control+Meta+${key}`, `Control+Alt+${key}`];
+  }
   const tail: string[] = [];
   if (chord.alt) tail.push("Alt");
   if (chord.shift) tail.push("Shift");

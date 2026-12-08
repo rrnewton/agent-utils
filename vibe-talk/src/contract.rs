@@ -1364,6 +1364,31 @@ pub struct PinnedThreadsResponse {
     pub notice: Option<String>,
 }
 
+/// What a typed reference names: `GET /api/v1/channels/{id}/short-refs/resolve`.
+/// `#2927 goto-message`.
+///
+/// The "Go to message" modal's one read: a short-reference number, a thread
+/// slug, or a pasted chat link resolved to the message or thread it names, in
+/// this server's ids, so the page can take the same jump a tapped short
+/// reference takes. Numbers resolve strictly in the channel named; a pasted
+/// link names its own channel, which the answer carries. A reference that
+/// resolves to nothing is refused with plain words for the modal, never a
+/// guess.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ShortRefResponse {
+    /// The channel the reference names, as configured here.
+    pub channel: ChannelInfo,
+    /// The chat service's key (`slack`, `discord`, `gchat`), as a drawn
+    /// link's mark names it.
+    pub service: String,
+    /// `message` or `thread`: which jump the page takes.
+    pub kind: String,
+    /// The message's id here; absent for a thread reference.
+    pub message: Option<String>,
+    /// The thread's root id; absent for a message on the channel's timeline.
+    pub thread: Option<String>,
+}
+
 /// One thread's layout, before its bodies: `GET
 /// /api/v1/channels/{id}/threads/{thread_id}/layout`. `#2385 vibe-talk-thread-open-layout-first`.
 ///
@@ -2558,6 +2583,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<LiveSummariesHealthEvent>(),
         // `#2919 thread-picker-pinned-paging`. Appended, for the same reason.
         generator.subschema_for::<PinnedThreadsResponse>(),
+        // `#2927 goto-message`. Appended, for the same reason.
+        generator.subschema_for::<ShortRefResponse>(),
     ]
 }
 

@@ -44,6 +44,8 @@ export type { CopiedPane, CopyEvent, HighlightCopy, HighlightCopyDependencies, M
 export { SCROLL_KEYS, createScrollKeys, pageStep } from "./scrollkeys.ts";
 export type { ScrollKeyEvent, ScrollKeys, ScrollKeysDependencies, ScrolledPane } from "./scrollkeys.ts";
 export { createScreenKeys } from "./screenkeys.ts";
+export { createGotoMessage } from "./gotomessage.ts";
+export type { GotoAsk, GotoMessage, GotoMessageDependencies, GotoResolved } from "./gotomessage.ts";
 export type { KeyPlace, ScreenKeys, ScreenKeysDependencies } from "./screenkeys.ts";
 export { createWriteKeys } from "./writekeys.ts";
 export type { WriteKeys, WriteKeysDependencies } from "./writekeys.ts";

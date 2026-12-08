@@ -24,9 +24,24 @@ function gotoData() {
   return { messages: [...data.messages, citing, ...fillers], threads: data.threads };
 }
 
+/** Two drafts off screen from the citing message: thread B's box and a reply to 204. */
+function twoDraftsStored() {
+  const epoch = Date.UTC(2026, 7, 19, 14, 5, 0);
+  const composerKey = JSON.stringify([CHANNEL.id, "spaces/A/threads/another"]);
+  return new Map([
+    ["vibe-talk.channel-drafts", JSON.stringify({ [composerKey]: "composer draft for B" })],
+    ["vibe-talk.voice.drafts", JSON.stringify({ 204: "draft words for 204" })],
+    ["vibe-talk.quick-reply-drafts", JSON.stringify({})],
+    ["vibe-talk.draft-ledger", JSON.stringify([
+      { kind: "composer", key: composerKey, channel: CHANNEL.id, at: epoch - 5 * 60_000 },
+      { kind: "reply", key: "204", channel: CHANNEL.id, at: epoch - 3 * 3_600_000 },
+    ])],
+  ]);
+}
+
 /** A page on `gotoData`'s channel, history kept, scrolled up to the citing message, refs seeded. */
-async function gotoPage({ platform = null } = {}) {
-  const page = newPage(new Map(), SCRIPT, (p) => {
+async function gotoPage({ platform = null, stored = new Map() } = {}) {
+  const page = newPage(stored, SCRIPT, (p) => {
     p.enableHistory();
     if (platform) p.setPlatform(platform);
   });
@@ -127,6 +142,29 @@ test("`#2927 goto-message`: a pasted chat link jumps to its message", async () =
   await untilDeepLink(page, () => rowWithId(page, "200")?.getAttribute("data-landed") === "true");
   assert.equal(page.el("goto-message").hidden, true);
   assert.equal(rowWithId(page, "200").getAttribute("data-landed"), "true");
+});
+
+test("`#2927 goto-message`: a jump taken over the Drafts list returns to it on Back, as a draft's own jump does", async () => {
+  const page = await gotoPage({ stored: twoDraftsStored() });
+  assert.equal(page.el("draft-chip").hidden, false, "fixture: the Draft chip is not up");
+  await page.el("draft-chip").click();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, false, "fixture: the Drafts list did not open");
+
+  await press(page, focused(page), "m", { ctrlKey: true, metaKey: true });
+  assert.equal(page.el("goto-message").hidden, false, "the chord did not open the box over the list");
+  assert.equal(page.el("drafts-list").hidden, true, "the list stayed up under the box");
+  await gotoEnter(page, "(:1863):");
+  await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
+  assert.equal(page.el("thread-heading").hidden, false, "the jump did not open the thread");
+
+  await page.browserBack();
+  await untilDeepLink(page, () => page.el("thread-heading").hidden && page.el("drafts-list").hidden === false);
+  assert.equal(page.el("drafts-list").hidden, false, "Back did not reopen the Drafts list");
+  await page.browserBack();
+  await page.settle();
+  assert.equal(page.el("drafts-list").hidden, true, "the second Back left the list up");
+  assert.equal(page.left, false, "Back left the app");
 });
 
 test("`#2927 goto-message`: what resolves to nothing stays in the open modal with plain words and moves nothing", async () => {

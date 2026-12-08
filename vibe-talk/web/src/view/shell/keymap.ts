@@ -88,6 +88,8 @@ export interface KeymapActs<Target> {
   jumpList(target: Target, end: boolean): unknown;
   searchFromAnywhere(): unknown;
   searchFromKeyboard(): unknown;
+  /** `#2927 goto-message`. Open the Go to message box, from anywhere. */
+  gotoMessageFromKeyboard(): unknown;
   settingsFromKeyboard(): unknown;
   keysFromKeyboard(): unknown;
   stepFromKeyboard(target: Target, direction: number, held?: boolean): unknown;
@@ -153,7 +155,7 @@ export interface KeymapActs<Target> {
 export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Target>[] {
   const {
     modKeyName, manyChatServices, chatServiceName, threadOrderWords, minCollapsedLines, maxCollapsedLines, keyContext,
-    pressRowButton, onEscape, placeFromKeyboard, listEdge, jumpList, searchFromAnywhere, searchFromKeyboard,
+    pressRowButton, onEscape, placeFromKeyboard, listEdge, jumpList, searchFromAnywhere, searchFromKeyboard, gotoMessageFromKeyboard,
     settingsFromKeyboard, keysFromKeyboard, stepFromKeyboard, stepChannel, pickChannel, openFromKeyboard,
     threadFromKeyboard, threadOutFromKeyboard, stepReadingFromKeyboard, threadStripFromKeyboard, columnFromKeyboard, replyFromKeyboard, quoteFromKeyboard,
     menuFromKeyboard, readFromKeyboard, detailsFromKeyboard, copyLinkFromKeyboard, deepLinkFromKeyboard, standalone,
@@ -215,6 +217,20 @@ export function createKeymap<Target>(acts: KeymapActs<Target>): KeymapBinding<Ta
         `${modKeyName()}+S, which searched until now, goes to the message box`,
       controls: ["search-toggle"],
       run: (event) => (modHeld(event) ? searchFromAnywhere() : searchFromKeyboard()),
+    },
+    {
+      // `#2927 goto-message`. Ctrl+Cmd+M on a Mac (Cmd+M alone is the
+      // browser's minimise), Ctrl+Alt+M off one, heard first at the window
+      // as the search's chord is, so it opens whatever holds the focus.
+      group: KEYS_PAGE,
+      chords: [{ key: "m", mod: true, ctrlMeta: true }, { key: "m", mod: true, alt: true }],
+      everywhere: true,
+      does: () => `Go to a message by its number: ${modKeyName() === "Cmd" ? "Ctrl+Cmd+M" : "Ctrl+Alt+M"} opens a box ` +
+        "to paste a number, a short reference or a message link into, from anywhere, a message box included. " +
+        "Enter jumps to it, expanded and highlighted as a tapped reference lands, and Back returns. " +
+        "The Go to message button on the bar does the same",
+      controls: ["goto-message-open"],
+      run: () => gotoMessageFromKeyboard(),
     },
     {
       // `#262 search-load-older`. The field's own handler, which marks the hits and walks back.

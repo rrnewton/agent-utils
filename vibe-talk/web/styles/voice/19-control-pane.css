@@ -748,3 +748,92 @@
 :root[data-reader="hidden"][data-pane="discord"][data-bar-placement="top"]:not([data-call]):not([data-read-active]):not([data-read-stop]) #dock {
   display: none;
 }
+
+/* `#2927 goto-message`. The Go to message box: a centred card over a dimmed
+ * page, at the modal level. On a phone it sits high enough that the keyboard
+ * it raises does not cover the field. */
+#goto-message {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal);
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  padding: max(4rem, env(safe-area-inset-top)) 1rem 1rem;
+  background: color-mix(in srgb, var(--shadow) 45%, transparent);
+}
+
+#goto-message[hidden] {
+  display: none;
+}
+
+.goto-message-card {
+  width: min(24rem, 100%);
+  padding: 1rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.9rem;
+  background: var(--dock);
+  box-shadow: 0 0.8rem 2rem color-mix(in srgb, var(--shadow) 40%, transparent);
+}
+
+.goto-message-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 0.6rem;
+}
+
+.goto-message-title {
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+.goto-message-label {
+  display: block;
+  margin-bottom: 0.35rem;
+  font-size: 0.9rem;
+}
+
+.goto-message-field {
+  width: 100%;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.7rem;
+  font-size: 1.1rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+  background: var(--theirs);
+  color: inherit;
+}
+
+.goto-message-field[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
+.goto-message-hint {
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+  opacity: 0.75;
+}
+
+.goto-message-error {
+  margin: 0.5rem 0 0;
+  font-size: 0.9rem;
+  color: var(--danger);
+}
+
+.goto-message-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 0.8rem;
+}
+
+.goto-message-go {
+  min-width: 4.5rem;
+  min-height: 2.75rem;
+  padding: 0.4rem 1rem;
+  font-size: 1rem;
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+  background: var(--theirs);
+  color: inherit;
+}

@@ -28,6 +28,8 @@ export interface ScreenKeysDependencies<Pane> {
   searchOpen(): boolean;
   /** Open or close the search. */
   setSearchOpen(open: boolean): void;
+  /** Open the Go to message box (`#2927 goto-message`); whether it opened. `drafts`: it opened over the Drafts list. */
+  openGotoMessage(drafts?: boolean): boolean;
   /** The names of the menus open over the page (a ⋯ menu, the pace popover, the prompts tray, ...). */
   openMenus(): Iterable<string>;
   /** Close the open menu `name`; whether it was open. */
@@ -99,6 +101,15 @@ export interface ScreenKeys {
    * too, where there is nothing to search: the chord is never the browser's.
    */
   searchFromAnywhere(): boolean;
+  /**
+   * Ctrl+Cmd+M (Ctrl+Alt+M off a Mac): the Go to message box, from anywhere
+   * (`#2927 goto-message`). As the search's chord: open menus close first,
+   * Settings and Help are left as their Back leaves them, and the chord is
+   * taken wherever it is pressed, on sign-in too, where there is nothing to
+   * jump to. A reply open in a list stays open; the box is over the list it
+   * is in, and the jump keeps its Back level.
+   */
+  gotoMessageFromKeyboard(): boolean;
   /**
    * "," and Ctrl+, (Cmd+,): Settings, from the screens the gear is on (the main one and sign-in), and
    * back out of Settings or Help to where the reader was, as Back takes them. Every control in Settings
@@ -203,6 +214,16 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
       searchFromKeyboard();
       return true;
     },
+    gotoMessageFromKeyboard() {
+      // Every menu but the box itself: pressed again while it is open, the
+      // box keeps its text and takes the focus back, as the search does.
+      // `#2884`: over the Drafts list, the jump's Back reopens it.
+      const drafts = deps.openMenus().includes("menu:drafts");
+      for (const name of deps.openMenus()) if (name !== "menu:goto") deps.closeOpenMenu(name);
+      if (screens.screen() === "settings" || screens.screen() === "help") deps.closeSettings();
+      if (screens.screen() === "main") deps.openGotoMessage(drafts);
+      return true;
+    },
     settingsFromKeyboard() {
       if (screens.screen() === "settings" || screens.screen() === "help") {
         deps.closeSettings();
@@ -227,6 +248,8 @@ export function createScreenKeys<Pane>(deps: ScreenKeysDependencies<Pane>): Scre
     goBack,
     onEscape(event, target) {
       if (deps.closeRowMenuOnEscape(event)) return true;
+      // `#2927 goto-message`. The Go to message box, over everything it opened over.
+      if (deps.closeOpenMenu("menu:goto")) return true;
       // `#1038 documents-outline-popup`. The document outline, before the rest.
       if (deps.closeOpenMenu("menu:outline")) return true;
       // The pace popover and the prompts tray, as the back gesture closes them (`#304 back-gesture-in-app`).

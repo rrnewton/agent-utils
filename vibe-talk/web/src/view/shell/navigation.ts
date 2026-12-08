@@ -302,6 +302,12 @@ export interface PageNavigationDependencies<Column, ThreadLike, Pane> {
   draftsListOpen?(): boolean;
   closeDraftsList?(): boolean;
   reopenDraftsList?(): void;
+   * Whether the Go to message box is up, and its close (`#2927 goto-message`):
+   * its `menu:goto` level, so one Back closes the box alone. Unwired, there
+   * is no box.
+   */
+  gotoOpen?(): boolean;
+  closeGoto?(): boolean;
   /** Close the open document one step: the previous one, or its list. */
   closeDocument(): void;
   threadListBack(): void;
@@ -552,6 +558,13 @@ export interface PageNavigation {
   jumpFromPopout(ref: MessageLinkRef, shortKind?: string | null): Promise<void>;
   /** `#2080`: a link whose mark this page cannot read: say so persistently, with Reload. */
   showStaleLinkFailure(): void;
+  /**
+   * `#2927 goto-message`: jump to what a typed reference names — a short
+   * reference's jump for `shortKind` "thread"/"email", a message link's
+   * otherwise — from the channel's view, the call's, or Documents, as one
+   * Back level.
+   */
+  jumpToGotoRef(shortKind: "thread" | "email" | null, ref: MessageLinkRef, opts?: { drafts?: boolean }): Promise<void>;
   returnFromLinkJump(): void;
   putBackOnSpot(spot: NavLinkSpot): boolean;
   pressViewSwitch(): void;
@@ -646,6 +659,8 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (deps.glossaryOpen?.()) open.push("menu:glossary");
     // `#2884 vibe-talk-scheduled-send-and-drafts-list`. The Drafts list, over all of it.
     if (deps.draftsListOpen?.()) open.push("menu:drafts");
+    // `#2927 goto-message`. The Go to message box covers what it opened over.
+    if (deps.gotoOpen?.()) open.push("menu:goto");
     return open;
   }
 
@@ -681,6 +696,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     if (name === "menu:dismissed" && !el("dismissed-send-popout").hidden) return deps.closeDismissedPopout();
     if (name === "menu:glossary") return deps.glossaryOpen?.() ? Boolean(deps.closeGlossary?.()) : false;
     if (name === "menu:drafts") return deps.draftsListOpen?.() ? Boolean(deps.closeDraftsList?.()) : false;
+    if (name === "menu:goto") return deps.gotoOpen?.() ? Boolean(deps.closeGoto?.()) : false;
     if (name === "menu:outline") {
       if (deps.closeDocumentOutline) return deps.closeDocumentOutline();
       const toggle = el("doc-outline-open");
@@ -1460,10 +1476,10 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       });
     }
     if (kind === "email" && ref.message && ref.channel === here && deps.rowHolding(ref.message)) {
-      return jumpToHeldMessage(ref, tapSpot(from), opts.linked !== false);
+      return jumpToHeldMessage(ref, draftSpot(tapSpot(from), opts), opts.linked !== false);
     }
     if (kind === "email") {
-      const spot = tapSpot(from);
+      const spot = draftSpot(tapSpot(from), opts);
       return deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { view: "flat", center: true, ...opts }));
     }
     return jumpToMessageLink(ref, from, opts);
@@ -1774,6 +1790,40 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
     const { spot, enter } = channelEntryFor(ref);
     await deps.inColumn(deps.mainColumn(), () => jumpFromSpot(ref, spot, { stay: true, enter }));
+  }
+
+  /**
+   * Jump to what a typed reference names (`#2927 goto-message`): the jump a
+   * tap on that reference would take — a short reference's for a typed
+   * number or slug, a message link's for a pasted link — from wherever the
+   * reader is. On the channel's view those jumps are taken as they stand,
+   * spot and all (`tapSpot(null)` is the reader's place). From the call's
+   * view or Documents the channel's view comes up inside the jump, as a sent
+   * card's does, and Back returns there.
+   */
+  async function jumpToGotoRef(shortKind: "thread" | "email" | null, ref: MessageLinkRef,
+    opts: { drafts?: boolean } = {}): Promise<void> {
+    if (deps.screens().screen() !== "main") return undefined;
+    const fromDocs = deps.screens().view() === "docs";
+    const fromCall = deps.screens().view() !== "discord" && !fromDocs;
+    if (!fromCall && !fromDocs) {
+      // `#2884`: taken from the Drafts list, the jump's Back reopens it.
+      if (shortKind) { await jumpToShortRef(shortKind, ref, null, opts); return undefined; }
+      await jumpToMessageLink(ref, null, opts);
+      return undefined;
+    }
+    const spot: NavLinkSpot = fromDocs
+      ? { place: null, column: "main", pinned: false, anchor: null, offset: 0, focus: deepLinks.focus(), docs: true }
+      : { place: null, column: "main", pinned: false, anchor: null, offset: 0, focus: deepLinks.focus(), call: true };
+    const enter = async (): Promise<void> => {
+      deps.settleUiState();
+      showView("discord");
+      if (String(deps.selectedChannelId()) === ref.channel) await readEnteredChannel(deps.viewRestored());
+    };
+    return deps.inColumn(deps.mainColumn(), async () => {
+      await jumpFromSpot(ref, spot, shortKind === "email" ? { view: "flat", center: true, enter } : { enter });
+      if (shortKind === "thread") await highlightThreadRoot(ref.channel);
+    });
   }
 
   /**
@@ -2271,7 +2321,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     noteDeepLinkReaderMove, deepLinkReaderMoved, deepLinkRefOf, deepLinkFromAddress, deepLinkFor,
     syncDeepLinkAddress, linkedRowShown, landOnDeepLink, waitForDeepLink, applyDeepLink, copyDeepLink,
     keepsInApp, messageLinkLabel, wireMessageLinks, onMessageLinkTap, linkJumpSpot, withLinkJumps,
-    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToChannel, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, jumpFromPopout,
+    arriveOnChannel, arriveAtPlace, jumpToDocumentLink, documentBack, jumpToMessageLink, jumpToDrawnMessage, jumpToThread, jumpToChannel, jumpToMessageInPlace, jumpToMessageInView, jumpToSentMessage, jumpFromPopout, jumpToGotoRef,
     showStaleLinkFailure, returnFromLinkJump, putBackOnSpot, pressViewSwitch, readEnteredChannel, changeSelectedChannel, showView,
   };
 }

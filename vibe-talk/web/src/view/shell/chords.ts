@@ -11,6 +11,13 @@ export interface KeyChord {
   readonly mod?: boolean;
   readonly alt?: boolean;
   readonly shift?: boolean;
+  /**
+   * Ctrl and Cmd held together, without Alt (`#2927 goto-message`): the one
+   * chord that is neither `mod` alone (Cmd+M minimises on a Mac before the
+   * page can answer) nor an `alt` chord. Carried with `mod`, so every
+   * `mod`-only reading of a chord still treats it as a modified key.
+   */
+  readonly ctrlMeta?: boolean;
 }
 
 /** A keydown, as far as these read it. */
@@ -74,7 +81,9 @@ export const appleKeyboard = (mod: string): boolean => mod === "Cmd";
 
 /** Whether `chord` is the key `event` reports. Shift counts for letters and named keys only. */
 export function chordMatches(chord: KeyChord, event: KeyEvent): boolean {
-  if (Boolean(chord.mod) !== modHeld(event) || Boolean(chord.alt) !== Boolean(event.altKey)) return false;
+  if (chord.ctrlMeta) {
+    if (!event.ctrlKey || !event.metaKey || event.altKey) return false;
+  } else if (Boolean(chord.mod) !== modHeld(event) || Boolean(chord.alt) !== Boolean(event.altKey)) return false;
   if (/^[a-z]$/.test(chord.key)) {
     return Boolean(chord.shift) === Boolean(event.shiftKey) && isLetterKey(event, chord.key);
   }
