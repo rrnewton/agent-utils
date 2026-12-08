@@ -264,7 +264,10 @@ impl StopContext {
 }
 
 pub(crate) fn stop_reason(error: &impl std::fmt::Display) -> String {
-    let reason = error.to_string();
+    // Defence in depth (#2743 r7): the reason can embed a stored
+    // record error; token-shaped runs and token-bearing paths mask
+    // through the shared scan like every other stderr text.
+    let reason = crate::subagents::display_token_shapes(&error.to_string());
     if reason.trim().is_empty() {
         "stop refused without a reason".to_owned()
     } else {

@@ -182,6 +182,31 @@ fn generation_label(token: &str) -> String {
     }
 }
 
+/// Replace boundary-delimited occurrences of a known token with its
+/// marker, whatever its length (a short generation like 200-2 is a
+/// token when the document carries it).
+fn replace_known_token(text: &str, token: &str) -> String {
+    if token.is_empty() || !text.contains(token) {
+        return text.to_owned();
+    }
+    let boundary = |c: Option<char>| !matches!(c, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(token) {
+        let before = rest[..at].chars().next_back();
+        let after = rest[at + token.len()..].chars().next();
+        out.push_str(&rest[..at]);
+        if boundary(before) && boundary(after) {
+            out.push_str(&crate::subagents::token_marker(token));
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[at + token.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// An archive entry (`NAME-<token>`) as text may show it: the token
 /// part masks fail-closed (a `stale-<record sha256>` entry holds a
 /// digest and stays readable), the value itself only under
@@ -896,7 +921,20 @@ fn queue_state(generation: &Generation, message_id: &str) -> String {
             agent_queue::queue::MessageState::Cancelled => "cancelled",
         }
         .to_owned(),
-        Err(error) => format!("unreadable: {error}"),
+        Err(error) => {
+            // The queue error names the masked path; under
+            // --show-tokens the text form shows the raw one, like
+            // every other field (#2743 r7).
+            let shown = if crate::cli::tokens_shown() {
+                error.to_string().replace(
+                    &agent_queue::error::display_path(queue),
+                    &queue.display().to_string(),
+                )
+            } else {
+                error.to_string()
+            };
+            format!("unreadable: {shown}")
+        }
     }
 }
 
@@ -1027,11 +1065,37 @@ impl Entry {
         }
         if let Some(error) = &self.request.delivery_error {
             // Stored error text can embed a token value; mask it like
-            // printed JSON does, unless --show-tokens was given.
+            // printed JSON does: the entry's known tokens first
+            // (boundary-delimited, any length), then the shared scan,
+            // unless --show-tokens was given (#2743 r7).
             let error = if crate::cli::tokens_shown() {
                 error.clone()
             } else {
-                crate::subagents::display_token_shapes(error)
+                let mut known: Vec<&str> = self
+                    .request
+                    .target_token
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                match &self.resolution {
+                    Resolution::Revived { chain, .. } => {
+                        known.extend(chain.iter().map(String::as_str));
+                    }
+                    Resolution::NameReused {
+                        recorded_token,
+                        current_token,
+                        ..
+                    } => {
+                        known.push(recorded_token);
+                        known.push(current_token);
+                    }
+                    _ => {}
+                }
+                let mut masked = error.clone();
+                for token in known {
+                    masked = replace_known_token(&masked, token);
+                }
+                crate::subagents::display_token_shapes(&masked)
             };
             lines.push(format!("  last error: {}", one_line(&error, ERROR_CHARS)));
         } else if self.request.waiting() {

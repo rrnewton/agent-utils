@@ -282,6 +282,7 @@ fn the_module_names_only_reviewed_read_only_apis() {
     assert_eq!(
         paths_after(source, "agent_queue::"),
         expect(&[
+            "agent_queue::error::display_path",
             "agent_queue::fsio::atomic_temporary_name",
             "agent_queue::queue::MessageState::Cancelled",
             "agent_queue::queue::MessageState::Failed",
@@ -922,4 +923,73 @@ fn duplicate_archive_entries_of_one_generation_are_one_and_two_generations_are_a
         classify("lane", Some("100-1"), &registry, 0.0).class(),
         "ambiguous"
     );
+}
+
+#[test]
+fn stranded_text_last_error_masks_known_tokens_like_json() {
+    // #2743 r7 B-A/B-C: the text last-error line replaces the entry's
+    // known tokens (unshaped and short alike) like the JSON scrub,
+    // and nested .revives/.abandoned paths mask through the scan.
+    let fixture = Fixture::new("lasterror");
+    let (state, registry) = (fixture.state(), fixture.registry());
+    bridge(&state, "coord");
+    agent(&registry, "coord", "1-1", json!({}));
+    agent(&registry, "lane", "abc123xy", json!({}));
+    agent(&registry, "lane2", "200-2", json!({}));
+    let old = NOW - 24 * 60 * MINUTE;
+    let stuck = key(11);
+    write_json(
+        &state.join("requests").join(format!("{stuck}.json")),
+        &bound(
+            request(
+                &stuck,
+                "submitting",
+                old,
+                Some(
+                    "delivery failed for generation abc123xy at \
+                     /r/.revives/.abandoned/abc123xy-4242/state.json",
+                ),
+            ),
+            "lane",
+            "abc123xy",
+        ),
+    );
+    let short = key(12);
+    write_json(
+        &state.join("requests").join(format!("{short}.json")),
+        &bound(
+            request(
+                &short,
+                "submitting",
+                old + 1,
+                Some("generation 200-2 was replaced before delivery; x200-2 is a word"),
+            ),
+            "lane2",
+            "200-2",
+        ),
+    );
+    let report = report(&state, &registry, &options(true));
+    let text = &report.text;
+    assert!(
+        text.contains(&crate::subagents::token_marker("abc123xy")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            ".abandoned/{}/state.json",
+            crate::subagents::token_marker("abc123xy-4242")
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("abc123xy-4242"), "{text}");
+    // The short known generation masks in prose at boundaries only.
+    assert!(
+        text.contains(&format!(
+            "generation {} was replaced",
+            crate::subagents::token_marker("200-2")
+        )),
+        "{text}"
+    );
+    assert!(text.contains("x200-2 is a word"), "{text}");
+    assert!(!text.contains("generation abc123xy"), "{text}");
 }

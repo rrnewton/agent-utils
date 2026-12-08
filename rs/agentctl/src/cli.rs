@@ -3930,11 +3930,10 @@ pub(crate) fn set_tokens_shown(shown: bool) {
     SHOW_TOKENS.store(shown, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Replace every record-token value in a printed JSON tree with its marker:
-/// values under a token key (except the headless takeover nonce, whose holder
-/// compares it raw), former-generation lists, archive paths (split on the
-/// result's own agent name, so any token shape is covered), and any collected
-/// token embedded in another string such as a runtime home under an archive.
+/// Replace every record-token value in a printed JSON tree with its marker,
+/// classifying by meaning: token keys and token lists (the takeover nonce
+/// included), stored error text, archive paths, and any collected token
+/// embedded in another string such as a runtime home under an archive.
 pub(crate) fn redact_token_value_tree(value: &mut Value) {
     // Classification is by meaning, not by an enumerated key list
     // (#2743 r6): a key whose normalized form ends in `token` holds a
@@ -4004,6 +4003,13 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                         if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
                             tokens.push(token.to_owned());
                         }
+                        if let Some(items) = item.as_array() {
+                            for item in items {
+                                if let Some(token) = item.as_str().filter(|t| loader_valid(t)) {
+                                    tokens.push(token.to_owned());
+                                }
+                            }
+                        }
                     }
                     if matches!(
                         key.as_str(),
@@ -4024,12 +4030,35 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
             _ => {}
         }
     }
+    // Replace every boundary-delimited occurrence of a known token
+    // with its marker, whatever its length (#2743 r7): a short
+    // generation like 200-2 is a token when the document carries it.
+    // Boundaries keep substring collisions (x200-2) readable.
+    fn replace_known(text: &str, token: &str) -> String {
+        if token.is_empty() || !text.contains(token) {
+            return text.to_owned();
+        }
+        let boundary = |c: Option<char>| !matches!(c, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(at) = rest.find(token) {
+            let before = rest[..at].chars().next_back();
+            let after = rest[at + token.len()..].chars().next();
+            out.push_str(&rest[..at]);
+            if boundary(before) && boundary(after) {
+                out.push_str(&crate::subagents::token_marker(token));
+            } else {
+                out.push_str(token);
+            }
+            rest = &rest[at + token.len()..];
+        }
+        out.push_str(rest);
+        out
+    }
     fn scrub_string(text: &str, tokens: &[String], name: Option<&str>) -> String {
         let mut out = text.to_owned();
         for token in tokens {
-            if token.len() >= 8 && out.contains(token.as_str()) {
-                out = out.replace(token.as_str(), &crate::subagents::token_marker(token));
-            }
+            out = replace_known(&out, token);
         }
         // An archive component NAME-<token> in archive context (a path
         // through archive/, a registry-relative archive/ row, or an
@@ -4120,7 +4149,8 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                             continue;
                         }
                     }
-                    if is_token_list_key(key) || key == "chain" {
+                    if is_token_list_key(key) || key == "chain" || normalized(key).contains("token")
+                    {
                         if let Some(items) = item.as_array_mut() {
                             for entry in items.iter_mut() {
                                 if let Some(token) = entry
@@ -9491,7 +9521,11 @@ mod tests {
             "token_value": token,
             "recordToken": token,
             "tokens": [token],
+            "token_list": ["abc123xy"],
+            "tokensList": [token],
             "headless": {"takeover": {"token": token}},
+            "short": {"token": "200-2", "note": "generation 200-2 was replaced; x200-2 is a word"},
+            "dashed": {"name": "my-worker", "archive": format!("/r/archive/my-worker-{token}")},
             "error": format!("generation {token} was replaced; see .revives/abc123xy/new/agent.json"),
             "message_id": token,
             "token_env": "AGENT_TOKEN",
@@ -9505,6 +9539,24 @@ mod tests {
         assert_eq!(parsed["token_value"], json!(marker));
         assert_eq!(parsed["recordToken"], json!(marker));
         assert_eq!(parsed["tokens"][0], json!(marker));
+        assert_eq!(
+            parsed["token_list"][0],
+            json!(crate::subagents::token_marker("abc123xy"))
+        );
+        assert_eq!(parsed["tokensList"][0], json!(marker));
+        // A short known token masks in prose at boundaries only.
+        assert_eq!(
+            parsed["short"]["note"],
+            json!(format!(
+                "generation {} was replaced; x200-2 is a word",
+                crate::subagents::token_marker("200-2")
+            ))
+        );
+        // A dashed agent name keeps the token's own marker, once.
+        assert_eq!(
+            parsed["dashed"]["archive"],
+            json!(format!("/r/archive/my-worker-{marker}"))
+        );
         assert_eq!(parsed["headless"]["takeover"]["token"], json!(marker));
         assert!(
             parsed["error"].as_str().unwrap().contains(&marker),
