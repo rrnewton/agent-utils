@@ -945,7 +945,9 @@ fn assess(observed: Observed, options: HealthOptions) -> Health {
         ));
     }
     // Duplicate suppression (chat-fallback-dedup) holds only identical sends, distinctly
-    // from pacing: name it so a held duplicate is not read as a pacing stall.
+    // from pacing: name it so a held duplicate is not read as a pacing stall. Status
+    // lists a hold only once a third identical attempt recorded its trip, so two
+    // identical sends alone never degrade health.
     let identical_holds = status["reply_breaker"]["identical_holds"]
         .as_array()
         .map_or(0, Vec::len);
@@ -1441,6 +1443,34 @@ mod tests {
             health
                 .text
                 .contains("held back by the host listing budget for 43"),
+            "{}",
+            health.text
+        );
+    }
+
+    #[test]
+    fn an_identical_send_hold_degrades_health_only_once_it_trips() {
+        // chat-fallback-dedup: two identical sends are allowed repeats, so the status
+        // a bridge reports for them (no identical hold) is ok; health degrades only
+        // for a recorded trip's hold.
+        let mut observed = healthy();
+        observed.status["reply_breaker"]["identical_holds"] = json!([]);
+        assert_eq!(assess(observed, options()).verdict, "ok");
+
+        let mut observed = healthy();
+        observed.status["reply_breaker"]["identical_holds"] = json!([{
+            "channel_id": "C1",
+            "thread_id": "spaces/example/threads/one",
+            "body_hash": "0".repeat(64),
+            "at_millis": NOW - 1_000,
+            "held_until_millis": NOW + 500_000,
+            "held_for_seconds": 500,
+            "identical_sends": 2,
+        }]);
+        let health = assess(observed, options());
+        assert_eq!(health.verdict, "degraded", "{}", health.text);
+        assert!(
+            health.text.contains("held by duplicate suppression"),
             "{}",
             health.text
         );

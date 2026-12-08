@@ -2936,10 +2936,15 @@ impl ReplyBreakerRecord {
         (in_window.len(), frees_at)
     }
 
-    /// The sends of one thread with body hash `body_hash` that count as identical at `now`
-    /// (pending, or within the runaway window), oldest first, and when an identical send
-    /// is next admitted: the moment enough of them have left the window for the count to
-    /// fall below the threshold (`None` while it already is).
+    /// The sends of one thread with body hash `body_hash` that count as identical at `now`,
+    /// oldest first, and when an identical send is next admitted: the moment enough of them
+    /// have left the window for the count to fall below the threshold (`None` while it
+    /// already is). A pending reservation counts only within the window, unlike the rate
+    /// budget: a live send attempt refreshes its reservation's stamp when it retries, so a
+    /// pending stamp older than the window is an orphan whose send, if it landed at all,
+    /// landed around that stamp and has aged out exactly as a completed send would; counting
+    /// it at any age would hold identical sends forever with a release already in the past
+    /// (chat-fallback-dedup).
     fn identical_window_of(
         &self,
         channel_id: &str,
@@ -2954,7 +2959,7 @@ impl ReplyBreakerRecord {
                 send.channel_id == channel_id
                     && send.thread_id == thread_id
                     && send.body_hash.as_deref() == Some(body_hash)
-                    && (send.pending || now.saturating_sub(send.at_millis) < RUNAWAY_WINDOW_MILLIS)
+                    && now.saturating_sub(send.at_millis) < RUNAWAY_WINDOW_MILLIS
             })
             .map(|send| send.at_millis)
             .collect();
@@ -14194,8 +14199,11 @@ still skipped, but a block under an old number that is out of view then could re
                     message.thread_id,
                     RUNAWAY_WINDOW_MILLIS / 60_000,
                 );
+                // Written only when this attempt recorded the trip: a retry while held
+                // changes nothing in the record, so it rewrites nothing (the trip's stamp
+                // is the stable time status, health and the owner alarm key on).
+                self.write_reply_breaker(&record)?;
             }
-            self.write_reply_breaker(&record)?;
             return Err(ChatRuntimeError::invalid(format!(
                 "chat reply held: duplicate suppression: thread {} already sent {identical} \
 identical replies in {} minutes (limit {IDENTICAL_REPLY_THRESHOLD} identical sends per {} \
@@ -14416,30 +14424,29 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
                     }
                 }
                 // Identical-send holds (chat-fallback-dedup), distinct from pacing: each
-                // (thread, body) at the threshold, when it next admits an identical send.
-                let mut identical_groups = BTreeSet::new();
-                for send in &record.sends {
-                    if let Some(hash) = &send.body_hash {
-                        identical_groups.insert((
-                            send.channel_id.clone(),
-                            send.thread_id.clone(),
-                            hash.clone(),
-                        ));
+                // (thread, body) whose third identical send was actually attempted and
+                // recorded a trip, while it still holds. The count alone is no hold: two
+                // identical sends are allowed repeats, so a (thread, body) at the count
+                // with no trip is listed nowhere here, degrades no health and alarms
+                // nobody. `at_millis` is the trip's recorded stamp, stable across calls,
+                // which the owner alarm's told-once handle keys on.
+                let mut identical_trips: BTreeMap<(String, String, String), u64> = BTreeMap::new();
+                for trip in &record.trips {
+                    if let Some(hash) = &trip.body_hash {
+                        identical_trips
+                            .entry((
+                                trip.channel_id.clone(),
+                                trip.thread_id.clone(),
+                                hash.clone(),
+                            ))
+                            .and_modify(|at| *at = (*at).min(trip.at_millis))
+                            .or_insert(trip.at_millis);
                     }
                 }
-                for (channel_id, thread_id, body_hash) in identical_groups {
+                for ((channel_id, thread_id, body_hash), at_millis) in identical_trips {
                     let (identical, release) =
                         record.identical_window_of(&channel_id, &thread_id, &body_hash, now);
                     if let Some(release) = release {
-                        let at_millis = record
-                            .trips
-                            .iter()
-                            .find(|trip| {
-                                trip.channel_id == channel_id
-                                    && trip.thread_id == thread_id
-                                    && trip.body_hash.as_deref() == Some(body_hash.as_str())
-                            })
-                            .map_or(now, |trip| trip.at_millis);
                         identical_holds.push(serde_json::json!({
                             "channel_id": channel_id,
                             "thread_id": thread_id,
@@ -14478,7 +14485,9 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
     /// epoch: `None` when neither brake applies. Rate pacing (#2420 D1) releases when the
     /// thread's window frees a slot; the identical-send hold (chat-fallback-dedup)
     /// releases when the oldest identical send leaves the runaway window. The later of
-    /// the two governs.
+    /// the two governs. This is the gate's view for this key's waiting reply, so it
+    /// answers for a third identical reply before its first attempt trips; status,
+    /// health and the owner alarm report a hold only once that attempt records a trip.
     pub(crate) fn reply_breaker_release_for_key(&self, key: &str) -> Result<Option<u64>> {
         let request = self.read_request(key)?;
         let record = self.read_reply_breaker()?;
@@ -40695,6 +40704,25 @@ reply reservations (limit 8 per 60 s); this reply goes when the window frees a s
                 .expect("identical send passes")
                 .is_some());
         }
+        // Two identical sends alone are no hold: status lists no identical hold and
+        // records no trip before the third attempt, however often it is read, so
+        // health stays ok and the owner alarm stays silent (chat-fallback-dedup).
+        for _ in 0..2 {
+            assert_eq!(
+                state.status().expect("status")["reply_breaker"]["identical_holds"],
+                serde_json::json!([]),
+                "two identical sends listed as a hold before any trip"
+            );
+        }
+        assert!(
+            state
+                .read_reply_breaker()
+                .expect("breaker")
+                .trips
+                .iter()
+                .all(|trip| trip.body_hash.is_none()),
+            "no identical trip before the third attempt"
+        );
         // The third identical send is held, naming its release.
         assert!(state
             .publish_one(&keys[2], &mut transport)
@@ -40748,8 +40776,26 @@ reply reservations (limit 8 per 60 s); this reply goes when the window frees a s
             Some(release)
         );
         assert!(error.contains(&release.to_string()), "{error}");
-        // A retry while held records no second trip (the owner alarm keys on the trip).
+        // The hold's time is the trip's recorded stamp, the same on every read: the
+        // owner alarm's told-once handle keys on it, so it must never be the time of
+        // the read (chat-fallback-dedup).
+        assert_eq!(holds[0]["at_millis"], identical_trips[0].at_millis);
+        for _ in 0..2 {
+            assert_eq!(
+                state.status().expect("status")["reply_breaker"]["identical_holds"][0]["at_millis"],
+                identical_trips[0].at_millis,
+                "the hold's time changed between status reads"
+            );
+        }
+        // A retry while held records no second trip (the owner alarm keys on the trip)
+        // and rewrites nothing: the breaker file is byte-identical afterwards.
+        let breaker_bytes = fs::read(root.join("reply-breaker.json")).expect("breaker bytes");
         assert!(state.publish_one(&keys[2], &mut transport).is_err());
+        assert_eq!(
+            fs::read(root.join("reply-breaker.json")).expect("breaker bytes after retry"),
+            breaker_bytes,
+            "a held retry rewrote the breaker record"
+        );
         assert_eq!(
             state
                 .read_reply_breaker()
@@ -40799,6 +40845,83 @@ reply reservations (limit 8 per 60 s); this reply goes when the window frees a s
                 .filter(|submission| submission.2.contains(body))
                 .count(),
             3
+        );
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// chat-fallback-dedup: a pending identical reservation orphaned during `Sending`
+    /// counts only while it is fresh. One completed identical send plus a fresh orphan
+    /// holds the next identical send; the same orphan aged past the runaway window no
+    /// longer counts, so the held send goes instead of waiting on a release in the past.
+    #[test]
+    fn an_orphaned_pending_identical_reservation_expires_with_the_window() {
+        let root = temporary("reply-breaker-orphan");
+        let state = BridgeState::initialize(&root, config()).expect("initialize state");
+        let keys = same_thread_reply_requests(&state, 2);
+        let body = "the deploy is green and every check passed";
+        for key in &keys {
+            let nonce = state.read_request(key).expect("request").reply_nonce;
+            state
+                .capture_replies(
+                    key,
+                    &format!("<CHAT_REPLY_{nonce}_2>\n{body}\n</CHAT_REPLY_{nonce}_2>"),
+                )
+                .expect("capture identical reply");
+        }
+        let mut transport = FakeReplyTransport::default();
+        assert!(state
+            .publish_one(&keys[0], &mut transport)
+            .expect("answer")
+            .is_some());
+        assert!(state
+            .publish_one(&keys[0], &mut transport)
+            .expect("first identical send")
+            .is_some());
+        // An orphaned reservation for the same body: pending, naming no live reply.
+        let message = state.read_request(&keys[0]).expect("request").message;
+        let mut record = state.read_reply_breaker().expect("breaker");
+        record.sends.push(ThreadEvent {
+            channel_id: message.channel_id.clone(),
+            thread_id: message.thread_id.clone(),
+            at_millis: unix_millis(),
+            send_request_id: Some(random_operation_uuid().expect("operation id")),
+            pending: true,
+            body_hash: Some(reply_body_hash(body)),
+        });
+        state.write_reply_breaker(&record).expect("write orphan");
+        // Completed plus fresh orphan is two: the next identical send is held.
+        assert!(state
+            .publish_one(&keys[1], &mut transport)
+            .expect("second answer")
+            .is_some());
+        let error = state
+            .publish_one(&keys[1], &mut transport)
+            .expect_err("a fresh orphan counts toward the identical hold")
+            .to_string();
+        assert!(
+            error.contains("chat reply held: duplicate suppression"),
+            "{error}"
+        );
+        // Age only the orphan past the window: it expires, and the send goes.
+        let mut record = state.read_reply_breaker().expect("breaker");
+        let orphan = record
+            .sends
+            .iter_mut()
+            .find(|send| send.pending && send.body_hash.as_deref() == Some(&reply_body_hash(body)))
+            .expect("orphan");
+        orphan.at_millis = unix_millis().saturating_sub(RUNAWAY_WINDOW_MILLIS + 1_000);
+        state.write_reply_breaker(&record).expect("age orphan");
+        assert!(state
+            .publish_one(&keys[1], &mut transport)
+            .expect("the expired orphan no longer holds the identical send")
+            .is_some());
+        assert_eq!(
+            transport
+                .submissions
+                .iter()
+                .filter(|submission| submission.2.contains(body))
+                .count(),
+            2
         );
         fs::remove_dir_all(root).expect("cleanup");
     }

@@ -2028,7 +2028,12 @@ and the held reply goes again once the window passes. Attempts fail with a
 `chat reply held: duplicate suppression` error naming the release; `chat
 status` reports the bound as `identical_threshold` and
 `identical_window_seconds` and each live hold in `identical_holds` (thread,
-`body_hash`, `identical_sends`, `held_until_millis`). Deleting
+`body_hash`, `identical_sends`, `held_until_millis`). A hold is reported
+only once a third identical attempt has tripped: two identical sends alone
+list no hold, degrade no health and alarm nobody, and the hold's
+`at_millis` is the trip's recorded time. A pending reservation orphaned by
+a crash during a send counts toward the identical bound only while it is
+inside the window, as a completed send would. Deleting
 `reply-breaker.json` clears these holds with the rest of the budget history.
 
 To clear the pacing early, first confirm that no reply loop is running, then

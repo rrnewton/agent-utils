@@ -18845,6 +18845,101 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         fs::remove_dir_all(root).ok();
     }
 
+    /// chat-fallback-dedup: the identical-send owner alarm keys on the recorded trip,
+    /// never on the time of a watch step. Two identical sends warn nobody however many
+    /// steps pass; the third attempt trips, the owner is told once, and later steps
+    /// tell nobody again.
+    #[test]
+    fn two_identical_sends_alarm_nobody_and_the_trip_alarms_once() {
+        use crate::chat_runtime::tests as runtime;
+        let fixture = crate::subagents::tests::Fixture::new();
+        let root = runtime::temporary("identical-alarm");
+        let state = BridgeState::initialize(&root, runtime::config()).expect("initialize state");
+        let keys = runtime::same_thread_reply_requests(&state, 3);
+        let body = "the deploy is green and every check passed";
+        for (index, key) in keys.iter().enumerate() {
+            let alias = format!("{:03}", index + 1);
+            assert!(
+                state
+                    .prompt(key, "")
+                    .expect("prompt")
+                    .contains(&format!("<CHAT_REPLY_{alias}>")),
+                "alias {alias} assigned"
+            );
+            state
+                .submit_reply(key, &alias, body)
+                .expect("store identical reply");
+        }
+        let sends = root.join("sent-sends");
+        let mut transport = recording_send_helper(&root, &sends, true);
+        for key in &keys[..2] {
+            assert!(state
+                .publish_one(key, &mut transport)
+                .expect("fixture answer")
+                .is_some());
+            assert!(state
+                .publish_one(key, &mut transport)
+                .expect("identical send passes")
+                .is_some());
+        }
+        let source = crate::chat_transcript::SharedReplySource::default();
+        *source.lock().unwrap() = Some(crate::chat_transcript::ReplySource {
+            path: Some("/t/s-1.jsonl".into()),
+            evidence: "process 7 names it".into(),
+            discovered: false,
+            unbound_session: None,
+            session_history: false,
+            headless_log: false,
+        });
+        let state = state
+            .with_transcript_replies(Box::new(FollowedEmpty))
+            .with_reply_source(source);
+        let stop = StopState::default();
+        let manager = fixture.manager();
+        let delivery = DrainOptions {
+            ready_timeout: Duration::ZERO,
+            ..DrainOptions::default()
+        };
+        let mut watch = reply_source::ReplySourceWatch::default();
+        let mut roots = RecordingRoots::default();
+        // Two identical sends, two steps: no alarm, and status lists no hold.
+        for _ in 0..2 {
+            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            assert!(
+                roots.posts.is_empty(),
+                "two identical sends alarmed the owner: {:?}",
+                roots.posts
+            );
+            assert_eq!(
+                state.status().expect("status")["reply_breaker"]["identical_holds"],
+                serde_json::json!([])
+            );
+        }
+        // The third identical attempt trips: one owner warning, then no more.
+        assert!(state
+            .publish_one(&keys[2], &mut transport)
+            .expect("third fixture answer")
+            .is_some());
+        assert!(state.publish_one(&keys[2], &mut transport).is_err());
+        watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+        assert_eq!(roots.posts.len(), 1, "one alarm: {:?}", roots.posts);
+        assert!(
+            roots.posts[0].1.contains("same reply repeatedly"),
+            "{}",
+            roots.posts[0].1
+        );
+        for _ in 0..2 {
+            watch.step(&state, &manager, &stop, delivery, Some(&mut roots));
+            assert_eq!(
+                roots.posts.len(),
+                1,
+                "the alarm repeated: {:?}",
+                roots.posts
+            );
+        }
+        fs::remove_dir_all(root).ok();
+    }
+
     /// #830 chat-bridge-warning-backoff: the alarm's repeats go to its first warning's thread,
     /// a restarted bridge carries on in that thread, `chat alarm ack` silences it while the
     /// request stays queued, and the end is announced in the thread.
