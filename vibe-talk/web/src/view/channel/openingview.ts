@@ -223,7 +223,11 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
     // opening decision, not put on later over the reopened one: an async apply racing the
     // reopen flow yanks a reader who has already settled. Layout views and the message
     // landing still apply after (`applyDeepLink`), and only until the link is applied.
-    if (!deps.deepLinks().applied() && !deps.deepLinkReaderMoved()) {
+    // Not gated on `applied()`: the apply marks itself applied as it starts (before its place
+    // lands), and on a load whose channels are cached it can start before this decision runs —
+    // the link's view is still the opening view then, and the apply finds it standing. The
+    // reader-move guard is what keeps a later reopen from yanking back to the link's view.
+    if (!deps.deepLinkReaderMoved()) {
       const wanted = deps.deepLinkFromAddress();
       const wantedChannel = wanted && ((wanted.message && wanted.message.channel) || wanted.channel);
       if (wanted && (!wantedChannel || wantedChannel === channel)) {

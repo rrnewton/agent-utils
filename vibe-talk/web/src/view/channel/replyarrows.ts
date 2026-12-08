@@ -666,6 +666,49 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
         deps.setStatus("Settings hides that empty message.");
         return;
       }
+      // `#2426` R3: a message older than what is held lands at once from the server's copy, ten each way
+      // around it, as an island of its own; the walk back below is what is left for a server without
+      // the read, or a target its copy does not hold yet.
+      // A step back already on the wire (a search walk's, just ended above; a reopen's head step)
+      // lands first, as it always has: the island read waits for it, then reads around the target
+      // in the view on screen — before All opens for it, and before any walk back page by page.
+      const islandLanding = async (): Promise<"landed" | "gone" | "miss"> => {
+        if (!deps.jumpAround) return "miss";
+        // A step back on the wire (a reopen's head step, say) lands first: it may bring the
+        // target itself, and the island read after it is still before any walk back page by page.
+        // Its settle is a microtask chain once its answer (or its abort) is in, so yield to those
+        // first; the timer wait is for a read still on the wire.
+        for (let yields = 0; yields < 50 && deps.olderPages().inFlight; yields += 1) await Promise.resolve();
+        while (deps.olderPages().inFlight) {
+          if (ticket !== replyJumpTicket.current() || String(deps.selectedChannelId()) !== channel) return "gone";
+          steps.pause();
+          await new Promise((resolve) => setTimeout(resolve, PULL_WAIT_MS));
+          steps.resume();
+          if (arrive() || hiddenAsRead()) return "landed";
+        }
+        const context = deps.channelContextKey();
+        deps.setStatus("Loading the message…");
+        let placed = false;
+        try {
+          const step = deps.jumpAround(target, placeLikeLanding);
+          steps.pause();
+          placed = await step;
+          steps.resume();
+        } catch (error) {
+          steps.resume();
+          throw error;
+        }
+        if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return "gone";
+        return placed && (arrive() || hiddenAsRead()) ? "landed" : "miss";
+      };
+      // The island read in the view on screen comes before All is opened for it (`#2867`): an unheld
+      // target is not yet known to be answered elsewhere, and Main's own around read lands a root
+      // where the link said Main. A target the view's copy does not hold (a reply, in Main) misses
+      // and All opens as it always has.
+      if (!deps.layoutColumns() && openAll()) {
+        const first = await islandLanding();
+        if (first !== "miss") return;
+      }
       // Never in two columns, whose left column is Main by the layout, and whose right column is a thread
       // a reply's arrow or a gathering does not leave. `#229 desktop-two-column`.
       if (!deps.layoutColumns() && openAll()) {
@@ -704,27 +747,7 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
           return;
         }
       }
-      // `#2426` R3: a message older than what is held lands at once from the server's copy, ten each way
-      // around it, as an island of its own; the walk back below is what is left for a server without
-      // the read, or a target its copy does not hold yet.
-      // A step back already on the wire (a search walk's, just ended above) goes on as the walk's first
-      // step, as it always has: the island read is for a link that finds nothing under way.
-      if (deps.jumpAround && !deps.olderPages().inFlight) {
-        const context = deps.channelContextKey();
-        deps.setStatus("Loading the message…");
-        let placed = false;
-        try {
-          const step = deps.jumpAround(target, placeLikeLanding);
-          steps.pause();
-          placed = await step;
-          steps.resume();
-        } catch (error) {
-          steps.resume();
-          throw error;
-        }
-        if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return;
-        if (placed && (arrive() || hiddenAsRead())) return;
-      }
+      if (await islandLanding() !== "miss") return;
       let walked = 0;
       let stalls = 0;
       // Main drawn from All takes its first step from its own read (`walkCursorOwed`, `#220`).
