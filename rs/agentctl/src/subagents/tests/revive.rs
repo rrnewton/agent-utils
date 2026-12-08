@@ -669,7 +669,10 @@ fn invalid_revive_journal_error_masks_the_token_in_its_path() {
         .manager()
         .revive("worker", true, None, TIMEOUT)
         .unwrap_err();
-    assert!(error.to_string().contains("invalid revive journal"), "{error}");
+    assert!(
+        error.to_string().contains("invalid revive journal"),
+        "{error}"
+    );
     assert!(!error.to_string().contains(token), "{error}");
     assert!(
         error

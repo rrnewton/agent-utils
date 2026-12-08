@@ -336,11 +336,11 @@ fn overwrite_refusal_masks_the_token_in_its_archive_path() {
     let archive = fixture.root.join("registry/archive");
     DirBuilder::new().mode(0o700).create(&archive).unwrap();
     fs::create_dir(archive.join(format!("foreign-{}", record.token))).unwrap();
-    let error = fixture
-        .manager()
-        .archive_destination(&record)
-        .unwrap_err();
-    assert!(error.to_string().contains("refusing to overwrite"), "{error}");
+    let error = fixture.manager().archive_destination(&record).unwrap_err();
+    assert!(
+        error.to_string().contains("refusing to overwrite"),
+        "{error}"
+    );
     assert!(!error.to_string().contains(&record.token), "{error}");
     assert!(
         error

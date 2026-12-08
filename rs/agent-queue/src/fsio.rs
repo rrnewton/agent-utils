@@ -409,9 +409,9 @@ pub fn lock_exclusive_ranked(
 /// Replace `path` with pretty-printed `value` and a final newline: write a private temporary in
 /// the same directory, sync it, rename it over `path`, and sync the directory.
 pub fn atomic_json(path: &Path, value: &Value) -> Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| Error::invalid(format!("JSON path has no parent: {}", display_path(path))))?;
+    let parent = path.parent().ok_or_else(|| {
+        Error::invalid(format!("JSON path has no parent: {}", display_path(path)))
+    })?;
     let (temporary, mut file) = temporary_file(parent)?;
     let write_result = (|| -> io::Result<()> {
         {
@@ -682,8 +682,9 @@ fn read_json_with_policy(path: &Path, require_private: bool) -> Result<Value> {
     let mut contents = String::new();
     file.read_to_string(&mut contents)
         .map_err(|error| io_error("read JSON", path, error))?;
-    serde_json::from_str(&contents)
-        .map_err(|error| Error::invalid(format!("cannot read JSON {}: {error}", display_path(path))))
+    serde_json::from_str(&contents).map_err(|error| {
+        Error::invalid(format!("cannot read JSON {}: {error}", display_path(path)))
+    })
 }
 
 /// Move `source` to `destination`, refusing to replace an existing file, then sync both

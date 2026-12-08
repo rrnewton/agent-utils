@@ -698,7 +698,10 @@ fn invalid_rename_journal_error_masks_the_token_in_its_path() {
     let token = "0123456789abcdef0123456789abcdef";
     let path = PathBuf::from(format!("/registry/.renames/{token}.json"));
     let error = RenameJournal::parse(&json!({}), &path).unwrap_err();
-    assert!(error.to_string().contains("invalid rename journal"), "{error}");
+    assert!(
+        error.to_string().contains("invalid rename journal"),
+        "{error}"
+    );
     assert!(!error.to_string().contains(token), "{error}");
     assert!(
         error
