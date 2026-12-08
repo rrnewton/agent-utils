@@ -504,7 +504,7 @@ impl HttpSlackClient {
                     // (`#2949 vibe-talk-channel-add-slow-slack-timeout`).
                     let one_try = super::budget::gives_way(method)
                         && (super::budget::one_try_while_limiting(priority)
-                            || reason == ReadReason::AddCheck);
+                            || reason == crate::read_reason::ReadReason::AddCheck);
                     // `#699 vt-send-priority`: a write tries again on its own short schedule; a
                     // bucket shared by every method refills in well under the `Retry-After` it
                     // names, and the reads that would take the refill are giving way meanwhile.

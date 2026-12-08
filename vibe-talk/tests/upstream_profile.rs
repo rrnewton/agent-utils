@@ -853,6 +853,8 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
     ran("discover_channels");
     client.forget_channel_directory();
     ran("forget_channel_directory");
+    client.refresh_channel_directory().await;
+    ran("refresh_channel_directory");
     assert_eq!(client.added_channels_writable(), Some(true));
     ran("added_channels_writable");
     assert!(client.supports_upstream_read_mark());
