@@ -1991,10 +1991,7 @@ impl HttpSlackClient {
     /// next search walks kept pages instead of Slack. Pages are put only while
     /// `generation` is still the listing's (a forget ends the puts). `#2949
     /// vibe-talk-channel-add-slow-slack-timeout`.
-    pub(super) async fn refresh_directory_pages(
-        &self,
-        generation: u64,
-    ) -> Result<(), ChatError> {
+    pub(super) async fn refresh_directory_pages(&self, generation: u64) -> Result<(), ChatError> {
         use std::sync::atomic::Ordering;
         let mut cursor = String::new();
         let mut fetched: Vec<(String, Value)> = Vec::new();
@@ -2015,7 +2012,9 @@ impl HttpSlackClient {
                     }
                     let value = self.call("users.conversations", &params).await?;
                     if value.get("channels").and_then(Value::as_array).is_none() {
-                        return Err(shape("users.conversations answer has no \"channels\" array"));
+                        return Err(shape(
+                            "users.conversations answer has no \"channels\" array",
+                        ));
                     }
                     fetched.push((cursor.clone(), value.clone()));
                     value

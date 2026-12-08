@@ -730,7 +730,13 @@ pub async fn probe_channel_with_wait(
     channel: &ChannelInfo,
     budget: Option<Duration>,
 ) -> (Diagnosis, Option<Duration>) {
-    probe_one(chat, channel, budget, crate::read_reason::ReadReason::AddCheck).await
+    probe_one(
+        chat,
+        channel,
+        budget,
+        crate::read_reason::ReadReason::AddCheck,
+    )
+    .await
 }
 
 /// Read one channel's newest message and classify the answer, with how long the provider asked
@@ -1132,12 +1138,11 @@ pub async fn startup_check_patiently(
         status.set(StartupPhase::Probing);
         for &index in &limited {
             let channel = report.outcomes[index].channel.clone();
-            let (diagnosis, retry_after) =
-                crate::read_reason::hurry(
-                    hurried,
-                    probe_one(chat, &channel, None, crate::read_reason::ReadReason::Probe),
-                )
-                .await;
+            let (diagnosis, retry_after) = crate::read_reason::hurry(
+                hurried,
+                probe_one(chat, &channel, None, crate::read_reason::ReadReason::Probe),
+            )
+            .await;
             let is_token_failure = diagnosis == Diagnosis::InvalidToken;
             report.outcomes[index].diagnosis = diagnosis;
             asked[index] = retry_after;

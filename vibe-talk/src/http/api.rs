@@ -11102,8 +11102,9 @@ async fn add_channel_once(
                     return Err(ApiError::from(error));
                 };
                 let refusal = channel_check_unchecked(service, false, Some(asked));
-                if let Some(wait) =
-                    may_wait.then(|| add_check_wait(started.elapsed(), Some(asked))).flatten()
+                if let Some(wait) = may_wait
+                    .then(|| add_check_wait(started.elapsed(), Some(asked)))
+                    .flatten()
                 {
                     return Ok(AddAttempt::WaitThenAgain(wait, refusal));
                 }
@@ -11286,12 +11287,9 @@ async fn add_channel_once(
     let check_budget = ADD_CHECK_PATIENCE
         .saturating_sub(ADD_CHECK_ANSWER_MARGIN)
         .saturating_sub(started.elapsed());
-    let (diagnosis, asked) = crate::probe::probe_channel_with_wait(
-        state.chat.as_ref(),
-        &candidate,
-        Some(check_budget),
-    )
-    .await;
+    let (diagnosis, asked) =
+        crate::probe::probe_channel_with_wait(state.chat.as_ref(), &candidate, Some(check_budget))
+            .await;
     if matches!(
         diagnosis,
         crate::probe::Diagnosis::RateLimited | crate::probe::Diagnosis::TimedOut(_)
@@ -11309,7 +11307,10 @@ async fn add_channel_once(
             matches!(diagnosis, crate::probe::Diagnosis::TimedOut(_)),
             asked,
         );
-        if let Some(wait) = may_wait.then(|| add_check_wait(started.elapsed(), asked)).flatten() {
+        if let Some(wait) = may_wait
+            .then(|| add_check_wait(started.elapsed(), asked))
+            .flatten()
+        {
             return Ok(AddAttempt::WaitThenAgain(wait, refusal));
         }
         return Err(refusal);

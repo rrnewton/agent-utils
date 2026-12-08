@@ -1440,7 +1440,11 @@ async fn discovery_keeps_slacks_listing_for_searches_that_follow() {
     // person's wait. (The route spawns the refresh; here it is run directly.)
     assert_eq!(listings(), before + 3, "the stale answer waited on Slack");
     brief.refresh_channel_directory().await;
-    assert_eq!(listings(), before + 4, "the stale listing was never refreshed");
+    assert_eq!(
+        listings(),
+        before + 4,
+        "the stale listing was never refreshed"
+    );
 }
 
 /// `#371 channel-search-hash`: an answer that fills part-way through a Slack page resumes inside it,
@@ -1535,7 +1539,10 @@ async fn discovery_answers_from_a_stale_listing_without_waiting() {
     );
     tokio::time::sleep(Duration::from_millis(80)).await;
     let began = Instant::now();
-    let answered = client.discover_channels(&request).await.expect("stale search");
+    let answered = client
+        .discover_channels(&request)
+        .await
+        .expect("stale search");
     assert_eq!(answered.entries.len(), 10);
     assert!(
         began.elapsed() < Duration::from_millis(200),
@@ -1552,9 +1559,9 @@ async fn discovery_names_group_dms_concurrently() {
     state.delay = Some(Duration::from_millis(250));
     for i in 0..6 {
         let id = format!("G0000MP{i:02}");
-        state.memberships.push(
-            json!({"id": id, "is_mpim": true, "name": format!("mpdm-ada--grace--alan-{i}")}),
-        );
+        state
+            .memberships
+            .push(json!({"id": id, "is_mpim": true, "name": format!("mpdm-ada--grace--alan-{i}")}));
         state.members.insert(
             id,
             vec![
@@ -1672,17 +1679,10 @@ async fn the_add_check_probe_spends_the_whole_history_ceiling() {
     // The ceiling is spent now: a budgeted check answers in time, not after the
     // window — refused at once by the budget, or timed out by its own.
     let began = Instant::now();
-    let (diagnosis, _) = probe_channel_with_wait(
-        &client,
-        &info,
-        Some(Duration::from_millis(300)),
-    )
-    .await;
+    let (diagnosis, _) =
+        probe_channel_with_wait(&client, &info, Some(Duration::from_millis(300))).await;
     assert!(
-        matches!(
-            diagnosis,
-            Diagnosis::TimedOut(_) | Diagnosis::RateLimited
-        ),
+        matches!(diagnosis, Diagnosis::TimedOut(_) | Diagnosis::RateLimited),
         "{diagnosis:?}"
     );
     assert!(
