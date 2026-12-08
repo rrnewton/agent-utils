@@ -897,6 +897,244 @@ fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
 }
 
 #[test]
+fn an_urgent_send_refuses_to_interrupt_for_a_wrapped_held_lock() {
+    // #2683 d8 MUST 1: the probe drain's deadline wrapper around a
+    // held-lock error is a lock wait at the urgent level too, even with
+    // no time left (classification runs before the zero-time exit, on
+    // fake time). The wrapper alone would read as a busy pane.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-wrapped-lock-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    let queue = manager.queue("worker").unwrap();
+    agent::enqueue(&queue, "urgent: wrapped lock", Some("urgent-wrapped")).unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let pending = agent::UndeliveredMessage {
+        message: "message urgent-wrapped remains pending without consuming a retry \
+                  attempt: the send deadline passed while waiting for the pane to \
+                  become ready; the prompt stays pending, safe to send again: the \
+                  pane's host-wide target lock stayed held for the drain's 1s lock \
+                  bound; nothing was typed"
+            .to_owned(),
+        message_id: "urgent-wrapped".to_owned(),
+        artifact: queue.join("inbox/urgent-wrapped.json"),
+    };
+    let total = Duration::from_secs(3);
+    let clock = FakeClock::at(total);
+    let error = manager
+        .interrupt_then_deliver(
+            "worker",
+            &pending,
+            DrainOptions::default(),
+            Duration::ZERO,
+            total,
+            &clock,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("not interrupting for a lock wait"),
+        "{error}"
+    );
+    assert!(!fixture
+        .client
+        .keys_sent
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, key)| key == "Escape"));
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("wrapped lock")),
+        "the prompt was typed for a lock wait"
+    );
+    assert_eq!(
+        agent::message_state(&queue, "urgent-wrapped").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
+fn an_urgent_send_on_a_held_target_lock_past_the_registry_deadline_refuses_as_a_lock_wait() {
+    // #2683 d8 MUST 1: another sender holds the pane's target lock while
+    // the registry's 1 s send deadline bounds the urgent probe loop; each
+    // probe's 50 ms lock bound expires on the held lock. That is a lock
+    // wait, not a busy pane: no Escape, nothing typed, prompt pending.
+    // The call sets no deadline of its own, so only the registry
+    // deadline can bound it.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-target-lock-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    let registry = fixture.root.join(fixture.registry_name);
+    fs::write(
+        registry.join("settings.json"),
+        r#"{"send_deadline_seconds": 1}"#,
+    )
+    .unwrap();
+    let pane_id = pane(&manager);
+    let (held_tx, held_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let error = std::thread::scope(|scope| {
+        // Dropped when this closure ends, so the holder lets go and the
+        // scope can join it; the timeout backstop keeps a regression
+        // (Escape, then a retry that types once the lock frees) red
+        // instead of hung.
+        let release = release_tx;
+        scope.spawn(move || {
+            let _holder =
+                agent::lock_target(&pane_id, "another sender").expect("the holder takes the lock");
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(10));
+        });
+        held_rx.recv().expect("the holder holds the pane's lock");
+        let error = manager
+            .send_urgent(
+                "worker",
+                "urgent: behind a held lock",
+                DrainOptions {
+                    ready_timeout: Duration::from_secs(300),
+                    working_timeout: Duration::from_millis(50),
+                    deadline: None,
+                    lock_timeout: Some(Duration::from_millis(50)),
+                    ..DrainOptions::default()
+                },
+                Some("urgent-targetlock"),
+                Duration::from_secs(5),
+            )
+            .unwrap_err();
+        drop(release);
+        error
+    });
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert_eq!(error.exit_code(), 75);
+    assert!(
+        error.to_string().contains("stayed held for the drain's"),
+        "the held lock is named: {error}"
+    );
+    assert!(
+        error
+            .to_string()
+            .contains("not interrupting for a lock wait"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed for a lock wait"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("behind a held lock")),
+        "the prompt was typed behind a held lock"
+    );
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-targetlock").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
+fn an_urgent_send_budgets_its_interrupt_by_the_registry_deadline() {
+    // #2683 d8 MUST 1: with no call deadline, the urgent total is the
+    // registry's send deadline (1 s here), the same clock the probe
+    // drain used — not a bare 600 s. One second cannot interrupt and
+    // still type, so nothing is pressed although Escape would have
+    // freed the composer.
+    let fixture = Fixture::new();
+    fixture.use_pane("urgent-registry-total-2683");
+    let manager = start(&fixture, "codex");
+    show(
+        &fixture,
+        "working",
+        "$ sleep 3600\nsome shell output\nesc to interrupt\n",
+    );
+    *fixture.client.screen_after_escape.lock().unwrap() =
+        Some("• done\n\n» Ask Codex to do anything\n".to_owned());
+    let registry = fixture.root.join(fixture.registry_name);
+    fs::write(
+        registry.join("settings.json"),
+        r#"{"send_deadline_seconds": 1}"#,
+    )
+    .unwrap();
+    fixture.client.keys_sent.lock().unwrap().clear();
+    fixture.client.runs.lock().unwrap().clear();
+    let error = manager
+        .send_urgent(
+            "worker",
+            "urgent: registry clock",
+            DrainOptions {
+                ready_timeout: Duration::from_secs(300),
+                working_timeout: Duration::from_millis(50),
+                deadline: None,
+                ..DrainOptions::default()
+            },
+            Some("urgent-regtotal"),
+            Duration::ZERO,
+        )
+        .unwrap_err();
+    assert!(matches!(error, AgentError::Pending(_)), "{error}");
+    assert!(
+        error.to_string().contains("still type before interrupting"),
+        "{error}"
+    );
+    assert!(
+        !fixture
+            .client
+            .keys_sent
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, key)| key == "Escape"),
+        "Escape was pressed on a 600 s budget the probe never had"
+    );
+    assert!(
+        !fixture
+            .client
+            .runs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|run| run.contains("registry clock")),
+        "the prompt was typed past the registry deadline"
+    );
+    let queue = manager.queue("worker").unwrap();
+    assert_eq!(
+        agent::message_state(&queue, "urgent-regtotal").unwrap(),
+        Some(agent::QueueMessageState::Pending)
+    );
+}
+
+#[test]
 fn an_urgent_send_refuses_to_interrupt_a_blocked_pane() {
     // #2683 delta review 4: an approval prompt is a person's decision; the
     // urgent path names it and presses nothing.

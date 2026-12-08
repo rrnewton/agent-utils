@@ -16641,6 +16641,12 @@ its drain would also type, so it was not queued",
                     .map(|screen| Self::screen_blocks_interrupt(&record, &screen))
             })
             .unwrap_or(false);
+        // One wall clock for the whole urgent send (#2683 d8 MUST 1): the
+        // probe drain below resolves a missing deadline through the
+        // registry's `send_deadline_seconds` (`with_send_deadline`), so the
+        // interrupt and steer budgets must resolve it the same way, once,
+        // here — never a bare 600 s fallback the probe never used.
+        let options = self.with_send_deadline(options);
         let probe_options = DrainOptions {
             ready_timeout: options.ready_timeout.min(boundary_wait),
             deliver_while_working: true,
@@ -16652,7 +16658,7 @@ its drain would also type, so it was not queued",
         let started = runtime.monotonic();
         let total = options
             .deadline
-            .unwrap_or(crate::profiles::DEFAULT_SEND_DEADLINE);
+            .unwrap_or_else(|| self.send_deadline());
         let first = self.send_holding_no_lock_while_waiting(
             agent_name,
             text,

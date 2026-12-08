@@ -5042,9 +5042,21 @@ pub(crate) const YIELDING_TO_A_PRIORITY_WAITER: &str =
     "yielding the agent lock to a priority waiter";
 
 pub(crate) fn classify_pending(detail: &str) -> PendingReason {
+    // A lock held past its bound, a lock another operation kept until the
+    // send deadline, and a drain yielding to a priority waiter are lock
+    // waits however the drain wrapped them: the readiness-deadline wrapper
+    // (`DEADLINE_PASSED_WAITING_READY`) wraps the inner error verbatim, so
+    // a held lock the deadline also cut short arrives as wrapper-plus-lock
+    // text, and interrupting that pane helps nothing (#2683 d8 MUST 1).
+    if detail.contains(LOCK_BOUND_HELD)
+        || detail.contains(LOCKED_BY_ANOTHER_OPERATION)
+        || detail.contains(YIELDING_TO_A_PRIORITY_WAITER)
+    {
+        return PendingReason::LockWait;
+    }
     // The deadline wrapper is the drain's own verdict on the wait it cut
-    // short — a readiness wait — so it outranks whatever the inner error
-    // names (a cancelled lock wait included): the pane was not ready.
+    // short — a readiness wait — so it outranks the cancelled-lock
+    // wordings its inner error may name: the pane was not ready.
     if detail.contains(DEADLINE_PASSED_WAITING_READY)
         || detail.contains(DRAIN_DEADLINE_PASSED)
         || detail.contains(NOT_READY)
@@ -5052,10 +5064,7 @@ pub(crate) fn classify_pending(detail: &str) -> PendingReason {
         || detail.contains(CANCELLED_WAITING_COMPOSER)
     {
         PendingReason::NotReady
-    } else if detail.contains(LOCK_BOUND_HELD)
-        || detail.contains(LOCKED_BY_ANOTHER_OPERATION)
-        || detail.contains(YIELDING_TO_A_PRIORITY_WAITER)
-        || detail.contains(CANCELLED_WAITING_TARGET_LOCK)
+    } else if detail.contains(CANCELLED_WAITING_TARGET_LOCK)
         || detail.contains(CANCELLED_WAITING_QUEUE_LOCK)
     {
         PendingReason::LockWait
@@ -12347,6 +12356,30 @@ mod tests {
                  cancelled while waiting for a lock of queue; nothing was typed"
             )),
             PendingReason::NotReady
+        );
+        // The wrapper around a held lock is still a lock wait (#2683 d8
+        // MUST 1): the drain wraps the lock-bound error verbatim when its
+        // deadline also passes, and a key cannot help that wait.
+        assert_eq!(
+            classify_pending(&format!(
+                "{DEADLINE_PASSED_WAITING_READY}; the prompt stays pending: \
+                 the pane's host-wide target lock {LOCK_BOUND_HELD} 1s lock bound; \
+                 nothing was typed"
+            )),
+            PendingReason::LockWait
+        );
+        assert_eq!(
+            classify_pending(&format!(
+                "{DEADLINE_PASSED_WAITING_READY}: agent \"w\" \
+                 {LOCKED_BY_ANOTHER_OPERATION} 1.0s send deadline"
+            )),
+            PendingReason::LockWait
+        );
+        assert_eq!(
+            classify_pending(&format!(
+                "{DEADLINE_PASSED_WAITING_READY}; {YIELDING_TO_A_PRIORITY_WAITER}"
+            )),
+            PendingReason::LockWait
         );
         assert_eq!(
             classify_pending(&format!("the drain's 0.001s {DRAIN_DEADLINE_PASSED}")),
