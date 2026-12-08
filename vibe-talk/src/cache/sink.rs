@@ -1212,14 +1212,14 @@ fn synthesise_flat(
                 let at = short_root_ms.unwrap_or(*root_ms);
                 oldest_short_root = Some(oldest_short_root.map_or(at, |old| old.min(at)));
             }
-            None if !replies.is_empty() => {
-                // Replies held with no listing behind them are held, not proven: a count
-                // alone does not prove them (Discord's counts are never exact), and a
-                // shortfall's absence by held>=counted does not either. A listing of the
-                // thread from its root is the proof.
-                if !thread_listing_proves(cache, chan, thread, *root_ms) {
-                    unproven_threads += 1;
-                }
+            // Replies held with no listing behind them are held, not proven: a count
+            // alone does not prove them (Discord's counts are never exact), and a
+            // shortfall's absence by held>=counted does not either. A listing of the
+            // thread from its root is the proof.
+            None if !replies.is_empty()
+                && !thread_listing_proves(cache, chan, thread, *root_ms) =>
+            {
+                unproven_threads += 1;
             }
             None => {}
         }
@@ -3037,9 +3037,7 @@ impl Sink {
                     }
                 };
                 synthesis = synthesise_flat(&cache, &chan, &mut view.rows, None, gap);
-                if synthesis.is_none() {
-                    return None;
-                }
+                synthesis.as_ref()?;
             }
             view.rows.retain(|row| !row.content_partial);
             Some((view, reaches_start, synthesis))
@@ -3566,9 +3564,7 @@ impl Sink {
                     Some((at_ms, &below_id)),
                     false,
                 );
-                if synthesis.is_none() {
-                    return None;
-                }
+                synthesis.as_ref()?;
             }
             view.rows.retain(|row| !row.content_partial);
             // A shortfall in the stretch unproves the step: it answers as a covered suffix
