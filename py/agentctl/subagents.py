@@ -5606,6 +5606,264 @@ class ManagedAgents:
             counts[name] = count
         return counts
 
+    # The owner ordering policy (#2950 agentctl-tab-ordering-policy),
+    # mirrored from the Rust edition's tab_order key so both editions
+    # list agents in the same order: lead (designated coordinator and
+    # liaison seats), coordinators by transitive report count
+    # descending, thread-pinned workers, then workers; ties by name
+    # ascending. Computed per pass, never stored.
+
+    @staticmethod
+    def _record_field(document: dict[str, object], key: str) -> object:
+        """A record field from the flat record or a nested row's extensions."""
+        if key in document:
+            return document.get(key)
+        extensions = document.get("extensions")
+        return extensions.get(key) if isinstance(extensions, dict) else None
+
+    def _ordering_documents(self) -> dict[str, dict[str, object]]:
+        """Readable registry records by name, as raw documents."""
+        documents: dict[str, dict[str, object]] = {}
+        for other in self._registered_names():
+            try:
+                document = json.loads(
+                    (self._directory(other) / "agent.json").read_text())
+            except Exception:
+                continue
+            if isinstance(document, dict):
+                documents[other] = document
+        return documents
+
+    @staticmethod
+    def _record_tokens(document: dict[str, object]) -> set[str]:
+        tokens = {str(document.get("token") or "")}
+        former = document.get("former_tokens")
+        if isinstance(former, list):
+            tokens.update(str(token) for token in former)
+        return tokens
+
+    def _order_parents(
+            self, documents: dict[str, dict[str, object]]) -> dict[str, str]:
+        """Child -> resolved parent in the live managed_by tree, resolved
+        by name and token as the Rust control tree resolves edges."""
+        registry = os.path.realpath(self.registry)
+        parents: dict[str, str] = {}
+        for name, document in documents.items():
+            edge = self._record_field(document, "managed_by")
+            if not isinstance(edge, dict):
+                continue
+            if os.path.realpath(str(edge.get("registry") or "")) != registry:
+                continue
+            token = str(edge.get("token") or "")
+            if not token:
+                continue
+            parent = None
+            named = edge.get("agent")
+            if isinstance(named, str) and named in documents \
+                    and token in self._record_tokens(documents[named]):
+                parent = named
+            else:
+                parent = next(
+                    (other for other, target in documents.items()
+                     if token in self._record_tokens(target)), None)
+            if parent is not None and parent != name:
+                parents[name] = parent
+        return parents
+
+    @staticmethod
+    def _report_counts(
+            parents: dict[str, str]) -> dict[str, tuple[int, int]]:
+        """(direct, transitive) report counts per agent; cycle-safe."""
+        children: dict[str, list[str]] = {}
+        for child, parent in parents.items():
+            children.setdefault(child, [])
+            if child != parent:
+                children.setdefault(parent, []).append(child)
+        counts: dict[str, tuple[int, int]] = {}
+        for name, direct in children.items():
+            seen: set[str] = set()
+            stack = list(direct)
+            while stack:
+                next_name = stack.pop()
+                if next_name not in seen:
+                    seen.add(next_name)
+                    stack.extend(children.get(next_name, ()))
+            seen.discard(name)
+            counts[name] = (len(direct), len(seen))
+        return counts
+
+    def _designated_name(
+            self, documents: dict[str, dict[str, object]]) -> str | None:
+        """The designated coordinator's current name, resolved by token
+        so a rename or revive keeps it."""
+        try:
+            designation = json.loads(
+                (self.registry / "coordinator.json").read_text(encoding="utf-8"))
+        except Exception:
+            return None
+        if not isinstance(designation, dict):
+            return None
+        name, token = designation.get("name"), str(designation.get("token") or "")
+        if isinstance(name, str) and name in documents \
+                and token in self._record_tokens(documents[name]):
+            return name
+        return next(
+            (other for other, target in documents.items()
+             if token and token in self._record_tokens(target)), None)
+
+    def _profile_roles(self) -> dict[str, str]:
+        """Each launch profile's role in the registry's profiles.json."""
+        try:
+            document = json.loads(
+                (self.registry / "profiles.json").read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        profiles = document.get("profiles") if isinstance(document, dict) else None
+        if not isinstance(profiles, dict):
+            return {}
+        return {
+            str(name): str(profile["role"])
+            for name, profile in profiles.items()
+            if isinstance(profile, dict) and isinstance(profile.get("role"), str)
+        }
+
+    @staticmethod
+    def _bridge_index_directory() -> Path | None:
+        """The chat-bridge index directory, as the Rust lookup resolves it."""
+        value = os.environ.get("AGENTCTL_CHAT_BRIDGE_INDEX")
+        if value is not None:
+            return None if value in ("off", "") else Path(value)
+        xdg = os.environ.get("XDG_STATE_HOME")
+        if xdg and Path(xdg).is_absolute():
+            state = Path(xdg)
+        elif os.environ.get("HOME"):
+            state = Path(os.environ["HOME"]) / ".local" / "state"
+        else:
+            return None
+        return state / "agentctl" / "chat-bridges"
+
+    def _bridge_candidates(self) -> list[tuple[Path, str]]:
+        """Discovered bridges as (state directory, target agent): the
+        registry's bridges/ entries, then the per-user index's, each
+        state once, skipping any without a readable bridge.json — the
+        discovery tab hygiene uses in the Rust edition."""
+        found: list[tuple[Path, str]] = []
+        seen: set[str] = set()
+
+        def add(state: Path) -> None:
+            canonical = os.path.realpath(state)
+            if canonical in seen:
+                return
+            seen.add(canonical)
+            state_dir = Path(canonical)
+            if not (state_dir / "requests").is_dir() \
+                    or not (state_dir / "replies").is_dir():
+                return
+            try:
+                document = json.loads(
+                    (state_dir / "bridge.json").read_text(encoding="utf-8"))
+            except Exception:
+                return
+            if not isinstance(document, dict) or document.get("version") != 1:
+                return
+            config = document.get("config")
+            agent_name = config.get("agent_name") if isinstance(config, dict) else None
+            if isinstance(agent_name, str) and agent_name:
+                found.append((state_dir, agent_name))
+
+        bridges = self.registry / "bridges"
+        if bridges.is_dir():
+            for entry in sorted(bridges.iterdir(), key=lambda path: path.name):
+                add(entry)
+        index = self._bridge_index_directory()
+        if index is not None and index.is_dir():
+            entries = sorted(
+                (path for path in index.iterdir()
+                 if path.suffix == ".json" and not path.is_symlink()),
+                key=lambda path: str(path))[:256]
+            for path in entries:
+                try:
+                    entry = json.loads(path.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                if isinstance(entry, dict) \
+                        and entry.get("schema") == "agentctl-chat-bridge-index/v1" \
+                        and isinstance(entry.get("state"), str):
+                    add(Path(entry["state"]))
+        return found
+
+    def _thread_pinned_names(
+            self, states: list[Path],
+            documents: dict[str, dict[str, object]]) -> set[str]:
+        """Workers pinned to a live chat thread: active bindings in the
+        discovered bridges' thread-bindings.json, resolved by token
+        through rename/revive edges as the bridge resolves them; ended
+        bindings do not pin."""
+        pinned: set[str] = set()
+        for state in states:
+            try:
+                document = json.loads(
+                    (state / "thread-bindings.json").read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            bindings = document.get("bindings") if isinstance(document, dict) else None
+            if not isinstance(bindings, list):
+                continue
+            for binding in bindings:
+                if not isinstance(binding, dict) or binding.get("state") != "active":
+                    continue
+                agent_name, agent_token = binding.get("agent_name"), binding.get("agent_token")
+                if not isinstance(agent_name, str) or not isinstance(agent_token, str):
+                    continue
+                resolved = next(
+                    (other for other, target in documents.items()
+                     if agent_token in self._record_tokens(target)), None)
+                if resolved is None and agent_name in documents:
+                    resolved = agent_name
+                if resolved is not None:
+                    pinned.add(resolved)
+        return pinned
+
+    def _ordered_names(self, names: list[str]) -> list[str]:
+        """`names` in canonical order under the owner ordering policy:
+        (class, transitive count descending, lead seat, name ascending)
+        — the Rust edition's tab_order key."""
+        documents = self._ordering_documents()
+        parents = self._order_parents(documents)
+        counts = self._report_counts(parents)
+        designated = self._designated_name(documents)
+        roles = self._profile_roles()
+        candidates = self._bridge_candidates()
+        bridge_targets = {agent for _state, agent in candidates}
+        pinned = self._thread_pinned_names(
+            [state for state, _agent in candidates], documents)
+
+        def liaison_marked(document: dict[str, object]) -> bool:
+            launch = document.get("launch")
+            profile = launch.get("profile") if isinstance(launch, dict) \
+                else document.get("profile")
+            return (
+                self._record_field(document, "role") == "liaison"
+                or (isinstance(profile, str) and roles.get(profile) == "liaison")
+                or (isinstance(profile, str)
+                    and (profile == "liaison" or profile.endswith("-liaison"))))
+
+        marked = {name for name, document in documents.items()
+                  if liaison_marked(document)}
+
+        def key(name: str) -> tuple[int, int, int, str]:
+            direct, transitive = counts.get(name, (0, 0))
+            if name == designated or name in bridge_targets or name in marked:
+                seat = 0 if name in bridge_targets else 1 if name in marked else 2
+                return (0, -transitive, seat, name)
+            if direct > 0:
+                return (1, -transitive, 0, name)
+            if name in pinned:
+                return (2, 0, 0, name)
+            return (3, 0, 0, name)
+
+        return sorted(names, key=key)
+
     def _next_launch_args(self, record: AgentRecord) -> list[str]:
         """The vector the next launch of ``record`` runs (#2558), composed
         and rendered as the Rust edition's relaunch paths do: the base (the
@@ -5826,10 +6084,14 @@ class ManagedAgents:
         # A directory under agents/ with no record (restore's old report
         # directory, #1359) is not an agent and is skipped; a record that
         # exists but cannot be read still gets its own error row below.
-        names = [
+        # Display order is the owner ordering policy (#2950
+        # agentctl-tab-ordering-policy), the Rust edition's tab_order
+        # key: lead, coordinators by transitive report count,
+        # thread-pinned workers, then workers by name.
+        names = self._ordered_names([
             other_name for other_name in self._registered_names()
             if registry_layout.record_directories(self.registry, other_name)
-        ]
+        ])
         counts = self._children_counts()
         if no_probe:
             rows: list[dict[str, object]] = []

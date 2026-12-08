@@ -877,7 +877,14 @@ pub(crate) fn collect_team_probe_snapshot<A: ManagedApi + ?Sized>(
             .then_some(report)
         });
     let manager = ManagedAgents::new(client, registry)?;
-    let desired = desired_set(registry, config)?;
+    let mut desired = desired_set(registry, config)?;
+    // Team surfaces enumerate agents in the owner ordering (#2950
+    // agentctl-tab-ordering-policy): lead, coordinators by transitive
+    // report count, thread-pinned workers, then workers. Membership is
+    // unchanged; only the presentation order moves.
+    desired.names = manager
+        .ordering_facts_with_designated(config.coordinator.as_deref())
+        .sort_names(&desired.names);
     let statuses: Vec<(String, std::result::Result<Value, String>)> = desired
         .names
         .iter()
@@ -1541,6 +1548,62 @@ mod tests {
             .collect();
         assert_eq!(unit_rows.len(), 2, "{report}");
         assert!(unit_rows.iter().all(|row| row["status"] == "pass"));
+        let _ = fs::remove_dir_all(&registry);
+    }
+
+    #[test]
+    fn snapshot_desired_names_order_by_the_owner_policy() {
+        // #2950: team surfaces enumerate coordinators before workers,
+        // by transitive report count, whatever the name order.
+        use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
+        let registry = temp_registry("snapshot-order");
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
+        let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
+        let write_agent = |name: &str, managed_by: Option<&str>| {
+            let dir = registry.join("agents").join(name);
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+            let edge = managed_by.map(|parent| {
+                json!({"agent": parent, "registry": registry_text,
+                       "token": format!("t-{parent}"), "proof": "assigned"})
+            });
+            let mut record = json!({
+                "name": name, "token": format!("t-{name}"), "harness": "claude",
+                "cwd": "/tmp", "created_at": 0, "schema": 1,
+                "lifecycle": "running", "arguments": [],
+            });
+            if let Some(edge) = edge {
+                record["managed_by"] = edge;
+            }
+            let path = dir.join("agent.json");
+            fs::write(&path, record.to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write_agent("coord", None);
+        write_agent("sub", Some("coord"));
+        write_agent("leaf", Some("sub"));
+        write_agent("aardvark", Some("coord"));
+        let found = config(
+            &registry,
+            r#"{"schema": "agentctl-restore/v1", "coordinator": "coord"}"#,
+        );
+        let options = VerifyOptions {
+            state_dir: Some(registry.join("state")),
+            ack_timeout_seconds: 1800,
+            dismiss_allowlisted: false,
+        };
+        let client =
+            crate::client::HerdrClient::with_executable("direct", &PathBuf::from("/bin/false"))
+                .unwrap();
+        let host = CountingHost {
+            runs: std::cell::Cell::new(0),
+        };
+        let snapshot =
+            collect_team_probe_snapshot(&client, &registry, &host, &found, &options).unwrap();
+        assert_eq!(
+            snapshot.desired.names,
+            ["coord", "sub", "aardvark", "leaf"],
+            "lead, then the subcoord, then workers by name"
+        );
         let _ = fs::remove_dir_all(&registry);
     }
 

@@ -6071,91 +6071,57 @@ fn alert<A: ManagedApi + ?Sized>(
 /// Run the watch: one pass with `once`, otherwise one pass per interval until termination is
 /// requested (`Host::terminated`), when it answers the last pass's health. A pass in progress
 /// finishes, its waits cut short; no other starts (#909 watch-sigterm-stop).
-/// One claimed pane in a hygiene pass: agent name, tab, launch profile, and
-/// the record's `role` field.
-type ClaimedTab = (String, Option<String>, Option<String>, Option<String>);
+/// One claimed pane in a hygiene pass: agent name and its tab.
+type ClaimedTab = (String, Option<String>);
 
 /// One viewer tab claimed in a hygiene pass (#1225 workspace-goal-reconciler,
-/// Phase 1): the agent it views, its launch profile, and its record's `role`
-/// field. A headless agent has no pane, so its `tail --follow` or console tab
-/// is claimed by tab alone and ranked with the agent it views.
-type ViewerTab = (String, Option<String>, Option<String>);
+/// Phase 1): the agent it views. A headless agent has no pane, so its
+/// `tail --follow` or console tab is claimed by tab alone and ranked with
+/// the agent it views.
+type ViewerTab = String;
 
-/// The ranked tab entries of one workspace for [`hygiene_pass`]: each tab in
-/// `order` with the name and canonical role it sorts by. A tab claimed by an
-/// agent's pane ranks as that agent; a viewer tab with no pane claim ranks as
-/// the agent it views; anything else is unmanaged and sorts last.
+/// The ranked tab entries of one workspace for [`hygiene_pass`]: each tab
+/// in `order` with the ordering key it sorts by (#2950
+/// agentctl-tab-ordering-policy, `keys` by agent name). A tab claimed by
+/// an agent's pane ranks as that agent; a viewer tab with no pane claim
+/// ranks as the agent it views (so a designated coordinator's console
+/// tab ranks as the coordinator); anything else is unmanaged and sorts
+/// last by label.
 fn ranked_entries(
     order: &[String],
     claimed: &BTreeMap<String, ClaimedTab>,
     viewer_tabs: &BTreeMap<String, ViewerTab>,
     labels: &BTreeMap<String, String>,
-    roles: &BTreeMap<String, String>,
-    bridge_targets: &std::collections::BTreeSet<String>,
-    designated: Option<&str>,
-) -> Vec<(String, String, u8)> {
-    let role = |name: &str, profile: Option<&str>, record_role: Option<&str>| {
-        crate::tab_order::role_for(
-            name,
-            profile,
-            profile
-                .and_then(|profile| roles.get(profile))
-                .map(String::as_str),
-            record_role,
-            bridge_targets,
-            designated,
-        )
+    keys: &BTreeMap<String, crate::tab_order::OrderKey>,
+) -> Vec<(String, crate::tab_order::OrderKey)> {
+    let key_of = |name: &str| {
+        keys.get(name)
+            .cloned()
+            .unwrap_or_else(|| crate::tab_order::OrderKey {
+                class: crate::tab_order::CLASS_WORKER,
+                transitive: 0,
+                seat: 0,
+                name: name.to_owned(),
+            })
     };
     order
         .iter()
         .map(|tab| {
             let lane = claimed
                 .values()
-                .find(|(_, lane_tab, _, _)| lane_tab.as_deref() == Some(tab.as_str()));
+                .find(|(_, lane_tab)| lane_tab.as_deref() == Some(tab.as_str()));
             match lane {
-                Some((name, _, profile, record_role)) => (
-                    tab.clone(),
-                    name.clone(),
-                    role(name, profile.as_deref(), record_role.as_deref()),
-                ),
+                Some((name, _)) => (tab.clone(), key_of(name)),
                 None => match viewer_tabs.get(tab) {
-                    Some((name, profile, record_role)) => (
-                        tab.clone(),
-                        name.clone(),
-                        role(name, profile.as_deref(), record_role.as_deref()),
-                    ),
+                    Some(name) => (tab.clone(), key_of(name)),
                     None => (
                         tab.clone(),
-                        labels.get(tab).cloned().unwrap_or_default(),
-                        crate::tab_order::ROLE_UNMANAGED,
+                        crate::tab_order::unmanaged_key(labels.get(tab).map_or("", String::as_str)),
                     ),
                 },
             }
         })
         .collect()
-}
-
-/// Each launch profile's `role` in `<registry>/profiles.json`, by profile
-/// name; empty when the file is absent or unreadable, so ranking falls back
-/// to profile names alone.
-fn profile_roles(registry: &Path) -> BTreeMap<String, String> {
-    let Ok(text) = fs::read_to_string(registry.join("profiles.json")) else {
-        return BTreeMap::new();
-    };
-    let Ok(document) = serde_json::from_str::<Value>(&text) else {
-        return BTreeMap::new();
-    };
-    document["profiles"]
-        .as_object()
-        .map(|profiles| {
-            profiles
-                .iter()
-                .filter_map(|(name, profile)| {
-                    Some((name.clone(), profile["role"].as_str()?.to_owned()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Soft budget for the expensive part of one pane census (#1971
@@ -6779,6 +6745,35 @@ fn drop_gained_orphans(
         .collect()
 }
 
+/// Present `tabs` listing rows in canonical order within each workspace
+/// (#2950 agentctl-tab-ordering-policy): workspaces keep the census's
+/// first-seen order, and inside a workspace each row ranks by its
+/// owner's ordering key (a viewer row as the agent it views), with
+/// unowned rows last by label. The sort is stable, so rows of one tab
+/// keep their census order.
+fn sort_listing_rows(rows: &mut [crate::tabs::PreviewRow], facts: &crate::tab_order::OrderFacts) {
+    let counts = facts.counts();
+    let mut workspace_rank: BTreeMap<String, usize> = BTreeMap::new();
+    for preview_row in rows.iter() {
+        let next = workspace_rank.len();
+        workspace_rank
+            .entry(preview_row.row.workspace_id.clone())
+            .or_insert(next);
+    }
+    rows.sort_by(|left, right| {
+        let key = |row: &crate::tabs::PreviewRow| {
+            (
+                workspace_rank[&row.row.workspace_id],
+                match &row.row.owner {
+                    Some(owner) => facts.key_for(owner, &counts),
+                    None => crate::tab_order::unmanaged_key(&row.row.label),
+                },
+            )
+        };
+        key(left).cmp(&key(right))
+    });
+}
+
 /// The `agentctl tabs` listing (#1793): every tab of every managed
 /// workspace with its owner record, foreground process, idle time, and
 /// verdict. Read-only. The listing keeps no idle clock of its own, so it
@@ -6871,7 +6866,7 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
     // #2741: the closes above rest on the assumed grace, so they are
     // previews, never apply verdicts.
     let (known_bare, known_tabs) = recorded_grace_clocks(registry, host);
-    let (rows, would_do, preview) = crate::tabs::shape_preview(
+    let (mut rows, would_do, preview) = crate::tabs::shape_preview(
         rows,
         actions,
         &census.agents,
@@ -6879,6 +6874,10 @@ pub(crate) fn tabs_listing_with<A: ManagedApi + ?Sized>(
         &known_bare,
         &known_tabs,
         host.now(),
+    );
+    sort_listing_rows(
+        &mut rows,
+        &manager.ordering_facts_with_designated(config.coordinator.as_deref()),
     );
     let outside = crate::tabs::outside_duplicates(
         &census.pane_facts,
@@ -7069,13 +7068,13 @@ pub(crate) fn tabs_apply_with<A: ManagedApi + ?Sized>(
 /// from fresh reads right before it runs. Duplicates of our agents in
 /// other workspaces are reported as findings, never acted on.
 ///
-/// Canonical order (#1004 liaison-first-tab-order, see
-/// [`crate::tab_order::role_for`]): a chat bridge's target first, then an
-/// explicitly marked liaison, then the designated coordinator, then other
-/// coordinators, then lanes by name, then unmanaged tabs. Bridge targets
-/// come from the bridges registered for discovery
-/// ([`crate::chat_lookup::candidates`]); a registry with none and no
-/// liaison mark keeps the designated coordinator first.
+/// Canonical order (#2950 agentctl-tab-ordering-policy, see
+/// [`crate::tab_order::OrderKey`]): the lead (the designated coordinator
+/// and liaison seats), then coordinators by transitive report count,
+/// then thread-pinned workers, then other workers, then unmanaged tabs.
+/// Bridge targets and thread bindings come from the bridges registered
+/// for discovery ([`crate::chat_lookup::candidates`]), the same facts
+/// `list` orders by, with this config's coordinator as the lead.
 #[allow(clippy::too_many_arguments)]
 fn hygiene_pass<A: ManagedApi + ?Sized>(
     client: &A,
@@ -7146,12 +7145,9 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         ));
     }
     let closes_allowed = config.close_bare_shells && !snapshotting;
-    let bridge_targets: std::collections::BTreeSet<String> =
-        crate::chat_lookup::candidates(registry)
-            .into_iter()
-            .map(|candidate| candidate.agent)
-            .collect();
-    let roles = profile_roles(registry);
+    let order_keys = manager
+        .ordering_facts_with_designated(config.coordinator.as_deref())
+        .key_map(&census.statuses.keys().cloned().collect::<Vec<String>>());
     // Ordering claims count only verified claims (#1971 cold review): a
     // stale record naming another team's pane must not rename or reorder
     // that team's tabs.
@@ -7165,26 +7161,14 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
             if verified {
                 claimed.insert(
                     pane.to_owned(),
-                    (
-                        name.clone(),
-                        status["tab_id"].as_str().map(str::to_owned),
-                        status["profile"].as_str().map(str::to_owned),
-                        status["role"].as_str().map(str::to_owned),
-                    ),
+                    (name.clone(), status["tab_id"].as_str().map(str::to_owned)),
                 );
             }
         }
         // A headless record may name a viewer tab (#1225 Phase 1): that
         // tab ranks with the agent, and no pane id is claimed or changed.
         if let Some(viewer) = status["viewer_tab_id"].as_str() {
-            viewer_tabs.insert(
-                viewer.to_owned(),
-                (
-                    name.clone(),
-                    status["profile"].as_str().map(str::to_owned),
-                    status["role"].as_str().map(str::to_owned),
-                ),
-            );
+            viewer_tabs.insert(viewer.to_owned(), name.clone());
         }
     }
     // Canonical tab order, in the own workspace only, through the guarded
@@ -7192,15 +7176,7 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     if let (Some(socket), Some(own)) = (socket, own.as_deref()) {
         if let Ok(order) = crate::tab_order::list_tabs(socket, own) {
             let labels = client.tab_labels(own).unwrap_or_default();
-            let entries = ranked_entries(
-                &order,
-                &claimed,
-                &viewer_tabs,
-                &labels,
-                &roles,
-                &bridge_targets,
-                config.coordinator.as_deref(),
-            );
+            let entries = ranked_entries(&order, &claimed, &viewer_tabs, &labels, &order_keys);
             let desired = crate::tab_order::canonical_tabs(&entries);
             let mut current = order;
             for (index, tab) in desired.iter().enumerate() {
@@ -8999,49 +8975,80 @@ mod tests {
     }
 
     #[test]
-    fn liaison_first_then_the_coordinators_viewer_then_lanes() {
-        // #1793 owner ruling: liaison first, the designated coordinator's
-        // viewer second, then lanes by name, unmanaged last.
+    fn liaison_first_then_the_coordinators_viewer_then_subcoords_pinned_and_lanes() {
+        // #1793 owner ruling kept inside the lead class (#2950): liaison
+        // first, the designated coordinator's viewer second; then the
+        // subcoord by transitive count, the thread-pinned lane, the
+        // other lanes by name, unmanaged last.
         let order = vec![
             "w1:lane".to_owned(),
             "w1:coord-view".to_owned(),
             "w1:liaison".to_owned(),
+            "w1:sub".to_owned(),
+            "w1:pinned".to_owned(),
             "w1:other".to_owned(),
         ];
         let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
         claimed.insert(
             "w1:p1".to_owned(),
-            ("lane-a".to_owned(), Some("w1:lane".to_owned()), None, None),
+            ("lane-a".to_owned(), Some("w1:lane".to_owned())),
         );
         claimed.insert(
             "w1:p2".to_owned(),
-            (
-                "liaison".to_owned(),
-                Some("w1:liaison".to_owned()),
-                None,
-                None,
-            ),
+            ("liaison".to_owned(), Some("w1:liaison".to_owned())),
+        );
+        claimed.insert(
+            "w1:p3".to_owned(),
+            ("sub".to_owned(), Some("w1:sub".to_owned())),
+        );
+        claimed.insert(
+            "w1:p4".to_owned(),
+            ("pinned-one".to_owned(), Some("w1:pinned".to_owned())),
         );
         let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
-        viewer_tabs.insert("w1:coord-view".to_owned(), ("coord".to_owned(), None, None));
+        viewer_tabs.insert("w1:coord-view".to_owned(), "coord".to_owned());
         let labels: BTreeMap<String, String> = BTreeMap::new();
-        let roles: BTreeMap<String, String> = BTreeMap::new();
-        let entries = ranked_entries(
-            &order,
-            &claimed,
-            &viewer_tabs,
-            &labels,
-            &roles,
-            &std::collections::BTreeSet::from(["liaison".to_owned()]),
-            Some("coord"),
-        );
+        let facts = crate::tab_order::OrderFacts {
+            designated: Some("coord".to_owned()),
+            bridge_targets: std::collections::BTreeSet::from(["liaison".to_owned()]),
+            liaison_marked: Default::default(),
+            parents: BTreeMap::from([("lane-a".to_owned(), "sub".to_owned())]),
+            thread_pinned: std::collections::BTreeSet::from(["pinned-one".to_owned()]),
+        };
+        let keys = facts.key_map(&[
+            "lane-a".to_owned(),
+            "liaison".to_owned(),
+            "sub".to_owned(),
+            "pinned-one".to_owned(),
+            "coord".to_owned(),
+        ]);
+        let entries = ranked_entries(&order, &claimed, &viewer_tabs, &labels, &keys);
         assert_eq!(
             crate::tab_order::canonical_tabs(&entries),
             vec![
                 "w1:liaison".to_owned(),
                 "w1:coord-view".to_owned(),
+                "w1:sub".to_owned(),
+                "w1:pinned".to_owned(),
                 "w1:lane".to_owned(),
                 "w1:other".to_owned()
+            ]
+        );
+        // List order on the same fixture matches tab order.
+        assert_eq!(
+            facts.sort_names(&[
+                "lane-a".to_owned(),
+                "liaison".to_owned(),
+                "sub".to_owned(),
+                "pinned-one".to_owned(),
+                "coord".to_owned(),
+            ]),
+            vec![
+                "liaison".to_owned(),
+                "coord".to_owned(),
+                "sub".to_owned(),
+                "pinned-one".to_owned(),
+                "lane-a".to_owned(),
             ]
         );
     }
@@ -9061,44 +9068,23 @@ mod tests {
         let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
         claimed.insert(
             "w1:p9".to_owned(),
-            (
-                "lane-b".to_owned(),
-                Some("w1:t3".to_owned()),
-                Some("muse-worker".to_owned()),
-                None,
-            ),
+            ("lane-b".to_owned(), Some("w1:t3".to_owned())),
         );
         let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
-        viewer_tabs.insert("w1:t1".to_owned(), ("coord".to_owned(), None, None));
-        viewer_tabs.insert(
-            "w1:t2".to_owned(),
-            ("lane-a".to_owned(), Some("muse-worker".to_owned()), None),
-        );
+        viewer_tabs.insert("w1:t1".to_owned(), "coord".to_owned());
+        viewer_tabs.insert("w1:t2".to_owned(), "lane-a".to_owned());
         let labels: BTreeMap<String, String> = BTreeMap::new();
-        let roles: BTreeMap<String, String> = BTreeMap::new();
-        let bridge: std::collections::BTreeSet<String> = Default::default();
-        let entries = ranked_entries(
-            &order,
-            &claimed,
-            &viewer_tabs,
-            &labels,
-            &roles,
-            &bridge,
-            Some("coord"),
-        );
+        let facts = crate::tab_order::OrderFacts {
+            designated: Some("coord".to_owned()),
+            ..Default::default()
+        };
+        let keys = facts.key_map(&["coord".to_owned(), "lane-a".to_owned(), "lane-b".to_owned()]);
+        let entries = ranked_entries(&order, &claimed, &viewer_tabs, &labels, &keys);
         let desired = crate::tab_order::canonical_tabs(&entries);
         assert_eq!(desired, vec!["w1:t1", "w1:t2", "w1:t3", "w1:t4"]);
         // A second pass over the desired order changes nothing, and the
         // viewer claim never invents a pane for the headless agents.
-        let reordered_entries = ranked_entries(
-            &desired,
-            &claimed,
-            &viewer_tabs,
-            &labels,
-            &roles,
-            &bridge,
-            Some("coord"),
-        );
+        let reordered_entries = ranked_entries(&desired, &claimed, &viewer_tabs, &labels, &keys);
         assert_eq!(
             crate::tab_order::canonical_tabs(&reordered_entries),
             desired
@@ -9106,15 +9092,7 @@ mod tests {
         assert_eq!(claimed.len(), 1, "no pane ids were added or changed");
         assert!(claimed.contains_key("w1:p9"));
         // Without a named viewer tab the same tabs rank unmanaged and last.
-        let unnamed = ranked_entries(
-            &order,
-            &claimed,
-            &BTreeMap::new(),
-            &labels,
-            &roles,
-            &bridge,
-            Some("coord"),
-        );
+        let unnamed = ranked_entries(&order, &claimed, &BTreeMap::new(), &labels, &keys);
         assert_eq!(
             crate::tab_order::canonical_tabs(&unnamed),
             vec!["w1:t3", "w1:t4", "w1:t2", "w1:t1"]
@@ -9122,16 +9100,68 @@ mod tests {
     }
 
     #[test]
+    fn listing_rows_present_in_canonical_order_within_each_workspace() {
+        // #2950: the tabs listing presents rows by the owner ordering
+        // inside each workspace; workspaces keep first-seen order and
+        // unowned rows sort last by label.
+        let row = |workspace: &str, tab: &str, owner: Option<&str>, label: &str| {
+            crate::tabs::PreviewRow {
+                row: crate::tabs::TabRow {
+                    workspace_id: workspace.to_owned(),
+                    tab_id: tab.to_owned(),
+                    pane_id: Some(format!("{tab}:p")),
+                    label: label.to_owned(),
+                    owner: owner.map(str::to_owned),
+                    foreground: "muse".to_owned(),
+                    idle_seconds: None,
+                    verdict: "keep".to_owned(),
+                },
+                grace_assumed: false,
+                grace_remaining_seconds: None,
+            }
+        };
+        let facts = crate::tab_order::OrderFacts {
+            designated: Some("lead".to_owned()),
+            parents: BTreeMap::from([("leaf".to_owned(), "sub".to_owned())]),
+            thread_pinned: std::collections::BTreeSet::from(["pinned-one".to_owned()]),
+            ..Default::default()
+        };
+        let mut rows = vec![
+            row("w1", "w1:leaf", Some("leaf"), "leaf"),
+            row("w2", "w2:zz", Some("zz-worker"), "zz-worker"),
+            row("w1", "w1:pinned", Some("pinned-one"), "pinned-one"),
+            row("w1", "w1:shell", None, "shell"),
+            row("w2", "w2:sub", Some("sub"), "sub"),
+            row("w1", "w1:sub", Some("sub"), "sub"),
+            row("w1", "w1:lead", Some("lead"), "lead"),
+        ];
+        sort_listing_rows(&mut rows, &facts);
+        let order: Vec<&str> = rows.iter().map(|row| row.row.tab_id.as_str()).collect();
+        assert_eq!(
+            order,
+            [
+                "w1:lead",
+                "w1:sub",
+                "w1:pinned",
+                "w1:leaf",
+                "w1:shell",
+                "w2:sub",
+                "w2:zz"
+            ]
+        );
+    }
+
+    #[test]
     fn profile_roles_reads_each_profiles_role_and_tolerates_absence() {
         let directory = std::env::temp_dir().join(format!("restore-roles-{}", std::process::id()));
         fs::create_dir_all(&directory).unwrap();
-        assert!(profile_roles(&directory).is_empty());
+        assert!(crate::tab_order::profile_roles(&directory).is_empty());
         fs::write(
             directory.join("profiles.json"),
             r#"{"schema": "agentctl-profiles/v1", "profiles": {"coordinator": {"harness": "claude", "mode": "interactive", "role": "liaison"}, "worker": {"harness": "claude", "mode": "interactive"}}}"#,
         )
         .unwrap();
-        let roles = profile_roles(&directory);
+        let roles = crate::tab_order::profile_roles(&directory);
         assert_eq!(
             roles.get("coordinator").map(String::as_str),
             Some("liaison")

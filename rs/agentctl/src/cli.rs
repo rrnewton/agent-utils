@@ -127,7 +127,7 @@ enum Commands {
     Manage(Manage),
     /// Change a registered agent's durable settings: whether it is a standing agent, or which tab views it
     #[command(
-        after_help = "Examples:\n  agentctl set reviewer-1 --standing\n  agentctl set reviewer-1 --no-standing\n  agentctl set coordinator --viewer-tab w1:t2\n  agentctl set coordinator --no-viewer-tab\n\nA standing agent rests idle between requests by design, such as a standing reviewer. watch-agents\nsends no idle-without-verdict notice about it; it still reports an approval or permission prompt, a\nguardrail refusal, a dead harness, a stall while working, input queued behind a turn, and owner\nrequests left undelivered. The setting is kept in the agent's record, so it follows the agent through\nrename, restore and revive; list and status show `standing: true`, and a watch-agents pass lists\nstanding agents under \"standing\". Prints the agent, the new setting and the previous one as JSON.\n\n--viewer-tab names the Herdr tab viewing a headless agent (its tail --follow or console tab):\nthe watch tab hygiene ranks that tab with the agent, so a designated coordinator's or bridge\ntarget's viewer stays first and a lane's viewer ranks as that lane, where an unnamed viewer tab\nwould sort last as unmanaged. It names a tab only; no pane id is read or changed. tail --follow\nrun inside Herdr records its own tab this way; --no-viewer-tab clears the name."
+        after_help = "Examples:\n  agentctl set reviewer-1 --standing\n  agentctl set reviewer-1 --no-standing\n  agentctl set coordinator --viewer-tab w1:t2\n  agentctl set coordinator --no-viewer-tab\n\nA standing agent rests idle between requests by design, such as a standing reviewer. watch-agents\nsends no idle-without-verdict notice about it; it still reports an approval or permission prompt, a\nguardrail refusal, a dead harness, a stall while working, input queued behind a turn, and owner\nrequests left undelivered. The setting is kept in the agent's record, so it follows the agent through\nrename, restore and revive; list and status show `standing: true`, and a watch-agents pass lists\nstanding agents under \"standing\". Prints the agent, the new setting and the previous one as JSON.\n\n--viewer-tab names the Herdr tab viewing a headless agent (its tail --follow or console tab):\nthe watch tab hygiene ranks that tab with the agent under the owner ordering, so a designated\ncoordinator's or liaison's viewer stays at the front and a worker's viewer ranks as that worker,\nwhere an unnamed viewer tab\nwould sort last as unmanaged. It names a tab only; no pane id is read or changed. tail --follow\nrun inside Herdr records its own tab this way; --no-viewer-tab clears the name."
     )]
     Set(SetArgs),
     /// Show, set, or clear the one-line purpose recorded for an agent: what it is for, displayed by status and !who but never sent to the harness
@@ -197,6 +197,7 @@ enum Commands {
         after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch --once\n  agentctl --registry ~/project/.agentctl watch --interval 60\n  agentctl --registry ~/project/.agentctl watch --duty unit_repair=off\n\nWatch reads REGISTRY/watch.json (schema agentctl-watch/v1: duties, herdr_unit, timers,\nbare_shell_grace_seconds, close_bare_shells) on every run; the same keys in REGISTRY/restore.json\nstill work as fallback with a warning, and a key in both files is refused. restore.json gives\nwatch its coordinator and units, and is read once per boot by restore, which ignores watch.json.\nTimers entries take {unit, max_age_seconds, repair_stopped}; repair_stopped defaults false:\nan operator-stopped timer is reported once and never started unless it is set true.\nDuties (each default on) are notify, status_requests, tab_hygiene, unit_repair, herdr,\nslot_images, restore_check, queue_drain; an off duty is skipped-by-config in every pass.\nstatus_requests is owned by the notifier (watch-agents) in this phase. Example:\n--duty unit_repair=off keeps hygiene and notices while never restarting an owner-managed\nbridge unit. health.json goes to --state-dir (default $XDG_STATE_HOME/agentctl/watch) and\nincludes the effective duties. With --once, exit 0 when every check passed and 1 otherwise.\nWithout it the watch runs until stopped."
     )]
     Watch(Watch),
+    /// List managed Herdr tabs in canonical order, or run one tab-hygiene pass (`--apply`): canonical tab order, label sync, and bare-shell closes past their grace clocks
     Tabs(TabsArgs),
     /// Watch every registered agent and tell its manager, else the coordinator, when one finished its turn with a verdict or needs a human: at a harness approval or permission prompt, idle without a verdict, stalled, blocked or silent while working, inside a long turn with input queued behind it, without progress on a declared metric, looping, or dead. One notice per episode, queued durably for its recipient; never answers a prompt and types into another agent only to interrupt a stuck turn with input queued behind it (the auto-interrupt policy, --auto-deliver-after); opt-in --auto-recover retries verified transient capacity/rate-limit stops
     #[command(
@@ -269,7 +270,9 @@ enum Commands {
     )]
     Shutdown(Shutdown),
     /// List registered agents with live status or an explicit probe error
-    #[command(after_help = "Example: agentctl list --registry .agentctl")]
+    #[command(
+        after_help = "Example: agentctl list --registry .agentctl\n\nRows print in the owner ordering (#2950 agentctl-tab-ordering-policy), the same order tab sync keeps: the lead (the designated coordinator and liaison seats), then coordinators by transitive report count descending, then workers pinned to a live chat thread, then other workers; ties break by agent name ascending."
+    )]
     List(ListArgs),
     /// Show durable metadata, queue state, and the live runtime probe
     #[command(
@@ -533,7 +536,7 @@ struct SetArgs {
     /// Mark the agent not standing, restoring the idle-without-verdict notice (the default for every agent)
     #[arg(long)]
     no_standing: bool,
-    /// Name the Herdr tab viewing this agent (a headless agent's tail --follow or console tab, as w1:t2): tab hygiene ranks it with the agent, so a designated coordinator's viewer stays first; no pane id changes
+    /// Name the Herdr tab viewing this agent (a headless agent's tail --follow or console tab, as w1:t2): tab hygiene ranks it with the agent under the owner ordering, so a designated coordinator's viewer stays at the front; no pane id changes
     #[arg(long, value_name = "TAB_ID")]
     viewer_tab: Option<String>,
     /// Clear the agent's named viewer tab, restoring the default unmanaged ranking for it
@@ -1518,13 +1521,16 @@ fn approval_timeout_seconds(text: &str) -> std::result::Result<u64, String> {
     }
 }
 
-/// `agentctl tabs` (#1793 agentctl-workspace-cultivation).
+/// `agentctl tabs` (#1793 agentctl-workspace-cultivation): list every managed tab with its
+/// owner, foreground process, idle time and verdict, rows in canonical order within each
+/// workspace (the owner ordering, #2950 agentctl-tab-ordering-policy: lead, coordinators by
+/// transitive report count, thread-pinned workers, other workers, unmanaged last).
 #[derive(Args)]
 struct TabsArgs {
     /// Name the actions a hygiene pass would take, and take none (the listing itself never changes anything)
     #[arg(long, conflicts_with = "apply")]
     dry_run: bool,
-    /// Run one hygiene pass now — canonical tab order, bare-shell closes under the recorded grace clocks in REGISTRY/tab-hygiene.json — and print what it did, instead of only listing (the scheduled form: install-units --tab-hygiene runs this from a user timer)
+    /// Run one hygiene pass now — canonical tab order (lead, coordinators by transitive report count, thread-pinned workers, other workers, unmanaged last), bare-shell closes under the recorded grace clocks in REGISTRY/tab-hygiene.json — and print what it did, instead of only listing (the scheduled form: install-units --tab-hygiene runs this from a user timer)
     #[arg(long)]
     apply: bool,
 }
@@ -6540,7 +6546,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         _ => (selected_backend, backend_explicit),
     };
     let tmux = backend_explicit && selected_backend == term_backend::BackendKind::Tmux;
-    // The Herdr socket that moves coordinator tabs to the front (#849 coordinator-tab-first).
+    // The Herdr socket that moves coordinator/liaison tabs to their canonical index (#2950).
     let tab_socket = (!tmux)
         .then(|| crate::tab_order::socket_for(&args.herdr_bin))
         .flatten();

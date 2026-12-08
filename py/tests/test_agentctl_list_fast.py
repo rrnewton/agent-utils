@@ -218,3 +218,80 @@ def test_list_rows_match_across_worker_counts(
     # pre-change serial listing was measured against the base binary
     # on the synthetic registry, not in this test).
     assert sessions.list(workers=1) == sessions.list(workers=8)
+
+
+def test_report_counts_are_cycle_safe_and_count_descendants_once() -> None:
+    counts = Sessions._report_counts({"a": "b", "b": "a", "c": "a", "d": "deep", "e": "d"})
+    assert counts["a"] == (2, 2)
+    assert counts["b"] == (1, 2)
+    assert counts["deep"] == (1, 2)
+
+
+def test_list_orders_by_the_owner_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2948 agentctl-tab-ordering-policy: lead, liaison seat,
+    subcoord by transitive count, thread-pinned worker, then workers
+    by name; an ended binding does not pin."""
+    import json as _json
+    import os as _os
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    names = ["lead", "liaison", "sub", "leaf", "pinned-one", "ended-one", "aardvark"]
+    sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, names)
+    registry = tmp_path / "registry"
+
+    def document(name: str) -> dict[str, object]:
+        return cast("dict[str, object]", _json.loads(
+            (registry / "agents" / name / "agent.json").read_text()))
+
+    def set_manager(child: str, parent: str) -> None:
+        path = registry / "agents" / child / "agent.json"
+        record = document(child)
+        record["managed_by"] = {
+            "agent": parent, "token": document(parent)["token"],
+            "registry": _os.path.realpath(registry), "proof": "assigned",
+        }
+        path.write_text(_json.dumps(record))
+
+    set_manager("sub", "lead")
+    set_manager("leaf", "sub")
+    (registry / "coordinator.json").write_text(_json.dumps({
+        "schema": "agentctl-coordinator/v1", "name": "lead",
+        "token": document("lead")["token"], "set_at": 0,
+    }))
+    state = registry / "bridges" / "slack"
+    (state / "requests").mkdir(parents=True)
+    (state / "replies").mkdir()
+    (state / "bridge.json").write_text(_json.dumps({
+        "version": 1,
+        "config": {
+            "subscription_plugin": "fixture",
+            "channel_ids": ["spaces/example"],
+            "allowed_senders": ["users/owner"],
+            "agent_name": "liaison",
+            "agent_label": "liaison",
+            "outbound_enabled": False,
+        },
+    }))
+
+    def binding(thread: str, name: str, state_name: str) -> dict[str, object]:
+        return {
+            "channel_id": "c1", "thread_id": thread, "agent_name": name,
+            "agent_token": document(name)["token"], "root_message_id": f"m-{thread}",
+            "opened_at_millis": 1, "state": state_name,
+            "parent_notice_id": f"chat-bind-{thread}", "parent_notified": True,
+        }
+
+    (state / "thread-bindings.json").write_text(_json.dumps({
+        "schema": "agentctl-chat-bindings/v1",
+        "bindings": [
+            binding("t1", "pinned-one", "active"),
+            binding("t2", "ended-one", "ended"),
+        ],
+    }))
+
+    rows = sessions.list(no_probe=True)
+    assert [row["name"] for row in rows] == [
+        "lead", "liaison", "sub", "pinned-one", "aardvark", "ended-one", "leaf",
+    ]

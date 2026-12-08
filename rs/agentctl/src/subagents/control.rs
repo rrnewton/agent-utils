@@ -723,6 +723,17 @@ impl AgentRecord {
         }
     }
 
+    /// The record's `role` field, when it carries one: the flat record's
+    /// or a nested row's extensions. Only a `liaison` role ranks (a lead
+    /// seat, #2950); coordinator role marks no longer rank an agent.
+    pub(super) fn record_role(&self) -> Option<String> {
+        let value = match &self.nested {
+            Some(nested) => nested.extensions().get("role"),
+            None => self.extra.get("role"),
+        }?;
+        value.as_str().map(str::to_owned)
+    }
+
     /// The explicit pinned flag (#917 chat-bang-commands): `Some` when the record carries a
     /// `pinned` key, from the flat record or a nested row's extensions.
     pub(super) fn pinned_explicit(&self) -> Option<bool> {
@@ -1611,6 +1622,101 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         skip_level_value(&nodes, &registry, sender, target)
     }
 
+    /// The ordering facts of this registry (#2950
+    /// agentctl-tab-ordering-policy), with the designated coordinator
+    /// resolved from the designation by token: the live `managed_by`
+    /// tree's resolved parents, liaison seats from bridge targets and
+    /// explicit marks, and workers pinned to a live chat thread.
+    /// Bridges are discovered as tab hygiene discovers them
+    /// ([`crate::chat_lookup::candidates`]), so tab sync and list agree.
+    /// Best-effort: an unreadable registry yields empty facts (every
+    /// agent ranks as a worker by name) rather than failing a listing.
+    pub(crate) fn ordering_facts(&self) -> crate::tab_order::OrderFacts {
+        let Ok(records) = self.readable_records() else {
+            return crate::tab_order::OrderFacts::default();
+        };
+        let designated = self
+            .designated_record(&records)
+            .ok()
+            .flatten()
+            .and_then(|(_, record)| record.map(|record| record.name));
+        self.ordering_facts_from(&records, designated)
+    }
+
+    /// [`Self::ordering_facts`] with `designated` given (restore's
+    /// config coordinator, which wins over the designation there).
+    pub(crate) fn ordering_facts_with_designated(
+        &self,
+        designated: Option<&str>,
+    ) -> crate::tab_order::OrderFacts {
+        let Ok(records) = self.readable_records() else {
+            return crate::tab_order::OrderFacts {
+                designated: designated.map(str::to_owned),
+                ..Default::default()
+            };
+        };
+        self.ordering_facts_from(&records, designated.map(str::to_owned))
+    }
+
+    /// [`Self::ordering_facts`] over records already read.
+    fn ordering_facts_from(
+        &self,
+        records: &[AgentRecord],
+        designated: Option<String>,
+    ) -> crate::tab_order::OrderFacts {
+        let nodes = Self::control_nodes(records);
+        let registry = PathBuf::from(self.registry_text());
+        let parents = nodes
+            .iter()
+            .filter_map(|node| {
+                tree_parent(&nodes, &registry, node)
+                    .map(|parent| (node.name.clone(), parent.name.clone()))
+            })
+            .collect();
+        let roles = crate::tab_order::profile_roles(&self.registry);
+        let liaison_marked = records
+            .iter()
+            .filter(|record| {
+                crate::tab_order::liaison_marked(
+                    record.profile.as_deref(),
+                    record
+                        .profile
+                        .as_deref()
+                        .and_then(|profile| roles.get(profile))
+                        .map(String::as_str),
+                    record.record_role().as_deref(),
+                )
+            })
+            .map(|record| record.name.clone())
+            .collect();
+        let candidates = crate::chat_lookup::candidates(&self.registry);
+        let bridge_targets = candidates
+            .iter()
+            .map(|candidate| candidate.agent.clone())
+            .collect();
+        let states: Vec<PathBuf> = candidates
+            .into_iter()
+            .map(|candidate| candidate.state)
+            .collect();
+        let agents: Vec<(String, String, Vec<String>)> = records
+            .iter()
+            .map(|record| {
+                (
+                    record.name.clone(),
+                    record.token.clone(),
+                    record.former_tokens(),
+                )
+            })
+            .collect();
+        crate::tab_order::OrderFacts {
+            designated,
+            bridge_targets,
+            liaison_marked,
+            parents,
+            thread_pinned: crate::tab_order::thread_pinned_agents(&states, &agents),
+        }
+    }
+
     /// What control decisions read: every readable record as a node, the designated
     /// coordinator's current name, and the registry path edges must name to count.
     pub(crate) fn control_view(&self) -> Result<(Vec<ControlNode>, Option<String>, PathBuf)> {
@@ -1860,12 +1966,16 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         Ok(report)
     }
 
-    /// Move `agent_name`'s Herdr tab to the front of its workspace when it is a coordinator
-    /// (#849 coordinator-tab-first): the designated coordinator, or an agent launched with a
-    /// coordinator profile ([`crate::tab_order::is_coordinator_profile`]). Coordinators already at
-    /// the front keep their order. Best-effort: with no Herdr socket nothing happens, and a failed
-    /// move is reported on standard error and never fails the command that asked for it.
-    /// `socket` is the Herdr socket to use ([`crate::tab_order::socket_for`]); `None` does nothing.
+    /// Move `agent_name`'s Herdr tab to its canonical index in its
+    /// workspace when it is a coordinator or liaison (#2950
+    /// agentctl-tab-ordering-policy): lead class (the designated
+    /// coordinator or a liaison seat) or coordinator class (at least
+    /// one direct report). A coordinator profile or role mark alone no
+    /// longer moves a tab. Best-effort: with no Herdr socket nothing
+    /// happens, and a failed move is reported on standard error and
+    /// never fails the command that asked for it. `socket` is the Herdr
+    /// socket to use ([`crate::tab_order::socket_for`]); `None` does
+    /// nothing.
     pub fn bring_coordinator_tab_forward(&self, agent_name: &str, socket: Option<&Path>) {
         let Some(socket) = socket else {
             return;
@@ -1889,22 +1999,29 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// [`Self::bring_coordinator_tab_forward`] through the Herdr socket at `socket`: the index the
-    /// tab moved to, or `None` when it is no coordinator, has no tab, or was already in place.
+    /// tab moved to, or `None` when it is no coordinator or liaison, has no tab, or was already
+    /// in place.
     pub(crate) fn bring_coordinator_tab_forward_through(
         &self,
         agent_name: &str,
         socket: &Path,
     ) -> std::result::Result<Option<usize>, String> {
         let records = self.readable_records().map_err(|error| error.to_string())?;
-        let designated = self.designated_coordinator().ok().flatten();
-        let is_coordinator = |record: &AgentRecord| {
-            designated.as_deref() == Some(record.name.as_str())
-                || crate::tab_order::is_coordinator_profile(record.profile.as_deref())
-        };
         let Some(record) = records.iter().find(|record| record.name == agent_name) else {
             return Ok(None);
         };
-        if !is_coordinator(record) || record.is_cloud() {
+        if record.is_cloud() {
+            return Ok(None);
+        }
+        let designated = self
+            .designated_record(&records)
+            .ok()
+            .flatten()
+            .and_then(|(_, record)| record.map(|record| record.name));
+        let facts = self.ordering_facts_from(&records, designated);
+        let counts = facts.counts();
+        let class = facts.class_for(agent_name, &counts);
+        if class != crate::tab_order::CLASS_LEAD && class != crate::tab_order::CLASS_COORDINATOR {
             return Ok(None);
         }
         // A headless coordinator has no pane or tab of its own: its viewer
@@ -1921,13 +2038,30 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         let (Some(workspace), Some(tab)) = (workspace, tab) else {
             return Ok(None);
         };
-        let others = records
-            .iter()
-            .filter(|other| other.name != agent_name && is_coordinator(other))
-            .filter(|other| other.workspace_id.as_deref() == Some(workspace))
-            .filter_map(|other| other.tab_id.clone().or_else(|| other.viewer_tab()))
-            .collect();
-        crate::tab_order::bring_forward(socket, workspace, tab, &others)
+        // The ordering key of every tab this registry's records claim in
+        // the workspace (seat and viewer tabs alike rank as their
+        // agent); tabs no record claims rank unmanaged in
+        // `target_index`.
+        let mut keys: BTreeMap<String, crate::tab_order::OrderKey> = BTreeMap::new();
+        for other in &records {
+            let claims_here = other.workspace_id.as_deref() == Some(workspace)
+                || other
+                    .viewer_tab()
+                    .as_deref()
+                    .and_then(|tab| tab.split(':').next())
+                    == Some(workspace);
+            if !claims_here {
+                continue;
+            }
+            let key = facts.key_for(&other.name, &counts);
+            if let Some(seat) = &other.tab_id {
+                keys.insert(seat.clone(), key.clone());
+            }
+            if let Some(viewer) = other.viewer_tab() {
+                keys.insert(viewer, key);
+            }
+        }
+        crate::tab_order::bring_forward(socket, workspace, tab, &keys)
     }
 
     /// Atomic coordinator handover (#747): verify the new coordinator is alive (reviving
@@ -3336,7 +3470,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     /// The control tree: the designated coordinator at the root, every agent under its nearest
-    /// `managed_by` that is registered here, and the rest under the root.
+    /// `managed_by` that is registered here, and the rest under the root. Roots and each node's
+    /// children order by the shared ordering key (#2950 agentctl-tab-ordering-policy), so
+    /// coordinators among siblings come first by transitive report count.
     pub fn tree(&self) -> Result<Value> {
         let records = self.readable_records()?;
         let designation = self.designated_record(&records)?;
@@ -3387,6 +3523,9 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             }
         }
         let restore_agents = restore_agent_names(&self.registry);
+        let facts = self.ordering_facts_from(&records, designated.clone());
+        let counts = facts.counts();
+        #[allow(clippy::too_many_arguments)]
         fn build(
             name: &str,
             records: &[AgentRecord],
@@ -3395,12 +3534,23 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             designated: Option<&str>,
             boot: Option<&str>,
             restore_agents: &BTreeSet<String>,
+            facts: &crate::tab_order::OrderFacts,
+            counts: &BTreeMap<String, crate::tab_order::ReportCounts>,
         ) -> Value {
             let record = records.iter().find(|record| record.name == name);
-            let children: Vec<Value> = parents
+            let mut child_names: Vec<String> = parents
                 .iter()
                 .filter(|(_, parent)| parent.as_deref() == Some(name))
-                .map(|(child, _)| {
+                .map(|(child, _)| child.clone())
+                .collect();
+            child_names.sort_by(|left, right| {
+                facts
+                    .key_for(left, counts)
+                    .cmp(&facts.key_for(right, counts))
+            });
+            let children: Vec<Value> = child_names
+                .iter()
+                .map(|child| {
                     build(
                         child,
                         records,
@@ -3409,6 +3559,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                         designated,
                         boot,
                         restore_agents,
+                        facts,
+                        counts,
                     )
                 })
                 .collect();
@@ -3430,10 +3582,19 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                 "children": children,
             })
         }
-        let roots: Vec<Value> = parents
+        let mut root_names: Vec<String> = parents
             .iter()
             .filter(|(_, parent)| parent.is_none())
-            .map(|(name, _)| {
+            .map(|(name, _)| name.clone())
+            .collect();
+        root_names.sort_by(|left, right| {
+            facts
+                .key_for(left, &counts)
+                .cmp(&facts.key_for(right, &counts))
+        });
+        let roots: Vec<Value> = root_names
+            .iter()
+            .map(|name| {
                 build(
                     name,
                     &records,
@@ -3442,6 +3603,8 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
                     designated.as_deref(),
                     boot.as_deref(),
                     &restore_agents,
+                    &facts,
+                    &counts,
                 )
             })
             .collect();

@@ -305,7 +305,7 @@ def parser() -> argparse.ArgumentParser:
         "agentctl doctor")
     doctor.add_argument("--repair-labels", action="store_true",
         help="restore the tab label and Herdr agent name of owned agents whose every other anchor still matches")
-    list_command = command("list", "List every registered session, including unavailable and failed launches.", "agentctl list")
+    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
     list_command.add_argument("--no-probe", action="store_true",

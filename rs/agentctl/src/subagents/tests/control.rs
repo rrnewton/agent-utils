@@ -971,22 +971,30 @@ fn register_in(fixture: &Fixture, agent_name: &str, pid: u64, profile: Option<&s
 }
 
 #[test]
-fn a_coordinator_tab_moves_to_the_front_after_the_coordinators_already_there() {
-    // #849 coordinator-tab-first.
+fn a_subcoord_tab_moves_to_its_canonical_index() {
+    // #2950 agentctl-tab-ordering-policy: `sub` is a coordinator because
+    // `leaf` reports to it. Its tab moves just after the designated
+    // lead's tab, ahead of the workers.
     let fixture = Fixture::new();
-    register_in(&fixture, "coord-a", 81, Some("coordinator"));
+    register_in(&fixture, "lead", 81, None);
     register_in(&fixture, "worker-1", 82, None);
-    register_in(&fixture, "coord-b", 83, Some("muse-coordinator"));
+    register_in(&fixture, "sub", 83, None);
+    register_in(&fixture, "leaf", 84, None);
+    let manager = fixture.manager();
+    manager.coordinator_set("lead").unwrap();
+    manager
+        .manage("leaf", ManageAction::By("sub".to_owned()))
+        .unwrap();
     let socket = fixture.root.join("herdr.sock");
     let (requests, server) = fake_herdr_socket(
         &socket,
         "w1",
-        &["coord-a-tab", "worker-1-tab", "coord-b-tab"],
+        &["lead-tab", "worker-1-tab", "sub-tab", "leaf-tab"],
         2,
     );
     let moved = fixture
         .manager()
-        .bring_coordinator_tab_forward_through("coord-b", &socket)
+        .bring_coordinator_tab_forward_through("sub", &socket)
         .unwrap();
     server.join().unwrap();
     assert_eq!(moved, Some(1));
@@ -996,7 +1004,7 @@ fn a_coordinator_tab_moves_to_the_front_after_the_coordinators_already_there() {
     assert_eq!(requests[1]["method"], "tab.move");
     assert_eq!(
         requests[1]["params"],
-        json!({"tab_id": "coord-b-tab", "insert_index": 1})
+        json!({"tab_id": "sub-tab", "insert_index": 1})
     );
 }
 
@@ -1021,23 +1029,30 @@ fn the_designated_coordinator_tab_moves_to_the_front_whatever_its_profile() {
 }
 
 #[test]
-fn a_worker_tab_and_a_coordinator_tab_already_in_front_are_left_alone() {
+fn a_coordinator_profile_with_zero_reports_no_longer_moves_its_tab() {
+    // #2950: the owner definition governs — a coordinator profile with
+    // no direct reports ranks as a worker, so its tab stays. The same
+    // holds for a plain worker, and for a designated coordinator
+    // already first (the socket is listed, nothing moves).
     let fixture = Fixture::new();
     register_in(&fixture, "worker-1", 82, None);
     register_in(&fixture, "coord-a", 81, Some("coordinator"));
+    register_in(&fixture, "lead", 84, None);
+    fixture.manager().coordinator_set("lead").unwrap();
     let socket = fixture.root.join("herdr.sock");
-    // The worker is no coordinator: Herdr is never asked anything.
-    assert_eq!(
-        fixture
-            .manager()
-            .bring_coordinator_tab_forward_through("worker-1", &socket),
-        Ok(None)
-    );
-    // A coordinator already first lists the tabs and moves nothing.
-    let (requests, server) = fake_herdr_socket(&socket, "w1", &["coord-a-tab", "worker-1-tab"], 1);
+    for name in ["worker-1", "coord-a"] {
+        assert_eq!(
+            fixture
+                .manager()
+                .bring_coordinator_tab_forward_through(name, &socket),
+            Ok(None),
+            "{name} is no coordinator or liaison: Herdr is never asked"
+        );
+    }
+    let (requests, server) = fake_herdr_socket(&socket, "w1", &["lead-tab", "worker-1-tab"], 1);
     let moved = fixture
         .manager()
-        .bring_coordinator_tab_forward_through("coord-a", &socket)
+        .bring_coordinator_tab_forward_through("lead", &socket)
         .unwrap();
     server.join().unwrap();
     assert_eq!(moved, None);
@@ -1047,13 +1062,125 @@ fn a_worker_tab_and_a_coordinator_tab_already_in_front_are_left_alone() {
 #[test]
 fn an_unreachable_herdr_socket_is_an_error_for_the_caller_to_report() {
     let fixture = Fixture::new();
-    register_in(&fixture, "coord-a", 81, Some("coordinator"));
+    register_in(&fixture, "lead", 81, None);
+    fixture.manager().coordinator_set("lead").unwrap();
     let socket = fixture.root.join("no-such-herdr.sock");
     let error = fixture
         .manager()
-        .bring_coordinator_tab_forward_through("coord-a", &socket)
+        .bring_coordinator_tab_forward_through("lead", &socket)
         .unwrap_err();
     assert!(error.contains("cannot connect"), "{error}");
+}
+
+#[test]
+fn list_order_matches_tab_order_under_the_owner_policy() {
+    // #2950 agentctl-tab-ordering-policy, end to end on one fixture:
+    // the designated lead (two transitive reports through `sub`), the
+    // bridge-target liaison, the subcoord, the thread-pinned worker,
+    // then workers by name — and the `list` order equals the canonical
+    // tab order of the same agents.
+    let fixture = Fixture::new();
+    register_in(&fixture, "lead", 81, None);
+    register_in(&fixture, "liaison", 82, None);
+    register_in(&fixture, "sub", 83, None);
+    register_in(&fixture, "leaf", 84, None);
+    let pinned_token = register(&fixture, "pinned-one", 85);
+    let ended_token = register(&fixture, "ended-one", 86);
+    register_in(&fixture, "aardvark", 87, None);
+    let manager = fixture.manager();
+    manager.coordinator_set("lead").unwrap();
+    manager
+        .manage("sub", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    manager
+        .manage("leaf", ManageAction::By("sub".to_owned()))
+        .unwrap();
+    // One discovered bridge targeting the liaison, with an active
+    // binding pinning `pinned-one` and an ended one for `ended-one`.
+    let state_dir = registry(&fixture).join("bridges").join("slack");
+    let mut config = crate::chat_runtime::tests::config();
+    config.agent_name = "liaison".to_owned();
+    let state = crate::chat_runtime::BridgeState::initialize(&state_dir, config).unwrap();
+    let binding = |thread: &str, name: &str, token: &str, state_name: &str| {
+        crate::chat_runtime::bang::ThreadBinding {
+            channel_id: "c1".to_owned(),
+            thread_id: thread.to_owned(),
+            agent_name: name.to_owned(),
+            agent_token: token.to_owned(),
+            root_message_id: format!("m-{thread}"),
+            opened_at_millis: 1,
+            state: state_name.to_owned(),
+            ended_reason: (state_name == "ended").then(|| "agent-stopped".to_owned()),
+            parent_notice_id: format!("chat-bind-{thread}"),
+            parent_notified: true,
+        }
+    };
+    state
+        .save_thread_bindings(&[
+            binding("t1", "pinned-one", &pinned_token, "active"),
+            binding("t2", "ended-one", &ended_token, "ended"),
+        ])
+        .unwrap();
+
+    let listed: Vec<String> = manager
+        .list_showing_no_probe(false)
+        .unwrap()
+        .iter()
+        .map(|row| row["name"].as_str().unwrap().to_owned())
+        .collect();
+    let want = vec![
+        "lead".to_owned(),
+        "liaison".to_owned(),
+        "sub".to_owned(),
+        "pinned-one".to_owned(),
+        "aardvark".to_owned(),
+        "ended-one".to_owned(),
+        "leaf".to_owned(),
+    ];
+    assert_eq!(listed, want, "list order");
+    // The same fixture's canonical tab order agrees agent for agent.
+    let facts = manager.ordering_facts();
+    let keys = facts.key_map(&listed);
+    let tab_entries: Vec<(String, crate::tab_order::OrderKey)> = listed
+        .iter()
+        .rev()
+        .map(|name| (format!("t-{name}"), keys[name].clone()))
+        .collect();
+    let tab_order: Vec<String> = crate::tab_order::canonical_tabs(&tab_entries)
+        .into_iter()
+        .map(|tab| tab.trim_start_matches("t-").to_owned())
+        .collect();
+    assert_eq!(tab_order, want, "tab order matches list order");
+}
+
+#[test]
+fn tree_children_order_coordinators_before_workers() {
+    // #2950: siblings in the control tree order by the shared key, so
+    // the subcoord precedes the worker whose name sorts earlier.
+    let fixture = Fixture::new();
+    register(&fixture, "lead", 81);
+    register(&fixture, "sub", 82);
+    register(&fixture, "leaf", 83);
+    register(&fixture, "aardvark", 84);
+    let manager = fixture.manager();
+    manager.coordinator_set("lead").unwrap();
+    manager
+        .manage("sub", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    manager
+        .manage("leaf", ManageAction::By("sub".to_owned()))
+        .unwrap();
+    manager
+        .manage("aardvark", ManageAction::By("lead".to_owned()))
+        .unwrap();
+    let tree = manager.tree().unwrap();
+    let children: Vec<&str> = tree["roots"][0]["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|child| child["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(children, ["sub", "aardvark"]);
 }
 
 #[test]

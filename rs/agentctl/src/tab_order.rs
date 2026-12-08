@@ -1,21 +1,27 @@
-//! Coordinator tabs come first in their Herdr workspace (#849 coordinator-tab-first).
+//! The owner ordering policy for agents and their Herdr tabs (#2950
+//! agentctl-tab-ordering-policy, superseding the profile ranking of #849
+//! coordinator-tab-first and #2745 agentctl-tabs-direct-reports-after-coordinator).
 //!
-//! A coordinator is the agent people look for first, so agentctl moves its tab to the front of
-//! its workspace when it starts or revives one, and when it designates one. Herdr's command line
-//! has no verb for moving a tab, so this speaks Herdr's socket API: `tab.list` for the
-//! workspace's order, then `tab.move` with the new index. Coordinators already at the front keep
-//! their order, and a new one goes after them. The move is best-effort: a failure is reported
-//! and never fails the command that asked for it.
+//! One shared key orders every surface that lists agents or tabs for the
+//! owner: the canonical Herdr tab order the watch hygiene pass keeps, the
+//! bring-forward move when a coordinator or liaison starts, revives, is
+//! adopted or is designated, the `tabs` listing, and `list` display order.
+//! Classes, highest first: the lead (the designated coordinator and liaison
+//! seats), coordinators (agents with direct reports in the live
+//! `managed_by` tree, by transitive report count descending), workers
+//! pinned to a live chat thread, other workers, and unmanaged tabs. See
+//! [`OrderKey`] for the exact key. The ordering is computed per pass and
+//! never stored. A coordinator profile or role mark with zero reports no
+//! longer ranks as a coordinator.
 //!
-//! An agent counts as a coordinator when it is the registry's designated coordinator, or when it
-//! was started with a launch profile named `coordinator` or ending in `-coordinator`.
-//!
-//! The canonical order the watch hygiene pass keeps (#979 canonical-tab-order, #1004
-//! liaison-first-tab-order) ranks the owner-facing liaison first: see [`role_for`] for the
-//! precedence. This ranking is implemented only by this edition; the other edition has no
-//! tab-order or hygiene logic.
+//! Herdr's command line has no verb for moving a tab, so this speaks
+//! Herdr's socket API: `tab.list` for the workspace's order, then
+//! `tab.move` with the new index. The move is best-effort: a failure is
+//! reported and never fails the command that asked for it. Tab sync and
+//! hygiene are implemented only by this edition; the other edition mirrors
+//! the same key for its `list` order.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -25,12 +31,6 @@ use serde_json::{json, Value};
 
 /// How long one request to the Herdr socket may take, connect to reply.
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Whether a launch profile named `profile` is a coordinator's.
-#[must_use]
-pub fn is_coordinator_profile(profile: Option<&str>) -> bool {
-    profile.is_some_and(|name| name == "coordinator" || name.ends_with("-coordinator"))
-}
 
 /// Whether a launch profile named `profile` is a liaison's.
 #[must_use]
@@ -85,17 +85,41 @@ fn is_compiled(program: &Path) -> bool {
         .is_ok_and(|()| magic == *b"\x7fELF")
 }
 
-/// Where `tab` should move in a workspace whose tabs are `order`, front first: just after the
-/// leading run of other coordinators' tabs (`coordinators`). `None` when it is already within
-/// that run or right after it, or not in the workspace at all.
+/// Where `tab` should move in a workspace whose tabs are `order`, front
+/// first, under the ordering keys in `keys` (tabs absent from `keys` rank
+/// unmanaged): just after the last tab that must precede it — a tab whose
+/// key is smaller, or an equal-key tab already ahead of it (the stable
+/// tie-break for one agent's seat and viewer tabs). Tabs the moved tab
+/// outranks but that sit before that point stay for the hygiene pass to
+/// canonicalise; one move places this tab at its canonical slot relative
+/// to everything that outranks it. `None` when it is already there, when
+/// it has no key, or when it is not in the workspace at all.
 #[must_use]
-pub fn target_index(order: &[String], tab: &str, coordinators: &BTreeSet<String>) -> Option<usize> {
+pub fn target_index(
+    order: &[String],
+    tab: &str,
+    keys: &BTreeMap<String, OrderKey>,
+) -> Option<usize> {
     let position = order.iter().position(|candidate| candidate == tab)?;
-    let leading = order
-        .iter()
-        .take_while(|candidate| *candidate != tab && coordinators.contains(*candidate))
-        .count();
-    (position > leading).then_some(leading)
+    let mine = keys.get(tab)?;
+    let key_of = |candidate: &str| {
+        keys.get(candidate)
+            .cloned()
+            .unwrap_or_else(|| unmanaged_key(""))
+    };
+    let mut target = 0_usize;
+    let mut without = 0_usize;
+    for (index, candidate) in order.iter().enumerate() {
+        if candidate == tab {
+            continue;
+        }
+        let key = key_of(candidate);
+        if key < *mine || (key == *mine && index < position) {
+            target = without + 1;
+        }
+        without += 1;
+    }
+    (target != position).then_some(target)
 }
 
 /// Send one request to the Herdr socket at `socket` and return its `result`.
@@ -149,83 +173,327 @@ fn request(socket: &Path, method: &str, params: Value) -> Result<Value, String> 
     }
 }
 
-/// Tab roles in canonical order (#1004 liaison-first-tab-order): the
-/// owner-facing liaison first, then the designated coordinator, then other
-/// coordinators, then lanes by name, then unmanaged tabs.
-pub const ROLE_LIAISON: u8 = 0;
-/// An explicitly marked liaison (record or profile role `liaison`, or a
-/// liaison profile) that no chat bridge targets.
-pub const ROLE_LIAISON_MARKED: u8 = 1;
-/// The registry's designated coordinator.
-pub const ROLE_DESIGNATED: u8 = 2;
-/// Another coordinator (a coordinator profile, or a profile or record
-/// role of `coordinator` or `coordinator-hands`).
-pub const ROLE_COORDINATOR: u8 = 3;
-/// A managed lane's tab.
-pub const ROLE_LANE: u8 = 4;
+/// Ordering classes, highest first (#2950 agentctl-tab-ordering-policy).
+pub const CLASS_LEAD: u8 = 0;
+/// Agents with at least one direct report in the live `managed_by` tree
+/// (subcoords included), by transitive report count descending.
+pub const CLASS_COORDINATOR: u8 = 1;
+/// Workers (no direct reports) pinned to a live chat thread.
+pub const CLASS_PINNED: u8 = 2;
+/// Every other registered agent.
+pub const CLASS_WORKER: u8 = 3;
 /// A tab no registered agent claims.
-pub const ROLE_UNMANAGED: u8 = 5;
+pub const CLASS_UNMANAGED: u8 = 4;
 
-/// The canonical rank of one registered agent's tab (#1004
-/// liaison-first-tab-order). Precedence, highest first:
-///
-/// 1. [`ROLE_LIAISON`]: `name` is a chat bridge's target (`bridge_targets`,
-///    the `agent_name` of each configured bridge). This wins over every
-///    other mark because it is what the owner actually talks to; the
-///    liaison commonly runs the `coordinator` profile, which is why the
-///    profile alone cannot put it first.
-/// 2. [`ROLE_LIAISON_MARKED`]: an explicit liaison mark — the record's
-///    `role` field, its launch profile's `role`, or a profile named
-///    `liaison` / `*-liaison`.
-/// 3. [`ROLE_DESIGNATED`]: the designated coordinator (`designated`).
-/// 4. [`ROLE_COORDINATOR`]: a coordinator profile, or a profile or
-///    record role of `coordinator` / `coordinator-hands` (the hands role
-///    counts here, #1971).
-/// 5. [`ROLE_LANE`]: any other registered agent.
-///
-/// With no bridge target and no liaison mark the designated coordinator
-/// still leads, as before #1004.
+/// Lead seats in precedence order, used only inside [`CLASS_LEAD`] after
+/// the transitive count: a chat bridge's target (what the owner actually
+/// talks to) before an explicitly marked liaison, before a designated
+/// coordinator holding neither seat. At equal report counts this keeps
+/// the owner-facing seat first (#1004 liaison-first-tab-order, #2733);
+/// differing counts govern first.
+pub const SEAT_BRIDGE_TARGET: u8 = 0;
+/// An explicitly marked liaison seat (record or profile role `liaison`,
+/// or a liaison profile).
+pub const SEAT_LIAISON_MARKED: u8 = 1;
+/// The designated coordinator with no liaison seat.
+pub const SEAT_DESIGNATED: u8 = 2;
+
+/// One agent's (or unmanaged tab's) ordering key (#2950
+/// agentctl-tab-ordering-policy), the single key every display ordering
+/// sorts by: class ascending, then transitive report count descending,
+/// then lead seat ascending (lead class only; 0 elsewhere), then name
+/// ascending. Pinned and worker agents have no reports, so their order
+/// is name ascending. Unmanaged tabs carry class [`CLASS_UNMANAGED`],
+/// count 0, and their label as the name, so they keep the existing
+/// label/index rule (the index tie-break is the sort's stability).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrderKey {
+    /// One of the `CLASS_*` constants.
+    pub class: u8,
+    /// Descendants in the live `managed_by` tree.
+    pub transitive: usize,
+    /// One of the `SEAT_*` constants in the lead class; 0 elsewhere.
+    pub seat: u8,
+    /// Agent name, or an unmanaged tab's label.
+    pub name: String,
+}
+
+impl Ord for OrderKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (
+            self.class,
+            std::cmp::Reverse(self.transitive),
+            self.seat,
+            self.name.as_str(),
+        )
+            .cmp(&(
+                other.class,
+                std::cmp::Reverse(other.transitive),
+                other.seat,
+                other.name.as_str(),
+            ))
+    }
+}
+
+impl PartialOrd for OrderKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The key of a tab no registered agent claims, sorting by its `label`.
 #[must_use]
-pub fn role_for(
-    name: &str,
+pub fn unmanaged_key(label: &str) -> OrderKey {
+    OrderKey {
+        class: CLASS_UNMANAGED,
+        transitive: 0,
+        seat: 0,
+        name: label.to_owned(),
+    }
+}
+
+/// Direct and transitive report counts of one agent in the `managed_by`
+/// tree.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ReportCounts {
+    /// Agents whose resolved `managed_by` parent is this agent.
+    pub direct: usize,
+    /// All descendants in the tree (each counted once, even in a cycle).
+    pub transitive: usize,
+}
+
+/// Report counts for every name in `parents` (child -> resolved parent),
+/// plus every parent named there. Cycle-safe: a depth-first walk with a
+/// visited set counts each descendant once and never hangs, and a
+/// self-edge is ignored.
+#[must_use]
+pub fn report_counts(parents: &BTreeMap<String, String>) -> BTreeMap<String, ReportCounts> {
+    let mut children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (child, parent) in parents {
+        children.entry(child.clone()).or_default();
+        if child != parent {
+            children
+                .entry(parent.clone())
+                .or_default()
+                .push(child.clone());
+        }
+    }
+    children
+        .iter()
+        .map(|(name, direct)| {
+            let mut seen: BTreeSet<String> = BTreeSet::new();
+            let mut stack: Vec<String> = direct.clone();
+            while let Some(next) = stack.pop() {
+                if seen.insert(next.clone()) {
+                    if let Some(grandchildren) = children.get(&next) {
+                        stack.extend(grandchildren.iter().cloned());
+                    }
+                }
+            }
+            seen.remove(name);
+            (
+                name.clone(),
+                ReportCounts {
+                    direct: direct.len(),
+                    transitive: seen.len(),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The facts one ordering pass reads, gathered fresh from the registry
+/// and its discovered bridges; nothing here is stored.
+#[derive(Clone, Debug, Default)]
+pub struct OrderFacts {
+    /// The designated coordinator's current name, when one is designated.
+    pub designated: Option<String>,
+    /// Agents a discovered chat bridge targets (its `agent_name`).
+    pub bridge_targets: BTreeSet<String>,
+    /// Agents with an explicit liaison mark (record or profile role
+    /// `liaison`, or a liaison profile).
+    pub liaison_marked: BTreeSet<String>,
+    /// Child -> resolved parent in the live `managed_by` tree.
+    pub parents: BTreeMap<String, String>,
+    /// Workers with a live chat thread binding (see
+    /// [`thread_pinned_agents`]).
+    pub thread_pinned: BTreeSet<String>,
+}
+
+impl OrderFacts {
+    /// The ordering class of `name` under `counts`.
+    #[must_use]
+    pub fn class_for(&self, name: &str, counts: &BTreeMap<String, ReportCounts>) -> u8 {
+        if self.designated.as_deref() == Some(name)
+            || self.bridge_targets.contains(name)
+            || self.liaison_marked.contains(name)
+        {
+            return CLASS_LEAD;
+        }
+        if counts.get(name).is_some_and(|count| count.direct > 0) {
+            return CLASS_COORDINATOR;
+        }
+        if self.thread_pinned.contains(name) {
+            return CLASS_PINNED;
+        }
+        CLASS_WORKER
+    }
+
+    /// The lead seat of `name` (meaningful only in the lead class).
+    #[must_use]
+    pub fn seat_for(&self, name: &str) -> u8 {
+        if self.bridge_targets.contains(name) {
+            SEAT_BRIDGE_TARGET
+        } else if self.liaison_marked.contains(name) {
+            SEAT_LIAISON_MARKED
+        } else {
+            SEAT_DESIGNATED
+        }
+    }
+
+    /// The ordering key of `name` under `counts`. A name the facts do
+    /// not know (a record that could not be read) ranks as a worker.
+    #[must_use]
+    pub fn key_for(&self, name: &str, counts: &BTreeMap<String, ReportCounts>) -> OrderKey {
+        let class = self.class_for(name, counts);
+        OrderKey {
+            class,
+            transitive: counts.get(name).map_or(0, |count| count.transitive),
+            seat: if class == CLASS_LEAD {
+                self.seat_for(name)
+            } else {
+                0
+            },
+            name: name.to_owned(),
+        }
+    }
+
+    /// Report counts of the tree in these facts.
+    #[must_use]
+    pub fn counts(&self) -> BTreeMap<String, ReportCounts> {
+        report_counts(&self.parents)
+    }
+
+    /// The ordering key of each of `names`, from one counts pass.
+    #[must_use]
+    pub fn key_map(&self, names: &[String]) -> BTreeMap<String, OrderKey> {
+        let counts = self.counts();
+        names
+            .iter()
+            .map(|name| (name.clone(), self.key_for(name, &counts)))
+            .collect()
+    }
+
+    /// `names` in canonical order: by ordering key, stable within equal
+    /// keys. Idempotent by construction.
+    #[must_use]
+    pub fn sort_names(&self, names: &[String]) -> Vec<String> {
+        let counts = self.counts();
+        let mut keyed: Vec<(usize, OrderKey, String)> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (index, self.key_for(name, &counts), name.clone()))
+            .collect();
+        keyed.sort_by_key(|entry| (entry.1.clone(), entry.0));
+        keyed.into_iter().map(|(_, _, name)| name).collect()
+    }
+}
+
+/// Whether the record/profile marks make a liaison seat: the record's
+/// `role`, its launch profile's `role`, or a liaison profile name.
+#[must_use]
+pub fn liaison_marked(
     profile: Option<&str>,
     profile_role: Option<&str>,
     record_role: Option<&str>,
-    bridge_targets: &BTreeSet<String>,
-    designated: Option<&str>,
-) -> u8 {
-    if bridge_targets.contains(name) {
-        return ROLE_LIAISON;
-    }
-    if record_role == Some("liaison")
-        || profile_role == Some("liaison")
-        || is_liaison_profile(profile)
-    {
-        return ROLE_LIAISON_MARKED;
-    }
-    if designated == Some(name) {
-        return ROLE_DESIGNATED;
-    }
-    if is_coordinator_profile(profile)
-        || matches!(profile_role, Some("coordinator" | "coordinator-hands"))
-        || matches!(record_role, Some("coordinator" | "coordinator-hands"))
-    {
-        return ROLE_COORDINATOR;
-    }
-    ROLE_LANE
+) -> bool {
+    record_role == Some("liaison") || profile_role == Some("liaison") || is_liaison_profile(profile)
 }
 
-/// The canonical order of `tabs` (`(tab_id, sort_name, role)`): by role,
-/// then by name, stable within equal keys. Idempotent by construction.
+/// Each launch profile's `role` in `<registry>/profiles.json`, by profile
+/// name; empty when the file is absent or unreadable, so ranking falls
+/// back to profile names alone.
 #[must_use]
-pub fn canonical_tabs(tabs: &[(String, String, u8)]) -> Vec<String> {
-    let mut indexed: Vec<(usize, &(String, String, u8))> = tabs.iter().enumerate().collect();
-    indexed.sort_by(|(left_index, left), (right_index, right)| {
-        (left.2, left.1.as_str(), *left_index).cmp(&(right.2, right.1.as_str(), *right_index))
-    });
+pub fn profile_roles(registry: &Path) -> BTreeMap<String, String> {
+    let Ok(text) = std::fs::read_to_string(registry.join("profiles.json")) else {
+        return BTreeMap::new();
+    };
+    let Ok(document) = serde_json::from_str::<Value>(&text) else {
+        return BTreeMap::new();
+    };
+    document["profiles"]
+        .as_object()
+        .map(|profiles| {
+            profiles
+                .iter()
+                .filter_map(|(name, profile)| {
+                    Some((name.clone(), profile["role"].as_str()?.to_owned()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The agents pinned to a live chat thread: for each bridge state in
+/// `states` (discovered as hygiene discovers bridges,
+/// `chat_lookup::candidates`), every active binding in its
+/// `thread-bindings.json` names one agent. A binding resolves by token
+/// through rename/revive edges as the bridge resolves it: the live agent
+/// whose token or former tokens hold the binding's `agent_token`, else
+/// the agent still named `agent_name`. Ended bindings do not pin, and a
+/// state with no readable bindings file pins nobody. `agents` is
+/// `(name, token, former_tokens)` per live record; archived generations
+/// are absent, so they pin nobody.
+#[must_use]
+pub fn thread_pinned_agents(
+    states: &[PathBuf],
+    agents: &[(String, String, Vec<String>)],
+) -> BTreeSet<String> {
+    let mut pinned = BTreeSet::new();
+    for state in states {
+        let Ok(bytes) = std::fs::read(state.join("thread-bindings.json")) else {
+            continue;
+        };
+        let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        let Some(bindings) = document["bindings"].as_array() else {
+            continue;
+        };
+        for binding in bindings {
+            if binding["state"].as_str() != Some("active") {
+                continue;
+            }
+            let (Some(agent_name), Some(agent_token)) = (
+                binding["agent_name"].as_str(),
+                binding["agent_token"].as_str(),
+            ) else {
+                continue;
+            };
+            let resolved = agents
+                .iter()
+                .find(|(_, token, former)| {
+                    token == agent_token || former.iter().any(|former| former == agent_token)
+                })
+                .or_else(|| agents.iter().find(|(name, _, _)| name == agent_name));
+            if let Some((name, _, _)) = resolved {
+                pinned.insert(name.clone());
+            }
+        }
+    }
+    pinned
+}
+
+/// The canonical order of `tabs` (`(tab_id, key)`): by ordering key,
+/// stable within equal keys (one agent's seat and viewer tabs keep
+/// their shown order). Idempotent by construction.
+#[must_use]
+pub fn canonical_tabs(tabs: &[(String, OrderKey)]) -> Vec<String> {
+    let mut indexed: Vec<(usize, &(String, OrderKey))> = tabs.iter().enumerate().collect();
+    indexed.sort_by_key(|(index, entry)| (entry.1.clone(), *index));
     indexed
         .into_iter()
-        .map(|(_, (tab, _, _))| tab.clone())
+        .map(|(_, (tab, _))| tab.clone())
         .collect()
 }
 
@@ -259,9 +527,10 @@ pub fn move_tab(socket: &Path, tab: &str, index: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Move `tab` of `workspace` just after the coordinators already at its front, through the
-/// Herdr socket at `socket`. Returns the index it moved to, or `None` when it was already in
-/// place.
+/// Move `tab` of `workspace` to its canonical index under the ordering
+/// keys in `keys` ([`target_index`]), through the Herdr socket at
+/// `socket`. Returns the index it moved to, or `None` when it was
+/// already in place.
 ///
 /// # Errors
 ///
@@ -270,7 +539,7 @@ pub fn bring_forward(
     socket: &Path,
     workspace: &str,
     tab: &str,
-    coordinators: &BTreeSet<String>,
+    keys: &BTreeMap<String, OrderKey>,
 ) -> Result<Option<usize>, String> {
     let listed = request(socket, "tab.list", json!({"workspace_id": workspace}))?;
     // The reply lists the tabs in the order the workspace shows them, the order `insert_index`
@@ -282,7 +551,7 @@ pub fn bring_forward(
         .filter(|entry| entry["workspace_id"] == json!(workspace))
         .filter_map(|entry| Some(entry["tab_id"].as_str()?.to_owned()))
         .collect();
-    let Some(index) = target_index(&order, tab, coordinators) else {
+    let Some(index) = target_index(&order, tab, keys) else {
         return Ok(None);
     };
     request(
@@ -314,112 +583,262 @@ mod tests {
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
-    #[test]
-    fn canonical_tabs_put_front_then_lanes_by_name_then_unmanaged() {
-        let entry = |tab: &str, name: &str, role: u8| (tab.to_owned(), name.to_owned(), role);
-        let tabs = vec![
-            entry("t3", "shell", ROLE_UNMANAGED),
-            entry("t2", "worker-b", ROLE_LANE),
-            entry("t1", "coord", ROLE_COORDINATOR),
-            entry("t4", "worker-a", ROLE_LANE),
-        ];
-        let want = vec![
-            "t1".to_owned(),
-            "t4".to_owned(),
-            "t2".to_owned(),
-            "t3".to_owned(),
-        ];
-        assert_eq!(canonical_tabs(&tabs), want);
-        let ordered = canonical_tabs(&tabs)
-            .into_iter()
-            .map(|tab| tabs.iter().find(|entry| entry.0 == tab).unwrap().clone())
-            .collect::<Vec<_>>();
-        assert_eq!(canonical_tabs(&ordered), want);
+    fn make_facts(
+        designated: Option<&str>,
+        bridge: &[&str],
+        marked: &[&str],
+        parents: &[(&str, &str)],
+        pinned: &[&str],
+    ) -> OrderFacts {
+        OrderFacts {
+            designated: designated.map(str::to_owned),
+            bridge_targets: bridge.iter().map(|name| (*name).to_owned()).collect(),
+            liaison_marked: marked.iter().map(|name| (*name).to_owned()).collect(),
+            parents: parents
+                .iter()
+                .map(|(child, parent)| ((*child).to_owned(), (*parent).to_owned()))
+                .collect(),
+            thread_pinned: pinned.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    fn key(class: u8, transitive: usize, seat: u8, name: &str) -> OrderKey {
+        OrderKey {
+            class,
+            transitive,
+            seat,
+            name: name.to_owned(),
+        }
     }
 
     #[test]
-    fn coordinator_profiles_are_named_coordinator_or_end_in_it() {
-        assert!(is_coordinator_profile(Some("coordinator")));
-        assert!(is_coordinator_profile(Some("muse-coordinator")));
-        assert!(!is_coordinator_profile(Some("worker")));
-        assert!(!is_coordinator_profile(Some("coordinator-helper")));
-        assert!(!is_coordinator_profile(None));
+    fn canonical_tabs_put_lead_coordinators_pinned_workers_then_unmanaged() {
+        let entries = vec![
+            ("t3".to_owned(), unmanaged_key("shell")),
+            ("t2".to_owned(), key(CLASS_WORKER, 0, 0, "worker-b")),
+            ("t1".to_owned(), key(CLASS_COORDINATOR, 2, 0, "coord")),
+            ("t4".to_owned(), key(CLASS_WORKER, 0, 0, "worker-a")),
+            ("t5".to_owned(), key(CLASS_PINNED, 0, 0, "pinned-a")),
+            ("t6".to_owned(), key(CLASS_LEAD, 0, SEAT_DESIGNATED, "lead")),
+        ];
+        let want = tabs(&["t6", "t1", "t5", "t4", "t2", "t3"]);
+        assert_eq!(canonical_tabs(&entries), want);
+        // Applying the canonical order twice changes nothing.
+        let ordered = canonical_tabs(&entries)
+            .into_iter()
+            .map(|tab| entries.iter().find(|entry| entry.0 == tab).unwrap().clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            canonical_tabs(&ordered),
+            want,
+            "canonical order is idempotent"
+        );
+    }
+
+    #[test]
+    fn liaison_profiles_are_named_liaison_or_end_in_it() {
         assert!(is_liaison_profile(Some("liaison")));
         assert!(is_liaison_profile(Some("team-liaison")));
         assert!(!is_liaison_profile(Some("coordinator")));
         assert!(!is_liaison_profile(None));
-    }
-
-    fn role_of(
-        name: &str,
-        profile: Option<&str>,
-        profile_role: Option<&str>,
-        record_role: Option<&str>,
-        bridge: &[&str],
-        designated: Option<&str>,
-    ) -> u8 {
-        let bridge: BTreeSet<String> = bridge.iter().map(|name| (*name).to_owned()).collect();
-        role_for(
-            name,
-            profile,
-            profile_role,
-            record_role,
-            &bridge,
-            designated,
-        )
+        // Each explicit mark on its own makes a liaison seat.
+        for (profile, profile_role, record_role) in [
+            (Some("worker"), Some("liaison"), None),
+            (Some("worker"), None, Some("liaison")),
+            (Some("liaison"), None, None),
+            (Some("team-liaison"), None, None),
+        ] {
+            assert!(
+                liaison_marked(profile, profile_role, record_role),
+                "profile={profile:?} profile_role={profile_role:?} record_role={record_role:?}"
+            );
+        }
+        assert!(!liaison_marked(
+            Some("coordinator"),
+            Some("coordinator"),
+            None
+        ));
+        assert!(!liaison_marked(Some("worker"), None, Some("worker")));
     }
 
     #[test]
-    fn a_bridge_target_liaison_on_a_coordinator_profile_comes_first() {
-        // #1004: the liaison runs the coordinator profile, so by name the
-        // designated coordinator would sort first; the bridge target wins.
-        let entry = |tab: &str, name: &str, role: u8| (tab.to_owned(), name.to_owned(), role);
-        let bridge = ["liaison"];
+    fn the_lead_stands_above_a_subcoord_with_more_reports() {
+        // The designated lead has one report; the subcoord has five. The
+        // lead class stays top regardless of counts.
+        let facts = make_facts(
+            Some("lead"),
+            &[],
+            &[],
+            &[
+                ("only", "lead"),
+                ("s1", "sub"),
+                ("s2", "sub"),
+                ("s3", "sub"),
+                ("s4", "sub"),
+                ("s5", "sub"),
+            ],
+            &[],
+        );
+        let counts = facts.counts();
+        assert_eq!(facts.class_for("lead", &counts), CLASS_LEAD);
+        assert_eq!(facts.class_for("sub", &counts), CLASS_COORDINATOR);
+        let order = facts.sort_names(&tabs(&["sub", "s3", "lead", "only", "s1"]));
+        assert_eq!(order, tabs(&["lead", "sub", "only", "s1", "s3"]));
+    }
+
+    #[test]
+    fn subcoords_order_by_transitive_count_descending_deeper_beats_shallower() {
+        // `deep` has one direct report but a chain of three below it;
+        // `wide` has two direct reports and nothing below them. The
+        // deeper tree wins on transitive count.
+        let facts = make_facts(
+            None,
+            &[],
+            &[],
+            &[
+                ("a1", "deep"),
+                ("a2", "a1"),
+                ("a3", "a2"),
+                ("b1", "wide"),
+                ("b2", "wide"),
+            ],
+            &[],
+        );
+        let counts = facts.counts();
+        assert_eq!(
+            counts["deep"],
+            ReportCounts {
+                direct: 1,
+                transitive: 3
+            }
+        );
+        assert_eq!(
+            counts["wide"],
+            ReportCounts {
+                direct: 2,
+                transitive: 2
+            }
+        );
+        // `a1` is itself a coordinator with transitive count 2, tying
+        // `wide` and winning the name tie-break.
+        let order = facts.sort_names(&tabs(&["wide", "b2", "deep", "a2", "b1", "a1", "a3"]));
+        assert_eq!(order, tabs(&["deep", "a1", "wide", "a2", "a3", "b1", "b2"]));
+    }
+
+    #[test]
+    fn the_designated_lead_stays_top_when_another_coordinator_has_more_direct_but_fewer_transitive()
+    {
+        // `wide` has more direct reports (3) than the lead (1) but fewer
+        // transitive reports (3 against the lead's 4 through `sub`).
+        let facts = make_facts(
+            Some("lead"),
+            &[],
+            &[],
+            &[
+                ("sub", "lead"),
+                ("s1", "sub"),
+                ("s2", "sub"),
+                ("s3", "sub"),
+                ("w1", "wide"),
+                ("w2", "wide"),
+                ("w3", "wide"),
+            ],
+            &[],
+        );
+        let counts = facts.counts();
+        assert_eq!(counts["lead"].direct, 1);
+        assert_eq!(counts["lead"].transitive, 4);
+        assert_eq!(counts["wide"].direct, 3);
+        assert_eq!(counts["wide"].transitive, 3);
+        let order = facts.sort_names(&tabs(&[
+            "w2", "wide", "s1", "lead", "w1", "sub", "s3", "w3", "s2",
+        ]));
+        assert_eq!(
+            order,
+            tabs(&["lead", "sub", "wide", "s1", "s2", "s3", "w1", "w2", "w3"])
+        );
+    }
+
+    #[test]
+    fn equal_counts_tie_break_by_name_ascending() {
+        // Two coordinators with one report each: the named tie-break is
+        // agent name ascending, so `alpha` precedes `zeta`.
+        let facts = make_facts(
+            None,
+            &[],
+            &[],
+            &[("leaf-a", "alpha"), ("leaf-z", "zeta")],
+            &[],
+        );
+        let order = facts.sort_names(&tabs(&["zeta", "leaf-z", "alpha", "leaf-a"]));
+        assert_eq!(order, tabs(&["alpha", "zeta", "leaf-a", "leaf-z"]));
+        // Pinned and worker classes tie-break by name ascending too.
+        let facts = make_facts(None, &[], &[], &[], &["pinned-z", "pinned-a"]);
+        let order = facts.sort_names(&tabs(&["worker-b", "pinned-z", "worker-a", "pinned-a"]));
+        assert_eq!(
+            order,
+            tabs(&["pinned-a", "pinned-z", "worker-a", "worker-b"])
+        );
+    }
+
+    #[test]
+    fn a_thread_pinned_worker_comes_before_an_unpinned_worker() {
+        let facts = make_facts(None, &[], &[], &[("leaf", "boss")], &["pinned-one", "boss"]);
+        let counts = facts.counts();
+        assert_eq!(facts.class_for("pinned-one", &counts), CLASS_PINNED);
+        // A binding never demotes a coordinator: `boss` has a report, so
+        // it ranks as a coordinator, not as pinned.
+        assert_eq!(facts.class_for("boss", &counts), CLASS_COORDINATOR);
+        let order = facts.sort_names(&tabs(&["aardvark", "pinned-one", "boss", "leaf"]));
+        assert_eq!(order, tabs(&["boss", "pinned-one", "aardvark", "leaf"]));
+    }
+
+    #[test]
+    fn an_agent_with_no_reports_ranks_as_a_worker_whatever_its_profile() {
+        // #2950: a coordinator profile or role mark no longer ranks an
+        // agent; with zero reports it is pinned or worker by binding.
+        // (The profile itself never reaches the facts as a coordinator
+        // mark; only liaison marks do.)
+        let facts = make_facts(Some("lead"), &[], &[], &[], &[]);
+        let counts = facts.counts();
+        assert_eq!(facts.class_for("helper", &counts), CLASS_WORKER);
+        let facts = make_facts(Some("lead"), &[], &[], &[], &["helper"]);
+        assert_eq!(facts.class_for("helper", &counts), CLASS_PINNED);
+    }
+
+    #[test]
+    fn a_cycle_in_managed_by_does_not_hang() {
+        let facts = make_facts(None, &[], &[], &[("a", "b"), ("b", "a"), ("c", "a")], &[]);
+        let counts = facts.counts();
+        assert_eq!(counts["a"].transitive, 2);
+        assert_eq!(counts["b"].transitive, 2);
+        let order = facts.sort_names(&tabs(&["c", "b", "a"]));
+        assert_eq!(order, tabs(&["a", "b", "c"]));
+    }
+
+    #[test]
+    fn a_bridge_target_liaison_comes_first_at_equal_counts() {
+        // #1004 preserved inside the lead class: the liaison is the
+        // bridge target, so by name the designated coordinator would
+        // sort first, but at equal report counts the owner-facing seat
+        // wins. The designated coordinator's viewer tab ranks as the
+        // coordinator, second.
+        let facts = make_facts(Some("coordb"), &["liaison"], &[], &[], &[]);
+        let keys = facts.key_map(&tabs(&["lane-b", "coordb", "lane-a", "liaison"]));
         let shuffled = vec![
-            entry(
-                "t-lane-b",
-                "lane-b",
-                role_of(
-                    "lane-b",
-                    Some("muse-worker"),
-                    None,
-                    None,
-                    &bridge,
-                    Some("coordb"),
-                ),
-            ),
-            entry(
-                "t-coord",
-                "coordb",
-                role_of("coordb", None, None, None, &bridge, Some("coordb")),
-            ),
-            entry(
-                "t-lane-a",
-                "lane-a",
-                role_of(
-                    "lane-a",
-                    Some("muse-worker"),
-                    None,
-                    None,
-                    &bridge,
-                    Some("coordb"),
-                ),
-            ),
-            entry(
-                "t-liaison",
-                "liaison",
-                role_of(
-                    "liaison",
-                    Some("coordinator"),
-                    None,
-                    None,
-                    &bridge,
-                    Some("coordb"),
-                ),
-            ),
-            entry("t-shell", "shell", ROLE_UNMANAGED),
+            ("t-lane-b".to_owned(), keys["lane-b"].clone()),
+            ("t-coord-view".to_owned(), keys["coordb"].clone()),
+            ("t-lane-a".to_owned(), keys["lane-a"].clone()),
+            ("t-liaison".to_owned(), keys["liaison"].clone()),
+            ("t-shell".to_owned(), unmanaged_key("shell")),
         ];
-        let want = tabs(&["t-liaison", "t-coord", "t-lane-a", "t-lane-b", "t-shell"]);
+        let want = tabs(&[
+            "t-liaison",
+            "t-coord-view",
+            "t-lane-a",
+            "t-lane-b",
+            "t-shell",
+        ]);
         assert_eq!(canonical_tabs(&shuffled), want);
         let ordered = canonical_tabs(&shuffled)
             .into_iter()
@@ -436,119 +855,119 @@ mod tests {
             want,
             "canonical order is idempotent"
         );
+        // List order on the same fixture matches tab order.
+        assert_eq!(
+            facts.sort_names(&tabs(&["lane-b", "coordb", "lane-a", "liaison"])),
+            tabs(&["liaison", "coordb", "lane-a", "lane-b"])
+        );
     }
 
     #[test]
-    fn an_explicit_liaison_without_a_bridge_still_comes_first() {
-        let bridge: &[&str] = &[];
-        // Each explicit mark on its own outranks the designated coordinator.
-        for (profile, profile_role, record_role) in [
-            (Some("worker"), Some("liaison"), None),
-            (Some("worker"), None, Some("liaison")),
-            (Some("liaison"), None, None),
-            (Some("team-liaison"), None, None),
-        ] {
-            assert_eq!(
-                role_of(
-                    "liaison",
-                    profile,
-                    profile_role,
-                    record_role,
-                    bridge,
-                    Some("coordb")
-                ),
-                ROLE_LIAISON_MARKED,
-                "profile={profile:?} profile_role={profile_role:?} record_role={record_role:?}"
-            );
-        }
-        // A bridge target outranks an explicit mark on another agent.
-        assert_eq!(
-            role_of(
-                "other",
-                Some("worker"),
-                None,
-                None,
-                &["other"],
-                Some("coordb")
-            ),
-            ROLE_LIAISON
+    fn lead_members_order_by_transitive_count_then_seat() {
+        // The designated coordinator manages three lanes; the bridge
+        // liaison manages none. Counts govern inside the lead class, so
+        // the coordinator leads; with the counts swapped the liaison
+        // leads.
+        let facts = make_facts(
+            Some("coordb"),
+            &["liaison"],
+            &[],
+            &[("l1", "coordb"), ("l2", "coordb"), ("l3", "coordb")],
+            &[],
         );
-        assert!(
-            role_of(
-                "liaison",
-                Some("liaison"),
-                None,
-                None,
-                &["other"],
-                Some("coordb")
-            ) > ROLE_LIAISON
+        assert_eq!(
+            facts.sort_names(&tabs(&["liaison", "l2", "coordb", "l1", "l3"])),
+            tabs(&["coordb", "liaison", "l1", "l2", "l3"])
+        );
+        let facts = make_facts(
+            Some("coordb"),
+            &["liaison"],
+            &[],
+            &[("l1", "liaison"), ("l2", "liaison"), ("l3", "liaison")],
+            &[],
+        );
+        assert_eq!(
+            facts.sort_names(&tabs(&["coordb", "l2", "liaison", "l1", "l3"])),
+            tabs(&["liaison", "coordb", "l1", "l2", "l3"])
+        );
+    }
+
+    #[test]
+    fn an_ended_binding_does_not_pin_and_a_live_one_resolves_by_token() {
+        let directory =
+            std::env::temp_dir().join(format!("agentctl-bindings-{}", std::process::id()));
+        let state = directory.join("slack");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("thread-bindings.json"),
+            json!({"schema": "agentctl-chat-bindings/v1", "bindings": [
+                {"channel_id": "c1", "thread_id": "t1", "agent_name": "old-name",
+                 "agent_token": "t-before-rename", "root_message_id": "m1",
+                 "opened_at_millis": 1, "state": "active",
+                 "parent_notice_id": "chat-bind-1", "parent_notified": true},
+                {"channel_id": "c1", "thread_id": "t2", "agent_name": "ended-one",
+                 "agent_token": "t-ended", "root_message_id": "m2",
+                 "opened_at_millis": 2, "state": "ended", "ended_reason": "agent-stopped",
+                 "parent_notice_id": "chat-bind-2", "parent_notified": true},
+                {"channel_id": "c1", "thread_id": "t3", "agent_name": "gone",
+                 "agent_token": "t-gone", "root_message_id": "m3",
+                 "opened_at_millis": 3, "state": "active",
+                 "parent_notice_id": "chat-bind-3", "parent_notified": true},
+            ]})
+            .to_string(),
+        )
+        .unwrap();
+        let agents = vec![
+            (
+                "renamed".to_owned(),
+                "t-after-rename".to_owned(),
+                vec!["t-before-rename".to_owned()],
+            ),
+            ("ended-one".to_owned(), "t-ended".to_owned(), Vec::new()),
+            ("plain".to_owned(), "t-plain".to_owned(), Vec::new()),
+        ];
+        let pinned = thread_pinned_agents(std::slice::from_ref(&state), &agents);
+        // The active binding follows the rename by token; the ended
+        // binding pins nobody; the archived agent's binding pins nobody.
+        assert_eq!(pinned, BTreeSet::from(["renamed".to_owned()]));
+        // A state with no bindings file pins nobody.
+        assert!(thread_pinned_agents(&[directory.join("absent")], &agents).is_empty());
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn an_explicit_liaison_without_a_bridge_still_leads_at_equal_counts() {
+        // A marked liaison seat is lead class, ahead of the designated
+        // coordinator at equal counts, and a bridge target's seat
+        // outranks the mark.
+        let facts = make_facts(Some("coordb"), &[], &["liaison"], &[], &[]);
+        let counts = facts.counts();
+        assert_eq!(facts.class_for("liaison", &counts), CLASS_LEAD);
+        assert_eq!(facts.seat_for("liaison"), SEAT_LIAISON_MARKED);
+        assert_eq!(facts.seat_for("coordb"), SEAT_DESIGNATED);
+        assert_eq!(
+            facts.sort_names(&tabs(&["coordb", "liaison"])),
+            tabs(&["liaison", "coordb"])
+        );
+        let facts = make_facts(Some("coordb"), &["other"], &["liaison"], &[], &[]);
+        assert_eq!(facts.seat_for("other"), SEAT_BRIDGE_TARGET);
+        assert_eq!(
+            facts.sort_names(&tabs(&["liaison", "coordb", "other"])),
+            tabs(&["other", "liaison", "coordb"])
         );
     }
 
     #[test]
     fn without_a_bridge_or_liaison_the_designated_coordinator_leads() {
-        let bridge: &[&str] = &[];
+        let facts = make_facts(Some("coordb"), &[], &[], &[("lane-a", "helper")], &[]);
+        let counts = facts.counts();
+        assert_eq!(facts.class_for("coordb", &counts), CLASS_LEAD);
+        // `helper` ranks as a coordinator only because `lane-a` reports
+        // to it; a coordinator-hands mark alone would not rank it.
+        assert_eq!(facts.class_for("helper", &counts), CLASS_COORDINATOR);
         assert_eq!(
-            role_of("coordb", None, None, None, bridge, Some("coordb")),
-            ROLE_DESIGNATED
-        );
-        assert_eq!(
-            role_of(
-                "helper",
-                Some("muse-coordinator"),
-                None,
-                None,
-                bridge,
-                Some("coordb")
-            ),
-            ROLE_COORDINATOR
-        );
-        assert_eq!(
-            role_of(
-                "hands",
-                Some("worker"),
-                Some("coordinator-hands"),
-                None,
-                bridge,
-                Some("coordb")
-            ),
-            ROLE_COORDINATOR
-        );
-        // #1971: the hands role on the record alone (no coordinator
-        // profile, no profile role) also ranks as a coordinator, ahead
-        // of lanes; a plain worker record role does not.
-        assert_eq!(
-            role_of(
-                "hands",
-                Some("worker"),
-                None,
-                Some("coordinator-hands"),
-                bridge,
-                Some("coordb")
-            ),
-            ROLE_COORDINATOR
-        );
-        assert_eq!(
-            role_of(
-                "lane-b",
-                Some("muse-worker"),
-                None,
-                Some("worker"),
-                bridge,
-                Some("coordb")
-            ),
-            ROLE_LANE
-        );
-        assert_eq!(
-            role_of(
-                "lane-a",
-                Some("muse-worker"),
-                None,
-                None,
-                bridge,
-                Some("coordb")
-            ),
-            ROLE_LANE
+            facts.sort_names(&tabs(&["lane-a", "helper", "coordb"])),
+            tabs(&["coordb", "helper", "lane-a"])
         );
     }
 
@@ -617,31 +1036,13 @@ mod tests {
             std::env::temp_dir().join(format!("agentctl-liaison-herdr-{}", std::process::id()));
         std::fs::create_dir_all(&directory).unwrap();
         let socket = directory.join("herdr.sock");
-        let bridge: BTreeSet<String> = tabs(&["liaison"]).into_iter().collect();
-        let role = |name: &str, profile: Option<&str>| {
-            role_for(name, profile, None, None, &bridge, Some("coordb"))
-        };
-        let entries: Vec<(String, String, u8)> = vec![
-            (
-                "t-lane-b".to_owned(),
-                "lane-b".to_owned(),
-                role("lane-b", Some("muse-worker")),
-            ),
-            (
-                "t-coord".to_owned(),
-                "coordb".to_owned(),
-                role("coordb", None),
-            ),
-            (
-                "t-lane-a".to_owned(),
-                "lane-a".to_owned(),
-                role("lane-a", Some("muse-worker")),
-            ),
-            (
-                "t-liaison".to_owned(),
-                "liaison".to_owned(),
-                role("liaison", Some("coordinator")),
-            ),
+        let facts = make_facts(Some("coordb"), &["liaison"], &[], &[], &[]);
+        let keys = facts.key_map(&tabs(&["lane-b", "coordb", "lane-a", "liaison"]));
+        let entries: Vec<(String, OrderKey)> = vec![
+            ("t-lane-b".to_owned(), keys["lane-b"].clone()),
+            ("t-coord".to_owned(), keys["coordb"].clone()),
+            ("t-lane-a".to_owned(), keys["lane-a"].clone()),
+            ("t-liaison".to_owned(), keys["liaison"].clone()),
         ];
         // Pass one: one list plus three moves. Pass two: one list, no moves.
         let (order, moves, server) = stateful_herdr(
@@ -652,11 +1053,11 @@ mod tests {
         );
         for _ in 0..2 {
             let current = list_tabs(&socket, "w1").unwrap();
-            let by_tab: std::collections::BTreeMap<String, (String, String, u8)> = entries
+            let by_tab: BTreeMap<String, (String, OrderKey)> = entries
                 .iter()
                 .map(|entry| (entry.0.clone(), entry.clone()))
                 .collect();
-            let listed: Vec<(String, String, u8)> =
+            let listed: Vec<(String, OrderKey)> =
                 current.iter().map(|tab| by_tab[tab].clone()).collect();
             let desired = canonical_tabs(&listed);
             let mut applied = current.clone();
@@ -683,27 +1084,67 @@ mod tests {
     }
 
     #[test]
-    fn a_tab_goes_just_after_the_coordinators_already_in_front() {
-        let coordinators: BTreeSet<String> = tabs(&["c1", "c2"]).into_iter().collect();
-        let order = tabs(&["c1", "w1", "c2", "me"]);
-        assert_eq!(target_index(&order, "me", &coordinators), Some(1));
+    fn a_tab_moves_to_its_canonical_index() {
+        // c1, c2 and me are coordinators with equal counts (name order
+        // c1, c2, me); w1 is a worker.
+        let keys: BTreeMap<String, OrderKey> = [
+            ("c1", key(CLASS_COORDINATOR, 1, 0, "c1")),
+            ("c2", key(CLASS_COORDINATOR, 1, 0, "c2")),
+            ("me", key(CLASS_COORDINATOR, 1, 0, "me")),
+            ("w1", key(CLASS_WORKER, 0, 0, "w1")),
+        ]
+        .into_iter()
+        .map(|(tab, key)| (tab.to_owned(), key))
+        .collect();
+        // After the last tab that must precede it, ahead of the worker.
         assert_eq!(
-            target_index(&tabs(&["w1", "me"]), "me", &BTreeSet::new()),
-            Some(0)
+            target_index(&tabs(&["c1", "w1", "me"]), "me", &keys),
+            Some(1)
         );
-        // Already within or right after the leading run: no move.
+        assert_eq!(target_index(&tabs(&["w1", "me"]), "me", &keys), Some(0));
+        // Behind a tab that outranks it: move after that tab.
+        assert_eq!(target_index(&tabs(&["me", "c1"]), "me", &keys), Some(1));
+        // Already after every tab that must precede it: no move, even
+        // with a misplaced worker earlier (hygiene canonicalises).
         assert_eq!(
-            target_index(&tabs(&["me", "w1"]), "me", &coordinators),
+            target_index(&tabs(&["c1", "w1", "c2", "me"]), "me", &keys),
             None
         );
-        assert_eq!(
-            target_index(&tabs(&["c1", "c2", "me"]), "me", &coordinators),
-            None
+        assert_eq!(target_index(&tabs(&["me", "w1"]), "me", &keys), None);
+        assert_eq!(target_index(&tabs(&["c1", "c2", "me"]), "me", &keys), None);
+        // Not in the workspace, or with no key: no move.
+        assert_eq!(target_index(&tabs(&["c1", "w1"]), "me", &keys), None);
+        assert_eq!(target_index(&tabs(&["c1", "other"]), "other", &keys), None);
+    }
+
+    #[test]
+    fn bring_forward_moves_a_subcoord_tab_to_its_canonical_index() {
+        let directory =
+            std::env::temp_dir().join(format!("agentctl-bring-forward-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let socket = directory.join("herdr.sock");
+        let facts = make_facts(Some("lead"), &[], &[], &[("leaf", "sub")], &[]);
+        let names = tabs(&["lead", "sub", "leaf", "worker-a"]);
+        let by_name = facts.key_map(&names);
+        let keys: BTreeMap<String, OrderKey> = names
+            .iter()
+            .map(|name| (format!("t-{name}"), by_name[name].clone()))
+            .collect();
+        let (order, moves, server) = stateful_herdr(
+            &socket,
+            "w1",
+            &["t-worker-a", "t-sub", "t-lead", "t-leaf"],
+            2,
         );
-        // Not in the workspace at all.
+        let moved = bring_forward(&socket, "w1", "t-sub", &keys).unwrap();
+        server.join().unwrap();
+        // The subcoord goes just after the lead, ahead of the workers.
+        assert_eq!(moved, Some(2));
         assert_eq!(
-            target_index(&tabs(&["c1", "w1"]), "me", &coordinators),
-            None
+            *order.lock().unwrap(),
+            tabs(&["t-worker-a", "t-lead", "t-sub", "t-leaf"])
         );
+        assert_eq!(moves.lock().unwrap().len(), 1);
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 }

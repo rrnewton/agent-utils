@@ -389,6 +389,130 @@ def _orientation(harness: Harness, report: Report) -> None:
                    "listing an absent registry created persistent state")
 
 
+def _ordering(harness: Harness, report: Report) -> None:
+    """#2948 agentctl-tab-ordering-policy: both editions list agents in
+    the owner order — lead, liaison seat, subcoord by transitive
+    count, thread-pinned worker, then workers by name — and an ended
+    binding does not pin. The fixture Herdr models one pane, so the
+    fleet beyond the started lead is cloned from its record (distinct
+    tokens, panes and tabs) and the shared order is pinned through
+    the record-only listing, which reads no pane."""
+    case = harness.case(
+        "primary-ordering",
+        state={"empty_environment": ["AGENTCTL_CHAT_BRIDGE_INDEX"]})
+    outcomes = _pair(harness, report, case, "ordering/start-lead", (
+        "start", "lead", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "claude", "--model", "chosen-model",
+        "--resume", "session-lead",
+        "--harness-arg=--dangerously-skip-permissions", *_COMMON))
+    if not all(outcome.returncode == 0 for outcome in outcomes):
+        return
+
+    def record(root: Path, name: str) -> dict[str, object]:
+        return cast("dict[str, object]", json.loads(
+            (root / "registry/agents" / name / "agent.json").read_text(encoding="utf-8")))
+
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        registry_text = os.path.realpath(registry)
+        template = record(root, "lead")
+        for index, name in enumerate(
+                ["liaison", "sub", "leaf", "pinned-one", "ended-one", "aardvark"]):
+            document = dict(template)
+            document.update({
+                "name": name,
+                "token": f"{name}-generation",
+                "pane_id": f"w1:p{100 + index}",
+                "tab_id": f"w1:t{100 + index}",
+                "terminal_id": None,
+                "native_session": None,
+                "session_agent": None,
+                "session_value": None,
+            })
+            document.pop("created_by", None)
+            document.pop("managed_by", None)
+            directory = registry / "agents" / name
+            directory.mkdir(mode=0o700)
+            (directory / "agent.json").write_text(
+                json.dumps(document), encoding="utf-8")
+            os.chmod(directory / "agent.json", 0o600)
+
+        def set_manager(child: str, parent: str) -> None:
+            path = registry / "agents" / child / "agent.json"
+            document = record(root, child)
+            document["managed_by"] = {
+                "agent": parent, "registry": registry_text,
+                "token": record(root, parent)["token"], "proof": "assigned",
+            }
+            path.write_text(json.dumps(document), encoding="utf-8")
+            os.chmod(path, 0o600)
+
+        set_manager("sub", "lead")
+        set_manager("leaf", "sub")
+        (registry / "coordinator.json").write_text(json.dumps({
+            "schema": "agentctl-coordinator/v1", "name": "lead",
+            "token": record(root, "lead")["token"], "set_at": 0,
+        }), encoding="utf-8")
+        os.chmod(registry / "coordinator.json", 0o600)
+        state = registry / "bridges" / "slack"
+        (state / "requests").mkdir(parents=True)
+        (state / "replies").mkdir()
+        for directory in (state, state / "requests", state / "replies"):
+            os.chmod(directory, 0o700)
+        (state / "bridge.json").write_text(json.dumps({
+            "version": 1,
+            "config": {
+                "subscription_plugin": "fixture",
+                "channel_ids": ["spaces/example"],
+                "allowed_senders": ["users/owner"],
+                "agent_name": "liaison",
+                "agent_label": "liaison",
+                "outbound_enabled": False,
+                "ack_reaction": None,
+            },
+        }), encoding="utf-8")
+
+        def binding(thread: str, name: str, state_name: str) -> dict[str, object]:
+            return {
+                "channel_id": "c1", "thread_id": thread, "agent_name": name,
+                "agent_token": record(root, name)["token"],
+                "root_message_id": f"m-{thread}", "opened_at_millis": 1,
+                "state": state_name,
+                "parent_notice_id": f"chat-bind-{thread}", "parent_notified": True,
+            }
+
+        os.chmod(state / "bridge.json", 0o600)
+        (state / "thread-bindings.json").write_text(json.dumps({
+            "schema": "agentctl-chat-bindings/v1",
+            "bindings": [
+                binding("t1", "pinned-one", "active"),
+                binding("t2", "ended-one", "ended"),
+            ],
+        }), encoding="utf-8")
+
+    want = ["lead", "liaison", "sub", "pinned-one", "aardvark", "ended-one", "leaf"]
+    # The record-only rows themselves differ in fields outside this
+    # case's subject (the Rust record row carries `capabilities`, the
+    # Python one does not), so the shared surface pinned here is the
+    # order and the children counts, edition by edition.
+    python, rust = harness.invoke(case, ("list", "--no-probe", *_COMMON))
+    counts_want = {"lead": 1, "sub": 1}
+    for edition, outcome in (("python", python), ("rust", rust)):
+        rows = _json(outcome)
+        listed = [row.get("name") for row in rows] if isinstance(rows, list) else []
+        counts = {
+            row.get("name"): row.get("children_count")
+            for row in rows if isinstance(rows, list) and isinstance(row, dict)
+        } if isinstance(rows, list) else {}
+        report.require(
+            f"ordering/list-no-probe/{edition}-order",
+            outcome.returncode == 0 and listed == want
+            and all(counts.get(name, 0) == counts_want.get(name, 0) for name in want),
+            f"expected owner order {want} with counts {counts_want}, "
+            f"got {listed} with counts {counts}: {outcome!r}")
+    _pair(harness, report, case, "ordering/status-lead", ("status", "lead", *_COMMON))
+
+
 def _lifecycle(harness: Harness, report: Report) -> None:
     for kind in ("codex", "claude"):
         case = harness.case(f"primary-{kind}")
@@ -4187,7 +4311,7 @@ def _groups() -> list[tuple[str, object]]:
     from agentctl_nested_records import nested_records
 
     return [
-        ("orientation", _orientation), ("lifecycle", _lifecycle),
+        ("orientation", _orientation), ("ordering", _ordering), ("lifecycle", _lifecycle),
         ("conversations", _conversations), ("launch-specs", _launch_specs),
         ("profiles", _profiles), ("profile-resume", _profile_resume),
         ("workspace-policy", _workspace_policy), ("skill-install", _skill_install),

@@ -1703,12 +1703,31 @@ takes as the coordinator's. `adopt
 same step, and `coordinator clear` removes the designation. `watch-agents` and
 `restore` use it when they are given no coordinator of their own.
 
-Coordinator tabs come first in their Herdr workspace. After `start`, `revive`,
-`adopt`, `attach-self` or `coordinator set`, when the agent is a coordinator
-(the designated one, or one launched with a profile named `coordinator` or
-ending in `-coordinator`), agentctl moves its tab to the front of its
-workspace, just after the tabs of any other coordinators already there, so
-several coordinators keep their order. Herdr's command line cannot move a tab,
+Agents and their tabs order by one owner policy everywhere agentctl lists
+them (`list`, the `tabs` listing, the control tree and team reports) and
+wherever it syncs Herdr tabs: first the lead — the designated coordinator
+and the liaison seats (the agent a chat bridge targets, and explicitly
+marked liaisons) — then coordinators, then workers pinned to a live chat
+thread, then other workers, with unmanaged tabs last. A coordinator is an
+agent with direct reports in the `managed_by` tree (subcoords included);
+coordinators order by transitive report count descending — every
+descendant counted once — so a coordinator leading a deeper tree comes
+before a shallower one, and the lead stays on top. Lead members order
+among themselves by the same count, then by seat (a bridge target before a
+marked liaison before a designated coordinator holding neither seat), then
+by name. A worker is pinned when an active chat thread binding in a
+discovered bridge's `thread-bindings.json` names it, resolved through
+rename and revive by token; an ended binding does not pin. Everywhere the
+final tie-break is agent name ascending, and unmanaged tabs sort by label,
+then by their current position. A coordinator profile or role mark with
+zero reports no longer ranks an agent as a coordinator: it ranks pinned or
+worker by binding. The order is computed fresh on every pass and is never
+stored.
+
+After `start`, `revive`, `adopt`, `attach-self` or `coordinator set`, when
+the agent is a coordinator or liaison under this policy, agentctl moves its
+tab to its canonical index in its workspace: just after the last tab that
+must precede it. Herdr's command line cannot move a tab,
 so agentctl asks Herdr's socket (`$HERDR_SOCKET_PATH`, else
 `~/.config/herdr/herdr.sock`) with `tab.list` and `tab.move`. It does so only
 when the Herdr program agentctl calls is the one serving that socket (inside a
@@ -1950,8 +1969,9 @@ verdict: its row reads `preview: would close pane <id> after grace`
 states `grace_assumed` (with `grace_remaining_seconds` when a recorded
 clock makes it known), and the close appears in `preview_after_grace`,
 not in `would_do`. `--apply` runs one
-pass now: canonical order (liaison first, then the designated
-coordinator and coordinator/coordinator-hands roles, then lanes), label
+pass now: canonical order (the lead, then coordinators by transitive
+report count, then thread-pinned workers, then other workers, unmanaged
+last), label
 sync, and bare-shell closes — a close only for an unclaimed pane the
 kernel proves is an idle shell with an empty composer, past
 `bare_shell_grace_seconds` in the clocks recorded in

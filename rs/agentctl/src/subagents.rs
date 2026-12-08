@@ -14696,7 +14696,11 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         workers: usize,
         timeout: Duration,
     ) -> Result<Vec<Value>> {
-        let names = self.listed_names()?;
+        // Display order is the owner ordering policy (#2950
+        // agentctl-tab-ordering-policy), the same key tab sync uses:
+        // lead, coordinators by transitive report count, thread-pinned
+        // workers, then workers by name.
+        let names = self.ordering_facts().sort_names(&self.listed_names()?);
         let counts = self.children_counts();
         if no_probe {
             return Ok(names
