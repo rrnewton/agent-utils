@@ -780,7 +780,9 @@ def pack_walk(desk: Desk) -> None:
         .map((li) => li.getAttribute('data-id'))""")
     desk.check(replica_shown == ["209", "210", "212", "214"],
                f"Last 3 folded part of a three-reply thread: {replica_shown}")
-    desk.check(abs(float(str(packs(desk)["runner"]["top"])) - runner_top) <= 1,
+    runner_after = packs(desk)["runner"]
+    assert isinstance(runner_after, dict)
+    desk.check(abs(float(str(runner_after["top"])) - runner_top) <= 1,
                "the Last scope moved the runner's card")
     desk.shot("8-unpacked-lastk")
     page.click("#side-unpack-all")
