@@ -26,7 +26,7 @@ import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import offline_cache_browser as fixture
@@ -63,8 +63,8 @@ class PagingApi(PinApi):
         index = 0
         for n in range(THREADS, 0, -1):
             tid = thread_id(n)
-            root = {"id": tid, "root_message_id": None, "is_root": True,
-                    "reply_count": 1, "reply_count_exact": True}
+            root: Json = {"id": tid, "root_message_id": None, "is_root": True,
+                          "reply_count": 1, "reply_count_exact": True}
             root_text = (f"!@agent-one thread {n} needs a look" if n == 19
                          else f"Thread {n} root notes")
             root_msg = message(index, root_text, root)
@@ -102,10 +102,11 @@ class PagingApi(PinApi):
             rows = answer["messages"]
             assert isinstance(rows, list)
             limit = int(query.get("limit", ["50"])[0])
-            answer["messages"] = rows[-limit:]
+            kept = rows[-limit:]
+            answer["messages"] = kept
             answer["has_more"] = len(rows) > limit
             answer["next_before"] = "older-main" if len(rows) > limit else None
-            answer["returned"] = len(answer["messages"])
+            answer["returned"] = len(kept)
             return answer
         if view != "threads":
             return answer
@@ -142,8 +143,11 @@ class PagingApi(PinApi):
                 return bool(name) and len(name) <= 32 and re.fullmatch(r"[a-z][a-z0-9-]*", name) is not None \
                     and name not in reserved
 
-            roots = {str(m["thread"]["id"]): m for m in self.messages
-                     if isinstance(m.get("thread"), dict) and m["thread"].get("is_root")}
+            roots: dict[str, Json] = {}
+            for m in self.messages:
+                thread = m.get("thread")
+                if isinstance(thread, dict) and thread.get("is_root"):
+                    roots[str(thread["id"])] = m
             effective = {tid for tid, root in roots.items() if agent_of(str(root["content"]))}
             for tid, pinned in self.thread_pins.items():
                 if pinned:
@@ -351,7 +355,7 @@ def main() -> int:
 
 
 def walk(chromium: BrowserType, args: argparse.Namespace, label: str,
-         width: int, height: int, touch: bool, scheme: str, full: bool) -> str:
+         width: int, height: int, touch: bool, scheme: Literal["dark", "light"], full: bool) -> str:
     api = PagingApi()
     api.thread_pins[thread_id(20)] = True
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
@@ -382,19 +386,19 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str,
         thread.join()
 
 
-def picker_state(desk: Desk) -> dict[str, Json]:
+def picker_state(desk: Desk) -> Json:
     found = desk.page.evaluate(PICKER_JS)
     assert isinstance(found, dict), "the picker pop-up is not standing"
     return found
 
 
-def row_ids(state: dict[str, Json]) -> list[str]:
+def row_ids(state: Json) -> list[str]:
     rows = state["rows"]
     assert isinstance(rows, list)
     return [str(row["value"]).removeprefix("thread:") for row in rows if isinstance(row, dict)]
 
 
-def expect_label(desk: Desk, label: str) -> dict[str, Json]:
+def expect_label(desk: Desk, label: str) -> Json:
     desk.wait_for(
         f"() => document.querySelector('.thread-picker-pagelabel')?.textContent.trim() === {json.dumps(label)}",
         f"the page label did not become {label!r}", seconds=120)
@@ -402,7 +406,7 @@ def expect_label(desk: Desk, label: str) -> dict[str, Json]:
     return picker_state(desk)
 
 
-def reading_still(desk: Desk, before: Json, what: str) -> None:
+def reading_still(desk: Desk, before: object, what: str) -> None:
     after = picker_state(desk)["reading"]
     assert isinstance(before, dict) and isinstance(after, dict), "no reading row to measure"
     desk.check(after["id"] == before["id"]
