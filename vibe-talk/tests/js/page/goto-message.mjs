@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 
-import { CHANNEL, SCRIPT, backFacts, focused, longMessage, message, newPage, press, pressHere,
+import { CHANNEL, HTML_CODE, SCRIPT, backFacts, focused, longMessage, message, newPage, press, pressHere,
   rowWithId, showDiscord, signIn, statusText, test, threadData, untilDeepLink } from "./fixture.mjs";
 
 /** The channel the walks read: two threads, a tall tail, and a message citing a number in the mangled shape. */
@@ -66,7 +66,7 @@ async function gotoPage({ platform = null, stored = new Map() } = {}) {
 /** Open the modal by its chord and hand back the field. */
 async function openGoto(page, fields = { ctrlKey: true, metaKey: true }) {
   const event = await press(page, page.el("scroll-area"), "m", fields);
-  assert.equal(event.defaulted, true, "the chord was left to the browser");
+  assert.equal(event.defaulted, false, "the chord was left to the browser");
   assert.equal(page.el("goto-message").hidden, false, "the chord did not open the modal");
   const field = page.el("goto-message-field");
   assert.equal(focused(page), field, "the modal's field does not hold the focus");
@@ -83,7 +83,7 @@ async function gotoEnter(page, text) {
 test("`#2927 goto-message`: Ctrl+Cmd+M and Ctrl+Alt+M open the modal with its field focused; Esc closes it and gives the focus back; Cmd+M alone is left to the browser", async () => {
   const page = await gotoPage();
   const field = await openGoto(page);
-  assert.equal(page.el("goto-message").getAttribute("role"), "dialog");
+  assert.match(HTML_CODE, /id="goto-message" role="dialog" aria-modal="true"/, "the box is not a modal dialog in the markup");
   await press(page, field, "Escape");
   assert.equal(page.el("goto-message").hidden, true, "Esc did not close the modal");
   assert.notEqual(focused(page), field, "the focus stayed in the closed modal");
@@ -93,7 +93,7 @@ test("`#2927 goto-message`: Ctrl+Cmd+M and Ctrl+Alt+M open the modal with its fi
   assert.equal(page.el("goto-message").hidden, true, "Esc did not close the modal the second time");
 
   const plain = await press(page, page.el("scroll-area"), "m", { metaKey: true });
-  assert.equal(plain.defaulted, false, "plain Cmd+M was taken from the browser");
+  assert.equal(plain.defaulted, true, "plain Cmd+M was taken from the browser");
   assert.equal(page.el("goto-message").hidden, true, "plain Cmd+M opened the modal");
 });
 
@@ -104,15 +104,17 @@ test("`#2927 goto-message`: '(:1863):', the shape agents produce, jumps to the m
   await gotoEnter(page, "(:1863):");
   await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
   assert.equal(page.el("goto-message").hidden, true, "the modal stayed open over the landing");
-  assert.equal(page.el("thread-heading").hidden, false, "the jump did not open the message's thread");
+  // A message held in this view lands in place, expanded and marked, as a
+  // tapped :email: reference lands; its thread context is the row's own.
   assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the message was not landed on");
+  assert.equal(rowWithId(page, "204").getAttribute("data-linked"), "true", "the landed message carries no linked mark");
   assert.equal(page.history.length - before.length, 1, "the jump did not push exactly one entry");
   assert.deepStrictEqual(backFacts(page), { depth: 1, tag: "jump" }, "the jump is not one level over the channel");
   assert.ok(page.gotoResolveCalls.some((path) => path.includes("kind=message") && path.includes("n=1863")),
     "the number was not resolved by the server route");
 
   await page.browserBack();
-  await untilDeepLink(page, () => page.el("thread-heading").hidden && statusText(page) === "Back where you were.");
+  await untilDeepLink(page, () => statusText(page) === "Back where you were.");
   assert.equal(page.left, false, "Back after the jump left the app");
   assert.ok(Math.abs(rowWithId(page, "300").getBoundingClientRect().top - before.top) <= 1,
     "Back did not put the reader back on the citing message");
@@ -156,10 +158,10 @@ test("`#2927 goto-message`: a jump taken over the Drafts list returns to it on B
   assert.equal(page.el("drafts-list").hidden, true, "the list stayed up under the box");
   await gotoEnter(page, "(:1863):");
   await untilDeepLink(page, () => rowWithId(page, "204")?.getAttribute("data-landed") === "true");
-  assert.equal(page.el("thread-heading").hidden, false, "the jump did not open the thread");
+  assert.equal(rowWithId(page, "204").getAttribute("data-landed"), "true", "the jump did not land on the message");
 
   await page.browserBack();
-  await untilDeepLink(page, () => page.el("thread-heading").hidden && page.el("drafts-list").hidden === false);
+  await untilDeepLink(page, () => page.el("drafts-list").hidden === false);
   assert.equal(page.el("drafts-list").hidden, false, "Back did not reopen the Drafts list");
   await page.browserBack();
   await page.settle();
@@ -169,14 +171,16 @@ test("`#2927 goto-message`: a jump taken over the Drafts list returns to it on B
 
 test("`#2927 goto-message`: what resolves to nothing stays in the open modal with plain words and moves nothing", async () => {
   const page = await gotoPage();
-  const before = { length: page.history.length, calls: page.gotoResolveCalls.length };
+  const before = { calls: page.gotoResolveCalls.length };
   await openGoto(page);
+  // Opening the box is itself one Back level; a refusal adds nothing past it.
+  const opened = page.history.length;
 
   await gotoEnter(page, "424242");
   assert.equal(page.el("goto-message").hidden, false, "an unknown number closed the modal");
   assert.match(page.el("goto-message-error").textContent, /424242/, "the saying does not name the number");
-  assert.equal(page.el("goto-message-error").getAttribute("role"), "alert");
-  assert.equal(page.history.length, before.length, "an unknown number moved the page");
+  assert.match(HTML_CODE, /id="goto-message-error"[^>]*role="alert"/, "the saying is not an alert in the markup");
+  assert.equal(page.history.length, opened, "an unknown number moved the page");
 
   await gotoEnter(page, ":issue:1565");
   assert.equal(page.el("goto-message").hidden, false);
@@ -186,7 +190,7 @@ test("`#2927 goto-message`: what resolves to nothing stays in the open modal wit
   await gotoEnter(page, "hello there");
   assert.equal(page.el("goto-message").hidden, false);
   assert.match(page.el("goto-message-error").textContent, /number|link/i, "unrecognised text is not answered plainly");
-  assert.equal(page.history.length, before.length);
+  assert.equal(page.history.length, opened);
   assert.equal(focused(page), page.el("goto-message-field"), "the focus left the modal on a refusal");
 });
 

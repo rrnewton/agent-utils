@@ -80,8 +80,8 @@ export function createGotoMessage(deps: GotoMessageDependencies): GotoMessage {
 
   function open(drafts = false): boolean {
     if (!isOpen()) {
-      const held = document.activeElement;
-      returnTo = held instanceof HTMLElement && held !== document.body ? held : null;
+      const held = document.activeElement as HTMLElement | null;
+      returnTo = held && held !== document.body && typeof held.focus === "function" ? held : null;
       fromDrafts = drafts;
       box().hidden = false;
       say(null);
@@ -98,7 +98,7 @@ export function createGotoMessage(deps: GotoMessageDependencies): GotoMessage {
     box().hidden = true;
     say(null);
     deps.scheduleBackSync();
-    if (returnTo && returnTo.isConnected && typeof returnTo.focus === "function") {
+    if (returnTo && returnTo.isConnected !== false && typeof returnTo.focus === "function") {
       returnTo.focus({ preventScroll: true });
     } else {
       deps.settleFocus();
