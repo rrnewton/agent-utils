@@ -162,6 +162,10 @@ pub struct AppState {
     /// [`crate::post_keys`]. A repeat of a post that landed, or that is landing now, is answered
     /// with that post's answer and posts nothing. In memory.
     pub post_keys: Arc<crate::post_keys::PostKeys>,
+    /// The scheduled sends' shared part: the worker's wake, the write token's fingerprint, the clock.
+    /// `#2884 vibe-talk-scheduled-send-and-drafts-list`; see [`crate::scheduled`]. The sends
+    /// themselves live in the store.
+    pub scheduled: Arc<crate::scheduled::Scheduled>,
     /// Which message each reply this server posted answers, for a provider that keeps no pointer of
     /// its own. `#934 voice-page-reply-parent-arrow`; see [`crate::reply_pointers`]. In memory, and
     /// filed in the store.

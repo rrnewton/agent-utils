@@ -2006,6 +2006,32 @@ impl StoreError {
     }
 }
 
+/// One scheduled send as the store keeps it (`#2884 vibe-talk-scheduled-send-and-drafts-list`):
+/// the send the page sees, and the one-way fingerprint of the write token that scheduled it,
+/// which never leaves the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredScheduledSend {
+    /// The send, as the page sees it.
+    pub send: crate::contract::ScheduledSend,
+    /// The fingerprint of the write token that scheduled it (`crate::scheduled::token_fingerprint`).
+    pub authorized_by: String,
+    /// The key its next post goes under, when an owner's repeat gave it one of its own; absent, the
+    /// send's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_key: Option<String>,
+}
+
+/// What storing a new scheduled send came to (`#2884`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateScheduled {
+    /// Stored, as given.
+    Created(StoredScheduledSend),
+    /// A send was already held under that id; this is it, unchanged.
+    Exists(StoredScheduledSend),
+    /// Too many open sends are held already; nothing was stored.
+    Full,
+}
+
 /// The durable state this server keeps.
 ///
 /// Every method is fallible and every failure is distinguishable, because the four things that go
@@ -2632,6 +2658,56 @@ pub trait StateStore: Send + Sync {
     /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a
     /// write failure.
     async fn clear_channel_drafts(&self, channel: &ChannelId) -> Result<(), StoreError>;
+
+    /// Every scheduled send held, soonest first (`#2884 vibe-talk-scheduled-send-and-drafts-list`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a read
+    /// failure.
+    async fn scheduled_sends(&self) -> Result<Vec<StoredScheduledSend>, StoreError>;
+
+    /// One scheduled send by its id, when one is held (`#2884`).
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a read
+    /// failure.
+    async fn scheduled_send(&self, id: &str) -> Result<Option<StoredScheduledSend>, StoreError>;
+
+    /// Store `row` as a new scheduled send unless its id is taken (`#2884`): answers the row as
+    /// stored, the row already under that id, or [`CreateScheduled::Full`] when `max_open` open
+    /// sends are held already. One atomic step.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a
+    /// write failure.
+    async fn create_scheduled_send(
+        &self,
+        row: &StoredScheduledSend,
+        max_open: usize,
+    ) -> Result<CreateScheduled, StoreError>;
+
+    /// Replace the held send `row.send.id` with `row`, only where its version is still `expected`
+    /// (`#2884`): the one compare-and-set every change of a scheduled send goes through, so an
+    /// edit, a cancel, a send-now and the worker's claim race on it and exactly one wins. True
+    /// when it was replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a
+    /// write failure.
+    async fn swap_scheduled_send(&self, expected: i64, row: &StoredScheduledSend) -> Result<bool, StoreError>;
+
+    /// Forget the settled sends (sent, cancelled) last changed before `before_ms`; the ones the
+    /// owner still has business with are never forgotten (`#2884`). Answers how many went.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on a
+    /// write failure.
+    async fn prune_scheduled_sends(&self, before_ms: i64) -> Result<usize, StoreError>;
 
     /// The owner's own tag for what the voice agent posts, or `None` when he has never saved one.
     /// `#303 voice-post-prefix`.

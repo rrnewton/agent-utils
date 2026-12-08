@@ -315,6 +315,32 @@ impl StateStore for DisabledStore {
         refuse()
     }
 
+    // `#2884`: with no store, nothing is scheduled; the server says so rather than hold a send
+    // in memory that a restart would lose.
+    async fn scheduled_sends(&self) -> Result<Vec<super::StoredScheduledSend>, StoreError> {
+        refuse()
+    }
+
+    async fn scheduled_send(&self, _: &str) -> Result<Option<super::StoredScheduledSend>, StoreError> {
+        refuse()
+    }
+
+    async fn create_scheduled_send(
+        &self,
+        _: &super::StoredScheduledSend,
+        _: usize,
+    ) -> Result<super::CreateScheduled, StoreError> {
+        refuse()
+    }
+
+    async fn swap_scheduled_send(&self, _: i64, _: &super::StoredScheduledSend) -> Result<bool, StoreError> {
+        refuse()
+    }
+
+    async fn prune_scheduled_sends(&self, _: i64) -> Result<usize, StoreError> {
+        refuse()
+    }
+
     async fn post_prefix(&self) -> Result<Option<String>, StoreError> {
         // A refusal, not `Ok(None)`, for the noise rules' reason: Settings must not believe it
         // could save. `post_prefix::current` applies the shipped tag by name.

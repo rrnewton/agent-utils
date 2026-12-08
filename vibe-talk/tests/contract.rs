@@ -34,6 +34,10 @@ use vibe_talk::contract::{
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
 use vibe_talk::contract::{PutComposerDraftRequest, PutComposerDraftResponse};
+use vibe_talk::contract::{
+    LiveScheduledEvent, ScheduleSendRequest, ScheduledOutcome, ScheduledSend, ScheduledSendAction,
+    ScheduledSendEdit, ScheduledSends, ScheduledState,
+};
 use vibe_talk::conversation::{VoiceDescription, VoiceSession};
 use vibe_talk::model::{ChannelId, ChannelInfo, Heading, Message, MessageId, Reaction, UserId};
 use vibe_talk::post_gate::ProposalFate;
@@ -544,6 +548,27 @@ fn sent_record(outcome: SendOutcome, how: SendHow) -> SentRecord {
 
 fn to<T: serde::Serialize>(value: &T) -> Value {
     serde_json::to_value(value).expect("a sample serializes")
+}
+
+/// One scheduled send in `state` (`#2884`), for the samples.
+fn scheduled_sample(state: ScheduledState, outcome: Option<ScheduledOutcome>) -> ScheduledSend {
+    ScheduledSend {
+        id: "sched-lq2x-1".into(),
+        channel_id: "1111111111".into(),
+        thread_id: Some("3333333333".into()),
+        reply_to: None,
+        post_to_main: false,
+        raw: false,
+        text: "good morning, the run finished".into(),
+        send_at_ms: 1_700_003_600_000,
+        created_ms: 1_700_000_000_000,
+        updated_ms: 1_700_000_000_000,
+        version: 1,
+        state,
+        attempt_ms: None,
+        outcome,
+        device_label: "phone".into(),
+    }
 }
 
 fn samples() -> Value {
@@ -1483,6 +1508,49 @@ fn samples() -> Value {
             to(&ClientSettings { settings: vec![] }),
         ],
         // `#1840 vibe-talk-draft-sync-across-devices`: one held draft, and none.
+        // `#2884 vibe-talk-scheduled-send-and-drafts-list`.
+        "ScheduledSend": [
+            to(&scheduled_sample(ScheduledState::Pending, None)),
+            to(&scheduled_sample(
+                ScheduledState::Sent,
+                Some(ScheduledOutcome { posted: vec!["2222222222".into()], unsent: None, detail: None }),
+            )),
+            to(&scheduled_sample(
+                ScheduledState::Partial,
+                Some(ScheduledOutcome {
+                    posted: vec!["2222222222".into()],
+                    unsent: Some("the rest of it".into()),
+                    detail: Some("the chat service refused the second part".into()),
+                }),
+            )),
+            to(&scheduled_sample(
+                ScheduledState::Uncertain,
+                Some(ScheduledOutcome { posted: vec![], unsent: None, detail: Some("it may have gone".into()) }),
+            )),
+        ],
+        "ScheduledSends": [
+            to(&ScheduledSends { sends: vec![scheduled_sample(ScheduledState::Missed, None)], server_ms: 1_700_000_000_000 }),
+            to(&ScheduledSends { sends: vec![], server_ms: 1_700_000_000_000 }),
+        ],
+        "ScheduleSendRequest": [
+            to(&ScheduleSendRequest {
+                id: "sched-lq2x-1".into(),
+                channel_id: "1111111111".into(),
+                thread_id: Some("3333333333".into()),
+                reply_to: None,
+                post_to_main: false,
+                raw: false,
+                text: "good morning, the run finished".into(),
+                send_at_ms: 1_700_003_600_000,
+                device_label: "phone".into(),
+            }),
+        ],
+        "ScheduledSendEdit": [
+            to(&ScheduledSendEdit { version: 2, text: Some("good morning".into()), send_at_ms: None }),
+            to(&ScheduledSendEdit { version: 2, text: None, send_at_ms: Some(1_700_007_200_000) }),
+        ],
+        "ScheduledSendAction": [to(&ScheduledSendAction { version: 3 })],
+        "LiveScheduledEvent": [to(&LiveScheduledEvent { send: scheduled_sample(ScheduledState::Held, None) })],
         "ComposerDrafts": [
             to(&ComposerDrafts { drafts: vec![ComposerDraft {
                 channel_id: "1111111111".into(),

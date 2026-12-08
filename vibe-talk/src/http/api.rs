@@ -1594,6 +1594,100 @@ pub async fn composer_drafts(
     Ok(no_store(Json(crate::contract::ComposerDrafts { drafts })))
 }
 
+/// What a refused scheduled-send request answers (`#2884`): its status and stable code.
+fn schedule_error(error: crate::scheduled::ScheduleError) -> ApiError {
+    use crate::scheduled::ScheduleError;
+    match error {
+        ScheduleError::Invalid(why) => ApiError::new(StatusCode::BAD_REQUEST, "invalid_scheduled_send", why),
+        ScheduleError::KeyReused => ApiError::new(
+            StatusCode::CONFLICT,
+            "key_reused",
+            "that id already names another scheduled send; schedule a new one under a new id",
+        ),
+        ScheduleError::Full => ApiError::new(
+            StatusCode::CONFLICT,
+            "too_many_scheduled",
+            format!("at most {} scheduled sends wait at once", crate::scheduled::MAX_OPEN),
+        ),
+        ScheduleError::NotFound => ApiError::new(StatusCode::NOT_FOUND, "scheduled_not_found", "no scheduled send has that id"),
+        ScheduleError::Changed(_) => ApiError::new(
+            StatusCode::CONFLICT,
+            "scheduled_changed",
+            "that scheduled send changed since; read it again",
+        ),
+        ScheduleError::Settled(send) => ApiError::new(
+            StatusCode::CONFLICT,
+            "scheduled_settled",
+            format!("that scheduled send is {} now, so it cannot be changed that way", send.state.as_str()),
+        ),
+        ScheduleError::Op(error) => error.into(),
+        ScheduleError::Store(error) => error.into(),
+    }
+}
+
+/// `GET /api/v1/scheduled` — every scheduled send held, soonest first, and the server's clock.
+/// `#2884 vibe-talk-scheduled-send-and-drafts-list`. WRITE scope, reads included.
+pub async fn scheduled_sends(State(state): State<AppState>, _scope: WriteScope) -> Result<Response, ApiError> {
+    let (sends, server_ms) = crate::scheduled::list(&state).await.map_err(schedule_error)?;
+    Ok(no_store(Json(crate::contract::ScheduledSends { sends, server_ms })))
+}
+
+/// `POST /api/v1/scheduled` — schedule a send for the server to post at its time (`#2884`):
+/// 201 with the send as held, or 200 with it when the same id asks for exactly it again.
+pub async fn schedule_send(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Json(request): Json<crate::contract::ScheduleSendRequest>,
+) -> Result<Response, ApiError> {
+    let (send, created) = crate::scheduled::schedule(&state, request).await.map_err(schedule_error)?;
+    let status = if created { StatusCode::CREATED } else { StatusCode::OK };
+    Ok((status, no_store(Json(send))).into_response())
+}
+
+/// `PATCH /api/v1/scheduled/{id}` — change a waiting send's words or time (`#2884`).
+pub async fn edit_scheduled_send(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(id): Path<String>,
+    Json(edit): Json<crate::contract::ScheduledSendEdit>,
+) -> Result<Response, ApiError> {
+    let send = crate::scheduled::edit(&state, &id, edit).await.map_err(schedule_error)?;
+    Ok(no_store(Json(send)))
+}
+
+/// `POST /api/v1/scheduled/{id}/send-now` — post a scheduled send now (`#2884`).
+pub async fn send_scheduled_now(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(id): Path<String>,
+    Json(action): Json<crate::contract::ScheduledSendAction>,
+) -> Result<Response, ApiError> {
+    let send = crate::scheduled::send_now(&state, &id, action.version).await.map_err(schedule_error)?;
+    Ok(no_store(Json(send)))
+}
+
+/// `POST /api/v1/scheduled/{id}/cancel` — cancel a scheduled send before it goes (`#2884`).
+pub async fn cancel_scheduled_send(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(id): Path<String>,
+    Json(action): Json<crate::contract::ScheduledSendAction>,
+) -> Result<Response, ApiError> {
+    let send = crate::scheduled::cancel(&state, &id, action.version).await.map_err(schedule_error)?;
+    Ok(no_store(Json(send)))
+}
+
+/// `POST /api/v1/scheduled/{id}/dismiss` — let go of a send that settled badly (`#2884`).
+pub async fn dismiss_scheduled_send(
+    State(state): State<AppState>,
+    _scope: WriteScope,
+    Path(id): Path<String>,
+    Json(action): Json<crate::contract::ScheduledSendAction>,
+) -> Result<Response, ApiError> {
+    let send = crate::scheduled::dismiss(&state, &id, action.version).await.map_err(schedule_error)?;
+    Ok(no_store(Json(send)))
+}
+
 /// `PUT /api/v1/channels/{channel_id}/drafts` — store one scope's draft.
 /// `#1840`. WRITE scope, no MCP tool: the words are the owner's, unsent.
 /// An empty text clears the scope. The answer names what was replaced when

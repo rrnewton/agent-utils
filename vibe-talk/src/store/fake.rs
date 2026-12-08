@@ -107,6 +107,8 @@ struct State {
     pin_revisions: BTreeMap<String, i64>,
     /// `(channel, thread, scope)` to its synced composer draft. `#1840`.
     composer_drafts: BTreeMap<(String, String, String), crate::contract::ComposerDraft>,
+    /// Scheduled sends by id. `#2884 vibe-talk-scheduled-send-and-drafts-list`.
+    scheduled_sends: BTreeMap<String, super::StoredScheduledSend>,
     /// `(channel, thread)` to its transcript class. `#1608 agent-transcripts-timeline`.
     thread_classes: BTreeMap<(String, String), crate::transcripts::ThreadClass>,
     /// Label groups by id, and their shared revision. `#1825`.
@@ -1261,6 +1263,60 @@ impl StateStore for FakeStore {
             .composer_drafts
             .retain(|(held, _, _), _| held != channel.as_str());
         Ok(())
+    }
+
+    async fn scheduled_sends(&self) -> Result<Vec<super::StoredScheduledSend>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        let mut rows: Vec<super::StoredScheduledSend> = state.scheduled_sends.values().cloned().collect();
+        rows.sort_by(|a, b| (a.send.send_at_ms, &a.send.id).cmp(&(b.send.send_at_ms, &b.send.id)));
+        Ok(rows)
+    }
+
+    async fn scheduled_send(&self, id: &str) -> Result<Option<super::StoredScheduledSend>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state.scheduled_sends.get(id).cloned())
+    }
+
+    async fn create_scheduled_send(
+        &self,
+        row: &super::StoredScheduledSend,
+        max_open: usize,
+    ) -> Result<super::CreateScheduled, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        if let Some(held) = state.scheduled_sends.get(&row.send.id) {
+            return Ok(super::CreateScheduled::Exists(held.clone()));
+        }
+        let open = state.scheduled_sends.values().filter(|held| held.send.state.open()).count();
+        if open >= max_open {
+            return Ok(super::CreateScheduled::Full);
+        }
+        state.scheduled_sends.insert(row.send.id.clone(), row.clone());
+        Ok(super::CreateScheduled::Created(row.clone()))
+    }
+
+    async fn swap_scheduled_send(&self, expected: i64, row: &super::StoredScheduledSend) -> Result<bool, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        match state.scheduled_sends.get(&row.send.id) {
+            Some(held) if held.send.version == expected => {
+                state.scheduled_sends.insert(row.send.id.clone(), row.clone());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn prune_scheduled_sends(&self, before_ms: i64) -> Result<usize, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        let before = state.scheduled_sends.len();
+        state
+            .scheduled_sends
+            .retain(|_, held| held.send.state.open() || held.send.updated_ms >= before_ms);
+        Ok(before - state.scheduled_sends.len())
     }
 
     async fn post_prefix(&self) -> Result<Option<String>, StoreError> {

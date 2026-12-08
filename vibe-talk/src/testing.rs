@@ -377,6 +377,8 @@ fn state_pieces_with(
     live.attach_store(Arc::clone(&store));
     // `#331 resume-on-websocket`. Nothing asked yet: a test that needs the bridge's answer asks for
     // it (`BridgeHello::ask`), so the moment it arrives is the test's, not a background task's.
+    // `#2884`: the scheduler takes the write token's fingerprint before the config moves in.
+    let scheduled = Arc::new(crate::scheduled::Scheduled::new(config.auth.write_token.expose()));
     let state = AppState {
         config: Arc::new(config),
         chat: providers.clone(),
@@ -422,6 +424,7 @@ fn state_pieces_with(
         )),
         post_lanes: Arc::new(crate::post_lanes::PostLanes::new()),
         post_keys: Arc::new(crate::post_keys::PostKeys::new()),
+        scheduled,
         reply_pointers: Arc::new(crate::reply_pointers::ReplyPointers::new()),
         label_groups: Arc::new(std::sync::RwLock::new(crate::labels::GroupIndex::default())),
         manual_labels: Arc::new(std::sync::RwLock::new(crate::labels::ManualIndex::default())),

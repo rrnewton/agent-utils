@@ -640,6 +640,23 @@ impl SqliteStore {
                 ) STRICT;",
             )
             .map_err(backend)?;
+        // `#2884 vibe-talk-scheduled-send-and-drafts-list`: scheduled sends live OUTSIDE the
+        // migration ladder for the thread_class reason above (purely additive; a rolled-back
+        // binary opens the file and never reads them). One row per send; `version` is what every
+        // change compares and sets, and `state` and `send_at_ms` are kept as columns beside the
+        // JSON record so the open-row cap and the prune need no parse.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS scheduled_sends (
+                    id         TEXT    NOT NULL PRIMARY KEY,
+                    version    INTEGER NOT NULL,
+                    state      TEXT    NOT NULL,
+                    send_at_ms INTEGER NOT NULL,
+                    updated_ms INTEGER NOT NULL,
+                    record     TEXT    NOT NULL
+                ) STRICT;",
+            )
+            .map_err(backend)?;
         // The held copy starts as the document stands, so the first read never waits
         // either (`#2066`); a file whose settings cannot be read is not opened at all.
         let held = read_client_settings(&connection)?;
@@ -695,6 +712,17 @@ const MAX_COMPOSER_DRAFTS: i64 = 200;
 
 /// The largest synced draft text accepted, in bytes. `#1840`.
 pub const MAX_DRAFT_BYTES: usize = 32 * 1024;
+
+/// A scheduled send's stored record, as JSON (`#2884`).
+fn encode_scheduled(row: &super::StoredScheduledSend) -> Result<String, StoreError> {
+    serde_json::to_string(row).map_err(|error| StoreError::Backend(format!("a scheduled send did not encode: {error}")))
+}
+
+/// A scheduled send from its stored record (`#2884`); a record that does not parse is a backend
+/// failure, never a send quietly dropped.
+fn decode_scheduled(record: &str) -> Result<super::StoredScheduledSend, StoreError> {
+    serde_json::from_str(record).map_err(|error| StoreError::Backend(format!("a stored scheduled send does not parse: {error}")))
+}
 
 /// One stored composer draft, when the scope holds one. `#1840`.
 fn read_composer_draft(
@@ -2928,6 +2956,119 @@ impl StateStore for SqliteStore {
                 )
                 .map_err(backend)?;
             Ok(())
+        })
+        .await
+    }
+
+    async fn scheduled_sends(&self) -> Result<Vec<super::StoredScheduledSend>, StoreError> {
+        self.with_connection(|connection| {
+            let mut statement = connection
+                .prepare("SELECT record FROM scheduled_sends ORDER BY send_at_ms ASC, id ASC")
+                .map_err(backend)?;
+            let records = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .map_err(backend)?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(backend)?;
+            records.iter().map(|record| decode_scheduled(record)).collect()
+        })
+        .await
+    }
+
+    async fn scheduled_send(&self, id: &str) -> Result<Option<super::StoredScheduledSend>, StoreError> {
+        let id = id.to_owned();
+        self.with_connection(move |connection| {
+            let record: Option<String> = connection
+                .query_row("SELECT record FROM scheduled_sends WHERE id = ?1", [&id], |row| row.get(0))
+                .optional()
+                .map_err(backend)?;
+            record.as_deref().map(decode_scheduled).transpose()
+        })
+        .await
+    }
+
+    async fn create_scheduled_send(
+        &self,
+        row: &super::StoredScheduledSend,
+        max_open: usize,
+    ) -> Result<super::CreateScheduled, StoreError> {
+        let row = row.clone();
+        self.with_connection(move |connection| {
+            let transaction = connection
+                .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+                .map_err(backend)?;
+            let held: Option<String> = transaction
+                .query_row("SELECT record FROM scheduled_sends WHERE id = ?1", [&row.send.id], |found| found.get(0))
+                .optional()
+                .map_err(backend)?;
+            if let Some(held) = held {
+                transaction.rollback().map_err(backend)?;
+                return Ok(super::CreateScheduled::Exists(decode_scheduled(&held)?));
+            }
+            let open: i64 = transaction
+                .query_row(
+                    "SELECT COUNT(*) FROM scheduled_sends WHERE state NOT IN ('sent', 'cancelled')",
+                    [],
+                    |found| found.get(0),
+                )
+                .map_err(backend)?;
+            if usize::try_from(open).unwrap_or(usize::MAX) >= max_open {
+                transaction.rollback().map_err(backend)?;
+                return Ok(super::CreateScheduled::Full);
+            }
+            transaction
+                .execute(
+                    "INSERT INTO scheduled_sends (id, version, state, send_at_ms, updated_ms, record) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![
+                        row.send.id,
+                        row.send.version,
+                        row.send.state.as_str(),
+                        row.send.send_at_ms,
+                        row.send.updated_ms,
+                        encode_scheduled(&row)?,
+                    ],
+                )
+                .map_err(backend)?;
+            transaction.commit().map_err(backend)?;
+            Ok(super::CreateScheduled::Created(row))
+        })
+        .await
+    }
+
+    async fn swap_scheduled_send(&self, expected: i64, row: &super::StoredScheduledSend) -> Result<bool, StoreError> {
+        let row = row.clone();
+        self.with_connection(move |connection| {
+            // One statement: the compare and the set are one step, so two writers racing on the
+            // same version cannot both win.
+            let changed = connection
+                .execute(
+                    "UPDATE scheduled_sends SET version = ?1, state = ?2, send_at_ms = ?3, updated_ms = ?4, record = ?5 \
+                     WHERE id = ?6 AND version = ?7",
+                    rusqlite::params![
+                        row.send.version,
+                        row.send.state.as_str(),
+                        row.send.send_at_ms,
+                        row.send.updated_ms,
+                        encode_scheduled(&row)?,
+                        row.send.id,
+                        expected,
+                    ],
+                )
+                .map_err(backend)?;
+            Ok(changed == 1)
+        })
+        .await
+    }
+
+    async fn prune_scheduled_sends(&self, before_ms: i64) -> Result<usize, StoreError> {
+        self.with_connection(move |connection| {
+            connection
+                .execute(
+                    "DELETE FROM scheduled_sends WHERE state IN ('sent', 'cancelled') AND updated_ms < ?1",
+                    [before_ms],
+                )
+                .map_err(backend)
         })
         .await
     }

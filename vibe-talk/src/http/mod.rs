@@ -388,6 +388,28 @@ fn routes(state: AppState) -> Router {
                 .put(api::put_composer_draft)
                 .delete(api::delete_composer_draft),
         )
+        // `#2884 vibe-talk-scheduled-send-and-drafts-list`. WRITE scope, every one, reads included:
+        // a scheduled send is the owner's unsent words, posted in their name later. NO MCP TOOL.
+        .route(
+            "/api/v1/scheduled",
+            get(api::scheduled_sends).post(api::schedule_send),
+        )
+        .route(
+            "/api/v1/scheduled/{id}",
+            axum::routing::patch(api::edit_scheduled_send),
+        )
+        .route(
+            "/api/v1/scheduled/{id}/send-now",
+            post(api::send_scheduled_now),
+        )
+        .route(
+            "/api/v1/scheduled/{id}/cancel",
+            post(api::cancel_scheduled_send),
+        )
+        .route(
+            "/api/v1/scheduled/{id}/dismiss",
+            post(api::dismiss_scheduled_send),
+        )
         .route("/api/v1/channels/{channel_id}/digest", get(api::digest))
         .route("/api/v1/channels/{channel_id}/resolve", post(api::resolve))
         .route("/api/v1/channels/{channel_id}/reply", post(api::reply))

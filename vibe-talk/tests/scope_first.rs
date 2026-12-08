@@ -362,6 +362,19 @@ fn inventory() -> Vec<Route> {
             Write,
             Query("?scope=main", "?scope=nope"),
         ),
+        // `#2884 vibe-talk-scheduled-send-and-drafts-list`: scheduled sends are the owner's unsent
+        // words, posted in their name later, so write scope, reads included.
+        route("GET", "/api/v1/scheduled", Write, Nothing),
+        route(
+            "POST",
+            "/api/v1/scheduled",
+            Write,
+            Json(r#"{"id":"sched-1","channel_id":"c1","text":"hi","send_at_ms":1}"#),
+        ),
+        route("PATCH", "/api/v1/scheduled/{id}", Write, Json(r#"{"version":1}"#)),
+        route("POST", "/api/v1/scheduled/{id}/send-now", Write, Json(r#"{"version":1}"#)),
+        route("POST", "/api/v1/scheduled/{id}/cancel", Write, Json(r#"{"version":1}"#)),
+        route("POST", "/api/v1/scheduled/{id}/dismiss", Write, Json(r#"{"version":1}"#)),
         route(
             "POST",
             "/api/v1/channels/{channel_id}/resolve",

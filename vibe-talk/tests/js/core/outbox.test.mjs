@@ -1001,3 +1001,54 @@ test("`#624 voice-page-modularity`: the outbox composition makes the store, the 
   composition.resumeOnOnline();
   assert.equal(log.at(-1), "resume", "the connection coming back did not resume retries");
 });
+
+test("`#2884 vibe-talk-scheduled-send-and-drafts-list`: the Send later picker's quick times are local wall-clock times, Monday is left out when tomorrow is Monday, and a daylight-saving change moves none of them", () => {
+  const { quickTimes, timeWords, localInputValue, fromLocalInput, timeRefusal, scheduledId, createScheduledStore } = OUTBOX;
+  const was = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  try {
+    // Friday 2026-12-11 15:20 local: in an hour, tomorrow (Saturday) 9:00, Monday 9:00.
+    const friday = new Date(2026, 11, 11, 15, 20, 30).getTime();
+    const times = quickTimes(friday, "en-US");
+    assert.deepStrictEqual(times.map((time) => time.key), ["hour", "tomorrow", "monday"]);
+    assert.equal(times[0].at, new Date(2026, 11, 11, 16, 21, 0).getTime(), "in an hour is not rounded up to a whole minute");
+    assert.equal(times[1].at, new Date(2026, 11, 12, 9, 0, 0).getTime());
+    assert.equal(times[2].at, new Date(2026, 11, 14, 9, 0, 0).getTime());
+    assert.equal(times[1].label, "Tomorrow 9:00 AM");
+    // Sunday: tomorrow IS Monday, so the Monday chip would say it twice.
+    const sunday = new Date(2026, 11, 13, 10, 0, 0).getTime();
+    assert.deepStrictEqual(quickTimes(sunday, "en-US").map((time) => time.key), ["hour", "tomorrow"]);
+    // Saturday 2027-03-13 22:00 EST; clocks go forward at 2:00 on Sunday the 14th: tomorrow 9:00 AM
+    // is still 9:00 AM on the wall, ten hours away, not eleven.
+    const beforeChange = new Date(2027, 2, 13, 22, 0, 0).getTime();
+    const tomorrow = quickTimes(beforeChange, "en-US").find((time) => time.key === "tomorrow");
+    assert.equal(new Date(tomorrow.at).getHours(), 9, "the daylight-saving change moved tomorrow's 9:00 AM");
+    assert.equal(tomorrow.at - beforeChange, 10 * 3_600_000);
+    // Words for a time, and the custom field's round trip.
+    assert.equal(timeWords(new Date(2026, 11, 11, 18, 5).getTime(), friday, "en-US"), "Today 6:05 PM");
+    assert.equal(timeWords(new Date(2026, 11, 12, 9, 0).getTime(), friday, "en-US"), "Tomorrow 9:00 AM");
+    assert.equal(timeWords(new Date(2026, 11, 14, 9, 0).getTime(), friday, "en-US"), "Mon 9:00 AM");
+    assert.equal(timeWords(new Date(2026, 11, 25, 9, 0).getTime(), friday, "en-US"), "Dec 25, 9:00 AM");
+    assert.equal(localInputValue(times[1].at), "2026-12-12T09:00");
+    assert.equal(fromLocalInput("2026-12-12T09:00"), times[1].at);
+    assert.ok(Number.isNaN(fromLocalInput("soon")));
+    assert.equal(timeRefusal(friday + 30_000, friday), "Choose a time at least a minute ahead.");
+    assert.equal(timeRefusal(friday + 31 * 86_400_000, friday), "Choose a time within 30 days.");
+    assert.equal(timeRefusal(times[1].at, friday), "");
+  } finally {
+    if (was === undefined) delete process.env.TZ;
+    else process.env.TZ = was;
+  }
+  assert.match(scheduledId(1_700_000_000_000, () => 0.5), /^sched-[0-9a-z]+-[0-9a-z]{6}$/);
+  // The page's copy keeps the newest version of each send, soonest first.
+  const store = createScheduledStore();
+  let changes = 0;
+  store.onChange(() => { changes += 1; });
+  const send = (id, version, at, state = "pending") => ({ id, channel_id: "c", text: id, send_at_ms: at, created_ms: 0, updated_ms: 0, version, state });
+  store.replace([send("b", 1, 2000), send("a", 1, 1000)]);
+  assert.deepStrictEqual(store.list().map((one) => one.id), ["a", "b"]);
+  store.apply(send("a", 3, 1000, "sent"));
+  store.apply(send("a", 2, 1000, "sending"));
+  assert.equal(store.byId("a").state, "sent", "an older version replaced a newer one");
+  assert.equal(changes, 2, "a stale event counted as a change");
+});

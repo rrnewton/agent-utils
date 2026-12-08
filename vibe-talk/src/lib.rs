@@ -117,6 +117,7 @@ pub mod reply_pointers;
 pub mod reply_read;
 pub mod retrieval;
 pub mod route_health;
+pub mod scheduled;
 pub mod scroll_trace;
 pub mod search_cli;
 pub mod search_query;

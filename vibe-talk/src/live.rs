@@ -518,6 +518,10 @@ pub struct LiveHub {
     /// carried on the same streams, as an event of its own name with no cursor. No replay tail:
     /// a page that missed one reads the labels with the message next time, merged at serve time.
     labels: broadcast::Sender<crate::contract::LiveLabelsEvent>,
+    /// A scheduled send changed (`#2884 vibe-talk-scheduled-send-and-drafts-list`): carried on the
+    /// same streams, as an event of its own name with no cursor, on every stream (the Drafts list
+    /// shows every channel's). No replay tail: a page that reconnects refetches the list.
+    scheduled: broadcast::Sender<crate::contract::LiveScheduledEvent>,
     /// Summariser-health changes, for every open page (`#2722
     /// vibe-talk-summaries-health-live-push`): carried on the same streams as
     /// messages, as an event of their own name, never as a message. No replay
@@ -598,6 +602,7 @@ impl LiveHub {
             settings: settings_sender,
             older: broadcast::channel(OLDER_CAPACITY).0,
             labels: broadcast::channel(LABELS_CAPACITY).0,
+            scheduled: broadcast::channel(LABELS_CAPACITY).0,
             summaries_health: summaries_sender,
             summaries_last: Mutex::new(None),
             summaries_event: Mutex::new(None),
@@ -668,6 +673,18 @@ impl LiveHub {
     #[must_use]
     pub fn subscribe_labels(&self) -> broadcast::Receiver<crate::contract::LiveLabelsEvent> {
         self.labels.subscribe()
+    }
+
+    /// Tell every open stream a scheduled send changed (`#2884`).
+    pub fn publish_scheduled(&self, event: crate::contract::LiveScheduledEvent) {
+        // No subscriber is not an error: nobody is open to tell.
+        let _ = self.scheduled.send(event);
+    }
+
+    /// Scheduled-send changes from now on, for one stream to carry (`#2884`).
+    #[must_use]
+    pub fn subscribe_scheduled(&self) -> broadcast::Receiver<crate::contract::LiveScheduledEvent> {
+        self.scheduled.subscribe()
     }
 
     /// The generation for one summaries-health computation, taken before it
@@ -1954,6 +1971,10 @@ const OLDER_CAPACITY: usize = 64;
 /// vibe-talk-post-facto-labels`.
 pub const EVENT_LABELS: &str = "labels";
 
+/// The SSE event name for a scheduled send changed. `#2884
+/// vibe-talk-scheduled-send-and-drafts-list`.
+pub const EVENT_SCHEDULED: &str = "scheduled";
+
 /// The SSE event name for a summariser-health change. `#2722
 /// vibe-talk-summaries-health-live-push`.
 pub const EVENT_SUMMARIES_HEALTH: &str = "summaries_health";
@@ -2025,6 +2046,7 @@ pub fn events(
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
         /// Label changes, this channel's carried (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
+        scheduled_receiver: broadcast::Receiver<crate::contract::LiveScheduledEvent>,
         summaries_receiver: broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
         /// The standing at attach, sent once before anything live: a page
         /// whose own first summary requests beat its subscription must still
@@ -2037,6 +2059,7 @@ pub fn events(
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
     let labels_receiver = app.live.subscribe_labels();
+    let scheduled_receiver = app.live.subscribe_scheduled();
     let start = State {
         replay: subscription.replay.into_iter().collect(),
         receiver: subscription.receiver,
@@ -2052,6 +2075,7 @@ pub fn events(
         settings_receiver,
         older_receiver,
         labels_receiver,
+        scheduled_receiver,
         summaries_receiver,
         // A reset stream ends at its reset frame: no attach standing after it.
         summaries_initial: summaries_initial.filter(|_| !subscription.reset_on_attach),
@@ -2149,6 +2173,17 @@ pub fn events(
                             }
                         }
                     }
+                    scheduled = state.scheduled_receiver.recv() => {
+                        match scheduled {
+                            Ok(event) => {
+                                return Some((Ok(scheduled_event(&event)), state));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.scheduled_receiver = state.app.live.subscribe_scheduled();
+                            }
+                        }
+                    }
                     summaries = state.summaries_receiver.recv() => {
                         match summaries {
                             Ok(event) => {
@@ -2238,6 +2273,7 @@ pub fn all_events(
         older_receiver: broadcast::Receiver<crate::contract::LiveOlderEvent>,
         /// Label changes, for listed channels (`#2279`).
         labels_receiver: broadcast::Receiver<crate::contract::LiveLabelsEvent>,
+        scheduled_receiver: broadcast::Receiver<crate::contract::LiveScheduledEvent>,
         summaries_receiver: broadcast::Receiver<crate::contract::LiveSummariesHealthEvent>,
         summaries_initial: Option<crate::contract::LiveSummariesHealthEvent>,
     }
@@ -2245,6 +2281,7 @@ pub fn all_events(
     let settings_receiver = app.live.subscribe_settings();
     let older_receiver = app.live.subscribe_older();
     let labels_receiver = app.live.subscribe_labels();
+    let scheduled_receiver = app.live.subscribe_scheduled();
     let start = State {
         start: subscription.start,
         replay: subscription.replay.into_iter().collect(),
@@ -2256,6 +2293,7 @@ pub fn all_events(
         settings_receiver,
         older_receiver,
         labels_receiver,
+        scheduled_receiver,
         summaries_receiver,
         summaries_initial: summaries_initial.filter(|_| !subscription.reset_on_attach),
     };
@@ -2313,6 +2351,17 @@ pub fn all_events(
                             Err(broadcast::error::RecvError::Lagged(_))
                             | Err(broadcast::error::RecvError::Closed) => {
                                 state.labels_receiver = state.app.live.subscribe_labels();
+                            }
+                        }
+                    }
+                    scheduled = state.scheduled_receiver.recv() => {
+                        match scheduled {
+                            Ok(event) => {
+                                return Some((Ok(scheduled_event(&event)), state));
+                            }
+                            Err(broadcast::error::RecvError::Lagged(_))
+                            | Err(broadcast::error::RecvError::Closed) => {
+                                state.scheduled_receiver = state.app.live.subscribe_scheduled();
                             }
                         }
                     }
@@ -2535,6 +2584,20 @@ fn older_event(event: &crate::contract::LiveOlderEvent) -> axum::response::sse::
         .unwrap_or_else(|_| {
             axum::response::sse::Event::default()
                 .event(EVENT_OLDER)
+                .data("{}")
+        })
+}
+
+/// A live stream `scheduled` event (`#2884`): no `id`, so it never moves a subscriber's cursor.
+fn scheduled_event(event: &crate::contract::LiveScheduledEvent) -> axum::response::sse::Event {
+    axum::response::sse::Event::default()
+        .event(EVENT_SCHEDULED)
+        .json_data(event)
+        // Strings, integers and an enum: serialization cannot fail. If it ever could, the page
+        // refetches the list when it reconnects; nothing here ends the stream.
+        .unwrap_or_else(|_| {
+            axum::response::sse::Event::default()
+                .event(EVENT_SCHEDULED)
                 .data("{}")
         })
 }

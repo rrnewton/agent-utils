@@ -2440,6 +2440,188 @@ pub struct DeleteComposerDraftRequest {
     pub scope: DraftScope,
 }
 
+/// Where a scheduled send stands (`#2884 vibe-talk-scheduled-send-and-drafts-list`). The server
+/// holds every scheduled send and posts it at its time with no page open; each ends in one of
+/// these, and the page shows which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduledState {
+    /// Waiting for its time; editable, sendable now and cancellable.
+    Pending,
+    /// Claimed for posting (durably, before any provider call); nothing may change it now.
+    Sending,
+    /// Posted, every part.
+    Sent,
+    /// Some parts posted and the rest not; `outcome.unsent` holds the rest.
+    Partial,
+    /// Not posted: the provider or this server refused it; the words are kept.
+    Failed,
+    /// It may have posted: the provider's answer was lost and the destination could not show
+    /// whether it went. Never posted again without the owner's own tap.
+    Uncertain,
+    /// Its time passed while the server could not post it (down or asleep) by more than the late
+    /// grace; held for the owner rather than posted late in their name.
+    Missed,
+    /// Held for the owner's confirmation: the write token that scheduled it has been replaced.
+    Held,
+    /// Cancelled by the owner before it went.
+    Cancelled,
+}
+
+impl ScheduledState {
+    /// Whether the send is still the owner's business: waiting, under way, or needing them.
+    #[must_use]
+    pub fn open(self) -> bool {
+        !matches!(self, Self::Sent | Self::Cancelled)
+    }
+
+    /// Whether the owner may still change it: edit, send now or cancel.
+    #[must_use]
+    pub fn changeable(self) -> bool {
+        matches!(self, Self::Pending | Self::Failed | Self::Missed | Self::Held | Self::Partial)
+    }
+
+    /// The stored name of this state.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Sending => "sending",
+            Self::Sent => "sent",
+            Self::Partial => "partial",
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+            Self::Missed => "missed",
+            Self::Held => "held",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// What the post of a scheduled send came to (`#2884`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduledOutcome {
+    /// The ids of the messages it posted, first part first.
+    #[serde(default)]
+    pub posted: Vec<String>,
+    /// The words that did not go, where only part of it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<String>,
+    /// Why it did not go, or why it may have, as a sentence for the page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One scheduled send, as the server holds it (`#2884 vibe-talk-scheduled-send-and-drafts-list`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduledSend {
+    /// The page's own id for it (`sched-…`); also the idempotency key its post goes under.
+    pub id: String,
+    /// The channel it goes to.
+    pub channel_id: String,
+    /// The thread it goes to, when it goes to one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    /// The message it answers, when it answers one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
+    /// Whether it goes to the channel itself though it answers a message in a thread.
+    #[serde(default)]
+    pub post_to_main: bool,
+    /// Whether it goes as typed, unformatted (`#1136 raw-message-bridge`).
+    #[serde(default)]
+    pub raw: bool,
+    /// The words, exactly as written.
+    pub text: String,
+    /// When it is to go, in milliseconds since the epoch.
+    pub send_at_ms: i64,
+    /// When it was scheduled, on the server's clock.
+    pub created_ms: i64,
+    /// When it last changed, on the server's clock.
+    pub updated_ms: i64,
+    /// How many changes it has taken; every change is a compare-and-set on this.
+    pub version: i64,
+    /// Where it stands.
+    pub state: ScheduledState,
+    /// When its post was claimed, if it has been.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_ms: Option<i64>,
+    /// What its post came to, once it has been tried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<ScheduledOutcome>,
+    /// The scheduling device's coarse label.
+    #[serde(default)]
+    pub device_label: String,
+}
+
+/// Every scheduled send the owner still has business with, and the recent settled ones (`#2884`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduledSends {
+    /// The sends, soonest first.
+    pub sends: Vec<ScheduledSend>,
+    /// The server's clock when it answered, so a page with a skewed clock can still say "in 5 min".
+    pub server_ms: i64,
+}
+
+/// `POST /api/v1/scheduled`: schedule a send (`#2884`). The same `id` with the same words is an
+/// idempotent retry; with other words it is refused.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduleSendRequest {
+    /// The page's own id for it (`sched-…`, 1–64 of `[A-Za-z0-9_-]`).
+    pub id: String,
+    /// The channel it goes to.
+    pub channel_id: String,
+    /// The thread it goes to, when it goes to one.
+    #[serde(default)]
+    pub thread_id: Option<String>,
+    /// The message it answers, when it answers one.
+    #[serde(default)]
+    pub reply_to: Option<String>,
+    /// Whether it goes to the channel itself though it answers a message in a thread.
+    #[serde(default)]
+    pub post_to_main: bool,
+    /// Whether it goes as typed, unformatted.
+    #[serde(default)]
+    pub raw: bool,
+    /// The words.
+    pub text: String,
+    /// When it is to go, in milliseconds since the epoch.
+    pub send_at_ms: i64,
+    /// The scheduling device's coarse label.
+    #[serde(default)]
+    pub device_label: String,
+}
+
+/// `PATCH /api/v1/scheduled/{id}`: change a waiting send's words or time (`#2884`), as a
+/// compare-and-set on `version`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduledSendEdit {
+    /// The version the change was made against.
+    pub version: i64,
+    /// The new words, when they change.
+    #[serde(default)]
+    pub text: Option<String>,
+    /// The new time, when it changes.
+    #[serde(default)]
+    pub send_at_ms: Option<i64>,
+}
+
+/// `POST /api/v1/scheduled/{id}/send-now|cancel|dismiss` (`#2884`): the version the act was
+/// asked against; a send that changed since is refused, never acted on blind.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ScheduledSendAction {
+    /// The version the act was asked against.
+    pub version: i64,
+}
+
+/// A scheduled send changed (`#2884`): the live side-channel event `scheduled`, sent with no id
+/// so it never moves a cursor. A page that missed some refetches the list when it reconnects.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct LiveScheduledEvent {
+    /// The send as it stands now.
+    pub send: ScheduledSend,
+}
+
 /// Every root of the contract: each value that crosses a boundary on its own, by the name the
 /// generated code gives it.
 ///
@@ -2525,6 +2707,13 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<ChannelLayoutResponse>(),
         // `#2722 vibe-talk-summaries-health-live-push`. Appended, for the same reason.
         generator.subschema_for::<LiveSummariesHealthEvent>(),
+        // `#2884 vibe-talk-scheduled-send-and-drafts-list`. Appended, for the same reason.
+        generator.subschema_for::<ScheduledSend>(),
+        generator.subschema_for::<ScheduledSends>(),
+        generator.subschema_for::<ScheduleSendRequest>(),
+        generator.subschema_for::<ScheduledSendEdit>(),
+        generator.subschema_for::<ScheduledSendAction>(),
+        generator.subschema_for::<LiveScheduledEvent>(),
     ]
 }
 

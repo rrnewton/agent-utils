@@ -62,5 +62,10 @@ export type {
 } from "./draftsync.ts";
 export { createDraftQueries } from "./draftqueries.ts";
 export type { DraftLedgerLike, DraftQueries, DraftQueriesDependencies } from "./draftqueries.ts";
+export {
+  SCHEDULE_HORIZON_MS, SCHEDULE_MIN_LEAD_MS, clockWords, createScheduledStore, fromLocalInput, localInputValue, needsOwner,
+  quickTimes, scheduledChangeable, scheduledId, scheduledOpen, timeRefusal, timeWords,
+} from "./scheduled.ts";
+export type { QuickTime, ScheduledOutcomeLike, ScheduledSendLike, ScheduledStateName, ScheduledStore } from "./scheduled.ts";
 export { createOutboxDispatch } from "./dispatch.ts";
 export type { DispatchEntry, DispatchFailure, OutboxDispatch, OutboxDispatchDependencies, OutgoingBody, OutgoingRequest, OutgoingRetryHold, SentFollow } from "./dispatch.ts";

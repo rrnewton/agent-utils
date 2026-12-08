@@ -917,6 +917,8 @@ async fn main() -> anyhow::Result<()> {
     let catchup_summarizer = vibe_talk::summarize::catchup_summarizer_for(&config.summaries);
     let catchup_model: Option<Arc<str>> =
         vibe_talk::summarize::catchup_model(&config.summaries).map(Arc::from);
+    // `#2884`: the scheduler takes the write token's fingerprint before the config moves in.
+    let scheduled = Arc::new(vibe_talk::scheduled::Scheduled::new(config.auth.write_token.expose()));
     let state = AppState {
         config: Arc::new(config),
         chat: Arc::clone(&chat),
@@ -955,6 +957,7 @@ async fn main() -> anyhow::Result<()> {
         post_gate: Arc::new(vibe_talk::post_gate::PostGate::new()),
         post_lanes: Arc::new(vibe_talk::post_lanes::PostLanes::new()),
         post_keys: Arc::new(vibe_talk::post_keys::PostKeys::new()),
+        scheduled,
         reply_pointers: Arc::new(vibe_talk::reply_pointers::ReplyPointers::new()),
         label_groups: Arc::new(std::sync::RwLock::new(
             vibe_talk::labels::GroupIndex::default(),
@@ -1088,6 +1091,10 @@ async fn main() -> anyhow::Result<()> {
         Err(error) => tracing::warn!(%error, "could not restore the message labels"),
     }
     state.refresh_routes();
+    // `#2884 vibe-talk-scheduled-send-and-drafts-list`: the scheduled sends' worker, after the post
+    // keys are back (its startup reconcile reads them) and behind the startup probe like every loop
+    // that posts upstream.
+    let _scheduled_worker = vibe_talk::scheduled::spawn(state.clone());
     // `#628 documents-index-server`. Rebuild the fold from the cache when it
     // starts empty (a first run, or a fold file that could not be read):
     // startup work on the blocking pool, never the read path.

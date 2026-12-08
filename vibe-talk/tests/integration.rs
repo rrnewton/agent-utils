@@ -214,6 +214,9 @@ mod rich_headers;
 #[path = "root_page.rs"]
 mod root_page;
 
+#[path = "scheduled.rs"]
+mod scheduled;
+
 #[path = "scope_first.rs"]
 mod scope_first;
 
