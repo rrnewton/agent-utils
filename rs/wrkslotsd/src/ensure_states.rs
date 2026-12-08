@@ -278,15 +278,11 @@ fn open_lock_file_shared(path: &Path, subject: &Path, shared: bool) -> Result<st
         .open(path)
     {
         Ok(file) => file,
-        Err(error) if shared && error.raw_os_error() == Some(libc::EROFS) => {
-            OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-                .open(path)
-                .map_err(|retry| {
-                    format!("cannot open state lock {}: {retry}", path.display())
-                })?
-        }
+        Err(error) if shared && error.raw_os_error() == Some(libc::EROFS) => OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|retry| format!("cannot open state lock {}: {retry}", path.display()))?,
         Err(error) => {
             return Err(format!(
                 "cannot open state lock {}: {error}",
