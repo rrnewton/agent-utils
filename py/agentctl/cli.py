@@ -307,13 +307,13 @@ def parser() -> argparse.ArgumentParser:
         "agentctl doctor")
     doctor.add_argument("--repair-labels", action="store_true",
         help="restore the tab label and Herdr agent name of owned agents whose every other anchor still matches")
-    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers.", "agentctl list")
+    list_command = command("list", "List every registered session, including unavailable and failed launches, in the owner ordering: lead, coordinators by transitive report count, thread-pinned workers, then other workers. Every row carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable.", "agentctl list")
     list_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in each row's launch spec (default: flag names only, values elided)")
     list_command.add_argument("--no-probe", action="store_true",
         help="skip the live probe of every agent: print each agent's registry record only, with no Herdr call (record-only rows carry no live status fields)")
     command("capabilities", "Show the adapters and services available in this installation.", "agentctl capabilities")
-    status_command = command("status", "Inspect saved identity, runtime state, and supported operations.", "agentctl status reviewer", named=True)
+    status_command = command("status", "Inspect saved identity, runtime state, and supported operations. The report carries the registry tab_hygiene object (state on, off, pinned-off, or unknown; via watch, timer, or none); when gardening is off, one stderr warning names agentctl tabs enable.", "agentctl status reviewer", named=True)
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
     status_command.add_argument("--message", metavar="MESSAGE_ID",
@@ -833,6 +833,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             result = sessions.move_to_project_workspace(name)
         elif args.command == "list":
             result = sessions.list(show_argv=args.show_argv, no_probe=args.no_probe)
+            # Per-registry gardening state (#2878), mirroring the Rust
+            # edition's object and off warning exactly.
+            from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
+            hygiene = tab_hygiene_status(sessions.registry)
+            if hygiene["state"] == "off":
+                print(OFF_WARNING, file=sys.stderr)
+            for row in result:
+                row["tab_hygiene"] = hygiene
             # Flush at once: the listing is complete (every probe was
             # joined inside list()), and a reader of a pipe should see
             # it without waiting for interpreter shutdown.
@@ -844,6 +852,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(_shown(document, args), indent=2, sort_keys=True))
                 return code
             result = sessions.status(name, show_argv=args.show_argv)
+            from agentctl.tab_gardening import OFF_WARNING, tab_hygiene_status
+            hygiene = tab_hygiene_status(sessions.registry)
+            if hygiene["state"] == "off":
+                print(OFF_WARNING, file=sys.stderr)
+            result["tab_hygiene"] = hygiene
         elif args.command == "send":
             # Every path delivers the prompt opened with its sender header (#609
             # sender-header-mandatory); nothing suppresses it.

@@ -925,6 +925,28 @@ def _lifecycle(harness: Harness, report: Report) -> None:
                        isinstance(status, dict)
                        and all(entry not in json.dumps(status) for entry in expected_environment),
                        f"status exposed launch environment values: {status!r}")
+        hygiene = status.get("tab_hygiene") if isinstance(status, dict) else None
+        report.require(f"primary/{kind}/tab-hygiene-object",
+                       isinstance(hygiene, dict)
+                       and hygiene.get("state") in ("on", "off", "pinned-off", "unknown")
+                       and hygiene.get("via") in ("watch", "timer", "none")
+                       and (hygiene.get("fix") == "agentctl tabs enable") == (hygiene.get("state") == "off"),
+                       f"status tab_hygiene object malformed: {hygiene!r}")
+        # A pin written identically to both registries reads back
+        # pinned-off in status and list (#2878); the tabs subcommands
+        # themselves are Rust-only, so no pair is run for them.
+        for root in (case.python_root, case.rust_root):
+            (root / "registry" / "tab-hygiene.pin").write_text("manual layout\n")
+        python, _ = _pair(harness, report, case, f"primary/{kind}/tab-hygiene-pinned-status", ("status", "worker", *_COMMON))
+        pinned = _json(python)
+        report.require(f"primary/{kind}/tab-hygiene-pinned",
+                       isinstance(pinned, dict)
+                       and pinned.get("tab_hygiene", {}).get("state") == "pinned-off"
+                       and pinned.get("tab_hygiene", {}).get("pin_reason") == "manual layout",
+                       f"pinned tab_hygiene not reported: {pinned!r}")
+        _pair(harness, report, case, f"primary/{kind}/tab-hygiene-pinned-list", ("list", *_COMMON))
+        for root in (case.python_root, case.rust_root):
+            (root / "registry" / "tab-hygiene.pin").unlink()
         _pair(harness, report, case, f"primary/{kind}/bind", ("bind-session", "worker", "session-1", *_GOAL_COMMAND, *_COMMON))
         _pair(harness, report, case, f"primary/{kind}/goal-absent", ("goal", "worker", *_COMMON))
         python, _ = _pair(harness, report, case, f"primary/{kind}/set-goal", ("goal", "worker", "finish review", *_COMMON))
