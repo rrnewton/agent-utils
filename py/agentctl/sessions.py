@@ -284,6 +284,7 @@ class Sessions(ManagedAgents):
             raise AgentDeliveryError("supersede-key applies to interactive agents in this edition")
         with self._lock(name):
             current = self._load(name)
+            self._assert_relay_sender_current()
             if current.token != record.token:
                 raise AgentDeliveryError("session was replaced before submission")
             self._require_automation(current)

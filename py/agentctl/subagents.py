@@ -2870,12 +2870,22 @@ class ManagedAgents:
         a timer, or a process whose ancestry cannot be read."""
         from agentctl import sender_header
 
+        return self._agent_for_links(sender_header.ancestry())
+
+    def agent_for_holder_pid(self, pid: int) -> str | None:
+        """The registered agent a proof-pipe holder acts for (#2935 relay)."""
+        from agentctl import sender_header
+
+        return self._agent_for_links(sender_header.ancestry(pid=pid))
+
+    def _agent_for_links(self, links: list[tuple[int, int]]) -> str | None:
+        from agentctl import sender_header
+
         try:
             boot = sender_header.boot_id()
             names = self._registered_names() if self.registry.exists() else []
         except OSError:
             return None
-        links = sender_header.ancestry()
         best: tuple[int, str] | None = None
         for name in names:
             try:
@@ -2892,6 +2902,26 @@ class ManagedAgents:
             if depth is not None and (best is None or depth < best[0]):
                 best = (depth, record.name)
         return None if best is None else best[1]
+
+    def _assert_relay_sender_current(self) -> None:
+        """Re-assert a relay proof under the lifecycle lock (#2935)."""
+        from agentctl import relay
+
+        proof = relay.current_proof()
+        if proof is None:
+            return
+        relay.assert_current(proof)
+        record = self._load(proof.sender)
+        identity = record.harness_identity or record.custom_process_identity
+        if (
+            record.token != proof.sender_token
+            or identity is None
+            or (identity.pid, identity.starttime_ticks) != proof.sender_identity
+            or record.slot != proof.slot
+        ):
+            raise AgentDeliveryError(
+                "relay sender record changed since proof capture; the send was not run"
+            )
 
     def _registered_names(self) -> builtins.list[str]:
         """Every agent name in either registry layout, sorted."""
@@ -5952,6 +5982,7 @@ class ManagedAgents:
         self._auto_repin_resumed(name)
         with self._lock(name):
             record = self._load_expected(name, expected_token)
+            self._assert_relay_sender_current()
             self._require_automation(record)
             client = cast(HerdrClient, _WorkspaceClient(
                 self.client, record, queue=self._queue(record.name),
@@ -5969,6 +6000,7 @@ class ManagedAgents:
         """Queue a prompt and return at once, without waiting for the pane (#746)."""
         with self._lock(name):
             record = self._load_expected(name, expected_token)
+            self._assert_relay_sender_current()
             self._require_automation(record)
             return agent.queue_only(
                 self._queue(name), self._target(record), text, message_id=message_id,

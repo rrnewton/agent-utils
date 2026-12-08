@@ -314,7 +314,7 @@ def parser() -> argparse.ArgumentParser:
     status_command = command("status", "Inspect saved identity, runtime state, and supported operations.", "agentctl status reviewer", named=True)
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
-    send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection.",
+    send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host.",
         "agentctl send reviewer 'Please check the cancellation path too'", named=True)
     _message(send)
     _delivery(send)
@@ -584,6 +584,10 @@ def _auto_migrate(registry: Path) -> None:
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the unified interface with explicit outcome exit statuses."""
+    if os.environ.pop("AGENTCTL_RELAY_HOST", None):
+        from agentctl import relay
+
+        return relay.host_entry()
     arguments = list(sys.argv[1:] if argv is None else argv)
     command_index = 0
     while command_index < len(arguments):
@@ -672,6 +676,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "cwd": killed.cwd, "log": str(killed.log_path),
             }, indent=2, sort_keys=True))
             return 0
+        if args.command == "send":
+            from agentctl import relay
+
+            if relay.box_kind() == "slot":
+                return relay.shim(args, _text(args) or "")
         if args.command in _WRITES_AGENTS and not getattr(args, "dry_run", False):
             _auto_migrate(Path(args.registry))
         sessions = Sessions(HerdrClient(herdr_bin=args.herdr_bin), args.registry)
@@ -819,9 +828,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "send":
             # Every path delivers the prompt opened with its sender header (#609
             # sender-header-mandatory); nothing suppresses it.
-            text = sender_header.stamp(_text(args) or "",
-                                       sender_header.resolve_current(sessions.caller_agent()),
-                                       sender_header.ROUTE)
+            from agentctl import relay as _relay
+
+            _proof = _relay.current_proof()
+            _sender = (
+                sender_header.Sender(_proof.sender, True)
+                if _proof is not None
+                else sender_header.resolve_current(sessions.caller_agent())
+            )
+            text = sender_header.stamp(_text(args) or "", _sender, sender_header.ROUTE)
             if getattr(args, "queue_only", False):
                 options["queue_only"] = True
             result = sessions.send_session(name, text, message_id=args.message_id, supersede_key=args.supersede_key, model=args.model, **options)
