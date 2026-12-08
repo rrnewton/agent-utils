@@ -265,6 +265,10 @@ def test_snapshots_and_named_revive_accept_the_marker(
             pinned, expected_token=marker, expected_digest=digest)
         assert legacy.record.token == token
     # Named revive in dry-run form accepts the marker and refuses a foreign one.
+    # Revive planning asks the client whether the recorded harness is gone;
+    # the adopted fake models a dead harness so planning proceeds.
+    monkeypatch.setattr(
+        sessions.client, "process_liveness", lambda _identity: "dead", raising=False)
     plan = sessions.revive("worker", dry_run=True, expected_token=marker)
     assert plan["name"] == "worker"
     with pytest.raises(AgentDeliveryError):
