@@ -50,6 +50,7 @@ pub(crate) mod prompt_time;
 pub mod queue_retire;
 pub mod recovery_ladder;
 pub mod registry_layout;
+pub mod relay;
 pub mod restore;
 pub mod restore_notice;
 pub mod restore_teams;

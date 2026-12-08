@@ -115,6 +115,16 @@ pub(crate) const PROOF_ASSIGNED: &str = "assigned";
 /// Deepest `managed_by` chain followed before a chain is treated as a cycle.
 const MAX_DEPTH: usize = 64;
 
+/// The relay-proof view of one sender record (#2935).
+pub(crate) struct RelaySenderRecord {
+    /// The record token.
+    pub token: String,
+    /// The acting identity `(pid, start ticks)`, when pinned.
+    pub identity: Option<(u64, u64)>,
+    /// The record's slot, when launched in one.
+    pub slot: Option<String>,
+}
+
 /// One edge from an agent record to the agent that created or manages it.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct Edge {
@@ -1391,7 +1401,20 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// ancestor of this process. `None` for a human at a shell, a timer, or a process whose
     /// ancestry stops at a box relay.
     pub(crate) fn caller_edge(&self) -> Option<Edge> {
+        if let Some(proof) = crate::relay::current_proof() {
+            return Some(Edge {
+                unknown: Default::default(),
+                agent: proof.sender,
+                registry: self.registry_text(),
+                token: proof.sender_token,
+                proof: PROOF_ANCESTRY.to_owned(),
+            });
+        }
         let ancestry = self.caller_ancestry()?;
+        self.edge_for_ancestry(&ancestry)
+    }
+
+    fn edge_for_ancestry(&self, ancestry: &Ancestry) -> Option<Edge> {
         let records = self.readable_records().ok()?;
         let anchored: Vec<(&AgentRecord, &CustomProcessIdentity)> = records
             .iter()
@@ -1405,6 +1428,24 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
             registry: self.registry_text(),
             token: record.token.clone(),
             proof: PROOF_ANCESTRY.to_owned(),
+        })
+    }
+
+    /// The registered agent a relay proof-pipe holder acts for (#2935).
+    pub(crate) fn agent_for_holder_pid(&self, pid: u32) -> Option<String> {
+        let ancestry = Ancestry::of(u64::from(pid)).ok()?;
+        self.edge_for_ancestry(&ancestry).map(|edge| edge.agent)
+    }
+
+    /// The relay-proof view of one record.
+    pub(crate) fn relay_sender_record(&self, name: &str) -> Option<RelaySenderRecord> {
+        let record = self.load(name).ok()?;
+        Some(RelaySenderRecord {
+            token: record.token.clone(),
+            identity: record
+                .acting_process()
+                .map(|identity| (identity.pid, identity.starttime_ticks)),
+            slot: record.slot.clone(),
         })
     }
 

@@ -8312,6 +8312,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     error
                 }
             })?;
+        crate::relay::assert_sender_current(self).map_err(fail)?;
         let remaining = deadline
             .saturating_sub(started.elapsed())
             .max(Duration::from_millis(1));

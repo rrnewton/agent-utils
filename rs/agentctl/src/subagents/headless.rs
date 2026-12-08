@@ -1689,6 +1689,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     ) -> Result<QueueResult> {
         let (queue_root, enqueued) = {
             let _lock = self.lock(agent_name)?;
+            crate::relay::assert_sender_current(self).map_err(fail)?;
             let record = self.load(agent_name)?;
             self.enqueue_for(
                 &record,

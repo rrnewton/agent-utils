@@ -3614,6 +3614,12 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
     arguments: I,
     environment: &dyn Fn(&str) -> Option<String>,
 ) -> i32 {
+    if std::env::var_os(crate::relay::HOST_MARKER_ENV).is_some() {
+        // Consume the marker: the host entry runs the send through this
+        // same entry point, and must not relay a second time.
+        std::env::remove_var(crate::relay::HOST_MARKER_ENV);
+        return crate::relay::host_entry();
+    }
     let raw_arguments: Vec<OsString> = arguments.into_iter().collect();
     if raw_arguments.first().and_then(|value| value.to_str()) == Some("--chat-launch-gate") {
         let gate_arguments: Vec<String> = raw_arguments[1..]
@@ -3656,6 +3662,83 @@ pub(crate) fn main_with_environment<I: IntoIterator<Item = OsString>>(
         Some(Commands::Skill(_) | Commands::CodexGoal(_) | Commands::RestoreTeams(_))
     ) {
         args.registry = crate::chat_lookup::resolve_registry(&args.registry, environment);
+    }
+    if let Some(Commands::Send(send)) = &args.command {
+        if crate::relay::box_kind() == Some(crate::relay::BoxKind::Slot) {
+            if args.herdr_bin != Path::new("herdr") {
+                eprintln!(
+                    "agentctl send: refused: relay does not carry a caller-chosen --herdr-bin; \
+                     the host resolves Herdr itself"
+                );
+                eprintln!("remedy: drop --herdr-bin or run the send outside the slot box");
+                return 3;
+            }
+            let text = if send.to_manager || send.to_children {
+                match send.prompt.read() {
+                    Ok(Some(text)) => text,
+                    Ok(None) => match &send.name {
+                        Some(text) if !text.trim().is_empty() => text.clone(),
+                        _ => {
+                            eprintln!("agentctl: send --to-manager/--to-children requires prompt text or --file");
+                            return 2;
+                        }
+                    },
+                    Err(message) => {
+                        eprintln!("agentctl: {message}");
+                        return 2;
+                    }
+                }
+            } else {
+                match send.prompt.read() {
+                    Ok(Some(text)) => text,
+                    Ok(None) => {
+                        eprintln!("agentctl: send requires prompt text or --file");
+                        return 2;
+                    }
+                    Err(message) => {
+                        eprintln!("agentctl: {message}");
+                        return 2;
+                    }
+                }
+            };
+            let target = if send.to_manager {
+                crate::relay::SendTarget::ToManager
+            } else if send.to_children {
+                crate::relay::SendTarget::ToChildren
+            } else {
+                match &send.name {
+                    Some(name) => crate::relay::SendTarget::Name { name: name.clone() },
+                    None => {
+                        eprintln!("agentctl: send requires a NAME, --to-manager, or --to-children");
+                        return 2;
+                    }
+                }
+            };
+            let frame = crate::relay::SendFrame {
+                v: 1,
+                verb: "send".to_owned(),
+                cwd: std::env::current_dir()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                registry: args.registry.to_string_lossy().into_owned(),
+                agentctl_agent_env: environment("AGENTCTL_AGENT"),
+                target,
+                text,
+                message_id: send.message_id.clone(),
+                supersede_key: send.supersede_key.clone(),
+                model: send.model.clone(),
+                queue_only: send.queue_only,
+                urgent: send.urgent,
+                boundary_wait: send.boundary_wait,
+                ttl: send.ttl,
+                deadline: send.deadline,
+                ready_timeout: send.delivery.ready_timeout,
+                working_timeout: send.delivery.working_timeout,
+                max_attempts: send.delivery.max_attempts,
+                deliver_while_working: send.delivery.deliver_while_working,
+            };
+            return crate::relay::shim(&frame);
+        }
     }
     let stop_context = matches!(&args.command, Some(Commands::Stop(_)))
         .then(|| StopContext::new(&args.registry, &args.herdr_bin));
@@ -7330,10 +7413,12 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             } else {
                 sender_header::ROUTE
             };
-            let sender = sender_header::resolve_current(
-                manager.caller_edge().map(|edge| edge.agent),
-                environment("AGENTCTL_AGENT"),
-            );
+            let sender = crate::relay::proved_sender().unwrap_or_else(|| {
+                sender_header::resolve_current(
+                    manager.caller_edge().map(|edge| edge.agent),
+                    environment("AGENTCTL_AGENT"),
+                )
+            });
             // Relationship addressing (#1904): resolve the recipient(s) and
             // the extra header fields each copy carries. (target, fields,
             // per-target message id, via designated coordinator)
