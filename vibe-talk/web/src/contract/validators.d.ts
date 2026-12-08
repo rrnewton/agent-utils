@@ -3258,6 +3258,42 @@ export interface SessionPrompt {
 }
 
 /**
+ * What a typed reference names: `GET /api/v1/channels/{id}/short-refs/resolve`.
+ * `#2927 goto-message`.
+ *
+ * The "Go to message" modal's one read: a short-reference number, a thread
+ * slug, or a pasted chat link resolved to the message or thread it names, in
+ * this server's ids, so the page can take the same jump a tapped short
+ * reference takes. Numbers resolve strictly in the channel named; a pasted
+ * link names its own channel, which the answer carries. A reference that
+ * resolves to nothing is refused with plain words for the modal, never a
+ * guess.
+ */
+export interface ShortRefResponse {
+  /**
+   * The channel the reference names, as configured here.
+   */
+  channel: ChannelInfo;
+  /**
+   * `message` or `thread`: which jump the page takes.
+   */
+  kind: string;
+  /**
+   * The message's id here; absent for a thread reference.
+   */
+  message: string | null;
+  /**
+   * The chat service's key (`slack`, `discord`, `gchat`), as a drawn
+   * link's mark names it.
+   */
+  service: string;
+  /**
+   * The thread's root id; absent for a message on the channel's timeline.
+   */
+  thread: string | null;
+}
+
+/**
  * How the voice page holds its own messages while the owner is speaking. `#512
  * voice-recap-private-stack`.
  *
@@ -4533,6 +4569,7 @@ export interface Contract {
   ChannelLayoutResponse: ChannelLayoutResponse;
   LiveSummariesHealthEvent: LiveSummariesHealthEvent;
   PinnedThreadsResponse: PinnedThreadsResponse;
+  ShortRefResponse: ShortRefResponse;
   LiveThreadsEvent: LiveThreadsEvent;
 }
 
