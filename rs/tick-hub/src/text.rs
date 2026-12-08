@@ -10,6 +10,19 @@ pub(crate) fn trim(value: &str) -> &str {
     value.trim_matches(is_whitespace)
 }
 
+/// Collapse every run of contract whitespace to one ordinary space.
+///
+/// This is the `" ".join(value.split())` cleaning the Python edition
+/// applies; the contract set is wider than `split_whitespace`, which
+/// leaves the ASCII information separators in the text.
+pub(crate) fn collapse_whitespace(value: &str) -> String {
+    value
+        .split(is_whitespace)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Render a string using the stable single/double-quoted diagnostic convention.
 pub(crate) fn string_repr(value: &str) -> String {
     let quote = if value.contains('\'') && !value.contains('"') {
@@ -89,5 +102,13 @@ mod tests {
     #[test]
     fn trimming_includes_ascii_information_separators() {
         assert_eq!(trim("\u{1c} value \u{1f}"), "value");
+    }
+
+    #[test]
+    fn collapsing_covers_every_line_and_whitespace_separator() {
+        assert_eq!(
+            collapse_whitespace(" a\u{2028}b\u{1c} c\u{1f}\t\td\u{a0}e\r\nf "),
+            "a b c d e f"
+        );
     }
 }

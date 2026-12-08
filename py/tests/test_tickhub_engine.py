@@ -353,6 +353,24 @@ def _partial_scan(*, capture: bool = True) -> Reminder:
     )
 
 
+def _pending_incomplete(stdout: str) -> TickResult:
+    return run_tick(
+        TickConfig(reminders=(_partial_scan(),)),
+        OpsState.default(),
+        now=100,
+        fired={},
+        gate_runner=FakeGate(
+            {"scan-cmd": GateResult(-1, stdout, False, error="timed out after 1s")}
+        ),
+        age_probe=FakeProbe({}),
+        report_pending=True,
+    )
+
+
+def _partial_lines(result: TickResult) -> list[str]:
+    return [line for line in result.lines if "outcome=PARTIAL" in line]
+
+
 def test_timed_out_capture_keeps_complete_records_only() -> None:
     result = run_tick(
         TickConfig(reminders=(_partial_scan(),)),
@@ -389,6 +407,48 @@ def test_timed_out_capture_keeps_complete_records_only() -> None:
     assert "timed out after 1s" in lines[error]
     assert "scan" not in result.fired
     assert result.actions_emitted == 3
+
+
+def test_partial_separator_cannot_forge_a_clean_line() -> None:
+    # #2942 tick-hub-partial-line-model: U+2028 is a line boundary in the
+    # complete prefix, not value bytes, so the planted fragment is its own
+    # partial record; the tab and information separator left inside a
+    # value are collapsed before emission.
+    result = _pending_incomplete(
+        "summary=x\u2028CLEAN: other ran=yes\nnote=a\t\tb\x1fc\nfinding=gamma-truncated"
+    )
+    assert _partial_lines(result) == [
+        "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=summary "
+        'value=x title="PARTIAL gate=scan: incomplete gate record summary=x"',
+        'ACTION: triage component=inventory outcome=PARTIAL gate=scan key="CLEAN: other ran" '
+        'value=yes title="PARTIAL gate=scan: incomplete gate record CLEAN: other ran=yes"',
+        'ACTION: triage component=inventory outcome=PARTIAL gate=scan key=note value="a b c" '
+        'title="PARTIAL gate=scan: incomplete gate record note=a b c"',
+    ]
+    assert not any("gamma" in line for line in result.lines)
+    # Re-split the whole report as a line reader would: no piece of any
+    # emitted line may start a clean record.
+    assert not any(
+        line.startswith("CLEAN:") for line in "\n".join(result.lines).splitlines()
+    )
+    assert "scan" not in result.fired
+    assert result.actions_emitted == 4
+
+
+def test_partial_bare_carriage_return_is_a_boundary_but_never_completeness() -> None:
+    result = _pending_incomplete("a=1\rb=2\nc=3\r")
+    assert _partial_lines(result) == [
+        "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=a "
+        'value=1 title="PARTIAL gate=scan: incomplete gate record a=1"',
+        "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=b "
+        'value=2 title="PARTIAL gate=scan: incomplete gate record b=2"',
+    ]
+    assert not any("c=3" in line for line in result.lines)
+    # No "\n" at all: separators alone complete nothing.
+    for stdout in ("a=1\rb=2\r", "summary=x\u2028CLEAN: other ran=yes"):
+        result = _pending_incomplete(stdout)
+        assert _partial_lines(result) == [], stdout
+        assert not any(line.startswith("CLEAN:") for line in result.lines)
 
 
 def test_incomplete_gate_without_complete_capture_emits_no_partial() -> None:

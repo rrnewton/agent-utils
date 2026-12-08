@@ -105,11 +105,18 @@ def _complete_records(text: str) -> tuple[tuple[str, str], ...]:
     it is refused even when it spells ``key=value``. The runner already
     truncates there; repeating the rule here keeps fakes and other runners
     to the same contract.
+
+    Completeness is the last ``\\n`` alone (#2942
+    tick-hub-partial-line-model): a bare carriage return or U+2028 after
+    it completes nothing. The complete prefix is then split with
+    ``splitlines``, the same line model as :func:`parse_kv_lines`, so
+    another separator is a line boundary here too and never survives
+    inside a record for a downstream line reader to split on.
     """
     end = text.rfind("\n")
     if end < 0:
         return ()
-    records = (_kv_record(line) for line in text[: end + 1].split("\n"))
+    records = (_kv_record(line) for line in text[: end + 1].splitlines())
     return tuple(record for record in records if record is not None)
 
 
@@ -294,7 +301,12 @@ def _partial_action(reminder: Reminder, key: str, value: str) -> str:
     Static literal configured fields keep routing context; a field holding
     braces is a template we cannot honestly fill from one record, so it is
     omitted. The typed partial fields are written last and win collisions.
+    Key and value whitespace is collapsed as the no-signal detail is, so
+    no separator from gate stdout reaches the fields or title even if a
+    record arrives by a path other than ``_complete_records``.
     """
+    key = " ".join(key.split())
+    value = " ".join(value.split())
     fields = {
         name: field
         for name, field in reminder.emit.fields.items()

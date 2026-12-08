@@ -20,7 +20,7 @@ use crate::emit::{
 use crate::model::{Emit, EmitKind, Gate, GateWhen, HealthCheck, Reminder, TickConfig};
 use crate::protocols::{FileAgeProbe, GateRunner};
 use crate::state::{flag_truthy, state_lines, OpsState};
-use crate::text::{split_lines, string_repr, trim};
+use crate::text::{collapse_whitespace, split_lines, string_repr, trim};
 
 const MAX_PARALLEL_GATES: usize = 8;
 
@@ -75,11 +75,18 @@ pub fn parse_kv_lines(text: &str) -> IndexMap<String, String> {
 /// it is refused even when it spells `key=value`. The runner already
 /// truncates there; repeating the rule here keeps fakes and other runners
 /// to the same contract.
+///
+/// Completeness is the last `\n` alone (#2942 tick-hub-partial-line-model):
+/// a bare carriage return or U+2028 after it completes nothing. The
+/// complete prefix is then split with `split_lines`, the same line model
+/// as `parse_kv_lines`, so another separator is a line boundary here too
+/// and never survives inside a record for a downstream line reader to
+/// split on.
 fn complete_records(text: &str) -> Vec<(String, String)> {
     let Some(end) = text.rfind('\n') else {
         return Vec::new();
     };
-    text[..=end].split('\n').filter_map(kv_record).collect()
+    split_lines(&text[..=end]).filter_map(kv_record).collect()
 }
 
 /// Evaluate one freshness check.
@@ -238,7 +245,12 @@ fn placeholder_names(placeholders: &[String]) -> String {
 /// Static literal configured fields keep routing context; a field holding
 /// braces is a template we cannot honestly fill from one record, so it is
 /// omitted. The typed partial fields are written last and win collisions.
+/// Key and value whitespace is collapsed as the no-signal detail is, so
+/// no separator from gate stdout reaches the fields or title even if a
+/// record arrives by a path other than `complete_records`.
 fn partial_action(reminder: &crate::model::Reminder, key: &str, value: &str) -> String {
+    let key = collapse_whitespace(key);
+    let value = collapse_whitespace(value);
     let mut fields: IndexMap<String, String> = reminder
         .emit
         .fields
@@ -276,13 +288,7 @@ fn no_signal_action(
         ("gate".into(), reminder.name.clone()),
         ("reason".into(), reason.into()),
     ]);
-    let detail: String = detail
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .take(240)
-        .collect();
+    let detail: String = collapse_whitespace(detail).chars().take(240).collect();
     if !detail.is_empty() {
         fields.insert("detail".into(), detail);
     }
@@ -1604,6 +1610,27 @@ mod tests {
         .unwrap()
     }
 
+    fn pending_incomplete(stdout: &str) -> TickResult {
+        let config = TickConfig {
+            reminders: vec![partial_scan(true)],
+            ..TickConfig::default()
+        };
+        let gate = FakeGate {
+            outcomes: BTreeMap::from([("scan-cmd".into(), incomplete(stdout))]),
+            calls: Mutex::new(Vec::new()),
+        };
+        pending(&config, &gate)
+    }
+
+    fn partial_lines(result: &TickResult) -> Vec<String> {
+        result
+            .lines
+            .iter()
+            .filter(|line| line.contains("outcome=PARTIAL"))
+            .cloned()
+            .collect()
+    }
+
     #[test]
     fn timed_out_capture_keeps_complete_records_only() {
         let config = TickConfig {
@@ -1649,6 +1676,51 @@ mod tests {
         assert!(result.lines[position("ERROR: reminder scan:")].contains("timed out after 1s"));
         assert!(!result.fired.contains_key("scan"));
         assert_eq!(result.actions_emitted, 3);
+    }
+
+    #[test]
+    fn partial_separator_cannot_forge_a_clean_line() {
+        // #2942 tick-hub-partial-line-model: U+2028 is a line boundary in
+        // the complete prefix, not value bytes, so the planted fragment
+        // is its own partial record; the tab and information separator
+        // left inside a value are collapsed before emission.
+        let result = pending_incomplete(
+            "summary=x\u{2028}CLEAN: other ran=yes\nnote=a\t\tb\u{1f}c\nfinding=gamma-truncated",
+        );
+        assert_eq!(
+            partial_lines(&result),
+            vec![
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=summary value=x title=\"PARTIAL gate=scan: incomplete gate record summary=x\"",
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=\"CLEAN: other ran\" value=yes title=\"PARTIAL gate=scan: incomplete gate record CLEAN: other ran=yes\"",
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=note value=\"a b c\" title=\"PARTIAL gate=scan: incomplete gate record note=a b c\"",
+            ]
+        );
+        assert!(!result.lines.iter().any(|line| line.contains("gamma")));
+        // Re-split the whole report as a line reader would: no piece of
+        // any emitted line may start a clean record.
+        let report = result.lines.join("\n");
+        assert!(!split_lines(&report).any(|line| line.starts_with("CLEAN:")));
+        assert!(!result.fired.contains_key("scan"));
+        assert_eq!(result.actions_emitted, 4);
+    }
+
+    #[test]
+    fn partial_bare_carriage_return_is_a_boundary_but_never_completeness() {
+        let result = pending_incomplete("a=1\rb=2\nc=3\r");
+        assert_eq!(
+            partial_lines(&result),
+            vec![
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=a value=1 title=\"PARTIAL gate=scan: incomplete gate record a=1\"",
+                "ACTION: triage component=inventory outcome=PARTIAL gate=scan key=b value=2 title=\"PARTIAL gate=scan: incomplete gate record b=2\"",
+            ]
+        );
+        assert!(!result.lines.iter().any(|line| line.contains("c=3")));
+        // No `\n` at all: separators alone complete nothing.
+        for stdout in ["a=1\rb=2\r", "summary=x\u{2028}CLEAN: other ran=yes"] {
+            let result = pending_incomplete(stdout);
+            assert!(partial_lines(&result).is_empty(), "{stdout:?}");
+            assert!(!result.lines.iter().any(|line| line.starts_with("CLEAN:")));
+        }
     }
 
     #[test]

@@ -108,6 +108,9 @@ impl GateRunner for SubprocessGateRunner {
 
 /// A timeout keeps complete newline-terminated stdout only: anything
 /// after the last newline may be cut off mid-write and is discarded.
+/// Both timeout drains hand this the reader threads' raw bytes, cut
+/// before decoding, so a bare carriage return is preserved for the
+/// engine's line model and never translated into a completing newline.
 fn timed_out(effective: Duration, stdout: &[u8]) -> GateResult {
     let complete = match stdout.iter().rposition(|byte| *byte == b'\n') {
         Some(end) => &stdout[..=end],
@@ -334,5 +337,31 @@ mod tests {
         assert_eq!(result.returncode, -1);
         assert_eq!(result.error.as_deref(), Some("timed out after 1s"));
         assert_eq!(result.stdout, "finding=alpha\nfinding=beta\n");
+    }
+
+    #[test]
+    fn gate_timeout_preserves_bare_cr_and_refuses_trailing_cr() {
+        // The engine splits the complete prefix on the capture line
+        // model, so the bare carriage return must reach it as bytes;
+        // the segment after the last newline completes nothing.
+        let result = SubprocessGateRunner::new(1).run("printf 'a=1\\rb=2\\nc=3\\r'; sleep 5", None);
+        assert!(!result.ok);
+        assert_eq!(result.stdout, "a=1\rb=2\n");
+        assert_eq!(timed_out(Duration::from_secs(1), b"a=1\rb=2\r").stdout, "");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn escaped_pipe_holder_timeout_keeps_the_same_complete_prefix() {
+        // The gate exits at once and the escaped descendant holds both
+        // pipes past the timeout: the exited-child drain. It and the
+        // ordinary timeout above converge on the same raw bytes and
+        // complete-prefix cut, so the records agree. The holder is
+        // short-lived because the reader threads join it.
+        let result =
+            SubprocessGateRunner::new(1).run("printf 'a=1\\rb=2\\nc=3\\r'; setsid sleep 3 &", None);
+        assert!(!result.ok);
+        assert_eq!(result.returncode, -1);
+        assert_eq!(result.stdout, "a=1\rb=2\n");
     }
 }

@@ -228,3 +228,45 @@ def test_gate_timeout_keeps_complete_stdout_lines_only() -> None:
     assert result.returncode == -1
     assert result.error == "timed out after 1s"
     assert result.stdout == "finding=alpha\nfinding=beta\n"
+
+
+def test_gate_timeout_preserves_bare_cr_and_refuses_trailing_cr() -> None:
+    # Bytes, not text: a text drain would translate the trailing carriage
+    # return into a newline and keep c=3 as complete. The engine splits
+    # the complete prefix on the capture line model instead.
+    result = SubprocessGateRunner(timeout=1).run(
+        "printf 'a=1\\rb=2\\nc=3\\r'; sleep 5"
+    )
+    assert result.ok is False
+    assert result.returncode == -1
+    assert result.stdout == "a=1\rb=2\n"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="escaped descendant is started with setsid")
+def test_escaped_pipe_holder_timeout_keeps_the_same_complete_prefix(
+    tmp_path: Path,
+) -> None:
+    # The descendant escaped the gate group and holds both pipes, so the
+    # bounded drain ends on the timeout's raw output. It must keep the
+    # same complete prefix as the drain that completes above.
+    pid_file = tmp_path / "child.pid"
+    escaped = f"echo $$ > {shlex.quote(str(pid_file))}; exec sleep 30"
+    command = (
+        "printf 'a=1\\rb=2\\nc=3\\r'; "
+        f"setsid sh -c {shlex.quote(escaped)} & sleep 5"
+    )
+    pidfd: int | None = None
+    try:
+        result = SubprocessGateRunner(timeout=1).run(command)
+        assert result.ok is False
+        assert result.returncode == -1
+        assert result.error == "timed out after 1s"
+        assert result.stdout == "a=1\rb=2\n"
+    finally:
+        child_pid = _read_pid(pid_file)
+        if child_pid is not None:
+            try:
+                pidfd = os.pidfd_open(child_pid)
+            except OSError:
+                pidfd = None
+        _kill_pinned_process(pidfd)

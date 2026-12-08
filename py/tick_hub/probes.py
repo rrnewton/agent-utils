@@ -73,7 +73,7 @@ class _ParallelCancellationGuard(AbstractContextManager[None]):
             signal.raise_signal(self.received_signal)
             raise SystemExit(128 + self.received_signal)
 
-    def own(self, proc: subprocess.Popen[str]) -> None:
+    def own(self, proc: subprocess.Popen[bytes]) -> None:
         """Attach a spawned process and close a cancellation-during-Popen race."""
         with self.runner._active_lock:
             self.runner._active.add(proc)
@@ -82,7 +82,7 @@ class _ParallelCancellationGuard(AbstractContextManager[None]):
             _kill_process_group(proc)
             raise _GateCancelled
 
-    def release(self, proc: subprocess.Popen[str]) -> None:
+    def release(self, proc: subprocess.Popen[bytes]) -> None:
         with self.runner._active_lock:
             self.runner._active.discard(proc)
 
@@ -111,7 +111,7 @@ class _GateCancellationGuard:
     """Own one gate process group across POSIX cancellation and Python unwinding."""
 
     def __init__(self) -> None:
-        self.proc: subprocess.Popen[str] | None = None
+        self.proc: subprocess.Popen[bytes] | None = None
         self.received_signal: int | None = None
         self.previous_handlers: list[tuple[signal.Signals, SignalHandler]] = []
 
@@ -149,7 +149,7 @@ class _GateCancellationGuard:
             signal.raise_signal(self.received_signal)
             raise SystemExit(128 + self.received_signal)
 
-    def own(self, proc: subprocess.Popen[str]) -> None:
+    def own(self, proc: subprocess.Popen[bytes]) -> None:
         """Attach a spawned gate and close a cancellation-during-Popen race."""
         self.proc = proc
         self.checkpoint()
@@ -185,7 +185,7 @@ class SubprocessGateRunner:
 
     def __init__(self, timeout: int = DEFAULT_GATE_TIMEOUT_SECS) -> None:
         self.timeout = timeout
-        self._active: set[subprocess.Popen[str]] = set()
+        self._active: set[subprocess.Popen[bytes]] = set()
         self._active_lock = threading.Lock()
         self._parallel_guard: _ParallelCancellationGuard | None = None
 
@@ -205,12 +205,15 @@ class SubprocessGateRunner:
         with guard as cancellation:
             cancellation.checkpoint()
             try:
+                # Bytes, not text (#2942 tick-hub-partial-line-model):
+                # text mode translates a bare carriage return into a
+                # newline, which would invent completeness at the
+                # timeout cut and disagree with a raw-bytes drain.
+                # Decoding below is UTF-8 with replacement.
                 proc = subprocess.Popen(
                     ["bash", "-c", cmd],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
-                    text=True,
-                    errors="replace",
                     start_new_session=os.name == "posix",
                 )
             except OSError as exc:
@@ -235,14 +238,18 @@ class SubprocessGateRunner:
             finally:
                 if parallel is not None:
                     parallel.release(proc)
-            return GateResult(returncode=proc.returncode, stdout=stdout, ok=True)
+            return GateResult(
+                returncode=proc.returncode,
+                stdout=stdout.decode(errors="replace"),
+                ok=True,
+            )
 
 
 def _communicate_with_cancellation(
-    proc: subprocess.Popen[str],
+    proc: subprocess.Popen[bytes],
     timeout: int,
     cancellation: _GateCancellationGuard | _ParallelCancellationGuard,
-) -> tuple[str, str]:
+) -> tuple[bytes, bytes]:
     """Capture output while observing process-level cancellation within a short bound."""
     deadline = time.monotonic() + timeout
     while True:
@@ -256,31 +263,31 @@ def _communicate_with_cancellation(
                 raise
 
 
-def _timed_out_stdout(proc: subprocess.Popen[str]) -> str:
+def _timed_out_stdout(proc: subprocess.Popen[bytes]) -> str:
     """Kill the gate group, collect its pipes, keep complete lines only.
 
     ``communicate`` is bounded: a descendant that escaped the group and
     holds a pipe must not hang the tick, and whatever it had already
     published is in the timeout's output. Anything after the last newline
-    may be cut off mid-write and is discarded.
+    may be cut off mid-write and is discarded. Both drains are raw bytes
+    cut before decoding, so a bare carriage return is preserved for the
+    engine's line model and never translated into a completing newline.
     """
     _kill_process_group(proc)
-    stdout: str | bytes
     try:
         stdout, _stderr = proc.communicate(timeout=TERMINATE_WAIT_SECS)
     except subprocess.TimeoutExpired as exc:
-        stdout = exc.output or ""
+        stdout = exc.output or b""
         _terminate(proc)
     except OSError:
         _terminate(proc)
         return ""
-    if isinstance(stdout, bytes):
-        stdout = stdout.decode(errors="replace")
-    end = stdout.rfind("\n")
-    return stdout[: end + 1] if end >= 0 else ""
+    end = stdout.rfind(b"\n")
+    complete = stdout[: end + 1] if end >= 0 else b""
+    return complete.decode(errors="replace")
 
 
-def _terminate(proc: subprocess.Popen[str]) -> None:
+def _terminate(proc: subprocess.Popen[bytes]) -> None:
     _kill_process_group(proc)
     try:
         proc.wait(timeout=TERMINATE_WAIT_SECS)
@@ -295,7 +302,7 @@ def _terminate(proc: subprocess.Popen[str]) -> None:
                     pass
 
 
-def _kill_process_group(proc: subprocess.Popen[str]) -> None:
+def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
     if proc.returncode is not None:
         return
     if os.name == "posix":
