@@ -95,6 +95,8 @@
         "py/tests/test_agentctl_queued_input.py",
         "py/tests/test_agentctl_redact.py",
         "py/tests/test_agentctl_registry_isolation.py",
+        "py/tests/test_agentctl_relay.py",
+        "py/tests/test_agentctl_relay_rust.py",
         "py/tests/test_agentctl_repair_rust.py",
         "py/tests/test_agentctl_reset_rust.py",
         "py/tests/test_agentctl_restore_drill.py",
@@ -111,9 +113,7 @@
         "py/tests/test_herdr_codex_goal.py",
         "py/tests/test_herdr_subagents.py",
         "py/tests/test_load_quarantine_agentctl.py",
-        "py/tests/test_rust_binary.py",
-        "py/tests/test_agentctl_relay.py",
-        "py/tests/test_agentctl_relay_rust.py"
+        "py/tests/test_rust_binary.py"
       ]
     },
     "change-classifier": {
