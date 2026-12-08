@@ -17,22 +17,15 @@ use vibe_talk::testing::{self, READ_CHANNEL, READ_TOKEN, WRITE_CHANNEL};
 
 struct Harness {
     router: axum::Router,
-    _dir: testing::TempDir,
 }
 
 /// The short-reference tables both channels share, as the bridge writes them:
 /// message 1863 and thread 60 in the read channel; message 77 only in the
 /// write channel, so a strict lookup in the read channel must refuse it.
-fn seed_refs(dir: &testing::TempDir) {
-    let path = dir.path().join("short-refs.json");
-    std::fs::write(
-        &path,
-        format!(
-            r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{READ_CHANNEL}","root_ts":"9000","root_message":"9000"}}],"messages":[{{"n":1863,"channel":"{READ_CHANNEL}","message":"9001","thread_root_ts":"9000"}},{{"n":1864,"channel":"{READ_CHANNEL}","message":"9002"}},{{"n":77,"channel":"{WRITE_CHANNEL}","message":"9101"}}]}}"#
-        ),
-    )
-    .expect("short refs");
-    vibe_talk::short_refs::set_short_refs(vec![path], None);
+/// Seeded through the shared tables: the reader's configuration is
+/// process-wide, so per-test files would race each other's deletion.
+fn seed_refs() {
+    testing::seed_shared_short_refs();
 }
 
 /// A channel id in Discord's snowflake shape, for the link tests: the shared
@@ -43,20 +36,17 @@ const SNOW_MESSAGE: &str = "900100000000000001";
 
 impl Harness {
     fn new() -> Self {
-        let dir = testing::TempDir::new("gotorefs");
-        seed_refs(&dir);
+        seed_refs();
         let (state, _discord, _store) = testing::state_with_store();
         Self {
             router: router(state),
-            _dir: dir,
         }
     }
 
     /// The harness over a snowflake-shaped channel, as a pasted Discord
     /// link names one.
     fn snowflake() -> Self {
-        let dir = testing::TempDir::new("gotorefs-snow");
-        seed_refs(&dir);
+        seed_refs();
         let toml = format!(
             "[server]\nbind = \"127.0.0.1:0\"\n\n[discord]\nbot_token = \"test-bot-token\"\n\n[auth]\nread_token = \"{}\"\nwrite_token = \"{}\"\n\n[[channels]]\nid = \"{SNOW_CHANNEL}\"\nlabel = \"snow channel\"\nwritable = false\n",
             testing::READ_TOKEN,
@@ -65,7 +55,6 @@ impl Harness {
         let (state, _discord, _store) = testing::state_with_store_from_toml(&toml);
         Self {
             router: router(state),
-            _dir: dir,
         }
     }
 

@@ -1978,6 +1978,28 @@ impl Drop for TempDir {
     }
 }
 
+/// Seed the shared short-reference tables every resolve test reads: message
+/// 1863 and thread 60 in the read channel; message 77 only in the write
+/// channel. The reader's configuration is process-wide and its files are
+/// re-read as they change, so per-test temp files race: one test's file is
+/// deleted while another test resolves through it. One file, written once
+/// and kept for the process, makes every seeding the same seeding.
+pub fn seed_shared_short_refs() {
+    static SHARED: std::sync::OnceLock<TempDir> = std::sync::OnceLock::new();
+    let dir = SHARED.get_or_init(|| {
+        let dir = TempDir::new("shared-short-refs");
+        std::fs::write(
+            dir.path().join("short-refs.json"),
+            format!(
+                r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{READ_CHANNEL}","root_ts":"9000","root_message":"9000"}}],"messages":[{{"n":1863,"channel":"{READ_CHANNEL}","message":"9001","thread_root_ts":"9000"}},{{"n":1864,"channel":"{READ_CHANNEL}","message":"9002"}},{{"n":77,"channel":"{WRITE_CHANNEL}","message":"9101"}}]}}"#
+            ),
+        )
+        .expect("shared short refs");
+        dir
+    });
+    crate::short_refs::set_short_refs(vec![dir.path().join("short-refs.json")], None);
+}
+
 /// A `tracing` writer that keeps everything in memory.
 #[derive(Clone, Debug, Default)]
 pub struct SharedBuffer(Arc<Mutex<Vec<u8>>>);

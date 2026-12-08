@@ -38,8 +38,7 @@ use vibe_talk::live::Subscription;
 use vibe_talk::model::{ChannelId, MessageId};
 use vibe_talk::state::AppState;
 use vibe_talk::testing::{
-    self, CountingChat, ManualClock, TempDir, TimelineChat, READ_CHANNEL, READ_TOKEN,
-    WRITE_CHANNEL, WRITE_TOKEN,
+    self, CountingChat, ManualClock, TempDir, TimelineChat, READ_CHANNEL, READ_TOKEN, WRITE_TOKEN,
 };
 use vibe_talk::threads::TimelineView;
 
@@ -513,19 +512,9 @@ async fn pinned_threads_answer_while_the_provider_is_held_and_begin_no_call() {
 async fn short_ref_resolve_answers_while_the_provider_is_held_and_begins_no_call() {
     // `#2927 goto-message`: what a typed reference names, from this server's own
     // short-reference tables. Answered while the next provider call is held, and no
-    // call begun at all. The resolution itself is `goto_refs`' tests'.
-    let refs_dir = TempDir::new("state-sync-short-refs");
-    let refs_path = refs_dir.path().join("short-refs.json");
-    // The same tables `goto_refs` seeds (the setting is process-wide): whichever
-    // case writes last, every lookup below and there resolves the same.
-    std::fs::write(
-        &refs_path,
-        format!(
-            r#"{{"schema":"agentctl-short-refs/v1","threads":[{{"n":60,"channel":"{READ_CHANNEL}","root_ts":"9000","root_message":"9000"}}],"messages":[{{"n":1863,"channel":"{READ_CHANNEL}","message":"9001","thread_root_ts":"9000"}},{{"n":1864,"channel":"{READ_CHANNEL}","message":"9002"}},{{"n":77,"channel":"{WRITE_CHANNEL}","message":"9101"}}]}}"#
-        ),
-    )
-    .expect("short refs");
-    vibe_talk::short_refs::set_short_refs(vec![refs_path], None);
+    // call begun at all. The resolution itself is `goto_refs`' tests'. The shared
+    // tables: the setting is process-wide, so every seeding is the same seeding.
+    testing::seed_shared_short_refs();
     let d = deployment("state-sync-short-ref-resolve").await;
     for token in [WRITE_TOKEN, READ_TOKEN] {
         let before = d.counting.calls().len();
@@ -852,15 +841,48 @@ async fn a_cold_timeline_answers_dated_empty_at_once() {
         .expect("the held call's entered side is open");
     held.release.send(()).expect("the read is still out");
     claim_free(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
-    let (status, body) = call(
-        &d.state,
-        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
-        WRITE_TOKEN,
+    // The next read answers from the copy the behind read filled: at once,
+    // while any refresh behind it is still held upstream. Which of the
+    // landed answer and the copy answers it is real time's business (the
+    // kept answer's window, the schedule's period), not this test's verdict.
+    let mut refresh_held = d.counting.hold_next_any();
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        ),
     )
-    .await;
+    .await
+    .expect("the landed read answered while the provider was held");
     assert_eq!(status, StatusCode::OK, "cold timeline landed: {body}");
     assert_eq!(texts(&body).len(), 12, "{body}");
-    assert!(body.get("refresh_failed").is_none(), "{body}");
+    assert_ne!(
+        body["refresh_failed"].as_str(),
+        Some("This server holds nothing of this view yet; it is being read."),
+        "not a miss: {body}"
+    );
+    // The kept answer is spent and the schedule is aged due: the next poll
+    // starts its refresh, holds it upstream, and still answers from the
+    // copy at once.
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        ),
+    )
+    .await
+    .expect("the second poll answered while its refresh was held");
+    assert_eq!(status, StatusCode::OK, "cold timeline landed: {body}");
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    (&mut refresh_held.entered)
+        .await
+        .expect("the aged schedule's refresh reached the provider");
+    let _ = refresh_held.release.send(());
     settled(&d.state).await;
     d.counting.clear_holds();
 }

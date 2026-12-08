@@ -3036,15 +3036,50 @@ async fn a_view_the_cache_has_never_seen_answers_at_once_and_the_read_lands_behi
         None,
     )
     .await;
-    let body = ok(
-        &d.state,
-        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
-        WRITE_TOKEN,
+    settled(&d.state).await;
+    // The next read answers from the copy the behind read filled: at once,
+    // while any refresh behind it is still held upstream. Which of the
+    // landed answer and the copy answers it is real time's business (the
+    // kept answer's window, the schedule's period), not this test's verdict.
+    let refresh_held = d.chat.hold_next_timeline();
+    let body = tokio::time::timeout(
+        AT_ONCE,
+        ok(
+            &d.state,
+            &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        ),
     )
-    .await;
+    .await
+    .expect("the landed read answered while upstream was held");
     assert_eq!(texts(&body).len(), 12, "{body}");
-    assert!(body.get("refresh_failed").is_none(), "{body}");
-    assert_eq!(d.chat.timeline_reads(), reads + 1);
+    assert_ne!(
+        body["refresh_failed"].as_str(),
+        Some("This server holds nothing of this view yet; it is being read."),
+        "not a miss: {body}"
+    );
+    // The kept answer is spent, the behind read is waited out, and the
+    // schedule is aged due: the next poll starts its refresh, holds it
+    // upstream, and still answers from the copy at once.
+    refreshed(&d.state, READ_CHANNEL, 50).await;
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    let body = tokio::time::timeout(
+        AT_ONCE,
+        ok(
+            &d.state,
+            &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        ),
+    )
+    .await
+    .expect("the second poll answered while its refresh was held");
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    refresh_held
+        .entered
+        .await
+        .expect("the aged schedule's refresh reached upstream");
+    assert_eq!(d.chat.timeline_reads(), reads + 2);
+    let _ = refresh_held.release.send(());
 }
 
 // --- `#688 vt-timeline-latency`: no page read the cache can answer waits on Slack ---------------

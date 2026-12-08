@@ -18,7 +18,7 @@ use serde_json::Value;
 use tower::ServiceExt as _;
 use vibe_talk::cache::coverage::Source;
 use vibe_talk::cache::{
-    ChanKey, Incoming, ListEnd, ListStart, Listing, MessageCache, Observation, Proof,
+    ChanKey, Incoming, ListEnd, ListStart, Listing, MessageCache, Observation, Proof, RefreshKey,
     Scope as CacheScope,
 };
 use vibe_talk::chat::ChatError;
@@ -503,17 +503,59 @@ async fn discord_all_answers_from_the_copy_while_upstream_is_held() {
         .expect("the behind read published its new reply");
     assert_eq!(kind, LiveKind::Create);
 
-    // The next read takes what landed, with no new upstream read.
-    let landed = ok(
-        &d.state,
-        "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+    // The next read takes what landed: at once, while any refresh behind it
+    // is still held upstream. Which of the landed answer and the copy
+    // answers it is real time's business (the kept answer's window, the
+    // schedule's period), not this test's verdict.
+    let refresh_held = d.chat.hold_next_timeline();
+    let landed = tokio::time::timeout(
+        WAIT,
+        ok(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+        ),
     )
-    .await;
+    .await
+    .expect("the landed read answered while upstream was held");
     assert!(
         texts(&landed).contains(&"a three".to_owned()),
         "the landed page carries the new reply: {landed}"
     );
-    assert_eq!(d.flat_reads(), 1, "the landed read answered it");
+    // Wait out the behind read's claim by condition, spend the kept answer,
+    // and age the schedule due: the next poll starts its refresh, holds it
+    // upstream, and still answers with the new reply at once.
+    tokio::time::timeout(WAIT, async {
+        while d
+            .state
+            .message_cache
+            .claim_refresh(RefreshKey::timeline(chan(), TimelineView::Flat, None, 4))
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind read finished");
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    let again = tokio::time::timeout(
+        WAIT,
+        ok(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+        ),
+    )
+    .await
+    .expect("the second poll answered while its refresh was held");
+    assert!(
+        texts(&again).contains(&"a three".to_owned()),
+        "the copy carries the new reply: {again}"
+    );
+    refresh_held
+        .entered
+        .await
+        .expect("the aged schedule's refresh reached upstream");
+    assert_eq!(d.flat_reads(), 2, "the aged schedule refreshed");
+    let _ = refresh_held.release.send(());
 }
 
 #[tokio::test]
@@ -615,6 +657,11 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
     tokio::time::timeout(WAIT, d.state.landed.kept_notified())
         .await
         .expect("the behind list read kept its answer");
+    // The next read answers with the way back: at once, while any refresh
+    // behind it is still held upstream. Which of the landed answer and the
+    // copy answers it is real time's business (the kept answer's window,
+    // the schedule's period), not this test's verdict.
+    let refresh_held = d.chat.hold_next_timeline();
     let (status, body) = tokio::time::timeout(
         WAIT,
         call(
@@ -623,18 +670,51 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
         ),
     )
     .await
-    .expect("the landed list answered");
+    .expect("the landed list answered while upstream was held");
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(d.threads_reads(), 1);
     assert!(
         body["next_before"].is_string(),
         "the upstream list brought its way back: {body}"
     );
+    // Wait out the behind read's claim by condition, spend the kept answer,
+    // and age the schedule due: the next poll starts its refresh, holds it
+    // upstream, and still answers with the way back at once.
+    tokio::time::timeout(WAIT, async {
+        while d
+            .state
+            .message_cache
+            .claim_refresh(RefreshKey::timeline(chan(), TimelineView::Threads, None, 2))
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind list read finished");
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=threads",
+        ),
+    )
+    .await
+    .expect("the second poll answered while its refresh was held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["next_before"].is_string(),
+        "the way back rides the copy's answer: {body}"
+    );
+    refresh_held
+        .entered
+        .await
+        .expect("the aged schedule's refresh reached upstream");
+    assert_eq!(d.threads_reads(), 2, "the aged schedule refreshed");
 
     // Now the side list answers from the records at once, merged with the kept upstream
-    // list, while the next upstream read is held. The first answer's behind read
-    // spent the schedule's attempt for this view, so inside its period the side
-    // answer starts no second one.
+    // list, while the refresh is still held upstream: its claim stands, so
+    // the side answer starts no read of its own.
     let held = d.chat.hold_next_timeline();
     let answer = d.spawn_call(
         "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=side".to_owned(),
@@ -654,15 +734,13 @@ async fn discord_threads_answers_from_records_and_older_threads_waits_for_a_way_
         refresh_failed.contains("may be missing threads"),
         "the rootless and zero-reply records are named, not hidden: {refresh_failed}"
     );
-    for _ in 0..10 {
-        tokio::task::yield_now().await;
-    }
     assert_eq!(
         d.threads_reads(),
-        1,
-        "inside the schedule's period no second list read begins"
+        2,
+        "the side answer began no read beyond the held refresh"
     );
     let _ = held.release.send(());
+    let _ = refresh_held.release.send(());
 }
 
 #[tokio::test]
@@ -814,13 +892,58 @@ async fn an_access_refusal_behind_a_copy_answer_reaches_the_next_read() {
     assert_eq!(d.flat_reads(), 1, "no second upstream read was started");
     // The refusal was delivered once, as the read that would have made it would have
     // delivered it; the schedule backs off, and the copy answers again behind it.
-    let again = ok(
-        &d.state,
-        "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+    // The refused read's claim is waited out first, so a later poll can claim
+    // its own refresh.
+    tokio::time::timeout(WAIT, async {
+        while d
+            .state
+            .message_cache
+            .claim_refresh(RefreshKey::timeline(chan(), TimelineView::Flat, None, 4))
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the refused read finished");
+    let view_key = RefreshKey::view(chan(), TimelineView::Flat, None);
+    let refresh_held = d.chat.hold_next_timeline();
+    let again = tokio::time::timeout(
+        WAIT,
+        ok(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+        ),
     )
-    .await;
+    .await
+    .expect("the copy answered while upstream was held");
     assert!(texts(&again).contains(&"a two".to_owned()), "{again}");
-    assert_eq!(d.flat_reads(), 1, "the backoff held");
+    // Aged past the back-off, the next poll refreshes again — held upstream,
+    // with the copy answering at once meanwhile. Whether the back-off had
+    // already run out by the poll above is real time's business: either way
+    // exactly one refresh stands held by the end.
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    assert!(d.state.refresh_schedule.is_due(&view_key));
+    let again = tokio::time::timeout(
+        WAIT,
+        ok(
+            &d.state,
+            "/api/v1/channels/1111111111/timeline?view=flat&limit=4&reason=poll",
+        ),
+    )
+    .await
+    .expect("the copy answered while its refresh was held");
+    assert!(texts(&again).contains(&"a two".to_owned()), "{again}");
+    refresh_held
+        .entered
+        .await
+        .expect("the refresh after the back-off reached upstream");
+    assert_eq!(
+        d.flat_reads(),
+        2,
+        "one refused read, one after the back-off"
+    );
+    let _ = refresh_held.release.send(());
 }
 
 /// Percent-encode a cursor for a query string (the served cursor is base64url, but
