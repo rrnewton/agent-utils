@@ -643,8 +643,23 @@ fn judge_transfer(
         .and_then(Value::as_str)
         .unwrap_or("agent")
         .to_string();
+    if let Some(proof) = crate::relay::current_proof() {
+        if *successor != proof.owner || proof.slot != slot {
+            return Err(
+                "relay proof does not bind this transfer successor; the relayed command was not run"
+                    .to_string(),
+            );
+        }
+        crate::relay::assert_holder_current(&proof)?;
+    }
     let basis = match assert_caller(successor, "owner") {
-        Ok(()) => "caller-ancestry".to_string(),
+        Ok(()) => {
+            if crate::relay::current_proof().is_some() {
+                "slot-box".to_string()
+            } else {
+                "caller-ancestry".to_string()
+            }
+        }
         Err(_) => {
             if cgroup_in_slot_box(&successor.cgroup_path, &slot_type, &slot) {
                 "slot-box".to_string()

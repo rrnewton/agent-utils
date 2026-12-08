@@ -539,6 +539,11 @@ fn spec_directory_is_mounted(entries: &[MountEntry]) -> bool {
     })
 }
 
+/// Which wrkslots box this process runs in, from live mount entries.
+pub(crate) fn current_box_kind() -> crate::image_ops::BoxKind {
+    box_kind(&mount_entries())
+}
+
 /// Python `box_kind`: which wrkslots box this process runs in.
 fn box_kind(entries: &[MountEntry]) -> crate::image_ops::BoxKind {
     use crate::image_ops::BoxKind;

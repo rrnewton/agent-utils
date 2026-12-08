@@ -36,6 +36,13 @@ fn parent_pid(pid: i64) -> Option<i64> {
 }
 
 pub(crate) fn assert_caller(identity: &Identity, label: &str) -> Result<()> {
+    if label == "owner" {
+        if let Some(proof) = crate::relay::current_proof() {
+            if *identity == proof.owner {
+                return crate::relay::assert_holder_current(&proof);
+            }
+        }
+    }
     let mut current: Option<i64> = Some(std::process::id() as i64);
     let mut seen: Vec<i64> = Vec::new();
     for _ in 0..256 {

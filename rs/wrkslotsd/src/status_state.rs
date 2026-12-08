@@ -20,6 +20,7 @@ use crate::record_holds::load_record_holds;
 
 type Result<T> = std::result::Result<T, String>;
 
+#[derive(Clone)]
 pub(crate) struct Identity {
     pub(crate) pid: i64,
     pub(crate) start_ticks: i64,

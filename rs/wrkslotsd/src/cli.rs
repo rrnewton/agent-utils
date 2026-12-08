@@ -2142,7 +2142,12 @@ fn translate_python_argv_routed(
 
 /// Parse process arguments, print one JSON summary, and return a process code.
 pub fn run() -> u8 {
+    if std::env::var_os("WRKSLOTS_RELAY_HOST").is_some() {
+        std::env::remove_var("WRKSLOTS_RELAY_HOST");
+        return crate::relay::host_entry();
+    }
     let argv: Vec<String> = std::env::args().collect();
+    let raw_arguments: Vec<String> = argv.iter().skip(1).cloned().collect();
     let command = match translate_python_argv(argv) {
         Ok(Some((translated, wait_lock))) => {
             if let Some(wait) = wait_lock {
@@ -2159,6 +2164,89 @@ pub fn run() -> u8 {
             return 1;
         }
     };
+    if let Some(verb) = relay_command_verb(&command) {
+        if crate::image_dispatch::current_box_kind() == crate::image_ops::BoxKind::Slot {
+            let from_file = match &command {
+                Command::Readers(Readers::WriteHandoff { from_file, .. }) => {
+                    Some(from_file.clone())
+                }
+                _ => None,
+            };
+            return crate::relay::shim(verb, &raw_arguments, from_file.as_deref());
+        }
+    }
+    dispatch(command)
+}
+
+pub(crate) fn relay_command_verb(command: &Command) -> Option<&'static str> {
+    match command {
+        Command::Readers(Readers::Heartbeat { .. }) => Some("heartbeat"),
+        Command::Readers(Readers::WriteHandoff { .. }) => Some("write-handoff"),
+        Command::Readers(Readers::Release { .. }) => Some("release"),
+        Command::Recovery(Recovery::Adopt { .. }) => Some("adopt"),
+        Command::Recovery(Recovery::TransferOwner { .. }) => Some("transfer-owner"),
+        _ => None,
+    }
+}
+
+pub(crate) fn relay_command_slot_owner(command: &Command) -> Option<(String, i64)> {
+    match command {
+        Command::Readers(Readers::Heartbeat {
+            slot, owner_pid, ..
+        })
+        | Command::Readers(Readers::WriteHandoff {
+            slot, owner_pid, ..
+        })
+        | Command::Readers(Readers::Release {
+            slot, owner_pid, ..
+        }) => Some((slot.clone(), *owner_pid)),
+        Command::Recovery(Recovery::Adopt {
+            slot, owner_pid, ..
+        })
+        | Command::Recovery(Recovery::TransferOwner {
+            slot, owner_pid, ..
+        }) => Some((slot.clone(), *owner_pid)),
+        _ => None,
+    }
+}
+
+pub(crate) fn relay_command_root_machine(command: &Command) -> (Option<PathBuf>, Option<String>) {
+    match command {
+        Command::Readers(Readers::Heartbeat { root, machine, .. })
+        | Command::Readers(Readers::WriteHandoff { root, machine, .. })
+        | Command::Readers(Readers::Release { root, machine, .. }) => {
+            (root.clone(), machine.clone())
+        }
+        Command::Recovery(Recovery::Adopt { root, machine, .. })
+        | Command::Recovery(Recovery::TransferOwner { root, machine, .. }) => {
+            (root.clone(), machine.clone())
+        }
+        _ => (None, None),
+    }
+}
+
+pub(crate) fn parse_relay_command(raw_arguments: &[String]) -> Result<Command, String> {
+    let mut argv = vec!["wrkslotsd".to_string()];
+    argv.extend(raw_arguments.iter().cloned());
+    let translated = match translate_python_argv(argv)? {
+        Some((translated, wait_lock)) => {
+            if let Some(wait) = wait_lock {
+                std::env::set_var("WRKSLOTS_WAIT_LOCK", wait);
+            }
+            translated
+        }
+        None => {
+            let mut native = vec!["wrkslotsd".to_string()];
+            native.extend(raw_arguments.iter().cloned());
+            native
+        }
+    };
+    Cli::try_parse_from(translated)
+        .map(|cli| cli.command)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn dispatch(command: Command) -> u8 {
     let result: Result<serde_json::Value, crate::ObserverError> = match command {
         Command::Writers(inner) => match inner {
             Writers::Rebuild {

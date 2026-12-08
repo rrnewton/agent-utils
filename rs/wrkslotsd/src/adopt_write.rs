@@ -67,34 +67,8 @@ fn is_uuid(value: &str) -> bool {
         })
 }
 
-fn parent_pid(pid: i64) -> Option<i64> {
-    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let text = String::from_utf8_lossy(&raw);
-    let closing = text.rfind(") ")?;
-    let fields: Vec<&str> = text[closing + 2..].split_whitespace().collect();
-    fields.get(1).and_then(|value| value.parse().ok())
-}
-
 fn assert_caller(identity: &Identity) -> Result<()> {
-    let mut current: Option<i64> = Some(std::process::id() as i64);
-    let mut seen: Vec<i64> = Vec::new();
-    for _ in 0..256 {
-        let Some(pid) = current else { break };
-        if seen.contains(&pid) {
-            break;
-        }
-        seen.push(pid);
-        if let Ok(candidate) = read_process_identity(pid) {
-            if candidate == *identity {
-                return Ok(());
-            }
-        }
-        current = parent_pid(pid);
-    }
-    Err(format!(
-        "owner PID {} is not in the invoking process ancestry",
-        identity.pid
-    ))
+    crate::heartbeat_write::assert_caller(identity, "owner")
 }
 
 fn identity_value(identity: &Identity) -> Value {

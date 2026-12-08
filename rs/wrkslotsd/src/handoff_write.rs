@@ -110,7 +110,7 @@ fn ancestor_git_marker(source: &Path) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
-fn assert_external(source: &Path) -> Result<()> {
+pub(crate) fn assert_external(source: &Path) -> Result<()> {
     let parent = source.parent().unwrap_or(Path::new("."));
     let marker = ancestor_git_marker(source)?;
     let root = git_toplevel(parent)?;
@@ -130,7 +130,11 @@ fn assert_external(source: &Path) -> Result<()> {
     Ok(())
 }
 
-fn canonical_source(path: &Path, contents: &[u8], identity: &FileIdentity) -> Result<PathBuf> {
+pub(crate) fn canonical_source(
+    path: &Path,
+    contents: &[u8],
+    identity: &FileIdentity,
+) -> Result<PathBuf> {
     let canonical = std::fs::canonicalize(path)
         .map_err(|error| format!("cannot resolve handoff input {}: {error}", path.display()))?;
     let (again, again_identity) = read_regular_file_identity(&canonical, "handoff input", LIMIT)?;
@@ -536,34 +540,8 @@ fn identity_value(identity: &Identity) -> Value {
     crate::status_state::identity_to_value(identity)
 }
 
-fn parent_pid(pid: i64) -> Option<i64> {
-    let raw = std::fs::read(format!("/proc/{pid}/stat")).ok()?;
-    let text = String::from_utf8_lossy(&raw);
-    let closing = text.rfind(") ")?;
-    let fields: Vec<&str> = text[closing + 2..].split_whitespace().collect();
-    fields.get(1).and_then(|value| value.parse().ok())
-}
-
 fn assert_caller(identity: &Identity) -> Result<()> {
-    let mut current: Option<i64> = Some(std::process::id() as i64);
-    let mut seen: Vec<i64> = Vec::new();
-    for _ in 0..256 {
-        let Some(pid) = current else { break };
-        if seen.contains(&pid) {
-            break;
-        }
-        seen.push(pid);
-        if let Ok(candidate) = read_process_identity(pid) {
-            if candidate == *identity {
-                return Ok(());
-            }
-        }
-        current = parent_pid(pid);
-    }
-    Err(format!(
-        "owner PID {} is not in the invoking process ancestry",
-        identity.pid
-    ))
+    crate::heartbeat_write::assert_caller(identity, "owner")
 }
 
 /// Publish the handoff for the named slot generation.
@@ -591,23 +569,39 @@ pub(crate) fn write_handoff(
     }
     let supplied = read_process_identity(owner_pid)?;
     assert_caller(&supplied)?;
-    let requested = if from_file.is_absolute() {
-        from_file.to_path_buf()
+    let (contents, source_identity, source) = if let Some(relayed) = crate::relay::current_handoff()
+    {
+        let identity = crate::handoff_state::FileIdentity {
+            device: relayed.device,
+            inode: relayed.inode,
+            size: relayed.size,
+            sha256: relayed.sha256.clone(),
+        };
+        (
+            relayed.contents.clone(),
+            identity,
+            PathBuf::from(&relayed.source_path),
+        )
     } else {
-        std::env::current_dir()
-            .map_err(|error| error.to_string())?
-            .join(from_file)
+        let requested = if from_file.is_absolute() {
+            from_file.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|error| error.to_string())?
+                .join(from_file)
+        };
+        let (contents, source_identity) =
+            read_regular_file_identity(&requested, "handoff input", LIMIT)?;
+        if std::str::from_utf8(&contents).is_err() {
+            return Err(format!(
+                "handoff input is not UTF-8: {}",
+                requested.display()
+            ));
+        }
+        let source = canonical_source(&requested, &contents, &source_identity)?;
+        assert_external(&source)?;
+        (contents, source_identity, source)
     };
-    let (contents, source_identity) =
-        read_regular_file_identity(&requested, "handoff input", LIMIT)?;
-    if std::str::from_utf8(&contents).is_err() {
-        return Err(format!(
-            "handoff input is not UTF-8: {}",
-            requested.display()
-        ));
-    }
-    let source = canonical_source(&requested, &contents, &source_identity)?;
-    assert_external(&source)?;
     // Queues without the configuration locks (#2000): the sidecar is built only
     // from the re-judged record and the supplied contents.
     let _locks = acquire_mutation_locks_releasing_config(root, machine_override, &cfg, &selected)?;
