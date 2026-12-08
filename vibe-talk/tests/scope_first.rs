@@ -375,6 +375,13 @@ fn inventory() -> Vec<Route> {
             Read,
             Json(r#"{"query":"lunch"}"#),
         ),
+        // `#2927 goto-message`.
+        route(
+            "GET",
+            "/api/v1/channels/{channel_id}/short-refs/resolve",
+            Read,
+            Query("?kind=message&n=1863", "?kind=banana&n=1"),
+        ),
         route(
             "POST",
             "/api/v1/channels/{channel_id}/reply",

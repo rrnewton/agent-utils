@@ -750,6 +750,10 @@ fn zero_cases() -> Vec<(&'static str, String)> {
         ),
         ("/api/v1/labels", "/api/v1/labels".into()),
         (
+            "/api/v1/channels/{channel_id}/short-refs/resolve",
+            path(ch, "/short-refs/resolve?kind=message&n=1863"),
+        ),
+        (
             "/api/v1/channels/{channel_id}/bookmark",
             path(ch, "/bookmark"),
         ),
@@ -1710,6 +1714,11 @@ fn classification() -> Vec<Entry> {
                 bound: "recent provider read",
                 step: "S3",
             },
+        ),
+        e(
+            "GET",
+            "/api/v1/channels/{channel_id}/short-refs/resolve",
+            Class::Zero,
         ),
         e(
             "POST",
