@@ -6280,7 +6280,7 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
     }
     let prunable = crate::team_mode::prunable_dates(registry, &today, team.config.retention_days);
 
-    anomalies.sort_by(|a, b| (a.kind, &a.agent).cmp(&(b.kind, &b.agent)));
+    anomalies.sort_by_key(|anomaly| (anomaly.kind, anomaly.agent.clone()));
 
     // The batch: ping-bounded kinds enter at most once per Eastern day.
     let mut batch: Vec<&TeamAnomaly> = Vec::new();
@@ -6358,14 +6358,12 @@ fn team_health_pass<A: ManagedApi + ?Sized>(
             hasher.update(b"\n");
         }
         let digest = hasher.finalize();
-        let message_id = format!(
-            "team-health-{}-{}",
-            (now as u64) / 3600,
-            digest[..6]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        );
+        let mut hex = String::new();
+        for byte in &digest[..6] {
+            use std::fmt::Write as _;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        let message_id = format!("team-health-{}-{}", (now as u64) / 3600, hex);
         let result = manager.send_identified(
             &recipient,
             &text,

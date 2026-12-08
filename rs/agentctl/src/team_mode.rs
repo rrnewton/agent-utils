@@ -485,11 +485,7 @@ pub fn read_rows(registry: &Path, date: &str) -> (Vec<Value>, Vec<String>) {
             Err(error) => errors.push(format!("cannot read {}: {error}", path.display())),
         }
     }
-    rows.sort_by(|a, b| {
-        a.get("report")
-            .and_then(Value::as_str)
-            .cmp(&b.get("report").and_then(Value::as_str))
-    });
+    rows.sort_by_key(|row| row.get("report").and_then(Value::as_str).map(str::to_owned));
     (rows, errors)
 }
 
