@@ -60,11 +60,16 @@ allow_subcommand:
 # Exact global-option sequences exempted from `deny_global` for one subcommand only:
 # program -> subcommand -> sequences, each matched token for token (single-space joined)
 # against the options before the subcommand, and only as the sole occurrence of the denied
-# option it starts with. Empty by default, so nothing is exempt. Example, uncredentialed fetch:
+# option it starts with. Empty by default, so nothing is exempt. `-C` needs no exemption:
+# `git -C /path/repo push ...` is admitted by default. Examples, uncredentialed fetch and a
+# push that must fail fast instead of prompting in the pane for credentials (a caller's
+# environment does not reach the pane, so the non-interactive setting rides in the argv;
+# a helper configured in the repository still supplies stored credentials):
 #
 #     allow_global_option:
 #       git:
 #         fetch: ["-c credential.helper="]
+#         push: ["-c credential.interactive=false"]
 allow_global_option: {}
 
 # Defence in depth, NOT the boundary: these remove the best-known ways an allowlisted program can

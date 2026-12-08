@@ -913,3 +913,66 @@ def test_ambient_probe_only_through_resolver_still_runs_the_tool(
     result = _run_launcher(root, extra_env={"AGENT_UTILS_RS_PROBE_ONLY": "1"})
     assert result.returncode == 0, result.stderr
     assert result.stdout == "v1\n"
+
+
+def _path_without_rust_toolchain(tmp_path: Path) -> str:
+    """A PATH with the launcher's ordinary tools but no rustc or cargo (#2929)."""
+    shim = tmp_path / "no-rust-path"
+    shim.mkdir(exist_ok=True)
+    for name in (
+        "bash", "basename", "cat", "cp", "cut", "dirname", "env", "flock",
+        "git", "mkdir", "mktemp", "mv", "pwd", "readlink", "rm", "sed",
+        "sha256sum", "sort", "stat",
+    ):
+        found = shutil.which(name)
+        if found is not None and not (shim / name).exists():
+            (shim / name).symlink_to(found)
+    return str(shim)
+
+
+_NO_BUILD_ENV = {
+    "RUSTC": "",
+    "RUSTUP_TOOLCHAIN": "",
+    "RUSTC_WRAPPER": "",
+    "RUSTC_WORKSPACE_WRAPPER": "",
+    "RUSTFLAGS": "",
+    "CARGO_ENCODED_RUSTFLAGS": "",
+    "AGENTCTL_SOURCE_FP": "",
+}
+
+
+def test_verified_snapshot_runs_without_rustc(tmp_path: Path) -> None:
+    """#2929: a stamped snapshot needs no compiler to exec; only a build does."""
+    root = _build_sandbox(tmp_path)
+    assert _run_launcher(root).stdout == "v1\n"
+    _git_commit(root, "pin v1")
+    assert _run_launcher(root).stdout == "v1\n"
+    path = _path_without_rust_toolchain(tmp_path)
+    env = {"PATH": path, **_NO_BUILD_ENV}
+    warm = _run_direct(root, env)
+    assert warm.returncode == 0, warm.stderr
+    assert warm.stdout == "v1\n"
+    assert "cache=verified" in warm.stderr
+    probe = _run_direct(root, {"AGENT_UTILS_RS_PROBE_ONLY": "1", **env})
+    assert probe.returncode == 0, probe.stderr
+    assert Path(probe.stdout.strip()).name == "tick-hub"
+    # An explicit build-affecting override is doubt: no rustc-less fast path.
+    doubt = _run_direct(root, {**env, "RUSTFLAGS": "-C opt-level=0"})
+    assert doubt.returncode == 127
+    assert "v1" not in doubt.stdout
+
+
+def test_cold_cache_without_rustc_reports_cold_then_named_refusal(
+    tmp_path: Path,
+) -> None:
+    """#2929: probe/no-build answer on their own terms; the build names rustc."""
+    root = _build_sandbox(tmp_path)
+    env = {"PATH": _path_without_rust_toolchain(tmp_path), **_NO_BUILD_ENV}
+    probe = _run_direct(root, {"AGENT_UTILS_RS_PROBE_ONLY": "1", **env})
+    assert probe.returncode == 75, probe.stderr
+    refused = _run_direct(root, {"AGENT_UTILS_RS_NO_BUILD": "1", **env})
+    assert refused.returncode == 127, refused.stderr
+    assert "AGENT_UTILS_RS_NO_BUILD=1" in refused.stderr
+    build = _run_direct(root, env)
+    assert build.returncode == 127, build.stderr
+    assert "requires Rust compiler" in build.stderr

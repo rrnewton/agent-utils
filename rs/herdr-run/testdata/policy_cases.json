@@ -1250,6 +1250,94 @@
       "expect": {
         "refused": "global option \"-c\" is denied for git: it can make git execute arbitrary code"
       }
+    },
+    {
+      "name": "git -C push is admitted by default (#2929)",
+      "config": null,
+      "home": null,
+      "command": "git -C /tmp/repo push",
+      "expect": {
+        "allowed": {
+          "program": "git",
+          "subcommand": "push",
+          "rendered": "git -C /tmp/repo push"
+        }
+      }
+    },
+    {
+      "name": "with-proxy git -C push is admitted by default (#2929)",
+      "config": null,
+      "home": null,
+      "command": "with-proxy git -C /tmp/repo push origin HEAD:main",
+      "expect": {
+        "allowed": {
+          "program": "git",
+          "subcommand": "push",
+          "rendered": "with-proxy git -C /tmp/repo push origin HEAD:main"
+        }
+      }
+    },
+    {
+      "name": "uncredentialed push behind -C is admitted when configured (#2929)",
+      "config": "allow_global_option:\n  git:\n    push: [\"-c credential.helper=\"]\n",
+      "home": null,
+      "command": "git -C /tmp/repo -c credential.helper= push origin HEAD:main",
+      "expect": {
+        "allowed": {
+          "program": "git",
+          "subcommand": "push",
+          "rendered": "git -C /tmp/repo -c credential.helper= push origin HEAD:main"
+        }
+      }
+    },
+    {
+      "name": "uncredentialed push is refused when only fetch is configured",
+      "config": "allow_global_option:\n  git:\n    fetch: [\"-c credential.helper=\"]\n",
+      "home": null,
+      "command": "git -C /tmp/repo -c credential.helper= push",
+      "expect": {
+        "refused": "global option \"-c\" is denied for git: it can make git execute arbitrary code"
+      }
+    },
+    {
+      "name": "credentialed push value is refused",
+      "config": "allow_global_option:\n  git:\n    push: [\"-c credential.helper=\"]\n",
+      "home": null,
+      "command": "git -c credential.helper=evil push",
+      "expect": {
+        "refused": "global option \"-c\" is denied for git: it can make git execute arbitrary code"
+      }
+    },
+    {
+      "name": "uncredentialed push beside another -c is refused",
+      "config": "allow_global_option:\n  git:\n    push: [\"-c credential.helper=\"]\n",
+      "home": null,
+      "command": "git -c credential.helper= -c core.pager=evil push",
+      "expect": {
+        "refused": "global option \"-c\" is denied for git: it can make git execute arbitrary code"
+      }
+    },
+    {
+      "name": "non-interactive push behind -C is admitted when configured (#2929)",
+      "config": "allow_global_option:\n  git:\n    push: [\"-c credential.interactive=false\"]\n",
+      "home": null,
+      "command": "git -C /tmp/repo -c credential.interactive=false push https://example.invalid/r.git abc:refs/heads/main",
+      "expect": {
+        "allowed": {
+          "program": "git",
+          "subcommand": "push",
+          "rendered": "git -C /tmp/repo -c credential.interactive=false push https://example.invalid/r.git abc:refs/heads/main"
+        }
+      }
+    },
+    {
+      "name": "non-interactive push beside another -c is refused",
+      "config": "allow_global_option:\n  git:\n    push: [\"-c credential.interactive=false\"]\n",
+      "home": null,
+      "command": "git -c credential.interactive=false -c credential.helper=evil push",
+      "expect": {
+        "refused": "global option \"-c\" is denied for git: it can make git execute arbitrary code"
+      }
     }
   ],
   "upgrades": [

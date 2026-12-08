@@ -16,7 +16,8 @@
 # changes HEAD, so it misses the fast path and rebuilds on the slow path automatically. Any doubt
 # (no git, no HEAD, dirty tree, assume-unchanged/skip-worktree index entries, byte-rewriting
 # .gitattributes, stale stamp, changed toolchain, replaced snapshot) falls through to the locked
-# slow path, which re-verifies with the full content fingerprint before building; git's own stat,
+# slow path, which re-verifies with the full content fingerprint before building; a wholly
+# absent compiler is not a changed one (#2929, see toolchain_matches_stamp). Git's own stat,
 # fsmonitor, and untracked caches are trusted exactly as `git status` trusts them. The slow path
 # also skips Cargo entirely when that fingerprint, the target hash, and the toolchain token
 # already match the stamp.
@@ -102,12 +103,12 @@ absolute_command_path() {
 }
 
 RUSTC_REQUESTED="${RUSTC:-rustc}"
-RUSTC_BIN="$(absolute_command_path "$RUSTC_REQUESTED")" || {
-  echo "[$TOOL] Rust source launcher requires Rust compiler '$RUSTC_REQUESTED'" >&2
-  echo "[$TOOL] install the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
-  exit 127
-}
-if [[ -n "${RUSTC:-}" ]]; then
+# Resolved now, required only on the slow path (#2929): a verified snapshot
+# execs, a probe reports, and a no-build refusal answers without a compiler,
+# so a host with only a prebuilt snapshot is not asked for rustc. The build
+# path below refuses by name when this is empty.
+RUSTC_BIN="$(absolute_command_path "$RUSTC_REQUESTED")" || RUSTC_BIN=""
+if [[ -n "$RUSTC_BIN" && -n "${RUSTC:-}" ]]; then
   # A caller may provide a checkout-relative compiler wrapper. Cargo itself runs from / below, so
   # freeze that explicit choice to the absolute path resolved while still in the checkout.
   RUSTC="$RUSTC_BIN"
@@ -240,6 +241,28 @@ toolchain_token() {
   printf '%s\n' "${digest%% *}"
 }
 
+# Whether the stamp's toolchain token still describes this call (#2929). With
+# a compiler, exact token equality, as before: a present-but-changed toolchain
+# misses. Without one, the compiler's absence cannot change the stamped binary
+# (source, git, and binary hash are checked by the caller), so the snapshot may
+# exec -- unless a build-affecting override is set, which the stamp cannot be
+# shown to include, and which is therefore doubt.
+toolchain_matches_stamp() {
+  if [[ -n "$RUSTC_BIN" ]]; then
+    [[ "$ST_TOOLCHAIN" == "$(toolchain_token)" ]]
+    return
+  fi
+  local name
+  for name in RUSTC RUSTUP_TOOLCHAIN RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER \
+    RUSTFLAGS CARGO_ENCODED_RUSTFLAGS AGENTCTL_SOURCE_FP; do
+    [[ -z "${!name:-}" ]] || return 1
+  done
+  for name in $(compgen -e CARGO_PROFILE_ || true); do
+    [[ -z "${!name:-}" ]] || return 1
+  done
+  return 0
+}
+
 # Identify the index file and the root .gitattributes by stat identity (inode, size, mtimes).
 # Index-bit and attribute changes rewrite one of those files, so an unchanged key proves the
 # earlier ls-files verdict still holds and the pass can be skipped.
@@ -346,7 +369,7 @@ if [[ "${AGENT_UTILS_RS_ENSURE_ONLY:-}" != "1" ]]; then
     parse_provenance "$ROOT/rs/target/$FAST_HOST/release/$TOOL.provenance" || true
     if [[ "$ST_SOURCE" =~ ^[0-9a-f]{64}$ && "$ST_BINARY" =~ ^[0-9a-f]{64}$ &&
       "$ST_HEAD" =~ ^[0-9a-f]{40,64}$ && "$ST_TREE" =~ ^[0-9a-f]{40,64}$ &&
-      "$ST_TOOLCHAIN" =~ ^[0-9a-f]{64}$ && "$ST_TOOLCHAIN" == "$(toolchain_token)" ]]; then
+      "$ST_TOOLCHAIN" =~ ^[0-9a-f]{64}$ ]] && toolchain_matches_stamp; then
       FAST_SNAPSHOT="$ROOT/rs/.agent-utils-snapshots/$TOOL/$ST_BINARY/$TOOL"
       # Hash first, git verdict second: the source check then runs after the long hash, so an
       # edit landing in either window is seen before exec, never after it.
@@ -386,6 +409,11 @@ if [[ "${AGENT_UTILS_RS_NO_BUILD:-}" == "1" && "${AGENT_UTILS_RS_ENSURE_ONLY:-}"
 fi
 
 # Slow path only from here: it needs the full toolchain, so pay for its discovery now.
+if [[ -z "$RUSTC_BIN" ]]; then
+  echo "[$TOOL] Rust source launcher requires Rust compiler '$RUSTC_REQUESTED'" >&2
+  echo "[$TOOL] install the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
+  exit 127
+fi
 for required in cargo cp flock mktemp sha256sum; do
   if ! command -v "$required" >/dev/null 2>&1; then
     echo "[$TOOL] Rust source launcher requires '$required'" >&2
