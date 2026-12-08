@@ -125,7 +125,8 @@
         "py/tests/test_herdr_codex_goal.py",
         "py/tests/test_herdr_subagents.py",
         "py/tests/test_load_quarantine_agentctl.py",
-        "py/tests/test_rust_binary.py"
+        "py/tests/test_rust_binary.py",
+        "py/tests/test_tab_gardening.py"
       ]
     },
     "change-classifier": {
