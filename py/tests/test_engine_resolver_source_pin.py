@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -797,7 +798,7 @@ def test_cargo_clean_failure_prints_cargo_reason(tmp_path: Path) -> None:
 
 
 def _run_direct(
-    root: Path, extra_env: dict[str, str | None]
+    root: Path, extra_env: Mapping[str, str | None]
 ) -> subprocess.CompletedProcess[str]:
     """Invoke the tracked Cargo launcher directly (no resolver).
 
