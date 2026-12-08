@@ -1555,8 +1555,10 @@ async fn discovery_answers_from_a_stale_listing_without_waiting() {
 /// returns does not serialize their member lookups behind one another.
 #[tokio::test]
 async fn discovery_names_group_dms_concurrently() {
-    let mut state = FakeState::default();
-    state.delay = Some(Duration::from_millis(250));
+    let mut state = FakeState {
+        delay: Some(Duration::from_millis(250)),
+        ..Default::default()
+    };
     for i in 0..6 {
         let id = format!("G0000MP{i:02}");
         state
