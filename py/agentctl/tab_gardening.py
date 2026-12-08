@@ -123,7 +123,8 @@ class _ConfigObject(dict):  # type: ignore[type-arg]
 
 def _config_pairs(pairs: list[tuple[str, object]]) -> _ConfigObject:
     found = _ConfigObject()
-    found.duplicates = set()
+    duplicates: set[str] = set()
+    found.duplicates = duplicates
     for key, value in pairs:
         if key in found:
             found.duplicates.add(key)
@@ -198,7 +199,7 @@ def _calendar_schedule(value: object) -> bool:
 
 
 def _no_duplicates(document: dict, known: set[str]) -> bool:  # type: ignore[type-arg]
-    duplicates = getattr(document, "duplicates", set())
+    duplicates: set[str] = getattr(document, "duplicates", set())
     return not (duplicates & known)
 
 
@@ -258,7 +259,7 @@ def _valid_scheduled(value: object) -> bool:
         if timeout is not None and (not _is_u64(timeout) or timeout == 0 or timeout > 86_400):
             return False
         after = entry.get("after", [])
-        if not _is_str_list(after) or any(not _unit_name(unit) for unit in after):  # type: ignore[union-attr]
+        if not _is_str_list(after) or any(not _unit_name(unit) for unit in after):
             return False
         codes = entry.get("success_exit_status", [])
         if not isinstance(codes, list) or any(
@@ -319,7 +320,7 @@ def _valid_restore(document: _ConfigObject) -> bool:
         return False
     agents = document.get("agents")
     if agents is not None and (
-        not _is_str_list(agents) or any(not _agent_name(name) for name in agents)  # type: ignore[union-attr]
+        not _is_str_list(agents) or any(not _agent_name(name) for name in agents)
     ):
         return False
     also = document.get("also_registered", [])
@@ -336,7 +337,7 @@ def _valid_restore(document: _ConfigObject) -> bool:
         if not _agent_name(entry.get("name")):
             return False
     units = document.get("units", [])
-    if not _is_str_list(units) or any(not _unit_name(unit) for unit in units):  # type: ignore[union-attr]
+    if not _is_str_list(units) or any(not _unit_name(unit) for unit in units):
         return False
     herdr_unit = document.get("herdr_unit")
     if herdr_unit is not None and not _unit_name(herdr_unit):
@@ -357,10 +358,10 @@ def _valid_restore(document: _ConfigObject) -> bool:
     ):
         return False
     startup_delay = document.get("startup_delay_seconds", 20)
-    if not _is_u64(startup_delay) or startup_delay > 600:  # type: ignore[operator]
+    if not _is_u64(startup_delay) or startup_delay > 600:
         return False
     herdr_wait = document.get("herdr_wait_seconds", 300)
-    if not _is_u64(herdr_wait) or herdr_wait > 3600:  # type: ignore[operator]
+    if not _is_u64(herdr_wait) or herdr_wait > 3600:
         return False
     report_dir = document.get("report_dir")
     if report_dir is not None and (
@@ -438,9 +439,12 @@ def _pin_reason(registry: Path) -> str | None:
     return reason if reason else "pin names no reason"
 
 
-def _is_number(value: object) -> bool:
-    """A JSON number; a boolean is not one (serde's as_f64 agrees)."""
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+def _number_value(value: object) -> float | None:
+    """A JSON number as a float; a boolean is not one (serde's
+    as_f64 agrees) and names no number."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value)
 
 
 def _health_path() -> Path | None:
@@ -472,8 +476,8 @@ def _health_problem(health: dict[str, object] | None, boot_id: str | None, now: 
         health_boot = None
     if boot_id and health_boot and boot_id != health_boot:
         return "the watch health file belongs to another boot"
-    checked = health.get("checked_at")
-    if not _is_number(checked):
+    checked = _number_value(health.get("checked_at"))
+    if checked is None:
         return "the watch health file names no pass time"
     if now - checked > HEALTH_FRESH_SECONDS:
         return f"the watch health file is stale (last pass {now - checked:.0f}s ago)"
@@ -538,9 +542,7 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
     timer_pass_boot = None
     timer_closed = None
     if isinstance(timer_state, dict):
-        checked = timer_state.get("checked_at")
-        if _is_number(checked):
-            timer_last_pass = float(checked)  # type: ignore[arg-type]
+        timer_last_pass = _number_value(timer_state.get("checked_at"))
         pass_boot = timer_state.get("boot_id")
         if isinstance(pass_boot, str):
             timer_pass_boot = pass_boot
@@ -549,9 +551,9 @@ def tab_hygiene_status(registry: Path) -> dict[str, object]:
             timer_closed = len(closed)
     last_pass = None
     if keeper_ours and health is not None:
-        checked = health.get("checked_at")
-        if _is_number(checked):
-            last_pass = {"checked_at": float(checked)}
+        checked = _number_value(health.get("checked_at"))
+        if checked is not None:
+            last_pass = {"checked_at": checked}
             closed = health.get("closed_bare_shells")
             if isinstance(closed, list):
                 last_pass["closed_bare_shells"] = len(closed)
