@@ -636,14 +636,14 @@ def read_mode_walk(desk: Desk, api: PolishApi) -> None:
                   "return document.getElementById('todo-filter').getAttribute('data-read-mode') === 'fold' "
                   "&& document.getElementById('todo-filter-label').innerText.replace(/\\s+/g, ' ').trim() === 'Fold read' "
                   "&& document.getElementById('status').textContent.startsWith('Fold read:') "
-                  "&& lines.length > 0 && lines.every((line) => line.includes('read message')); }",
+                  "&& lines.length > 0 && lines.every((line) => line.includes('folded message')); }",
                   "Fold read by h drew no run line in All", seconds=30)
     found = read_mode(desk)
     desk.check(found["mode"] == "fold" and found["label"] == "Fold read", f"h did not move the button to Fold read: {found}")
     desk.check(str(found["status"]).startswith("Fold read:"), f"h did not say Fold read: {found['status']!r}")
     lines = found["lines"]
     assert isinstance(lines, list)
-    desk.check(len(lines) > 0 and all("read message" in str(line) for line in lines), f"Fold read by h drew no run line in All: {lines}")
+    desk.check(len(lines) > 0 and all("folded message" in str(line) for line in lines), f"Fold read by h drew no run line in All: {lines}")
     desk.shot("7-fold-read-all")
     to_threads(desk)
     found = read_mode(desk)

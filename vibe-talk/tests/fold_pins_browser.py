@@ -9,10 +9,10 @@ server's pins routes serve; the routes themselves are pinned over HTTP in
 `tests/pins.rs`). At 412x915 (phone, touch) and 1280x800 (desk, mouse), in
 light and dark:
 
-  sign in -> Fold read: one line "… 6 read messages, 1 pinned …" with two
+  sign in -> Fold read: one line "… 6 folded messages, 1 pinned …" with two
   distinct targets -> tap "1 pinned": only the pinned row stands revealed,
-  between collapsed separators "… 2 read messages …" and
-  "… 3 read messages …" -> tap the first separator's main line: its whole
+  between collapsed separators "… 2 folded messages …" and
+  "… 3 folded messages …" -> tap the first separator's main line: its whole
   segment opens, as before -> keyboard: Tab reaches the pinned button and
   Enter on it reveals only the pinned rows.
 
@@ -148,7 +148,7 @@ def walk_through(walk: Walk) -> None:
     walk.until("""() => [...document.querySelectorAll('#discord-log > li[data-read-run="head"]')]
       .some((li) => [...li.querySelectorAll('.read-run, .read-run-pins, .read-run-tail')]
         .filter((el) => !el.hidden).map((el) => el.textContent).join(' ')
-        .replace(/\u00a0/g, ' ').startsWith('… 6 read messages, 1 pinned'))""",
+        .replace(/\u00a0/g, ' ').startsWith('… 6 folded messages, 1 pinned'))""",
                "the fold did not name its pinned message")
     walk.shot("1-fold-with-pin")
     pins = page.evaluate("""() => {
@@ -162,8 +162,8 @@ def walk_through(walk: Walk) -> None:
     }""")
     walk.check(pins is not None and pins["hidden"] is False
                and pins["label"] == "Show 1 pinned message in this folded run"
-               and pins["text"] == "1 pinned" and pins["lineLabel"] == "Show 6 read messages"
-               and pins["lineText"] == "… 6 read messages," and pins["tailHidden"] is False
+               and pins["text"] == "1 pinned" and pins["lineLabel"] == "Show 6 folded messages"
+               and pins["lineText"] == "… 6 folded messages," and pins["tailHidden"] is False
                and str(pins["tailText"]).endswith("…"),
                f"the two targets are not distinct and labelled: {pins}")
     # `#1854`: the pinned target is the pinned words, inline in the sentence —
@@ -186,8 +186,8 @@ def walk_through(walk: Walk) -> None:
     shown = page.evaluate(SHOWN_JS)
     walk.check(shown == ["200", "202", "203", "206"], f"the pinned split shows {shown}")
     lines = page.evaluate(LINE_JS)
-    walk.check(len(lines) == 2 and str(lines[0]).replace("\u00a0", " ").startswith("… 2 read messages")
-               and str(lines[1]).replace("\u00a0", " ").startswith("… 3 read messages"),
+    walk.check(len(lines) == 2 and str(lines[0]).replace("\u00a0", " ").startswith("… 2 folded messages")
+               and str(lines[1]).replace("\u00a0", " ").startswith("… 3 folded messages"),
                f"the split separators say {lines}")
     walk.shot("2-pinned-split")
     # Tap the rest of the first separator: its whole segment opens.

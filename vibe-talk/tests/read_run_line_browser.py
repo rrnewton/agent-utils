@@ -4,7 +4,7 @@
 `#2419 vibe-talk-read-run-separator-over-label`. The owner, 2026-11-27: "Corrupt rendering of
 separator line . "23 read messages" not centered.. looks like separator line is rendered OVER the
 text labels." A folded run that holds pinned messages draws its sentence in pieces (`#1854`): the
-line "… N read messages,", the "M pinned" target and the days tail, with First 5 and Last 5 at the
+line "… N folded messages,", the "M pinned" target and the days tail, with First 5 and Last 5 at the
 margins of a long run (`#1718`). Its two dashed rules are the head row's own ::before and ::after.
 Row states draw on those same pseudo-elements: the pin edge, the read veil of a reply or of a row
 under a seam, the selection. Each made the rule `position: absolute`, so when the run's first

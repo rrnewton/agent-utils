@@ -4,7 +4,7 @@
 `#221 read-modes`. The owner opens a thread to read the agent's answer. The page lands on the
 thread's first unread message, unfolded, under the floating pill; and the Fold read toggle is binary
 Show read (off) and Fold read (on), its label fixed. The fake-DOM suite pins every branch. This proves what only a
-browser engine can: where the rows really are once laid out, that the "… N read messages …" line is
+browser engine can: where the rows really are once laid out, that the "… N folded messages …" line is
 a real 44px target drawn in place of a row's tile, and that a real tap on it opens the run without
 moving the reader.
 
@@ -18,7 +18,7 @@ touch) and 1280x800 (a desk, mouse) the walk is:
   button's whole name stacked in two short lines there -> Show read: pick the thread, which lands on the answer,
   unfolded, at the head of the list under the pill, with nothing collapsed -> back to All, tap the
   button on to Fold read, which names itself -> pick the thread again: its root at the head,
-  one line "… 45 read messages …" at least 44px tall and every point of it pressing it, the answer
+  one line "… 45 folded messages …" at least 44px tall and every point of it pressing it, the answer
   unfolded below in the upper half of the screen -> tap the line: the run opens where it is, the
   root unmoved, no message given the focus -> enter again and press Enter on the line: the run
   opens with the keyboard's focus on its first message -> tap the button back to Show read and enter
@@ -37,7 +37,7 @@ answer and the six messages after it, and says there is more, so the thread's ro
   sign in, open the channel in All, tap the button on to Fold read -> pick the thread, whose
   read the server holds back: the rows All holds are drawn at once and the page lands on the answer,
   unfolded, under the pill, with no root yet -> the read lands: the root at the head, the
-  "… 45 read messages …" line, the answer still unfolded below it in the upper half of the screen,
+  "… 45 folded messages …" line, the answer still unfolded below it in the upper half of the screen,
   each where the first walk found them in a thread entered with every row held.
 
 Pass --screenshots DIR to keep a PNG of each step for review; --web-root DIR to run the same walk
@@ -663,7 +663,7 @@ def walk(page: Page, touch: bool, size: str, shots: Path | None, collapsed: dict
           f"{size}: Fold read did not keep the root at the head: {root_top:.0f}px under {floating:.0f}px")
     check(m["heads"] == 1 and m["members"] == READ_REPLIES - 1,
           f"{size}: the run is {m['heads']} lines over {m['members']} hidden rows, not one over {READ_REPLIES - 1}")
-    check(m["lineText"] == f"… {READ_REPLIES} read messages …", f"{size}: the line says {m['lineText']!r}")
+    check(m["lineText"] == f"… {READ_REPLIES} folded messages …", f"{size}: the line says {m['lineText']!r}")
     line_height = number(m, "line", "height")
     check(line_height >= TARGET_PX, f"{size}: the line is {line_height:.1f}px tall, under a {TARGET_PX}px target")
     check(m["linePressable"] is True, f"{size}: a point of the line does not press it")
@@ -717,12 +717,12 @@ def walk(page: Page, touch: bool, size: str, shots: Path | None, collapsed: dict
         check(page.locator(peel).inner_text() == want_words, f"{size}: the peel says {page.locator(peel).inner_text()!r}")
         tap(page, peel, touch)
         page.wait_for_function(
-            f"() => document.querySelector('{head_line} .read-run')?.textContent.includes('{want} read messages')",
+            f"() => document.querySelector('{head_line} .read-run')?.textContent.includes('{want} folded messages')",
             timeout=5_000)
         peeled = measure(page)
         check(peeled["heads"] == 1 and peeled["members"] == want - 1,
               f"{size}: after peeling {edge} the run is {peeled['heads']} lines over {peeled['members']} hidden rows, not one over {want - 1}")
-        check(peeled["lineText"] == f"… {want} read messages …", f"{size}: the line says {peeled['lineText']!r} after peeling {edge}")
+        check(peeled["lineText"] == f"… {want} folded messages …", f"{size}: the line says {peeled['lineText']!r} after peeling {edge}")
     opened_out = page.evaluate(f"""() => [...document.querySelectorAll('#discord-log > li:not([data-read-run])')]
       .filter((li) => li.dataset.id !== '{ANSWER_ID}' && li.dataset.collapsed === 'false').length""")
     check(opened_out == 0, f"{size}: {opened_out} messages out of the fold are standing open")
@@ -915,7 +915,7 @@ def held_walk(page: Page, touch: bool, size: str, shots: Path | None, collapsed:
     found = {"root": number(m, "root", "start"), "line": number(m, "line", "top"), "answer": number(m, "answer", "top")}
     check(floating <= found["root"] <= floating + 16,
           f"{size}: the read behind the held rows left the root at {found['root']:.0f}px, not at the head under {floating:.0f}px")
-    check(m["lineText"] == f"… {READ_REPLIES} read messages …", f"{size}: the line says {m['lineText']!r}")
+    check(m["lineText"] == f"… {READ_REPLIES} folded messages …", f"{size}: the line says {m['lineText']!r}")
     check(m["answerFolded"] == "false", f"{size}: the read behind the held rows folded the answer")
     room = number(m, "areaBottom") - floating
     check(found["answer"] - floating <= room / 2,
