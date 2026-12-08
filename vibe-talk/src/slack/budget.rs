@@ -678,6 +678,16 @@ mod tests {
         assert!(Priority::Background > Priority::Crawl);
         // `#699 vt-send-priority`: a post and the reads it makes first come before a person's read.
         assert_eq!(Priority::of(ReadReason::Write), Priority::Write);
+        // `#2949 vibe-talk-channel-add-slow-slack-timeout`: a person is waiting on the add
+        // check and on the channel browser, so both spend the whole ceiling; the listing
+        // refreshed behind the browser is background work and yields.
+        assert_eq!(Priority::of(ReadReason::AddCheck), Priority::Interactive);
+        assert_eq!(Priority::of(ReadReason::Directory), Priority::Interactive);
+        assert_eq!(
+            Priority::of(ReadReason::DirectoryRefresh),
+            Priority::Background
+        );
+        assert_eq!(Priority::of(ReadReason::Probe), Priority::Live);
         assert!(Priority::Write > Priority::Interactive);
         assert!(is_write("chat.postMessage") && is_write("conversations.mark"));
         assert!(!is_write("conversations.replies") && !is_write("conversations.history"));

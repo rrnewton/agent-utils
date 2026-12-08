@@ -4667,6 +4667,59 @@ async fn a_rate_limited_add_check_is_a_503_with_the_wait_and_adds_nothing() {
     assert!(store.added_channels().await.expect("not stored").is_empty());
 }
 
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: a check the service keeps waiting
+/// (queued behind its own rate-limit budget) must not hold the person past the add's
+/// patience: the add answers the retryable refusal inside it, and stores nothing.
+#[tokio::test(start_paused = true)]
+async fn an_add_check_kept_waiting_answers_inside_the_adds_patience() {
+    let (harness, store, _ids) = todo_harness();
+    let managed = ChannelId("3333333333333333995".to_owned());
+    harness
+        .discord
+        .enable_channel_registration(&managed, true, false);
+    harness
+        .discord
+        .set_probe_delay(std::time::Duration::from_secs(120));
+
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/v1/channels")
+        .header("authorization", format!("Bearer {WRITE_TOKEN}"))
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"source": "opaque-provider-reference", "label": "slow room"})
+                .to_string(),
+        ))
+        .expect("request");
+    let sent = tokio::time::Instant::now();
+    let response = harness
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router responds");
+    let took = sent.elapsed();
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    let body: Value = serde_json::from_slice(&bytes).expect("an error body");
+
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"], "channel_check_rate_limited");
+    let detail = body["detail"].as_str().expect("a detail");
+    assert!(detail.contains("It was not added"), "{detail}");
+    assert!(
+        took < std::time::Duration::from_secs(31),
+        "the add held the person for {took:?}"
+    );
+    assert_eq!(harness.discord.unregistration_calls(), vec![managed]);
+    assert!(store.added_channels().await.expect("not stored").is_empty());
+}
+
 /// `POST /api/v1/channels` for `source` through `router`, as a task of its own can send it.
 async fn post_add(
     router: axum::Router,

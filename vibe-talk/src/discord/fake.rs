@@ -96,6 +96,9 @@ struct State {
     registered_channel: Option<RegisteredChannel>,
     registration_calls: Vec<(String, String)>,
     registration_delay: Option<Duration>,
+    /// How long a reachability probe takes before it answers. `#2949
+    /// vibe-talk-channel-add-slow-slack-timeout`.
+    probe_delay: Option<Duration>,
     registrations_in_flight: usize,
     max_registrations_in_flight: usize,
     unregistration_calls: Vec<ChannelId>,
@@ -271,6 +274,12 @@ impl FakeDiscord {
     /// Delay each managed registration response, allowing concurrency tests to force overlap.
     pub fn set_channel_registration_delay(&self, delay: Duration) {
         self.lock().registration_delay = Some(delay);
+    }
+
+    /// Delay each reachability probe's answer, as a provider queueing the read would.
+    /// `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+    pub fn set_probe_delay(&self, delay: Duration) {
+        self.lock().probe_delay = Some(delay);
     }
 
     /// Most simultaneous managed registration calls observed by this fake.
@@ -1005,6 +1014,18 @@ impl ChatClient for FakeDiscord {
         answer.ok_or_else(|| {
             ChatError::Shape("the fake has no channel registration answer".to_owned())
         })
+    }
+
+    async fn probe_channel(
+        &self,
+        channel: &ChannelId,
+        limit: u16,
+    ) -> Result<Vec<Message>, ChatError> {
+        let delay = self.lock().probe_delay;
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
+        self.fetch_recent(channel, limit).await
     }
 
     fn supports_channel_discovery(&self) -> bool {

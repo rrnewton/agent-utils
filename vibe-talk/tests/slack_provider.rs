@@ -1434,7 +1434,14 @@ async fn discovery_keeps_slacks_listing_for_searches_that_follow() {
     assert_eq!(listings(), before + 3);
     tokio::time::sleep(Duration::from_millis(80)).await;
     ask().await.expect("page");
-    assert_eq!(listings(), before + 4, "a stale listing was used");
+    // `#2949 vibe-talk-channel-add-slow-slack-timeout`: past its keep, the listing is
+    // answered from the kept pages while the refresh runs behind the answer, so the
+    // listing count rises a moment later rather than on the searching person's wait.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while listings() < before + 4 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(listings(), before + 4, "the stale listing was never refreshed");
 }
 
 /// `#371 channel-search-hash`: an answer that fills part-way through a Slack page resumes inside it,
@@ -1473,6 +1480,117 @@ async fn paging_through_the_kept_listing_gives_every_conversation_once() {
         listings(),
         read,
         "walking the kept listing asked Slack again"
+    );
+}
+
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: the listing is asked for in pages of
+/// 200, the most `users.conversations` gives, so a first walk is half the calls it was.
+#[tokio::test]
+async fn discovery_asks_for_the_widest_listing_pages() {
+    let fake = Fake::start(directory_fixture(), 4).await;
+    let client = fake.client();
+    client
+        .discover_channels(&DirectoryRequest {
+            query: None,
+            cursor: None,
+            limit: 5,
+        })
+        .await
+        .expect("page");
+    let limits: Vec<String> = fake.with(|state| {
+        state
+            .requests
+            .iter()
+            .filter(|(method, _)| method == "users.conversations")
+            .map(|(_, params)| params.get("limit").cloned().unwrap_or_default())
+            .collect()
+    });
+    assert!(!limits.is_empty(), "no listing was asked for");
+    assert!(
+        limits.iter().all(|limit| limit == "200"),
+        "the listing was asked for in pages of {limits:?}"
+    );
+}
+
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: past its keep, a search is answered
+/// from the kept pages at once, not after Slack re-lists; the refresh lands behind it.
+#[tokio::test]
+async fn discovery_answers_from_a_stale_listing_without_waiting() {
+    let mut state = directory_fixture();
+    state.delay = Some(Duration::from_millis(300));
+    let fake = Fake::start(state, 50).await;
+    let client = fake.client().with_directory_keep(Duration::from_millis(50));
+    let request = DirectoryRequest {
+        query: Some("team".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    assert_eq!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("first search")
+            .entries
+            .len(),
+        10
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let began = Instant::now();
+    let answered = client.discover_channels(&request).await.expect("stale search");
+    assert_eq!(answered.entries.len(), 10);
+    assert!(
+        began.elapsed() < Duration::from_millis(200),
+        "the stale search waited {:?} on Slack",
+        began.elapsed()
+    );
+}
+
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: naming the group DMs a search
+/// returns does not serialize their member lookups behind one another.
+#[tokio::test]
+async fn discovery_names_group_dms_concurrently() {
+    let mut state = FakeState::default();
+    state.delay = Some(Duration::from_millis(250));
+    for i in 0..6 {
+        let id = format!("G0000MP{i:02}");
+        state.memberships.push(
+            json!({"id": id, "is_mpim": true, "name": format!("mpdm-ada--grace--alan-{i}")}),
+        );
+        state.members.insert(
+            id,
+            vec![
+                "UADA00001".to_owned(),
+                "UGRACE001".to_owned(),
+                "UALAN0001".to_owned(),
+            ],
+        );
+    }
+    for (id, name) in [
+        ("UADA00001", "Ada Lovelace"),
+        ("UGRACE001", "Grace Hopper"),
+        ("UALAN0001", "Alan Turing"),
+    ] {
+        state.users.insert(
+            id.to_owned(),
+            json!({"id": id, "name": "x", "profile": {"display_name": name, "real_name": name}}),
+        );
+    }
+    let fake = Fake::start(state, 50).await;
+    let client = fake.client();
+    let began = Instant::now();
+    let page = client
+        .discover_channels(&DirectoryRequest {
+            query: Some("grace".to_owned()),
+            cursor: None,
+            limit: 50,
+        })
+        .await
+        .expect("page");
+    assert_eq!(page.entries.len(), 6, "{:?}", page.entries);
+    assert!(
+        began.elapsed() < Duration::from_millis(1000),
+        "naming six group DMs took {:?}",
+        began.elapsed()
     );
 }
 
