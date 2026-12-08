@@ -279,7 +279,10 @@ pub fn remove_restore_units(registry: &Path, units: &[&str]) -> Result<bool> {
     }
     write_json_atomic(&path, &doc)?;
     let loaded = RestoreConfig::load(registry)?.units;
-    if units.iter().any(|unit| loaded.iter().any(|entry| entry == unit)) {
+    if units
+        .iter()
+        .any(|unit| loaded.iter().any(|entry| entry == unit))
+    {
         return Err(fail(format!(
             "{} did not reload without units {}",
             path.display(),
@@ -817,8 +820,7 @@ pub fn runner_verdict(facts: &RunnerFacts, registry: &Path) -> RunnerVerdict {
         let same_boot_pass = facts.timer_last_pass.filter(|_| !other_boot);
         let Some(passed_at) = same_boot_pass else {
             let detail = if other_boot {
-                "the timer's last pass belongs to another boot; it has not run this boot"
-                    .to_owned()
+                "the timer's last pass belongs to another boot; it has not run this boot".to_owned()
             } else if facts.timer_never_ran {
                 "the timer's pass has never run".to_owned()
             } else {
@@ -1076,8 +1078,8 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
     } else if let Some(problem) = &facts.verdict.problem {
         // Both runners active (#2878 S7): `tabs enable` refuses in
         // that state, so the fix names disabling one runner first.
-        let both_active = facts.runner["keeper"]["active"] == true
-            && facts.runner["timer"]["active"] == true;
+        let both_active =
+            facts.runner["keeper"]["active"] == true && facts.runner["timer"]["active"] == true;
         let fix = if both_active {
             format!(
                 "disable one runner: systemctl --user disable --now {} to keep the keeper, \
@@ -1249,8 +1251,7 @@ fn evaluate_check(facts: &CheckFacts) -> (Vec<CheckRow>, Vec<CheckRow>, Vec<Chec
                 ),
                 Some(match viewer.heal {
                     ViewerHeal::KeeperPass => {
-                        "recreate the viewer with one keeper pass: agentctl watch --once"
-                            .to_owned()
+                        "recreate the viewer with one keeper pass: agentctl watch --once".to_owned()
                     }
                     ViewerHeal::RestoreOnly => {
                         "recreate the viewer with agentctl restore (its headless-viewer rows \
@@ -1905,8 +1906,9 @@ fn clear_other_runner(
     want_timer: bool,
 ) -> std::result::Result<(), String> {
     if want_timer {
-        remove_restore_units(registry, &[KEEPER_UNIT])
-            .map_err(|error| format!("removing {KEEPER_UNIT} from restore.json units failed: {error}"))?;
+        remove_restore_units(registry, &[KEEPER_UNIT]).map_err(|error| {
+            format!("removing {KEEPER_UNIT} from restore.json units failed: {error}")
+        })?;
         match (facts.keeper_enabled, facts.keeper_serves) {
             (Some(true), Some(true)) => systemctl_ok(
                 &systemctl(host, &["disable", KEEPER_UNIT]),
@@ -3088,7 +3090,11 @@ mod tests {
         let verdict = runner_verdict(&timer, registry);
         assert_eq!(verdict.state, "off", "{verdict:?}");
         assert!(verdict.problem.as_deref().unwrap().contains("this boot"));
-        assert!(verdict.detail.contains("another boot"), "{}", verdict.detail);
+        assert!(
+            verdict.detail.contains("another boot"),
+            "{}",
+            verdict.detail
+        );
         timer.timer_never_ran = false;
         timer.timer_pass_boot = Some(BOOT.to_owned());
         assert_eq!(runner_verdict(&timer, registry).state, "on");
@@ -3118,7 +3124,11 @@ mod tests {
         let verdict = runner_verdict(&boot_both, registry);
         assert_eq!(verdict.state, "on", "{verdict:?}");
         assert!(
-            verdict.problem.as_deref().unwrap().contains("enabled for boot"),
+            verdict
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("enabled for boot"),
             "{verdict:?}"
         );
         let mut timer_boot_both = facts();
@@ -3129,7 +3139,11 @@ mod tests {
         let verdict = runner_verdict(&timer_boot_both, registry);
         assert_eq!(verdict.state, "on", "{verdict:?}");
         assert!(
-            verdict.problem.as_deref().unwrap().contains("enabled for boot"),
+            verdict
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("enabled for boot"),
             "{verdict:?}"
         );
         // A keeper enabled for another registry is no boot conflict.
@@ -3258,7 +3272,9 @@ mod tests {
         );
         // Evidence names total idle time and the grace it passed.
         assert!(
-            violations[0].evidence.contains("idle 900s, past the 600s grace"),
+            violations[0]
+                .evidence
+                .contains("idle 900s, past the 600s grace"),
             "{}",
             violations[0].evidence
         );
@@ -4146,9 +4162,12 @@ mod tests {
         // or replaces the tab through the ensure path; either is the
         // named remedy recreating the viewer.
         assert!(
-            client.writes.lock().unwrap().iter().any(|write| {
-                write.contains("w1:p5") || write == "create_tab_with_pane"
-            }),
+            client
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|write| { write.contains("w1:p5") || write == "create_tab_with_pane" }),
             "{:?}",
             client.writes.lock().unwrap()
         );

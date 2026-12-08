@@ -6051,9 +6051,8 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
             // check's unproven report, so neither loads it up front.
             match value.command {
                 Some(TabsCommand::Enable(enable)) => {
-                    let config = match crate::restore::RestoreConfig::load_for_watch(
-                        &args.registry,
-                    ) {
+                    let config = match crate::restore::RestoreConfig::load_for_watch(&args.registry)
+                    {
                         Ok(config) => config,
                         Err(error) => {
                             let next = "fix watch.json or restore.json in the registry, then rerun agentctl tabs enable";
@@ -6112,13 +6111,11 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     return Ok(report.exit_code);
                 }
                 Some(TabsCommand::Check(check)) => {
-                    let report = match crate::restore::RestoreConfig::load_for_watch(
-                        &args.registry,
-                    ) {
+                    let report = match crate::restore::RestoreConfig::load_for_watch(&args.registry)
+                    {
                         Ok(config) => {
-                            let client =
-                                HerdrClient::with_executable("direct", &args.herdr_bin)
-                                    .map_err(AgentError::from)?;
+                            let client = HerdrClient::with_executable("direct", &args.herdr_bin)
+                                .map_err(AgentError::from)?;
                             crate::tab_gardening::tabs_check(
                                 &client,
                                 &args.registry,
@@ -9784,11 +9781,7 @@ mod tests {
     fn unit_dest_ignores_a_relative_xdg_config_home() {
         let home = Some(std::ffi::OsString::from("/home/tester"));
         assert_eq!(
-            unit_dest_from(
-                Some(std::ffi::OsString::from("/xdg/config")),
-                home.clone()
-            )
-            .ok(),
+            unit_dest_from(Some(std::ffi::OsString::from("/xdg/config")), home.clone()).ok(),
             Some(PathBuf::from("/xdg/config/systemd/user"))
         );
         assert_eq!(
