@@ -4648,44 +4648,44 @@ fn restore_teams_filters(raw: &[PathBuf]) -> Result<Vec<PathBuf>, Failure> {
 /// slot_box.by_default. A boxed start whose cwd names no slot refuses
 /// by name; it never starts unboxed by accident.
 fn resolve_boxing(
-    value: &Start,
+    inputs: &BoxingInputs,
     profile_write_sandbox: bool,
     profile_slot_isolation: Option<&str>,
     harness: &str,
     registry: &Path,
 ) -> Result<(Option<SlotLaunch>, Option<String>), Failure> {
     let mut unboxed_reason: Option<String> = None;
-    let slot = if value.project_box {
+    let slot = if inputs.project_box {
         Some(SlotLaunch {
-            slot: value
+            slot: inputs
                 .box_name
                 .clone()
-                .unwrap_or_else(|| value.agent.name.clone()),
-            isolation: value.box_isolation.clone(),
-            project: value.box_project.clone(),
+                .unwrap_or_else(|| inputs.agent_name.clone()),
+            isolation: inputs.box_isolation.clone(),
+            project: inputs.box_project.clone(),
             project_box: true,
-            box_writable: value.box_writable.clone(),
+            box_writable: inputs.box_writable.clone(),
             write_sandbox: profile_write_sandbox,
             source: Some("flag".to_owned()),
             ..SlotLaunch::default()
         })
-    } else if value.no_slot {
+    } else if inputs.no_slot {
         unboxed_reason = Some("explicit-opt-out".to_owned());
         None
-    } else if let Some(slot) = value.slot.clone() {
+    } else if let Some(slot) = inputs.slot.clone() {
         Some(SlotLaunch {
             slot,
-            isolation: value
+            isolation: inputs
                 .slot_isolation
                 .clone()
                 .or_else(|| profile_slot_isolation.map(str::to_owned)),
-            project: value.slot_project.clone(),
+            project: inputs.slot_project.clone(),
             write_sandbox: profile_write_sandbox,
             source: Some("flag".to_owned()),
             ..SlotLaunch::default()
         })
-    } else if value.slot_isolation.is_some() || value.slot_project.is_some() {
-        let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+    } else if inputs.slot_isolation.is_some() || inputs.slot_project.is_some() {
+        let slot = crate::subagents::slot_from_cwd(&inputs.cwd).ok_or_else(|| {
             Failure::Usage(
                 "--slot-isolation and --slot-project need a slot: pass --slot, or pass --cwd inside a slot (worktrees/slots/<name>)"
                     .to_owned(),
@@ -4693,8 +4693,8 @@ fn resolve_boxing(
         })?;
         Some(SlotLaunch {
             slot,
-            isolation: value.slot_isolation.clone(),
-            project: value.slot_project.clone(),
+            isolation: inputs.slot_isolation.clone(),
+            project: inputs.slot_project.clone(),
             write_sandbox: profile_write_sandbox,
             source: Some("flag".to_owned()),
             ..SlotLaunch::default()
@@ -4702,10 +4702,10 @@ fn resolve_boxing(
     } else if profile_write_sandbox {
         // #1205: the profile opted in and no --slot was given (a
         // profile forbids it): box to the slot --cwd sits in.
-        let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+        let slot = crate::subagents::slot_from_cwd(&inputs.cwd).ok_or_else(|| {
             Failure::Usage(format!(
                 "profile {:?} has write_sandbox: pass --cwd inside a slot (worktrees/slots/<name>) or drop the flag",
-                value.profile.as_deref().unwrap_or_default()
+                inputs.profile.as_deref().unwrap_or_default()
             ))
         })?;
         Some(SlotLaunch {
@@ -4715,8 +4715,8 @@ fn resolve_boxing(
             source: Some("profile".to_owned()),
             ..SlotLaunch::default()
         })
-    } else if crate::profiles::slot_box_config(&value.cwd, registry)?.by_default {
-        let slot = crate::subagents::slot_from_cwd(&value.cwd).ok_or_else(|| {
+    } else if crate::profiles::slot_box_config(&inputs.cwd, registry)?.by_default {
+        let slot = crate::subagents::slot_from_cwd(&inputs.cwd).ok_or_else(|| {
             Failure::Usage(
                 "slot_box.by_default is on: pass --cwd inside a slot (worktrees/slots/<name>), --slot SLOT, or --no-slot to launch unboxed"
                     .to_owned(),
@@ -4738,6 +4738,42 @@ fn resolve_boxing(
         )));
     }
     Ok((slot, unboxed_reason))
+}
+
+/// The start fields boxing resolution reads (#2889), copied out before
+/// the start flow moves the rest of `Start` apart.
+struct BoxingInputs {
+    slot: Option<String>,
+    no_slot: bool,
+    slot_isolation: Option<String>,
+    slot_project: Option<PathBuf>,
+    project_box: bool,
+    box_name: Option<String>,
+    box_isolation: Option<String>,
+    box_project: Option<PathBuf>,
+    box_writable: Option<String>,
+    cwd: PathBuf,
+    profile: Option<String>,
+    agent_name: String,
+}
+
+impl BoxingInputs {
+    fn from_start(value: &Start) -> Self {
+        Self {
+            slot: value.slot.clone(),
+            no_slot: value.no_slot,
+            slot_isolation: value.slot_isolation.clone(),
+            slot_project: value.slot_project.clone(),
+            project_box: value.project_box,
+            box_name: value.box_name.clone(),
+            box_isolation: value.box_isolation.clone(),
+            box_project: value.box_project.clone(),
+            box_writable: value.box_writable.clone(),
+            cwd: value.cwd.clone(),
+            profile: value.profile.clone(),
+            agent_name: value.agent.name.clone(),
+        }
+    }
 }
 
 fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, Failure> {
@@ -6495,7 +6531,7 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
                     )));
                 }
                 let (slot, unboxed_reason) = resolve_boxing(
-                    &value,
+                    &BoxingInputs::from_start(&value),
                     profile_write_sandbox,
                     profile_slot_isolation.as_deref(),
                     &harness,
@@ -10725,7 +10761,7 @@ mod tests {
             harness: &str,
             registry: &Path,
         ) -> (Option<SlotLaunch>, Option<String>) {
-            match resolve_boxing(start, profile, isolation, harness, registry) {
+            match resolve_boxing(&BoxingInputs::from_start(start), profile, isolation, harness, registry) {
                 Ok(resolved) => resolved,
                 Err(error) => panic!("resolution refused: {}", failure_message(&error)),
             }
@@ -10844,7 +10880,7 @@ mod tests {
                 "boxed launch supports claude, codex, muse, not \"agy\"; pass --no-slot to launch unboxed",
             ),
         ] {
-            let error = match resolve_boxing(&start(&arguments), profile, None, harness, &registry)
+            let error = match resolve_boxing(&BoxingInputs::from_start(&start(&arguments)), profile, None, harness, &registry)
             {
                 Err(error) => failure_message(&error),
                 Ok(_) => panic!("expected refusal for {arguments:?}"),
