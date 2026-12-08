@@ -3056,6 +3056,8 @@ async fn read_or_stand_in(
                             claim,
                             key,
                             held.messages.clone(),
+                            0,
+                            None,
                         );
                     } else {
                         drop(read);
@@ -3110,6 +3112,8 @@ async fn read_or_stand_in(
                             claim,
                             key,
                             Vec::new(),
+                            0,
+                            None,
                         );
                     }
                     _ => {
@@ -3356,6 +3360,7 @@ async fn publish_behind_page(
 /// served page's refresh does ([`publish_serve_corrections`]). Under the request's reason, giving
 /// up at the first rate limit: nobody waits on it, and live ingestion keeps the cache current
 /// meanwhile. `#622 cache-first-reads`.
+#[allow(clippy::too_many_arguments)]
 fn spawn_behind_cache_first(
     state: &AppState,
     channel: &ChannelId,
@@ -3364,6 +3369,8 @@ fn spawn_behind_cache_first(
     claim: RefreshClaim,
     key: RefreshKey,
     served: Vec<Message>,
+    attempt: u32,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     // `#1715 vibe-talk-refresh-refused-stale-page`: an owner-facing refresh, budgeted
     // ahead of live and background work with a reserved share, and patient — a hurried
@@ -3391,6 +3398,7 @@ fn spawn_behind_cache_first(
         hurried,
         async move {
             let _claim = claim;
+            let _permit = permit;
             let noted_ms = state
                 .message_cache
                 .cache()
@@ -3443,7 +3451,7 @@ fn spawn_behind_cache_first(
                             request.clone(),
                             retry_key,
                             retry_served,
-                            1,
+                            attempt + 1,
                         );
                     }
                 }
@@ -3505,7 +3513,7 @@ fn spawn_behind_cache_first(
                             request.clone(),
                             key.clone(),
                             served.clone(),
-                            1,
+                            attempt + 1,
                         );
                     } else {
                         state.refresh_schedule.note_outcome(&view_key, false);
@@ -3600,92 +3608,75 @@ fn spawn_behind_refresh_retry(
             let Some(claim) = state.message_cache.claim_refresh(key.clone()) else {
                 return;
             };
-            let _claim = claim;
             if allowed(&state, channel.as_str()).await.is_err() {
                 return;
             }
-            let generation = state.landed.generation();
-            let began_ms = crate::store::now_ms();
-            let fetch_began = std::time::Instant::now();
-            let _permit = state.refresh_schedule.retry_permit().await;
-            match state.chat.fetch_timeline(&channel, &request).await {
-                Ok(page) => {
-                    state.refresh_schedule.note_outcome(&view_key, true);
-                    note_upstream_read(&state.message_cache, &channel, &request, &page, began_ms);
-                    let owed = page.owed_threads.clone();
-                    let retry_served = page.messages.clone();
-                    let retry_key = key.clone();
-                    // Kept before publishing, as in the refresh this retries.
-                    let publish_page = page.clone();
-                    state.landed.keep(
-                        key,
-                        request.after.clone(),
-                        generation,
-                        crate::cache_first::LandedAnswer::Page(Box::new(
-                            crate::cache_first::LandedRead {
-                                page,
-                                position: None,
-                                began_ms,
-                                fetch_began,
-                            },
-                        )),
-                    );
-                    publish_behind_page(
-                        &state,
-                        &channel,
-                        &request,
-                        &publish_page,
-                        &served,
-                        began_ms,
-                    )
-                    .await;
-                    publish_serve_corrections(&state, &channel, served).await;
-                    if !owed.is_empty() {
-                        state.refresh_schedule.note_refusal(&view_key);
-                        spawn_behind_refresh_retry(
-                            state.clone(),
-                            channel.clone(),
-                            request.clone(),
-                            retry_key,
-                            retry_served,
-                            attempt + 1,
-                        );
-                    }
-                }
-                Err(error) => {
-                    if stand_in_for(&OpError::Chat(error.clone())).is_none() {
-                        // Refused-class, as behind a cache-first answer: kept past
-                        // one poll for the next read to answer with, never retried.
+            // The retry reads as the refresh it retries: through the same
+            // behind-read machinery, so a forward read resumes from its
+            // cursor as the foreground read did (`#2848 cache-miss-at-once`:
+            // a plain timeline fetch of a generic forward cursor is refused
+            // by the provider, and the retry could never land), what it
+            // brings fills the copy under the server's own refresher grant,
+            // and its outcome — landed, refused, failed, still owed — is
+            // kept, published and bounded exactly as a poll-driven refresh's
+            // is, with this attempt spent.
+            let resumed = match request.after.as_deref() {
+                Some(raw) => match crate::timeline_forward::decode(
+                    raw,
+                    &channel,
+                    request.view,
+                    request.thread_id.as_deref(),
+                ) {
+                    Ok(resumed) => Some(resumed),
+                    Err(_) => {
                         state.refresh_schedule.note_outcome(&view_key, false);
-                        note_refresh_failure(&state, &view_key, &OpError::Chat(error.clone()));
-                        if channel_blocked(&state, &channel, &served).await {
-                            for was in served {
-                                state.live.publish_correction(
-                                    &channel,
-                                    crate::live::LiveKind::Delete,
-                                    was.clone(),
-                                    &was,
-                                );
-                            }
-                        }
                         state.landed.keep_for(
                             key,
                             request.after.clone(),
-                            generation,
-                            crate::cache_first::LandedAnswer::Refused(OpError::Chat(error)),
+                            state.landed.generation(),
+                            crate::cache_first::LandedAnswer::Refused(OpError::CursorMismatch),
                             crate::cache_first::OLDER_KEPT,
                         );
                         return;
                     }
-                    if error.never_sent() {
-                        state.refresh_schedule.note_refusal(&view_key);
-                    } else {
-                        state.refresh_schedule.note_outcome(&view_key, false);
-                        note_refresh_failure(&state, &view_key, &OpError::Chat(error.clone()));
-                    }
-                    spawn_behind_refresh_retry(state, channel, request, key, served, attempt + 1);
-                }
-            }
+                },
+                None => None,
+            };
+            let timeline_read = if resumed.is_some() {
+                crate::cache::observe::TimelineRead::Forward
+            } else {
+                crate::cache::observe::TimelineRead::Newest
+            };
+            let read = UpstreamTimeline {
+                state: state.clone(),
+                channel: channel.clone(),
+                request: request.clone(),
+                resumed,
+                held: (request.view == crate::threads::TimelineView::Flat
+                    && state.message_cache.serve_enabled())
+                .then(|| {
+                    std::sync::Arc::clone(&state.message_cache)
+                        as std::sync::Arc<dyn crate::held_replies::HeldReplies>
+                }),
+                shadow: None,
+                fill: state.message_cache.begin(
+                    &crate::cache::FillGrant::server(crate::cache::ServerFill::Refresher),
+                    &channel,
+                ),
+                timeline_read,
+            };
+            let permit = state.refresh_schedule.retry_permit().await;
+            spawn_behind_cache_first(
+                &state,
+                &channel,
+                &request,
+                read,
+                claim,
+                key,
+                served,
+                attempt,
+                Some(permit),
+            );
         },
     ))));
 }
