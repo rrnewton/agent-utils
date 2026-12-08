@@ -399,6 +399,30 @@ impl Generation {
     }
 }
 
+/// The generation tokens an agent record carries, parsed or not: its
+/// `token`, its revive edge, and its former tokens (#2743 r9). A
+/// record that fails generation parsing still names generations a
+/// stored error may quote.
+fn record_tokens(value: &Value) -> Vec<String> {
+    let mut tokens = Vec::new();
+    if let Some(token) = text(value, "token") {
+        tokens.push(token.to_owned());
+    }
+    if let Some(token) = text(value, "revived_from") {
+        tokens.push(token.to_owned());
+    }
+    if let Some(former) = value.get("former_tokens").and_then(Value::as_array) {
+        tokens.extend(
+            former
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|token| !token.is_empty())
+                .map(str::to_owned),
+        );
+    }
+    tokens
+}
+
 /// One rename alias record: `old` reaches `new` (generation `token`) until `expires`.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Alias {
@@ -421,6 +445,10 @@ pub(crate) struct Registry {
     pub(crate) revive_journals: Vec<(String, String)>,
     /// Incomplete restarts: (agent name, old token).
     pub(crate) restart_journals: Vec<(String, String)>,
+    /// Generation tokens no structured entry carries, collected for masking
+    /// (#2743 r9): journal `new_token`s, abandoned revive attempts' tokens,
+    /// and token fields whose structured parse failed.
+    pub(crate) loose_tokens: Vec<String>,
     /// Whether the registry directory does not exist, so no agent can be resolved.
     pub(crate) missing_root: bool,
     /// What could not be read, one line each.
@@ -428,12 +456,13 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
-    /// Every generation token this snapshot carries (#2743 r8): live
+    /// Every generation token this snapshot carries (#2743 r8/r9): live
     /// and archived generations with their former and revive-edge
-    /// tokens, journal tokens, and alias tokens. Stored error text
-    /// masks against all of them, so an ambiguous candidate's token
-    /// cannot print raw. Longest first, so a dashed token replaces
-    /// before any shorter token it contains.
+    /// tokens, journal tokens (old and new), abandoned attempts'
+    /// tokens, alias tokens, and token fields of records that did not
+    /// parse as generations. Stored error text masks against all of
+    /// them, so a candidate's token cannot print raw. Longest first,
+    /// so a dashed token replaces before any shorter token it contains.
     fn known_tokens(&self) -> Vec<String> {
         let mut tokens: Vec<String> = Vec::new();
         for generation in self.live.iter().chain(&self.archived) {
@@ -449,6 +478,7 @@ impl Registry {
         tokens.extend(self.revive_journals.iter().map(|(_, token)| token.clone()));
         tokens.extend(self.restart_journals.iter().map(|(_, token)| token.clone()));
         tokens.extend(self.aliases.iter().map(|alias| alias.token.clone()));
+        tokens.extend(self.loose_tokens.iter().cloned());
         tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         tokens.dedup();
         tokens
@@ -480,9 +510,12 @@ impl Registry {
                                 None,
                             ) {
                                 Some(generation) => registry.live.push(generation),
-                                None => registry
-                                    .problems
-                                    .push(format!("agent {name}: its record has no name or token")),
+                                None => {
+                                    registry.loose_tokens.extend(record_tokens(&value));
+                                    registry.problems.push(format!(
+                                        "agent {name}: its record has no name or token"
+                                    ));
+                                }
                             }
                         }
                         Err(error) => registry.problems.push(format!("agent {name}: {error}")),
@@ -506,10 +539,9 @@ impl Registry {
                         (path.clone(), None)
                     };
                     if let Ok(value) = read_document(&record) {
-                        if let Some(generation) =
-                            Generation::from_document(&value, queue, Some(entry.clone()))
-                        {
-                            registry.archived.push(generation);
+                        match Generation::from_document(&value, queue, Some(entry.clone())) {
+                            Some(generation) => registry.archived.push(generation),
+                            None => registry.loose_tokens.extend(record_tokens(&value)),
                         }
                     }
                 }
@@ -524,6 +556,9 @@ impl Registry {
                 for name in names {
                     match read_document(&aliases.join(&name)) {
                         Ok(value) => {
+                            if let Some(token) = text(&value, "token") {
+                                registry.loose_tokens.push(token.to_owned());
+                            }
                             if let (Some(old), Some(new), Some(token), Some(expires)) = (
                                 text(&value, "old"),
                                 text(&value, "new"),
@@ -551,6 +586,9 @@ impl Registry {
             Ok(names) => {
                 for name in names {
                     if let Ok(value) = read_document(&renames.join(&name)) {
+                        if let Some(token) = text(&value, "token") {
+                            registry.loose_tokens.push(token.to_owned());
+                        }
                         if let (Some(old), Some(new), Some(token)) = (
                             text(&value, "old"),
                             text(&value, "new"),
@@ -575,6 +613,14 @@ impl Registry {
                 Ok(names) => {
                     for name in names {
                         if let Ok(value) = read_document(&journals.join(&name)) {
+                            // The candidate generation is `new_token`; collect both
+                            // journal tokens for masking even when the structured
+                            // journal entry cannot be formed (#2743 r9).
+                            for key in ["old_token", "new_token"] {
+                                if let Some(token) = text(&value, key) {
+                                    registry.loose_tokens.push(token.to_owned());
+                                }
+                            }
                             if let (Some(agent), Some(old_token)) =
                                 (text(&value, "name"), text(&value, "old_token"))
                             {
@@ -590,6 +636,41 @@ impl Registry {
                 }
                 Err(error) => registry.problems.push(format!(
                     "the registry's {kind} journals cannot be listed: {error}"
+                )),
+            }
+        }
+        // Abandoned revive/restart attempts keep their journal and candidate
+        // record as evidence; their old and new tokens are generations a
+        // stored error may quote, so collect them for masking (#2743 r9).
+        for (directory, kind) in [(".revives", "revive"), (".restarts", "restart")] {
+            let abandoned = root.join(directory).join(".abandoned");
+            if !abandoned.is_dir() {
+                continue;
+            }
+            match entry_names(&abandoned) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let attempt = abandoned.join(&entry);
+                        if !attempt.is_dir() {
+                            continue;
+                        }
+                        for file in ["abandoned.json", "journal.json"] {
+                            if let Ok(value) = read_document(&attempt.join(file)) {
+                                for key in ["old_token", "new_token"] {
+                                    if let Some(token) = text(&value, key) {
+                                        registry.loose_tokens.push(token.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(value) = read_document(&attempt.join("operation/new/agent.json"))
+                        {
+                            registry.loose_tokens.extend(record_tokens(&value));
+                        }
+                    }
+                }
+                Err(error) => registry.problems.push(format!(
+                    "the registry's abandoned {kind} attempts cannot be listed: {error}"
                 )),
             }
         }

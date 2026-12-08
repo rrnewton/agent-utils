@@ -1064,3 +1064,169 @@ fn stranded_ambiguous_candidate_tokens_mask_in_text_and_json() {
         report.text
     );
 }
+
+#[test]
+fn stranded_journal_candidate_tokens_mask_in_stored_errors() {
+    // #2743 r9 R9-1(a): a revive journal's candidate generation
+    // (`new_token`) is collected for masking, snapshot-wide, even
+    // though no live or archived generation carries it yet.
+    let fixture = Fixture::new("journalcand");
+    let (state, registry) = (fixture.state(), fixture.registry());
+    bridge(&state, "coord");
+    agent(&registry, "coord", "1-1", json!({}));
+    agent(&registry, "lane", "base111", json!({}));
+    write_json(
+        &registry.join(".revives").join("old111x.json"),
+        &json!({"name": "other", "old_token": "old111x", "new_token": "candnew9"}),
+    );
+    write_json(
+        &registry.join(".restarts").join("old222x.json"),
+        &json!({"name": "other2", "old_token": "old222x", "new_token": "rstnew77"}),
+    );
+    let old = NOW - 24 * 60 * MINUTE;
+    let stuck = key(31);
+    write_json(
+        &state.join("requests").join(format!("{stuck}.json")),
+        &bound(
+            request(
+                &stuck,
+                "submitting",
+                old,
+                Some("candidate candnew9 refused; restart rstnew77 also named"),
+            ),
+            "lane",
+            "base111",
+        ),
+    );
+    let report = report(&state, &registry, &options(true));
+    let entry = report.document["stranded"]
+        .as_array()
+        .expect("stranded")
+        .iter()
+        .find(|entry| entry["key"] == stuck)
+        .expect("entry");
+    let last_error = entry["last_error"].as_str().expect("last_error");
+    for token in ["candnew9", "rstnew77"] {
+        assert!(
+            last_error.contains(&crate::subagents::token_marker(token)),
+            "{last_error}"
+        );
+        assert!(!last_error.contains(token), "{last_error}");
+        assert!(!report.text.contains(token), "{}", report.text);
+        assert!(
+            report.text.contains(&crate::subagents::token_marker(token)),
+            "{}",
+            report.text
+        );
+    }
+}
+
+#[test]
+fn stranded_abandoned_attempt_tokens_mask_in_stored_errors() {
+    // #2743 r9 R9-1(b): tokens kept as evidence under
+    // `.revives/.abandoned/*` (abandoned.json, journal.json, and the
+    // candidate record) mask in stored error text.
+    let fixture = Fixture::new("abandonedcand");
+    let (state, registry) = (fixture.state(), fixture.registry());
+    bridge(&state, "coord");
+    agent(&registry, "coord", "1-1", json!({}));
+    agent(&registry, "lane", "base111", json!({}));
+    let attempt = registry
+        .join(".revives")
+        .join(".abandoned")
+        .join("old333x-4242");
+    write_json(
+        &attempt.join("abandoned.json"),
+        &json!({"name": "gone", "old_token": "old333x", "new_token": "abandnew7"}),
+    );
+    write_json(
+        &attempt.join("journal.json"),
+        &json!({"name": "gone", "old_token": "old333x", "new_token": "abandnew7"}),
+    );
+    write_json(
+        &attempt.join("operation/new/agent.json"),
+        &json!({"name": "gone", "token": "abandnew7", "lifecycle": "starting"}),
+    );
+    let old = NOW - 24 * 60 * MINUTE;
+    let stuck = key(32);
+    write_json(
+        &state.join("requests").join(format!("{stuck}.json")),
+        &bound(
+            request(
+                &stuck,
+                "submitting",
+                old,
+                Some("abandoned candidate abandnew7 of old333x refused the prompt"),
+            ),
+            "lane",
+            "base111",
+        ),
+    );
+    let report = report(&state, &registry, &options(true));
+    let entry = report.document["stranded"]
+        .as_array()
+        .expect("stranded")
+        .iter()
+        .find(|entry| entry["key"] == stuck)
+        .expect("entry");
+    let last_error = entry["last_error"].as_str().expect("last_error");
+    for token in ["abandnew7", "old333x"] {
+        assert!(
+            last_error.contains(&crate::subagents::token_marker(token)),
+            "{last_error}"
+        );
+        assert!(!last_error.contains(token), "{last_error}");
+        assert!(!report.text.contains(token), "{}", report.text);
+    }
+}
+
+#[test]
+fn stranded_unparsed_record_tokens_mask_in_stored_errors() {
+    // #2743 r9 R9-1(c): a live or archive record that does not parse
+    // as a generation (here: no name) still contributes its token
+    // fields to the masking set.
+    let fixture = Fixture::new("unparsedcand");
+    let (state, registry) = (fixture.state(), fixture.registry());
+    bridge(&state, "coord");
+    agent(&registry, "coord", "1-1", json!({}));
+    agent(&registry, "lane", "base111", json!({}));
+    write_json(
+        &registry.join("agents/ghost/agent.json"),
+        &json!({"token": "orphan99", "former_tokens": ["former88"]}),
+    );
+    write_json(
+        &registry.join("archive/ghost2-orphan77/agent.json"),
+        &json!({"token": "orphan77"}),
+    );
+    let old = NOW - 24 * 60 * MINUTE;
+    let stuck = key(33);
+    write_json(
+        &state.join("requests").join(format!("{stuck}.json")),
+        &bound(
+            request(
+                &stuck,
+                "submitting",
+                old,
+                Some("generations orphan99, former88 and orphan77 were named"),
+            ),
+            "lane",
+            "base111",
+        ),
+    );
+    let report = report(&state, &registry, &options(true));
+    let entry = report.document["stranded"]
+        .as_array()
+        .expect("stranded")
+        .iter()
+        .find(|entry| entry["key"] == stuck)
+        .expect("entry");
+    let last_error = entry["last_error"].as_str().expect("last_error");
+    for token in ["orphan99", "former88", "orphan77"] {
+        assert!(
+            last_error.contains(&crate::subagents::token_marker(token)),
+            "{last_error}"
+        );
+        assert!(!last_error.contains(token), "{last_error}");
+        assert!(!report.text.contains(token), "{}", report.text);
+    }
+}
