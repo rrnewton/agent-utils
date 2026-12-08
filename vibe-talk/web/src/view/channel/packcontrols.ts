@@ -258,8 +258,7 @@ function renderUnpackScope() {
 /** The reader chose how much of each thread stands open: kept, the cards drawn again in place. */
 function setUnpackScope(scope: string): void {
   cardPacking.setScope(scope);
-  renderUnpackScope();
-  redrawKeepingPlace();
+  redrawKeepingPlace(renderUnpackScope);
 }
 
 /** The reader's K: kept, the cards drawn again in place; no K, nothing changes. */
@@ -267,17 +266,19 @@ function setUnpackLastK(k: number): void {
   const before = cardPacking.lastK();
   cardPacking.setLastK(k);
   if (cardPacking.lastK() === before) { renderUnpackScope(); return; }
-  renderUnpackScope();
-  redrawKeepingPlace();
+  redrawKeepingPlace(renderUnpackScope);
 }
 
-/** The cards drawn again with the reader's place kept, as `setUnpackMode` keeps it. */
-function redrawKeepingPlace(): void {
+/** The cards drawn again with the reader's place kept, as `setUnpackMode` keeps it. The
+ * controls' own rendering rides inside the kept change: the scope line's coming and going
+ * grows and shrinks the heading, and the held card is measured before either. */
+function redrawKeepingPlace(controls?: () => void): void {
   cardsDrawn.forget();
-  if (!sideColumnUp()) return;
+  if (!sideColumnUp()) { if (controls) controls(); return; }
+  const change = () => { if (controls) controls(); renderSideColumn(); };
   const still = stillCardOnScreen();
-  if (still !== null) keepingCardStill(still, renderSideColumn);
-  else keepingCardPlace(renderSideColumn);
+  if (still !== null) keepingCardStill(still, change);
+  else keepingCardPlace(change);
 }
 
 /**
@@ -287,8 +288,7 @@ function redrawKeepingPlace(): void {
 
 function setUnpackMode(mode: string): void {
   cardPacking.setMode(mode, String(selectedChannelId()));
-  renderUnpackToggle();
-  redrawKeepingPlace();
+  redrawKeepingPlace(renderUnpackToggle);
 }
 
 /**

@@ -2885,6 +2885,13 @@ test("`#2691 vibe-talk-thread-list-pack-unpack-last-k`: Unpack is one Packed/Unp
   assert.equal(cssRules(CSS_CODE, '.side-cards[data-unpack] > .side-card-row[data-thread-read]').length, 0,
     "a state of the toggle greys read cards");
   assert.doesNotMatch(CSS_CODE, /data-unpack="unread"/, "the dropped state's rule is still in the stylesheet");
+  // The scope controls stand on their own heading line, the K field chip-sized, so the
+  // heading's chips keep the room (and the taps) they had.
+  assert.match(cssBlock("#side-heading"), /flex-wrap:\s*wrap/, "the heading cannot give the scope its line");
+  const scope = cssBlock("#side-unpack-scope");
+  assert.match(scope, /display:\s*inline-flex/);
+  assert.match(scope, /flex:\s*1 0 100%/);
+  assert.match(cssBlock("#side-unpack-k"), /width:\s*3em/, "the K field is not chip-sized");
   // Two columns' cards say no state.
   await press(page, page.el("side-scroll"), "u");
   assert.equal(list.getAttribute("data-unpack"), "unpacked");

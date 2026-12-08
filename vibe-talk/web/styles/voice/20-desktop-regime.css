@@ -1341,6 +1341,7 @@
 #side-heading {
   grid-row: 1;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
   box-sizing: border-box;
@@ -1366,6 +1367,30 @@
    the read mode took its place (`#432 read-mode-unify`). */
 #side-unpack {
   margin-inline-start: auto;
+}
+
+/* `#2691`: Unpacked's scope controls on their own heading line, at the chips' end: the
+   heading's first line keeps the room it had, and the K field is a chip-sized field. */
+#side-unpack-scope {
+  display: inline-flex;
+  flex: 1 0 100%;
+  order: 1;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.3rem;
+}
+
+#side-unpack-k {
+  width: 3em;
+  min-height: 1.75rem;
+  padding: 0.15rem 0.4rem;
+  background: var(--panel);
+  color: var(--ink);
+  border: 1px solid var(--edge);
+  border-radius: 999px;
+  font: inherit;
+  font-size: 0.8rem;
+  text-align: center;
 }
 
 /* `#404 threads-unpack-all`. A thread unpacked under its card: its rows are channel rows in the
@@ -2253,6 +2278,10 @@ li.discord-message[data-root-continuation] .thread-replies {
   /* The pair's two presses are the thumb targets the chip was (`#2691`). */
   #screen-main[data-columns="list"] .side-card-open-count,
   #screen-main[data-columns="list"] .side-card-unread-press {
+    min-height: 2.75rem;
+  }
+
+  #side-unpack-k {
     min-height: 2.75rem;
   }
 }
