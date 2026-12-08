@@ -238,14 +238,23 @@ def _check(root: Path, tmp_path: Path) -> dict[str, object]:
     # oracle's settled snapshot refuses after three unstable
     # enumerations while a single listing still answers, so a
     # pair read across a churn burst legitimately disagrees
-    # about liveness. Retry the pair until both editions read
-    # the same host state; judgment differences survive every
-    # retry and still fail.
+    # about liveness. Bracket the Rust read with two Python
+    # reads and judge by determinacy: a verdict whose reasons
+    # report a transient census failure (an exiting process
+    # either census could not read) is churn, not judgment, so
+    # that attempt retries. When every read in the bracket is
+    # determinate and the Rust verdict still differs, the
+    # editions really judge differently and the attempt fails
+    # at once. No duration is asserted; the attempt cap only
+    # bounds a host that never settles.
     actual: dict[str, object] = {}
     expected: dict[str, object] = {}
     compared = False
     bus_refused = False
-    for attempt in range(5):
+    for attempt in range(12):
+        before = _scrub(
+            _python(root, tmp_path, state_name=f"census-before-{attempt}.json")
+        )
         result = _rust(root, census_state=tmp_path / f"rust-census-{attempt}.json")
         if result.returncode != 0 and (
             "busctl unit listing failed" in result.stderr
@@ -268,13 +277,27 @@ def _check(root: Path, tmp_path: Path) -> dict[str, object]:
         )
         if actual == expected:
             return actual
-        time.sleep(1.0)
+
+        def transient(payload: dict[str, object]) -> bool:
+            return any(
+                "indeterminate" in reason
+                or "still exiting" in reason
+                or "census failed" in reason
+                for row in _rows(payload)
+                for reason in cast(list[str], row.get("reasons") or [])
+            )
+
+        if transient(before) or transient(actual) or transient(expected):
+            time.sleep(1.0)
+            continue
+        assert actual == expected
+        return actual
     if bus_refused and not compared:
         # The user bus never answered, so this host cannot read the
         # evidence the differential compares; skip rather than fail on it.
         pytest.skip(
             "the user-systemd bus did not answer the audit's unit listing "
-            "in 5 attempts, so the differential cannot be judged on this host"
+            "in 12 attempts, so the differential cannot be judged on this host"
         )
     assert actual == expected
     return actual

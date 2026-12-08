@@ -503,6 +503,7 @@ def _backend_or_skip() -> str:
         pytest.skip(f"no slot image backend on this host: {exc}")
 
 
+@pytest.mark.timeout(1800)
 def test_image_lifecycle_relocate_and_destroy(tmp_path: Path) -> None:
     backend = _backend_or_skip()
     control = tmp_path / "control"
@@ -561,6 +562,7 @@ def test_fails_after_both_images_are_mounted(tmp_path: Path) -> None:
 """
 
 
+@pytest.mark.timeout(1800)
 def test_a_test_failing_mid_mount_leaves_no_mount_or_loop_device(tmp_path: Path) -> None:
     """#1064 test-temp-and-mount-leaks: the teardown releases what a failed test mounted.
 

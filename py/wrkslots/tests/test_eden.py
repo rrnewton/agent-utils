@@ -4374,7 +4374,18 @@ def test_b2_unit_proof_finish_and_recovery_refuse_an_eden_row_before_the_eden_br
     )
     output = capsys.readouterr()
     assert code != 0
-    assert "slot-not-unit-proof-placed" in output.out + output.err
+    # Recover judges live validation-run evidence first on a churned
+    # host, so its refusal may name the unverifiable authority
+    # instead of the placement: either refusal is fail-closed and
+    # the invariants below (no sink reached, journal and hold stay,
+    # slot untouched) are the safety property. The placement
+    # refusal itself is pinned deterministically by the direct
+    # in-policy call above, which reads no host evidence.
+    refusal = output.out + output.err
+    assert (
+        "slot-not-unit-proof-placed" in refusal
+        or "validation-run authority is unverifiable" in refusal
+    ), refusal
     assert reached == []
     assert victim.read_text(encoding="utf-8") == "keep"
     assert journals[0].exists()

@@ -1569,8 +1569,22 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
         # before unmount reappears), so wait for the servers found now to exit.
         servers = _fuse_servers(image_file)
         subprocess.run(["fstrim", str(mount_point)], capture_output=True, check=False)
-        _run_on_host([shutil.which("fusermount") or "fusermount", "-u", str(mount_point)], anchor=image_file.parent)
-        _wait_until(lambda: not is_mounted(image_file, mount_point), 10)
+        # fusermount can stall for minutes on a loaded host while
+        # the FUSE server flushes, and it returns only when the
+        # unmount completes, so give the one call a generous
+        # timeout and judge by the mount leaving the table: a
+        # timed-out call whose mount is gone has succeeded.
+        try:
+            _run_on_host(
+                [shutil.which("fusermount") or "fusermount", "-u", str(mount_point)],
+                anchor=image_file.parent,
+                timeout=600,
+            )
+        except ImageError:
+            _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
+            if is_mounted(image_file, mount_point):
+                raise
+        _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
         # A copy of the mount in another namespace (a box's, or an unrelated one)
         # keeps the file system, and so its server, alive: detach such copies
         # when the servers do not exit promptly (at once from a coordinator box).
