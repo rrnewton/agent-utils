@@ -1,5 +1,5 @@
 ---
-title: 'serve-off-upstream-first: no deployment or token scope waits on upstream for a first row'
+title: 'serve-off-upstream-first: delete the mode — the cache is always open and always answers'
 status: open
 priority: 0
 issue_type: bug
@@ -12,19 +12,33 @@ updated_at: 2026-12-06T12:30:00-05:00
 
 # Description
 
-Found by the #2843 decoupling-invariant audit. Decoupled reads require `[message_cache] serve = true` (shipped default false, vibe-talk/src/config.rs:383) and a write-scope caller (`may_serve`, vibe-talk/src/ops.rs:571-573). With serving off, no cache table, or a read-scope token, timeline reads skip the stand-in entirely and await upstream directly (vibe-talk/src/ops.rs:1762, :1870-1880), so first-row latency is upstream latency. The owner's prime directive (refresh proportional to client-server round trip, independent of upstream) cannot hold only for operators who opted in.
+Found by the #2843 decoupling-invariant audit, and rescoped by the owner (2026-12-06): "remove those options to simplify. That pass-through mode has the worst of all worlds: the server is still a point of failure, and latency is bad. Make one GOOD default path where the server ALWAYS has its copy and ALWAYS answers from that cache."
+
+Today decoupled reads require `[message_cache] serve = true` (shipped default false, vibe-talk/src/config.rs:383), a cache table with `enabled = true`, and a write-scope caller (`may_serve`, vibe-talk/src/ops.rs:571-573). With serving off, no cache table, or a read-scope token, timeline reads skip the stand-in entirely and await upstream directly (vibe-talk/src/ops.rs:1762, :1870-1880), so first-row latency is upstream latency. The prime directive (refresh proportional to client-server round trip, independent of upstream) cannot hold only for operators who opted in.
+
+This issue deletes the mode: `[message_cache] enabled` and `serve` are removed; the cache is always open and always answers. `backfill = "full"` becomes the shipped default (it stays a setting; `max_days` and `max_megabytes` keep their bounds).
+
+What the full default costs a fresh small deployment, from the live cache's measured ~4,376 bytes per message all-in (77.8e6 for 17,757 messages): about 43.8 MB of disk per 10,000 messages (the measured 4,376 bytes per message), bounded by the shipped `max_megabytes` ceiling (256 MB, roughly 58,000 messages) with the oldest rows trimmed past it. Provider quota: the deep walk reads 100-row pages plus one read per thread found, paced at 6 reads a minute per provider by default and capped further by the provider backfill budgets (Slack 20/min, Discord 30/min), re-walking the hot stretch hourly, the recent stretch daily, and the whole history on a 72-hour cycle. A small channel's history is therefore on the order of an hour of background reads; the recurring re-walk is the steady price of a copy that stays proven.
 
 # Design
 
-Make the decoupled answer the default posture: a page read is answered from the server's copy at once whenever a copy exists and identity/access gates pass, with upstream behind it; the `serve` switch keeps governing only the proven-current serve if it must govern anything, or serving becomes default-on with the shadow evidence recorded. Read-scope callers get the same dated copy answer as write scope (the copy discloses nothing the token could not read upstream; fills remain write/server-owned). A server with no cache at all answers at once with a dated empty page and refreshes behind (see the cache-miss issue), rather than awaiting upstream. Operator migration: existing `serve = false` configs keep working; the change is what a page read waits on, said in the release notes and the cache status.
+Design first, reviewed before code (this issue is server and auth-adjacent and gates first; no focused land). The design note covers: every read of `enabled`, `serve` and `may_serve` and what each branch becomes; the read-scope security design; config compatibility; and the full-backfill default above. The direction is accepted with these rulings:
+
+- Security: the behind refresh is server-owned maintenance under a Refresher grant, at background budget priority, bounded by the schedule, single-flight and the provider budget; a read caller mints no grant. The tests must show a read-scope caller cannot steer what is fetched beyond the channels its token can read, a stream of read calls cannot make the refresh run more often than the schedule, and nothing a read caller triggers writes anything visible to it beyond its scope.
+- The owner's ERASE control stays, with no "off" state: erase wipes the copy and the server starts refilling at once (dated empty answers meanwhile, per #2848). An old sidecar off marker is honoured as an erase at startup, then cleared.
+- A deployment with no `storage.path` gets an ephemeral in-memory cache (status says so), so the invariant holds within the process.
+- Config: `enabled = false` is refused at startup by name (an operator may mean "never store on disk", a privacy intent that must not be silently overridden; the error names the setting and says to delete the line or use erase). `serve = false` is warned and ignored. True values are warned and ignored; an absent table means defaults. All of it goes in the CHANGELOG's 0.3.0 upgrade notes.
+- Sequencing: #2848 cache-miss-at-once lands before or with this, never this alone; two gated changes, #2848 first.
 
 # Acceptance Criteria
 
-- Load-invariant tests (fake upstream never answers): with serve off, with no cache table, and with a read-scope token, first render precedes any upstream completion; upstream calls before first render: 0.
-- Cache fills remain ungranted to read-scope callers; no read-scope answer writes the cache.
-- The owner's cache off/erase switches still erase and stop serving at once.
-- Diagnostics/access lines keep saying where each answer came from (`served_from`).
+- No config can select pass-through behaviour: `enabled`/`serve` are gone from the resolved config, the cache opens on every deployment that can hold one, and every page read that the copy can answer is answered from it at once (load-invariant tests: fake upstream never answers; upstream completions before first render: 0).
+- Old configs: `enabled = false` refuses startup naming the setting (delete the line, or use erase); `serve = false` and the true values are accepted with one warning each; no table means the defaults (full backfill).
+- Read scope: a read-token read answers from the copy; its behind refresh fills under the server's Refresher grant (never a caller grant) at background budget priority. A stream of read calls starts no more refreshes than the schedule allows (counts asserted), fetches nothing beyond the channels the token can read, and writes nothing visible to it beyond its scope. TestRead behaviour is unchanged.
+- Backfill: a fresh deployment with no `[message_cache]` table walks older history by default (backfill reads counted > 0), and filling past a small `max_megabytes` keeps the file at or under the ceiling plus WAL slack (byte count asserted).
+- Erase wipes the copy and refilling starts at once with dated empty answers meanwhile; there is no off state to switch to, and an old off marker erases once at startup and clears.
+- Diagnostics and access lines keep saying where each answer came from (`served_from`), and client-config carries the cache status on every deployment.
 
 # Notes
 
-From the #2843 audit, V2, paths P1-P5, P7-P8, P13-P14. Related: #384 cache-serve (serving shipped off), #622 cache-first-reads, #1227 poll-storm-stale-thread. Deployment configs are unverified; the code default is the violation.
+From the #2843 audit, V2, paths P1-P5, P7-P8, P13-P14. Related: #384 cache-serve (serving shipped off), #622 cache-first-reads, #1227 poll-storm-stale-thread, #2848 cache-miss-at-once (sequencing). Deployment configs are unverified; the code default is the violation. The security part (read-scope funding) needs its own design review and a cold reviewer before code.
