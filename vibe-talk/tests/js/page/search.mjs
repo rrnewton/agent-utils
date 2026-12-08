@@ -3215,7 +3215,7 @@ test("`#2269`: the reach sentence stays while no server answer covers the whole 
 
   // The ask was refused for this channel.
   page = await foldPage("flat", false, wholeHistory());
-  page.serverSearch = async () => searchAnswer([], [{ ...wholeScope(), state: "not_searched", reason: "serve_off",
+  page.serverSearch = async () => searchAnswer([], [{ ...wholeScope(), state: "not_searched", reason: "not_kept",
     examined: 0, searched_back_to_ms: undefined, held_from_ms: undefined }]);
   await searchServer(page, "old theme");
   assert.match(page.el("search-empty").textContent, REACH, "a refused ask dropped the sentence");

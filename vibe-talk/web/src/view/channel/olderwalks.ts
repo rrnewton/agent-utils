@@ -364,7 +364,6 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
   const replyJumpTicket = { current: () => deps.replyJumpCurrent() };
   const SERVER_SEARCH_REASONS: Record<string, string> = {
     no_cache: "it keeps no copy",
-    serve_off: "answering from its copy is off",
     not_kept: "it keeps no copy of this channel",
     unverified: "its account is still being checked",
     suspended: "the chat service refused its credential",
