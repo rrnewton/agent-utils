@@ -4038,7 +4038,9 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
         if token.is_empty() || !text.contains(token) {
             return text.to_owned();
         }
-        let boundary = |c: Option<char>| !matches!(c, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+        // '-' delimits (worker-<token> replaces); alphanumerics do not.
+        let boundary =
+            |c: Option<char>| !matches!(c, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit());
         let mut out = String::with_capacity(text.len());
         let mut rest = text;
         while let Some(at) = rest.find(token) {
@@ -9525,6 +9527,7 @@ mod tests {
             "tokensList": [token],
             "headless": {"takeover": {"token": token}},
             "short": {"token": "200-2", "note": "generation 200-2 was replaced; x200-2 is a word"},
+            "edge": {"token": "abc123xy", "note": "abc123xy at start, worker-abc123xy mid, ends abc123xy"},
             "dashed": {"name": "my-worker", "archive": format!("/r/archive/my-worker-{token}")},
             "error": format!("generation {token} was replaced; see .revives/abc123xy/new/agent.json"),
             "message_id": token,
@@ -9568,6 +9571,14 @@ mod tests {
                 .unwrap()
                 .contains(&crate::subagents::token_marker("abc123xy")),
             "{shown}"
+        );
+        // String edges and dash-adjacent occurrences replace too.
+        assert_eq!(
+            parsed["edge"]["note"],
+            json!(format!(
+                "{m} at start, worker-{m} mid, ends {m}",
+                m = crate::subagents::token_marker("abc123xy")
+            ))
         );
         assert_eq!(parsed["message_id"], json!(token));
         assert_eq!(parsed["token_env"], json!("AGENT_TOKEN"));

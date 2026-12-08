@@ -974,10 +974,12 @@ fn stranded_text_last_error_masks_known_tokens_like_json() {
         text.contains(&crate::subagents::token_marker("abc123xy")),
         "{text}"
     );
+    // The known token replaces first (dash delimits), leaving the
+    // abandon suffix visible: marker-4242, as in JSON.
     assert!(
         text.contains(&format!(
-            ".abandoned/{}/state.json",
-            crate::subagents::token_marker("abc123xy-4242")
+            ".abandoned/{}-4242/state.json",
+            crate::subagents::token_marker("abc123xy")
         )),
         "{text}"
     );
@@ -992,4 +994,73 @@ fn stranded_text_last_error_masks_known_tokens_like_json() {
     );
     assert!(text.contains("x200-2 is a word"), "{text}");
     assert!(!text.contains("generation abc123xy"), "{text}");
+}
+
+#[test]
+fn stranded_ambiguous_candidate_tokens_mask_in_text_and_json() {
+    // #2743 r8 R8-4: stored error text masks against every
+    // generation token in the registry snapshot, including an
+    // ambiguous candidate the resolution never names as a token.
+    let fixture = Fixture::new("ambiguous");
+    let (state, registry) = (fixture.state(), fixture.registry());
+    bridge(&state, "coord");
+    agent(&registry, "coord", "1-1", json!({}));
+    agent(
+        &registry,
+        "lane-a",
+        "candaaa1",
+        json!({"revived_from": "base111"}),
+    );
+    agent(
+        &registry,
+        "lane-b",
+        "candbbb2",
+        json!({"revived_from": "base111"}),
+    );
+    let old = NOW - 24 * 60 * MINUTE;
+    let stuck = key(21);
+    write_json(
+        &state.join("requests").join(format!("{stuck}.json")),
+        &bound(
+            request(
+                &stuck,
+                "submitting",
+                old,
+                Some("candidate candbbb2 refused the prompt; candaaa1 also named"),
+            ),
+            "lane",
+            "base111",
+        ),
+    );
+    let report = report(&state, &registry, &options(true));
+    let entry = report.document["stranded"]
+        .as_array()
+        .expect("stranded")
+        .iter()
+        .find(|entry| entry["key"] == stuck)
+        .expect("entry");
+    assert_eq!(
+        entry["resolution"]["class"],
+        json!("ambiguous"),
+        "{}",
+        report.text
+    );
+    let last_error = entry["last_error"].as_str().expect("last_error");
+    assert!(
+        last_error.contains(&crate::subagents::token_marker("candbbb2")),
+        "{last_error}"
+    );
+    assert!(
+        last_error.contains(&crate::subagents::token_marker("candaaa1")),
+        "{last_error}"
+    );
+    assert!(!last_error.contains("candbbb2"), "{last_error}");
+    assert!(!report.text.contains("candbbb2"), "{}", report.text);
+    assert!(
+        report
+            .text
+            .contains(&crate::subagents::token_marker("candbbb2")),
+        "{}",
+        report.text
+    );
 }

@@ -189,7 +189,9 @@ fn replace_known_token(text: &str, token: &str) -> String {
     if token.is_empty() || !text.contains(token) {
         return text.to_owned();
     }
-    let boundary = |c: Option<char>| !matches!(c, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    // '-' delimits (worker-<token> replaces); alphanumerics do not.
+    let boundary =
+        |c: Option<char>| !matches!(c, Some(c) if c.is_ascii_lowercase() || c.is_ascii_digit());
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(token) {
@@ -426,6 +428,32 @@ pub(crate) struct Registry {
 }
 
 impl Registry {
+    /// Every generation token this snapshot carries (#2743 r8): live
+    /// and archived generations with their former and revive-edge
+    /// tokens, journal tokens, and alias tokens. Stored error text
+    /// masks against all of them, so an ambiguous candidate's token
+    /// cannot print raw. Longest first, so a dashed token replaces
+    /// before any shorter token it contains.
+    fn known_tokens(&self) -> Vec<String> {
+        let mut tokens: Vec<String> = Vec::new();
+        for generation in self.live.iter().chain(&self.archived) {
+            tokens.push(generation.token.clone());
+            tokens.extend(generation.former_tokens.iter().cloned());
+            tokens.extend(generation.revived_from.iter().cloned());
+        }
+        tokens.extend(
+            self.rename_journals
+                .iter()
+                .map(|(_, _, token)| token.clone()),
+        );
+        tokens.extend(self.revive_journals.iter().map(|(_, token)| token.clone()));
+        tokens.extend(self.restart_journals.iter().map(|(_, token)| token.clone()));
+        tokens.extend(self.aliases.iter().map(|alias| alias.token.clone()));
+        tokens.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        tokens.dedup();
+        tokens
+    }
+
     /// Read the registry at `root`. Nothing that cannot be read stops the reading; it is listed
     /// in [`Self::problems`].
     pub(crate) fn read(root: &Path) -> Self {
@@ -991,9 +1019,37 @@ struct Entry {
     from_bridge: bool,
     resolution: Resolution,
     evidence: Vec<Evidence>,
+    /// Every generation token in the registry snapshot, for masking
+    /// stored error text (#2743 r8).
+    known_tokens: Vec<String>,
 }
 
 impl Entry {
+    /// Stored error text as it may be shown (#2743 r7/r8): every
+    /// generation token in the registry snapshot replaces
+    /// boundary-delimited (any length), then the shared scan masks
+    /// token-shaped runs — unless --show-tokens was given. The JSON
+    /// redactor then sees the same masked text the operator reads.
+    fn masked_error(&self, error: &str) -> String {
+        if crate::cli::tokens_shown() {
+            return error.to_owned();
+        }
+        let mut masked = error.to_owned();
+        let mut known: Vec<&str> = self
+            .request
+            .target_token
+            .iter()
+            .map(String::as_str)
+            .collect();
+        known.extend(self.known_tokens.iter().map(String::as_str));
+        known.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        known.dedup();
+        for token in known {
+            masked = replace_known_token(&masked, token);
+        }
+        crate::subagents::display_token_shapes(&masked)
+    }
+
     fn document(&self, now_millis: u64) -> Value {
         json!({
             "key": self.request.key,
@@ -1012,7 +1068,12 @@ impl Entry {
             },
             "resolution": self.resolution.document(),
             "evidence": self.evidence.iter().map(|found| json!({"queue": found.queue, "state": found.state})).collect::<Vec<_>>(),
-            "last_error": self.request.delivery_error.as_deref().map(|error| one_line(error, ERROR_CHARS)),
+            "last_error": self.request.delivery_error.as_deref().map(|error| {
+                one_line(
+                    &self.masked_error(error),
+                    ERROR_CHARS,
+                )
+            }),
             "excerpt": self.request.excerpt,
         })
     }
@@ -1064,39 +1125,7 @@ impl Entry {
             ));
         }
         if let Some(error) = &self.request.delivery_error {
-            // Stored error text can embed a token value; mask it like
-            // printed JSON does: the entry's known tokens first
-            // (boundary-delimited, any length), then the shared scan,
-            // unless --show-tokens was given (#2743 r7).
-            let error = if crate::cli::tokens_shown() {
-                error.clone()
-            } else {
-                let mut known: Vec<&str> = self
-                    .request
-                    .target_token
-                    .iter()
-                    .map(String::as_str)
-                    .collect();
-                match &self.resolution {
-                    Resolution::Revived { chain, .. } => {
-                        known.extend(chain.iter().map(String::as_str));
-                    }
-                    Resolution::NameReused {
-                        recorded_token,
-                        current_token,
-                        ..
-                    } => {
-                        known.push(recorded_token);
-                        known.push(current_token);
-                    }
-                    _ => {}
-                }
-                let mut masked = error.clone();
-                for token in known {
-                    masked = replace_known_token(&masked, token);
-                }
-                crate::subagents::display_token_shapes(&masked)
-            };
+            let error = self.masked_error(error);
             lines.push(format!("  last error: {}", one_line(&error, ERROR_CHARS)));
         } else if self.request.waiting() {
             lines.push("  last error: none recorded (no delivery attempt yet)".to_owned());
@@ -1259,6 +1288,7 @@ pub(crate) fn report(state_root: &Path, registry_root: &Path, options: &Options)
             from_bridge,
             resolution,
             evidence,
+            known_tokens: registry.known_tokens(),
         }
     };
     let stranded: Vec<Entry> = requests
