@@ -889,7 +889,7 @@ def _hooks_trust_setting(value: object, label: str) -> str | None:
     """Validate one `muse_hooks_trust` value (#1932): fail closed."""
     if value is None:
         return None
-    if value not in ("decline", "trust"):
+    if not isinstance(value, str) or value not in ("decline", "trust"):
         raise AgentDeliveryError(
             f"{label} muse_hooks_trust must be \"decline\" or \"trust\", not {value!r}"
         )

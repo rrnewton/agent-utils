@@ -390,6 +390,12 @@ def test_hooks_trust_policy_precedence_and_fail_closed(tmp_path: Path) -> None:
     path.chmod(0o600)
     with pytest.raises(AgentDeliveryError, match="muse_hooks_trust must be"):
         hooks_trust_policy(tmp_path, registry, "own")
+    # A non-string value refuses too, never coercing.
+    document["profiles"]["own"]["muse_hooks_trust"] = True
+    path.write_text(json.dumps(document), encoding="utf-8")
+    path.chmod(0o600)
+    with pytest.raises(AgentDeliveryError, match="muse_hooks_trust must be"):
+        hooks_trust_policy(tmp_path, registry, "own")
 
 
 def test_permission_policy_keys_are_known_and_fail_closed(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
