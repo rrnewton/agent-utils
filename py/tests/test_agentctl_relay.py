@@ -20,7 +20,9 @@ from agentctl import relay
 from agentctl.client import CustomProcessIdentity
 from agentctl.sender_header import ancestry, boot_id
 
-from .test_herdr_subagents import setup
+from agentctl.subagents import ManagedAgents
+
+from .test_herdr_subagents import FakeManagedClient, setup
 
 pytestmark = pytest.mark.ordinary_environment
 
@@ -44,7 +46,7 @@ def _pin_sender(manager: object, name: str) -> None:
     manager._save(record)  # type: ignore[attr-defined]
 
 
-def _registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[ManagedAgents, FakeManagedClient]:
     manager, fake = setup(tmp_path, monkeypatch)
     manager.start("worker", cwd=str(tmp_path), brief="worker task")
     manager.start("sender", cwd=str(tmp_path), brief="sender task")
