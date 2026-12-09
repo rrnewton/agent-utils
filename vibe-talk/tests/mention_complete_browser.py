@@ -4,7 +4,9 @@
 `#2859 vibe-talk-composer-at-autocomplete`. The channel box offers the people who may be
 mentioned while an `@` token is being typed; a pick writes `@Name` and the send carries the
 real `<@id>` mention, which the sent row draws as the named profile link. A person only
-mentioned, never heard from, is not offered yet (that is the follow-up), an unpicked `@Name`
+mentioned, never heard from, is offered from the server's cache read (`#2870`)
+and sends as exactly one real mention; with that read unavailable the held
+authors stand alone, an unpicked `@Name`
 goes as typed, Escape closes only the popup, and the pick survives a reload in its draft.
 The popup stands in the top layer: opening and closing it moves the row being read by
 nothing, at phone and desk widths.
@@ -47,7 +49,7 @@ def rendered(text: str) -> str:
             f'<a class="mention" href="{PROFILE}" {LINK_ATTRS}>@Ada Lovelace</a>',
         )
         .replace(f"<@{BO_ID}>", '<span class="mention">@Bo</span>')
-        .replace(f"<@{CY_ID}>", '<span class="mention">@Cy</span>')
+        .replace(f"<@{CY_ID}>", f'<a class="mention" href="https://acme.slack.com/team/{CY_ID}" {LINK_ATTRS}>@Cy</a>')
     )
     return f"<p>{html}</p>"
 
@@ -67,6 +69,22 @@ class MentionCompleteApi(fixture.FakeApi):
         self.messages = [ada, bo, third]
         self.threads = []
         self.bodies: list[Json] = []
+        self.people_available = True
+        self.people_reads = 0
+
+    def extra_get(self, path: str, query: dict[str, list[str]]) -> tuple[int, Json] | None:
+        del query
+        if path.endswith("/mention-people"):
+            self.people_reads += 1
+            if not self.people_available:
+                return 404, {"error": "not_found", "detail": "an older server"}
+            at = int(fixture.EPOCH.timestamp() * 1000)
+            return 200, {"available": True, "people": [
+                {"id": BO_ID, "name": "Bo", "bot": True, "last_active_ms": at + 120_000},
+                {"id": ADA_ID, "name": "Ada Lovelace", "bot": False, "last_active_ms": at},
+                {"id": CY_ID, "name": "Cy", "bot": False, "last_active_ms": at},
+            ]}
+        return None
 
     def post(self, path: str, body: Json) -> tuple[int, Json]:
         if path.endswith("/reply"):
@@ -129,9 +147,10 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
     }""")
     box.click()
     page.keyboard.type("hi @")
-    until(page, POPUP_OPEN, f"{label}: the popup did not open on @")
-    check(row_names(page) == ["Bo", "Ada Lovelace"],
-          f"{label}: rows are {row_names(page)}, not Bo then Ada Lovelace")
+    until(page, "() => document.getElementById('mention-popup').children.length === 3",
+          f"{label}: the cache's silent person never joined the popup")
+    check(row_names(page) == ["Bo", "Ada Lovelace", "Cy"],
+          f"{label}: rows are {row_names(page)}, not Bo, Ada Lovelace, Cy")
     heights = page.evaluate(
         "() => [...document.getElementById('mention-popup').children]"
         ".map((row) => row.getBoundingClientRect().height)")
@@ -171,25 +190,42 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
           f"{label}: the popup moved the row being read: {before} -> {after}")
 
     page.keyboard.press("Enter")
-    until(page, "() => document.querySelectorAll('#discord-log a.mention').length >= 1",
+    until(page, f"() => document.querySelector('#discord-log a.mention[href=\"{PROFILE}\"]') !== null",
           f"{label}: the sent mention did not draw as a link")
     check(api.posted_texts() == [f"hi <@{ADA_ID}>"],
           f"{label}: the wire carried {api.posted_texts()}, not the real mention")
-    mention = page.locator("#discord-log a.mention").last
+    mention = page.locator(f'#discord-log a.mention[href="{PROFILE}"]').last
     check(mention.get_attribute("href") == PROFILE,
           f"{label}: mention href is {mention.get_attribute('href')}, not {PROFILE}")
     check((mention.text_content() or "").strip() == "@Ada Lovelace",
           f"{label}: mention label is {mention.text_content()!r}")
 
-    # Cy was only mentioned, never heard from: not offered yet, and an unpicked
-    # @Name goes exactly as typed.
+    # Cy was only mentioned, never heard from (`#2870`): offered from the
+    # server's cache, picked, and sent as exactly one real mention whose
+    # drawn row is the named link. An unpicked @Name still goes as typed.
     box.click()
     page.keyboard.type("hi @Cy")
-    until(page, POPUP_SHUT, f"{label}: a silent person was offered")
+    until(page, POPUP_OPEN, f"{label}: a silent person was not offered")
+    check(row_names(page) == ["Cy"], f"{label}: silent rows are {row_names(page)}")
+    page.keyboard.press("Enter")
+    until(page, "() => document.getElementById('channel-compose-text').value === 'hi @Cy '",
+          f"{label}: the silent pick did not write @Name")
+    page.keyboard.press("Enter")
+    until(page, "() => document.getElementById('channel-compose-text').value === ''",
+          f"{label}: the silent send did not clear the box")
+    check(api.posted_texts()[-1] == f"hi <@{CY_ID}>",
+          f"{label}: the wire carried {api.posted_texts()}, not one real mention")
+    check(api.posted_texts()[-1].count(f"<@{CY_ID}>") == 1, f"{label}: not exactly one mention")
+    until(page, "() => [...document.querySelectorAll('#discord-log a.mention')]"
+          ".some((a) => a.textContent.trim() === '@Cy')",
+          f"{label}: the silent mention did not draw as its named link")
+    box.click()
+    page.keyboard.type("hi @Nobody")
+    until(page, POPUP_SHUT, f"{label}: an unknown person was offered")
     page.keyboard.press("Enter")
     until(page, "() => document.getElementById('channel-compose-text').value === ''",
           f"{label}: the unpicked send did not clear the box")
-    check(api.posted_texts()[-1] == "hi @Cy",
+    check(api.posted_texts()[-1] == "hi @Nobody",
           f"{label}: an unpicked name was rewritten: {api.posted_texts()}")
 
     # Escape closes only the popup, and the pick survives a reload in its draft.
@@ -220,8 +256,10 @@ def walk(page: Page, api: MentionCompleteApi, label: str, touch: bool) -> str:
     return "popup ranks and narrows, Enter picks without sending, the wire carries <@id> and draws the named link, unpicked words go as typed, Escape stays in the box, and the pick survives a reload"
 
 
-def run(chromium: object, args: argparse.Namespace, label: str, width: int, height: int, touch: bool) -> str:
+def run(chromium: object, args: argparse.Namespace, label: str, width: int, height: int, touch: bool,
+        available: bool = True) -> str:
     api = MentionCompleteApi()
+    api.people_available = available
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
     server.daemon_threads = True
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -238,7 +276,23 @@ def run(chromium: object, args: argparse.Namespace, label: str, width: int, heig
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(f"http://127.0.0.1:{server.server_port}/", wait_until="load")
             open_main(page)
-            note = walk(page, api, label, touch)
+            if available:
+                note = walk(page, api, label, touch)
+            else:
+                # The read unavailable (an older server's 404): held authors
+                # exactly as #2859 delivered, the same rows and counts.
+                box = page.locator("#channel-compose-text")
+                box.click()
+                page.keyboard.type("hi @")
+                until(page, POPUP_OPEN, f"{label}: held authors were not offered")
+                until(page, "() => document.getElementById('mention-popup').children.length === 2",
+                      f"{label}: held rows changed count")
+                check(row_names(page) == ["Bo", "Ada Lovelace"],
+                      f"{label}: unavailable rows are {row_names(page)}")
+                check(api.people_reads >= 1, f"{label}: the read was never asked")
+                page.keyboard.type("Cy")
+                until(page, POPUP_SHUT, f"{label}: a silent person appeared without the read")
+                note = "unavailable read keeps the held authors exactly"
             check(not errors, f"{label}: the page threw: {errors}")
             context.close()
             return f"{label} {width}x{height}: {note}"
@@ -263,6 +317,7 @@ def main() -> int:
     with sync_playwright() as playwright:
         report.append(run(playwright.chromium, args, "phone", 412, 915, True))
         report.append(run(playwright.chromium, args, "desk", 1280, 800, False))
+        report.append(run(playwright.chromium, args, "unavailable", 412, 915, True, available=False))
     for line in report:
         print(line)
     print("mention_complete_browser: PASSED")
