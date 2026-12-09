@@ -1891,11 +1891,7 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
     let eden_in_image_mounts = match raw.get("eden_in_image_mounts") {
         None | Some(Value::Null) => None,
         Some(Value::Bool(value)) => Some(json!(value)),
-        Some(_) => {
-            return Err(
-                "configuration.eden_in_image_mounts must be a boolean".to_owned(),
-            )
-        }
+        Some(_) => return Err("configuration.eden_in_image_mounts must be a boolean".to_owned()),
     };
     if eden_in_image_mounts == Some(json!(true))
         && !matches!(raw.get("worktrees_image"), Some(Value::Object(_)))
@@ -2346,7 +2342,8 @@ mod tests {
         );
         assert!(validate_eden_mount_root(&json!("eden-mounts"), &root, None).is_err());
         assert!(
-            validate_eden_mount_root(&json!("/tmp/wrkslots-test/project/mounts"), &root, None).is_err()
+            validate_eden_mount_root(&json!("/tmp/wrkslots-test/project/mounts"), &root, None)
+                .is_err()
         );
     }
 

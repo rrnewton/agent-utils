@@ -1119,8 +1119,7 @@ pub(crate) fn eden_mount_root(cfg: &Cfg) -> PathBuf {
         return root.clone();
     }
     if cfg.eden_in_image_mounts {
-        return crate::worktrees_image::image_mount_dir(&cfg.control)
-            .join("eden-mounts");
+        return crate::worktrees_image::image_mount_dir(&cfg.control).join("eden-mounts");
     }
     use sha2::{Digest, Sha256};
     let digest = format!(
