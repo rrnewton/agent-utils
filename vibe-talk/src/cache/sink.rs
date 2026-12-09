@@ -4897,6 +4897,24 @@ fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Whether a freshly made fingerprint equals the recorded one, compared in
+/// constant time: the comparison must not say how much of a guess was right.
+/// (ring's slice comparison is deprecated as internal, so the fold is ours;
+/// the length is public — an HMAC's hex length says nothing.)
+fn hmac_matches(made: &str, recorded: &str) -> bool {
+    let (Some(made), Some(recorded)) = (hex_decode(made), hex_decode(recorded)) else {
+        return false;
+    };
+    if made.len() != recorded.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (made, recorded) in made.iter().zip(&recorded) {
+        difference |= made ^ recorded;
+    }
+    std::hint::black_box(difference) == 0
+}
+
 /// Whether `entry`'s running credential fingerprints to the account the file
 /// records for it (`#2962`): the recorded account is read through `account()`
 /// alone, so an erase pending or landed since answers no.
@@ -4918,7 +4936,7 @@ fn fingerprint_matches(cache: &MessageCache, entry: &crate::providers::ProviderE
             &account.account_id,
             account.workspace_id.as_deref(),
         )
-        .is_some_and(|made| made == hmac)
+        .is_some_and(|made| hmac_matches(&made, hmac))
 }
 
 /// The fingerprint record to write for a just-proven identity (`#2962`): the
@@ -4939,7 +4957,7 @@ fn fingerprint_record(
                     &identity.id,
                     identity.workspace.as_deref(),
                 )
-                .is_some_and(|made| made == hmac)
+                .is_some_and(|made| hmac_matches(&made, hmac))
             {
                 return Some(recorded.to_owned());
             }
