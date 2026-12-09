@@ -503,3 +503,33 @@ def test_validate_config_worktrees_image_machines_invalid(
     result = _rust(root)
     assert result.returncode == 1
     assert fragment in result.stderr
+
+
+def test_validate_config_in_image_mounts_match_python(tmp_path: Path) -> None:
+    mount_root = tmp_path / "project" / "worktrees" / ".slots-image" / "eden-mounts"
+    root = _root(
+        tmp_path,
+        "worktrees_image:\n"
+        "  path: worktrees.img\n"
+        "  size_bytes: 2147483648\n"
+        "eden_in_image_mounts: true\n"
+        "eden_mount_protocol: nfs\n"
+        f"eden_mount_root: {mount_root}\n",
+    )
+    result = _rust(root)
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout)
+    assert payload["eden_mount_root"] == str(mount_root)
+    assert payload["eden_in_image_mounts"] is True
+    assert payload["eden_mount_protocol"] == "nfs"
+    config = wrkslots_cli._load_config(str(root), None)
+    assert config.eden_mount_root == mount_root
+    assert config.eden_in_image_mounts
+    assert config.eden_mount_protocol == "nfs"
+
+    no_image = _root(tmp_path / "noimg", "eden_in_image_mounts: true\n")
+    refused = _rust(no_image)
+    assert refused.returncode != 0
+    assert "requires worktrees_image" in refused.stderr
+    with pytest.raises(wrkslots_cli.StateError, match="requires worktrees_image"):
+        wrkslots_cli._load_config(str(no_image), None)
