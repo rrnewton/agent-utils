@@ -582,7 +582,14 @@ def _browser_waits() -> "ModuleType":
 
 def _patient_waits(page: Page) -> None:
     """Stretch every explicit `wait_for_function` deadline on `page` by `WAIT_PATIENCE`, and
-    remember the condition of each wait, so a scene that times out can say which wait it was."""
+    remember the condition of each wait, so a scene that times out can say which wait it was.
+
+    Polled on an interval, never on animation frames (`#2851`): Playwright's default
+    `raf` polling re-evaluates only when the page produces a frame, and a page that has
+    settled — a dated page drawn, its loading spinner hidden, nothing animating — may
+    produce no further frames in headless Chromium, so a condition already true is
+    never observed and the wait times out over a correct page. Interval polling asks
+    the condition itself, which is what these waits mean."""
     wait = page.wait_for_function
 
     def patient(
@@ -594,7 +601,7 @@ def _patient_waits(page: Page) -> None:
     ) -> object:
         _LAST_WAIT[id(page)] = " ".join(str(expression).split())[:300]
         stretched = None if timeout is None else timeout * WAIT_PATIENCE
-        return wait(expression, arg=arg, timeout=stretched, polling=polling)
+        return wait(expression, arg=arg, timeout=stretched, polling=100 if polling is None else polling)
 
     setattr(page, "wait_for_function", patient)
 
