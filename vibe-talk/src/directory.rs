@@ -284,6 +284,44 @@ mod tests {
         assert_eq!(Kept::<u8, u8>::default().keep, DIRECTORY_KEEP);
     }
 
+    /// `#2963 vibe-talk-directory-cold-search`: a page past its fresh keep but inside
+    /// its stale horizon survives another page being kept: the stale serve judges its
+    /// age itself, so keeping a fresh page must not evict the stale one it may serve.
+    #[test]
+    fn a_stale_kept_answer_survives_a_fresh_one_being_kept() {
+        let kept: Kept<&str, u32> =
+            Kept::with_stale_horizon(Duration::from_millis(40), Duration::from_millis(500));
+        kept.put("a", 1);
+        std::thread::sleep(Duration::from_millis(60));
+        kept.put("b", 2);
+        assert_eq!(kept.get(&"a"), None, "a stale answer was given as fresh");
+        assert_eq!(
+            kept.get_kept(&"a").map(|(value, _)| value),
+            Some(1),
+            "the stale answer was evicted by keeping a fresh one"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+        kept.put("c", 3);
+        assert_eq!(
+            kept.get_kept(&"a"),
+            None,
+            "an answer past its stale horizon was kept"
+        );
+    }
+
+    /// `#2963 vibe-talk-directory-cold-search`: a bridge page carries no partial or
+    /// dated marking of ours; those are for a bounded walk on this side.
+    #[test]
+    fn a_bridge_page_is_neither_partial_nor_dated() {
+        let page = parse_directory_page(
+            &json!({"entries": [{"source": "s", "name": "x"}], "truncated": true}),
+            25,
+        )
+        .expect("valid page");
+        assert!(!page.partial);
+        assert_eq!(page.as_of_ms, None);
+    }
+
     #[test]
     fn kept_answers_are_bounded_and_the_oldest_goes_first() {
         let kept: Kept<usize, usize> = Kept::default();
