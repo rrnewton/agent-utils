@@ -116,7 +116,7 @@ them missing. Work through all of these in the same change:
    checker. Register the launcher in `validation/components.json` too. A
    command exposed through `common/bin` also needs its tracked symlink to
    `engine-resolver` there (the editions model above dispatches it; a
-   Rust-only one gets no Python entrypoint or per-tool engine variable) and,
+   Rust-only one gets no other-edition entrypoint or per-tool engine variable) and,
    when Rust-primary, a known-answer flow in the Rust-only functional smoke
    (`validation/rust-only/smoke.sh`, `FUNCTIONAL_BINARIES`, the container).
 6. Give the binary an embedded user guide in the crate and a rendered guide, so
