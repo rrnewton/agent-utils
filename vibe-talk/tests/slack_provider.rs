@@ -1732,9 +1732,10 @@ async fn discovery_names_group_dms_concurrently() {
     );
 }
 
-/// `#2949 vibe-talk-channel-add-slow-slack-timeout`: a browse that stops part-way through
-/// the listing leaves the rest warming behind it, so the search that follows is answered
-/// from kept pages instead of walking Slack page by page on the person's wait.
+/// `#2949 vibe-talk-channel-add-slow-slack-timeout`, bounded by `#2963
+/// vibe-talk-directory-cold-search`: a browse pays for one listing page, answers
+/// partial, and leaves the rest warming behind it, so the search that follows is
+/// answered from kept pages instead of walking Slack page by page on the person's wait.
 #[tokio::test]
 async fn discovery_warms_the_rest_of_the_listing_behind_a_browse() {
     let fake = Fake::start(directory_fixture(), 4).await;
@@ -1750,7 +1751,9 @@ async fn discovery_warms_the_rest_of_the_listing_behind_a_browse() {
         .await
         .expect("page");
     assert!(page.next_cursor.is_some(), "the browse ended the listing");
-    assert_eq!(listings(), 2, "the browse walked past its page");
+    assert!(page.partial, "the bounded browse did not say it is partial");
+    assert_eq!(page.entries.len(), 4, "the browse held back its page's entries");
+    assert_eq!(listings(), 1, "the browse walked past its page");
     // 21 memberships in pages of 4: six pages in all. The refresh the answer leaves
     // behind walks the rest; a second refresh finds every page fresh and asks nothing.
     client.refresh_channel_directory().await;
