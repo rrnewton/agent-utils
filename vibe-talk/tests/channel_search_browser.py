@@ -72,7 +72,8 @@ class SearchApi(kb.FakeApi):
             time.sleep(SLOW_SECONDS)
         wanted = query.get("q", [""])[0].strip().lstrip("#").strip().lower()
         names = [name for name in DIRECTORY if wanted in name.lower()]
-        entry = lambda n, name: {"source": f"C0000DIR{n:02d}", "name": name, "tracked": False, "channel_id": None}  # noqa: E731
+        def entry(n: int, name: str) -> dict[str, object]:
+            return {"source": f"C0000DIR{n:02d}", "name": name, "tracked": False, "channel_id": None}
         # `#2963 vibe-talk-directory-cold-search`: the "partial" search answers one
         # page partial and dated; its continuation, a beat later, completes it.
         if wanted == "partial":

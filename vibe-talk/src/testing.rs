@@ -1353,6 +1353,10 @@ impl crate::chat::ChatClient for CountingChat {
         self.inner.refresh_channel_directory().await;
     }
 
+    async fn warm_channel_directory(&self) {
+        self.inner.warm_channel_directory().await;
+    }
+
     fn added_channels_writable(&self) -> Option<bool> {
         self.inner.added_channels_writable()
     }

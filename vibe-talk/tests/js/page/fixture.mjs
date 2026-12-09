@@ -5785,6 +5785,11 @@ const TUNING_BANDS = {
   // choose from without covering the box's page, a query cap past any name's start, picks
   // enough for a long message's mentions and no unbounded list, and the popup's gap and
   // phone margin on the page's 4/8 scale (R10, R12).
+  // `#2963 vibe-talk-directory-cold-search`. Partial directory pages one search
+  // continues by itself: at least one (none would strand every partial answer
+  // on a manual press), few enough that a cold directory's completion stays a
+  // bounded walk of provider pages, never an open-ended one.
+  DIRECTORY_AUTO_CONTINUES: [1, 100, "partial directory pages one search continues by itself"],
   MENTION_POPUP_ROWS: [3, 12, "people one mention popup offers at once"],
   MENTION_QUERY_MAX: [8, 80, "characters of @ query the mention popup completes"],
   MENTION_PICKS_MAX: [8, 256, "picks one draft keeps for its send"],
