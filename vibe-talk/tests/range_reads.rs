@@ -220,8 +220,37 @@ async fn run(
     discord: &FakeDiscord,
 ) -> (Value, Value) {
     let sent_before = discord.fetch_count();
-    let (status, body) = get(router, &format!("{base}/{query}")).await;
-    let pages = plain.take();
+    // A page answer may be dated with its read behind it (`#2851
+    // page-route-cache-answer`): settle the way the page consumer
+    // does — re-read until nothing is pending and no refresh is
+    // outstanding — so the case records the landed answer and the
+    // whole upstream cost of reaching it, deterministically.
+    let mut pages = Vec::new();
+    let mut attempts = 0;
+    let (status, mut body) = loop {
+        let (status, body) = get(router, &format!("{base}/{query}")).await;
+        pages.extend(plain.take());
+        attempts += 1;
+        if (body["older_pending"] != true && body.get("refresh_failed").is_none())
+            || attempts > 2_000
+        {
+            break (status, body);
+        }
+        tokio::task::yield_now().await;
+    };
+    // The dated instant itself is wall-clock: record that the answer
+    // was dated, not when. Row versions are the same clock: record
+    // that a row carries one, not its value.
+    if body.get("as_of").is_some_and(Value::is_string) {
+        body["as_of"] = json!("<dated>");
+    }
+    if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+        for message in messages {
+            if message.get("observed_ms").is_some_and(Value::is_number) {
+                message["observed_ms"] = json!(1);
+            }
+        }
+    }
     let sent = discord.fetch_count() - sent_before;
     let case = json!({
         "query": query,

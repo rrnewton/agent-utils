@@ -2002,6 +2002,11 @@ enum OlderWalk {
     },
     /// The provider's own step at its own cursor.
     Provider,
+    /// A page step at the provider's own cursor, read with the page
+    /// route's own fetch (`#2851 page-route-cache-answer`): a provider
+    /// that writes only `fetch_page` refuses timeline reads, and its
+    /// page steps must still walk.
+    Page { before: MessageId },
 }
 
 impl OlderWalk {
@@ -2010,6 +2015,7 @@ impl OlderWalk {
             Self::Relist { .. } => "relist",
             Self::Served { .. } => "served",
             Self::Provider => "provider",
+            Self::Page { .. } => "page",
         }
     }
 }
@@ -2353,6 +2359,53 @@ fn publish_older_ends(
 /// The provider's own step for `walk` ([`OlderWalk::Served`] or [`OlderWalk::Provider`]):
 /// waiting out this server's own budget refusing a read up to `retries` times.
 #[allow(clippy::too_many_arguments)]
+/// One page step read with the page route's own fetch (`#2851
+/// page-route-cache-answer`): the over-fetch answers "is there more",
+/// the rows fill the copy as a `Before` page read, and the page is
+/// versioned as a step back is. What a timeline step's provider walk
+/// reads through `fetch_timeline`, this reads through `fetch_page`,
+/// so a provider that writes only the page fetch still steps.
+async fn page_walk(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelId,
+    request: &crate::threads::TimelineRequest,
+    before: &MessageId,
+) -> Result<
+    (
+        crate::threads::TimelinePage,
+        Option<crate::timeline_forward::GenericPosition>,
+    ),
+    OpError,
+> {
+    let began_ms = crate::store::now_ms();
+    let limit = usize::from(request.limit.max(1));
+    let probe = u16::try_from(limit.saturating_add(1)).unwrap_or(u16::MAX);
+    let fill = state.message_cache.begin_foreground(caller, channel);
+    let mut fetched = state
+        .chat
+        .fetch_page(channel, probe, Some(before), None)
+        .await?;
+    let has_more = fetched.len() > limit;
+    if let Some(fill) = fill {
+        fill.offer_page(crate::cache::observe::PageRead::Before, &fetched, has_more);
+    }
+    if has_more {
+        fetched.drain(..fetched.len() - limit);
+    }
+    let next_before = has_more
+        .then(|| fetched.first().map(|message| message.id.0.clone()))
+        .flatten();
+    let mut page = crate::threads::TimelinePage {
+        messages: fetched,
+        has_more,
+        next_before,
+        ..crate::threads::TimelinePage::default()
+    };
+    version_page(&mut page, began_ms, false);
+    Ok((page, None))
+}
+
 async fn provider_walk(
     state: &AppState,
     caller: crate::auth::Scope,
@@ -2391,6 +2444,10 @@ async fn provider_walk(
                 }
                 .run()
                 .await
+            }
+            OlderWalk::Page { before } => {
+                tally.pages += 1;
+                page_walk(state, caller, channel, request, before).await
             }
         };
         match read {
@@ -5900,11 +5957,13 @@ async fn page_step_back(
     let Some(chan) = state.message_cache.chan_key(&channel.id) else {
         return Ok(None);
     };
-    // The cursor row: from the copy, retrying the writer's transient
+    // The cursor row from the copy, retrying the writer's transient
     // refusals (a step must not fall through to an upstream page
-    // because the writer was mid-batch); blocked or unheld, one
-    // provider lookup resolves it, as a message lookup would, so a
-    // gated step still answers through the walk machinery.
+    // because the writer was mid-batch). Held, the step frames the
+    // served-cursor machinery; unheld or blocked, the plain id is
+    // the provider's own cursor, and the step walks it the way a
+    // timeline step with a backend cursor does — no lookup read is
+    // spent resolving what the walk's own page answers.
     let mut held_row = None;
     for _ in 0..5 {
         match state
@@ -5921,45 +5980,46 @@ async fn page_step_back(
             _ => tokio::task::yield_now().await,
         }
     }
-    let row = match held_row {
-        Some(row) => row,
-        None => match state
-            .chat
-            .fetch_messages(&channel.id, None, std::slice::from_ref(below_id))
-            .await
-        {
-            Ok(mut rows) if matches!(rows.first(), Some(crate::chat::Lookup::Found(row)) if row.id == *below_id) => {
-                match rows.remove(0) {
-                    crate::chat::Lookup::Found(row) => *row,
-                    _ => return Ok(None),
-                }
-            }
-            _ => return Ok(None),
-        },
-    };
-    let cursor = crate::timeline_served::encode(
-        &channel.id,
-        crate::threads::TimelineView::Main,
-        None,
-        std::slice::from_ref(&row),
-    )
-    .map_err(|_| OpError::CursorMismatch)?;
-    let Some(below) = crate::timeline_served::decode(
-        &cursor,
-        &channel.id,
-        crate::threads::TimelineView::Main,
-        None,
-    )
-    .map_err(|_| OpError::CursorMismatch)?
-    else {
-        return Ok(None);
-    };
-    let request = crate::threads::TimelineRequest {
-        view: crate::threads::TimelineView::Main,
-        thread_id: None,
-        before: Some(cursor),
-        after: None,
-        limit,
+    let (request, below) = match &held_row {
+        Some(row) => {
+            let cursor = crate::timeline_served::encode(
+                &channel.id,
+                crate::threads::TimelineView::Main,
+                None,
+                std::slice::from_ref(row),
+            )
+            .map_err(|_| OpError::CursorMismatch)?;
+            let Some(below) = crate::timeline_served::decode(
+                &cursor,
+                &channel.id,
+                crate::threads::TimelineView::Main,
+                None,
+            )
+            .map_err(|_| OpError::CursorMismatch)?
+            else {
+                return Ok(None);
+            };
+            (
+                crate::threads::TimelineRequest {
+                    view: crate::threads::TimelineView::Main,
+                    thread_id: None,
+                    before: Some(cursor),
+                    after: None,
+                    limit,
+                },
+                Some(below),
+            )
+        }
+        None => (
+            crate::threads::TimelineRequest {
+                view: crate::threads::TimelineView::Main,
+                thread_id: None,
+                before: Some(below_id.0.clone()),
+                after: None,
+                limit,
+            },
+            None,
+        ),
     };
     let to_page = |page: crate::threads::TimelinePage| {
         let has_more = page.has_more;
@@ -5982,21 +6042,28 @@ async fn page_step_back(
             older_pending: page.older_pending,
         }
     };
-    if let Some(page) = older_from_cache(state, caller, channel, &request, &below).await? {
-        return Ok(Some(to_page(page)));
+    if let Some(below) = &below {
+        if let Some(page) = older_from_cache(state, caller, channel, &request, below).await? {
+            return Ok(Some(to_page(page)));
+        }
     }
     let held: Option<std::sync::Arc<dyn crate::held_replies::HeldReplies>> =
         Some(std::sync::Arc::clone(&state.message_cache) as _);
-    let walk = match state
-        .message_cache
-        .relist_view(&channel.id, crate::threads::TimelineView::Main)
-    {
-        Some(view) => OlderWalk::Relist {
-            below: below.clone(),
-            view,
+    let walk = match &below {
+        Some(below) => match state
+            .message_cache
+            .relist_view(&channel.id, crate::threads::TimelineView::Main)
+        {
+            Some(view) => OlderWalk::Relist {
+                below: below.clone(),
+                view,
+            },
+            None => OlderWalk::Served {
+                below: below.clone(),
+            },
         },
-        None => OlderWalk::Served {
-            below: below.clone(),
+        None => OlderWalk::Page {
+            before: below_id.clone(),
         },
     };
     match older_step(state, caller, &channel.id, &request, walk, held).await? {
@@ -6009,8 +6076,12 @@ async fn page_step_back(
             Ok(Some(page))
         }
         OlderAnswer::Relisted => {
-            if let Some(page) = older_from_cache(state, caller, channel, &request, &below).await? {
-                return Ok(Some(to_page(page)));
+            if let Some(below) = &below {
+                if let Some(page) =
+                    older_from_cache(state, caller, channel, &request, below).await?
+                {
+                    return Ok(Some(to_page(page)));
+                }
             }
             Ok(Some(to_page(older_fallback(&request, false))))
         }
