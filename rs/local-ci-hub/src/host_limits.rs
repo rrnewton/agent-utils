@@ -27,8 +27,11 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+/// One gibibyte in bytes.
 pub const GIB: u64 = 1024 * 1024 * 1024;
+/// Default free-space floor for slot filesystems (50 GiB).
 pub const DEFAULT_FLOOR_BYTES: u64 = 50 * GIB;
+/// Environment variable naming the host-limits config file.
 pub const ENV_HOST_LIMITS_CONFIG: &str = "AGENT_UTILS_HOST_LIMITS_CONFIG";
 
 const BUILTIN_MAX_CONCURRENT: u64 = 1;
@@ -52,8 +55,11 @@ const KNOWN_KEYS: [&str; 8] = [
 /// that reader's effective values.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Reader {
+    /// The gate runner admitting a validation run.
     Run,
+    /// The cleanup sweep reaping finished runs.
     Sweep,
+    /// The doctor reporting effective limits.
     Doctor,
 }
 
@@ -72,19 +78,33 @@ impl Reader {
 /// Effective host limits after precedence and fallback rules.
 #[derive(Clone, Debug)]
 pub struct HostLimits {
+    /// The config file the values were read from.
     pub path: PathBuf,
+    /// Whether that file exists.
     pub file_present: bool,
+    /// The config schema version.
     pub version: u64,
+    /// Host cap on concurrent validation runs.
     pub max_concurrent_validation_runs: u64,
+    /// Host cap on pending cleanup debt.
     pub cleanup_pending_max: u64,
+    /// Minimum free bytes required on a slot filesystem.
     pub slot_fs_min_free_bytes: u64,
+    /// CPU quota for one run scope, in whole CPUs.
     pub cpu_quota_cpus: u64,
+    /// Memory cap for one run scope, in bytes.
     pub memory_max_bytes: u64,
+    /// PID cap for one run scope.
     pub pids_max: u64,
+    /// Directory holding run state.
     pub state_root: PathBuf,
+    /// Which source supplied each effective value.
     pub sources: BTreeMap<String, String>,
+    /// Non-fatal problems found while loading.
     pub warnings: Vec<String>,
+    /// Fatal problems found while loading.
     pub errors: Vec<String>,
+    /// Config keys this reader does not know.
     pub unknown_keys: Vec<String>,
 }
 
@@ -177,10 +197,12 @@ fn read_meminfo() -> String {
     std::fs::read_to_string("/proc/meminfo").unwrap_or_default()
 }
 
+/// Total physical memory in bytes, from /proc/meminfo.
 pub fn mem_total_bytes() -> u64 {
     mem_total_bytes_from(&read_meminfo())
 }
 
+/// Available physical memory in bytes, from /proc/meminfo.
 pub fn mem_available_bytes() -> u64 {
     mem_available_bytes_from(&read_meminfo())
 }
@@ -420,7 +442,7 @@ pub fn load_effective_at(
         return eff;
     }
     let builtin = builtins(mem_total);
-    let mut take_int = |eff: &mut HostLimits, key: &str, minimum: i64| {
+    let take_int = |eff: &mut HostLimits, key: &str, minimum: i64| {
         if !reader.wants(key) {
             return;
         }
@@ -576,7 +598,9 @@ pub fn clamp_request(requested: Option<u64>, ceiling: u64) -> (u64, &'static str
 /// Hard admission bounds after host/project precedence.
 #[derive(Clone, Copy, Debug)]
 pub struct AdmissionBounds {
+    /// Effective concurrent-run slots after precedence.
     pub slots: u32,
+    /// Which source bound the slot count.
     pub slots_bound_by: &'static str,
     /// Refuse when pending cleanup debt reaches this count.
     /// The host K is a refuse-at threshold (Python decide:
@@ -584,9 +608,11 @@ pub struct AdmissionBounds {
     /// allowed-count (refuse at project+1). The combined
     /// threshold is the stricter of the two, preserving both.
     pub cleanup_threshold: u64,
+    /// Effective slot-filesystem free-space floor in bytes.
     pub disk_floor_bytes: u64,
 }
 
+/// Combine project and host admission bounds, stricter wins.
 pub fn admission_bounds(
     project_slots: u32,
     project_cleanup: Option<u32>,
@@ -673,8 +699,11 @@ impl HostLimits {
 /// charges, or refuses admission.
 #[derive(Clone, Debug)]
 pub struct GateCount {
+    /// Live gate runs, when countable.
     pub runs: Option<u64>,
+    /// Configured gate cap, when readable.
     pub cap: Option<u64>,
+    /// Why a count is unknown, when it is.
     pub note: String,
 }
 
@@ -694,6 +723,7 @@ fn gate_slots_path() -> PathBuf {
     }
 }
 
+/// Count live gate runs at explicit paths (read-only).
 pub fn count_gate_runs_at(slots_path: &Path, admission_dir: Option<&Path>) -> GateCount {
     let cap = std::fs::read_to_string(slots_path)
         .ok()
@@ -734,6 +764,7 @@ pub fn count_gate_runs_at(slots_path: &Path, admission_dir: Option<&Path>) -> Ga
     }
 }
 
+/// Count live gate runs at the configured paths (read-only).
 pub fn count_gate_runs() -> GateCount {
     let dir = std::env::var_os("GATE_ADMISSION_DIR")
         .filter(|v| !v.is_empty())
@@ -837,10 +868,15 @@ pub fn format_rfc3339_utc(epoch: f64) -> String {
 }
 
 #[derive(Clone, Debug)]
+/// Deferral settings for the cleanup sweep.
 pub struct DeferSettings {
+    /// Directory of per-run deferral holds.
     pub holds_dir: String,
+    /// Directory of shared deferral holds.
     pub shared_holds_dir: String,
+    /// Root the holds directories resolve under.
     pub holds_root: String,
+    /// Command proving the host is quiet enough to sweep.
     pub quiet_command: String,
 }
 
@@ -907,6 +943,7 @@ fn defer_config_path() -> PathBuf {
     }
 }
 
+/// Load deferral settings from the configured paths.
 pub fn defer_settings() -> DeferSettings {
     defer_settings_from(&defer_config_path(), &gate_slots_path(), &|key| {
         std::env::var(key).ok()
@@ -1019,9 +1056,7 @@ fn hold_active(declaration: &Path, now: f64, shared: bool, root: &Path) -> Optio
     if ended && !in_window {
         return None;
     }
-    let Some(started) = started else {
-        return None;
-    };
+    let started = started?;
     let expiry = started + cap;
     if now >= expiry || started > now {
         return None;
@@ -1145,6 +1180,7 @@ pub fn sweep_deferral_with(
     (!sources.is_empty(), sources)
 }
 
+/// Whether the sweep defers now, with its reasons.
 pub fn sweep_deferral(now: f64) -> (bool, Vec<String>) {
     sweep_deferral_with(&defer_settings(), now, None)
 }
