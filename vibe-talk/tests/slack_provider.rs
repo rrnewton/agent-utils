@@ -1551,6 +1551,136 @@ async fn discovery_answers_from_a_stale_listing_without_waiting() {
     );
 }
 
+fn wide_directory_fixture() -> FakeState {
+    let mut state = FakeState::default();
+    for i in 0..32 {
+        state.memberships.push(
+            json!({"id": format!("C0000WIDE{i:02}"), "name": format!("team-{i}"), "is_private": false}),
+        );
+    }
+    state
+}
+
+/// `#2963 vibe-talk-directory-cold-search`: a cold search pays for one listing page
+/// on the person's path, answers partial with what that page held, and the walk
+/// finishes behind the answer: the same search then completes with no more calls
+/// than the one walk.
+#[tokio::test]
+async fn a_cold_search_answers_after_one_listing_page_and_completes_behind_it() {
+    let fake = Fake::start(wide_directory_fixture(), 4).await;
+    let client = fake.client();
+    let listings =
+        || fake.with(|state| state.calls.get("users.conversations").copied().unwrap_or(0));
+    let request = DirectoryRequest {
+        query: Some("team-3".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    let first = client.discover_channels(&request).await.expect("first page");
+    assert_eq!(listings(), 1, "the cold answer waited on more than one page");
+    assert!(first.partial, "the bounded answer did not say it is partial");
+    assert!(first.next_cursor.is_some(), "the bounded answer lost its continuation");
+    assert_eq!(
+        first
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["#team-3"],
+        "the first page's matches were not the answer"
+    );
+    client.refresh_channel_directory().await;
+    assert_eq!(listings(), 8, "the walk behind the answer re-asked for pages");
+    let mut names: Vec<String> = first.entries.into_iter().map(|entry| entry.name).collect();
+    let mut cursor = first.next_cursor;
+    while let Some(at) = cursor {
+        let page = client
+            .discover_channels(&DirectoryRequest {
+                query: Some("team-3".to_owned()),
+                cursor: Some(at),
+                limit: 50,
+            })
+            .await
+            .expect("continuation");
+        assert!(!page.partial, "a continuation over the kept listing stayed partial");
+        names.extend(page.entries.into_iter().map(|entry| entry.name));
+        cursor = page.next_cursor;
+    }
+    assert_eq!(names, ["#team-3", "#team-30", "#team-31"]);
+    assert_eq!(listings(), 8, "completing the search asked Slack again");
+}
+
+/// `#2963 vibe-talk-directory-cold-search`: a cold search whose matches sit on the
+/// last listing page answers partial with no entries — never a final "none" — and
+/// the continuation after the behind walk finds them.
+#[tokio::test]
+async fn a_cold_search_with_no_first_page_match_answers_partial_not_none() {
+    let fake = Fake::start(wide_directory_fixture(), 4).await;
+    let client = fake.client();
+    let listings =
+        || fake.with(|state| state.calls.get("users.conversations").copied().unwrap_or(0));
+    let first = client
+        .discover_channels(&DirectoryRequest {
+            query: Some("team-29".to_owned()),
+            cursor: None,
+            limit: 50,
+        })
+        .await
+        .expect("first page");
+    assert_eq!(listings(), 1);
+    assert!(first.entries.is_empty());
+    assert!(first.partial, "an empty partial answer read as a final none");
+    client.refresh_channel_directory().await;
+    let mut names = Vec::new();
+    let mut cursor = first.next_cursor;
+    while let Some(at) = cursor {
+        let page = client
+            .discover_channels(&DirectoryRequest {
+                query: Some("team-29".to_owned()),
+                cursor: Some(at),
+                limit: 50,
+            })
+            .await
+            .expect("continuation");
+        names.extend(page.entries.into_iter().map(|entry| entry.name));
+        cursor = page.next_cursor;
+    }
+    assert_eq!(names, ["#team-29"]);
+    assert_eq!(listings(), 8);
+}
+
+/// `#2963 vibe-talk-directory-cold-search`: an answer resting on a stale kept page
+/// is dated, and a fresh one is not.
+#[tokio::test]
+async fn a_stale_directory_answer_is_dated() {
+    let fake = Fake::start(directory_fixture(), 50).await;
+    let client = fake.client().with_directory_keep(Duration::from_millis(50));
+    let request = DirectoryRequest {
+        query: Some("team".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    let fresh = client.discover_channels(&request).await.expect("fresh");
+    assert_eq!(fresh.as_of_ms, None, "a fresh answer was dated");
+    assert!(!fresh.partial);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let stale = client.discover_channels(&request).await.expect("stale");
+    assert_eq!(stale.entries.len(), 10);
+    assert!(!stale.partial, "a complete stale answer read as partial");
+    let as_of = stale.as_of_ms.expect("the stale answer was not dated");
+    let now_ms = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_millis(),
+    )
+    .expect("ms fits");
+    assert!(
+        as_of <= now_ms && now_ms - as_of >= 50,
+        "as_of {as_of} does not date the kept page (now {now_ms})"
+    );
+}
+
 /// `#2949 vibe-talk-channel-add-slow-slack-timeout`: naming the group DMs a search
 /// returns does not serialize their member lookups behind one another.
 #[tokio::test]
