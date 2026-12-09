@@ -326,6 +326,7 @@ fn an_urgent_send_into_a_busy_pane_interrupts_and_stays_pending_with_its_reason(
         message: "pane did not become idle/done within 0s; last status=working".to_owned(),
         message_id: "urgent-busy".to_owned(),
         artifact: queue.join("inbox/urgent-busy.json"),
+        still_queued: true,
     };
     let error = manager
         .interrupt_then_deliver(
@@ -443,6 +444,7 @@ fn an_idle_only_urgent_retry_types_nothing_into_the_working_pane_the_interrupt_l
         message: "pane did not become idle/done within 0s; last status=working".to_owned(),
         message_id: "urgent-idleonly".to_owned(),
         artifact: queue.join("inbox/urgent-idleonly.json"),
+        still_queued: true,
     };
     let error = manager
         .interrupt_then_deliver(
@@ -539,6 +541,7 @@ fn an_urgent_retry_keeps_the_callers_lock_timeout_on_a_held_target_lock() {
         message: "pane did not become idle/done within 0s; last status=working".to_owned(),
         message_id: "urgent-retrylock".to_owned(),
         artifact: queue.join("inbox/urgent-retrylock.json"),
+        still_queued: true,
     };
     let error = std::thread::scope(|scope| {
         // Dropped when this closure ends, so the holder lets go and
@@ -624,6 +627,7 @@ fn an_urgent_send_that_never_queued_stays_a_pending_error() {
         ),
         message_id: String::new(),
         artifact: fixture.root.join("registry"),
+        still_queued: false,
     };
     let error = manager
         .interrupt_then_deliver(
@@ -1094,6 +1098,7 @@ fn an_urgent_prompt_delivered_before_the_interrupt_is_judged_at_entry() {
             .to_owned(),
         message_id: "urgent-entry".to_owned(),
         artifact: queue.join("inbox/urgent-entry.json"),
+        still_queued: true,
     };
     let result = manager
         .interrupt_then_deliver(
@@ -1148,6 +1153,7 @@ fn an_urgent_send_refuses_to_interrupt_for_a_lock_wait() {
         ),
         message_id: "urgent-lockwait".to_owned(),
         artifact: queue.join("inbox/urgent-lockwait.json"),
+        still_queued: true,
     };
     let total = Duration::from_secs(3);
     let clock = FakeClock::at(total);
@@ -1208,6 +1214,7 @@ fn an_urgent_send_refuses_to_interrupt_for_a_wrapped_held_lock() {
             .to_owned(),
         message_id: "urgent-wrapped".to_owned(),
         artifact: queue.join("inbox/urgent-wrapped.json"),
+        still_queued: true,
     };
     let total = Duration::from_secs(3);
     let clock = FakeClock::at(total);
@@ -1278,6 +1285,7 @@ fn a_wrapped_cancelled_target_lock_past_the_total_presses_no_escape() {
             .to_owned(),
         message_id: "urgent-wrapped".to_owned(),
         artifact: queue.join("inbox/urgent-wrapped.json"),
+        still_queued: true,
     };
     assert_eq!(
         agent::classify_pending(&pending.message),
@@ -1648,6 +1656,7 @@ fn an_urgent_send_presses_no_escape_when_the_pane_flips_to_a_question_under_the_
         message: "pane did not become idle/done within 0s; last status=working".to_owned(),
         message_id: "urgent-flipq".to_owned(),
         artifact: queue.join("inbox/urgent-flipq.json"),
+        still_queued: true,
     };
     let error = manager
         .interrupt_then_deliver(
@@ -1780,6 +1789,7 @@ fn an_urgent_send_with_only_a_sliver_of_time_presses_no_escape() {
         message: "pane did not become idle/done within 0s; last status=working".to_owned(),
         message_id: "urgent-sliver".to_owned(),
         artifact: queue.join("inbox/urgent-sliver.json"),
+        still_queued: true,
     };
     let error = manager
         .interrupt_then_deliver(
@@ -1833,6 +1843,7 @@ fn a_pressed_escape_that_stops_nothing_is_reported_as_pressed() {
         message: "pane did not become idle/done within 0s; last status=working".to_owned(),
         message_id: "urgent-pressed".to_owned(),
         artifact: queue.join("inbox/urgent-pressed.json"),
+        still_queued: true,
     };
     let clock = FakeClock::default();
     let error = manager
@@ -2000,6 +2011,7 @@ fn an_urgent_send_refuses_to_interrupt_over_a_stranded_or_stalled_paste() {
             message: "pane did not become idle/done within 0s; last status=working".to_owned(),
             message_id: id.to_owned(),
             artifact: path.clone(),
+            still_queued: true,
         };
         let error = manager
             .interrupt_then_deliver(

@@ -16852,6 +16852,7 @@ its drain would also type, so it was not queued",
                         ),
                         message_id: identifier.to_owned(),
                         artifact: queue.to_path_buf(),
+                        still_queued: agent::id_still_queued(queue, identifier),
                     },
                 )));
             }
@@ -16881,6 +16882,7 @@ its drain would also type, so it was not queued",
                     ),
                     message_id: identifier.to_owned(),
                     artifact: queue.join("failed").join(format!("{identifier}.json")),
+                    still_queued: agent::id_still_queued(queue, identifier),
                 },
             ))),
             Some(agent::QueueMessageState::Inflight) => Some(Err(AgentError::PossiblySubmitted(
@@ -16893,6 +16895,7 @@ its drain would also type, so it was not queued",
                     ),
                     message_id: identifier.to_owned(),
                     artifact: queue.join("inflight").join(format!("{identifier}.json")),
+                    still_queued: agent::id_still_queued(queue, identifier),
                 },
             ))),
             Some(agent::QueueMessageState::Cancelled) => {
@@ -16933,6 +16936,7 @@ its drain would also type, so it was not queued",
                     ),
                     message_id: identifier.to_owned(),
                     artifact: queue.to_path_buf(),
+                    still_queued: agent::id_still_queued(queue, identifier),
                 },
             ))),
         }
@@ -17000,6 +17004,7 @@ its drain would also type, so it was not queued",
                 ),
                 message_id: identifier.clone(),
                 artifact: artifact.clone(),
+                still_queued: agent::id_still_queued(&queue, &identifier),
             }))
         };
         // Why the prompt is pending decides whether an interrupt may help at
