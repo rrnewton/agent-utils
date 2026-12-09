@@ -2111,9 +2111,9 @@ fn translate_python_argv_routed(
         };
     }
     if cmd == "remove"
-        && rest.iter().any(|arg| {
-            arg == "--validate-complete" || arg == "--retire-absent-row"
-        })
+        && rest
+            .iter()
+            .any(|arg| arg == "--validate-complete" || arg == "--retire-absent-row")
     {
         // Validation removal and absent-row retirement stay with
         // the Python edition; refuse by name instead of clap's
