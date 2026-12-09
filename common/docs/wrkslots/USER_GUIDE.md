@@ -3695,9 +3695,13 @@ and already-landed drafts get no bundle or patch) against those
 drafts' maximal public ancestors with a per-commit patch for
 each unaccounted draft, and a working-copy patch — then read-back
 verifies the archive (every file re-hashed, the bundle
-unbundled into a scratch repository seeded with its public
-bases and checked for the exact node set, patches imported
-exactly where the chain is importable) under
+unbundled into a store-isolated scratch repository seeded with
+its public bases and checked for the exact node set, patches
+imported exactly in a second store-isolated scratch where the
+chain is importable; a draft or working-copy patch whose import
+proof is unavailable is recorded per item in the receipt and
+downgrades its result to `verified-downgraded`, never plain
+`verified`) under
 `<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/<checkout>-eden-<digest>/`
 with a `receipt.json` naming the coordinator, the basis and
 the verification result. Cache-glob and unchanged provisioned

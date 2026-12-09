@@ -468,6 +468,20 @@ def test_hidden_and_merge_drafts_salvaged(
     assert patch_results[hidden] == "import-verified"
     bundle_nodes = cast("list[str]", _obj(receipt, "bundle")["nodes"])
     assert set(bundle_nodes) == nodes
+    # The merge draft's patch proof is unavailable, so the
+    # receipt records a downgraded result with per-item proof
+    # levels instead of claiming full verification (#2824 cold
+    # review); removal still proceeded on the bundle proof.
+    assert receipt["result"] == "verified-downgraded"
+    verification = _obj(receipt, "verification")
+    assert verification["proof_level"] == "downgraded"
+    draft_levels = _obj(_obj(verification, "proof_levels"), "drafts")
+    assert draft_levels[merge] == "bundle-only"
+    assert draft_levels[hidden] == "import-verified"
+    merge_row = next(
+        item for item in _rows(receipt, "drafts") if item["node"] == merge
+    )
+    assert merge_row["proof"] == "bundle-only"
 
 
 def test_corrupted_bundle_refuses_and_keeps_everything(
@@ -528,6 +542,254 @@ def test_change_between_salvage_and_removal_refuses_then_rerun(
     assert len(changed) == 1
     receipt = json.loads(changed[0].read_text())
     assert receipt["result"] == "verified"
+
+
+def _salvage_direct(fixture: _Fixture) -> wrkslots_cli._EdenSalvageProof:
+    identity = wrkslots_cli._read_process_identity(os.getpid())
+    gate = wrkslots_cli._EdenSalvageGate("dead-liveness", None, identity)
+    proof = wrkslots_cli._salvage_eden_checkout(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        gate=gate, archive_root=None,
+    )
+    assert proof is not None
+    return proof
+
+
+def _visible_drafts(fixture: _Fixture, repo: Path) -> set[str]:
+    out = _run_sl(fixture.env, "-R", str(repo), "log", "-r", "draft()", "-T", "{node}\n")
+    return set(out.split())
+
+
+def test_verification_scratch_is_store_isolated_from_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The mount shares the backing store (sharedpath). Read-back
+    # verification must not write into that store: a hidden draft
+    # it imports stays hidden to the sibling backing repo, where
+    # a shared-store clone import would unhide it (#2824 cold
+    # review, #2948 class).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "h.txt").write_text("h\n")
+    fixture.sl("add", "h.txt")
+    hidden = fixture.commit("hidden draft")
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        slot="eden-a", checkout=fixture.record.checkouts[0], generation=1,
+    )
+    assert ledger is not None
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        dataclasses.replace(ledger, nodes=(hidden,)),
+    )
+    fixture.sl("hide", "-r", hidden)
+    fixture.sl("goto", fixture.base)
+    assert not wrkslots_cli._eden_scratch_isolated(fixture.mount)
+
+    def sibling_sets() -> tuple[set[str], set[str]]:
+        visible = _visible_drafts(fixture, fixture.backing)
+        every = set(_run_sl(
+            fixture.env, "-R", str(fixture.backing), "log", "--hidden",
+            "-r", "all()", "-T", "{node}\n",
+        ).split())
+        return visible, every
+
+    before = sibling_sets()
+    proof = _salvage_direct(fixture)
+    # The sibling backing repo sharing the mount's store sees no
+    # new visible drafts and no new objects after verification.
+    assert sibling_sets() == before
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified"
+
+
+def test_parent_unavailable_and_wc_patch_downgrade_proof_levels(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # With the draft's parent and the working-copy source
+    # revision unavailable in the isolated scratch (goto and
+    # pull both blocked for them), both items record downgraded
+    # proof, the overall result is verified-downgraded, and no
+    # check fails (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
+    (fixture.mount / "a.txt").write_text("wc\n")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified"
+
+    def no_pull(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "pull" in argv:
+            return (1, "", "pull blocked by test")
+        if "goto" in argv and argv[-1] in (fixture.base, draft):
+            return (1, "", "goto blocked by test")
+        return fixture.runner(argv)
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=no_pull,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] is None
+    assert verification["bundle"] == "verified"
+    assert verification["working_copy_patch"] == "sha256-only"
+    patches = cast("list[dict[str, object]]", verification["patches"])
+    assert patches == [{
+        "node": draft, "result": "bundle-only",
+        "reason": "parent unavailable in the verification scratch",
+    }]
+    assert verification["proof_level"] == "downgraded"
+    assert wrkslots_cli._eden_verification_result(verification) == (
+        "verified-downgraded"
+    )
+
+
+def test_wrong_patch_at_creation_fails_import_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A patch that was wrong when written (not merely corrupted
+    # afterwards) fails the import proof even when its recorded
+    # sha256 is updated to match, so the re-hash passes (#2824
+    # cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    draft_row = cast("list[dict[str, object]]", receipt["drafts"])[0]
+    patch_path = proof.archive_dir / _text(draft_row, "patch")
+    wrong = patch_path.read_bytes().replace(b"+draft", b"+wrong")
+    assert wrong != patch_path.read_bytes()
+    patch_path.write_bytes(wrong)
+    draft_row["patch_sha256"] = hashlib.sha256(wrong).hexdigest()
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=fixture.runner,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] == f"patch-import:{draft}"
+    assert wrkslots_cli._eden_verification_result(verification) == "failed"
+
+
+def test_failed_bundle_unbundle_fails_patch_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A failed bundle unbundle fails the proof; it never silently
+    # downgrades to a weaker reading (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("own draft")
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+
+    def no_unbundle(argv: Sequence[str]) -> tuple[int, str, str]:
+        if "unbundle" in argv and str(argv[-1]).endswith("drafts.bundle"):
+            return (1, "", "unbundle blocked by test")
+        return fixture.runner(argv)
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=no_unbundle,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] == "bundle-unbundle"
+    assert wrkslots_cli._eden_verification_result(verification) == "failed"
+
+
+def test_working_copy_patch_compare_includes_executable_bit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The patch-apply comparison compares executable bits, not
+    # only content: stripping the bit after import fails the
+    # working-copy patch check (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    target = fixture.mount / "a.txt"
+    target.write_text("two\n")
+    target.chmod(0o755)
+    proof = _salvage_direct(fixture)
+    receipt = wrkslots_cli._load_eden_receipt(proof.archive_dir)
+    assert receipt["result"] == "verified"
+
+    def strip_exec(argv: Sequence[str]) -> tuple[int, str, str]:
+        result = fixture.runner(argv)
+        if result[0] == 0 and "import" in argv and "--no-commit" in argv:
+            applied = Path(argv[2]) / "a.txt"
+            applied.chmod(0o644)
+        return result
+
+    verification = wrkslots_cli._verify_eden_archive(
+        proof.archive_dir, receipt, runner=strip_exec,
+        source=fixture.mount, full=True,
+    )
+    assert verification["failed_check"] == "working-copy-patch"
+    assert "executable" in str(verification["detail"])
+
+
+def test_verify_stage_refusal_finalizes_archive_without_staging(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A Refusal raised by the read-back itself (here a receipt
+    # manifest digest mismatch) finalizes the archive: no orphan
+    # .staging remains and the final receipt names the failed
+    # check (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+
+    def digest_refusal(*a: object, **k: object) -> object:
+        raise wrkslots_cli.Refusal(
+            "Eden salvage receipt at staging does not match its manifest digest"
+        )
+
+    monkeypatch.setattr(wrkslots_cli, "_verify_eden_archive", digest_refusal)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="receipt-digest"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.mount.is_dir()
+    salvage_parent = fixture.config.control / "wrkslots-salvage"
+    leftovers = [
+        path for path in salvage_parent.rglob("*")
+        if ".staging" in path.name
+    ]
+    assert leftovers == []
+    _path, receipt = _receipt(fixture)
+    assert receipt["result"] == "failed"
+    assert _obj(receipt, "verification")["failed_check"] == "receipt-digest"
+
+
+def test_failed_numbered_asides_are_not_proof_candidates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A .failed-2 aside is never a proof candidate, even when it
+    # is the newest archive-shaped directory (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    proof = _salvage_direct(fixture)
+    aside = proof.archive_dir.with_name(proof.archive_dir.name + ".failed-2")
+    shutil.copytree(proof.archive_dir, aside)
+    (aside / "files" / "notes.txt").write_text("aside\n")
+
+    found = wrkslots_cli._find_eden_salvage_proof(
+        fixture.config, fixture.record, fixture.record.checkouts[0],
+        (fixture.config.control,),
+    )
+    assert found is not None
+    assert found.archive_dir == proof.archive_dir
 
 
 def test_locked_window_change_refuses_without_salvaging_under_locks(

@@ -38156,6 +38156,190 @@ def _eden_verify_scratch(
     return scratch
 
 
+def _eden_scratch_isolated(path: Path) -> bool:
+    """Whether a verification scratch owns its Sapling store (#2824).
+
+    Sapling local clones share the source store through
+    `.hg/sharedpath`, so unbundle/goto/import in a clone writes
+    into the live store every sibling checkout sees (an imported
+    hidden draft becomes visible there). A scratch built with
+    `sl init` owns its store; this proves it before any write:
+    no sharedpath pointing outside the scratch, and a real store
+    directory that is not a symlink out of it. Anything that
+    cannot be proven isolated is not isolated.
+    """
+
+    try:
+        root = path.resolve()
+    except OSError:
+        return False
+    shared = path / ".hg" / "sharedpath"
+    if shared.exists() or shared.is_symlink():
+        try:
+            target_text = shared.read_text(
+                encoding="utf-8", errors="replace"
+            ).strip()
+        except OSError:
+            return False
+        if not target_text:
+            return False
+        target = Path(target_text)
+        if not target.is_absolute():
+            target = path / ".hg" / target
+        try:
+            resolved = target.resolve()
+        except OSError:
+            return False
+        if resolved != root and not resolved.is_relative_to(root):
+            return False
+    store = path / ".hg" / "store"
+    if store.is_symlink():
+        try:
+            resolved_store = store.resolve()
+        except OSError:
+            return False
+        if not resolved_store.is_relative_to(root):
+            return False
+    return store.is_dir()
+
+
+def _eden_source_store(source: Path) -> Path | None:
+    """The Sapling store directory behind `source`, or None."""
+
+    shared = source / ".hg" / "sharedpath"
+    if shared.exists() or shared.is_symlink():
+        try:
+            target_text = shared.read_text(
+                encoding="utf-8", errors="replace"
+            ).strip()
+        except OSError:
+            return None
+        if not target_text:
+            return None
+        target = Path(target_text)
+        if not target.is_absolute():
+            target = source / ".hg" / target
+        store = target / "store"
+        return store if store.is_dir() else None
+    store = source / ".hg" / "store"
+    return store if store.is_dir() else None
+
+
+def _eden_store_inodes(store: Path) -> set[tuple[int, int]]:
+    """(device, inode) of every regular file under a Sapling store."""
+
+    inodes: set[tuple[int, int]] = set()
+    for dirpath, _dirnames, filenames in os.walk(store):
+        for name in filenames:
+            try:
+                metadata = os.lstat(os.path.join(dirpath, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(metadata.st_mode):
+                inodes.add((metadata.st_dev, metadata.st_ino))
+    return inodes
+
+
+def _eden_clone_isolation_proven(scratch: Path, source: Path) -> bool:
+    """Prove a clone scratch shares no store with its source (#2824).
+
+    A fresh `sl init` scratch cannot `goto` a public root commit
+    pulled from an Eden backing: Sapling's update needs the
+    initial commit the backing's graph segments do not transfer
+    on a narrow pull. A clone transfers the whole graph, so the
+    patch proof clones, then proves sharing is off: no sharedpath
+    out of the scratch, every hardlinked store file broken by
+    copying it, and no store inode shared with the source store
+    afterwards.
+    """
+
+    if not _eden_scratch_isolated(scratch):
+        return False
+    store = scratch / ".hg" / "store"
+    for dirpath, _dirnames, filenames in os.walk(store):
+        for name in filenames:
+            path = Path(dirpath) / name
+            try:
+                metadata = path.lstat()
+                if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink <= 1:
+                    continue
+                data = path.read_bytes()
+                tmp = path.with_name(path.name + ".break-hardlink")
+                tmp.write_bytes(data)
+                os.chmod(tmp, stat.S_IMODE(metadata.st_mode))
+                os.rename(tmp, path)
+            except OSError:
+                return False
+    source_store = _eden_source_store(source)
+    if source_store is None:
+        return False
+    return not (_eden_store_inodes(store) & _eden_store_inodes(source_store))
+
+
+def _eden_verification_is_full(verification: Mapping[str, object]) -> bool:
+    """Whether every salvaged item carries its full proof (#2824).
+
+    Full proof is: every archived file re-hashed, the bundle
+    unbundled in an isolated scratch with its exact node set,
+    parents and phases, every draft patch import-verified, and
+    the working-copy patch apply-verified. A bundle-only draft
+    (merge, or parent unavailable in the scratch) and a
+    sha256-only working-copy patch are downgraded proof: the
+    bundle proof plus the re-hash still preserve the work (the
+    bundle reconstructs the draft; the byte-copied files carry
+    the working-copy changes), so removal may proceed, but the
+    receipt must not claim the patch proof it did not run.
+    """
+
+    if verification.get("files") != "verified":
+        return False
+    if verification.get("bundle") not in ("verified", "none"):
+        return False
+    patches = verification.get("patches")
+    if not isinstance(patches, list) or any(
+        not isinstance(item, Mapping) or item.get("result") != "import-verified"
+        for item in patches
+    ):
+        return False
+    return verification.get("working_copy_patch") in ("verified", "none")
+
+
+def _eden_verification_result(verification: Mapping[str, object]) -> str:
+    """The receipt result one verification record earns (#2824)."""
+
+    if verification.get("failed_check") is not None:
+        return "failed"
+    if _eden_verification_is_full(verification):
+        return "verified"
+    return "verified-downgraded"
+
+
+def _eden_finish_verification(
+    verification: dict[str, object],
+) -> dict[str, object]:
+    """Record the per-item proof levels on a verification record."""
+
+    patches = verification.get("patches")
+    draft_levels: dict[str, object] = {}
+    if isinstance(patches, list):
+        for item in patches:
+            if isinstance(item, Mapping) and isinstance(item.get("node"), str):
+                draft_levels[str(item["node"])] = item.get("result")
+    verification["proof_levels"] = {
+        "files": verification.get("files"),
+        "bundle": verification.get("bundle"),
+        "drafts": draft_levels,
+        "working_copy_patch": verification.get("working_copy_patch"),
+    }
+    verification["proof_level"] = (
+        "failed"
+        if verification.get("failed_check") is not None
+        else "full" if _eden_verification_is_full(verification)
+        else "downgraded"
+    )
+    return verification
+
+
 def _verify_eden_archive(
     archive_dir: Path,
     receipt: Mapping[str, object],
@@ -38167,13 +38351,20 @@ def _verify_eden_archive(
     """Read back one Eden salvage archive (#2824).
 
     Every archived file is re-hashed; the bundle is unbundled into a
-    scratch repository seeded with its public bases and checked for
-    the exact node set with parents and phases; draft patches are
-    imported exactly where the chain is importable (merge drafts
-    are covered by the bundle proof and marked bundle-only); the
-    working-copy patch is applied at the source revision and its
-    files compared. Returns the verification record; a failed
-    check is named in it, never raised past this record.
+    store-isolated scratch repository seeded with its public bases
+    and checked for the exact node set with parents and phases;
+    draft patches are imported exactly in a second store-isolated
+    scratch (a clone whose sharing is proven off -- no sharedpath,
+    hardlinks broken, no shared store inodes -- so its imports
+    cannot leak into every sibling checkout sharing the source
+    store) where the chain is importable (merge drafts are covered
+    by the bundle proof and marked bundle-only); the working-copy
+    patch is applied at the
+    source revision and its files compared, executable bits
+    included. Isolation is asserted before any scratch write and
+    fails closed. Returns the verification record, with per-item
+    proof levels; a failed check is named in it, never raised
+    past this record.
     """
 
     verification: dict[str, object] = {
@@ -38188,7 +38379,7 @@ def _verify_eden_archive(
     def fail(check: str, detail: str) -> dict[str, object]:
         verification["failed_check"] = check
         verification["detail"] = detail[:1024]
-        return verification
+        return _eden_finish_verification(verification)
 
     failed = _verify_eden_archive_files(archive_dir, receipt)
     if failed is not None:
@@ -38199,7 +38390,7 @@ def _verify_eden_archive(
         verification["working_copy_patch"] = (
             "sha256" if isinstance(receipt.get("working_copy_patch"), Mapping) else "none"
         )
-        return verification
+        return _eden_finish_verification(verification)
     manifest = _manifest_from_receipt(receipt, archive_dir)
     bundle_info = receipt.get("bundle")
     patch_results: list[dict[str, object]] = []
@@ -38207,6 +38398,12 @@ def _verify_eden_archive(
     try:
         if isinstance(bundle_info, Mapping):
             graph = _eden_verify_scratch(runner, scratch_root, "graph-")
+            if not _eden_scratch_isolated(graph):
+                return fail(
+                    "scratch-isolation",
+                    "bundle-proof scratch is not store-isolated; "
+                    "refusing to unbundle into a shared store",
+                )
             if manifest.bases:
                 seed = scratch_root / "seed.bundle"
                 rc, _out, stderr = runner(
@@ -38249,17 +38446,38 @@ def _verify_eden_archive(
                         f"draft {draft.node} is {observed.phase} after unbundle",
                     )
             verification["bundle"] = "verified"
-        # Patch and working-copy verification in a clone of the
-        # source, whose datastore carries the tree data bundles do
-        # not (#2824): import --exact recomputes each commit hash
-        # from its patch at its recorded parent.
-        clone = scratch_root / "clone"
-        rc, _out, stderr = runner(["sl", "clone", str(source), str(clone)])
+        # Patch and working-copy verification in a store-isolated
+        # clone scratch (#2824 cold review): the clone transfers
+        # the whole commit graph (a narrow pull into an `sl init`
+        # scratch cannot goto a public root commit from an Eden
+        # backing), and sharing is proven off before any write --
+        # no sharedpath out of the scratch, hardlinked store
+        # files broken, no store inode shared with the source --
+        # so goto/import cannot leak into every sibling checkout
+        # sharing the source store. The bundle is deliberately
+        # not unbundled here, and its unbundle return code is
+        # never discarded: the graph proof above already checks
+        # it. Import --exact recomputes each commit hash from its
+        # patch at its recorded parent and aborts when the patch
+        # does not reproduce it, whether or not the node was
+        # already present in the clone. Drafts import in revision
+        # order, so a draft parent is imported (or, for a merge
+        # parent, already cloned) before its child needs it; a
+        # parent absent from the clone is pulled, and only a
+        # parent neither cloned nor pullable downgrades the
+        # draft to bundle-only.
+        clone = scratch_root / "patch-clone"
+        rc, _out, stderr = runner(
+            ["sl", "clone", "--noupdate", str(source), str(clone)]
+        )
         if rc != 0:
             return fail("patch-scratch", stderr.strip() or "sl clone failed")
-        if isinstance(bundle_info, Mapping):
-            bundle_path = archive_dir / _as_str(bundle_info.get("path"), "receipt bundle.path")
-            runner(["sl", "-R", str(clone), "unbundle", str(bundle_path)])
+        if not _eden_clone_isolation_proven(clone, source):
+            return fail(
+                "scratch-isolation",
+                "patch-proof scratch is not store-isolated; "
+                "refusing to goto/import in a shared store",
+            )
         draft_entries = [
             _as_mapping(item, "Eden salvage receipt draft")
             for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts")
@@ -38347,6 +38565,21 @@ def _verify_eden_archive(
                                 "working-copy-patch",
                                 f"applied patch does not reproduce {file_entry.path}",
                             )
+                        # Content alone does not prove the patch:
+                        # the executable bit is part of the file
+                        # the archive preserves. Copied files are
+                        # covered by the same content comparison
+                        # (the patch carries the copy's content);
+                        # directory entries carry no patch content
+                        # and are preserved by the archived copies.
+                        if bool(
+                            applied.stat(follow_symlinks=False).st_mode & 0o111
+                        ) != file_entry.executable:
+                            return fail(
+                                "working-copy-patch",
+                                f"applied patch does not reproduce the "
+                                f"executable bit of {file_entry.path}",
+                            )
                 for file_entry in manifest.entries:
                     # Only an sl rm removal is encoded in the patch;
                     # a missing (!) file is preserved by its parent
@@ -38364,7 +38597,7 @@ def _verify_eden_archive(
         return fail("bundle-node-set", str(exc))
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
-    return verification
+    return _eden_finish_verification(verification)
 
 
 def _salvage_eden_checkout(
@@ -38384,8 +38617,17 @@ def _salvage_eden_checkout(
     exported per commit, and everything lands staged under
     ``<archive_root>/wrkslots-salvage/<machine>/<slot>/<generation>/
     <checkout>-eden-<digest>/``, fsynced, read back, then renamed
-    into place. A failure keeps the archive and its receipt (which
-    records the failed check) and refuses; nothing is deleted.
+    into place. The receipt result is ``verified`` only when every
+    item carries its full proof; a downgraded proof (a bundle-only
+    draft, a sha256-only working-copy patch) records
+    ``verified-downgraded`` with per-item proof levels, and still
+    permits removal because the bundle proof plus the re-hash
+    preserve the work the patch proof would only redundantly
+    confirm. A failure at any stage -- copying, or a read-back
+    that itself raises -- finalizes the archive (the receipt
+    records the failed check, staging is renamed into place)
+    before refusing; no orphaned ``.staging`` with a pending
+    receipt is left behind, and nothing is deleted.
     """
 
     if runner is None:
@@ -38404,7 +38646,9 @@ def _salvage_eden_checkout(
     if final.exists() or final.is_symlink():
         try:
             existing = _load_eden_receipt(final)
-            if existing.get("digest") == manifest.digest and existing.get("result") == "verified":
+            if existing.get("digest") == manifest.digest and existing.get("result") in (
+                "verified", "verified-downgraded"
+            ):
                 verification = _verify_eden_archive(
                     final, existing, runner=runner, source=mount, full=False
                 )
@@ -38504,19 +38748,47 @@ def _salvage_eden_checkout(
         bundle=bundle_info, patches=patch_infos,
     )
     if failure is not None:
-        receipt["verification"] = {
+        receipt["verification"] = _eden_finish_verification({
             "files": "failed", "bundle": "failed" if bundle_info else "none",
             "patches": [], "working_copy_patch": "failed",
             "failed_check": failure[0], "detail": failure[1][:1024],
-        }
+        })
         receipt["result"] = "failed"
     else:
-        _atomic_write_json(staging / "receipt.json", receipt)
-        verification = _verify_eden_archive(
-            staging, receipt, runner=runner, source=mount, full=True
-        )
+        try:
+            _atomic_write_json(staging / "receipt.json", receipt)
+            verification = _verify_eden_archive(
+                staging, receipt, runner=runner, source=mount, full=True
+            )
+        except (Refusal, StateError, OSError) as exc:
+            # A read-back that itself raises (a receipt digest
+            # mismatch, a scratch failure, a Sapling timeout)
+            # finalizes like any failed check: the receipt names
+            # it and staging is renamed below, never orphaned
+            # with a pending receipt (#2824 cold review).
+            verification = _eden_finish_verification({
+                "files": "failed",
+                "bundle": "failed" if bundle_info else "none",
+                "patches": [],
+                "working_copy_patch": "failed" if manifest.wc_patch else "none",
+                "failed_check": (
+                    "receipt-digest" if "digest" in str(exc) else "verification"
+                ),
+                "detail": str(exc)[:1024],
+            })
         receipt["verification"] = verification
-        receipt["result"] = "failed" if verification["failed_check"] else "verified"
+        receipt["result"] = _eden_verification_result(verification)
+        patch_levels = {
+            str(item.get("node")): item.get("result")
+            for item in _as_list(verification.get("patches"), "verification patches")
+            if isinstance(item, Mapping)
+        }
+        for row in _as_list(receipt.get("drafts"), "receipt drafts"):
+            if isinstance(row, dict):
+                row["proof"] = patch_levels.get(str(row.get("node")))
+        wc_info = receipt.get("working_copy_patch")
+        if isinstance(wc_info, dict):
+            wc_info["proof"] = verification.get("working_copy_patch")
     _atomic_write_json(staging / "receipt.json", receipt)
     for directory in sorted(
         (path for path in staging.rglob("*") if path.is_dir() and not path.is_symlink()),
@@ -38526,7 +38798,7 @@ def _salvage_eden_checkout(
     _fsync_directory(staging)
     os.rename(staging, final)
     _fsync_directory(parent)
-    if receipt["result"] != "verified":
+    if receipt["result"] not in ("verified", "verified-downgraded"):
         failed_verification = _as_mapping(
             receipt["verification"], "Eden salvage verification"
         )
@@ -38592,6 +38864,14 @@ def _assert_eden_salvage_current(
             f"the archive is kept at {proof.archive_dir} with its receipt "
             "recording the failed check; the slot is unchanged"
         )
+    if full_verify:
+        # The fresh full verification decides the recorded result
+        # too: an archive whose proof level changed since its
+        # salvage (a parent now reachable, or no longer) records
+        # the level it actually earns now.
+        receipt["verification"] = verification
+        receipt["result"] = _eden_verification_result(verification)
+        _atomic_write_json(proof.receipt_path, receipt)
     return dataclasses.replace(checkout, head=manifest.source_revision)
 
 
@@ -38614,7 +38894,13 @@ def _find_eden_salvage_proof(
             continue
         candidates: list[tuple[str, Path, dict[str, object]]] = []
         for candidate in sorted(parent.glob("*-eden-*")):
-            if not candidate.is_dir() or candidate.name.endswith(".failed"):
+            # Only a finalized archive is a candidate: the
+            # .failed and .interrupted asides (numbered or not)
+            # and any .staging leftover are not (#2824 cold
+            # review: .failed-2 escaped the bare .failed test).
+            if not candidate.is_dir() or re.search(
+                r"\.(failed|interrupted)(-\d+)?$|\.staging$", candidate.name
+            ):
                 continue
             try:
                 receipt = _load_eden_receipt(candidate)
@@ -38656,6 +38942,9 @@ def _find_eden_salvage_proof(
                     f"archive is kept at {candidate} with its receipt "
                     "recording the failed check; nothing was removed"
                 )
+            receipt["verification"] = verification
+            receipt["result"] = _eden_verification_result(verification)
+            _atomic_write_json(candidate / "receipt.json", receipt)
             return _EdenSalvageProof(
                 checkout_name=checkout.name, archive_dir=candidate,
                 receipt_path=candidate / "receipt.json",
