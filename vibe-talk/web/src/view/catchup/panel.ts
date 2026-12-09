@@ -354,25 +354,79 @@ export interface DiscussPanel {
 /** Why Discuss cannot work on a deployment with no direct LLM summarizer, said once. */
 export const DISCUSS_UNAVAILABLE_HINT = "Discuss is unavailable: no summarizer is configured";
 
+/** Why Discuss cannot work when the AI gateway refuses this server's agent identity (`#2964`). */
+export const DISCUSS_GATEWAY_HINT = "Discuss is unavailable: the AI gateway refused this server's agent identity";
+
+/** Why Discuss cannot work when the summarizer itself refuses the request (`#2964`). */
+export const DISCUSS_REFUSED_HINT = "Discuss is unavailable: the summarizer refused the request";
+
+/** Why one Discuss attempt failed when the summarizer could not be reached (`#2964`). */
+export const DISCUSS_UNREACHABLE_HINT = "Discuss is unavailable: the summarizer could not be reached";
+
+/** Why one Discuss attempt failed when the summarizer's answer could not be used (`#2964`). */
+export const DISCUSS_UNUSABLE_HINT = "Discuss is unavailable: the summarizer's answer could not be used";
+
 /** Why Discuss cannot work over Documents (`#1812`): its scope is the channel or thread on screen. */
 export const DISCUSS_DOCUMENTS_HINT = "Discuss is not available in Documents";
 
 /** `#2301 vibe-talk-ui-review-findings-11-26` item 9: why a cut-short window covers the newest part only (`#1875`), behind the status's (i). */
 export const DISCUSS_NEWEST_ONLY_DETAIL = "Older messages weren't fetched, so this covers the newest part only — summarize again later to include more of them.";
 
+/** A summarizer failure's honest words, and whether it stands until something changes. */
+export interface DiscussRefusal {
+  readonly hint: string;
+  /** True when the refusal will still be true on a retry, so none is offered. */
+  readonly standing: boolean;
+}
+
 /**
- * Whether a catch-up failure is the deployment refusing for want of a direct LLM
- * summarizer (503 `discuss_not_available_on_this_backend`, or the summarizer's own
- * `summarizer_not_configured`), as opposed to one attempt going wrong: the refusal
- * will still be true on a retry, so none is offered.
+ * What a catch-up failure means, by the server's stable code and its own detail
+ * (`#2964`): no summarizer configured, the AI gateway refusing this server's agent
+ * identity, the summarizer refusing the request, or one attempt failing to reach
+ * it or to use its answer. Null for a failure that is none of those (a bad
+ * request, a dropped connection): the caller says its own words. The detail
+ * classes are the server's own sentences (`summarize` `SummaryError`'s Display:
+ * the gateway-identity sentence, "the summariser could not be reached", "the
+ * summariser answered with something this server cannot use"); the codes are the
+ * stable half, so a reworded detail still lands in its class by code where the
+ * code alone decides it.
+ */
+export function discussRefusal(error: unknown): DiscussRefusal | null {
+  if (typeof error !== "object" || error === null) return null;
+  const record = error as { status?: unknown; code?: unknown; message?: unknown; detail?: unknown };
+  const code = typeof record.code === "string" ? record.code : "";
+  const message = typeof record.message === "string" ? record.message : "";
+  const detail = typeof record.detail === "string" && record.detail !== ""
+    ? record.detail
+    : message.replace(/^HTTP \d+ [^:]+: /, "");
+  const identityRefused = /agent identity|agentic identity/i.test(detail);
+  if (code === "discuss_not_available_on_this_backend" || code === "summarizer_not_configured"
+    || detail.includes("summarizer_not_configured") || message.includes("summarizer_not_configured")) {
+    return { hint: DISCUSS_UNAVAILABLE_HINT, standing: true };
+  }
+  if (code === "summarizer_refused") {
+    return { hint: identityRefused ? DISCUSS_GATEWAY_HINT : DISCUSS_REFUSED_HINT, standing: true };
+  }
+  if (code === "summarizer_error") {
+    return detail.includes("cannot use")
+      ? { hint: DISCUSS_UNUSABLE_HINT, standing: false }
+      : { hint: DISCUSS_UNREACHABLE_HINT, standing: false };
+  }
+  // An answer with no code (an older server): a 503 naming the summarizer is a
+  // standing refusal, its identity class read from the words as above.
+  if (record.status === 503 && message.includes("summarizer")) {
+    return { hint: identityRefused ? DISCUSS_GATEWAY_HINT : DISCUSS_UNAVAILABLE_HINT, standing: true };
+  }
+  return null;
+}
+
+/**
+ * Whether a catch-up failure stands until the deployment changes (no summarizer,
+ * a refused identity or request), as opposed to one attempt going wrong: the
+ * refusal will still be true on a retry, so none is offered.
  */
 export function isDiscussUnavailable(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) return false;
-  const record = error as { status?: unknown; code?: unknown; message?: unknown };
-  if (record.code === "discuss_not_available_on_this_backend") return true;
-  if (record.code === "summarizer_not_configured") return true;
-  if (record.status === 503 && typeof record.message === "string" && record.message.includes("summarizer")) return true;
-  return typeof record.message === "string" && record.message.includes("summarizer_not_configured");
+  return discussRefusal(error)?.standing === true;
 }
 
 /**
@@ -2189,12 +2243,13 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         if (asked !== generation || !isOpen()) return;
         // `#1787`: the old summary stands again, its terms current once more.
         if (lastAnswer !== null) drawTerms(lastAnswer);
-        if (isDiscussUnavailable(error)) {
-          sayError(DISCUSS_UNAVAILABLE_HINT);
-          deps.showError?.(DISCUSS_UNAVAILABLE_HINT);
+        const refusal = discussRefusal(error);
+        if (refusal?.standing) {
+          sayError(refusal.hint);
+          deps.showError?.(refusal.hint);
           return;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const message = refusal ? refusal.hint : error instanceof Error ? error.message : String(error);
         sayError(message);
         deps.showError?.(message);
       },
@@ -2246,12 +2301,13 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         setPending(false);
         if (asked !== generation || !isOpen()) return;
         if (lastAnswer !== null) drawTerms(lastAnswer);
-        if (isDiscussUnavailable(error)) {
-          sayError(DISCUSS_UNAVAILABLE_HINT);
-          deps.showError?.(DISCUSS_UNAVAILABLE_HINT);
+        const refusal = discussRefusal(error);
+        if (refusal?.standing) {
+          sayError(refusal.hint);
+          deps.showError?.(refusal.hint);
           return;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const message = refusal ? refusal.hint : error instanceof Error ? error.message : String(error);
         sayError(message);
         deps.showError?.(message);
       },
@@ -2704,13 +2760,14 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         }
         // A deployment with no summarizer refuses the same way every time: say the
         // hint and offer no retry, where a failed attempt gets its error and one.
-        if (isDiscussUnavailable(error)) {
-          sayError(DISCUSS_UNAVAILABLE_HINT);
+        const refusal = discussRefusal(error);
+        if (refusal?.standing) {
+          sayError(refusal.hint);
           deps.byId("discuss-retry").hidden = true;
-          deps.showError?.(DISCUSS_UNAVAILABLE_HINT);
+          deps.showError?.(refusal.hint);
           return;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const message = refusal ? refusal.hint : error instanceof Error ? error.message : String(error);
         sayError(message);
         deps.byId("discuss-retry").hidden = false;
         deps.showError?.(message);

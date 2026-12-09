@@ -19,6 +19,8 @@ import { moduleForTests } from "../../../web/build.mjs";
 const VIEW = await moduleForTests("src/view/catchup/index.ts");
 const {
   createDiscussView, createDiscussPanel, formatStampLine, DISCUSS_UNAVAILABLE_HINT,
+  DISCUSS_GATEWAY_HINT, DISCUSS_REFUSED_HINT, DISCUSS_UNREACHABLE_HINT, DISCUSS_UNUSABLE_HINT,
+  discussRefusal, isDiscussUnavailable,
   DISCUSS_BINDING_RULES, WIDEN_OR_SIDEWAYS_ACTION, discussScopeKey, isSameDiscussScope,
   linkDecision, normalizeDiscussScope, viewChangeDecision,
   applyStrikes, citationIdsOf, hasWord, STRUCK_BULLET_CLASS, STRUCK_SECTION_CLASS, FRESH_CLASS,
@@ -1341,6 +1343,85 @@ test("catchup: a 503 summarizer refusal says the hint in the panel, with no retr
     assert.equal(fx.els["discuss-retry"].hidden, true, "a refusal offered a retry");
     // From then on the button is drawn unavailable too.
     assert.equal(fx.els["discuss-open"].getAttribute("aria-disabled"), "true");
+  } finally { fx.restore(); }
+});
+
+test("catchup: each summarizer failure class says its own honest words (`#2964`)", () => {
+  const failure = (status, code, detail) => {
+    const error = new Error(`HTTP ${status} ${code}: ${detail}`);
+    error.status = status;
+    error.code = code;
+    error.detail = detail;
+    return error;
+  };
+  // Not configured: the deployment fact, by either code.
+  for (const code of ["summarizer_not_configured", "discuss_not_available_on_this_backend"]) {
+    assert.deepEqual(discussRefusal(failure(503, code, "no [summaries.llm]")),
+      { hint: DISCUSS_UNAVAILABLE_HINT, standing: true }, code);
+  }
+  // The gateway identity refusal, in the live detail's words and the health probe's.
+  for (const detail of [
+    "summaries blocked: the AI gateway requires an agent identity for this request",
+    "HTTP 403: agentic identity enforcement",
+  ]) {
+    assert.deepEqual(discussRefusal(failure(503, "summarizer_refused", detail)),
+      { hint: DISCUSS_GATEWAY_HINT, standing: true }, detail);
+  }
+  // The summarizer refusing the request itself.
+  assert.deepEqual(discussRefusal(failure(503, "summarizer_refused", "the model declined to answer")),
+    { hint: DISCUSS_REFUSED_HINT, standing: true });
+  // One attempt failing: reached nothing, or an answer that could not be used. A retry may land.
+  assert.deepEqual(discussRefusal(failure(503, "summarizer_error", "the summariser could not be reached: connection refused")),
+    { hint: DISCUSS_UNREACHABLE_HINT, standing: false });
+  assert.deepEqual(discussRefusal(failure(503, "summarizer_error", "the summariser answered with something this server cannot use: the model answered with no text")),
+    { hint: DISCUSS_UNUSABLE_HINT, standing: false });
+  // Not a summarizer failure at all: the caller says its own words.
+  assert.equal(discussRefusal(failure(400, "bad_request", "nothing to summarize anew yet: Summarize first, then New summary")), null);
+  assert.equal(discussRefusal(new Error("HTTP 502 chat_error: upstream slow")), null);
+  assert.equal(discussRefusal(null), null);
+  // An older server's bare 503: the identity class is read from its words.
+  const legacy = new Error("HTTP 503 summarizer_refused: summaries blocked: the AI gateway requires an agent identity for this request");
+  legacy.status = 503;
+  assert.deepEqual(discussRefusal(legacy), { hint: DISCUSS_GATEWAY_HINT, standing: true });
+  // Standing classes suppress the retry; attempt failures keep it.
+  assert.equal(isDiscussUnavailable(failure(503, "summarizer_refused", "the model declined to answer")), true);
+  assert.equal(isDiscussUnavailable(failure(503, "summarizer_error", "the summariser could not be reached: x")), false);
+});
+
+test("catchup: a gateway identity refusal names the gateway, in the panel and on the button (`#2964`)", async () => {
+  const refusal = new Error("HTTP 503 summarizer_refused: summaries blocked: the AI gateway requires an agent identity for this request");
+  refusal.status = 503;
+  refusal.code = "summarizer_refused";
+  refusal.detail = "summaries blocked: the AI gateway requires an agent identity for this request";
+  const fx = fixture({ respond: () => Promise.reject(refusal) });
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    await openAndSummarize(view, fx);
+    await flush();
+    assert.deepEqual(fx.calls.errors, [DISCUSS_GATEWAY_HINT]);
+    assert.equal(fx.els["discuss-status"].textContent, DISCUSS_GATEWAY_HINT);
+    assert.equal(fx.els["discuss-retry"].hidden, true, "a standing refusal offered a retry");
+    assert.equal(fx.els["discuss-open"].getAttribute("title"), DISCUSS_GATEWAY_HINT);
+    assert.equal(fx.els["discuss-open"].getAttribute("aria-label"), DISCUSS_GATEWAY_HINT);
+  } finally { fx.restore(); }
+});
+
+test("catchup: an unreachable summarizer says so and keeps its retry (`#2964`)", async () => {
+  const failure = new Error("HTTP 503 summarizer_error: the summariser could not be reached: connection refused");
+  failure.status = 503;
+  failure.code = "summarizer_error";
+  failure.detail = "the summariser could not be reached: connection refused";
+  const fx = fixture({ respond: () => Promise.reject(failure) });
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    await openAndSummarize(view, fx);
+    await flush();
+    assert.deepEqual(fx.calls.errors, [DISCUSS_UNREACHABLE_HINT]);
+    assert.equal(fx.els["discuss-status"].textContent, DISCUSS_UNREACHABLE_HINT);
+    assert.equal(fx.els["discuss-retry"].hidden, false, "a failed attempt lost its retry");
+    assert.equal(fx.els["discuss-open"].getAttribute("aria-disabled"), null, "one failed attempt drew the button unavailable");
   } finally { fx.restore(); }
 });
 

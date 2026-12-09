@@ -5,7 +5,7 @@
 // Construction is inert: no element is looked up, no listener is added and nothing is
 // fetched until the controls are mounted and the panel opened.
 
-export { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, HOUR_MS, asCatchupAnswer, asCatchupPreview, asCatchupRecord, boundForCount, boundForHours, countForHours, countSince, createDiscussPanel, uncoveredInScope, discussReadKey, discussTitle, formatHoursFloor1, formatStampLine, hhmm, hoursFloor1, hoursSinceStart, isDiscussUnavailable, summarySearchHits, summarySearchMatches, summarySearchRows, summarySearchWords, summaryTimeLabel, withoutTimestampCitations } from "./panel.ts";
+export { DISCUSS_DOCUMENTS_HINT, DISCUSS_GATEWAY_HINT, DISCUSS_REFUSED_HINT, DISCUSS_UNAVAILABLE_HINT, DISCUSS_UNREACHABLE_HINT, DISCUSS_UNUSABLE_HINT, HOUR_MS, asCatchupAnswer, asCatchupPreview, asCatchupRecord, boundForCount, boundForHours, countForHours, countSince, createDiscussPanel, discussRefusal, uncoveredInScope, discussReadKey, discussTitle, formatHoursFloor1, formatStampLine, hhmm, hoursFloor1, hoursSinceStart, isDiscussUnavailable, summarySearchHits, summarySearchMatches, summarySearchRows, summarySearchWords, summaryTimeLabel, withoutTimestampCitations } from "./panel.ts";
 export { FRESH_CLASS, STRUCK_BULLET_CLASS, STRUCK_SECTION_CLASS, applyStrikes, citationIdsOf, hasWord } from "./strikes.ts";
 export type { StrikeElement } from "./strikes.ts";
 export { DELETED_CITE_CLASS, createStrikeIndex } from "./strikeindex.ts";
@@ -26,6 +26,7 @@ export type {
   DiscussFoldState,
   DiscussLayoutMode,
   DiscussPanel,
+  DiscussRefusal,
   DiscussPanelDependencies,
   DiscussScope,
   SummarySearchHit,
@@ -34,7 +35,7 @@ export type {
 
 import { createListening } from "../dom/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
-import { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, createDiscussPanel, isDiscussUnavailable } from "./panel.ts";
+import { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, createDiscussPanel, discussRefusal } from "./panel.ts";
 import type { CatchupAnswer, CatchupRequestBody, DiscussCoverage, DiscussFoldState, DiscussScope } from "./panel.ts";
 import {
   discussScopeKey,
@@ -276,9 +277,10 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
   const listening = createListening();
   let mounted = false;
   let panelTeardown: { unmount(): void } | null = null;
-  // The server refused for want of a summarizer after the boot said otherwise:
-  // the button is drawn unavailable from then on, as if the boot had said so.
-  let refused = false;
+  // The server refused in a standing way after the boot said otherwise (no
+  // summarizer, a refused identity or request): the button is drawn unavailable
+  // from then on, saying that refusal's own words, as if the boot had said so.
+  let refusedHint: string | null = null;
 
   /** `#1812`. Whether the Documents major view is active, asked at the moment it is needed. */
   function documentsActive(): boolean {
@@ -291,7 +293,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
 
   /** Whether Discuss can work here now: the boot's word, no refusal since, and not in Documents. */
   function available(): boolean {
-    return !refused && !documentsActive() && (deps.discussAvailable?.() ?? true);
+    return refusedHint === null && !documentsActive() && (deps.discussAvailable?.() ?? true);
   }
 
   /**
@@ -306,7 +308,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     const off = !available() || busy;
     const why = documentsActive()
       ? DISCUSS_DOCUMENTS_HINT
-      : busy && available() ? "Summarizing…" : DISCUSS_UNAVAILABLE_HINT;
+      : busy && available() ? "Summarizing…" : refusedHint ?? DISCUSS_UNAVAILABLE_HINT;
     const button = deps.byId("discuss-open");
     if (!off) {
       button.removeAttribute("aria-disabled");
@@ -315,7 +317,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     } else {
       button.setAttribute("aria-disabled", "true");
       button.setAttribute("title", why);
-      if (why === DISCUSS_UNAVAILABLE_HINT || why === DISCUSS_DOCUMENTS_HINT) button.setAttribute("aria-label", why);
+      if (why !== "Summarizing…") button.setAttribute("aria-label", why);
       button.setAttribute("aria-expanded", "false");
     }
     // The menu's Discuss (the phone's way in) says the same, in its own dress.
@@ -328,7 +330,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
       } else {
         item.setAttribute("aria-disabled", "true");
         item.setAttribute("title", why);
-        if (why === DISCUSS_UNAVAILABLE_HINT || why === DISCUSS_DOCUMENTS_HINT) item.setAttribute("aria-label", why);
+        if (why !== "Summarizing…") item.setAttribute("aria-label", why);
       }
     } catch {
       // A host without the menu item: the bar button already says it.
@@ -342,8 +344,9 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
         ? deps.api(`/api/v1/channels/${encodeURIComponent(channelId)}/catchup`, { method: "POST", body })
         : Promise.reject(new Error("Discuss has no way to reach the server."));
     return asked.catch((error: unknown) => {
-      if (isDiscussUnavailable(error)) {
-        refused = true;
+      const refusal = discussRefusal(error);
+      if (refusal?.standing) {
+        refusedHint = refusal.hint;
         try {
           drawAvailability();
         } catch {
