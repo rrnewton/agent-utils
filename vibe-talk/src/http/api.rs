@@ -2707,6 +2707,16 @@ pub struct PageResponse {
     /// This channel's bookmark, as on a timeline read. `#240 reading-bookmark`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bookmark: Option<crate::store::Bookmark>,
+    /// When this page's copy was last checked upstream, when it was answered from the copy
+    /// (`#2851 page-route-cache-answer`): the dated words' instant, as on a timeline read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_of: Option<String>,
+    /// Why this page is dated rather than current (`#2851`): doubt, gate, or refreshing words.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_failed: Option<String>,
+    /// A step back's walk is under way (`#2851`): present only while true.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub older_pending: bool,
     /// Standing reminder that the content is third-party text.
     pub untrusted_content_notice: &'static str,
 }
@@ -2757,6 +2767,9 @@ pub async fn page(
         has_more: step.has_more,
         next_before: step.next_before.map(|id| id.0),
         next_since: step.next_since,
+        as_of: step.as_of,
+        refresh_failed: step.refresh_failed,
+        older_pending: step.older_pending,
         untrusted_content_notice: untrusted::NOTICE,
     }))
 }

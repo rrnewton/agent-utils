@@ -1603,13 +1603,23 @@ async fn every_read_site_fills_under_a_write_grant() {
     .expect("resolved");
     assert_eq!(held(&d.cache), 10);
 
-    // `/page`, the newest page: the newest stretch.
+    // `/page`, the newest page: the newest stretch. The page answers
+    // dated at once and its read fills behind it (`#2851`), so the
+    // fill lands when the behind read does.
     let d = deployment(false, 10, &clock).await;
     get(
         &d.state,
         &format!("/api/v1/channels/{READ_CHANNEL}/page?limit=5"),
     )
     .await;
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while held(&d.cache) != 6 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the page read behind the answer never filled"
+        );
+        tokio::task::yield_now().await;
+    }
     assert_eq!(held(&d.cache), 6, "the page and the one more it asked for");
 
     // A message read by id from a thread: that row, listed in its thread.

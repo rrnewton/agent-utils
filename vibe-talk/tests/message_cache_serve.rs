@@ -6880,3 +6880,359 @@ async fn a_channels_layout_is_the_timelines_messages_with_their_flags_from_the_c
     settled(&state).await;
     assert_eq!(slack_calls(&fake), before, "the layout read Slack");
 }
+
+// `#2851 page-route-cache-answer`: the page route answers the way a
+// timeline read answers, because the page folds its payloads as timeline
+// payloads. Held provider reads prove the answers are at once; counts
+// and shapes are the assertions, never elapsed time.
+
+#[tokio::test]
+async fn a_warm_page_answers_dated_at_once_with_the_read_behind_it() {
+    let d = deployment("page-route-warm").await;
+    forward_cursor(&d).await;
+    d.clock.advance(2 * HOUR);
+    let held = d.chat.hold_next_fetch();
+    let body = tokio::time::timeout(
+        AT_ONCE,
+        ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN),
+    )
+    .await
+    .expect("answered from the copy at once, upstream held");
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    let why = body["refresh_failed"].as_str().expect("dated words");
+    assert!(why.contains("copy"), "{body}");
+    held.entered
+        .await
+        .expect("the page read behind it reached the provider");
+    held.release.send(()).expect("the read is still out");
+    settled(&d.state).await;
+}
+
+#[tokio::test]
+async fn a_headless_warm_page_is_dated_by_its_oldest_held_row() {
+    let d = deployment("page-route-headless").await;
+    // One row stored as a lookup stores it, and no listing head: the
+    // copy is warm and headless (`#2851` F1).
+    let read = ChannelId(READ_CHANNEL.to_owned());
+    let id = d
+        .fake
+        .seed_at(&read, "Ada", "a row only a lookup saw", T0 + 30 * MINUTE);
+    let fetched = vibe_talk::chat::ChatClient::fetch_page(d.chat.as_ref(), &read, 50, None, None)
+        .await
+        .expect("the provider's rows");
+    let row = fetched
+        .into_iter()
+        .find(|message| message.id == id)
+        .expect("the seeded row");
+    let fill = d
+        .state
+        .message_cache
+        .begin_foreground(vibe_talk::auth::Scope::Write, &read)
+        .expect("a fill");
+    fill.offer_looked_up(&[row], None);
+    settled(&d.state).await;
+    let held = d.chat.hold_next_fetch();
+    let body = tokio::time::timeout(
+        AT_ONCE,
+        ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN),
+    )
+    .await
+    .expect("answered at once, upstream held");
+    assert_eq!(texts(&body), ["a row only a lookup saw"], "{body}");
+    let why = body["refresh_failed"].as_str().expect("the doubt is named");
+    assert!(
+        why.contains("has not been read from the chat service yet"),
+        "{body}"
+    );
+    let chan = d
+        .state
+        .message_cache
+        .chan_key(&read)
+        .expect("a channel key");
+    let observed = match d
+        .state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .message(&chan, &id)
+    {
+        vibe_talk::cache::Read::Served(Some(row)) => row.observed_ms,
+        _ => panic!("the row is held"),
+    };
+    assert_eq!(
+        body["as_of"].as_str().expect("dated"),
+        vibe_talk::clock::iso_from_ms(observed),
+        "dated by the oldest held observation, never now: {body}"
+    );
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+    settled(&d.state).await;
+}
+
+#[tokio::test]
+async fn a_cold_page_answers_dated_empty_at_once_and_the_read_lands_behind_it() {
+    let d = deployment("page-route-cold").await;
+    let held = d.chat.hold_next_fetch();
+    let body = tokio::time::timeout(
+        AT_ONCE,
+        ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN),
+    )
+    .await
+    .expect("answered at once, upstream held");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert!(
+        body["refresh_failed"].is_string(),
+        "the miss is named: {body}"
+    );
+    assert_eq!(body["has_more"], true, "{body}");
+    held.entered
+        .await
+        .expect("the read behind it reached the provider");
+    held.release.send(()).expect("the read is still out");
+    // The behind read lands through the writer: poll the condition,
+    // never a duration.
+    let deadline = tokio::time::Instant::now() + WAIT;
+    let body = loop {
+        let body = ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN).await;
+        if texts(&body).len() == 12 {
+            break body;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the behind read never landed: {body}"
+        );
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(texts(&body).len(), 12, "the behind read landed: {body}");
+}
+
+#[tokio::test]
+async fn a_gated_page_answers_dated_empty_at_once_naming_the_gate() {
+    let mut d = deployment("page-route-gated").await;
+    forward_cursor(&d).await;
+    d.clock.advance(2 * HOUR);
+    let counting = std::sync::Arc::new(CountingChat::new(d.chat.clone()));
+    d.state.replace_chat(counting.clone());
+    for _ in 0..8 {
+        counting.fail_next(
+            "identity",
+            None,
+            vibe_talk::chat::ChatError::Transport("the identity read is down".to_owned()),
+        );
+    }
+    d.state.message_cache.reverify();
+    let held = d.chat.hold_next_fetch();
+    let body = tokio::time::timeout(
+        AT_ONCE,
+        ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN),
+    )
+    .await
+    .expect("answered at once, upstream held");
+    assert!(texts(&body).is_empty(), "no rows behind the gate: {body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert!(
+        body["refresh_failed"].is_string(),
+        "the gate is named: {body}"
+    );
+    assert_eq!(body["has_more"], true, "{body}");
+    held.release.send(()).expect("the read is still out");
+    settled(&d.state).await;
+}
+
+#[tokio::test]
+async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
+    let mut d = deployment("page-route-step-back").await;
+    d.fill_newest(5).await;
+    d.clock.advance(2 * HOUR);
+    let newest = ok(&d.state, &path(READ_CHANNEL, "/page?limit=5"), WRITE_TOKEN).await;
+    assert_eq!(texts(&newest).len(), 5, "{newest}");
+    let cursor = newest["next_before"]
+        .as_str()
+        .expect("a way back")
+        .to_owned();
+    let step = path(READ_CHANNEL, &format!("/page?limit=5&before={cursor}"));
+
+    let mut ended = d.state.live.subscribe_older();
+    let mut subscription = d
+        .state
+        .live
+        .subscribe(&ChannelId(READ_CHANNEL.to_owned()), None);
+    while subscription.receiver.try_recv().is_ok() {}
+    let held = d.chat.hold_next_timeline();
+    let first = tokio::time::timeout(AT_ONCE, ok(&d.state, &step, WRITE_TOKEN))
+        .await
+        .expect("the step answers at once, the walk held");
+    assert_eq!(first["older_pending"], true, "{first}");
+    assert!(texts(&first).is_empty(), "{first}");
+    assert_eq!(first["has_more"], true, "{first}");
+    assert_eq!(first["next_before"], cursor.as_str(), "{first}");
+    held.entered.await.expect("the walk reached the provider");
+    held.release.send(()).expect("the walk is still out");
+    let event = tokio::time::timeout(WAIT, ended.recv())
+        .await
+        .expect("the walk said it ended")
+        .expect("an older event");
+    assert!(event.ok, "{event:?}");
+    // The step lands the way the page consumes it: the re-read takes
+    // the walk's kept page whole, or the covered suffix at once with
+    // its own cursor — and the step from that cursor takes the kept
+    // page. Which one a re-read meets is the writer's timing; both
+    // assemble the same step.
+    let first = ok(&d.state, &step, WRITE_TOKEN).await;
+    assert!(first.get("older_pending").is_none(), "{first}");
+    let landed = if texts(&first) == ["message 6"] {
+        assert_eq!(first["has_more"], true, "{first}");
+        assert!(first["refresh_failed"].is_string(), "dated: {first}");
+        let cursor_mid = first["next_before"]
+            .as_str()
+            .expect("the partial page's own cursor")
+            .to_owned();
+        assert_eq!(cursor_mid, d.ids[6].as_str(), "{first}");
+        let step_mid = path(READ_CHANNEL, &format!("/page?limit=5&before={cursor_mid}"));
+        // Pending, event, re-read — repeated while a walk that keeps
+        // no page (the read behind the partial answer) ends first.
+        loop {
+            let body = ok(&d.state, &step_mid, WRITE_TOKEN).await;
+            if body["older_pending"] != true {
+                break body;
+            }
+            let event_mid = tokio::time::timeout(WAIT, ended.recv())
+                .await
+                .expect("a walk said it ended")
+                .expect("an older event");
+            assert!(event_mid.ok, "{event_mid:?}");
+        }
+    } else {
+        first
+    };
+    let landed_texts = texts(&landed);
+    assert!(
+        landed_texts == ["message 2", "message 3", "message 4", "message 5"]
+            || landed_texts
+                == [
+                    "message 2",
+                    "message 3",
+                    "message 4",
+                    "message 5",
+                    "message 6"
+                ],
+        "the kept page lands the step: {landed}"
+    );
+    assert!(landed.get("older_pending").is_none(), "{landed}");
+
+    // A failed walk backs the view off: the step answers at once, not
+    // pending, same cursor, retry words (`#2851` F4).
+    let cursor2 = landed["next_before"]
+        .as_str()
+        .expect("a way further back")
+        .to_owned();
+    let step2 = path(READ_CHANNEL, &format!("/page?limit=5&before={cursor2}"));
+    let counting = std::sync::Arc::new(CountingChat::new(d.chat.clone()));
+    d.state.replace_chat(counting.clone());
+    for _ in 0..4 {
+        counting.fail_next(
+            "fetch_timeline",
+            Some(TimelineView::Main),
+            vibe_talk::chat::ChatError::Transport("the walk is down".to_owned()),
+        );
+    }
+    let first2 = ok(&d.state, &step2, WRITE_TOKEN).await;
+    if first2["older_pending"] == true {
+        let event2 = tokio::time::timeout(WAIT, ended.recv())
+            .await
+            .expect("the failed walk said it ended")
+            .expect("an older event");
+        assert!(!event2.ok, "{event2:?}");
+    }
+    let backed_off = ok(&d.state, &step2, WRITE_TOKEN).await;
+    assert!(texts(&backed_off).is_empty(), "{backed_off}");
+    assert!(
+        backed_off.get("older_pending").is_none(),
+        "nothing is coming, so the step is not pending: {backed_off}"
+    );
+    assert_eq!(backed_off["has_more"], true, "{backed_off}");
+    assert_eq!(backed_off["next_before"], cursor2.as_str(), "{backed_off}");
+    assert!(
+        backed_off["refresh_failed"].is_string(),
+        "retry words: {backed_off}"
+    );
+}
+
+#[tokio::test]
+async fn a_page_span_still_reads_upstream_in_front() {
+    let d = deployment("page-route-span").await;
+    d.fill_newest(5).await;
+    let since = vibe_talk::clock::iso_from_ms(T0);
+    let until = vibe_talk::clock::iso_from_ms(T0 + 60 * MINUTE);
+    let body = ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            &format!("/page?limit=50&since={since}&until={until}"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(
+        texts(&body).len(),
+        12,
+        "the whole span, read upstream: {body}"
+    );
+    assert!(
+        body.get("as_of").is_none(),
+        "a span answer is never a dated partial: {body}"
+    );
+    assert!(body.get("refresh_failed").is_none(), "{body}");
+}
+
+#[tokio::test]
+async fn a_tool_page_carries_no_page_route_dating() {
+    // `#2851` F3: tool reads keep their contract — no refresh or pending
+    // dating on the page a tool is handed, byte-identical by the
+    // skip-when-absent wire shape.
+    let d = deployment("page-route-tool").await;
+    forward_cursor(&d).await;
+    d.clock.advance(2 * HOUR);
+    let page = vibe_talk::read_reason::ReadReason::Tool
+        .scope(vibe_talk::ops::page(
+            &d.state,
+            vibe_talk::auth::Scope::Write,
+            READ_CHANNEL,
+            vibe_talk::ops::PageRequest {
+                limit: Some(50),
+                before: None,
+                since: None,
+                until: None,
+                hours: None,
+            },
+        ))
+        .await
+        .expect("a tool page");
+    assert_eq!(page.messages.len(), 12);
+    assert!(page.refresh_failed.is_none(), "{page:?}");
+    assert!(!page.older_pending, "{page:?}");
+    let wire = serde_json::to_string(&vibe_talk::http::api::PageResponse {
+        channel: page.channel.clone(),
+        returned: page.returned(),
+        messages: page.messages.clone(),
+        limit: page.limit,
+        has_more: page.has_more,
+        next_before: page.next_before.as_ref().map(|id| id.0.clone()),
+        next_since: page.next_since.clone(),
+        dismissed: Vec::new(),
+        pins_revision: None,
+        labels_revision: None,
+        bookmark: None,
+        as_of: page.as_of.clone(),
+        refresh_failed: page.refresh_failed.clone(),
+        older_pending: page.older_pending,
+        untrusted_content_notice: "notice",
+    })
+    .expect("serializes");
+    assert!(!wire.contains("refresh_failed"), "{wire}");
+    assert!(!wire.contains("older_pending"), "{wire}");
+}

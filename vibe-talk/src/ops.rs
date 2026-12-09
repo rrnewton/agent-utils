@@ -5230,6 +5230,13 @@ pub struct Page {
     /// When the page was answered from the message cache's copy (`#649 voice-agent-tools`): when
     /// the cache last listed the channel's newest end, RFC 3339. `None` for a page read upstream.
     pub as_of: Option<String>,
+    /// Why this page is dated rather than current (`#2851 page-route-cache-answer`): the doubt
+    /// or gate words a timeline answer carries, said on the page itself. `None` for an upstream
+    /// page and for every tool read.
+    pub refresh_failed: Option<String>,
+    /// A step back's walk is under way (`#2851`): the page says so instead of waiting for it,
+    /// and the stream's `older` event lands the rows.
+    pub older_pending: bool,
 }
 
 /// What separates the instant from the message id in a [`Page::next_since`].
@@ -5385,6 +5392,29 @@ pub async fn page(
     {
         if let Some(page) = cached_page(state, caller, &channel, since, limit).await {
             return Ok(page);
+        }
+    }
+
+    // `#2851 page-route-cache-answer`: a page caller's newest page and step back answer the way
+    // a timeline read answers them (dated, at once, read behind), because the page folds this
+    // route's payloads as timeline payloads. Tool reads are untouched above; spans (`since` /
+    // `until`) keep proven-or-upstream below for cursor honesty. A TestRead caller never starts
+    // an upstream read here (`#2060`), so it keeps today's path.
+    if !tool_read() && caller != crate::auth::Scope::TestRead {
+        if before.is_none() && until.is_none() && start.is_none() {
+            if let Some(page) = page_newest_from_copy(state, caller, &channel, limit).await {
+                return Ok(page);
+            }
+        }
+        if let Some(below_id) = before.clone() {
+            if start.is_none() && until.is_none() {
+                let page = crate::read_reason::ReadReason::Older
+                    .scope(page_step_back(state, caller, &channel, &below_id, limit))
+                    .await?;
+                if let Some(page) = page {
+                    return Ok(page);
+                }
+            }
         }
     }
     // Before the fetch, not after: see `ReadAhead::remember`.
@@ -5606,6 +5636,8 @@ pub async fn page(
         next_before,
         next_since,
         as_of: None,
+        refresh_failed: None,
+        older_pending: false,
     })
 }
 
@@ -5684,7 +5716,307 @@ async fn cached_page(
         next_before,
         next_since,
         as_of: copy.checked_ms.map(crate::clock::iso_from_ms),
+        refresh_failed: None,
+        older_pending: false,
     })
+}
+
+/// `#2851 page-route-cache-answer`: a page caller's newest Main page answered the way a timeline
+/// read answers it — proven or warm held rows at once, dated, with the upstream page read behind
+/// them; a cold or gated copy answers a dated empty page at once, naming why, with the read
+/// behind it. `None` when the copy can say nothing (no cache open, or a state that must not
+/// answer): the caller reads upstream, as before.
+async fn page_newest_from_copy(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelInfo,
+    limit: u16,
+) -> Option<Page> {
+    let request = crate::threads::TimelineRequest {
+        view: crate::threads::TimelineView::Main,
+        thread_id: None,
+        before: None,
+        after: None,
+        limit,
+    };
+    let ask = Ask::Timeline {
+        view: crate::threads::TimelineView::Main,
+        thread: None,
+        limit: usize::from(limit),
+    };
+    if let Some(stale) = state.message_cache.stale_timeline(&channel.id, &ask).await {
+        let behind_wanted = behind_read_wanted(state, &channel.id, &request, &stale);
+        if behind_wanted {
+            spawn_behind_page(state, caller, &channel.id, limit);
+        }
+        // Dated as the timeline dates a warm page (`#2851` F1): the head's checked instant,
+        // else the oldest held row's observation — never now, which would claim a freshness
+        // the copy does not have.
+        let as_of_ms = stale
+            .incomplete
+            .as_ref()
+            .and_then(|incomplete| incomplete.as_of_ms)
+            .or(stale.checked_ms)
+            .or_else(|| {
+                stale
+                    .messages
+                    .iter()
+                    .filter_map(|message| message.observed_ms)
+                    .min()
+            });
+        let refresh_failed = match &stale.incomplete {
+            Some(incomplete) => Some(incomplete.why.clone()),
+            None if behind_wanted => Some(CACHE_FIRST.to_owned()),
+            None => None,
+        };
+        let has_more = !stale.reaches_start;
+        let mut messages = stale.messages;
+        let next_before = has_more
+            .then(|| messages.first().map(|message| message.id.clone()))
+            .flatten();
+        stamp(state, &mut messages);
+        crate::noise::filter_for(state, &channel.id)
+            .await
+            .mark(&mut messages);
+        crate::cache_first::note(crate::cache_first::Source::Cache);
+        return Some(Page {
+            channel: channel.clone(),
+            messages,
+            limit,
+            has_more,
+            next_before,
+            next_since: None,
+            as_of: as_of_ms.map(crate::clock::iso_from_ms),
+            refresh_failed,
+            older_pending: false,
+        });
+    }
+    match state.message_cache.miss_timeline(&channel.id, &ask).await {
+        Some(crate::cache::sink::MissAnswer::Miss(miss)) => {
+            spawn_behind_page(state, caller, &channel.id, limit);
+            crate::cache_first::note(crate::cache_first::Source::CacheFirst);
+            Some(Page {
+                channel: channel.clone(),
+                messages: Vec::new(),
+                limit,
+                has_more: true,
+                next_before: None,
+                next_since: None,
+                as_of: Some(crate::clock::iso_from_ms(crate::store::now_ms())),
+                refresh_failed: Some(
+                    miss.incomplete
+                        .map_or_else(|| CACHE_MISS.to_owned(), |doubt| doubt.why),
+                ),
+                older_pending: false,
+            })
+        }
+        Some(crate::cache::sink::MissAnswer::Gated(gated)) => {
+            spawn_behind_page(state, caller, &channel.id, limit);
+            crate::cache_first::note(crate::cache_first::Source::CacheFirst);
+            Some(Page {
+                channel: channel.clone(),
+                messages: Vec::new(),
+                limit,
+                has_more: true,
+                next_before: None,
+                next_since: None,
+                as_of: Some(crate::clock::iso_from_ms(crate::store::now_ms())),
+                refresh_failed: Some(gated.words().to_owned()),
+                older_pending: false,
+            })
+        }
+        None => None,
+    }
+}
+
+/// `#2851 page-route-cache-answer`: the upstream newest page read a dated page answer stands in
+/// for, behind the answer: one in flight per channel and page size (the Main timeline key, so a
+/// timeline refresh and a page refresh of the same rows are one read), scheduled under the
+/// timeline's own refresh discipline. Its rows land through the writer, whose events correct
+/// the page that was answered.
+fn spawn_behind_page(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelId,
+    limit: u16,
+) {
+    let limit = usize::from(limit);
+    // The claim is the discipline, as for a timeline answer's behind
+    // read: one in flight, and a landed read makes the next answer
+    // fresh rather than dated.
+    let key = RefreshKey::timeline(
+        channel.clone(),
+        crate::threads::TimelineView::Main,
+        None,
+        u16::try_from(limit).unwrap_or(u16::MAX),
+    );
+    let Some(claim) = state.message_cache.claim_refresh(key) else {
+        return;
+    };
+    let (state, channel) = (state.clone(), channel.clone());
+    let fetch_began = std::time::Instant::now();
+    drop(tokio::spawn(crate::read_reason::ReadReason::Refresh.scope(
+        async move {
+            let _claim = claim;
+            let fill = state.message_cache.begin_foreground(caller, &channel);
+            let probe = u16::try_from(limit.saturating_add(1)).unwrap_or(u16::MAX);
+            match state.chat.fetch_page(&channel, probe, None, None).await {
+                Ok(mut fetched) => {
+                    let has_more = fetched.len() > limit;
+                    if let Some(fill) = fill {
+                        fill.offer_page(
+                            crate::cache::observe::PageRead::Newest,
+                            &fetched,
+                            has_more,
+                        );
+                    }
+                    if has_more {
+                        fetched.drain(..fetched.len() - limit);
+                    }
+                    state
+                        .read_ahead
+                        .remember(&channel, None, &fetched, fetch_began);
+                }
+                Err(error) => {
+                    tracing::debug!(%channel, %error, "page refresh behind a dated page failed")
+                }
+            }
+        },
+    )));
+}
+
+/// `#2851 page-route-cache-answer`: a page caller's step back through the timeline's older
+/// machinery: proven from the copy at once, or one walk behind a pending page, or the
+/// backed-off retry page. `None` when the step cannot be framed from the copy (the cursor row
+/// is not held): the caller reads upstream, as before. The step's own cursor is the Page
+/// contract's plain message id, resolved to the machinery's below-cursor through the held row.
+async fn page_step_back(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelInfo,
+    below_id: &MessageId,
+    limit: u16,
+) -> Result<Option<Page>, OpError> {
+    let Some(chan) = state.message_cache.chan_key(&channel.id) else {
+        return Ok(None);
+    };
+    // The cursor row: from the copy, retrying the writer's transient
+    // refusals (a step must not fall through to an upstream page
+    // because the writer was mid-batch); blocked or unheld, one
+    // provider lookup resolves it, as a message lookup would, so a
+    // gated step still answers through the walk machinery.
+    let mut held_row = None;
+    for _ in 0..5 {
+        match state
+            .message_cache
+            .cache()
+            .map(|cache| cache.message(&chan, below_id))
+        {
+            Some(crate::cache::Read::Served(Some(row))) => {
+                held_row = Some(row.message);
+                break;
+            }
+            Some(crate::cache::Read::Served(None)) => break,
+            Some(crate::cache::Read::Blocked | crate::cache::Read::Off) => break,
+            _ => tokio::task::yield_now().await,
+        }
+    }
+    let row = match held_row {
+        Some(row) => row,
+        None => match state
+            .chat
+            .fetch_messages(&channel.id, None, std::slice::from_ref(below_id))
+            .await
+        {
+            Ok(mut rows) if matches!(rows.first(), Some(crate::chat::Lookup::Found(row)) if row.id == *below_id) => {
+                match rows.remove(0) {
+                    crate::chat::Lookup::Found(row) => *row,
+                    _ => return Ok(None),
+                }
+            }
+            _ => return Ok(None),
+        },
+    };
+    let cursor = crate::timeline_served::encode(
+        &channel.id,
+        crate::threads::TimelineView::Main,
+        None,
+        std::slice::from_ref(&row),
+    )
+    .map_err(|_| OpError::CursorMismatch)?;
+    let Some(below) = crate::timeline_served::decode(
+        &cursor,
+        &channel.id,
+        crate::threads::TimelineView::Main,
+        None,
+    )
+    .map_err(|_| OpError::CursorMismatch)?
+    else {
+        return Ok(None);
+    };
+    let request = crate::threads::TimelineRequest {
+        view: crate::threads::TimelineView::Main,
+        thread_id: None,
+        before: Some(cursor),
+        after: None,
+        limit,
+    };
+    let to_page = |page: crate::threads::TimelinePage| {
+        let has_more = page.has_more;
+        // A pending or backed-off page carries no rows: its cursor is the step's own, so the
+        // retry steps from the same place (`#2851` F4).
+        let next_before = has_more.then(|| {
+            page.messages
+                .first()
+                .map_or_else(|| below_id.clone(), |message| message.id.clone())
+        });
+        Page {
+            channel: channel.clone(),
+            messages: page.messages,
+            limit,
+            has_more,
+            next_before,
+            next_since: None,
+            as_of: page.as_of,
+            refresh_failed: page.refresh_failed,
+            older_pending: page.older_pending,
+        }
+    };
+    if let Some(page) = older_from_cache(state, caller, channel, &request, &below).await? {
+        return Ok(Some(to_page(page)));
+    }
+    let held: Option<std::sync::Arc<dyn crate::held_replies::HeldReplies>> =
+        Some(std::sync::Arc::clone(&state.message_cache) as _);
+    let walk = match state
+        .message_cache
+        .relist_view(&channel.id, crate::threads::TimelineView::Main)
+    {
+        Some(view) => OlderWalk::Relist {
+            below: below.clone(),
+            view,
+        },
+        None => OlderWalk::Served {
+            below: below.clone(),
+        },
+    };
+    match older_step(state, caller, &channel.id, &request, walk, held).await? {
+        OlderAnswer::Page(read) => {
+            let mut page = to_page(read.page);
+            stamp(state, &mut page.messages);
+            crate::noise::filter_for(state, &channel.id)
+                .await
+                .mark(&mut page.messages);
+            Ok(Some(page))
+        }
+        OlderAnswer::Relisted => {
+            if let Some(page) = older_from_cache(state, caller, channel, &request, &below).await? {
+                return Ok(Some(to_page(page)));
+            }
+            Ok(Some(to_page(older_fallback(&request, false))))
+        }
+        OlderAnswer::Pending => Ok(Some(to_page(older_fallback(&request, true)))),
+        OlderAnswer::BackedOff => Ok(Some(to_page(older_fallback(&request, false)))),
+    }
 }
 
 /// When a message was created; see [`Message::created_ms`].
