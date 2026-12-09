@@ -46,7 +46,9 @@ if TYPE_CHECKING:
 
 GENERAL = {**CHANNEL, "label": "#general"}
 BUILDS = {**SECOND, "label": "#team-builds"}
-DIRECTORY = ["#team-builds-archive", "#eng-ops", "#ops-private", "#random"]
+DIRECTORY = ["#team-builds-archive", "#eng-ops", "#ops-private", "#random", "#partial-one", "#partial-two"]
+# The dated listing the partial probe answer rests on (`#2963`): 2026-12-09T03:04:00Z.
+PARTIAL_AS_OF_MS = 1765275840000
 # How long the fake takes over the first directory search, as Slack takes to list its channels.
 SLOW_SECONDS = 2.5
 FIRST_ROW = "#discord-log > li[data-id]"
@@ -70,9 +72,18 @@ class SearchApi(kb.FakeApi):
             time.sleep(SLOW_SECONDS)
         wanted = query.get("q", [""])[0].strip().lstrip("#").strip().lower()
         names = [name for name in DIRECTORY if wanted in name.lower()]
-        return {"entries": [{"source": f"C0000DIR{n:02d}", "name": name, "tracked": False, "channel_id": None}
-                            for n, name in enumerate(names)],
-                "next_cursor": None, "truncated": False}
+        entry = lambda n, name: {"source": f"C0000DIR{n:02d}", "name": name, "tracked": False, "channel_id": None}  # noqa: E731
+        # `#2963 vibe-talk-directory-cold-search`: the "partial" search answers one
+        # page partial and dated; its continuation, a beat later, completes it.
+        if wanted == "partial":
+            if query.get("cursor", [""])[0] == "p2":
+                time.sleep(0.8)
+                return {"entries": [entry(5, "#partial-two")], "next_cursor": None,
+                        "truncated": False, "partial": False, "as_of_ms": PARTIAL_AS_OF_MS}
+            return {"entries": [entry(4, "#partial-one")], "next_cursor": "p2",
+                    "truncated": False, "partial": True, "as_of_ms": PARTIAL_AS_OF_MS}
+        return {"entries": [entry(n, name) for n, name in enumerate(names)],
+                "next_cursor": None, "truncated": False, "partial": False}
 
 
 def handler_for(api: SearchApi, web_root: Path) -> type:
@@ -167,11 +178,30 @@ def desk(context: BrowserContext, url: str, shots: Path | None) -> str:
     check(re.match(r"Loading channels… \d s so far\.", waiting) is not None,
           f"while the first read was slow the line said {waiting!r}")
     shot(page, shots, "browse-waiting")
-    page.wait_for_function("() => document.querySelectorAll('#channel-directory-list .directory-name').length === 4",
+    page.wait_for_function("() => document.querySelectorAll('#channel-directory-list .directory-name').length === 6",
                            timeout=10_000)
     search(page, "Builds", ["#team-builds-archive"], "a part of the name, in another case")
     search(page, "#ops", ["#eng-ops", "#ops-private"], "with the '#'")
     shot(page, shots, "browse-searched")
+    # `#2963 vibe-talk-directory-cold-search`: a partial answer lists what it has,
+    # says it is still listing, and completes itself without another search or a
+    # press of More; the completed answer dates its listing.
+    page.fill("#channel-directory-search", "partial")
+    page.press("#channel-directory-search", "Enter")
+    page.wait_for_function("() => document.querySelectorAll('#channel-directory-list .directory-name').length === 1",
+                           timeout=10_000)
+    partial_state = str(page.text_content("#channel-directory-state"))
+    check("Still listing" in partial_state and "Listing as of 03:04 UTC" in partial_state,
+          f"while the listing was partial the line said {partial_state!r}")
+    shot(page, shots, "browse-partial")
+    page.wait_for_function("() => document.querySelectorAll('#channel-directory-list .directory-name').length === 2",
+                           timeout=10_000)
+    check(rows(page) == ["#partial-one", "#partial-two"],
+          f"the partial search completed as {rows(page)}, not both partial channels")
+    done_state = str(page.text_content("#channel-directory-state"))
+    check(done_state == "2 channels shown. Listing as of 03:04 UTC.",
+          f"the completed partial search said {done_state!r}")
+    shot(page, shots, "browse-partial-done")
     return (f"typing 'team' into the focused picker chose #team-builds; Browse said '{waiting}' while the "
             "first read was slow, then 'Builds' found #team-builds-archive and '#ops' found #eng-ops")
 

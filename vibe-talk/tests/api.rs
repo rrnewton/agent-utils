@@ -5246,6 +5246,9 @@ async fn the_channel_directory_marks_tracked_channels_and_pages_through_the_back
     );
     assert_eq!(entries[1]["channel_id"], WRITE_CHANNEL);
     assert_eq!(page["truncated"], false);
+    // `#2963 vibe-talk-directory-cold-search`: a complete, fresh page says so.
+    assert_eq!(page["partial"], false, "{page}");
+    assert_eq!(page["as_of_ms"], Value::Null, "{page}");
     let cursor = page["next_cursor"]
         .as_str()
         .expect("a second page")
@@ -5295,6 +5298,26 @@ async fn the_channel_directory_marks_tracked_channels_and_pages_through_the_back
         "the search was not trimmed"
     );
     assert_eq!(calls[2].limit, vibe_talk::directory::DEFAULT_LIMIT);
+}
+
+/// `#2963 vibe-talk-directory-cold-search`: a partial, dated directory page reaches
+/// the caller as partial and dated, so the page can keep listing behind it.
+#[tokio::test]
+async fn the_channel_directory_carries_partial_and_dated_pages() {
+    let (harness, _store) = directory_harness();
+    harness.discord.set_directory_partial(true, Some(1_700_000_000_000));
+    let (status, page) = call(
+        &harness,
+        "GET",
+        "/api/v1/channel-directory?limit=2",
+        Some(WRITE_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["partial"], true, "{page}");
+    assert_eq!(page["as_of_ms"], 1_700_000_000_000i64, "{page}");
+    assert!(page["next_cursor"].is_string(), "{page}");
 }
 
 /// `#371 channel-search-hash`: a service may keep its channel listing for a while, and is told to

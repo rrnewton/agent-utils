@@ -126,6 +126,21 @@ test("`#19 channel-browser`, `#371 channel-search-hash`: what the channel browse
   assert.equal(directorySummary(shown({ entries: [1] }), "Slack"), "1 channel shown.");
   assert.equal(directorySummary(shown({ entries: [1, 2], nextCursor: "n" }), "Slack"), "2 channels shown. More are available.");
   assert.equal(directorySummary(shown({ entries: [1, 2], truncated: true }), "Slack"), "2 channels shown. The list stopped early, so search by name to find others.");
+  // `#2963 vibe-talk-directory-cold-search`: a partial answer says the listing is
+  // still arriving — with no matches yet it must never read as a final none — and a
+  // dated answer says when its listing was read.
+  const { directoryShouldContinue } = SETTINGS;
+  assert.equal(directorySummary(shown({ query: "x", partial: true, nextCursor: "n" }), "Slack"),
+    'Still listing Slack channels… No matches for "x" yet.');
+  assert.equal(directorySummary(shown({ entries: [1, 2], partial: true, nextCursor: "n" }), "Slack"),
+    "2 channels shown so far. Still listing…");
+  assert.equal(directorySummary(shown({ entries: [1], asOfMs: Date.UTC(2026, 11, 9, 3, 4) }), "Slack"),
+    "1 channel shown. Listing as of 03:04 UTC.");
+  assert.equal(directorySummary(shown({ entries: [1, 2], partial: true, nextCursor: "n", asOfMs: Date.UTC(2026, 11, 9, 3, 4) }), "Slack"),
+    "2 channels shown so far. Still listing… Listing as of 03:04 UTC.");
+  assert.equal(directoryShouldContinue(shown({ partial: true, nextCursor: "n" })), true);
+  assert.equal(directoryShouldContinue(shown({ partial: true })), false, "partial without a cursor cannot continue");
+  assert.equal(directoryShouldContinue(shown({ nextCursor: "n" })), false, "a complete page waits for the reader");
   assert.equal(directoryLabel(` ${"é".repeat(CHANNEL_LABEL_MAX + 5)}`).length, CHANNEL_LABEL_MAX - 1, "cut by characters, then trimmed");
 });
 
