@@ -1452,6 +1452,84 @@ def test_bind_session_refuses_an_authoritative_owner_in_another_record(
     assert sessions.get("second").goal_session_id is None
 
 
+def test_bind_session_transfers_from_an_archived_owner_with_live_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2981: explicit bind transfers from an archived owner when the
+    # target pane reports the session live under the same cwd.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None,
+    )
+    fake.create_tab(workspace_id="w1", label="second", cwd=str(tmp_path))
+    second = fake.presentations[-1].pane_id
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle", None, None,
+    )
+    sessions.adopt(
+        "second", pane_id=second, expected_workspace="subagents",
+        expected_cwd=str(tmp_path), harness="codex",
+    )
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "native-session",
+    )
+    result = sessions.bind_session("second", "native-session")
+    transferred = cast("list[dict[str, object]]", result["transferred_from"])
+    assert transferred[0]["name"] == "foreign"
+    record = sessions.get("second")
+    assert record.native_session is not None
+    assert record.native_session["value"] == "native-session"
+    saved = json.loads((Path(str(stopped["archive"])) / "agent.json").read_text())
+    assert saved.get("session_value") is None
+    assert saved.get("session_agent") is None
+    assert saved.get("native_session") is None
+    lineage = [
+        json.loads(line)
+        for line in (tmp_path / "registry/.lineage/foreign/entries.jsonl")
+        .read_text().splitlines() if line.strip()
+    ]
+    assert any(
+        entry.get("relation") == "session-transferred"
+        and cast("dict[str, object]", entry["predecessor"])["name"] == "second"
+        for entry in lineage
+    )
+
+
+def test_bind_session_refuses_an_archived_transfer_across_cwds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"])) / "agent.json"
+    saved = json.loads(archive.read_text())
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    saved["cwd"] = str(elsewhere)
+    archive.write_text(json.dumps(saved))
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None,
+    )
+    fake.create_tab(workspace_id="w1", label="second", cwd=str(tmp_path))
+    second = fake.presentations[-1].pane_id
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle", None, None,
+    )
+    sessions.adopt(
+        "second", pane_id=second, expected_workspace="subagents",
+        expected_cwd=str(tmp_path), harness="codex",
+    )
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "native-session",
+    )
+    with pytest.raises(AgentDeliveryError, match="already registered as 'foreign'"):
+        sessions.bind_session("second", "native-session")
+
+
 def test_bind_session_refuses_unregistered_live_session_contradiction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

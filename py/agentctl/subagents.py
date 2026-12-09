@@ -29,7 +29,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import NoReturn, TypeVar, cast
 
-from agentctl import agent, launch_spec, registry_layout
+from agentctl import __version__, agent, launch_spec, registry_layout
 from agentctl.client import (
     AgentPaneInfo,
     CustomProcessIdentity,
@@ -4201,10 +4201,28 @@ class ManagedAgents:
                 return name
         return None
 
-    def _identity_owner(
+    @staticmethod
+    def _record_binds_session(
+        other: AgentRecord, session_agent: str, session_value: str,
+    ) -> bool:
+        """Whether `other` binds this exact provider-local session."""
+        return (
+            (other.session_agent or other.harness) == session_agent
+            and session_value in (
+                other.resume, other.session_value, other.goal_session_id,
+                None if other.native_session is None else other.native_session["value"],
+            )
+        )
+
+    def _live_identity_owner(
         self, session_agent: str, session_value: str, *, exclude: str | None = None,
     ) -> AgentRecord | None:
-        """Return an active record holding this exact provider-local session."""
+        """Return a live or pending-claim record holding this session.
+
+        These are the owners no path may override (#928
+        native-session-collision), mirroring the Rust edition's
+        live scan.
+        """
         if not self.registry.exists():
             return None
         agent._validate_private_directory(str(self.registry), "agent registry")
@@ -4214,17 +4232,119 @@ class ManagedAgents:
             path = self._directory(other_name)
             agent._validate_private_directory(str(path), "agent directory")
             other = AgentRecord.load(path / "agent.json", other_name)
-            if ((other.session_agent or other.harness) == session_agent
-                    and session_value in (other.resume, other.session_value, other.goal_session_id,
-                                          None if other.native_session is None else other.native_session["value"])):
+            if self._record_binds_session(other, session_agent, session_value):
                 return other
         from agentctl.revive import candidate_records
         for other in candidate_records(self):
-            if (other.name != exclude and other.harness == session_agent
-                    and session_value in (other.resume, other.session_value,
-                        None if other.native_session is None else other.native_session["value"])):
+            if (other.name != exclude
+                    and self._record_binds_session(other, session_agent, session_value)):
                 return other
         return None
+
+    def _archived_identity_owners(
+        self, session_agent: str, session_value: str, *, exclude: str | None = None,
+    ) -> list[tuple[Path, AgentRecord]]:
+        """Archived generations binding this session, with record paths.
+
+        Archived generations bind too (#2124): a seat stopped and
+        archived still owns its native session. Rows this build
+        cannot decode own nothing and are skipped. An explicit bind
+        may transfer that ownership to a same-seat live successor
+        (#2981); see `bind_session`.
+        """
+        archive = self.registry / "archive"
+        if not archive.is_dir():
+            return []
+        owners: list[tuple[Path, AgentRecord]] = []
+        for path in sorted(archive.glob("*/agent.json")):
+            try:
+                other = AgentRecord.load(path, path.parent.name.rsplit("-", 1)[0])
+            except Exception:
+                continue
+            if (other.name != exclude
+                    and self._record_binds_session(other, session_agent, session_value)):
+                owners.append((path, other))
+        return owners
+
+    def _identity_owner(
+        self, session_agent: str, session_value: str, *, exclude: str | None = None,
+    ) -> AgentRecord | None:
+        """Return an active record holding this exact provider-local session."""
+        owner = self._live_identity_owner(session_agent, session_value, exclude=exclude)
+        if owner is not None:
+            return owner
+        archived = self._archived_identity_owners(
+            session_agent, session_value, exclude=exclude)
+        return archived[0][1] if archived else None
+
+    def _append_lineage(self, name: str, entry: dict[str, object]) -> None:
+        """Append one lineage entry, mirroring the Rust edition's writer.
+
+        Advisory: callers warn and continue on failure. The entry
+        gains the schema, next sequence, time, name, line, and
+        writing build; an entry already recording the same
+        generation change is not duplicated.
+        """
+        directory = self.registry / ".lineage" / name
+        directory.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        directory.mkdir(mode=0o700, exist_ok=True)
+        path = directory / "entries.jsonl"
+        descriptor = os.open(
+            path,
+            os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            with os.fdopen(os.dup(descriptor), "rb") as reader:
+                raw = reader.read()
+            entries: list[dict[str, object]] = []
+            for line in raw.splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    value = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(value, dict):
+                    schema = value.get("schema")
+                    if (isinstance(schema, str)
+                            and schema.startswith("agentctl-lineage/")
+                            and schema != "agentctl-lineage/v1"):
+                        raise AgentDeliveryError(
+                            f"{path} holds {schema} entries, which this build "
+                            "does not write beside; upgrade agentctl")
+                    entries.append(value)
+            keys = ("kind", "relation", "token", "session")
+            for existing in reversed(entries):
+                if all(existing.get(key) == entry.get(key) for key in keys):
+                    return
+            seq = max(
+                (int(cast(int, e["seq"])) for e in entries
+                 if isinstance(e.get("seq"), int)),
+                default=0,
+            ) + 1
+            line_id = next(
+                (str(e["line"]) for e in reversed(entries)
+                 if isinstance(e.get("line"), str)),
+                f"ln-{os.urandom(6).hex()}",
+            )
+            entry = dict(entry)
+            entry.update({
+                "schema": "agentctl-lineage/v1",
+                "seq": seq,
+                "at": time.time(),
+                "name": name,
+                "line": line_id,
+                "by": f"agentctl {__version__}",
+            })
+            text = json.dumps(entry, separators=(",", ":")) + "\n"
+            if raw and not raw.endswith(b"\n"):
+                text = "\n" + text
+            os.write(descriptor, text.encode())
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
 
     def revive(
         self, name: str, *, dry_run: bool = False,
@@ -6835,11 +6955,17 @@ class ManagedAgents:
                                  None if record.native_session is None else record.native_session["value"]):
                     if existing is not None and existing != session_id:
                         raise AgentDeliveryError("refusing to replace an already bound native session")
-                owner = self._identity_owner(record.harness, session_id, exclude=name)
+                # A live or pending-claim owner refuses absolutely (#928).
+                # An archived owner (#2124) refuses too, unless the
+                # explicit bind proves the same seat below and transfers
+                # ownership (#2981 bind-archived-session-transfer).
+                owner = self._live_identity_owner(record.harness, session_id, exclude=name)
                 if owner is not None:
                     raise AgentDeliveryError(
                         f"native session is already registered as {owner.name!r}"
                     )
+                archived_owners = self._archived_identity_owners(
+                    record.harness, session_id, exclude=name)
                 reported: list[str] = []
                 for pane in self.client.panes():
                     live = self.client.pane_info(pane.pane_id)
@@ -6851,6 +6977,56 @@ class ManagedAgents:
                     raise AgentDeliveryError(
                         "native session is reported by another or ambiguous live pane"
                     )
+                # Same-seat proof for an archived-owner transfer: the
+                # session is reported by exactly this record's live
+                # pane, and every archived owner shares this record's
+                # canonical cwd. Without both proofs the archived
+                # ownership stands (#2124).
+                transferred_from: list[dict[str, object]] = []
+                if archived_owners:
+                    same_seat = (
+                        reported == [record.pane_id]
+                        and all(
+                            os.path.realpath(other.cwd) == os.path.realpath(record.cwd)
+                            for _, other in archived_owners
+                        )
+                    )
+                    if not same_seat:
+                        raise AgentDeliveryError(
+                            "native session is already registered as "
+                            f"{archived_owners[0][1].name!r}"
+                        )
+                    # Clear the archived generations first: a failure
+                    # after this point leaves the session unowned but
+                    # bindable, never doubly owned.
+                    for path, other in archived_owners:
+                        other.session_value = None
+                        other.session_agent = None
+                        other.goal_session_id = None
+                        other.resume = None
+                        other.native_session = None
+                        agent._atomic_json(str(path), other.to_document())
+                        transferred_from.append({
+                            "name": other.name,
+                            "token": token_marker(other.token),
+                        })
+                        try:
+                            self._append_lineage(other.name, {
+                                "kind": "generation",
+                                "relation": "session-transferred",
+                                "reason": (
+                                    "session transferred to live successor "
+                                    f"{name} by explicit bind"
+                                ),
+                                "token": other.token,
+                                "session": session_id,
+                                "predecessor": {"name": name, "token": record.token},
+                            })
+                        except Exception as exc:
+                            print(
+                                f"agentctl: lineage of {other.name} not recorded: {exc}",
+                                file=sys.stderr,
+                            )
                 # Some Herdr detection sources do not expose session metadata. The
                 # caller explicitly asserts the native session; the independently
                 # verified live name and pane remain the lifecycle authority.
@@ -6865,10 +7041,24 @@ class ManagedAgents:
                     record.goal_session_id = session_id
                 if record.native_session is None:
                     record.native_session = _native_session(record.harness, session_id, "asserted")
+                if transferred_from:
+                    if record._nested_storage is not None:
+                        extensions = record._nested_storage.get("extensions")
+                        if not isinstance(extensions, dict):
+                            extensions = {}
+                            record._nested_storage["extensions"] = extensions
+                        extensions["session_transferred_from"] = transferred_from
+                    else:
+                        record._unknown["session_transferred_from"] = transferred_from
                 if goal_command is not None:
                     record.goal_command = list(goal_command)
                 self._save(record)
-                return {"name": name, "session_id": session_id, "source": "explicit"}
+                result: dict[str, object] = {
+                    "name": name, "session_id": session_id, "source": "explicit",
+                }
+                if transferred_from:
+                    result["transferred_from"] = transferred_from
+                return result
 
     def bind_profile(self, name: str, profile_name: str, expected_token: str) -> dict[str, object]:
         """Attach a launch profile to an existing record (#1993), pinned to its exact token.

@@ -11562,7 +11562,20 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         ))
     }
 
-    fn identity_owner(
+    /// Whether `other` binds the named native session.
+    fn record_binds_session(other: &AgentRecord, session_agent: &str, session_value: &str) -> bool {
+        (other.session_agent.as_deref().unwrap_or(&other.harness) == session_agent
+            && (other.session_value.as_deref() == Some(session_value)
+                || other.goal_session_id.as_deref() == Some(session_value)
+                || other.resume.as_deref() == Some(session_value)))
+            || other.native_session.as_ref().is_some_and(|native| {
+                native.agent == session_agent && native.value == session_value
+            })
+    }
+
+    /// A live or pending-claim record binding the session, if any: the
+    /// owners no path may override (#928 native-session-collision).
+    fn live_identity_owner(
         &self,
         session_agent: &str,
         session_value: &str,
@@ -11578,44 +11591,13 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             let Some(other) = self.read_record_for_scan(&existing_name)? else {
                 continue;
             };
-            if (other.session_agent.as_deref().unwrap_or(&other.harness) == session_agent
-                && (other.session_value.as_deref() == Some(session_value)
-                    || other.goal_session_id.as_deref() == Some(session_value)
-                    || other.resume.as_deref() == Some(session_value)))
-                || other.native_session.as_ref().is_some_and(|native| {
-                    native.agent == session_agent && native.value == session_value
-                })
-            {
+            if Self::record_binds_session(&other, session_agent, session_value) {
                 return Ok(Some(other));
             }
         }
         for other in revive::pending_claim_records(&self.registry)? {
             if Some(other.name.as_str()) != exclude
-                && ((other.session_agent.as_deref().unwrap_or(&other.harness) == session_agent
-                    && (other.session_value.as_deref() == Some(session_value)
-                        || other.goal_session_id.as_deref() == Some(session_value)
-                        || other.resume.as_deref() == Some(session_value)))
-                    || other.native_session.as_ref().is_some_and(|native| {
-                        native.agent == session_agent && native.value == session_value
-                    }))
-            {
-                return Ok(Some(other));
-            }
-        }
-        // #2124: archived generations bind too. A seat stopped and archived
-        // still owns its native session; a revive that cannot see the
-        // archive asserts that session under a second name.
-        for other in self.archived_records() {
-            if Some(other.name.as_str()) == exclude {
-                continue;
-            }
-            if (other.session_agent.as_deref().unwrap_or(&other.harness) == session_agent
-                && (other.session_value.as_deref() == Some(session_value)
-                    || other.goal_session_id.as_deref() == Some(session_value)
-                    || other.resume.as_deref() == Some(session_value)))
-                || other.native_session.as_ref().is_some_and(|native| {
-                    native.agent == session_agent && native.value == session_value
-                })
+                && Self::record_binds_session(&other, session_agent, session_value)
             {
                 return Ok(Some(other));
             }
@@ -11623,10 +11605,56 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         Ok(None)
     }
 
+    /// Archived generations binding the session, with their record
+    /// paths, oldest first (#2124: archived generations bind too — a
+    /// seat stopped and archived still owns its native session; a
+    /// revive that cannot see the archive asserts that session under
+    /// a second name. An explicit bind may transfer that ownership
+    /// to a same-seat live successor; see `bind_session_locked`.)
+    fn archived_identity_owners(
+        &self,
+        session_agent: &str,
+        session_value: &str,
+        exclude: Option<&str>,
+    ) -> Vec<(PathBuf, AgentRecord)> {
+        self.archived_records_with_paths()
+            .into_iter()
+            .filter(|(_, other)| {
+                Some(other.name.as_str()) != exclude
+                    && Self::record_binds_session(other, session_agent, session_value)
+            })
+            .collect()
+    }
+
+    fn identity_owner(
+        &self,
+        session_agent: &str,
+        session_value: &str,
+        exclude: Option<&str>,
+    ) -> Result<Option<AgentRecord>> {
+        if let Some(owner) = self.live_identity_owner(session_agent, session_value, exclude)? {
+            return Ok(Some(owner));
+        }
+        Ok(self
+            .archived_identity_owners(session_agent, session_value, exclude)
+            .into_iter()
+            .next()
+            .map(|(_, record)| record))
+    }
+
     /// Every archived generation's record, decoded tolerantly: a row this
     /// build cannot decode owns nothing it can name and is skipped, never
     /// a failure of the scan (#2124).
     fn archived_records(&self) -> Vec<AgentRecord> {
+        self.archived_records_with_paths()
+            .into_iter()
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    /// [`Self::archived_records`] with each record's `agent.json` path,
+    /// sorted by path (oldest archive entry first by name order).
+    fn archived_records_with_paths(&self) -> Vec<(PathBuf, AgentRecord)> {
         let archive = self.registry.join("archive");
         let Ok(entries) = fs::read_dir(&archive) else {
             return Vec::new();
@@ -11649,7 +11677,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                     Err(_) => continue,
                 },
             };
-            records.push(record);
+            records.push((path, record));
         }
         records
     }
@@ -17690,12 +17718,23 @@ its drain would also type, so it was not queued",
                 return Err(fail("refusing to replace an already bound native session"));
             }
         }
-        if let Some(owner) = self.identity_owner(&record.harness, session_id, Some(agent_name))? {
+        // A live or pending-claim owner refuses absolutely (#928): two
+        // live seats must never record one conversation. An archived
+        // owner (#2124) refuses too, unless the explicit bind proves
+        // the same seat below and transfers ownership (#2981
+        // bind-archived-session-transfer): a renamed lane's live
+        // successor reclaims its own session from its archived
+        // generations instead of staying unrestartable.
+        if let Some(owner) =
+            self.live_identity_owner(&record.harness, session_id, Some(agent_name))?
+        {
             return Err(fail(format!(
                 "native session is already registered as {:?}",
                 owner.name
             )));
         }
+        let archived_owners =
+            self.archived_identity_owners(&record.harness, session_id, Some(agent_name));
         let mut reported = Vec::new();
         for pane in self.client.panes()? {
             // A positively missing pane (the dead record's own, on an
@@ -17718,6 +17757,62 @@ its drain would also type, so it was not queued",
                 "native session is reported by another or ambiguous live pane",
             ));
         }
+        // Same-seat proof for an archived-owner transfer: the session
+        // is reported by exactly this record's live pane, and every
+        // archived owner shares this record's canonical cwd. Without
+        // both proofs the archived ownership stands (#2124).
+        let mut transferred_from: Vec<Value> = Vec::new();
+        if !archived_owners.is_empty() {
+            let same_seat = info.is_some()
+                && reported.len() == 1
+                && Some(&reported[0]) == record.pane_id.as_ref()
+                && archived_owners
+                    .iter()
+                    .all(|(_, owner)| same_directory(&owner.cwd, &record.cwd));
+            if !same_seat {
+                return Err(fail(format!(
+                    "native session is already registered as {:?}",
+                    archived_owners[0].1.name
+                )));
+            }
+            // Clear the archived generations first: a failure after
+            // this point leaves the session unowned but bindable,
+            // never doubly owned.
+            for (path, mut owner) in archived_owners {
+                owner.session_value = None;
+                owner.session_agent = None;
+                owner.goal_session_id = None;
+                owner.resume = None;
+                owner.native_session = None;
+                agent::atomic_json(&path, &owner.document()?)?;
+                transferred_from.push(json!({
+                    "name": owner.name,
+                    "token": token_marker(&owner.token),
+                }));
+                let mut entry = serde_json::Map::new();
+                for (key, value) in [
+                    ("kind", json!("generation")),
+                    ("relation", json!("session-transferred")),
+                    (
+                        "reason",
+                        json!(format!(
+                            "session transferred to live successor {agent_name} by explicit bind"
+                        )),
+                    ),
+                    ("token", json!(owner.token)),
+                    ("session", json!(session_id)),
+                    (
+                        "predecessor",
+                        json!({"name": agent_name, "token": record.token}),
+                    ),
+                ] {
+                    entry.insert(key.to_owned(), value);
+                }
+                if let Err(error) = crate::lineage::append(self.registry(), &owner.name, entry) {
+                    eprintln!("agentctl: lineage of {} not recorded: {error}", owner.name);
+                }
+            }
+        }
         // Session metadata is optional in Herdr. This is an explicit caller
         // assertion anchored to the independently verified live name and pane.
         record.bind_asserted_session(session_id);
@@ -17726,11 +17821,21 @@ its drain would also type, so it was not queued",
                 Some(NativeSession::new(&record.harness, session_id, "asserted"));
         }
         record.extra.remove(revive::NATIVE_SESSION_UNKNOWN);
+        if !transferred_from.is_empty() {
+            record.extra.insert(
+                "session_transferred_from".to_owned(),
+                Value::Array(transferred_from.clone()),
+            );
+        }
         if let Some(command) = goal_command {
             record.goal_command = Some(command.to_vec());
         }
         self.save(&record)?;
-        Ok(json!({"name":agent_name,"session_id":session_id,"source":"explicit"}))
+        let mut result = json!({"name":agent_name,"session_id":session_id,"source":"explicit"});
+        if !transferred_from.is_empty() {
+            result["transferred_from"] = Value::Array(transferred_from);
+        }
+        Ok(result)
     }
 
     fn goal_delivery(&self, record: &AgentRecord) -> Option<String> {

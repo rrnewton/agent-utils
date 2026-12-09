@@ -4395,6 +4395,12 @@ fn bind_session_refuses_an_archived_owner() {
     fixture.manager().stop("foreign").unwrap();
     fixture
         .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
         .report_session
         .store(false, Ordering::Relaxed);
     let mut second = Fake::pane("second");
@@ -4410,6 +4416,100 @@ fn bind_session_refuses_an_archived_owner() {
         .to_string();
     assert!(refused.contains("already registered as"), "{refused}");
     assert!(refused.contains("\"foreign\""), "{refused}");
+}
+
+#[test]
+fn bind_session_transfers_from_an_archived_owner_with_live_evidence() {
+    // #2981: an explicit bind transfers the session from an archived
+    // owner when the target pane reports the session live and both
+    // records share the canonical cwd; the archived record's session
+    // fields clear and both records gain lineage.
+    let fixture = Fixture::new();
+    fixture.adopt();
+    fixture.manager().stop("foreign").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    let mut second = Fake::pane("second");
+    second.tab_id = "second-tab".to_owned();
+    fixture.client.panes.lock().unwrap().push(second);
+    let mut options = fixture.adopt_options();
+    options.pane_id = "second".to_owned();
+    fixture.manager().adopt("second", options).unwrap();
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("codex".to_owned()), Some("thread".to_owned())));
+    let result = fixture
+        .manager()
+        .bind_session("second", "thread", None)
+        .unwrap();
+    assert_eq!(result["transferred_from"][0]["name"], "foreign");
+    let record = fixture.manager().load("second").unwrap();
+    assert_eq!(record.native_session.as_ref().unwrap().value, "thread");
+    let archived = fixture.manager().archived_records_with_paths();
+    assert_eq!(archived.len(), 1);
+    let (_, owner) = &archived[0];
+    assert!(owner.native_session.is_none());
+    assert!(owner.session_value.is_none());
+    assert!(owner.session_agent.is_none());
+    let lineage = crate::lineage::read(fixture.manager().registry(), "foreign").unwrap();
+    assert!(
+        lineage
+            .entries
+            .iter()
+            .any(|entry| entry["relation"] == "session-transferred"
+                && entry["predecessor"]["name"] == "second"
+                && entry["session"] == "thread"),
+        "{:?}",
+        lineage.entries
+    );
+}
+
+#[test]
+fn bind_session_refuses_an_archived_transfer_across_cwds() {
+    // #2981: the same live evidence under a different canonical cwd is
+    // not a same-seat transfer; the archived owner keeps the session.
+    let fixture = Fixture::new();
+    fixture.adopt();
+    fixture.manager().stop("foreign").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert("owned".to_owned());
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    let mut second = Fake::pane("second");
+    second.tab_id = "second-tab".to_owned();
+    fixture.client.panes.lock().unwrap().push(second);
+    let elsewhere = fixture.root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let mut options = fixture.adopt_options();
+    options.pane_id = "second".to_owned();
+    fixture.manager().adopt("second", options).unwrap();
+    let archived = fixture.manager().archived_records_with_paths();
+    let (owner_path, mut owner) = archived.into_iter().next().unwrap();
+    owner.cwd = elsewhere.to_string_lossy().into_owned();
+    agent::atomic_json(&owner_path, &owner.document().unwrap()).unwrap();
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("codex".to_owned()), Some("thread".to_owned())));
+    let refused = fixture
+        .manager()
+        .bind_session("second", "thread", None)
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("already registered as"), "{refused}");
 }
 
 #[test]
