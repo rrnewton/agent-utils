@@ -306,6 +306,16 @@ impl ChatClient for Recorder {
         self.note("owner_author_id");
         Some("owner".to_owned())
     }
+    fn credential_fingerprint(
+        &self,
+        _salt: &[u8],
+        _provider_key: &str,
+        _account_id: &str,
+        _workspace_id: Option<&str>,
+    ) -> Option<String> {
+        self.note("credential_fingerprint");
+        Some("recorder-fingerprint".to_owned())
+    }
     fn upstream_url(
         &self,
         _channel: &ChannelId,
@@ -870,6 +880,13 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
     ran("supports_upstream_read_mark");
     assert_eq!(client.identity().await.expect("identity").id, "U1");
     ran("identity");
+    assert_eq!(
+        client
+            .credential_fingerprint(&[7u8; 32], "discord", "U1", None)
+            .as_deref(),
+        Some("recorder-fingerprint")
+    );
+    ran("credential_fingerprint");
     client
         .fetch_page(&channel, 5, None, None)
         .await

@@ -1226,6 +1226,17 @@ impl crate::chat::ChatClient for CountingChat {
         self.inner.posting_identity()
     }
 
+    fn credential_fingerprint(
+        &self,
+        salt: &[u8],
+        provider_key: &str,
+        account_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<String> {
+        self.inner
+            .credential_fingerprint(salt, provider_key, account_id, workspace_id)
+    }
+
     fn owner_author_id(&self) -> Option<String> {
         self.inner.owner_author_id()
     }

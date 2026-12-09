@@ -1225,6 +1225,21 @@ impl ChatClient for ChatRouter {
         self.entries[index].client.identity().await
     }
 
+    fn credential_fingerprint(
+        &self,
+        salt: &[u8],
+        provider_key: &str,
+        account_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<String> {
+        self.entry(provider_key)?.client.credential_fingerprint(
+            salt,
+            provider_key,
+            account_id,
+            workspace_id,
+        )
+    }
+
     async fn fetch_page(
         &self,
         channel: &ChannelId,
