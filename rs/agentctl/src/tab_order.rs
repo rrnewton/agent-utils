@@ -427,8 +427,10 @@ pub fn profile_roles(registry: &Path) -> BTreeMap<String, String> {
 }
 
 /// The agents pinned to a live chat thread: for each bridge state in
-/// `states` (discovered as hygiene discovers bridges,
-/// `chat_lookup::candidates`), every active binding in its
+/// `states` (the bridges serving this registry, as
+/// `chat_lookup::candidates_for_registry` discovers them — callers
+/// pass only those states, so a bridge serving another registry
+/// pins nobody here), every active binding in its
 /// `thread-bindings.json` names one agent. A binding resolves by token
 /// through rename/revive edges as the bridge resolves it: the live agent
 /// whose token or former tokens hold the binding's `agent_token`. The

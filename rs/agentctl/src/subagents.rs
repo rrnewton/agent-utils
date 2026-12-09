@@ -59,7 +59,7 @@ pub use cloud::{CloudLaunch, CloudTools};
 pub(crate) use control::HeadlessViewerProof;
 pub(crate) use control::{
     acknowledge_team_notice, agent_teams_state_dir, controller_of, declared_team_for_registry,
-    designated_coordinator_name, restore_agent_names, team_declaration_flags,
+    designated_coordinator_name, registry_tree_view, restore_agent_names, team_declaration_flags,
     team_undeliverable_notices, tree_order,
 };
 pub use control::{render_tree, LaunchArgsChange, ManageAction};
@@ -653,6 +653,56 @@ fn name_pattern(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Read and validate `agent_name`'s record in `registry`: its private
+/// agent directory, a private `agent.json`, and a record this build
+/// accepts. The one record read every registry-wide view shares, so a
+/// corrupt or loose record is unreadable to all of them alike.
+fn read_record_at(registry: &Path, agent_name: &str) -> Result<AgentRecord> {
+    let directory = agent_queue::registry::directory(registry, name(agent_name)?)
+        .map_err(|error| fail(error.to_string()))?;
+    if !directory.exists() {
+        return Err(fail(format!(
+            "unknown agent {agent_name:?}; use list to inspect the registry"
+        )));
+    }
+    agent::validate_private_directory(&directory, "agent directory", false)?;
+    let path = directory.join("agent.json");
+    let document = agent::read_private_json(&path)?;
+    let record = match nested::decode(&document, &path) {
+        Some(record) => record?,
+        None => serde_json::from_value(document).map_err(|error| {
+            fail(format!(
+                "invalid agent record {}: {error}",
+                agent_queue::error::display_path(&path)
+            ))
+        })?,
+    };
+    record.validate_loaded(&path, agent_name)?;
+    Ok(record)
+}
+
+/// The registered agent names of `registry`, sorted; a registry that
+/// is absent has none, and one that is not private is refused.
+fn registered_names_at(registry: &Path) -> Result<Vec<String>> {
+    if !registry.exists() {
+        return Ok(Vec::new());
+    }
+    agent::validate_private_directory(registry, "agent registry", false)?;
+    agent_queue::registry::names(registry).map_err(|error| fail(error.to_string()))
+}
+
+/// Every record of `registry` this build can read, by name.
+fn readable_records_at(registry: &Path) -> Result<Vec<AgentRecord>> {
+    if !registry.exists() {
+        return Ok(Vec::new());
+    }
+    let names = registered_names_at(registry)?;
+    Ok(names
+        .iter()
+        .filter_map(|name| read_record_at(registry, name).ok())
+        .collect())
 }
 
 /// A rename journal id: 32 lowercase hexadecimal digits.
@@ -8857,26 +8907,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// Read and validate one record without consulting rename journals.
     fn read_record(&self, agent_name: &str) -> Result<AgentRecord> {
-        let directory = self.directory(agent_name)?;
-        if !directory.exists() {
-            return Err(fail(format!(
-                "unknown agent {agent_name:?}; use list to inspect the registry"
-            )));
-        }
-        agent::validate_private_directory(&directory, "agent directory", false)?;
-        let path = directory.join("agent.json");
-        let document = agent::read_private_json(&path)?;
-        let record = match nested::decode(&document, &path) {
-            Some(record) => record?,
-            None => serde_json::from_value(document).map_err(|error| {
-                fail(format!(
-                    "invalid agent record {}: {error}",
-                    agent_queue::error::display_path(&path)
-                ))
-            })?,
-        };
-        record.validate_loaded(&path, agent_name)?;
-        Ok(record)
+        read_record_at(&self.registry, agent_name)
     }
 
     /// Does `agent_name`'s directory hold no `agent.json` at all?
@@ -14616,11 +14647,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
 
     /// The registered agent names, sorted.
     fn registered_names(&self) -> Result<Vec<String>> {
-        if !self.registry.exists() {
-            return Ok(Vec::new());
-        }
-        agent::validate_private_directory(&self.registry, "agent registry", false)?;
-        agent_queue::registry::names(&self.registry).map_err(|error| fail(error.to_string()))
+        registered_names_at(&self.registry)
     }
 
     /// The `list` row of a record this build cannot read.

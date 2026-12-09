@@ -27011,10 +27011,21 @@ pub(crate) mod tests {
     fn bang_registry(name: &str) -> PathBuf {
         let registry = temporary(name);
         fs::create_dir_all(registry.join("agents")).unwrap();
+        let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
+        // Readable records in private directories, as the control
+        // tree reads them: `snapshot` skips anything else.
         let write_agent = |agent: &str, record: Value| {
             let dir = registry.join("agents").join(agent);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("agent.json"), record.to_string()).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut full = json!({"schema":1,"name":agent,"harness":"claude","cwd":"/tmp",
+                                  "created_at":0,"lifecycle":"running","arguments":[]});
+            for (key, value) in record.as_object().unwrap() {
+                full[key] = value.clone();
+            }
+            let path = dir.join("agent.json");
+            fs::write(&path, full.to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         };
         write_agent(
             "coordb",
@@ -27023,18 +27034,20 @@ pub(crate) mod tests {
         write_agent(
             "worker",
             json!({"name":"worker","token":"t-w","lifecycle":"running","harness":"muse","model":"watermelon",
-                    "managed_by":{"agent":"coordb","registry":registry.display().to_string(),"token":"t-coord","proof":"assigned"}}),
+                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
         );
         write_agent(
             "pinned-one",
             json!({"name":"pinned-one","token":"t-p","lifecycle":"stopped","harness":"codex","pinned":true,
-                    "managed_by":{"agent":"coordb","registry":registry.display().to_string(),"token":"t-coord","proof":"assigned"}}),
+                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
         );
+        let designation = registry.join("coordinator.json");
         fs::write(
-            registry.join("coordinator.json"),
+            &designation,
             json!({"schema":"agentctl-coordinator/v1","name":"coordb","token":"t-coord","set_at":0}).to_string(),
         )
         .unwrap();
+        fs::set_permissions(&designation, fs::Permissions::from_mode(0o600)).unwrap();
         registry
     }
 
@@ -27078,10 +27091,19 @@ pub(crate) mod tests {
         // Registry fixture: coordinator coordb, lieutenant managing worker, one pinned worker.
         let registry = temporary("bang-registry");
         fs::create_dir_all(registry.join("agents")).unwrap();
+        let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
         let write_agent = |name: &str, record: Value| {
             let dir = registry.join("agents").join(name);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("agent.json"), record.to_string()).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut full = json!({"schema":1,"name":name,"harness":"claude","cwd":"/tmp",
+                                  "created_at":0,"lifecycle":"running","arguments":[]});
+            for (key, value) in record.as_object().unwrap() {
+                full[key] = value.clone();
+            }
+            let path = dir.join("agent.json");
+            fs::write(&path, full.to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         };
         write_agent(
             "coordb",
@@ -27090,23 +27112,25 @@ pub(crate) mod tests {
         write_agent(
             "lieutenant",
             json!({"name":"lieutenant","token":"t-lt","lifecycle":"running","harness":"claude",
-                    "managed_by":{"agent":"coordb","registry":registry.display().to_string(),"token":"t-coord","proof":"assigned"}}),
+                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
         );
         write_agent(
             "worker",
             json!({"name":"worker","token":"t-w","lifecycle":"running","harness":"muse","model":"watermelon",
-                    "managed_by":{"agent":"lieutenant","registry":registry.display().to_string(),"token":"t-lt","proof":"assigned"}}),
+                    "managed_by":{"agent":"lieutenant","registry":registry_text,"token":"t-lt","proof":"assigned"}}),
         );
         write_agent(
             "pinned-one",
             json!({"name":"pinned-one","token":"t-p","lifecycle":"stopped","harness":"codex","pinned":true,
-                    "managed_by":{"agent":"coordb","registry":registry.display().to_string(),"token":"t-coord","proof":"assigned"}}),
+                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
         );
+        let designation = registry.join("coordinator.json");
         fs::write(
-            registry.join("coordinator.json"),
+            &designation,
             json!({"schema":"agentctl-coordinator/v1","name":"coordb","token":"t-coord","set_at":0}).to_string(),
         )
         .unwrap();
+        fs::set_permissions(&designation, fs::Permissions::from_mode(0o600)).unwrap();
         let snapshot = bang::snapshot(&registry);
         let who = bang::render_who(&snapshot);
         assert!(who.contains("coordb"), "{who}");

@@ -1025,6 +1025,148 @@ impl ControlNode {
     }
 }
 
+/// Every record as a control node: its name, its tokens, and its
+/// well-formed `managed_by` edge.
+fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
+    records
+        .iter()
+        .map(|record| ControlNode {
+            name: record.name.clone(),
+            token: record.token.clone(),
+            former_tokens: record.former_tokens(),
+            managed_by: record.edge(MANAGED_BY),
+            reachable: matches!(record.lifecycle.as_str(), "running" | "starting"),
+        })
+        .collect()
+}
+
+/// The designation of `registry` and the record it names now, found
+/// by token so a rename or revive keeps it. The designation is read
+/// privately ([`read_designation`]): a loose, linked or foreign
+/// designation file is an error here, which best-effort readers
+/// answer as no designation.
+fn designated_record_from(
+    registry: &Path,
+    records: &[AgentRecord],
+) -> Result<Option<(Designation, Option<AgentRecord>)>> {
+    let Some(designation) = read_designation(registry)? else {
+        return Ok(None);
+    };
+    let current = records
+        .iter()
+        .find(|record| record.name == designation.name && record.answers_to(&designation.token))
+        .or_else(|| {
+            records
+                .iter()
+                .find(|record| record.answers_to(&designation.token))
+        })
+        .cloned();
+    Ok(Some((designation, current)))
+}
+
+/// One readable record as a registry-only reader sees it: the fields
+/// a listing renders, with its edges already decoded by the control
+/// tree's rules (a malformed edge, proof-less included, is absent).
+#[derive(Clone, Debug)]
+pub(crate) struct ReadableAgent {
+    /// Registered name.
+    pub(crate) name: String,
+    /// Current token.
+    pub(crate) token: String,
+    /// Earlier tokens, from revives.
+    pub(crate) former_tokens: Vec<String>,
+    /// Recorded lifecycle.
+    pub(crate) lifecycle: String,
+    /// Recorded harness kind.
+    pub(crate) harness: String,
+    /// Declared launch model, when recorded.
+    pub(crate) model: Option<String>,
+    /// Model the harness itself recorded, when captured.
+    pub(crate) resolved_model: Option<String>,
+    /// Launch profile name, when selected.
+    pub(crate) profile: Option<String>,
+    /// The record's `role` mark, when it carries one.
+    pub(crate) record_role: Option<String>,
+    /// Recorded working directory.
+    pub(crate) cwd: String,
+    /// Recorded pane, when it has one.
+    pub(crate) pane_id: Option<String>,
+    /// When the record was created, Unix seconds.
+    pub(crate) created_at: f64,
+    /// The well-formed `managed_by` edge, when one is recorded.
+    pub(crate) managed_by: Option<Edge>,
+    /// The `created_by` edge's agent, when one is recorded.
+    pub(crate) created_by: Option<String>,
+    /// The explicit pinned flag, when the record carries one.
+    pub(crate) pinned_explicit: Option<bool>,
+    /// What the agent is for, when recorded.
+    pub(crate) purpose: Option<String>,
+}
+
+/// A registry's control tree as a reader with no manager sees it:
+/// the readable agents, the designated coordinator's current name,
+/// and each agent's resolved `managed_by` parent. The same inputs
+/// the control tree and the ordering facts read, so a registry-only
+/// listing (the chat bridge's `!who`) agrees with `agentctl tree`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RegistryTreeView {
+    /// The readable agents, by name.
+    pub(crate) agents: Vec<ReadableAgent>,
+    /// The designated coordinator's current name, when the private
+    /// designation resolves to a readable record.
+    pub(crate) designated: Option<String>,
+    /// Child -> resolved parent in the live `managed_by` tree.
+    pub(crate) parents: BTreeMap<String, String>,
+}
+
+/// [`RegistryTreeView`] of `registry`, best-effort: an unreadable
+/// registry yields an empty view rather than an error, and an
+/// invalid designation designates nobody.
+pub(crate) fn registry_tree_view(registry: &Path) -> RegistryTreeView {
+    let Ok(records) = readable_records_at(registry) else {
+        return RegistryTreeView::default();
+    };
+    let designated = designated_record_from(registry, &records)
+        .ok()
+        .flatten()
+        .and_then(|(_, record)| record.map(|record| record.name));
+    let nodes = control_nodes(&records);
+    let registry_path = fs::canonicalize(registry).unwrap_or_else(|_| registry.to_path_buf());
+    let parents = nodes
+        .iter()
+        .filter_map(|node| {
+            tree_parent(&nodes, &registry_path, node)
+                .map(|parent| (node.name.clone(), parent.name.clone()))
+        })
+        .collect();
+    let agents = records
+        .iter()
+        .map(|record| ReadableAgent {
+            name: record.name.clone(),
+            token: record.token.clone(),
+            former_tokens: record.former_tokens(),
+            lifecycle: record.lifecycle.clone(),
+            harness: record.harness.clone(),
+            model: record.model.clone(),
+            resolved_model: record.resolved_model.clone(),
+            profile: record.profile.clone(),
+            record_role: record.record_role(),
+            cwd: record.cwd.clone(),
+            pane_id: record.pane_id.clone(),
+            created_at: record.created_at,
+            managed_by: record.edge(MANAGED_BY),
+            created_by: record.edge(CREATED_BY).map(|edge| edge.agent),
+            pinned_explicit: record.pinned_explicit(),
+            purpose: record.purpose(),
+        })
+        .collect();
+    RegistryTreeView {
+        agents,
+        designated,
+        parents,
+    }
+}
+
 /// The node `edge` names among `nodes`, when the edge belongs to `registry`.
 fn resolve<'n>(nodes: &'n [ControlNode], registry: &Path, edge: &Edge) -> Option<&'n ControlNode> {
     if Path::new(&edge.registry) != registry {
@@ -1382,14 +1524,7 @@ impl From<crate::error::AdapterError> for EnsureError {
 impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     /// Every record of the registry this build can read, by name.
     fn readable_records(&self) -> Result<Vec<AgentRecord>> {
-        if !self.registry.exists() {
-            return Ok(Vec::new());
-        }
-        let names = self.registered_names()?;
-        Ok(names
-            .iter()
-            .filter_map(|name| self.read_record(name).ok())
-            .collect())
+        readable_records_at(&self.registry)
     }
 
     /// The registry's canonical path, as edges record it.
@@ -1489,16 +1624,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
     }
 
     fn control_nodes(records: &[AgentRecord]) -> Vec<ControlNode> {
-        records
-            .iter()
-            .map(|record| ControlNode {
-                name: record.name.clone(),
-                token: record.token.clone(),
-                former_tokens: record.former_tokens(),
-                managed_by: record.edge(MANAGED_BY),
-                reachable: matches!(record.lifecycle.as_str(), "running" | "starting"),
-            })
-            .collect()
+        control_nodes(records)
     }
 
     /// The designation and the record it names now, found by token so a rename or revive keeps
@@ -1507,19 +1633,7 @@ impl<A: ManagedApi + ?Sized> ManagedAgents<'_, A> {
         &self,
         records: &[AgentRecord],
     ) -> Result<Option<(Designation, Option<AgentRecord>)>> {
-        let Some(designation) = read_designation(&self.registry)? else {
-            return Ok(None);
-        };
-        let current = records
-            .iter()
-            .find(|record| record.name == designation.name && record.answers_to(&designation.token))
-            .or_else(|| {
-                records
-                    .iter()
-                    .find(|record| record.answers_to(&designation.token))
-            })
-            .cloned();
-        Ok(Some((designation, current)))
+        designated_record_from(&self.registry, records)
     }
 
     /// The name of the designated coordinator's current record, if one answers to it.

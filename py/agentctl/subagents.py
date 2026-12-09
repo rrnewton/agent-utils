@@ -5546,64 +5546,29 @@ class ManagedAgents:
         return count
 
     def _children_count(self, name: str) -> int:
-        """Direct children of `name` in this registry (#1904): readable records whose
-        `managed_by` edge resolves to it, by name and token as the Rust edition resolves."""
-        try:
-            target_document = json.loads((self._directory(name) / "agent.json").read_text())
-        except Exception:
+        """Direct children of `name` in this registry (#1904): the
+        readable records whose resolved `managed_by` parent is `name`,
+        from the same documents and parent resolution the ordering
+        key reads (#2950), so a corrupt record counts for nobody and
+        an edge in a nested row's extensions counts as the Rust
+        edition counts it."""
+        documents = self._ordering_documents()
+        if name not in documents:
             return 0
-        tokens = {str(target_document.get("token") or "")}
-        tokens.update(str(token) for token in target_document.get("former_tokens") or [])
-        registry = os.path.realpath(self.registry)
-        count = 0
-        for other in self._registered_names():
-            if other == name:
-                continue
-            try:
-                document = json.loads((self._directory(other) / "agent.json").read_text())
-            except Exception:
-                continue
-            edge = document.get("managed_by")
-            if not isinstance(edge, dict):
-                continue
-            if os.path.realpath(str(edge.get("registry") or "")) != registry:
-                continue
-            if str(edge.get("token") or "") in tokens:
-                count += 1
-        return count
+        parents = self._order_parents(documents)
+        return sum(1 for parent in parents.values() if parent == name)
 
     def _children_counts(self) -> dict[str, int]:
-        """Every agent's direct-children count from one registry pass
-        (#2573 agentctl-list-fast): `_children_count` per agent re-read
-        every record per agent, which made `list` quadratic."""
-        registry = os.path.realpath(self.registry)
-        documents: dict[str, dict[str, object]] = {}
-        for other in self._registered_names():
-            try:
-                document = json.loads(
-                    (self._directory(other) / "agent.json").read_text())
-            except Exception:
-                continue
-            if isinstance(document, dict):
-                documents[other] = document
-        counts: dict[str, int] = {}
-        for name, target_document in documents.items():
-            tokens = {str(target_document.get("token") or "")}
-            former_tokens = target_document.get("former_tokens")
-            if isinstance(former_tokens, list):
-                tokens.update(str(token) for token in former_tokens)
-            count = 0
-            for other, document in documents.items():
-                if other == name:
-                    continue
-                edge = document.get("managed_by")
-                if not isinstance(edge, dict):
-                    continue
-                if os.path.realpath(str(edge.get("registry") or "")) != registry:
-                    continue
-                if str(edge.get("token") or "") in tokens:
-                    count += 1
-            counts[name] = count
+        """Every readable agent's direct-children count from one
+        registry pass (#2573 agentctl-list-fast), over the ordering
+        documents and resolved parents (#2950): `_children_count`
+        per agent re-read every record per agent, which made `list`
+        quadratic."""
+        documents = self._ordering_documents()
+        parents = self._order_parents(documents)
+        counts = {name: 0 for name in documents}
+        for parent in parents.values():
+            counts[parent] += 1
         return counts
 
     # The owner ordering policy (#2950 agentctl-tab-ordering-policy),
@@ -5640,30 +5605,46 @@ class ManagedAgents:
 
     @staticmethod
     def _record_tokens(document: dict[str, object]) -> set[str]:
-        tokens = {str(document.get("token") or "")}
+        """The tokens a record answers to: its own token and its
+        former tokens, strings only as the Rust edition reads them."""
+        token = document.get("token")
+        tokens = {token} if isinstance(token, str) and token else set()
         former = ManagedAgents._record_field(document, "former_tokens")
         if isinstance(former, list):
-            tokens.update(str(token) for token in former)
+            tokens.update(
+                former_token for former_token in former
+                if isinstance(former_token, str))
         return tokens
 
     def _order_parents(
             self, documents: dict[str, dict[str, object]]) -> dict[str, str]:
         """Child -> resolved parent in the live managed_by tree, resolved
-        by name and token as the Rust control tree resolves edges."""
+        by name and token as the Rust control tree resolves edges. An
+        edge that is not well-formed reads as absent, as the Rust
+        edition's edge decode reads it: `agent`, `registry`, `token`
+        and `proof` must all be strings, the named agent must be a
+        valid agent name, and the token must be nonempty — a
+        proof-less edge, an invalid named agent, or a numeric token
+        resolves to no parent, with no token fallback."""
         registry = os.path.realpath(self.registry)
         parents: dict[str, str] = {}
         for name, document in documents.items():
             edge = self._record_field(document, "managed_by")
             if not isinstance(edge, dict):
                 continue
-            if os.path.realpath(str(edge.get("registry") or "")) != registry:
-                continue
-            token = str(edge.get("token") or "")
-            if not token:
-                continue
-            parent = None
             named = edge.get("agent")
-            if isinstance(named, str) and named in documents \
+            edge_registry = edge.get("registry")
+            token = edge.get("token")
+            if not isinstance(named, str) \
+                    or not registry_layout.is_agent_name(named) \
+                    or not isinstance(edge_registry, str) or not edge_registry \
+                    or not isinstance(token, str) or not token \
+                    or not isinstance(edge.get("proof"), str):
+                continue
+            if os.path.realpath(edge_registry) != registry:
+                continue
+            parent: str | None
+            if named in documents \
                     and token in self._record_tokens(documents[named]):
                 parent = named
             else:
@@ -6087,10 +6068,10 @@ class ManagedAgents:
         found: list[tuple[Path, str, str]] = []
 
         def add(state: Path, registry: str) -> None:
-            canonical = os.path.realpath(state)
+            canonical = Path(os.path.realpath(state))
             if any(known == canonical for known, _agent, _reg in found):
                 return
-            target = self._bridge_agent(Path(canonical))
+            target = self._bridge_agent(canonical)
             if target is not None:
                 found.append((canonical, target, registry))
 

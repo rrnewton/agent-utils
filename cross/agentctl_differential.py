@@ -394,7 +394,9 @@ def _ordering(harness: Harness, report: Report) -> None:
     the owner order — lead, liaison seat, subcoord by transitive
     count, thread-pinned worker, then workers by name — and an ended
     binding does not pin. Loose-permission bridge state and an
-    invalid designation schema order nobody in either edition. The
+    invalid designation schema order nobody in either edition, a
+    corrupt-token record counts for nobody, and a nested row's
+    extensions edge counts as a report in both. The
     fixture Herdr models one pane, so the fleet beyond the started
     lead is cloned from its record (distinct tokens, panes and tabs)
     and the shared order is pinned through the record-only listing,
@@ -499,7 +501,7 @@ def _ordering(harness: Harness, report: Report) -> None:
     # order and the children counts, edition by edition.
     counts_want = {"lead": 1, "sub": 1}
 
-    def check_order(label: str, expected: list[str]) -> None:
+    def check_order(label: str, expected: list[str], *, returncode: int = 0) -> None:
         python, rust = harness.invoke(case, ("list", "--no-probe", *_COMMON))
         for edition, outcome in (("python", python), ("rust", rust)):
             rows = _json(outcome)
@@ -510,10 +512,10 @@ def _ordering(harness: Harness, report: Report) -> None:
             } if isinstance(rows, list) else {}
             report.require(
                 f"ordering/{label}/{edition}-order",
-                outcome.returncode == 0 and listed == expected
+                outcome.returncode == returncode and listed == expected
                 and all(counts.get(name, 0) == counts_want.get(name, 0) for name in expected),
-                f"expected owner order {expected} with counts {counts_want}, "
-                f"got {listed} with counts {counts}: {outcome!r}")
+                f"expected owner order {expected} with counts {counts_want} "
+                f"and exit {returncode}, got {listed} with counts {counts}: {outcome!r}")
 
     check_order("list-no-probe", want)
     # A bridge state with loose permissions is rejected by the Rust
@@ -549,6 +551,96 @@ def _ordering(harness: Harness, report: Report) -> None:
         }), encoding="utf-8")
         os.chmod(designation, 0o600)
     check_order("designation-restored", want)
+    # A corrupt-token leaf reporting to `sub` counts for nobody in
+    # either edition (the readable-records filter excludes it), and
+    # a nested row whose `managed_by` edge lives in its extensions
+    # counts as a report of `sub` in both: `sub` has two children,
+    # never three and never one.
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        registry_text = os.path.realpath(registry)
+        template = record(root, "lead")
+        sub_document = record(root, "sub")
+        edge = {
+            "agent": "sub", "registry": registry_text,
+            "token": sub_document["token"], "proof": "assigned",
+        }
+        corrupt = dict(template)
+        corrupt.update({
+            "name": "corrupt-leaf", "token": "Bad Token!",
+            "pane_id": "w1:p200", "tab_id": "w1:t200",
+            "terminal_id": None, "native_session": None,
+            "session_agent": None, "session_value": None,
+            "managed_by": edge,
+        })
+        corrupt.pop("created_by", None)
+        corrupt_directory = registry / "agents" / "corrupt-leaf"
+        corrupt_directory.mkdir(mode=0o700)
+        (corrupt_directory / "agent.json").write_text(
+            json.dumps(corrupt), encoding="utf-8")
+        os.chmod(corrupt_directory / "agent.json", 0o600)
+        ext_document = {
+            "schema": "agentctl-session/v2",
+            "name": "ext-leaf",
+            "token": "ext-leaf-generation",
+            "created_at": template["created_at"],
+            "lifecycle": template["lifecycle"],
+            "launch": {
+                "schema": "agentctl-launch/v1",
+                "harness": template["harness"],
+                "cwd": template["cwd"],
+                "adapter": "herdr",
+                "mode": "interactive",
+                "backend": "herdr",
+                "model": template.get("model"),
+                "resume": template.get("resume"),
+                "profile": template.get("profile"),
+                "argv": [template["harness"], *cast(list[object], template["arguments"])],
+                "environment_names": template.get("environment_names", []),
+                "runtime_home": None,
+                "runtime_ownership": "owned",
+                "executable": None,
+            },
+            "workspace_id": template.get("workspace_id"),
+            "tab_id": "w1:t201",
+            "pane_id": "w1:p201",
+            "startup_warning": None,
+            "effective_reasoning_effort": template.get("effective_reasoning_effort"),
+            "resolved_model": None,
+            "model_override": None,
+            "args_override": None,
+            "user_args": None,
+            "masked_paths": [],
+            "masked_paths_override": None,
+            "error": None,
+            "paused": False,
+            "pane_reported_by_agentctl": False,
+            "foreign_shell_identity": None,
+            "runner_identity": None,
+            "extensions": {"managed_by": edge},
+            "session_agent": None,
+            "session_value": None,
+            "goal": None,
+            "goal_delivery": None,
+            "goal_session_id": None,
+            "goal_command": None,
+            "goal_messages": {},
+            "goal_message_id": None,
+            "custom_process_identity": None,
+        }
+        ext_directory = registry / "agents" / "ext-leaf"
+        ext_directory.mkdir(mode=0o700)
+        (ext_directory / "agent.json").write_text(
+            json.dumps(ext_document), encoding="utf-8")
+        os.chmod(ext_directory / "agent.json", 0o600)
+    counts_want = {"lead": 1, "sub": 2}
+    # The corrupt row makes the listing exit 1 in both editions,
+    # with the same order and counts on stdout.
+    check_order(
+        "corrupt-record",
+        ["lead", "liaison", "sub", "pinned-one", "aardvark",
+         "corrupt-leaf", "ended-one", "ext-leaf", "leaf"],
+        returncode=1)
     _pair(harness, report, case, "ordering/status-lead", ("status", "lead", *_COMMON))
 
 

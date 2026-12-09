@@ -181,8 +181,8 @@ def test_list_counts_children_in_one_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["fleet-a", "fleet-b"])
-    # Record fleet-b as managed by fleet-a, in the raw edge shape the
-    # count reads from agent.json.
+    # Record fleet-b as managed by fleet-a, in the well-formed edge
+    # shape the count resolves from the readable records.
     import json as _json
     import os as _os
 
@@ -192,7 +192,7 @@ def test_list_counts_children_in_one_pass(
     child = _json.loads(child_path.read_text())
     child["managed_by"] = {
         "agent": "fleet-a", "token": parent["token"],
-        "registry": _os.path.realpath(registry),
+        "registry": _os.path.realpath(registry), "proof": "assigned",
     }
     child_path.write_text(_json.dumps(child))
 
@@ -488,7 +488,8 @@ def test_corrupt_record_orders_nobody(
 ) -> None:
     """#2950: a record the Rust readable-records filter excludes (an
     invalid token) contributes no reports, so its manager ranks as a
-    worker rather than a coordinator."""
+    worker rather than a coordinator, and the children counts read
+    the same readable records: the corrupt leaf counts for nobody."""
     import json as _json
 
     monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
@@ -499,8 +500,172 @@ def test_corrupt_record_orders_nobody(
     _ordering_manage(registry, "leaf", "sub")
     _ordering_designate(registry, "lead")
     assert _listed_names(sessions) == ["lead", "sub", "aardvark", "leaf"]
+    assert sessions._children_count("sub") == 1
     path = registry / "agents" / "leaf" / "agent.json"
     record = _ordering_record(registry, "leaf")
     record["token"] = "Bad Token!"
     path.write_text(_json.dumps(record))
     assert _listed_names(sessions) == ["lead", "aardvark", "leaf", "sub"]
+    rows = {str(row["name"]): row for row in sessions.list(no_probe=True)}
+    assert rows["lead"]["children_count"] == 1
+    assert rows["sub"]["children_count"] == 0
+    assert rows["leaf"]["children_count"] == 0
+    assert sessions._children_count("sub") == 0
+    assert sessions._children_counts() == {"lead": 1, "sub": 0, "aardvark": 0}
+
+
+def _nested_v2_record(
+    template: dict[str, object], name: str, token: str,
+    extensions: dict[str, object],
+) -> dict[str, object]:
+    """A nested v2 row cloned from a flat template record, carrying
+    `extensions` (where a nested row keeps its control edges)."""
+    from agentctl.subagents import harness_arguments
+
+    harness = str(template["harness"])
+    model = cast("str | None", template.get("model"))
+    resume = cast("str | None", template.get("resume"))
+    return {
+        "schema": "agentctl-session/v2",
+        "name": name,
+        "token": token,
+        "created_at": template["created_at"],
+        "lifecycle": template["lifecycle"],
+        "launch": {
+            "schema": "agentctl-launch/v1",
+            "harness": harness,
+            "cwd": template["cwd"],
+            "adapter": "herdr",
+            "mode": "interactive",
+            "backend": "herdr",
+            "model": model,
+            "resume": resume,
+            "profile": template.get("profile"),
+            "argv": [harness, *harness_arguments(harness, model=model, resume=resume)],
+            "environment_names": [],
+            "runtime_home": None,
+            "runtime_ownership": "owned",
+            "executable": None,
+        },
+        "workspace_id": template.get("workspace_id"),
+        "tab_id": f"w1:t-{name}",
+        "pane_id": f"w1:p-{name}",
+        "startup_warning": None,
+        "effective_reasoning_effort": None,
+        "resolved_model": None,
+        "model_override": None,
+        "args_override": None,
+        "user_args": None,
+        "masked_paths": [],
+        "masked_paths_override": None,
+        "error": None,
+        "paused": False,
+        "pane_reported_by_agentctl": False,
+        "foreign_shell_identity": None,
+        "runner_identity": None,
+        "extensions": extensions,
+        "session_agent": None,
+        "session_value": None,
+        "goal": None,
+        "goal_delivery": None,
+        "goal_session_id": None,
+        "goal_command": None,
+        "goal_messages": {},
+        "goal_message_id": None,
+        "custom_process_identity": None,
+    }
+
+
+def test_children_counts_read_extension_edges_and_skip_corrupt_records(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950 re-review: children counts resolve parents from the
+    readable documents, so a nested row's extensions edge counts
+    (as the Rust edition counts it) and a corrupt-token leaf
+    reporting to the same manager does not."""
+    import json as _json
+    import os as _os
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "sub", "leaf", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_manage(registry, "sub", "lead")
+    _ordering_manage(registry, "leaf", "sub")
+    _ordering_designate(registry, "lead")
+    sub_token = str(_ordering_record(registry, "sub")["token"])
+    edge = {
+        "agent": "sub", "token": sub_token,
+        "registry": _os.path.realpath(registry), "proof": "assigned",
+    }
+    ext_directory = registry / "agents" / "ext-leaf"
+    ext_directory.mkdir(mode=0o700)
+    (ext_directory / "agent.json").write_text(_json.dumps(_nested_v2_record(
+        _ordering_record(registry, "leaf"), "ext-leaf", "ext-leaf-generation",
+        {"managed_by": edge})))
+    _os.chmod(ext_directory / "agent.json", 0o600)
+    corrupt = dict(_ordering_record(registry, "leaf"))
+    corrupt.update({
+        "name": "corrupt-leaf", "token": "Bad Token!",
+        "pane_id": "w1:p-corrupt", "tab_id": "w1:t-corrupt",
+        "managed_by": edge,
+    })
+    corrupt_directory = registry / "agents" / "corrupt-leaf"
+    corrupt_directory.mkdir(mode=0o700)
+    (corrupt_directory / "agent.json").write_text(_json.dumps(corrupt))
+    _os.chmod(corrupt_directory / "agent.json", 0o600)
+
+    rows = sessions.list(no_probe=True)
+    assert [row["name"] for row in rows] == [
+        "lead", "sub", "aardvark", "corrupt-leaf", "ext-leaf", "leaf",
+    ]
+    counts = {str(row["name"]): row["children_count"] for row in rows}
+    assert counts == {
+        "lead": 1, "sub": 2, "aardvark": 0,
+        "corrupt-leaf": 0, "ext-leaf": 0, "leaf": 0,
+    }
+    assert sessions._children_count("sub") == 2
+    assert sessions._children_count("corrupt-leaf") == 0
+
+
+def test_order_parents_reject_malformed_edges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950 re-review: parent resolution mirrors the Rust edge
+    decode — a proof-less edge, an invalid named agent, and a
+    numeric token resolve to no parent (with no token fallback),
+    while a renamed parent still resolves by token and a nested
+    row's extensions edge counts."""
+    import os as _os
+
+    sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["lead"])
+    registry = _os.path.realpath(tmp_path / "registry")
+
+    def edge(**overrides: object) -> dict[str, object]:
+        base: dict[str, object] = {
+            "agent": "lead", "registry": registry,
+            "token": "t-lead", "proof": "assigned",
+        }
+        base.update(overrides)
+        return base
+
+    def child(token: str, managed_by: object) -> dict[str, object]:
+        return {"token": token, "managed_by": managed_by}
+
+    proofless = edge()
+    del proofless["proof"]
+    documents: dict[str, dict[str, object]] = {
+        "lead": {"token": "t-lead", "former_tokens": [123, "t-lead-old"]},
+        "good": child("t1", edge()),
+        "renamed": child("t2", edge(agent="old-lead", token="t-lead-old")),
+        "ext-good": {"token": "t3", "extensions": {"managed_by": edge()}},
+        "proofless": child("t4", proofless),
+        "bad-name": child("t5", edge(agent="Bad Name")),
+        "reserved-name": child("t6", edge(agent="agents")),
+        "numeric-token": child("t7", edge(token=123)),
+        "numeric-former": child("t8", edge(token="123")),
+        "empty-token": child("t9", edge(token="")),
+    }
+    assert sessions._order_parents(documents) == {
+        "good": "lead", "renamed": "lead", "ext-good": "lead",
+    }

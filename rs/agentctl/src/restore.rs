@@ -6080,6 +6080,39 @@ type ClaimedTab = (String, Option<String>);
 /// the agent it views.
 type ViewerTab = String;
 
+/// Whether a record's viewer claim on `viewer` counts for ordering
+/// in workspace `own`, by the bring-forward verified-claim rule: the
+/// record's workspace is `own`, or it records no workspace and the
+/// viewer tab names `own`. A stale record naming another workspace's
+/// tab as its viewer ranks nothing.
+fn viewer_claim_counts(status: &Value, viewer: &str, own: Option<&str>) -> bool {
+    let Some(own) = own else {
+        return false;
+    };
+    match status["workspace_id"].as_str() {
+        Some(workspace) => workspace == own,
+        None => viewer.split(':').next() == Some(own),
+    }
+}
+
+/// Record `name`'s verified viewer claim on `viewer`, keeping the
+/// strongest key among verified claims of that kind (as bring-forward
+/// keeps it), so a later weaker claimant cannot replace an earlier
+/// stronger one and downgrade the tab.
+fn keep_strongest_viewer(
+    viewer_tabs: &mut BTreeMap<String, ViewerTab>,
+    keys: &BTreeMap<String, crate::tab_order::OrderKey>,
+    viewer: &str,
+    name: &str,
+) {
+    match viewer_tabs.get(viewer) {
+        Some(held) if keys.get(held) <= keys.get(name) => {}
+        _ => {
+            viewer_tabs.insert(viewer.to_owned(), name.to_owned());
+        }
+    }
+}
+
 /// The ranked tab entries of one workspace for [`hygiene_pass`]: each tab
 /// in `order` with the ordering key it sorts by (#2950
 /// agentctl-tab-ordering-policy, `keys` by agent name). A tab claimed by
@@ -7168,8 +7201,14 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
         }
         // A headless record may name a viewer tab (#1225 Phase 1): that
         // tab ranks with the agent, and no pane id is claimed or changed.
+        // Only a verified viewer claim counts, and among verified
+        // claims on one tab the strongest key counts (the
+        // bring-forward rule), so a stale claimant cannot downgrade
+        // the tab by naming it later.
         if let Some(viewer) = status["viewer_tab_id"].as_str() {
-            viewer_tabs.insert(viewer.to_owned(), name.clone());
+            if viewer_claim_counts(status, viewer, own.as_deref()) {
+                keep_strongest_viewer(&mut viewer_tabs, &order_keys, viewer, name);
+            }
         }
     }
     // Canonical tab order, in the own workspace only, through the guarded
@@ -9098,6 +9137,58 @@ mod tests {
             crate::tab_order::canonical_tabs(&unnamed),
             vec!["w1:t3", "w1:t4", "w1:t2", "w1:t1"]
         );
+    }
+
+    #[test]
+    fn hygiene_viewer_claims_keep_the_strongest_verified_key() {
+        // #2950: hygiene counts viewer claims as bring-forward does —
+        // verified only (the record's workspace is the own workspace,
+        // or unrecorded with the tab naming it), and among verified
+        // claims on one tab the strongest key wins in either arrival
+        // order, so a later weaker claimant cannot replace the lead's
+        // viewer claim and downgrade its tab.
+        let facts = crate::tab_order::OrderFacts {
+            designated: Some("coord".to_owned()),
+            ..Default::default()
+        };
+        let keys = facts.key_map(&["coord".to_owned(), "worker".to_owned()]);
+        let status = |workspace: Option<&str>| match workspace {
+            Some(workspace) => json!({"workspace_id": workspace}),
+            None => json!({"workspace_id": null}),
+        };
+        assert!(viewer_claim_counts(
+            &status(Some("w1")),
+            "w1:t1",
+            Some("w1")
+        ));
+        assert!(!viewer_claim_counts(
+            &status(Some("w2")),
+            "w1:t1",
+            Some("w1")
+        ));
+        assert!(viewer_claim_counts(&status(None), "w1:t1", Some("w1")));
+        assert!(!viewer_claim_counts(&status(None), "w2:t1", Some("w1")));
+        assert!(!viewer_claim_counts(&status(Some("w1")), "w1:t1", None));
+
+        for claimants in [["coord", "worker"], ["worker", "coord"]] {
+            let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
+            for name in claimants {
+                keep_strongest_viewer(&mut viewer_tabs, &keys, "w1:t1", name);
+            }
+            assert_eq!(viewer_tabs["w1:t1"], "coord", "{claimants:?}");
+            let entries = ranked_entries(
+                &["w1:t2".to_owned(), "w1:t1".to_owned()],
+                &BTreeMap::new(),
+                &viewer_tabs,
+                &BTreeMap::new(),
+                &keys,
+            );
+            assert_eq!(
+                crate::tab_order::canonical_tabs(&entries),
+                vec!["w1:t1", "w1:t2"],
+                "the lead's viewer tab stays first: {claimants:?}"
+            );
+        }
     }
 
     #[test]
