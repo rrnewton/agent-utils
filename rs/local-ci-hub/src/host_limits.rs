@@ -291,7 +291,10 @@ fn flatten(data: &toml::Value) -> BTreeMap<String, toml::Value> {
         }
     }
     for (key, value) in table {
-        if matches!(key.as_str(), "version" | "admission" | "run_scope" | "paths") {
+        if matches!(
+            key.as_str(),
+            "version" | "admission" | "run_scope" | "paths"
+        ) {
             continue;
         }
         match value {
@@ -324,7 +327,12 @@ pub fn check_state_root(path: &Path) -> Vec<String> {
     let info = match std::fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => return vec![format!("state root {} cannot be inspected: {e}", path.display())],
+        Err(e) => {
+            return vec![format!(
+                "state root {} cannot be inspected: {e}",
+                path.display()
+            )]
+        }
     };
     let mut problems = Vec::new();
     if info.file_type().is_symlink() {
@@ -383,24 +391,26 @@ pub fn load_effective_at(
              beyond its owner; built-ins apply",
             path.display()
         ));
-        eff.errors
-            .push(format!("host-limits file {} fails file checks", path.display()));
+        eff.errors.push(format!(
+            "host-limits file {} fails file checks",
+            path.display()
+        ));
         return eff;
     }
     let data = match std::fs::read_to_string(path)
         .map_err(|e| e.to_string())
-        .and_then(|text| {
-            text.parse::<toml::Value>()
-                .map_err(|e| e.to_string())
-        }) {
+        .and_then(|text| text.parse::<toml::Value>().map_err(|e| e.to_string()))
+    {
         Ok(data) => data,
         Err(e) => {
             eff.warnings.push(format!(
                 "host-limits file {} unparseable ({e}); built-ins apply",
                 path.display()
             ));
-            eff.errors
-                .push(format!("host-limits file {} unparseable: {e}", path.display()));
+            eff.errors.push(format!(
+                "host-limits file {} unparseable: {e}",
+                path.display()
+            ));
             return eff;
         }
     };
@@ -409,8 +419,10 @@ pub fn load_effective_at(
             "host-limits file {} is not a table; built-ins apply",
             path.display()
         ));
-        eff.errors
-            .push(format!("host-limits file {} is not a table", path.display()));
+        eff.errors.push(format!(
+            "host-limits file {} is not a table",
+            path.display()
+        ));
         return eff;
     }
     let flat = flatten(&data);
@@ -420,13 +432,12 @@ pub fn load_effective_at(
         .cloned()
         .collect();
     for key in &eff.unknown_keys {
-        eff.warnings
-            .push(format!("unknown host-limits key {key} in {}", path.display()));
+        eff.warnings.push(format!(
+            "unknown host-limits key {key} in {}",
+            path.display()
+        ));
     }
-    let version_ok = matches!(
-        flat.get("version").and_then(|v| v.as_integer()),
-        Some(1)
-    );
+    let version_ok = matches!(flat.get("version").and_then(|v| v.as_integer()), Some(1));
     if !version_ok {
         let shown = flat
             .get("version")
@@ -437,8 +448,10 @@ pub fn load_effective_at(
              {shown}; built-ins apply",
             path.display()
         ));
-        eff.errors
-            .push(format!("host-limits file {}: bad version {shown}", path.display()));
+        eff.errors.push(format!(
+            "host-limits file {}: bad version {shown}",
+            path.display()
+        ));
         return eff;
     }
     let builtin = builtins(mem_total);
@@ -902,9 +915,9 @@ pub fn defer_settings_from(
         quiet_command: String::new(),
     };
     let parsed = match std::fs::read_to_string(defer_path) {
-        Ok(text) => text.parse::<toml::Value>().unwrap_or(toml::Value::Table(
-            toml::map::Map::new(),
-        )),
+        Ok(text) => text
+            .parse::<toml::Value>()
+            .unwrap_or(toml::Value::Table(toml::map::Map::new())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             parse_toml_file(slots_path).unwrap_or(toml::Value::Table(toml::map::Map::new()))
         }
@@ -958,7 +971,8 @@ fn hold_active(declaration: &Path, now: f64, shared: bool, root: &Path) -> Optio
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let declaration_label = |why: String| format!("hold declaration {}: {why}", declaration.display());
+    let declaration_label =
+        |why: String| format!("hold declaration {}: {why}", declaration.display());
     let raw: Value = match std::fs::read_to_string(declaration)
         .map_err(|e| e.to_string())
         .and_then(|text| serde_json::from_str(&text).map_err(|e| e.to_string()))
@@ -983,9 +997,7 @@ fn hold_active(declaration: &Path, now: f64, shared: bool, root: &Path) -> Optio
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
     let Some(marker_raw) = marker_raw else {
-        return Some(declaration_label(
-            "marker_file must name a file".to_owned(),
-        ));
+        return Some(declaration_label("marker_file must name a file".to_owned()));
     };
     let cap = match raw.get("max_hold_seconds") {
         Some(v) if v.is_number() => v.as_f64().filter(|c| *c > 0.0),
@@ -1001,11 +1013,7 @@ fn hold_active(declaration: &Path, now: f64, shared: bool, root: &Path) -> Optio
     if let Some(value) = started_raw {
         match value.as_str().and_then(parse_rfc3339_epoch) {
             Some(epoch) => started = Some(epoch),
-            None => {
-                return Some(declaration_label(
-                    "started_at is not RFC3339".to_owned(),
-                ))
-            }
+            None => return Some(declaration_label("started_at is not RFC3339".to_owned())),
         }
     } else if shared {
         return Some(declaration_label("started_at required".to_owned()));
@@ -1110,10 +1118,7 @@ pub fn hold_blockers_with(settings: &DeferSettings, now: f64) -> Vec<String> {
 /// Quiet-command blocker, or None when the host is quiet.
 /// Exit 0 means quiet; any other exit, a signal death, a
 /// timeout, or a command that cannot run defers (fail closed).
-pub fn quiet_blocker_with(
-    command: &str,
-    runner: Option<&dyn Fn(&str) -> i32>,
-) -> Option<String> {
+pub fn quiet_blocker_with(command: &str, runner: Option<&dyn Fn(&str) -> i32>) -> Option<String> {
     use std::os::unix::process::ExitStatusExt;
     if command.is_empty() {
         return None;
@@ -1155,9 +1160,7 @@ pub fn quiet_blocker_with(
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return Some(
-                        "quiet command could not run: timed out after 30s".to_owned(),
-                    );
+                    return Some("quiet command could not run: timed out after 30s".to_owned());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
@@ -1242,7 +1245,12 @@ mod tests {
     fn valid_file_values_and_sources() {
         let base = temp_base("valid");
         let root = base.join("state");
-        let eff = load_effective_at(&host_file(&base, &valid_body(&root)), Reader::Run, MEM, None);
+        let eff = load_effective_at(
+            &host_file(&base, &valid_body(&root)),
+            Reader::Run,
+            MEM,
+            None,
+        );
         assert_eq!(eff.max_concurrent_validation_runs, 4);
         assert_eq!(eff.cleanup_pending_max, 6);
         assert_eq!(eff.memory_max_bytes, 1000000);
@@ -1326,7 +1334,12 @@ mod tests {
             .expect("chmod");
         let link = base.join("link");
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
-        let eff = load_effective_at(&host_file(&base, &valid_body(&link)), Reader::Run, MEM, None);
+        let eff = load_effective_at(
+            &host_file(&base, &valid_body(&link)),
+            Reader::Run,
+            MEM,
+            None,
+        );
         assert_eq!(eff.state_root, default_state_root());
         assert!(!eff.errors.is_empty());
         let _ = std::fs::remove_dir_all(&base);
@@ -1425,8 +1438,7 @@ mod tests {
             holds_root: String::new(),
             quiet_command: "false".to_owned(),
         };
-        let (deferred2, _) =
-            sweep_deferral_with(&quiet_settings, now, Some(&|_| 3));
+        let (deferred2, _) = sweep_deferral_with(&quiet_settings, now, Some(&|_| 3));
         assert!(deferred2);
         // Window end clears the hold.
         std::fs::write(

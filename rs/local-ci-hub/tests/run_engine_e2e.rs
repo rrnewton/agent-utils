@@ -1509,7 +1509,10 @@ fn host_ceiling_clamps_admission_slots() {
     );
     assert_eq!(first.status.code(), Some(0), "{}", stdout(&first));
     let sidecar = sidecar_text(&fx, "run-host1");
-    assert!(sidecar.contains("\"slots_bound_by\": \"host\""), "{sidecar}");
+    assert!(
+        sidecar.contains("\"slots_bound_by\": \"host\""),
+        "{sidecar}"
+    );
     assert!(sidecar.contains("\"file_present\": true"), "{sidecar}");
     let second = hub_env(
         &fx,
@@ -1609,7 +1612,10 @@ fn missing_host_file_runs_limp() {
     let sidecar = sidecar_text(&fx, "run-limp1");
     assert!(sidecar.contains("\"file_present\": false"), "{sidecar}");
     assert!(sidecar.contains("missing host-limits file"), "{sidecar}");
-    assert!(sidecar.contains("\"slots_bound_by\": \"host\""), "{sidecar}");
+    assert!(
+        sidecar.contains("\"slots_bound_by\": \"host\""),
+        "{sidecar}"
+    );
     let second = hub_env(
         &fx,
         "block",
@@ -1660,7 +1666,11 @@ fn doctor_reports_host_limits() {
         &["run", "doctor"],
     );
     assert_eq!(bad.status.code(), Some(1), "{}", stdout(&bad));
-    assert!(stdout(&bad).contains("missing host-limits file"), "{}", stdout(&bad));
+    assert!(
+        stdout(&bad).contains("missing host-limits file"),
+        "{}",
+        stdout(&bad)
+    );
     let _ = std::fs::remove_dir_all(&fx.base);
 }
 
@@ -1724,7 +1734,9 @@ fn sweep_defers_under_measurement_hold() {
         .args(["-u", "-d", "-60 seconds", "+%Y-%m-%dT%H:%M:%SZ"])
         .output()
         .expect("date runs");
-    let started_at = String::from_utf8_lossy(&started_at.stdout).trim().to_owned();
+    let started_at = String::from_utf8_lossy(&started_at.stdout)
+        .trim()
+        .to_owned();
     std::fs::write(&marker, format!("WINDOW-START {started_at}\n")).expect("marker");
     std::fs::write(
         holds.join("measure.json"),
@@ -1747,7 +1759,11 @@ fn sweep_defers_under_measurement_hold() {
         ],
     );
     assert_eq!(deferred.status.code(), Some(0), "{}", stdout(&deferred));
-    assert!(stdout(&deferred).contains("deferred=true"), "{}", stdout(&deferred));
+    assert!(
+        stdout(&deferred).contains("deferred=true"),
+        "{}",
+        stdout(&deferred)
+    );
     assert!(
         handle_text(&fx, "run-deferred").contains("\"running\""),
         "deferred sweep terminalized the orphan"

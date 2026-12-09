@@ -3992,12 +3992,9 @@ pub fn admit(project: &ProjectConfig, request: &RunRequest) -> Result<AdmitOutco
         .lock_exclusive()
         .map_err(|e| format!("admission lock: {e}"))?;
     let (live, pending) = count_runs(&layout, Some(&run_id));
-    if let Some(reason) = crate::host_limits::bounds_refusal(
-        &bounds,
-        live,
-        pending,
-        free_bytes(&project.state_dir),
-    ) {
+    if let Some(reason) =
+        crate::host_limits::bounds_refusal(&bounds, live, pending, free_bytes(&project.state_dir))
+    {
         return Ok(AdmitOutcome::Finished(no_row_finish(
             &layout,
             &mut handle,

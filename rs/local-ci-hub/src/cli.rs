@@ -2188,7 +2188,9 @@ fn run_doctor(cli: &Cli) -> ! {
         println!(
             "bounds slots={} bound_by={} cleanup_threshold={} disk_floor_bytes={}",
             host["bounds"]["slots"],
-            host["bounds"]["slots_bound_by"].as_str().unwrap_or_default(),
+            host["bounds"]["slots_bound_by"]
+                .as_str()
+                .unwrap_or_default(),
             host["bounds"]["cleanup_threshold"],
             host["bounds"]["disk_floor_bytes"]
         );
