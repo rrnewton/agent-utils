@@ -727,7 +727,7 @@ test("`#624 voice-page-modularity`: dispatch arms its own retries at 3 s, 6 s, 1
   const dispatch = createOutboxDispatch({
     store, observations: new Map(), now: () => now, clock,
     cancellation: { create: () => { let aborted = false; return { signal: { get aborted() { return aborted; } }, abort() { aborted = true; } }; } },
-    random: () => 0.5, api, token: () => "tok", identity: () => "me", online: () => true,
+    random: () => 0.5, api, token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => { placed += 1; return "thread"; },
@@ -789,7 +789,7 @@ test("`#1052 post-to-main`: dispatch does not place a ticked top-level reply, an
       calls.push(options.body);
       return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
     },
-    token: () => "tok", identity: () => "me", online: () => true,
+    token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => { placed += 1; return "thread"; },
@@ -830,7 +830,7 @@ test("`#1135 raw-message-page`: a raw ask rides the wire once, is pinned there, 
       calls.push(options.body);
       return { parts: [{ id: "p1", content: options.body.text, channel_id: "c", author_id: "me" }] };
     },
-    token: () => "tok", identity: () => "me", online: () => true,
+    token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => "thread",
@@ -885,7 +885,7 @@ test("`#2730 offline-send`: a browser that reports offline does not stop a send 
       return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
     },
     // What a phone browser can report while the server is reachable: navigator.onLine === false.
-    token: () => "tok", identity: () => "me", online: () => false,
+    token: () => "tok", identity: () => "me", online: () => false, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => "thread",
@@ -937,7 +937,7 @@ test("`#2730 offline-send`: a send held for the connection is tried again on its
       return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
     },
     // The browser still says offline, and no `online` event will come to wake the hold.
-    token: () => "tok", identity: () => "me", online: () => false,
+    token: () => "tok", identity: () => "me", online: () => false, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => "thread",
@@ -1001,7 +1001,7 @@ test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send with no confir
       reachable = true;
       return { state: "accepted", server_ms: 3 };
     },
-    token: () => "tok", identity: () => "me", online: () => reachable,
+    token: () => "tok", identity: () => "me", online: () => reachable, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => "thread",

@@ -27,6 +27,13 @@ test("`#624 voice-page-modularity`: a failed request in words, from the requests
 test("`#624 voice-page-modularity`: what the server says of itself is kept, a scope only as read or write, a page build only when it is news", () => {
   const facts = SERVER_API.createServerFacts();
   assert.deepStrictEqual([facts.tokenScope(), facts.threadNames(), facts.configApplied(), facts.pageBuild()], [null, false, false, ""]);
+  assert.equal(facts.bootId(), null, "no boot is named before client-config");
+  facts.setBootId("boot-1");
+  assert.equal(facts.bootId(), "boot-1");
+  facts.setBootId(undefined);
+  assert.equal(facts.bootId(), null, "an older server's silence is no boot");
+  facts.setBootId("");
+  assert.equal(facts.bootId(), null, "an empty boot names nothing");
   facts.setTokenScope("write");
   assert.equal(facts.tokenScope(), "write");
   facts.setTokenScope("admin");

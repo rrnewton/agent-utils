@@ -2360,6 +2360,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         // whose provider has not reported one sends none.
         posting_identity: page.postingIdentity,
         token_scope: page.tokenScope,
+        boot_id: page.bootId,
         // `#196 auto-read-noise`. Absent when a test sets it to `undefined`, as an older server
         // (or one whose store is failing) sends it.
         noise_rules: page.noiseRules,
@@ -2523,6 +2524,8 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     },
     /** The scope the server reports for the saved token; `undefined` plays a malformed answer. */
     tokenScope: "write",
+    /** The server process's boot identity (`#2869` leg A); `undefined` plays an older server naming none. */
+    bootId: "boot-1",
     /** Every explicit provider read-boundary request. Separate from local Done/archive calls. */
     upstreamReadCalls: [],
     /** Channel route used by every provider read-boundary request. */

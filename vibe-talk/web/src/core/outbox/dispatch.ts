@@ -82,6 +82,13 @@ export interface DispatchEntry {
   outcomeUnknown?: boolean;
   /** The server said a remainder cannot be resent as the same request: no attempt proves safe again. */
   retryPoisoned?: boolean;
+  /**
+   * The server process this entry's last post was attempted against (`#2869` leg A), recorded
+   * when that attempt started: a no-record outcome answer naming this same boot and
+   * `never_received` proves the post never reached it. Null where no attempt has posted, or
+   * the server never named a boot.
+   */
+  attemptBootId?: string | null;
   progress?: { posted: number; parts: number } | null;
   confirming?: boolean;
   resolveOnly?: { detail: string } | null;
@@ -106,6 +113,10 @@ export type DispatchFailure = Error & {
   timedOut?: boolean;
   /** The server accepted the post and its confirmation was then lost (`#2869`). */
   accepted?: boolean;
+  /** The outcome ask proved this attempt's post never reached the server process it was sent to (`#2869` leg A). */
+  neverLeft?: boolean;
+  /** The error body the server answered with, where it carried one (`ApiRequestError.body`). */
+  body?: unknown;
   status?: number;
   code?: string;
   gatewayStatus?: number;
@@ -146,6 +157,8 @@ export interface OutboxDispatchDependencies {
   token(): string;
   identity(): unknown;
   online(): boolean;
+  /** The server process client-config last named (`boot_id`, `#2869` leg A), or null where none was named. */
+  serverBoot(): string | null;
   /** Whether the page is in view (`#2614`): retries pause while it is hidden. Default in view. */
   visible?(): boolean;
   channelWritable(channel: string): boolean;
@@ -605,6 +618,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
     armed(timer);
     const sendTapAt = now();
     entry.sendStartedAt = entry.sendStartedAt || sendTapAt;
+    // `#2869` leg A: which server process this attempt posts to, taken now — before the POST —
+    // so a later no-record answer can be told apart from a restarted server's.
+    entry.attemptBootId = deps.serverBoot();
     let askedOutcome = false;
     try {
       const payload = await Promise.race([
@@ -631,8 +647,11 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           late.timedOut = true;
           // The server holds this post's claim and the ask merely could not learn its end
           // (`#2869`): asking again posts nothing, so the attempt holds to ask, not to re-post.
-          // A no-record answer is not that: it proves nothing either way and stays the reader's.
-          if (!ask.unknown) late.accepted = true;
+          // A no-record answer is not that: it proves nothing either way and stays the reader's —
+          // unless it proves the post never reached this process (`neverLeft`, leg A), which
+          // frees the attempt to post again instead.
+          if (ask.neverLeft) late.neverLeft = true;
+          else if (!ask.unknown) late.accepted = true;
           throw late;
         }
         entry.upstreamMs = found.timing && Number.isFinite(Number(found.timing.upstream_ms))
@@ -657,10 +676,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // or something in front of the server answered for it — while the post may still be landing.
       // The owner saw a long message "fail", pressed Retry, and it arrived twice. So the server is
       // asked what became of it before anything is decided, posting nothing.
-      const found = !askedOutcome && body.idempotency_key && answerLost(error as DispatchFailure)
-        ? (await askOutgoingOutcome(entry, job, body)).found : null;
+      const ask = !askedOutcome && body.idempotency_key && answerLost(error as DispatchFailure)
+        ? await askOutgoingOutcome(entry, job, body) : null;
+      const found = ask ? ask.found : null;
       if (job.stopped) return null;
-      if (!found) throw error;
+      if (!found) {
+        // The ask proved the post never reached the server process it was sent to (`#2869` leg A):
+        // the failure carries that proof, and the attempt may post again on its own.
+        if (ask && ask.neverLeft) (error as DispatchFailure).neverLeft = true;
+        throw error;
+      }
       return found;
     }
   }
@@ -736,10 +761,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // `#468 send-dedupe`. Only asking what became of an earlier attempt (`settleFromServer`):
       // nothing is posted, and with no record the entry is left as it was.
       if (entry.resolveOnly) {
-        const ask = body.idempotency_key ? await askOutgoingOutcome(entry, job, body) : { found: null, unknown: false };
+        const ask = body.idempotency_key ? await askOutgoingOutcome(entry, job, body) : { found: null, unknown: false, neverLeft: false };
         const found = ask.found;
         if (job.stopped) return;
-        if (!found) {
+        if (!found && ask.neverLeft) {
+          // The earlier post provably never reached the server process it was sent to
+          // (`#2869` leg A): nothing was posted, so this attempt simply posts, as a fresh one.
+          entry.resolveOnly = null;
+          entry.confirmAsks = 0;
+          entry.confirmOwn = false;
+        } else if (!found) {
           Object.assign(entry, { state: "unconfirmed", detail: entry.resolveOnly.detail });
           unchanged = true;
           // An ask that never reached the server proves nothing about the post (`#2869`): hold to
@@ -929,7 +960,8 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         // not a gateway's JSON), which positively says this post was not posted. Anything
         // else lost its answer, and the outcome ask in `postOutgoing` already could not
         // answer: unknown, and the automatic path stops rather than risk a second post.
-        if (entry.retryPoisoned) proof = "unknown";
+        if (failure.neverLeft) proof = "never-left";
+        else if (entry.retryPoisoned) proof = "unknown";
         else if (retriesItself(entry)) proof = "keyed";
         else if (failure.network && !deps.online()) proof = "never-left";
         else if ((failure.status || 0) > 0 && !(failure.gatewayStatus || 0) && failure.code !== "error") proof = "not-posted";
@@ -1005,8 +1037,12 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
    * post's own answer (a 200's or a 207's body), or no answer — with `unknown` saying the server
    * answered that it has no record of the post, as against a server that could not be reached at
    * all (`#2869`): the first proves nothing either way, the second only proves the ask failed.
+   * `neverLeft` is the one no-record answer that does prove something (`#2869` leg A): the
+   * answering process is the very one this attempt posted to (`attemptBootId`), and it says it
+   * never received the post — so posting again cannot post it twice. A restarted server (a
+   * different boot), an older one naming none, or no marker stays `unknown`.
    */
-  async function askOutgoingOutcome(entry: DispatchEntry, job: DispatchJob, body: OutgoingBody): Promise<{ found: PostAnswer | null; unknown: boolean }> {
+  async function askOutgoingOutcome(entry: DispatchEntry, job: DispatchJob, body: OutgoingBody): Promise<{ found: PostAnswer | null; unknown: boolean; neverLeft: boolean }> {
     const until = now() + OUTGOING_OUTCOME_MS;
     entry.confirming = true;
     renderOutgoingEverywhere();
@@ -1031,18 +1067,23 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
           ]);
         } catch (error) {
           const failure = error as DispatchFailure;
-          return { found: null, unknown: failure.code === "post_unknown" || failure.status === 404 };
+          const noRecord = failure.code === "post_unknown" || failure.status === 404;
+          const said = (failure.body && typeof failure.body === "object" ? failure.body : {}) as { boot_id?: unknown; never_received?: unknown };
+          const neverLeft = noRecord && said.never_received === true &&
+            typeof said.boot_id === "string" && said.boot_id !== "" &&
+            entry.attemptBootId != null && said.boot_id === entry.attemptBootId;
+          return { found: null, unknown: noRecord && !neverLeft, neverLeft };
         } finally {
           if (timer !== null) deps.clock.clearTimeout(timer);
         }
-        if (job.stopped) return { found: null, unknown: false };
+        if (job.stopped) return { found: null, unknown: false, neverLeft: false };
         if (answer && answer.state === "failed") {
-          return { found: { error: "post_failed", detail: String(answer.detail || ""), timing: answer.timing || null, uncertain: true }, unknown: false };
+          return { found: { error: "post_failed", detail: String(answer.detail || ""), timing: answer.timing || null, uncertain: true }, unknown: false, neverLeft: false };
         }
-        if (!answer || answer.state !== "posting") return { found: answer, unknown: false };
+        if (!answer || answer.state !== "posting") return { found: answer, unknown: false, neverLeft: false };
         noteOutgoingProgress(entry, answer);
       }
-      return { found: null, unknown: false };
+      return { found: null, unknown: false, neverLeft: false };
     } finally {
       entry.confirming = false;
     }

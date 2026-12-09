@@ -8657,6 +8657,7 @@ const outboxDispatch = createOutboxDispatch({
   cancellation: { create: () => browserPorts().cancellation.create() },
   random: () => Math.random(), api, token, identity: () => tokenFingerprint(token()),
   online: () => connectivity.online(),
+  serverBoot: () => serverFacts.bootId(),
   visible: () => typeof document === "undefined" || document.visibilityState !== "hidden",
   channelWritable: (channel) => knownChannel(channel)?.writable !== false,
   originView: () => selection().view, persist: () => persistOutgoingMessages(),

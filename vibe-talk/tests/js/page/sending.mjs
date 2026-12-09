@@ -1033,6 +1033,103 @@ test("`#2869 vibe-talk-sends-not-stuck-offline`: an accepted send the server has
   assert.equal(page.repliesPosted.length, 1, "the forgotten send went again on its own");
 });
 
+test("`#2869` leg A: a lost answer the same server process says it never received goes again on its own", async () => {
+  const page = await unkeyedChannel();
+  let replies = 0;
+  page.replyResponse = async (path, options) => {
+    replies += 1;
+    return replies === 1 ? gatewayLost() : sentOk(path, options);
+  };
+  page.outcomeResponse = async () => json(404, {
+    error: "post_unknown", detail: "no record of that post", boot_id: "boot-1", never_received: true,
+  });
+  await sendChannel(page, "never arrived");
+  const row = outgoingRows(page)[0];
+  assert.equal(row.getAttribute("data-send-state"), "retrying",
+    "a post the server proved it never received waited for a tap");
+  assert.doesNotMatch(row.text(), /May have posted/, "a proven never-received post said it may have posted");
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 2, "the proven never-received send did not go again");
+  assert.equal(posted(page)[1].text, "never arrived");
+  assert.equal(posted(page)[1].idempotency_key, posted(page)[0].idempotency_key);
+  assert.equal(outgoingRows(page).length, 0);
+});
+
+test("`#2869` leg A: a no-record answer from a restarted server proves nothing and waits for the reader", async () => {
+  const page = await unkeyedChannel();
+  page.replyResponse = gatewayLost;
+  // The answering process is not the one the attempt posted to: it restarted meanwhile, so its
+  // never_received speaks of itself alone and the post may sit in its predecessor's record.
+  page.outcomeResponse = async () => json(404, {
+    error: "post_unknown", detail: "no record of that post", boot_id: "boot-2", never_received: true,
+  });
+  await sendChannel(page, "maybe posted before the restart");
+  assert.match(outgoingRows(page)[0].text(), /May have posted\. Check the thread, then Retry or Dismiss\./,
+    "a restarted server's no-record answer was taken as proof");
+  page.expireTimers(120000);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 1, "the send went again on a restarted server's word");
+});
+
+test("`#2869` leg A: a marker without the attempt's boot, and this boot without the marker, both prove nothing", async () => {
+  for (const body of [
+    { error: "post_unknown", detail: "no record of that post", never_received: true },
+    { error: "post_unknown", detail: "no record of that post", boot_id: "boot-1" },
+  ]) {
+    const page = await unkeyedChannel();
+    page.replyResponse = gatewayLost;
+    page.outcomeResponse = async () => json(404, body);
+    await sendChannel(page, "unproven either way");
+    assert.match(outgoingRows(page)[0].text(), /May have posted/,
+      `a partial proof was taken as whole: ${JSON.stringify(body)}`);
+    page.expireTimers(120000);
+    await settleSend(page);
+    assert.equal(page.repliesPosted.length, 1, `a partial proof re-posted: ${JSON.stringify(body)}`);
+  }
+});
+
+test("`#2869` leg A: an older server naming no boot leaves a lost send to the reader", async () => {
+  const page = newPage();
+  page.chatProviderName = "Other Chat";
+  page.bootId = undefined;
+  await signIn(page);
+  await showDiscord(page, []);
+  page.replyResponse = gatewayLost;
+  page.outcomeResponse = async () => json(404, {
+    error: "post_unknown", detail: "no record of that post", boot_id: "boot-1", never_received: true,
+  });
+  await sendChannel(page, "sent to an older server");
+  assert.match(outgoingRows(page)[0].text(), /May have posted/,
+    "a boot the attempt never recorded was taken as proof");
+  page.expireTimers(120000);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 1);
+});
+
+test("`#2869` leg A: a confirmation ask that proves the post never arrived posts it, without a tap", async () => {
+  const page = await unkeyedChannel();
+  let replies = 0;
+  page.replyResponse = async (path, options) => {
+    replies += 1;
+    return replies === 1 ? json(202, { state: "accepted", server_ms: 3 }) : sentOk(path, options);
+  };
+  const answers = [
+    async () => { throw new TypeError("Failed to fetch"); },
+    async () => json(404, {
+      error: "post_unknown", detail: "no record of that post", boot_id: "boot-1", never_received: true,
+    }),
+  ];
+  page.outcomeResponse = () => answers.shift()();
+  await sendChannel(page, "accepted, then proven never received");
+  assert.equal(page.repliesPosted.length, 1, "the accepted send was posted again before any proof");
+  page.expireTimers(RETRY_FIRST_MS);
+  await settleSend(page);
+  assert.equal(page.repliesPosted.length, 2, "the proven never-received send was not posted by its confirmation ask");
+  assert.deepEqual(posted(page)[1], posted(page)[0], "the re-post was not the same request under the same key");
+  assert.equal(outgoingRows(page).length, 0);
+});
+
 test("`#448 send-dedupe`: where a send goes is frozen by its first attempt, so a retry after its reply was moved into a thread asks for the same post", async () => {
   // A page that draws a reply into the thread it starts before the server's copy arrives (the
   // reply-promotes-thread work) may rewrite the entry from "reply to X" to "thread X". The key names

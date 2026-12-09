@@ -33,6 +33,14 @@ export interface ServerFacts {
   internalLinkHosts(): readonly string[];
   /** Take the internal link hosts client-config said: host names only, settled for matching. */
   setInternalLinkHosts(said: unknown): void;
+  /**
+   * The answering process's boot identity (`boot_id`, `#2869` leg A), or null before
+   * client-config has said, or from an older server that never does: its no-record
+   * answers then prove nothing.
+   */
+  bootId(): string | null;
+  /** Take the boot identity client-config said: a non-empty string, or none. */
+  setBootId(said: unknown): void;
   /** The page build the server last said it serves (`page_build`), or "" before a read has said. */
   pageBuild(): string;
   /** A read said the server serves `build`: whether that is news, a build said and not the one held. */
@@ -47,6 +55,7 @@ export function createServerFacts(): ServerFacts {
   let glossarySupported = false;
   let clientConfigApplied = false;
   let serverPageBuild = "";
+  let bootIdentity: string | null = null;
   let linkHosts: readonly string[] = [];
 
   return {
@@ -83,6 +92,10 @@ export function createServerFacts(): ServerFacts {
         if (host !== "" && !settled.includes(host)) settled.push(host);
       }
       linkHosts = settled;
+    },
+    bootId: () => bootIdentity,
+    setBootId(said) {
+      bootIdentity = typeof said === "string" && said !== "" ? said : null;
     },
     pageBuild: () => serverPageBuild,
     notePageBuild(build) {

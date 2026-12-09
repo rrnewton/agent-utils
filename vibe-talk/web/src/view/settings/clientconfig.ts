@@ -24,6 +24,7 @@ export interface ReadAloudConfigTarget {
 
 /** The client-config answer, as this owner reads it. */
 export interface ClientConfigLike {
+  boot_id?: unknown;
   read_aloud?: { backend?: string; label?: string; playback?: string; local_only?: boolean; chain?: string[]; pace_supported?: boolean } | null;
   threading_supported?: boolean;
   broadcast_supported?: boolean;
@@ -88,7 +89,7 @@ export interface ClientConfigDependencies {
   serverFacts: {
     setThreadNames(on: boolean): void; setDiscussAvailable(on: boolean): void;
     setGlossaryAvailable(on: boolean): void;
-    setTokenScope(scope: unknown): void; setInternalLinkHosts(said: unknown): void;
+    setTokenScope(scope: unknown): void; setBootId(said: unknown): void; setInternalLinkHosts(said: unknown): void;
     tokenScope(): unknown; markConfigApplied(): void;
   };
   whoIsWho: {
@@ -331,6 +332,8 @@ export function createClientConfig(deps: ClientConfigDependencies): ClientConfig
     // where one channel can take Clear unread (`#351 settings-polish`). So both before the pickers.
     deps.channelDirectory.setCapability("upstreamClear", config.upstream_clear_supported === true);
     deps.serverFacts.setTokenScope(config.token_scope);
+    // `#2869` leg A: which server process this page is talking to, recorded at each send attempt's start.
+    deps.serverFacts.setBootId(config.boot_id);
     // `#457 settings-server-side`. Only a server that says it keeps settings is asked for
     // them: an older one is never probed for a route it has not got.
     deps.settingsSync().setSupported(config.client_settings_supported === true);
