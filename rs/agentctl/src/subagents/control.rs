@@ -948,10 +948,17 @@ impl AgentRecord {
             .map(|identity| identity.pid)
     }
 
-    /// Tokens of this agent's earlier generations, newest last.
+    /// Tokens of this agent's earlier generations, newest last: the
+    /// flat record's `former_tokens`, or a nested row's extensions
+    /// entry, as [`Self::edge`] reads its field — a nested parent's
+    /// earlier token resolves a child's edge here exactly as the
+    /// Python edition's record-kind-aware field read resolves it.
     pub(super) fn former_tokens(&self) -> Vec<String> {
-        self.extra
-            .get(FORMER_TOKENS)
+        let value = match &self.nested {
+            Some(nested) => nested.extensions().get(FORMER_TOKENS),
+            None => self.extra.get(FORMER_TOKENS),
+        };
+        value
             .and_then(Value::as_array)
             .map(|tokens| {
                 tokens
@@ -1374,9 +1381,16 @@ fn read_designation(registry: &Path) -> Result<Option<Designation>> {
     let value = agent::read_private_json(&path)?;
     let designation: Designation = serde_json::from_value(value)
         .map_err(|error| fail(format!("invalid {}: {error}", path.display())))?;
-    if designation.schema != DESIGNATION_SCHEMA || name(&designation.name).is_err() {
+    // An empty token designates nobody: it must not match a record
+    // whose `former_tokens` happen to carry an empty string, as the
+    // Python edition's designation read rejects it outright.
+    if designation.schema != DESIGNATION_SCHEMA
+        || name(&designation.name).is_err()
+        || designation.token.is_empty()
+        || !designation.set_at.is_finite()
+    {
         return Err(fail(format!(
-            "invalid {}: schema must be {DESIGNATION_SCHEMA} and name an agent",
+            "invalid {}: schema must be {DESIGNATION_SCHEMA}, name an agent, carry a token, and carry a finite set_at",
             path.display()
         )));
     }

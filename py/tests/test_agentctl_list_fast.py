@@ -635,11 +635,21 @@ def test_order_parents_reject_malformed_edges(
     decode — a proof-less edge, an invalid named agent, and a
     numeric token resolve to no parent (with no token fallback),
     while a renamed parent still resolves by token and a nested
-    row's extensions edge counts."""
+    row's extensions edge counts. Round 3: the field source is the
+    record kind's — a flat record's edge or former tokens sitting
+    only in `extensions` count for nobody, a nested row's edge or
+    former tokens sitting only at the top level count for nobody
+    (and a malformed top-level `managed_by` does not shadow a valid
+    extensions edge), a child naming a nested parent's
+    `extensions.former_tokens` entry counts, an edge registry
+    spelled with `..`, through a symlink, relatively, or with a
+    NUL byte resolves to no parent, and a trailing-slash spelling
+    of the canonical registry still does."""
     import os as _os
 
     sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["lead"])
     registry = _os.path.realpath(tmp_path / "registry")
+    _os.symlink(registry, tmp_path / "registry-link")
 
     def edge(**overrides: object) -> dict[str, object]:
         base: dict[str, object] = {
@@ -650,15 +660,44 @@ def test_order_parents_reject_malformed_edges(
         return base
 
     def child(token: str, managed_by: object) -> dict[str, object]:
-        return {"token": token, "managed_by": managed_by}
+        return {"schema": 1, "token": token, "managed_by": managed_by}
 
+    nested = "agentctl-session/v2"
     proofless = edge()
     del proofless["proof"]
     documents: dict[str, dict[str, object]] = {
-        "lead": {"token": "t-lead", "former_tokens": [123, "t-lead-old"]},
+        "lead": {"schema": 1, "token": "t-lead",
+                 "former_tokens": [123, "t-lead-old"]},
+        "nested-parent": {
+            "schema": nested, "token": "t-nested-parent",
+            "extensions": {"former_tokens": ["t-nested-parent-old"]},
+        },
+        "flat-parent": {
+            "schema": 1, "token": "t-flat-parent",
+            "extensions": {"former_tokens": ["t-flat-parent-old"]},
+        },
         "good": child("t1", edge()),
         "renamed": child("t2", edge(agent="old-lead", token="t-lead-old")),
-        "ext-good": {"token": "t3", "extensions": {"managed_by": edge()}},
+        "ext-good": {"schema": nested, "token": "t3",
+                     "extensions": {"managed_by": edge()}},
+        "flat-ext-only": {"schema": 1, "token": "t10",
+                          "extensions": {"managed_by": edge()}},
+        "nested-top-only": {"schema": nested, "token": "t11",
+                            "managed_by": edge(), "extensions": {}},
+        "nested-shadowed": {"schema": nested, "token": "t12",
+                            "managed_by": "not-an-edge",
+                            "extensions": {"managed_by": edge()}},
+        "nested-former-child": child(
+            "t13", edge(agent="nested-parent", token="t-nested-parent-old")),
+        "flat-former-child": child(
+            "t14", edge(agent="flat-parent", token="t-flat-parent-old")),
+        "dotdot-spelling": child(
+            "t15", edge(registry=f"{registry}/agents/..")),
+        "symlink-spelling": child(
+            "t18", edge(registry=str(tmp_path / "registry-link"))),
+        "relative-spelling": child("t19", edge(registry="registry")),
+        "nul-registry": child("t16", edge(registry="x\u0000y")),
+        "slash-spelling": child("t17", edge(registry=f"{registry}/")),
         "proofless": child("t4", proofless),
         "bad-name": child("t5", edge(agent="Bad Name")),
         "reserved-name": child("t6", edge(agent="agents")),
@@ -668,4 +707,191 @@ def test_order_parents_reject_malformed_edges(
     }
     assert sessions._order_parents(documents) == {
         "good": "lead", "renamed": "lead", "ext-good": "lead",
+        "nested-shadowed": "lead", "slash-spelling": "lead",
+        "nested-former-child": "nested-parent",
     }
+
+
+def test_record_field_source_is_the_record_kinds() -> None:
+    """#2950 round 3: `_record_field` feeds edges, former tokens,
+    and the liaison role from where the record kind keeps them — a
+    flat record's top level, a nested row's extensions — never the
+    other place, so a flat `extensions.role` marks no liaison and a
+    nested top-level `role` marks none either."""
+    flat: dict[str, object] = {
+        "schema": 1, "role": "worker", "former_tokens": ["t-old"],
+        "extensions": {"role": "liaison", "former_tokens": ["t-ext-old"]},
+    }
+    nested: dict[str, object] = {
+        "schema": "agentctl-session/v3", "role": "liaison",
+        "former_tokens": ["t-top-old"], "token": "t-nested",
+        "extensions": {"role": "worker", "former_tokens": ["t-ext-old"]},
+    }
+    assert Sessions._record_field(flat, "role") == "worker"
+    assert Sessions._record_field(nested, "role") == "worker"
+    assert Sessions._record_tokens(flat) == {"t-old"}
+    assert Sessions._record_tokens(nested) == {"t-nested", "t-ext-old"}
+
+
+def test_field_source_cases_order_nobody_in_a_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950 round 3, on real records: a flat leaf whose edge sits
+    only in `extensions` and a nested leaf whose edge sits only at
+    the top level report to nobody; a nested leaf whose malformed
+    top-level `managed_by` shadows nothing counts its extensions
+    edge; a child naming a nested parent's extensions former token
+    makes that parent a coordinator; a NUL-byte edge registry and a
+    `..` spelling resolve to no parent and never crash `list`."""
+    import json as _json
+    import os as _os
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "sub", "leaf", "aardvark"])
+    registry = tmp_path / "registry"
+    registry_text = _os.path.realpath(registry)
+    _ordering_manage(registry, "sub", "lead")
+    _ordering_manage(registry, "leaf", "sub")
+    _ordering_designate(registry, "lead")
+    sub_token = str(_ordering_record(registry, "sub")["token"])
+    edge = {
+        "agent": "sub", "token": sub_token,
+        "registry": registry_text, "proof": "assigned",
+    }
+
+    def write_agent(name: str, document: dict[str, object]) -> None:
+        directory = registry / "agents" / name
+        directory.mkdir(mode=0o700)
+        (directory / "agent.json").write_text(_json.dumps(document))
+        _os.chmod(directory / "agent.json", 0o600)
+
+    def flat_clone(name: str, extra: dict[str, object]) -> dict[str, object]:
+        document = dict(_ordering_record(registry, "leaf"))
+        document.update({
+            "name": name, "token": f"{name}-generation",
+            "pane_id": f"w1:p-{name}", "tab_id": f"w1:t-{name}",
+        })
+        document.pop("managed_by", None)
+        document.update(extra)
+        return document
+
+    write_agent("flat-ext-leaf", flat_clone(
+        "flat-ext-leaf", {"extensions": {"managed_by": edge}}))
+    template = _ordering_record(registry, "leaf")
+    nested_top = _nested_v2_record(template, "nested-top-leaf",
+                                    "nested-top-generation", {})
+    nested_top["managed_by"] = edge
+    write_agent("nested-top-leaf", nested_top)
+    nested_shadow = _nested_v2_record(
+        template, "nested-shadow-leaf", "nested-shadow-generation",
+        {"managed_by": edge})
+    nested_shadow["managed_by"] = "not-an-edge"
+    write_agent("nested-shadow-leaf", nested_shadow)
+    write_agent("nested-parent", _nested_v2_record(
+        template, "nested-parent", "nested-parent-generation",
+        {"former_tokens": ["nested-parent-old-generation"]}))
+    write_agent("former-child", flat_clone("former-child", {
+        "managed_by": {
+            "agent": "nested-parent",
+            "token": "nested-parent-old-generation",
+            "registry": registry_text, "proof": "assigned",
+        },
+    }))
+    write_agent("nul-leaf", flat_clone("nul-leaf", {
+        "managed_by": {**edge, "registry": "x\u0000y"},
+    }))
+    write_agent("dotdot-leaf", flat_clone("dotdot-leaf", {
+        "managed_by": {**edge, "registry": f"{registry_text}/agents/.."},
+    }))
+
+    rows = sessions.list(no_probe=True)
+    counts = {str(row["name"]): row["children_count"] for row in rows}
+    assert counts["lead"] == 1
+    assert counts["sub"] == 2, counts
+    assert counts["nested-parent"] == 1, counts
+    for name in ("flat-ext-leaf", "nested-top-leaf", "nul-leaf",
+                 "dotdot-leaf", "former-child"):
+        assert counts[name] == 0, counts
+    assert _listed_names(sessions) == [
+        "lead", "sub", "nested-parent", "aardvark", "dotdot-leaf",
+        "flat-ext-leaf", "former-child", "leaf", "nested-shadow-leaf",
+        "nested-top-leaf", "nul-leaf",
+    ]
+
+
+def test_designation_corners_designate_nobody(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950 round 3: a designation naming a reserved registry name
+    (`agents`) with a real agent's token, one with an empty token
+    (even when a record's former tokens carry an empty string), and
+    one with a non-finite `set_at` (`1e999`) each designate nobody,
+    as the Rust edition's designation read answers them; the bridge
+    liaison alone holds the lead class in each case."""
+    import json as _json
+    import os as _os
+
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", "off")
+    sessions, _fake, _panes = _fleet(
+        tmp_path, monkeypatch, ["lead", "liaison", "sub", "leaf", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_manage(registry, "sub", "lead")
+    _ordering_manage(registry, "leaf", "sub")
+    _ordering_bridge(registry / "bridges" / "slack", "liaison", [])
+    nobody = ["liaison", "lead", "sub", "aardvark", "leaf"]
+    lead_token = str(_ordering_record(registry, "lead")["token"])
+
+    _ordering_designate(registry, "agents", token=lead_token)
+    assert _listed_names(sessions) == nobody
+
+    path = registry / "agents" / "lead" / "agent.json"
+    record = _ordering_record(registry, "lead")
+    record["former_tokens"] = [""]
+    path.write_text(_json.dumps(record))
+    _ordering_designate(registry, "lead", token="")
+    assert _listed_names(sessions) == nobody
+
+    (registry / "coordinator.json").write_text(
+        '{"schema": "agentctl-coordinator/v1", "name": "lead", '
+        f'"token": {_json.dumps(lead_token)}, "set_at": 1e999}}')
+    _os.chmod(registry / "coordinator.json", 0o600)
+    assert _listed_names(sessions) == nobody
+
+    _ordering_designate(registry, "lead")
+    assert _listed_names(sessions) == [
+        "lead", "liaison", "sub", "aardvark", "leaf"]
+
+
+def test_bridge_candidates_skip_nul_index_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2950 round 3: a bridge-index entry whose state or registry
+    carries a NUL byte is skipped, never a crash out of `list`;
+    the same bridge counts once its entry names this registry."""
+    import json as _json
+    import os as _os
+
+    index = tmp_path / "index"
+    index.mkdir()
+    monkeypatch.setenv("AGENTCTL_CHAT_BRIDGE_INDEX", str(index))
+    sessions, _fake, _panes = _fleet(tmp_path, monkeypatch, ["lead", "aardvark"])
+    registry = tmp_path / "registry"
+    _ordering_designate(registry, "lead")
+    state = tmp_path / "bridge-state"
+    _ordering_bridge(state, "aardvark", [])
+
+    def write_index(name: str, state_value: str, registry_value: str) -> None:
+        (index / f"{name}.json").write_text(_json.dumps({
+            "schema": "agentctl-chat-bridge-index/v1",
+            "state": state_value, "registry": registry_value,
+            "updated_at_millis": 1,
+        }))
+
+    write_index("nul-state", "x\u0000y", _os.path.realpath(registry))
+    write_index("nul-registry", _os.path.realpath(state), "x\u0000y")
+    assert sessions._bridge_candidates() == []
+    assert _listed_names(sessions) == ["lead", "aardvark"]
+    write_index("nul-registry", _os.path.realpath(state),
+                _os.path.realpath(registry))
+    assert _listed_names(sessions) == ["aardvark", "lead"]

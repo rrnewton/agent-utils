@@ -291,6 +291,174 @@ fn the_designation_follows_a_revived_generation_through_its_former_tokens() {
     assert_eq!(shown["designated_token"], json!(token));
 }
 
+/// One flat record in the canonical nested v2 shape, as the nested
+/// tests encode it, carrying `extensions`.
+fn nested_v2_record(flat: &Value, extensions: Value) -> Value {
+    let mut argv = vec![flat["harness"].clone()];
+    argv.extend(flat["arguments"].as_array().unwrap().iter().cloned());
+    json!({
+        "schema": "agentctl-session/v2",
+        "name": flat["name"],
+        "token": flat["token"],
+        "created_at": flat["created_at"],
+        "lifecycle": flat["lifecycle"],
+        "launch": {
+            "schema": "agentctl-launch/v1",
+            "harness": flat["harness"],
+            "cwd": flat["cwd"],
+            "adapter": flat["adapter"],
+            "mode": flat["mode"],
+            "backend": flat["backend"],
+            "model": flat["model"],
+            "resume": flat["resume"],
+            "profile": null,
+            "argv": argv,
+            "environment_names": [],
+            "runtime_home": flat["runtime_home"],
+            "runtime_ownership": "owned",
+            "executable": null,
+        },
+        "workspace_id": flat["workspace_id"],
+        "tab_id": flat["tab_id"],
+        "pane_id": flat["pane_id"],
+        "session_agent": flat["session_agent"],
+        "session_value": flat["session_value"],
+        "startup_warning": flat["startup_warning"],
+        "effective_reasoning_effort": flat["effective_reasoning_effort"],
+        "error": flat["error"],
+        "goal": flat["goal"],
+        "goal_delivery": flat["goal_delivery"],
+        "goal_session_id": flat["goal_session_id"],
+        "goal_command": flat["goal_command"],
+        "goal_messages": flat["goal_messages"],
+        "goal_message_id": flat["goal_message_id"],
+        "paused": flat["paused"],
+        "pane_reported_by_agentctl": flat["pane_reported_by_agentctl"],
+        "custom_process_identity": flat["custom_process_identity"],
+        "foreign_shell_identity": flat["foreign_shell_identity"],
+        "runner_identity": null,
+        "extensions": extensions,
+    })
+}
+
+#[test]
+fn a_nested_parents_former_tokens_resolve_its_children_and_designation() {
+    // #2950 round 3: a nested row keeps its former tokens in its
+    // extensions, and they resolve exactly as a flat record's do —
+    // a child's edge naming the parent's earlier token counts the
+    // child as its report, and a designation naming that token
+    // still designates the parent.
+    let fixture = Fixture::new();
+    register(&fixture, "nested-parent", 88);
+    register(&fixture, "child", 66);
+    let manager = fixture.manager();
+    let nested = nested_v2_record(
+        &record(&fixture, "nested-parent"),
+        json!({"former_tokens": ["nested-parent-old"]}),
+    );
+    agent::atomic_json(
+        &registry(&fixture).join("agents/nested-parent/agent.json"),
+        &nested,
+    )
+    .unwrap();
+    let mut child = record(&fixture, "child");
+    child["managed_by"] = json!({
+        "agent": "nested-parent",
+        "registry": canonical_registry(&fixture),
+        "token": "nested-parent-old",
+        "proof": "assigned",
+    });
+    agent::atomic_json(&registry(&fixture).join("agents/child/agent.json"), &child).unwrap();
+
+    let facts = manager.ordering_facts();
+    assert_eq!(
+        facts.parents.get("child").map(String::as_str),
+        Some("nested-parent")
+    );
+    assert_eq!(facts.counts()["nested-parent"].direct, 1);
+    let tree = manager.tree().unwrap();
+    let roots = tree["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 1, "{tree}");
+    assert_eq!(roots[0]["name"], "nested-parent");
+    assert_eq!(roots[0]["children"][0]["name"], "child");
+
+    agent::atomic_json(
+        &registry(&fixture).join("coordinator.json"),
+        &json!({
+            "schema": "agentctl-coordinator/v1", "name": "nested-parent",
+            "token": "nested-parent-old", "set_at": 0,
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        manager.designated_coordinator().unwrap().as_deref(),
+        Some("nested-parent")
+    );
+}
+
+#[test]
+fn an_empty_token_or_nonfinite_set_at_designation_designates_nobody() {
+    // #2950 round 3: an empty designation token must not match a
+    // record whose former tokens carry an empty string, a reserved
+    // name designates nobody, and a `set_at` of `1e999` is no
+    // designation — the strict read refuses each, and the
+    // best-effort ordering read answers nobody designated.
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new();
+    let token = register(&fixture, "coordinator", 88);
+    let manager = fixture.manager();
+    let mut document = record(&fixture, "coordinator");
+    document["former_tokens"] = json!([""]);
+    agent::atomic_json(
+        &registry(&fixture).join("agents/coordinator/agent.json"),
+        &document,
+    )
+    .unwrap();
+    let designation_path = registry(&fixture).join("coordinator.json");
+    let write_designation = |text: String| {
+        fs::write(&designation_path, text).unwrap();
+        fs::set_permissions(&designation_path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+
+    write_designation(
+        json!({
+            "schema": "agentctl-coordinator/v1", "name": "coordinator",
+            "token": "", "set_at": 0,
+        })
+        .to_string(),
+    );
+    assert!(manager.designated_coordinator().is_err());
+    assert_eq!(manager.ordering_facts().designated, None);
+    assert_eq!(
+        crate::subagents::registry_tree_view(&registry(&fixture)).designated,
+        None
+    );
+
+    write_designation(
+        json!({
+            "schema": "agentctl-coordinator/v1", "name": "agents",
+            "token": token, "set_at": 0,
+        })
+        .to_string(),
+    );
+    assert!(manager.designated_coordinator().is_err());
+    assert_eq!(manager.ordering_facts().designated, None);
+
+    write_designation(format!(
+        "{{\"schema\": \"agentctl-coordinator/v1\", \"name\": \"coordinator\", \
+         \"token\": \"{token}\", \"set_at\": 1e999}}"
+    ));
+    assert!(manager.designated_coordinator().is_err());
+    assert_eq!(manager.ordering_facts().designated, None);
+
+    manager.coordinator_set("coordinator").unwrap();
+    assert_eq!(
+        manager.designated_coordinator().unwrap().as_deref(),
+        Some("coordinator")
+    );
+}
+
 #[test]
 fn manage_moves_control_and_refuses_itself_cycles_and_an_unproved_caller() {
     let fixture = Fixture::new();

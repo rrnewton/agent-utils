@@ -5580,11 +5580,46 @@ class ManagedAgents:
 
     @staticmethod
     def _record_field(document: dict[str, object], key: str) -> object:
-        """A record field from the flat record or a nested row's extensions."""
-        if key in document:
-            return document.get(key)
-        extensions = document.get("extensions")
-        return extensions.get(key) if isinstance(extensions, dict) else None
+        """A control field (`managed_by`, `former_tokens`, `role`) from
+        where its record kind keeps it, as the Rust edition reads it:
+        a nested row's extensions only (a top-level copy, malformed or
+        not, neither counts nor shadows the extensions value), a flat
+        record's top level only (an `extensions` copy counts for
+        nobody)."""
+        if document.get("schema") in _NESTED_SESSION_SCHEMAS:
+            extensions = document.get("extensions")
+            return extensions.get(key) if isinstance(extensions, dict) else None
+        return document.get(key)
+
+    @staticmethod
+    def _path_components(value: str) -> tuple[str, ...]:
+        """`value`'s path components under the Rust edition's `Path`
+        equality: repeated separators and interior `.` components are
+        normalised away (a leading `./` keeps its `.`), while `..`
+        components and symlinks are never resolved, so a differently
+        spelled path to the same directory compares unequal."""
+        components: list[str] = []
+        if value.startswith("/"):
+            components.append("/")
+        for part in value.split("/"):
+            if not part:
+                continue
+            if part == ".":
+                if not components:
+                    components.append(part)
+                continue
+            components.append(part)
+        return tuple(components)
+
+    @staticmethod
+    def _realpath_or_spelled(value: str | Path) -> str:
+        """`os.path.realpath(value)`, or the spelled path when it
+        cannot be computed (an embedded NUL byte raises `ValueError`):
+        the Rust edition's canonicalise-or-spelled fallback."""
+        try:
+            return os.path.realpath(value)
+        except (OSError, ValueError):
+            return str(value)
 
     def _ordering_documents(self) -> dict[str, dict[str, object]]:
         """Readable registry records by name, as documents: the Rust
@@ -5625,8 +5660,14 @@ class ManagedAgents:
         and `proof` must all be strings, the named agent must be a
         valid agent name, and the token must be nonempty — a
         proof-less edge, an invalid named agent, or a numeric token
-        resolves to no parent, with no token fallback."""
-        registry = os.path.realpath(self.registry)
+        resolves to no parent, with no token fallback. The edge's
+        registry must name this registry under the Rust edition's
+        component-wise `Path` equality against its canonical path
+        ([`_path_components`]): a symlink, `..`, or relative spelling
+        of the same directory resolves to no parent, and a registry
+        string carrying a NUL byte is simply unequal, never a crash."""
+        registry = self._realpath_or_spelled(self.registry)
+        registry_components = self._path_components(registry)
         parents: dict[str, str] = {}
         for name, document in documents.items():
             edge = self._record_field(document, "managed_by")
@@ -5641,7 +5682,7 @@ class ManagedAgents:
                     or not isinstance(token, str) or not token \
                     or not isinstance(edge.get("proof"), str):
                 continue
-            if os.path.realpath(edge_registry) != registry:
+            if self._path_components(edge_registry) != registry_components:
                 continue
             parent: str | None
             if named in documents \
@@ -5682,8 +5723,9 @@ class ManagedAgents:
         """The designated coordinator's current name, resolved by token
         so a rename or revive keeps it. The designation must pass the
         Rust edition's `read_designation`: a private file carrying
-        schema `agentctl-coordinator/v1`, a valid agent name, a token
-        string, a numeric `set_at`, and a well-formed `set_by` edge
+        schema `agentctl-coordinator/v1`, a valid agent name (a
+        reserved registry name is no agent name), a token string, a
+        finite numeric `set_at`, and a well-formed `set_by` edge
         when present; anything else designates nobody."""
         try:
             designation = agent._read_queue_json(
@@ -5696,10 +5738,11 @@ class ManagedAgents:
             return None
         name, token = designation.get("name"), designation.get("token")
         set_at = designation.get("set_at")
-        if not isinstance(name, str) or _NAME.fullmatch(name) is None \
+        if not isinstance(name, str) or not registry_layout.is_agent_name(name) \
                 or not isinstance(token, str) \
                 or not isinstance(set_at, (int, float)) \
-                or isinstance(set_at, bool):
+                or isinstance(set_at, bool) \
+                or (isinstance(set_at, float) and not math.isfinite(set_at)):
             return None
         set_by = designation.get("set_by")
         if set_by is not None and (
@@ -6068,7 +6111,13 @@ class ManagedAgents:
         found: list[tuple[Path, str, str]] = []
 
         def add(state: Path, registry: str) -> None:
-            canonical = Path(os.path.realpath(state))
+            try:
+                canonical = Path(os.path.realpath(state))
+            except (OSError, ValueError):
+                # A state path that cannot be canonicalised (a NUL
+                # byte in an index entry) is skipped, as the Rust
+                # lookup skips a state it cannot canonicalise.
+                return
             if any(known == canonical for known, _agent, _reg in found):
                 return
             target = self._bridge_agent(canonical)
@@ -6111,10 +6160,10 @@ class ManagedAgents:
                         and not isinstance(entry.get("updated_at_millis"), bool) \
                         and entry["updated_at_millis"] >= 0:
                     add(Path(entry["state"]), entry["registry"])
-        own = os.path.realpath(self.registry)
+        own = self._realpath_or_spelled(self.registry)
         return [
             (Path(state), target) for state, target, registry in found
-            if os.path.realpath(registry) == own
+            if self._realpath_or_spelled(registry) == own
         ]
 
     def _thread_pinned_names(

@@ -20,7 +20,7 @@ import sys
 import tempfile
 import time
 from typing import cast
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
 from herdr_agent_differential import (
@@ -396,7 +396,14 @@ def _ordering(harness: Harness, report: Report) -> None:
     binding does not pin. Loose-permission bridge state and an
     invalid designation schema order nobody in either edition, a
     corrupt-token record counts for nobody, and a nested row's
-    extensions edge counts as a report in both. The
+    extensions edge counts as a report in both. Round 3 pins the
+    record-kind field source (a flat record's extensions edge and a
+    nested row's top-level edge count for nobody, a malformed
+    top-level edge shadows no extensions edge, a nested parent's
+    extensions former tokens resolve), edge-registry spellings
+    (a `..` spelling and a NUL byte resolve to no parent), and the
+    designation corners (a reserved name, an empty token, and a
+    non-finite `set_at` designate nobody). The
     fixture Herdr models one pane, so the fleet beyond the started
     lead is cloned from its record (distinct tokens, panes and tabs)
     and the shared order is pinned through the record-only listing,
@@ -554,8 +561,8 @@ def _ordering(harness: Harness, report: Report) -> None:
     # A corrupt-token leaf reporting to `sub` counts for nobody in
     # either edition (the readable-records filter excludes it), and
     # a nested row whose `managed_by` edge lives in its extensions
-    # counts as a report of `sub` in both: `sub` has two children,
-    # never three and never one.
+    # counts as a report of `sub` in both. The two land in separate
+    # stages so each count is pinned on its own.
     for root in (case.python_root, case.rust_root):
         registry = root / "registry"
         registry_text = os.path.realpath(registry)
@@ -579,6 +586,26 @@ def _ordering(harness: Harness, report: Report) -> None:
         (corrupt_directory / "agent.json").write_text(
             json.dumps(corrupt), encoding="utf-8")
         os.chmod(corrupt_directory / "agent.json", 0o600)
+    # The corrupt leaf alone first: `sub` keeps its one true report,
+    # so a build that counts the corrupt record fails here rather
+    # than hiding behind the extensions leaf's count below.
+    counts_want = {"lead": 1, "sub": 1}
+    check_order(
+        "corrupt-alone",
+        ["lead", "liaison", "sub", "pinned-one", "aardvark",
+         "corrupt-leaf", "ended-one", "leaf"],
+        returncode=1)
+    # Then the nested row whose edge lives in its extensions: only
+    # now does `sub` gain its second child.
+    for root in (case.python_root, case.rust_root):
+        registry = root / "registry"
+        registry_text = os.path.realpath(registry)
+        template = record(root, "lead")
+        sub_document = record(root, "sub")
+        edge = {
+            "agent": "sub", "registry": registry_text,
+            "token": sub_document["token"], "proof": "assigned",
+        }
         ext_document = {
             "schema": "agentctl-session/v2",
             "name": "ext-leaf",
@@ -641,6 +668,200 @@ def _ordering(harness: Harness, report: Report) -> None:
         ["lead", "liaison", "sub", "pinned-one", "aardvark",
          "corrupt-leaf", "ended-one", "ext-leaf", "leaf"],
         returncode=1)
+
+    # Round 3 field-source parity: each edition reads a control
+    # field only where the record kind keeps it.
+    def write_agent(root: Path, name: str, document: dict[str, object]) -> None:
+        directory = root / "registry/agents" / name
+        directory.mkdir(mode=0o700)
+        (directory / "agent.json").write_text(
+            json.dumps(document), encoding="utf-8")
+        os.chmod(directory / "agent.json", 0o600)
+
+    def sub_edge(root: Path, **overrides: object) -> dict[str, object]:
+        edge: dict[str, object] = {
+            "agent": "sub", "registry": os.path.realpath(root / "registry"),
+            "token": record(root, "sub")["token"], "proof": "assigned",
+        }
+        edge.update(overrides)
+        return edge
+
+    def flat_document(
+            root: Path, name: str, extra: dict[str, object]) -> dict[str, object]:
+        document = dict(record(root, "lead"))
+        document.update({
+            "name": name, "token": f"{name}-generation",
+            "pane_id": f"w1:p-{name}", "tab_id": f"w1:t-{name}",
+            "terminal_id": None, "native_session": None,
+            "session_agent": None, "session_value": None,
+        })
+        document.pop("created_by", None)
+        document.pop("managed_by", None)
+        document.update(extra)
+        return document
+
+    def nested_document(
+            root: Path, name: str, extensions: dict[str, object],
+            top: dict[str, object] | None = None) -> dict[str, object]:
+        template = record(root, "lead")
+        document: dict[str, object] = {
+            "schema": "agentctl-session/v2",
+            "name": name,
+            "token": f"{name}-generation",
+            "created_at": template["created_at"],
+            "lifecycle": template["lifecycle"],
+            "launch": {
+                "schema": "agentctl-launch/v1",
+                "harness": template["harness"],
+                "cwd": template["cwd"],
+                "adapter": "herdr",
+                "mode": "interactive",
+                "backend": "herdr",
+                "model": template.get("model"),
+                "resume": template.get("resume"),
+                "profile": template.get("profile"),
+                "argv": [template["harness"],
+                         *cast(list[object], template["arguments"])],
+                "environment_names": template.get("environment_names", []),
+                "runtime_home": None,
+                "runtime_ownership": "owned",
+                "executable": None,
+            },
+            "workspace_id": template.get("workspace_id"),
+            "tab_id": f"w1:t-{name}",
+            "pane_id": f"w1:p-{name}",
+            "startup_warning": None,
+            "effective_reasoning_effort": template.get("effective_reasoning_effort"),
+            "resolved_model": None,
+            "model_override": None,
+            "args_override": None,
+            "user_args": None,
+            "masked_paths": [],
+            "masked_paths_override": None,
+            "error": None,
+            "paused": False,
+            "pane_reported_by_agentctl": False,
+            "foreign_shell_identity": None,
+            "runner_identity": None,
+            "extensions": extensions,
+            "session_agent": None,
+            "session_value": None,
+            "goal": None,
+            "goal_delivery": None,
+            "goal_session_id": None,
+            "goal_command": None,
+            "goal_messages": {},
+            "goal_message_id": None,
+            "custom_process_identity": None,
+        }
+        document.update(top or {})
+        return document
+
+    def add_agent(name: str, make: Callable[[Path], dict[str, object]]) -> None:
+        for root in (case.python_root, case.rust_root):
+            write_agent(root, name, make(root))
+
+    # A flat leaf whose edge sits only in `extensions` reports to
+    # nobody: `sub` keeps two children in both editions.
+    add_agent("flat-ext-leaf", lambda root: flat_document(
+        root, "flat-ext-leaf", {"extensions": {"managed_by": sub_edge(root)}}))
+    workers = ["aardvark", "corrupt-leaf", "ended-one", "ext-leaf",
+               "flat-ext-leaf", "leaf"]
+    check_order(
+        "flat-extensions-edge",
+        ["lead", "liaison", "sub", "pinned-one", *workers], returncode=1)
+    # A nested leaf whose edge sits only at the top level likewise.
+    add_agent("nested-top-leaf", lambda root: nested_document(
+        root, "nested-top-leaf", {}, top={"managed_by": sub_edge(root)}))
+    workers = [*workers, "nested-top-leaf"]
+    check_order(
+        "nested-top-edge",
+        ["lead", "liaison", "sub", "pinned-one", *workers], returncode=1)
+    # A nested leaf whose malformed top-level `managed_by` shadows
+    # nothing: its extensions edge counts, and `sub` has three.
+    add_agent("nested-shadow-leaf", lambda root: nested_document(
+        root, "nested-shadow-leaf", {"managed_by": sub_edge(root)},
+        top={"managed_by": "not-an-edge"}))
+    counts_want = {"lead": 1, "sub": 3}
+    workers = ["aardvark", "corrupt-leaf", "ended-one", "ext-leaf",
+               "flat-ext-leaf", "leaf", "nested-shadow-leaf", "nested-top-leaf"]
+    check_order(
+        "nested-shadowed-edge",
+        ["lead", "liaison", "sub", "pinned-one", *workers], returncode=1)
+    # A child naming a nested parent's extensions former token
+    # counts as that parent's report in both editions.
+    add_agent("nested-parent", lambda root: nested_document(
+        root, "nested-parent",
+        {"former_tokens": ["nested-parent-old-generation"]}))
+    add_agent("former-child", lambda root: flat_document(
+        root, "former-child", {"managed_by": {
+            "agent": "nested-parent",
+            "registry": os.path.realpath(root / "registry"),
+            "token": "nested-parent-old-generation", "proof": "assigned",
+        }}))
+    counts_want = {"lead": 1, "sub": 3, "nested-parent": 1}
+    workers = ["aardvark", "corrupt-leaf", "ended-one", "ext-leaf",
+               "flat-ext-leaf", "former-child", "leaf",
+               "nested-shadow-leaf", "nested-top-leaf"]
+    check_order(
+        "nested-former-tokens",
+        ["lead", "liaison", "sub", "nested-parent", "pinned-one", *workers],
+        returncode=1)
+    # Edge-registry spellings: a `..` spelling and a NUL byte name
+    # no parent in either edition (and crash neither listing).
+    add_agent("dotdot-leaf", lambda root: flat_document(
+        root, "dotdot-leaf", {"managed_by": sub_edge(
+            root,
+            registry=f"{os.path.realpath(root / 'registry')}/agents/..")}))
+    add_agent("nul-leaf", lambda root: flat_document(
+        root, "nul-leaf",
+        {"managed_by": sub_edge(root, registry="x\u0000y")}))
+    workers = ["aardvark", "corrupt-leaf", "dotdot-leaf", "ended-one",
+               "ext-leaf", "flat-ext-leaf", "former-child", "leaf",
+               "nested-shadow-leaf", "nested-top-leaf", "nul-leaf"]
+    final_order = ["lead", "liaison", "sub", "nested-parent",
+                   "pinned-one", *workers]
+    check_order("edge-registry-spellings", final_order, returncode=1)
+    # Designation corners designate nobody in both editions: a
+    # reserved name carrying the lead's token, an empty token with
+    # an empty former token on the lead's record, and a non-finite
+    # `set_at`. The liaison alone holds the lead class; the former
+    # lead ranks first among coordinators by transitive count.
+    nobody_order = ["liaison", "lead", "sub", "nested-parent",
+                    "pinned-one", *workers]
+
+    def write_designation_text(text: Callable[[Path], str]) -> None:
+        for root in (case.python_root, case.rust_root):
+            designation = root / "registry/coordinator.json"
+            designation.write_text(text(root), encoding="utf-8")
+            os.chmod(designation, 0o600)
+
+    write_designation_text(lambda root: json.dumps({
+        "schema": "agentctl-coordinator/v1", "name": "agents",
+        "token": record(root, "lead")["token"], "set_at": 0,
+    }))
+    check_order("reserved-designation", nobody_order, returncode=1)
+    for root in (case.python_root, case.rust_root):
+        document = record(root, "lead")
+        document["former_tokens"] = [""]
+        path = root / "registry/agents/lead/agent.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        os.chmod(path, 0o600)
+    write_designation_text(lambda root: json.dumps({
+        "schema": "agentctl-coordinator/v1", "name": "lead",
+        "token": "", "set_at": 0,
+    }))
+    check_order("empty-token-designation", nobody_order, returncode=1)
+    write_designation_text(lambda root: (
+        '{"schema": "agentctl-coordinator/v1", "name": "lead", '
+        f'"token": {json.dumps(record(root, "lead")["token"])}, '
+        '"set_at": 1e999}'))
+    check_order("nonfinite-set-at-designation", nobody_order, returncode=1)
+    write_designation_text(lambda root: json.dumps({
+        "schema": "agentctl-coordinator/v1", "name": "lead",
+        "token": record(root, "lead")["token"], "set_at": 0,
+    }))
+    check_order("designation-restored-final", final_order, returncode=1)
     _pair(harness, report, case, "ordering/status-lead", ("status", "lead", *_COMMON))
 
 

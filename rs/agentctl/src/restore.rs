@@ -6095,6 +6095,23 @@ fn viewer_claim_counts(status: &Value, viewer: &str, own: Option<&str>) -> bool 
     }
 }
 
+/// `name`'s ordering key, or the worker key a name the key map does
+/// not hold ranks by (as [`ranked_entries`] ranks it): a missing key
+/// must never sort as the strongest claim.
+fn order_key_of(
+    keys: &BTreeMap<String, crate::tab_order::OrderKey>,
+    name: &str,
+) -> crate::tab_order::OrderKey {
+    keys.get(name)
+        .cloned()
+        .unwrap_or_else(|| crate::tab_order::OrderKey {
+            class: crate::tab_order::CLASS_WORKER,
+            transitive: 0,
+            seat: 0,
+            name: name.to_owned(),
+        })
+}
+
 /// Record `name`'s verified viewer claim on `viewer`, keeping the
 /// strongest key among verified claims of that kind (as bring-forward
 /// keeps it), so a later weaker claimant cannot replace an earlier
@@ -6106,9 +6123,29 @@ fn keep_strongest_viewer(
     name: &str,
 ) {
     match viewer_tabs.get(viewer) {
-        Some(held) if keys.get(held) <= keys.get(name) => {}
+        Some(held) if order_key_of(keys, held) <= order_key_of(keys, name) => {}
         _ => {
             viewer_tabs.insert(viewer.to_owned(), name.to_owned());
+        }
+    }
+}
+
+/// Record `name`'s verified seat claim on `pane` (its tab `tab`),
+/// keeping the strongest key among the pane's verified claimants —
+/// the seat-claim mirror of [`keep_strongest_viewer`], so a stale
+/// claimant naming the pane later cannot overwrite the coordinator
+/// that holds it and downgrade its tab.
+fn keep_strongest_claim(
+    claimed: &mut BTreeMap<String, ClaimedTab>,
+    keys: &BTreeMap<String, crate::tab_order::OrderKey>,
+    pane: &str,
+    name: &str,
+    tab: Option<String>,
+) {
+    match claimed.get(pane) {
+        Some((held, _)) if order_key_of(keys, held) <= order_key_of(keys, name) => {}
+        _ => {
+            claimed.insert(pane.to_owned(), (name.to_owned(), tab));
         }
     }
 }
@@ -6127,16 +6164,7 @@ fn ranked_entries(
     labels: &BTreeMap<String, String>,
     keys: &BTreeMap<String, crate::tab_order::OrderKey>,
 ) -> Vec<(String, crate::tab_order::OrderKey)> {
-    let key_of = |name: &str| {
-        keys.get(name)
-            .cloned()
-            .unwrap_or_else(|| crate::tab_order::OrderKey {
-                class: crate::tab_order::CLASS_WORKER,
-                transitive: 0,
-                seat: 0,
-                name: name.to_owned(),
-            })
-    };
+    let key_of = |name: &str| order_key_of(keys, name);
     order
         .iter()
         .map(|tab| {
@@ -7187,18 +7215,29 @@ fn hygiene_pass<A: ManagedApi + ?Sized>(
     // that team's tabs.
     let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
     let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
-    for (name, status) in &census.statuses {
-        if let Some(pane) = status["pane_id"].as_str() {
-            let verified = census.pane_facts.iter().any(|fact| {
-                fact.pane_id == pane && crate::tabs::claim_of(fact, &census.agents).is_some()
-            });
-            if verified {
-                claimed.insert(
-                    pane.to_owned(),
-                    (name.clone(), status["tab_id"].as_str().map(str::to_owned)),
-                );
-            }
+    // Seat claims are read off the pane facts, not the statuses: a
+    // pane's verified claimants are the records `claim_verified`
+    // accepts for that pane, and among them the strongest ordering
+    // key holds the seat (the bring-forward rule, as for viewer
+    // claims below), on the tab the pane actually sits in — a stale
+    // record naming the same pane later in name order cannot
+    // overwrite the coordinator that holds it.
+    for fact in &census.pane_facts {
+        for agent in census
+            .agents
+            .iter()
+            .filter(|agent| crate::tabs::claim_verified(fact, agent))
+        {
+            keep_strongest_claim(
+                &mut claimed,
+                &order_keys,
+                &fact.pane_id,
+                &agent.name,
+                Some(fact.tab_id.clone()),
+            );
         }
+    }
+    for (name, status) in &census.statuses {
         // A headless record may name a viewer tab (#1225 Phase 1): that
         // tab ranks with the agent, and no pane id is claimed or changed.
         // Only a verified viewer claim counts, and among verified
@@ -9187,6 +9226,73 @@ mod tests {
                 crate::tab_order::canonical_tabs(&entries),
                 vec!["w1:t1", "w1:t2"],
                 "the lead's viewer tab stays first: {claimants:?}"
+            );
+        }
+
+        // A claimant the key map does not hold ranks as a worker by
+        // name, never as the strongest claim: it neither keeps the
+        // tab against the lead nor takes it from the lead.
+        for claimants in [["coord", "zz-missing"], ["zz-missing", "coord"]] {
+            let mut viewer_tabs: BTreeMap<String, ViewerTab> = BTreeMap::new();
+            for name in claimants {
+                keep_strongest_viewer(&mut viewer_tabs, &keys, "w1:t1", name);
+            }
+            assert_eq!(viewer_tabs["w1:t1"], "coord", "{claimants:?}");
+        }
+    }
+
+    #[test]
+    fn hygiene_seat_claims_keep_the_strongest_verified_key() {
+        // #2950 round 3: two verified records claiming one pane rank
+        // it as the strongest claimant — `aa-coord`, the designated
+        // coordinator, holds the pane against `zz-stale` in either
+        // arrival order, so the shared tab ranks as the coordinator
+        // in hygiene exactly as a bring-forward ranks it, instead of
+        // the later name overwriting the seat.
+        let facts = crate::tab_order::OrderFacts {
+            designated: Some("aa-coord".to_owned()),
+            ..Default::default()
+        };
+        let keys = facts.key_map(&[
+            "aa-coord".to_owned(),
+            "mm-worker".to_owned(),
+            "zz-stale".to_owned(),
+        ]);
+        for claimants in [
+            &["aa-coord", "zz-stale"][..],
+            &["zz-stale", "aa-coord"][..],
+            &["zz-stale", "mm-worker", "aa-coord"][..],
+        ] {
+            let mut claimed: BTreeMap<String, ClaimedTab> = BTreeMap::new();
+            for name in claimants {
+                keep_strongest_claim(
+                    &mut claimed,
+                    &keys,
+                    "w1:p1",
+                    name,
+                    Some("w1:t-shared".to_owned()),
+                );
+            }
+            assert_eq!(
+                claimed["w1:p1"],
+                ("aa-coord".to_owned(), Some("w1:t-shared".to_owned())),
+                "{claimants:?}"
+            );
+            claimed.insert(
+                "w1:p2".to_owned(),
+                ("mm-worker".to_owned(), Some("w1:t-worker".to_owned())),
+            );
+            let entries = ranked_entries(
+                &["w1:t-worker".to_owned(), "w1:t-shared".to_owned()],
+                &claimed,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &keys,
+            );
+            assert_eq!(
+                crate::tab_order::canonical_tabs(&entries),
+                vec!["w1:t-shared", "w1:t-worker"],
+                "the shared pane's tab ranks as aa-coord: {claimants:?}"
             );
         }
     }
