@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import pwd
 import re
 import sys
 import time
@@ -15,10 +16,13 @@ from pathlib import Path
 from agent_scratch import __version__
 from agent_scratch.backends import HelperBackend
 from agent_scratch.core import (
+    CLI_PATH,
     CONFIG_PATH,
     CONFIG_SCHEMA,
     GIB,
     HELPER_PATH,
+    PROOF_CONFIG_PATH,
+    PYTHON_PATH,
     Config,
     ScratchError,
     Service,
@@ -84,6 +88,11 @@ def build_parser() -> argparse.ArgumentParser:
                       default=Path.home() / ".local/state/agent-scratch",
                       help="lock, audit, and first-seen state (default: ~/.local/state/agent-scratch)")
     init.add_argument("--coordinator", help="fallback agent name for warnings")
+    init.add_argument("--python", type=Path, default=PYTHON_PATH,
+                      help="Python 3.10-or-later interpreter pinned in the "
+                      "installed helper and CLI shebangs and the root-proof "
+                      "command (default: /usr/local/bin/python3; bare "
+                      "python3 may be older)")
     fmt(init)
 
     create = sub.add_parser("create", help="create a reservation")
@@ -130,9 +139,28 @@ def _size(text: str) -> int:
 
 
 def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
-                 coordinator: str | None, uid: int) -> str:
+                 coordinator: str | None, uid: int, *,
+                 python: Path | None = None, user: str | None = None,
+                 home: Path | None = None) -> str:
     """Return the human install text; install nothing."""
     validate_config_paths(image, mount)
+    python = PYTHON_PATH if python is None else python
+    if user is None or home is None:
+        try:
+            entry = pwd.getpwuid(uid)
+        except KeyError:
+            raise ScratchError(
+                f"uid {uid} has no password entry; the reap unit needs its "
+                "user name and home") from None
+        user = entry.pw_name if user is None else user
+        home = Path(entry.pw_dir) if home is None else home
+    # These three values land unquoted in shebangs and unit lines.
+    for label, value in (("python", str(python)), ("home", str(home))):
+        if not re.fullmatch(r"/[A-Za-z0-9_./+@-]+", value):
+            raise ScratchError(f"install {label} {value!r} must be a plain "
+                               "absolute path with no space or unit specifier")
+    if not re.fullmatch(r"[a-z_][a-z0-9_.-]*", user):
+        raise ScratchError(f"install user {user!r} is not a plain user name")
     config = {
         "schema": CONFIG_SCHEMA, "image": str(image), "mount": str(mount),
         "fs_uuid": None, "budget_bytes": size, "uid": uid,
@@ -140,23 +168,51 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
         "lane_quota_bytes": 128 * GIB, "max_lifetime_seconds": 90 * 86_400,
         "quota_mode": "simple",
     }
+    # The disposable proof image beside the production one. Its config
+    # path is pinned in the proof; no sudoers line serves it.
+    proof_mount = mount.parent / f"{mount.name}-proof"
+    proof_image = image.parent.with_name(
+        f"{image.parent.name}-proof") / image.name
+    validate_config_paths(proof_image, proof_mount)
+    proof = {
+        **config, "image": str(proof_image), "mount": str(proof_mount),
+        "budget_bytes": 4 * GIB, "coordinator": None,
+        "state_dir": f"{state_dir}-proof", "lane_quota_bytes": 4 * GIB,
+    }
     return f"""Human install steps. This tool installs none of them.
 
-1. Install a root-owned copy of the package and helper. A checkout copy must
-   never be the sudoers target. The helper refuses code whose file or
-   parent chain is not root-owned and free of group/other write:
-     install -d -o root -g root -m 0755 /usr/local/lib/agent-scratch
-     cp -r py/agent_scratch /usr/local/lib/agent-scratch/
+1. Install a root-owned copy of the package, helper, and CLI. A checkout
+   copy must never be the sudoers target. The helper refuses code whose
+   file or parent chain is not root-owned and free of group/other write.
+   The package needs Python 3.10 or later, so every shebang pins
+   {python} by full path, never bare python3. Stop unless this exits 0:
+     {python} -c 'import sys; raise SystemExit(sys.version_info < (3, 10))'
+     install -d -o root -g root -m 0755 /usr/local/lib/agent-scratch \\
+       /usr/local/libexec /etc/agent-scratch {image.parent} \\
+       /etc/agent-scratch-proof {proof_image.parent}
+     cp -rL py/agent_scratch /usr/local/lib/agent-scratch/
      find /usr/local/lib/agent-scratch -name __pycache__ -type d -exec rm -rf {{}} +
+     test -z "$(find /usr/local/lib/agent-scratch -type l -print -quit)"
      chown -R root:root /usr/local/lib/agent-scratch
      chmod -R go-w /usr/local/lib/agent-scratch
-     install -d -o root -g root -m 0755 /etc/agent-scratch {image.parent}
+   cp -rL, not cp -r: the documents are links out of the package, and the
+   test stops the install if any link survives in the installed tree.
    {HELPER_PATH} (root:root 0755):
-     #!/usr/bin/python3 -I
+     #!{python} -I
      import sys
+     if sys.version_info < (3, 10):
+         raise SystemExit("agent-scratch requires Python 3.10 or later")
      sys.path.insert(0, "/usr/local/lib/agent-scratch")
      from agent_scratch.helper import run_helper
      raise SystemExit(run_helper())
+   {CLI_PATH} (root:root 0755):
+     #!{python} -I
+     import sys
+     if sys.version_info < (3, 10):
+         raise SystemExit("agent-scratch requires Python 3.10 or later")
+     sys.path.insert(0, "/usr/local/lib/agent-scratch")
+     from agent_scratch.cli import main
+     raise SystemExit(main())
 
 2. Configuration {CONFIG_PATH} (root:root 0644; every parent root-owned
    too). The mount is one direct child of /mnt and the image is outside
@@ -171,23 +227,45 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
      #{uid} ALL=(root) NOPASSWD: {HELPER_PATH} ""
      #{uid} ALL=(root) PASSWD: {HELPER_PATH} force
 
-4. Provision at a terminal (typed mount path, then the sudo password),
-   then inspect a dry run before any timer. First run the gated root
-   proof in the user guide on a fresh disposable image:
-     agent-scratch init --apply
-     agent-scratch list
-     agent-scratch reap
+4. Disposable proof configuration {PROOF_CONFIG_PATH} (root:root 0644),
+   then the gated root proof, before production is provisioned:
+{json.dumps(proof, indent=1)}
+   Run it by hand as root at a terminal. No sudoers line serves the proof
+   config: the human's own root shell is the authority, and --run refuses
+   any config but the pinned proof path above, or one naming the
+   production image or mount. No -I here, or PYTHONPATH is ignored:
+     sudo env PYTHONPATH=/usr/local/lib/agent-scratch {python} \\
+       -m agent_scratch.root_proof --run --disposable \\
+       --config {PROOF_CONFIG_PATH}
+   With fs_uuid null it provisions the fresh 4GiB image through the same
+   helper init as production (typed mount path first), writes the UUID
+   into the proof config, then runs every case and leaves the mount
+   empty. On any failure stop, keep the output, image, and configs, and
+   do not provision production or enable a timer. It does not prove the
+   sudoers lines, a password prompt, or a boot mount.
 
-5. Timer units a human enables. The image must be mounted at boot by a
+5. Provision production at a terminal (typed mount path, then the sudo
+   password), then inspect a dry run before any timer:
+     {CLI_PATH} init --apply
+     {CLI_PATH} list
+     {CLI_PATH} reap
+
+6. Timer units a human enables. The image must be mounted at boot by a
    human-owned mount unit or fstab entry first, with
    loop,compress=zstd:3,noatime,nosuid,nodev; nothing here mounts it on
-   ordinary calls.
+   ordinary calls. User= is load-bearing: without it the system unit runs
+   as root, sudo sets SUDO_UID=0, and the helper refuses every reap.
+   HOME and a PATH naming the served user's own bin directories let the
+   reaper find agentctl for warnings:
    agent-scratch-reap.service:
      [Unit]
      Description=Reap expired scratch reservations
      [Service]
      Type=oneshot
-     ExecStart=/usr/local/bin/agent-scratch reap --apply --format json
+     User={user}
+     Environment=HOME={home}
+     Environment=PATH={home}/.local/bin:{home}/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+     ExecStart={CLI_PATH} reap --apply --format json
    agent-scratch-reap.timer:
      [Unit]
      Description=Hourly scratch reaper
@@ -242,7 +320,8 @@ def main(argv: Sequence[str] | None = None, service: Service | None = None,
     try:
         if args.command == "init" and not args.apply:
             print(install_plan(args.image, args.mount, _size(args.size),
-                               args.state_dir, args.coordinator, os.getuid()))
+                               args.state_dir, args.coordinator, os.getuid(),
+                               python=args.python))
             print("Nothing was installed or provisioned.")
             return 0
         svc = service or _service()

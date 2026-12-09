@@ -9,7 +9,12 @@ reservations only when the rules below all hold.
 Install the command with `python3 -m pip install agent-scratch`. Python
 3.10 or newer, btrfs tools, sudo, and `agentctl` for warnings are
 required, plus a human-installed root helper and configuration. Run
-`agent-scratch init --print-install` for the exact install text. This
+`agent-scratch init --print-install` for the exact install text. It pins
+a 3.10-or-later interpreter by full path (`/usr/local/bin/python3` by
+default, `--python` to name another) in the helper and CLI shebangs,
+because bare `python3` may be older; copies the package with `cp -rL`
+and a no-link check, because its documents are links out of the package;
+and names the root-owned `/usr/local/bin/agent-scratch` CLI file. This
 tool installs no helper, sudoers entry, configuration, mount, or timer.
 Those are human acts.
 
@@ -115,8 +120,12 @@ surface. There is no clock flag or environment override.
 
 ## Warnings and the reaper
 
-The reaper is one run, suited to an hourly persistent user timer. Warnings
-go to the owner with `agentctl send` at 24h and 1h before expiry. A
+The reaper is one run, suited to an hourly persistent timer. The printed
+system service sets `User=` to the served user, with that user's `HOME`
+and a `PATH` naming their own bin directories: without `User=` it would
+run as root, sudo would set `SUDO_UID=0`, and the helper would refuse
+every reap. Warnings go to the owner with `agentctl send` at 24h and
+1h before expiry. A
 threshold at or above the whole grant is skipped, so a 4h grant warns
 at 1h only. If owner delivery fails, a configured coordinator is tried.
 A stamp is written only after delivery succeeds, so a failed delivery is
@@ -174,13 +183,22 @@ ordinary calls, with `loop,compress=zstd:3,noatime,nosuid,nodev`; an
 unmounted or wrong mount refuses.
 
 Before a timer is enabled, a human must run the gated root proof on a
-fresh disposable image. `PYTHONPATH=/usr/local/lib/agent-scratch python3 -m agent_scratch.root_proof` prints the
-checklist and does nothing; `--run --disposable` also needs root, a
-terminal with the typed mount path, a 1GiB to 16GiB budget, and an
-empty mount. If it passes, it has shown on that image served-uid plain
-writes, a nested subvolume, snapshot plus original, and a neighbour
-reflink against quota, plus in-use, deferral, force, lock, and audit
-behaviour through the helper. If any quota case escapes, it fails and
-the timer stays off. Sudoers, password, init, and boot-mount items stay
-manual checklist lines. Directory-backend tests prove decision logic,
-not kernel enforcement, and no root-proof result is recorded here.
+fresh disposable image. The printed install text names its pinned
+configuration, `/etc/agent-scratch-proof/config.json`, beside production.
+`PYTHONPATH=/usr/local/lib/agent-scratch /usr/local/bin/python3 -m agent_scratch.root_proof`
+prints the checklist and does nothing; `--run --disposable --config
+/etc/agent-scratch-proof/config.json` also needs root, a terminal with
+the typed mount path, and a 1GiB to 16GiB budget. It refuses any other
+config path, or a proof config naming the production image or mount. No
+sudoers line serves the proof config: the helper always serves only
+production, and the human's own root process is the proof's authority.
+With `fs_uuid` null it provisions the fresh disposable image through the
+same helper init as production and records the UUID; a provisioned
+image must be empty. If it passes, it has shown on that image the
+disposable init, served-uid plain writes, a nested subvolume, snapshot
+plus original, and a neighbour reflink against quota, plus in-use,
+deferral, force, lock, and audit behaviour through the helper. If any
+quota case escapes, it fails and the timer stays off. Sudoers,
+password, production init, and boot-mount items stay manual checklist
+lines. Directory-backend tests prove decision logic, not kernel
+enforcement, and no root-proof result is recorded here.

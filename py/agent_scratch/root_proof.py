@@ -2,14 +2,20 @@
 
 With no arguments this prints the checklist and does nothing. ``--run``
 additionally needs root, ``--disposable``, a terminal with the typed
-mount path, a small configured budget, and an empty mount. It then makes
-proof reservations through the helper itself and deletes every one:
-kernel behaviour directory tests cannot claim. Every quota write,
-nested subvolume, snapshot, and reflink runs as the served uid, never
-as root. Only simple quotas are selectable, so the proof runs the one
-configured mode; full qgroups are not an option to prove or select.
-Sudoers, password, and boot-mount items stay manual checklist lines,
-because automating a password prompt would prove the opposite of the gate.
+mount path, the pinned proof configuration, and a small configured
+budget. The installed helper always serves only the production config,
+so no sudoers line serves the proof: the human's own root process is
+the authority here. With ``fs_uuid`` null it first provisions the fresh
+disposable image through the same helper init as production, then a
+provisioned image must have an empty mount. It then makes proof
+reservations through the helper itself and deletes every one: kernel
+behaviour directory tests cannot claim. Every quota write, nested
+subvolume, snapshot, and reflink runs as the served uid, never as root.
+Only simple quotas are selectable, so the proof runs the one configured
+mode; full qgroups are not an option to prove or select. Sudoers,
+password, production init, and boot-mount items stay manual checklist
+lines, because automating a password prompt would prove the opposite
+of the gate.
 """
 
 from __future__ import annotations
@@ -29,6 +35,8 @@ from agent_scratch.core import (
     CONFIG_PATH,
     DAY,
     GIB,
+    PROOF_CONFIG_PATH,
+    PYTHON_PATH,
     Config,
     Reservation,
     ScratchError,
@@ -40,8 +48,10 @@ from agent_scratch.core import (
 from agent_scratch.helper import RootHelper
 
 MANUAL = (
-    "init: from a terminal, agent-scratch init --apply asks for the typed "
-    "mount path and then the sudo password, and provisions only a fresh image",
+    "init: from a terminal, production agent-scratch init --apply asks for "
+    "the typed mount path and then the sudo password, and provisions only "
+    "a fresh image (the disposable init below is automated, its sudo "
+    "password path is not)",
     "sudoers: ordinary helper with no argument needs no password and "
     "refuses force and init; helper force prompts every time "
     "(timestamp_timeout=0) and serves force_delete and init only",
@@ -57,6 +67,8 @@ MANUAL = (
 )
 
 AUTOMATED = (
+    "a fresh disposable image provisioned through helper init from the "
+    "pinned proof config, or an empty provisioned one",
     "mount is btrfs with nosuid and nodev, configuration chain root-owned",
     "configured simple quota mode only; full qgroups are not selectable",
     "served uid refuses writes to the image root and reservation shell, "
@@ -88,11 +100,14 @@ def checklist() -> str:
     lines += [
         "",
         "Run the automated half only on a fresh disposable image:",
-        "  sudo env PYTHONPATH=/usr/local/lib/agent-scratch python3 -m",
+        f"  sudo env PYTHONPATH=/usr/local/lib/agent-scratch {PYTHON_PATH} -m",
         "    agent_scratch.root_proof --run --disposable",
-        "It needs a terminal, the typed mount path, a budget of 1GiB to",
-        "16GiB (headroom, so ENOSPC cannot be a full image in disguise),",
-        "and an empty mount. It is not a timer or test-suite step.",
+        f"    --config {PROOF_CONFIG_PATH}",
+        "The pinned interpreter, never bare python3, and no -I, or",
+        "PYTHONPATH is ignored. It needs a terminal, the typed mount",
+        "path, a budget of 1GiB to 16GiB (headroom, so ENOSPC cannot be",
+        "a full image in disguise), and an empty or unprovisioned mount.",
+        "It is not a timer or test-suite step.",
     ]
     return "\n".join(lines) + "\n"
 
@@ -388,6 +403,46 @@ def _run(config: Config, config_path: Path) -> None:
     print("PASS mount empty again; manual checklist items remain")
 
 
+def _proof_config(path: Path) -> Config:
+    """Load the one disposable config --run may serve, or refuse.
+
+    The pin is the safeguard a general ``--config`` would not be: a
+    root process here must never provision or delete from the production
+    configuration, or from a proof config copied from it.
+    """
+    if path != PROOF_CONFIG_PATH:
+        raise ScratchError(
+            f"root proof --run serves only {PROOF_CONFIG_PATH}, not {path}")
+    config = load_config(path, require_root=True)
+    if not GIB <= config.budget_bytes <= 16 * GIB:
+        raise ScratchError(
+            "root proof needs a disposable budget of 1GiB to 16GiB")
+    if CONFIG_PATH.exists() or CONFIG_PATH.is_symlink():
+        production = load_config(CONFIG_PATH, require_root=True)
+        if config.image == production.image \
+                or config.mount == production.mount:
+            raise ScratchError(
+                "proof configuration names the production image or mount")
+    return config
+
+
+def _provision(config: Config, path: Path) -> Config:
+    """Provision a fresh disposable image through helper init, once."""
+    if config.fs_uuid is not None:
+        return config
+    # Same checking init, flock, and root audit as production; the human
+    # typed the mount path before this and is already root, so no
+    # sudoers line or password is invented for the proof config.
+    RootHelper(config, path).handle(
+        {"op": "init"}, int(time.time()), "force")
+    print("PASS disposable image provisioned through helper init")
+    reloaded = load_config(path, require_root=True)
+    if reloaded.fs_uuid is None or reloaded.image != config.image \
+            or reloaded.mount != config.mount:
+        raise ScratchError("helper init did not record the disposable image")
+    return reloaded
+
+
 def _main(argv: Sequence[str] | None = None) -> int:
     """Print the checklist, or run it behind every gate.
 
@@ -400,12 +455,14 @@ def _main(argv: Sequence[str] | None = None) -> int:
         "Default prints the checklist and does nothing.")
     parser.add_argument("--run", action="store_true",
                         help="run the automated proofs (root, disposable, "
-                        "terminal, typed mount path, empty small image)")
+                        "terminal, typed mount path, pinned proof config, "
+                        "fresh or empty small image)")
     parser.add_argument("--disposable", action="store_true",
                         help="the configured image is fresh and disposable")
-    parser.add_argument("--config", type=Path, default=CONFIG_PATH,
-                        help="root-owned configuration (default: "
-                        "/etc/agent-scratch/config.json)")
+    parser.add_argument("--config", type=Path, default=PROOF_CONFIG_PATH,
+                        help="pinned disposable configuration; --run "
+                        "refuses any other path (default: "
+                        "/etc/agent-scratch-proof/config.json)")
     args = parser.parse_args(argv)
     if not args.run:
         sys.stdout.write(checklist())
@@ -418,16 +475,16 @@ def _main(argv: Sequence[str] | None = None) -> int:
         check_file_ancestry(Path(__file__).resolve())
         if not (sys.stdin.isatty() and sys.stdout.isatty()):
             raise ScratchError("root proof needs a terminal")
-        config = load_config(args.config, require_root=True)
-        if config.fs_uuid is None or not GIB <= config.budget_bytes <= 16 * GIB:
-            raise ScratchError(
-                "root proof needs a provisioned image with a budget of "
-                "1GiB to 16GiB")
-        if not config.mount.is_dir() or any(config.mount.iterdir()):
+        config = _proof_config(args.config)
+        if config.fs_uuid is not None and (
+                not config.mount.is_dir() or any(config.mount.iterdir())):
             raise ScratchError("root proof needs an empty mount")
         if input(f"Type {config.mount} to run the root proof: ") \
                 != str(config.mount):
             raise ScratchError("typed mount path did not match; nothing was done")
+        config = _provision(config, args.config)
+        if not config.mount.is_dir() or any(config.mount.iterdir()):
+            raise ScratchError("root proof needs an empty mount")
         _run(config, args.config)
         return 0
     except (ScratchError, OSError, subprocess.SubprocessError) as exc:

@@ -32,7 +32,14 @@ from typing import Protocol, TypeGuard
 SCHEMA = "agent-scratch-reservation/v1"
 CONFIG_SCHEMA = "agent-scratch-config/v1"
 CONFIG_PATH = Path("/etc/agent-scratch/config.json")
+PROOF_CONFIG_PATH = Path("/etc/agent-scratch-proof/config.json")
 HELPER_PATH = Path("/usr/local/libexec/agent-scratch-helper")
+CLI_PATH = Path("/usr/local/bin/agent-scratch")
+# The package needs 3.10 or later. Bare ``python3`` and ``/usr/bin/python3``
+# may be older (3.9 on the first install host), so the printed install
+# plan pins this interpreter by full path, with ``init --python`` to name
+# another checked 3.10-or-later interpreter.
+PYTHON_PATH = Path("/usr/local/bin/python3")
 SUDO_PATH = Path("/usr/bin/sudo")
 HELPER_VERSION = "2"
 

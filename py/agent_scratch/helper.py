@@ -4,9 +4,12 @@ Two fixed argv modes, one JSON request on stdin, no general path or
 command operation. No argument is the ordinary NOPASSWD mode and refuses
 force and init; the pinned ``force`` argument is the PASSWD mode and
 serves force_delete and init only. Paths, budget, caps, and the one
-served uid come only from the root-owned configuration. The invoking
-user is ``SUDO_UID``. The helper's own clock decides expiry and stamps,
-so a caller cannot tell it the future.
+served uid come only from the root-owned configuration. The installed
+entry reads only the production configuration; the disposable proof
+constructs ``RootHelper`` in the human's own root process instead, so no
+sudoers line serves a second config. The invoking user is ``SUDO_UID``.
+The helper's own clock decides expiry and stamps, so a caller cannot
+tell it the future.
 
 Every mutation holds a root flock beside the configuration and writes a
 root audit log there, attempt and outcome. Delete re-reads metadata,
@@ -453,8 +456,10 @@ class RootHelper:
             self.run(["chattr", "+C", str(cfg.image)])  # NOCOW before truncate
             with open(cfg.image, "r+b") as handle:
                 handle.truncate(cfg.budget_bytes)
+            # Label from the validated mount slug, so the disposable
+            # proof image is not spelled as production.
             self.run(["mkfs.btrfs", "-f", "-m", "single", "-d", "single",
-                      "-L", "agent-scratch", str(cfg.image)])
+                      "-L", cfg.mount.name, str(cfg.image)])
             cfg.mount.mkdir(parents=True, exist_ok=True)
             self._check_chain(cfg.mount.parent)
             if cfg.mount.is_symlink() or not cfg.mount.is_dir():

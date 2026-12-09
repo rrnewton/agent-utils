@@ -760,6 +760,8 @@ def test_init_fake_mount_options_rewrite_and_budget(
     assert helper.handle({"op": "init"}, NOW, "force")["fs_uuid"] == "abc-123"
     mount = next(c for c in calls if c[0] == "mount")
     assert "nosuid" in mount[2] and "nodev" in mount[2]
+    mkfs = next(c for c in calls if c[0] == "mkfs.btrfs")
+    assert mkfs[mkfs.index("-L") + 1] == h.config.mount.name
     written = json.loads(h.config_path.read_text())
     assert written["fs_uuid"] == "abc-123" and written["mount"] == str(h.config.mount)
     rows = [json.loads(x) for x in
@@ -794,7 +796,9 @@ def test_cli_human_gates_plan_and_root_proof(
     assert "timestamp_timeout=0" in out and "nosuid,nodev" in out
     plan = install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
                         Path("/mnt/agent-scratch"), 256 * GIB,
-                        Path("/s"), None, 212630)
+                        Path("/home/newton/.local/state/agent-scratch"),
+                        None, 212630, user="newton",
+                        home=Path("/home/newton"))
     assert [line.strip() for line in plan.splitlines()
             if "Defaults!" in line or "ALL=(root)" in line] == [
         "Defaults!/usr/local/libexec/agent-scratch-helper "
@@ -803,6 +807,63 @@ def test_cli_human_gates_plan_and_root_proof(
         '/usr/local/libexec/agent-scratch-helper ""',
         "#212630 ALL=(root) PASSWD: "
         "/usr/local/libexec/agent-scratch-helper force"]
+    # Gate 0, pinned as text: a 3.10-or-later interpreter by full path in
+    # both shebangs, dereferenced documents with a no-link check, the CLI
+    # file the timer names, the disposable proof, and a reap service that
+    # runs as the served user rather than root.
+    lines = [line.strip() for line in plan.splitlines()]
+    assert "#!/usr/bin/python3 -I" not in plan
+    assert lines.count("#!/usr/local/bin/python3 -I") == 2
+    assert "/usr/local/bin/python3 -c 'import sys; raise SystemExit" \
+        "(sys.version_info < (3, 10))'" in lines
+    assert lines.count(
+        'raise SystemExit("agent-scratch requires Python 3.10 or later")') == 2
+    assert "cp -rL py/agent_scratch /usr/local/lib/agent-scratch/" in lines
+    assert "cp -r py/agent_scratch" not in plan
+    assert 'test -z "$(find /usr/local/lib/agent-scratch -type l ' \
+        '-print -quit)"' in lines
+    assert "/usr/local/bin/agent-scratch (root:root 0755):" in lines
+    assert "from agent_scratch.cli import main" in lines
+    assert "from agent_scratch.helper import run_helper" in lines
+    assert "User=newton" in lines
+    assert "Environment=HOME=/home/newton" in lines
+    assert "Environment=PATH=/home/newton/.local/bin:/home/newton/bin:" \
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" in lines
+    assert "ExecStart=/usr/local/bin/agent-scratch reap " \
+        "--apply --format json" in lines
+    configs = []
+    decoder = json.JSONDecoder()
+    for at in (i for i in range(len(plan)) if plan.startswith("{\n", i)):
+        value, _end = decoder.raw_decode(plan, at)
+        configs.append(value)
+    assert configs[0]["mount"] == "/mnt/agent-scratch"
+    assert configs[1] == {
+        "schema": "agent-scratch-config/v1",
+        "image": "/var/lib/agent-scratch-proof/scratch.btrfs",
+        "mount": "/mnt/agent-scratch-proof", "fs_uuid": None,
+        "budget_bytes": 4 * GIB, "uid": 212630,
+        "state_dir": "/home/newton/.local/state/agent-scratch-proof",
+        "coordinator": None, "lane_quota_bytes": 4 * GIB,
+        "max_lifetime_seconds": 90 * DAY, "quota_mode": "simple"}
+    assert "sudo env PYTHONPATH=/usr/local/lib/agent-scratch " \
+        "/usr/local/bin/python3 \\" in lines
+    assert "--config /etc/agent-scratch-proof/config.json" in lines
+    assert plan.index("root_proof --run") < plan.index("init --apply")
+    other = install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
+                         Path("/mnt/agent-scratch"), 256 * GIB, Path("/s"),
+                         None, 212630, python=Path("/opt/py312/bin/python3"),
+                         user="newton", home=Path("/home/newton"))
+    assert other.count("#!/opt/py312/bin/python3 -I") == 2
+    assert "#!/usr/local/bin/python3" not in other
+    for bad in ({"python": Path("python3")},
+                {"python": Path("/opt/my python/python3")},
+                {"user": "newton;root"}, {"home": Path("/home/a b")}):
+        with pytest.raises(ScratchError):
+            install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
+                         Path("/mnt/agent-scratch"), 256 * GIB, Path("/s"),
+                         None, 212630,
+                         **{"user": "newton", "home": Path("/home/newton"),
+                            **bad})  # type: ignore[arg-type]
     assert main(["init", "--mount", "/etc/scratch"]) == 1
     assert main(["init", "--apply"], service=h.service, now=NOW) == 1
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
@@ -819,10 +880,71 @@ def test_cli_human_gates_plan_and_root_proof(
     assert "snapshot plus original" in checklist
     assert "reflinking an 80MiB" in checklist and "1GiB to" in checklist
     assert "full qgroups are not selectable" in checklist
+    assert "/usr/local/bin/python3 -m" in checklist
+    assert "--config /etc/agent-scratch-proof/config.json" in checklist
+    assert "helper init from the" in checklist
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
     assert root_proof._main(["--run", "--disposable"]) == 1
     monkeypatch.setattr(os, "geteuid", lambda: 0)
     assert root_proof._main(["--run"]) == 1
+
+
+def test_disposable_proof_provisions_only_pinned_config(
+        h: Harness, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    proof_path = h.tmp / "etc-proof" / "config.json"
+    prod_path = h.tmp / "etc" / "config.json"
+    prod_path.write_text("{}")  # exists, so the collision check reads it
+    proof = replace(h.config, image=h.tmp / "proof.btrfs",
+                    budget_bytes=4 * GIB, fs_uuid=None)
+    configs = {proof_path: proof,
+               prod_path: replace(proof, image=h.tmp / "prod.btrfs",
+                                  mount=h.tmp / "prod-mount",
+                                  budget_bytes=256 * GIB)}
+    inits: list[tuple[dict[str, object], str]] = []
+    ran: list[Config] = []
+
+    class FakeHelper:
+        def __init__(self, config: Config, path: Path) -> None:
+            self.config, self.path = config, path
+
+        def handle(self, req: dict[str, object], _now: int,
+                   mode: str = "ordinary") -> dict[str, object]:
+            inits.append((req, mode))
+            configs[self.path] = replace(self.config, fs_uuid="proof-uuid")
+            return {"fs_uuid": "proof-uuid"}
+
+    monkeypatch.setattr(root_proof, "PROOF_CONFIG_PATH", proof_path)
+    monkeypatch.setattr(root_proof, "CONFIG_PATH", prod_path)
+    monkeypatch.setattr(root_proof, "load_config",
+                        lambda path, require_root=False: configs[path])
+    monkeypatch.setattr(root_proof, "RootHelper", FakeHelper)
+    monkeypatch.setattr(root_proof, "check_file_ancestry", lambda _p: None)
+    monkeypatch.setattr(root_proof, "_run",
+                        lambda config, _path: ran.append(config))
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    argv = ["--run", "--disposable", "--config", str(proof_path)]
+    monkeypatch.setattr("builtins.input", lambda _p: "wrong")
+    assert root_proof._main(argv) == 1 and not inits and not ran
+    monkeypatch.setattr("builtins.input", lambda _p: str(proof.mount))
+    assert root_proof._main(argv) == 0
+    assert inits == [({"op": "init"}, "force")]
+    assert [c.fs_uuid for c in ran] == ["proof-uuid"]
+    assert "PASS disposable image provisioned through helper init" in \
+        capsys.readouterr().out
+    # A provisioned empty image runs again without a second init; the
+    # production config and a proof copy of it both refuse outright.
+    assert root_proof._main(argv) == 0 and len(inits) == 1
+    assert root_proof._main(
+        ["--run", "--disposable", "--config", str(prod_path)]) == 1
+    configs[prod_path] = replace(configs[prod_path], image=proof.image)
+    assert root_proof._main(argv) == 1
+    configs[proof_path] = replace(proof, budget_bytes=256 * GIB)
+    configs[prod_path] = replace(proof, image=h.tmp / "p.btrfs",
+                                 mount=h.tmp / "prod-mount")
+    assert root_proof._main(argv) == 1 and len(inits) == 1
 
 
 def test_root_proof_quota_cases_fake_kernel(
