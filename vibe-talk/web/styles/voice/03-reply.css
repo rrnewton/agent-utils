@@ -57,6 +57,7 @@
    `--row-hover`). One selector per line, never an `:is()` list: the page suite's rule matcher
    splits a selector list on every comma. */
 :root[data-theme="dark"] #channel-compose-text,
+:root[data-theme="dark"] #channel-thread-title,
 :root[data-theme="dark"] #side-compose-text,
 :root[data-theme="dark"] #compose-text,
 :root[data-theme="dark"] #reply-text,
@@ -138,6 +139,16 @@
 
 .composer-actions > .toggle {
   min-width: 0;
+}
+
+/* `#2858`: the thread title beside the one Send, on the row's own spacing and touch size
+   (`.row` gap .5rem, children 2.75rem); 16px at least, as the boxes, so a phone never zooms.
+   It takes the room the row has and wraps with Send where there is too little. */
+#channel-thread-title {
+  flex: 1 1 10rem;
+  box-sizing: border-box;
+  min-height: 2.75rem;
+  font-size: max(1rem, 16px);
 }
 
 /* `#1840 vibe-talk-draft-sync-across-devices`: Save draft stands over the

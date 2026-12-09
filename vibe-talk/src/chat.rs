@@ -852,6 +852,11 @@ pub type ThreadAnswers = Vec<(String, Result<crate::threads::TimelinePage, ChatE
 /// `#287 bulk-reads`.
 pub const THREADS_IN_FLIGHT: usize = 2;
 
+/// Why opening a thread is refused outside a thread-only channel (`#2858`): one sentence,
+/// whether this server or the provider says it, rather than silently posting something else.
+pub(crate) const NOT_THREAD_CONTAINER: &str =
+    "this channel is not a thread-only channel; post a message and reply in its thread";
+
 /// Read and post access to configured chat channels.
 #[async_trait]
 pub trait ChatClient: Send + Sync {
@@ -985,6 +990,39 @@ pub trait ChatClient: Send + Sync {
         Err(ChatError::Refused(
             "thread posting is not supported by this backend".to_owned(),
         ))
+    }
+
+    /// Open a new thread titled `title` in a thread-container `channel`, posting `content` as
+    /// its first message (`#2858 vibe-talk-discord-bridge-open-threads`). The answer is that
+    /// root message, its thread membership naming the new thread, so it carries both.
+    /// `key` is the idempotency key for this one part; a provider with no verified carrier for
+    /// it on its creation call ignores it, and this server's own send ledger is then what makes
+    /// a retried send open one thread. Refused by default: only a provider whose channels can
+    /// contain only threads supports it, and only in such a channel.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ChatError`] when opening is unsupported, the channel is not a thread
+    /// container, or the creation fails.
+    async fn open_thread(
+        &self,
+        _channel: &ChannelId,
+        _title: &str,
+        _content: &str,
+        _key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        Err(ChatError::Refused(
+            "opening a thread is not supported by this backend".to_owned(),
+        ))
+    }
+
+    /// Whether `channel` is known to contain only threads, so a post there must open one
+    /// (`#2858`). Synchronous and from memory only — what reads that already happened learned,
+    /// never a provider call of its own — so refusing to open a thread anywhere else costs no
+    /// provider call, and a page answer can be stamped with it however it was served. False
+    /// by default, and for a channel nothing has read yet.
+    fn thread_container(&self, _channel: &ChannelId) -> bool {
+        false
     }
 
     /// Fetch an exact message after verifying its thread belongs to the configured channel.
@@ -2127,6 +2165,8 @@ pub fn newer_than_trimmed(
         stale_reason: page.stale_reason,
         // A delta is no step back. `#2264`.
         older_pending: false,
+        // Stamped when served, never by a read. `#2858`.
+        thread_container: false,
         // What the newest page took from the cache, still not read. `#603 server-side-search`.
         held: page.held,
         // What that page left out is still owed its re-read (`#2278`).

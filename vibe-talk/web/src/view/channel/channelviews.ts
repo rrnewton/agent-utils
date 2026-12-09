@@ -62,7 +62,7 @@ export interface ChannelViewsDependencies {
   el(id: string): HTMLElement;
   leftEl(id: string): HTMLElement;
   columnSide(): boolean;
-  channelCanon(): { channel: string; threads: ThreadSummary[]; messages: Message[]; views: Map<string, { live?: boolean; at?: number; dense?: number; top?: number; fromAll?: boolean; landedHidden?: boolean; notice?: string; cursor?: unknown; newest?: unknown; fullAt?: number; gaps?: readonly ViewGap[] }>; dismissed: Set<string> };
+  channelCanon(): { channel: string; threads: ThreadSummary[]; messages: Message[]; views: Map<string, { live?: boolean; at?: number; dense?: number; top?: number; fromAll?: boolean; landedHidden?: boolean; notice?: string; cursor?: unknown; newest?: unknown; fullAt?: number; gaps?: readonly ViewGap[] }>; dismissed: Set<string>; threadContainer?: boolean };
   view(): string;
   threading(): boolean;
   entryState(): EntryState;
@@ -409,6 +409,13 @@ export function createChannelViews(deps: ChannelViewsDependencies): ChannelViews
     const destination = deps.selection().threadId ? "Reply in this thread" : "Message the main channel";
     deps.el("channel-compose-text").setAttribute("aria-label", destination);
     (deps.el("channel-compose-text") as HTMLTextAreaElement).placeholder = `${destination}…`;
+    // `#2858`: one title field, left column only, at the top of a thread-only channel. The
+    // store must be the selected channel's, or another channel's flag could show it here.
+    if (!deps.columnSide()) {
+      deps.el("channel-thread-title").hidden = Boolean(deps.selection().threadId) ||
+        deps.channelCanon().channel !== String(deps.selectedChannelId()) ||
+        deps.channelCanon().threadContainer !== true;
+    }
     deps.renderOutgoingMessages();
   }
 

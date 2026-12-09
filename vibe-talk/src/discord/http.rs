@@ -49,6 +49,13 @@ pub const DISCORD_MAX_CONTENT_LEN: usize = 2000;
 pub const GOOGLE_CHAT_MAX_MESSAGE_BYTES: usize = 32_000;
 /// Discord's ceiling on `allowed_mentions.users`.
 pub const DISCORD_MAX_MENTIONED_USERS: usize = 100;
+/// Discord's ceiling on a thread's name, in characters (`#2858`).
+pub(super) const DISCORD_MAX_THREAD_NAME_LEN: usize = 100;
+/// What a thread-container channel says where a message stream would be.
+pub(super) const THREAD_CONTAINER_NOTICE: &str = "This channel contains threads.";
+/// The one sentence a missing thread permission surfaces (`#2858`), whether the thread was
+/// started from a root or opened with its first message, naming what the bot needs.
+pub(super) const THREAD_PERMISSION_REFUSAL: &str = "Discord refused to start the thread. The bot needs CREATE_PUBLIC_THREADS and SEND_MESSAGES_IN_THREADS in this channel.";
 
 /// The user snowflakes a message body mentions, in order of first appearance, without duplicates.
 ///
@@ -1508,6 +1515,22 @@ impl ChatClient for HttpDiscordClient {
         self.thread_post(channel, thread_id, content, reply_to, key)
             .await
             .map_err(|error| error.with_provider(self.provider_name()))
+    }
+
+    async fn open_thread(
+        &self,
+        channel: &ChannelId,
+        title: &str,
+        content: &str,
+        key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        self.thread_open(channel, title, content, key)
+            .await
+            .map_err(|error| error.with_provider(self.provider_name()))
+    }
+
+    fn thread_container(&self, channel: &ChannelId) -> bool {
+        self.known_thread_container(channel)
     }
 
     async fn fetch_thread_message(

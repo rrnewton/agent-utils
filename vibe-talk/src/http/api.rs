@@ -3298,6 +3298,10 @@ pub async fn timeline(
             (limit, request, answer, None)
         }
     };
+    // `#2858`: stamped here, however the page was answered — upstream, cache, served or
+    // around — from memory alone, because a held copy can lose the provider's notice and
+    // the composer's title field must not depend on that sentence surviving.
+    page.thread_container = state.chat.thread_container(&channel.id);
     // `#1608 agent-transcripts-timeline`: class what this page carries,
     // then keep transcripts out of every raw-feed view.
     attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead).await;
@@ -6550,6 +6554,15 @@ pub struct ReplyRequest {
     /// raw mark is honoured by the bridge. Absent is the ordinary post.
     #[serde(default)]
     pub raw: bool,
+    /// Open a new thread under this title in a thread-only channel and post into it
+    /// (`#2858 vibe-talk-discord-bridge-open-threads`): the first part is its first
+    /// message, the answer's root names the thread, and the same key retried opens one
+    /// thread. Naming `thread_id`, `reply_to` or `post_to_main` as well is refused, as
+    /// is an empty title or a channel not known to contain only threads. After a 207
+    /// that names the thread, the remainder goes to that thread with no title. Absent is
+    /// the ordinary post.
+    #[serde(default)]
+    pub open_thread_title: Option<String>,
     /// Names this post across attempts, so sending it again cannot post it twice where the
     /// provider honours that. `#195 send-resilience`; see [`ops::reply_scoped`].
     ///
@@ -6719,6 +6732,7 @@ pub async fn reply(
                 request.thread_id.as_deref(),
                 request.post_to_main,
                 request.raw,
+                request.open_thread_title.as_deref(),
                 key,
             )
             .await?;
@@ -6742,6 +6756,7 @@ pub async fn reply(
         request.thread_id.as_deref(),
         request.post_to_main,
         request.raw,
+        request.open_thread_title.as_deref(),
         request.idempotency_key.as_deref(),
     )
     .await;
@@ -6849,6 +6864,7 @@ pub async fn reply_outcome(
         request.thread_id.as_deref(),
         request.post_to_main,
         request.raw,
+        request.open_thread_title.as_deref(),
         key,
         wait,
     )
@@ -9651,6 +9667,10 @@ pub struct FakeSeedRequest {
     /// after raises by one (`#2385`). Absent: the root carries no count, as before.
     #[serde(default)]
     pub reply_count: Option<u64>,
+    /// Whether this channel contains only threads (`#2858`), marked before the message
+    /// is seeded so a walk can seed a forum's roots into a forum.
+    #[serde(default)]
+    pub thread_container: bool,
 }
 
 /// What the fake-seed route answers: the seeded message's id.
@@ -9670,6 +9690,10 @@ pub async fn fake_seed(
     Json(request): Json<FakeSeedRequest>,
 ) -> Result<Json<FakeSeedResponse>, ApiError> {
     let channel = crate::model::ChannelId(channel_id);
+    if request.thread_container {
+        // No fake, no mark: the seeding below answers the same 404 it always did.
+        let _ = state.providers.mark_fake_thread_container(&channel);
+    }
     let seeded = match &request.thread_id {
         Some(thread_id) => state.providers.seed_fake_thread_message(
             &channel,

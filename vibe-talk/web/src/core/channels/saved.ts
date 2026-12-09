@@ -26,6 +26,8 @@ export interface SavedTimeline {
   threads: ThreadSummary[];
   views: Record<string, SavedCover>;
   hasThreads: boolean;
+  /** `#2858`: a thread-only channel; absent (an older save, or an ordinary channel) is false. */
+  threadContainer?: boolean;
   scope: string | null;
   dismissed: string[];
   unplaced?: string[];
@@ -66,6 +68,7 @@ export function savedTimelineOf(canon: ChannelCanon, usedAt: number, bookmark: u
     threads: canon.threads.filter((summary) => !isTranscriptSummary(summary)),
     views,
     hasThreads: canon.hasThreads,
+    ...(canon.threadContainer ? { threadContainer: true } : {}),
     scope: canon.scope,
     dismissed: [...canon.dismissed].filter((id) => held.has(id)),
     unplaced: [...canon.unplaced].filter((id) => held.has(id)),
@@ -102,6 +105,7 @@ export function restoreCanon(canon: ChannelCanon, entry: SavedTimeline): void {
   });
   canon.threads = entry.threads.filter((summary) => !isTranscriptSummary(summary));
   canon.hasThreads = entry.hasThreads;
+  canon.threadContainer = entry.threadContainer === true;
   canon.scope = entry.scope || null;
   canon.dismissed = new Set(entry.dismissed.map(String));
   // A reload does not place a message either: what the stream left unplaced stays so until read.

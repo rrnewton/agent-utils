@@ -18,12 +18,22 @@ export interface ChannelSendDependencies {
   setHiddenIfChanged(node: HTMLElement, hidden: boolean): void;
 
   knownWritable(channel: string): boolean;
+  /** `#2858`: whether the selected channel contains only threads, and whether this is the right column. */
+  threadContainer(): boolean;
+  side(): boolean;
   rootThisStarts(channel: string, threadId: string | null): string | null;
-  queueOutgoingMessage(request: { channel: string; threadId: string | null; replyTo: null; text: string; marksRead: string | null; raw?: boolean; mentions?: readonly MentionPick[] }): Promise<unknown>;
+  queueOutgoingMessage(request: { channel: string; threadId: string | null; replyTo: null; text: string; marksRead: string | null; raw?: boolean; threadTitle?: string; mentions?: readonly MentionPick[] }): Promise<unknown>;
   /** The people picked to mention in draft `key` (`#2859`), and letting them go with the draft. */
   mentionPicksFor(key: string): MentionPick[];
   mentionPicksDelete(key: string): void;
   channelDrafts: {
+    get(key: string): string | undefined;
+    set(key: string, text: string): void;
+    delete(key: string): void;
+    save(): boolean;
+  };
+  /** `#2858`: thread titles by the channel box's draft key, beside the drafts and never synced. */
+  threadTitles: {
     get(key: string): string | undefined;
     set(key: string, text: string): void;
     delete(key: string): void;
@@ -57,6 +67,8 @@ export interface ChannelSend {
   /** The answer to Cancel's "Discard this draft?" (`#1135 raw-message-page`, `#846 draft-chip-honest`). */
   answerChannelDiscard(discard: boolean): void;
   rememberChannelDraft(): void;
+  /** `#2858`: the title field was typed in. */
+  rememberThreadTitle(): void;
   restoreChannelComposer(): void;
   saveChannelDrafts(): boolean;
   channelComposerKey(): string;
@@ -81,6 +93,16 @@ export function createChannelSend(deps: ChannelSendDependencies): ChannelSend {
   const fitGrowingBox = deps.fitBox;
   const CHANNEL_DRAFT_REFUSED = deps.draftRefusedWords;
 
+/** `#2858`: this box opens a thread: the left column's, at the top of a thread-only channel. Never
+ * the right column's (its unmapped title id would fall back to the left element), never in a thread. */
+function openingThread() {
+  return !deps.side() && !selection().threadId && deps.threadContainer();
+}
+/** Whether the left title field belongs to the box now up, container known or not yet. */
+function titleHere() {
+  return !deps.side() && !selection().threadId;
+}
+
 async function sendChannelMessage() {
   const key = composerState().key;
   const channel = selectedChannelId();
@@ -89,7 +111,17 @@ async function sendChannelMessage() {
     el("channel-compose-state").textContent = "This channel is read-only.";
     return;
   }
-  if (!text.trim() || !channel) return;
+  if (!channel) return;
+  // `#2858`: a thread needs its title, said before anything is queued and before the
+  // empty-text silence, with the reader put in the field that is missing.
+  const opening = openingThread();
+  const threadTitle = opening ? el("channel-thread-title").value.trim() : "";
+  if (opening && !threadTitle) {
+    el("channel-compose-state").textContent = "A thread title is missing.";
+    el("channel-thread-title").focus();
+    return;
+  }
+  if (!text.trim()) return;
   // `#1983 vibe-talk-all-view-send-flash`. From the moment Send is pressed, not
   // after the clear: the first redraw the send brings (the outgoing row's) is
   // already one the holders would otherwise keep the box through, by the hold
@@ -111,9 +143,11 @@ async function sendChannelMessage() {
     channel, threadId: selection().threadId, replyTo: null, text,
     marksRead: rootThisStarts(channel, selection().threadId),
     ...(raw ? { raw: true } : {}),
+    ...(opening ? { threadTitle } : {}),
     ...(mentions.length > 0 ? { mentions } : {}),
   });
   channelDrafts.delete(key);
+  if (opening) { deps.threadTitles.delete(key); deps.threadTitles.save(); el("channel-thread-title").value = ""; }
   deps.mentionPicksDelete(key);
   deps.onDraftCleared?.();
   // A failed outbox write leaves the previous durable draft available as a last resort.
@@ -138,7 +172,7 @@ async function sendChannelMessage() {
  * (`answerChannelDiscard`); with none, the keyboard goes down at once.
  */
 function cancelChannelMessage() {
-  if (el("channel-compose-text").value.trim()) {
+  if (el("channel-compose-text").value.trim() || (titleHere() && el("channel-thread-title").value.trim())) {
     deps.setHiddenIfChanged(el("channel-discard"), false);
     // Into view as it takes the focus: under the box, it may open below the list's foot.
     el("channel-discard-no").focus();
@@ -166,6 +200,7 @@ function discardChannelDraft() {
   deps.setHiddenIfChanged(el("channel-discard"), true);
   el("channel-compose-text").value = "";
   channelDrafts.delete(key);
+  if (titleHere()) { deps.threadTitles.delete(key); deps.threadTitles.save(); el("channel-thread-title").value = ""; }
   deps.mentionPicksDelete(key);
   deps.onDraftCleared?.();
   // As `rememberChannelDraft`: a save the browser refuses is said where the box is, on failure only —
@@ -183,6 +218,15 @@ function discardChannelDraft() {
 }
 
 
+function rememberThreadTitle() {
+  if (!composerState().key || !titleHere()) return;
+  const title = el("channel-thread-title").value;
+  if ((title.trim() ? title : "") === (deps.threadTitles.get(composerState().key) || "")) return;
+  if (title.trim()) deps.threadTitles.set(composerState().key, title);
+  else deps.threadTitles.delete(composerState().key);
+  if (!deps.threadTitles.save()) el("channel-compose-state").textContent = CHANNEL_DRAFT_REFUSED;
+}
+
 function rememberChannelDraft() {
   if (!composerState().key) return;
   const text = el("channel-compose-text").value;
@@ -190,6 +234,7 @@ function rememberChannelDraft() {
   // `#846 draft-chip-honest`. Blank words are no draft, and are not kept.
   if (text.trim()) channelDrafts.set(composerState().key, text);
   else channelDrafts.delete(composerState().key);
+  rememberThreadTitle();
   if (!saveChannelDrafts()) {
     el("channel-compose-state").textContent = CHANNEL_DRAFT_REFUSED;
   }
@@ -205,6 +250,13 @@ function restoreChannelComposer() {
   const channel = selectedChannelId();
   const readOnly = knownChannel(channel)?.writable === false;
   el("channel-compose-text").value = channelDrafts.get(composerState().key) || "";
+  // `#2858`: this channel's title again, or none in a thread; the right column touches neither.
+  // Restored before a read may have said the channel is thread-only, so the field showing
+  // later already holds it. Another channel's key can never bring its title here.
+  if (!deps.side()) {
+    el("channel-thread-title").value = titleHere() ? deps.threadTitles.get(composerState().key) || "" : "";
+    el("channel-thread-title").disabled = !channel || readOnly;
+  }
   el("channel-compose-state").textContent = readOnly
     ? "This channel is read-only."
     : "";
@@ -239,5 +291,5 @@ function onComposerKey(event: KeyboardEvent, send: () => void, box: EventTarget 
 
 /** A message box's `beforeinput`, `input` or `paste`, noted (`composerKeys`). `paste-never-sends`. */
 
-  return { sendChannelMessage, cancelChannelMessage, answerChannelDiscard, rememberChannelDraft, restoreChannelComposer, saveChannelDrafts, channelComposerKey, onComposerKey };
+  return { sendChannelMessage, cancelChannelMessage, answerChannelDiscard, rememberChannelDraft, rememberThreadTitle, restoreChannelComposer, saveChannelDrafts, channelComposerKey, onComposerKey };
 }

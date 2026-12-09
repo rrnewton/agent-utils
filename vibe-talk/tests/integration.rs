@@ -151,6 +151,9 @@ mod noise;
 #[path = "op_key_carrier.rs"]
 mod op_key_carrier;
 
+#[path = "open_thread.rs"]
+mod open_thread;
+
 #[path = "raw_post.rs"]
 mod raw_post;
 

@@ -182,6 +182,7 @@ function validCacheEntry(entry: unknown): entry is CacheEntry {
       !Array.isArray(held.dismissed)) return false;
   if (held.mode === "timeline") {
     return coverageValid(held.views) && typeof held.hasThreads === "boolean" &&
+      (held.threadContainer === undefined || typeof held.threadContainer === "boolean") &&
       (held.scope === undefined || held.scope === null || typeof held.scope === "string") &&
       // Absent from an entry saved before `#185 reply-new-thread`, which then has nothing unplaced.
       (held.unplaced === undefined ||

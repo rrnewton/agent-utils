@@ -1139,3 +1139,80 @@ test("`#624 voice-page-modularity`: the outbox composition makes the store, the 
   composition.resumeOnOnline();
   assert.equal(log.at(-1), "resume", "the connection coming back did not resume retries");
 });
+
+test("`#2858 vibe-talk-discord-bridge-open-threads`: a title pins to the wire under one key, drops off a 207 remainder, and names the opened thread", async () => {
+  const { createOutboxDispatch, createOutboxStore, outgoingFromSaved, savedWire } = OUTBOX;
+  const saved = new Map();
+  const storage = {
+    getItem: (key) => saved.get(key) ?? null,
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: (key) => saved.delete(key),
+  };
+  const store = createOutboxStore({ storage, makeRoom: () => {}, keepsOwnPosts: () => false });
+  const calls = [];
+  const opened = [];
+  let refuseTitled = true;
+  const dispatch = createOutboxDispatch({
+    store, observations: new Map(), now: () => 100000,
+    clock: { setTimeout: () => ({}), clearTimeout: () => {} },
+    cancellation: { create: () => null }, random: () => 0.5,
+    api: async (_path, options) => {
+      calls.push(options.body);
+      if (options.body.text === "first words" && refuseTitled) {
+        refuseTitled = false;
+        return { error: "partially_posted", posted: 0, unsent: "first words", uncertain: false,
+          retryable: false, resumable: true, detail: "missing permission" };
+      }
+      if (options.body.text === "long words") {
+        return { error: "partially_posted", posted: 1, thread_id: "t2", unsent: "the rest",
+          uncertain: false, retryable: false, resumable: true, detail: "a part failed" };
+      }
+      const thread = options.body.open_thread_title ? "t1" : options.body.thread_id;
+      return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me",
+        ...(thread ? { thread: { id: thread, is_root: Boolean(options.body.open_thread_title) } } : {}) }] };
+    },
+    token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
+    channelWritable: () => true, originView: () => "main", persist: () => store.save(),
+    renderOutgoing: () => {}, renderRows: () => {},
+    placeReplyTarget: async () => "thread",
+    postsOnce: () => true, serviceOf: () => "upstream",
+    readableFailure: (error) => String(error.message || ""), readableCause: (detail) => String(detail || ""),
+    refusalWords: () => "", redact: (text) => text, threadOf: (part) => part.thread?.id ?? null,
+    noteOwnSent: () => {}, armSentReceipt: () => {}, selectedChannel: () => "c", inDiscord: () => false,
+    followsNewest: () => false, noteSelfAuthor: () => {}, noteStartsRead: () => {}, appendPart: () => {},
+    scrollToNewest: () => {}, markSentRead: () => {},
+    openedThread: (entry, threadId) => opened.push([entry.id, threadId]),
+    reportColumnReply: () => {}, columnReplies: new Map(), quietly: (run) => run(),
+  });
+  // Ordinary: the body it always was, no title pinned, nothing opened.
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "ordinary", marksRead: null });
+  const [plain] = [...store.values()];
+  assert.deepStrictEqual(calls, [{ text: "ordinary", idempotency_key: plain.id }]);
+  assert.equal("threadTitle" in plain.wire, false);
+  assert.deepStrictEqual(opened, []);
+  // A 207 that posted nothing (the permission refusal): the retry is the same request,
+  // same key and title, so the server's dedupe can answer it with the one thread.
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "first words", marksRead: null, threadTitle: "A title" });
+  const titled = [...store.values()].find((held) => held.text === "first words");
+  assert.equal(titled.state, "failed");
+  assert.equal(titled.detail, "missing permission");
+  await dispatch.retry(titled.id);
+  const titledBody = { text: "first words", open_thread_title: "A title", idempotency_key: titled.id };
+  assert.deepStrictEqual(calls.slice(1), [titledBody, titledBody], "the retry was not the same titled request");
+  assert.equal(titled.wire.threadTitle, "A title");
+  assert.deepStrictEqual(opened, [[titled.id, "t1"]], "success did not name the root's thread once");
+  // Saved and read back: title and pinned wire survive; absent stays absent.
+  const back = outgoingFromSaved(JSON.parse(JSON.stringify(titled)), () => 5000);
+  assert.equal(back.threadTitle, "A title");
+  assert.equal(back.wire.threadTitle, "A title");
+  assert.equal("threadTitle" in savedWire({ text: "w" }), false);
+  assert.equal("threadTitle" in outgoingFromSaved({ id: "x", channel: "c", text: "w", state: "failed" }, () => 5000), false);
+  // A 207 naming the opened thread: the remainder goes into it with no title again.
+  await dispatch.queue({ channel: "c", threadId: null, replyTo: null, text: "long words", marksRead: null, threadTitle: "Long" });
+  const long = [...store.values()].find((held) => held.text === "long words");
+  await dispatch.retry(long.id);
+  assert.deepStrictEqual(calls.at(-1), { text: "the rest", thread_id: "t2", idempotency_key: long.id },
+    "the remainder tried to open a second thread");
+  assert.equal("threadTitle" in long.wire, false, "the remainder's wire pinned the title again");
+  assert.deepStrictEqual(opened.at(-1), [long.id, "t2"]);
+});

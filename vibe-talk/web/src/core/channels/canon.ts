@@ -78,6 +78,8 @@ export interface ChannelCanon {
   views: Map<string, ViewCover>;
   dismissed: Set<string>;
   hasThreads: boolean;
+  /** `#2858`: whether this channel contains only threads, as every timeline answer stamps it. */
+  threadContainer: boolean;
   /** The one thread a channel registered as a single conversation is, or null. */
   scope: string | null;
   /** `#185 reply-new-thread`. Ids that arrived with no thread record that no page has carried since. */
@@ -133,7 +135,7 @@ export interface ChannelCanon {
 /** An empty store for `channel`. */
 export function emptyCanon(channel: unknown = ""): ChannelCanon {
   return {
-    channel: String(channel), messages: [], threads: [], views: new Map(), dismissed: new Set(), hasThreads: false,
+    channel: String(channel), messages: [], threads: [], views: new Map(), dismissed: new Set(), hasThreads: false, threadContainer: false,
     scope: null, unplaced: new Set(),
     unplacedSince: new Map(), unplacedAnswered: new Set(),
     removed: new Map(),

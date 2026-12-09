@@ -830,7 +830,7 @@ test("`#340 composer-grow-box`: EACH COMPOSER HOLDS A Grow CHECKBOX AFTER Send, 
     // keyboard up, so never in a desk's row (`(pointer: fine)`), and takes the box's own cell where it is.
     // `#1135 raw-message-page`: what a channel box's row and its discard question hold is laid out by
     // them, not by the composer's grid, so the row and the question are what must span.
-    const inRow = (id) => /-raw(?:-row)?$|-cancel$|-discard-(?:text|yes|no)$/.test(id);
+    const inRow = (id) => /-raw(?:-row)?$|-cancel$|-thread-title$|-discard-(?:text|yes|no)$/.test(id);
     const ids = [...markup.matchAll(/\sid="([^"]+)"/g)].map((m) => m[1])
       .filter((id) => id !== composer && !/-newline$/.test(id));
     for (const id of ids.filter((one) => one !== send && one !== grow && !inRow(one))) {
@@ -1684,4 +1684,75 @@ test("`#2859`: a synced draft brings its picks to another device, which sends th
   await laptop.settle();
   assert.equal(laptop.repliesPosted.length, 1);
   assert.equal(sentWithoutKey(laptop.repliesPosted[0].body).text, "ask <@111>", "the adopted draft lost its pick");
+});
+
+test("`#2858 vibe-talk-discord-bridge-open-threads`: one title field in a thread-only channel, none in a text channel, an empty title sends nothing, and the new thread opens", async () => {
+  assert.equal([...HTML_CODE.matchAll(/id="channel-thread-title"/g)].length, 1);
+  assert.equal([...HTML_CODE.matchAll(/id="side-thread-title"/g)].length, 0, "the right column grew a title twin");
+  // A text channel: no field shown, and the send body is what it always was.
+  const text = newPage();
+  await signIn(text);
+  await showDiscord(text, [message({ id: "300", content: "history" })]);
+  assert.equal([text.el("channel-thread-title")].filter((field) => !field.hidden).length, 0);
+  await text.el("channel-compose-text").setValue("plain words");
+  await text.el("channel-send").click();
+  await text.settle();
+  assert.equal(text.repliesPosted.length, 1);
+  assert.deepEqual(sentWithoutKey(text.repliesPosted[0].body), { text: "plain words" });
+
+  const store = new Map();
+  const page = newPage(store);
+  const data = threadData();
+  page.threadingSupported = true;
+  page.threadContainer = true;
+  page.threads = data.threads;
+  page.replyResponse = async (_path, options) => {
+    const body = JSON.parse(options.body);
+    if (body.open_thread_title) {
+      const root = message({ id: "9500000000000000001", content: body.text,
+        thread: { id: "new-thread", root_message_id: "9500000000000000001", is_root: true,
+          reply_count: 0, reply_count_exact: true } });
+      page.messages = [...page.messages, root];
+      page.threads = [...page.threads, { id: "new-thread", root, title: body.open_thread_title,
+        reply_count: 0, reply_count_exact: true, updated_at: root.timestamp }];
+      return json(200, { posted: root, parts: [root] });
+    }
+    const posted = message({ id: "9500000000000000002", content: body.text,
+      thread: { id: body.thread_id, root_message_id: "9500000000000000001", is_root: false,
+        reply_count: null, reply_count_exact: false } });
+    page.messages = [...page.messages, posted];
+    return json(200, { posted, parts: [posted] });
+  };
+  await signIn(page);
+  await showDiscord(page, data.messages);
+  const title = page.el("channel-thread-title");
+  assert.equal([title].filter((field) => !field.hidden).length, 1, "the thread-only channel drew no title field");
+  // An empty title sends nothing, says so, and puts the reader in the field.
+  await page.el("channel-compose-text").setValue("the first words");
+  await page.el("channel-send").click();
+  await page.settle();
+  assert.equal(page.repliesPosted.length, 0, "an empty title sent");
+  assert.equal(page.el("channel-compose-state").textContent, "A thread title is missing.");
+  assert.equal(focused(page), title);
+  // Titled: one post carrying the trimmed title, and that thread opens in view.
+  await title.setValue("  A new topic  ");
+  assert.match(store.get("vibe-talk.thread-titles") || "", /A new topic/, "the title draft was not kept");
+  await page.el("channel-send").click();
+  await page.settle();
+  assert.equal(page.repliesPosted.length, 1);
+  assert.deepEqual(sentWithoutKey(page.repliesPosted[0].body),
+    { text: "the first words", open_thread_title: "A new topic" });
+  assert.equal(page.el("thread-select").value, "thread:new-thread", "the new thread did not open");
+  assert.equal(title.hidden, true, "the title field stayed up inside the thread");
+  assert.equal(title.value, "");
+  assert.doesNotMatch(store.get("vibe-talk.thread-titles") || "", /A new topic/, "the sent title stayed kept");
+  // Inside it, an ordinary threaded reply, no title again.
+  await page.el("channel-compose-text").setValue("inside words");
+  await page.el("channel-send").click();
+  await page.settle();
+  assert.equal(page.repliesPosted.length, 2);
+  assert.deepEqual(sentWithoutKey(page.repliesPosted[1].body),
+    { text: "inside words", thread_id: "new-thread" });
+  await pickThread(page, "main");
+  assert.equal(title.hidden, false, "leaving the thread lost the title field");
 });

@@ -37,6 +37,8 @@ export interface OutgoingRequest {
   postToMain?: boolean;
   /** Post the words exactly as typed, marked raw for what carries them on (`#1135 raw-message-page`). */
   raw?: boolean;
+  /** Open a thread under this title in a thread-only channel (`#2858`); absent otherwise. */
+  threadTitle?: string;
   /** The people the writer picked to mention (`#2859`): each picked `@Name` in `text` goes as its real mention. A raw send takes the words exactly as typed, picks included in that. */
   mentions?: readonly MentionPick[];
   inPlace?: string;
@@ -50,6 +52,7 @@ export interface DispatchEntry {
   threadId?: string | null;
   postToMain?: boolean;
   raw?: boolean;
+  threadTitle?: string;
   placement?: "unknown" | null;
   replyTo?: string | null;
   marksRead?: string | null;
@@ -111,6 +114,7 @@ export interface OutgoingBody {
   thread_id?: string;
   post_to_main?: boolean;
   raw?: boolean;
+  open_thread_title?: string;
   idempotency_key?: string;
 }
 
@@ -195,6 +199,8 @@ export interface OutboxDispatchDependencies {
   appendPart(part: OutgoingPart): void;
   scrollToNewest(side: boolean): void;
   markSentRead(entry: DispatchEntry): void;
+  /** `#2858`: a titled send landed in the thread it opened, on the channel still selected. */
+  openedThread?(entry: DispatchEntry, threadId: string): void;
   reportColumnReply(entry: DispatchEntry): void;
   columnReplies: Map<string, unknown>;
   quietly(run: () => void): void;
@@ -747,6 +753,9 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // only until a post cut in parts continues elsewhere, so a remainder is never delivered raw
       // on its own.
       let raw = entry.raw === true && !entry.continueIn;
+      // `#2858`: the title opens the thread once. A 207 that named where the rest goes
+      // (`continueIn`) has already opened it, so the remainder carries no title again.
+      let threadTitle = entry.continueIn ? undefined : entry.threadTitle;
       // `#448 send-dedupe`. Where these words go is decided by the first attempt that sends them, and
       // every later one says the same, across reloads: the server answers a repeat under the key with
       // the post it made, and a page that has since drawn the reply into the thread it started must
@@ -755,13 +764,16 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
         ({ replyTo, threadId } = entry.wire);
         postToMain = entry.wire.postToMain === true && !entry.continueIn;
         raw = entry.wire.raw === true && !entry.continueIn;
+        threadTitle = entry.continueIn ? undefined : entry.wire.threadTitle;
       } else {
-        entry.wire = { text: entry.remaining, replyTo, threadId, postToMain: entry.postToMain === true, raw: entry.raw === true };
+        entry.wire = { text: entry.remaining, replyTo, threadId, postToMain: entry.postToMain === true, raw: entry.raw === true,
+          ...(threadTitle ? { threadTitle } : {}) };
       }
       if (replyTo) body.reply_to = replyTo;
       if (threadId) body.thread_id = threadId;
       if (postToMain) body.post_to_main = true;
       if (raw) body.raw = true;
+      if (threadTitle) body.open_thread_title = threadTitle;
       // The entry's id names this post on every attempt, across reloads, so the server can tell a
       // retry from a second message. `#448 send-dedupe`: sent to every provider, since the server
       // itself answers a repeat of a post that landed, or is landing, with that post. Only a provider
@@ -933,6 +945,10 @@ export function createOutboxDispatch(deps: OutboxDispatchDependencies): OutboxDi
       // thread it starts (`#300 reply-marks-read`). Only here: a send that failed, or is unconfirmed,
       // answered nothing yet.
       if (entry.marksRead) deps.markSentRead(entry);
+      // `#2858`: the new thread opens in view, only where its channel is still the one
+      // selected (`here`, decided above, and checked again where the page opens it).
+      const opened = entry.threadTitle && here ? deps.threadOf(entry.parts[0]!) : null;
+      if (opened) deps.openedThread?.(entry, opened);
     } catch (error) {
       if (job.stopped) return;
       const failure = error as DispatchFailure;

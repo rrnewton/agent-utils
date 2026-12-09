@@ -87,6 +87,7 @@ export interface ElementById {
   "channel-send": HTMLButtonElement;
   "channel-settings": HTMLElement;
   "channel-summary": HTMLOListElement;
+  "channel-thread-title": HTMLInputElement;
   "channel-view-flat": HTMLButtonElement;
   "channel-view-main": HTMLButtonElement;
   "channel-view-tabs": HTMLDivElement;

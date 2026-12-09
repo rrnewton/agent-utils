@@ -7048,7 +7048,10 @@ pub async fn reply(
     text: &str,
     reply_to: Option<&str>,
 ) -> Result<(ChannelInfo, Message, Vec<Message>), OpError> {
-    reply_scoped(state, channel_id, text, reply_to, None, false, false, None).await
+    reply_scoped(
+        state, channel_id, text, reply_to, None, false, false, None, None,
+    )
+    .await
 }
 
 /// The most characters one raw post may carry (`#1136 raw-message-bridge`): a raw text is
@@ -7069,6 +7072,10 @@ pub const RAW_MARKER_SUFFIX: &str = "\n[raw]";
 /// provider continues a long message ([`ChatClient::continuation_thread`]) — the first in the
 /// conversation and the rest in the thread under it, for Google Chat and Slack — and one after
 /// another in the conversation for Discord. A post to a thread stays in that thread, every part.
+/// `open_thread_title` opens a thread under that title in a thread-only channel instead
+/// (`#2858`): the first part is its first message and the rest continue inside it, under the
+/// same key discipline, so a retry opens one thread. After a 207 that names the thread, the
+/// remainder is sent to that thread with no title.
 ///
 /// `idempotency_key` names this post across attempts — `#195 send-resilience`. A caller that
 /// lost an answer sends the same text again under the same key, and every part goes upstream
@@ -7089,6 +7096,7 @@ pub async fn reply_scoped(
     thread_id: Option<&str>,
     post_to_main: bool,
     raw: bool,
+    open_thread_title: Option<&str>,
     idempotency_key: Option<&str>,
 ) -> Result<(ChannelInfo, Message, Vec<Message>), OpError> {
     let post = Post {
@@ -7098,6 +7106,7 @@ pub async fn reply_scoped(
         thread_id,
         post_to_main,
         raw,
+        open_thread_title,
         idempotency_key,
     };
     post_settled(state, post, None).await.0
@@ -7115,6 +7124,7 @@ pub async fn reply_accepted(
     thread_id: Option<&str>,
     post_to_main: bool,
     raw: bool,
+    open_thread_title: Option<&str>,
     idempotency_key: &str,
 ) -> Result<(u64, usize), OpError> {
     let started = std::time::Instant::now();
@@ -7125,6 +7135,7 @@ pub async fn reply_accepted(
         thread_id,
         post_to_main,
         raw,
+        open_thread_title,
         idempotency_key: Some(idempotency_key),
     };
     let (posting, turn) = match ready_to_post(state, post).await {
@@ -7215,6 +7226,7 @@ fn binding_post(binding: &crate::post_gate::Binding) -> Post<'_> {
         thread_id: None,
         post_to_main: false,
         raw: false,
+        open_thread_title: None,
         idempotency_key: None,
     }
 }
@@ -7255,7 +7267,32 @@ struct Post<'a> {
     /// Mark the post raw (`#1136 raw-message-bridge`): its text gains the `[raw]` line and its
     /// provider metadata the marker the chat bridge types verbatim from.
     raw: bool,
+    /// Open a thread under this title and post into it (`#2858`), rather than post where
+    /// `thread_id`, `reply_to` or `post_to_main` says; naming any of those as well is
+    /// refused in [`ready_to_post`].
+    open_thread_title: Option<&'a str>,
     idempotency_key: Option<&'a str>,
+}
+
+/// An open-thread title as it will be used (`#2858`): trimmed once, here, so the send
+/// ledger and the provider are given the same words. Empty or holding a control is a
+/// caller that has not written a title.
+fn opening_title(title: Option<&str>) -> Result<Option<String>, OpError> {
+    let Some(title) = title else {
+        return Ok(None);
+    };
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(OpError::Chat(ChatError::Refused(
+            "a thread title is missing: give the new thread a title".to_owned(),
+        )));
+    }
+    if title.chars().any(char::is_control) {
+        return Err(OpError::Chat(ChatError::Refused(
+            "a thread title holds no control characters".to_owned(),
+        )));
+    }
+    Ok(Some(title.to_owned()))
 }
 
 /// A send in the post gate's send memory, and the words it was asked to post, for the task posting
@@ -7343,6 +7380,7 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
         thread_id,
         post_to_main,
         raw,
+        open_thread_title,
         idempotency_key,
     } = post;
     let info = allowed(state, channel_id).await?;
@@ -7357,6 +7395,17 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
     if post_to_main && thread_id.is_some() {
         return Err(OpError::Chat(ChatError::Refused(
             "post_to_main posts to the channel itself; it cannot also name a thread".to_owned(),
+        )));
+    }
+    // `#2858`. Opening a thread names a destination of its own, opposite every other:
+    // a thread already standing, a message answered, the channel itself. The remainder
+    // of an opening that landed in part is sent to the thread its 207 names, with no title.
+    let open_thread_title = opening_title(open_thread_title)?;
+    if open_thread_title.is_some() && (thread_id.is_some() || reply_to.is_some() || post_to_main) {
+        return Err(OpError::Chat(ChatError::Refused(
+            "open_thread_title opens a new thread; it cannot also name a thread, a message \
+             to answer, or post_to_main"
+                .to_owned(),
         )));
     }
     if let Some(key) = idempotency_key {
@@ -7425,6 +7474,7 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
                 fingerprint
             };
             let fingerprint = if raw { fingerprint.raw() } else { fingerprint };
+            let fingerprint = fingerprint.open_thread_title(open_thread_title.as_deref());
             match claim_post(state, fingerprint).await? {
                 Ok(pending) => Some(pending),
                 Err(outcome) => return Ok(Ready::Known(outcome)),
@@ -7432,6 +7482,16 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
         }
         None => None,
     };
+    // `#2858`, after the claim so a settled opening is answered from the ledger whatever
+    // is known now: only a channel already known to contain only threads is opened in.
+    // The question is answered from memory, so a text channel — and a provider with no
+    // such channels — is refused with no provider call at all. The claim dropped here
+    // forgets a post that certainly posted nothing.
+    if open_thread_title.is_some() && !state.chat.thread_container(&info.id) {
+        return Err(OpError::Chat(ChatError::Refused(
+            crate::chat::NOT_THREAD_CONTAINER.to_owned(),
+        )));
+    }
     // `#277 send-order`. This destination's turn, after every post to it that arrived first, held
     // from the first part to the last, so nothing lands between the parts of a long post. Waiting
     // for it is this request's own: a caller that goes away while it waits gives up its place, and
@@ -7446,6 +7506,7 @@ async fn ready_to_post(state: &AppState, post: Post<'_>) -> Result<Ready, OpErro
         thread_id: thread_id.map(str::to_owned),
         post_to_main,
         raw,
+        open_thread_title,
         limit,
         defuse,
         claim,
@@ -7597,6 +7658,7 @@ pub async fn post_outcome(
     thread_id: Option<&str>,
     post_to_main: bool,
     raw: bool,
+    open_thread_title: Option<&str>,
     idempotency_key: &str,
     wait: std::time::Duration,
 ) -> Result<PostOutcome, OpError> {
@@ -7619,6 +7681,9 @@ pub async fn post_outcome(
         fingerprint
     };
     let fingerprint = if raw { fingerprint.raw() } else { fingerprint };
+    // Trimmed as the post trimmed it, or the same title would name nothing here.
+    let open_thread_title = opening_title(open_thread_title)?;
+    let fingerprint = fingerprint.open_thread_title(open_thread_title.as_deref());
     // `#2869` leg A: an ask must not outrun a claim still being made. The
     // claims watch is subscribed before the first look, so a claim taken at
     // any point inside the wait wakes this ask to look again; only when the
@@ -7752,6 +7817,8 @@ struct Posting {
     post_to_main: bool,
     /// Mark the post raw (`#1136 raw-message-bridge`); `parts` is then the one marked text.
     raw: bool,
+    /// The thread the first part opens, by its trimmed title (`#2858`).
+    open_thread_title: Option<String>,
     limit: crate::chat::PostLimit,
     /// Whether the post was defused as it was cut; see [`cut_post`].
     defuse: bool,
@@ -7833,6 +7900,7 @@ async fn post_each(
         thread_id,
         post_to_main,
         raw,
+        open_thread_title,
         limit,
         defuse,
         claim: _,
@@ -7865,34 +7933,56 @@ async fn post_each(
             .map(|fill| (fill, into.map(str::to_owned)));
         // When this part was asked for: a message found upstream for it afterwards must be no older.
         let began_ms = crate::store::now_ms();
-        let sent = match into {
-            Some(thread) => {
+        // `#2858`: the first part of an opening is the new thread's first message; every
+        // later part has that thread as its `into`, below.
+        let opening = (index == 0)
+            .then_some(open_thread_title.as_deref())
+            .flatten();
+        let sent = match (into, opening) {
+            (Some(thread), _) => {
                 state
                     .chat
                     .post_in_thread_keyed_marked(&info.id, thread, part, parent, key, raw)
                     .await
             }
+            (None, Some(title)) => state.chat.open_thread(&info.id, title, part, key).await,
             // `#1052 post-to-main`: only the first part can take this arm with the flag set;
             // the rest of a long post continue in the new root's thread as ever.
-            None if post_to_main => {
+            (None, None) if post_to_main => {
                 state
                     .chat
                     .post_message_top_level_keyed_marked(&info.id, part, parent, key, raw)
                     .await
             }
-            None => {
+            (None, None) => {
                 state
                     .chat
                     .post_message_keyed_marked(&info.id, part, parent, key, raw)
                     .await
             }
         };
+        // An opening answered without its thread names no destination for the rest, and
+        // posting that rest to the channel would be a different post: a shape failure,
+        // uncertain because the thread may be standing there.
+        let sent = match sent {
+            Ok(one)
+                if opening.is_some()
+                    && !one.thread.as_ref().is_some_and(|thread| thread.is_root) =>
+            {
+                Err(ChatError::Shape(
+                    "opening a thread answered a message that roots no thread".to_owned(),
+                ))
+            }
+            sent => sent,
+        };
         // `#465 replication-c6-op-key-marker`, part 2 (owner, 2026-10-23: look upstream before
         // offering Retry). An answer that may have been lost after the provider took the part is
         // checked against the destination before it is reported uncertain: found there, it
-        // landed, and the post goes on as if the answer had come back.
+        // landed, and the post goes on as if the answer had come back. Never for an
+        // opening (`#2858`): a thread-only channel has no message stream to look in, and
+        // a root found by its words would not prove this send opened its thread.
         let sent = match sent {
-            Err(cause) if cause.may_have_delivered() => {
+            Err(cause) if opening.is_none() && cause.may_have_delivered() => {
                 match find_uncertain_part(state, &info, into, parent, part, key, began_ms).await {
                     Some(found) => Ok(found),
                     None => Err(cause),
@@ -7920,7 +8010,13 @@ async fn post_each(
                 // the poller will see it in a few seconds, and relaying it into the live
                 // conversation would make the agent hear its own reply as new information.
                 state.live.note_self_posted(&one.id, key_of_post.as_deref());
-                if index == 0 && thread_id.is_none() && parts.len() > 1 {
+                if opening.is_some() {
+                    // `#2858`: the thread just opened, said outright — a provider that
+                    // continues no ordinary long post in a thread still opened this one,
+                    // and the rest belongs inside it. Set however many parts there are,
+                    // so a failure after this one names the thread.
+                    continuation = one.thread.as_ref().map(|thread| thread.id.clone());
+                } else if index == 0 && thread_id.is_none() && parts.len() > 1 {
                     continuation = state.chat.continuation_thread(&info.id, &one);
                     if let (Some(thread), None) = (&continuation, &one.thread) {
                         // It roots that thread now, whether or not the provider's answer for a

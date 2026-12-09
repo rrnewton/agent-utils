@@ -88,6 +88,12 @@ struct State {
     /// them raises its root's count by one. Every other thread's root carries
     /// no count, as before.
     counted_threads: BTreeSet<String>,
+    /// Channels that contain only threads (`#2858`), the title each thread opened
+    /// there was given (by thread id, so a summary's title is not its root's text),
+    /// and the containers whose thread creation the bot has no permission for.
+    thread_containers: BTreeSet<ChannelId>,
+    thread_titles: BTreeMap<String, String>,
+    refuse_thread_creation: BTreeSet<ChannelId>,
     known: BTreeSet<ChannelId>,
     fetches: usize,
     messages: Vec<Message>,
@@ -656,6 +662,22 @@ impl FakeDiscord {
         state.counted_threads.insert(id);
     }
 
+    /// Make `channel` one that contains only threads (`#2858`): known to the fake,
+    /// threading on, its Main the thread roots alone and a top-level post refused,
+    /// as a forum is. Messages seeded plain into it before stay held and unlisted.
+    pub fn mark_thread_container(&self, channel: &ChannelId) {
+        let mut state = self.lock();
+        state.known.insert(channel.clone());
+        state.threading_enabled = true;
+        state.thread_containers.insert(channel.clone());
+    }
+
+    /// Refuse thread creation in `channel` for missing permission (`#2858`), sticky
+    /// as a real missing permission is, with the real client's own sentence.
+    pub fn refuse_thread_creation(&self, channel: &ChannelId) {
+        self.lock().refuse_thread_creation.insert(channel.clone());
+    }
+
     /// Rewrite the content of a message already seeded, as an upstream EDIT would.
     ///
     /// Discord messages are editable and the id does not change, so anything derived from a
@@ -1016,6 +1038,89 @@ impl ChatClient for FakeDiscord {
         Ok(message)
     }
 
+    /// Open a thread in a thread-container channel (`#2858`), as Discord does: the
+    /// root is the thread, under the one id, titled apart from its text. An armed
+    /// post failure is not spent here, as [`Self::post_in_thread`] spends none; a
+    /// missing permission is its own sticky fixture.
+    async fn open_thread(
+        &self,
+        channel: &ChannelId,
+        title: &str,
+        content: &str,
+        _key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        super::http::post_request(DEFAULT_DISCORD_API_BASE, channel, content, None)?;
+        if let Some(unknown) = self.unknown_channel(channel) {
+            return Err(unknown);
+        }
+        {
+            let state = self.lock();
+            if !state.thread_containers.contains(channel) {
+                return Err(ChatError::Refused(
+                    crate::chat::NOT_THREAD_CONTAINER.to_owned(),
+                ));
+            }
+            if state.refuse_thread_creation.contains(channel) {
+                return Err(ChatError::Refused(
+                    super::http::THREAD_PERMISSION_REFUSAL.to_owned(),
+                ));
+            }
+        }
+        let count = title.chars().count();
+        if count > super::http::DISCORD_MAX_THREAD_NAME_LEN {
+            return Err(ChatError::Refused(format!(
+                "a thread title is at most {} characters; this one is {count}",
+                super::http::DISCORD_MAX_THREAD_NAME_LEN
+            )));
+        }
+        let id = self.seed(channel, "vibe-talk", content);
+        let mut state = self.lock();
+        state.threading_enabled = true;
+        state
+            .thread_titles
+            .insert(id.as_str().to_owned(), title.to_owned());
+        let message = state
+            .messages
+            .iter_mut()
+            .find(|held| held.id == id)
+            .expect("the message just seeded is present");
+        message.thread = Some(crate::threads::MessageThread {
+            class: None,
+            id: id.as_str().to_owned(),
+            root_message_id: Some(id.clone()),
+            is_root: true,
+            broadcast: false,
+            reply_count: Some(0),
+            reply_count_exact: true,
+            hue: None,
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        });
+        let message = message.clone();
+        state.posted.push(PostedMessage {
+            channel: channel.clone(),
+            content: content.to_owned(),
+            reply_to: None,
+        });
+        Ok(message)
+    }
+
+    fn thread_container(&self, channel: &ChannelId) -> bool {
+        self.lock().thread_containers.contains(channel)
+    }
+
     fn defuses_mentions(&self, _channel: &ChannelId) -> bool {
         self.lock().defuses_mentions
     }
@@ -1233,12 +1338,29 @@ impl ChatClient for FakeDiscord {
             .filter(|held| &held.channel_id == channel)
             .cloned()
             .collect();
+        // `#2858`: a container holds only threads, so plain messages seeded into one
+        // (the fake's own backlog, say) are in no view, and its notice is the real
+        // client's.
+        let container = state.thread_containers.contains(channel);
+        let titles = state.thread_titles.clone();
         drop(state);
+        let notice = (container && request.view != TimelineView::Thread)
+            .then(|| super::http::THREAD_CONTAINER_NOTICE.to_owned());
         let mut messages: Vec<Message> = match request.view {
-            TimelineView::Flat => all.clone(),
+            TimelineView::Flat => all
+                .iter()
+                .filter(|held| !container || held.thread.is_some())
+                .cloned()
+                .collect(),
             TimelineView::Main => all
                 .iter()
-                .filter(|held| held.thread.as_ref().is_none_or(|thread| thread.is_root))
+                .filter(|held| {
+                    if container {
+                        held.thread.as_ref().is_some_and(|thread| thread.is_root)
+                    } else {
+                        held.thread.as_ref().is_none_or(|thread| thread.is_root)
+                    }
+                })
                 .cloned()
                 .collect(),
             TimelineView::Thread => {
@@ -1280,7 +1402,10 @@ impl ChatClient for FakeDiscord {
                         crate::threads::ThreadSummary {
                             id: thread.id.clone(),
                             root: Some(root.clone()),
-                            title: root.content.clone(),
+                            title: titles
+                                .get(&thread.id)
+                                .cloned()
+                                .unwrap_or_else(|| root.content.clone()),
                             display_name: None,
                             summary: None,
                             class: None,
@@ -1329,6 +1454,7 @@ impl ChatClient for FakeDiscord {
                         .then(|| page.last().map(|held| held.id.clone()))
                         .flatten(),
                     threads: page,
+                    notice,
                     ..crate::threads::TimelinePage::default()
                 });
             }
@@ -1351,6 +1477,7 @@ impl ChatClient for FakeDiscord {
                 .then(|| page.first().map(|held| held.id.as_str().to_owned()))
                 .flatten(),
             messages: page,
+            notice,
             ..crate::threads::TimelinePage::default()
         })
     }
@@ -1435,6 +1562,13 @@ impl ChatClient for FakeDiscord {
         // ever looks the channel up.
         let request =
             super::http::post_request(DEFAULT_DISCORD_API_BASE, channel, content, reply_to)?;
+        // `#2858`: as the real client's `validate_main_post` — a container has no
+        // message endpoint, so a walk cannot pass by posting top-level there.
+        if self.lock().thread_containers.contains(channel) {
+            return Err(ChatError::Refused(
+                super::http::THREAD_CONTAINER_NOTICE.to_owned(),
+            ));
+        }
         self.limiter
             .run(request.method, &request.url, || async {
                 if let Some(limit) = self.take_rate_limit() {

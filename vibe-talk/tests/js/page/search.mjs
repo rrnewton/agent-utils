@@ -2579,7 +2579,7 @@ test("`#578 search-status-clarity`: without threads a gap is saved with the rows
 test("`#578 search-status-clarity`: only the notice that All left replies out is said in threads; a forum's own stays as it came", async () => {
   const page = newPage();
   threadsHistory(page, { threads: 3, replies: 2, size: 50 });
-  const forum = "This channel contains threads. Open a thread to post a reply.";
+  const forum = "This channel contains threads.";
   allLeavingOut(page, [], forum);
   await signIn(page);
   await showDiscord(page, page.messages);

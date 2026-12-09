@@ -734,6 +734,14 @@ pub struct TimelinePage {
     /// vibe-talk-all-view-older-load-stuck`). Absent means false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub older_pending: bool,
+    /// Whether this channel contains only threads, so its composer opens one with a title
+    /// rather than posting to the channel (`#2858 vibe-talk-discord-bridge-open-threads`).
+    /// Stamped by this server when the page is served, from what its reads already learned
+    /// ([`crate::chat::ChatClient::thread_container`]), never set by a provider: a cached or
+    /// served answer can lose the provider's notice saying so, and the title field must not
+    /// depend on that sentence surviving. Absent means false, and from an older server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub thread_container: bool,
     /// Messages of this page taken from the server's own copy rather than read upstream: the
     /// replies of threads the message cache held whole ([`crate::held_replies`], `#603
     /// server-side-search`). Never sent: it keeps the read from being offered back to the cache

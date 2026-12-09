@@ -1759,6 +1759,24 @@ impl crate::chat::ChatClient for CountingChat {
         .await
     }
 
+    async fn open_thread(
+        &self,
+        channel: &crate::model::ChannelId,
+        title: &str,
+        content: &str,
+        key: Option<&str>,
+    ) -> Result<crate::model::Message, crate::chat::ChatError> {
+        self.counted(
+            call_in("open_thread", channel),
+            self.inner.open_thread(channel, title, content, key),
+        )
+        .await
+    }
+
+    fn thread_container(&self, channel: &crate::model::ChannelId) -> bool {
+        self.inner.thread_container(channel)
+    }
+
     fn post_limit(&self, channel: &crate::model::ChannelId) -> crate::chat::PostLimit {
         self.inner.post_limit(channel)
     }

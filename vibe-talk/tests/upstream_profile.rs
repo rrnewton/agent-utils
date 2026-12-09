@@ -705,6 +705,20 @@ impl ChatClient for Recorder {
         self.note("post_in_thread_keyed_marked");
         Ok(self.message.clone())
     }
+    async fn open_thread(
+        &self,
+        _channel: &ChannelId,
+        _title: &str,
+        _content: &str,
+        _key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        self.note("open_thread");
+        Ok(self.message.clone())
+    }
+    fn thread_container(&self, _channel: &ChannelId) -> bool {
+        self.note("thread_container");
+        true
+    }
     fn post_limit(&self, _channel: &ChannelId) -> PostLimit {
         self.note("post_limit");
         PostLimit::bytes(4321)
@@ -1055,6 +1069,13 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
         .await
         .expect("marked keyed thread post");
     ran("post_in_thread_keyed_marked");
+    client
+        .open_thread(&channel, "a topic", "hi", Some("k"))
+        .await
+        .expect("open thread");
+    ran("open_thread");
+    assert!(client.thread_container(&channel));
+    ran("thread_container");
     assert_eq!(client.post_limit(&channel), PostLimit::bytes(4321));
     ran("post_limit");
     assert!(client.defuses_mentions(&channel));

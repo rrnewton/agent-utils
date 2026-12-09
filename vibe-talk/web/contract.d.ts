@@ -4047,6 +4047,15 @@ declare namespace VibeTalk {
      */
     thread: ThreadSummary | null;
     /**
+     * Whether this channel contains only threads, so its composer opens one with a title
+     * rather than posting to the channel (`#2858 vibe-talk-discord-bridge-open-threads`).
+     * Stamped by this server when the page is served, from what its reads already learned
+     * ([`crate::chat::ChatClient::thread_container`]), never set by a provider: a cached or
+     * served answer can lose the provider's notice saying so, and the title field must not
+     * depend on that sentence surviving. Absent means false, and from an older server.
+     */
+    thread_container?: boolean;
+    /**
      * The revision this channel's THREAD pins are at (`#1986
      * vibe-talk-one-page-complete-rows`): `pins_revision` for thread rows, so a page learns
      * another device changed a thread pin from a read it already makes, and each

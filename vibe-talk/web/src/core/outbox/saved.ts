@@ -15,6 +15,8 @@ export interface OutgoingWire {
   readonly postToMain: boolean;
   /** Asked to go exactly as typed, marked raw (`#1135 raw-message-page`). */
   readonly raw: boolean;
+  /** Asked to open a thread under this title (`#2858`); absent on every other send. */
+  readonly threadTitle?: string;
 }
 
 /** One part of a post the server confirmed. */
@@ -33,6 +35,8 @@ export interface OutgoingEntry {
   postToMain: boolean;
   /** Asked to go exactly as typed, marked raw (`#1135 raw-message-page`). */
   raw: boolean;
+  /** Asked to open a thread under this title (`#2858`); absent on every other send. */
+  threadTitle?: string;
   placement: "unknown" | null;
   replyTo: string | null;
   marksRead: string | null;
@@ -81,7 +85,8 @@ export function savedWire(wire: unknown): OutgoingWire | null {
   const place = (value: unknown): string | null => (typeof value === "string" && value ? value : null);
   const held = wire as Saved | null | undefined;
   return held && typeof held.text === "string"
-    ? { text: held.text, replyTo: place(held.replyTo), threadId: place(held.threadId), postToMain: held.postToMain === true, raw: held.raw === true } : null;
+    ? { text: held.text, replyTo: place(held.replyTo), threadId: place(held.threadId), postToMain: held.postToMain === true, raw: held.raw === true,
+        ...(place(held.threadTitle) ? { threadTitle: place(held.threadTitle) as string } : {}) } : null;
 }
 
 /**
@@ -104,6 +109,8 @@ export function outgoingFromSaved(saved: unknown, now: () => number): OutgoingEn
     postToMain: held.postToMain === true,
     // An entry saved before raw existed posts as it always posted.
     raw: held.raw === true,
+    // `#2858`: only a whole title opens a thread; absent is an ordinary post.
+    ...(typeof held.threadTitle === "string" && held.threadTitle ? { threadTitle: held.threadTitle } : {}),
     // A reply whose destination was still to be found out keeps finding it out on Retry.
     placement: held.placement === "unknown" ? "unknown" : null,
     replyTo: typeof held.replyTo === "string" ? held.replyTo : null,

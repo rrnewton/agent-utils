@@ -2073,6 +2073,26 @@ impl ChatClient for ProfiledClient {
         .await
     }
 
+    async fn open_thread(
+        &self,
+        channel: &ChannelId,
+        title: &str,
+        content: &str,
+        key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        self.timed(
+            "open_thread",
+            Direction::Other,
+            About::channel(channel),
+            self.inner.open_thread(channel, title, content, key),
+        )
+        .await
+    }
+
+    fn thread_container(&self, channel: &ChannelId) -> bool {
+        self.inner.thread_container(channel)
+    }
+
     fn post_limit(&self, channel: &ChannelId) -> PostLimit {
         self.inner.post_limit(channel)
     }

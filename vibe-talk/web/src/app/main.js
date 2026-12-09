@@ -1916,6 +1916,9 @@ const channelDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeR
  */
 const quickDrafts = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: QUICK_DRAFTS_KEY });
 
+/** `#2858`: thread titles by channel box key, on the device beside the drafts; never synced. */
+const threadTitles = createChannelDrafts({ storage: deviceStorageOnUse(), makeRoom: () => messageCache.dropMessageCache(), key: "vibe-talk.thread-titles" });
+
 /**
  * `#2859 vibe-talk-composer-at-autocomplete`. Which people each box has picked to mention, by
  * the key its draft is kept under, on the device beside the drafts (web/src/core/outbox
@@ -8783,6 +8786,10 @@ const outboxDispatch = createOutboxDispatch({
   noteSelfAuthor, noteStartsRead: (parts) => noteStartsRead(/** @type {any} */ (parts)), appendPart: (part) => appendToColumns(/** @type {any} */ (part)),
   scrollToNewest: (side) => { if (side) inColumn(columns.side, scrollToNewest); else scrollToNewest(); },
   markSentRead: (entry) => guardQuietly(/** @type {any} */ (markSentRead))(entry),
+  // `#2858`: the thread a titled send opened, opened in view where its channel is still selected.
+  openedThread: (entry, threadId) => {
+    if (entry.channel === String(selectedChannelId())) void openThread(threadId);
+  },
   reportColumnReply, columnReplies, quietly: (run) => guardQuietly(run)(),
 });
 const { queue: queueOutgoingMessage, retry: retryOutgoingMessage, schedule: scheduleOutgoingMessage, blocker: outgoingBlocker, credential: currentCredential, retriesItself, editable: editableSend, waitingItsTurn, resumeRetries: resumeOutgoingRetries, stop: stopOutgoingSends } = outboxDispatch;
@@ -8877,6 +8884,9 @@ const channelSend = createChannelSend({
   composerState, composerKeys: /** @type {any} */ (composerKeys), el: /** @type {any} */ (el), selectedChannelId, selectionThreadId: () => selection().threadId,
   setHiddenIfChanged: (node, hidden) => setHiddenIfChanged(node, hidden),
   knownWritable: (channel) => knownChannel(channel)?.writable !== false,
+  threadContainer: () => channelStore.current().channel === String(selectedChannelId()) && channelStore.current().threadContainer === true,
+  side: () => columnWork.side(),
+  threadTitles: { get: (key) => threadTitles.get(key), set: (key, text) => threadTitles.set(key, text), delete: (key) => threadTitles.delete(key), save: () => threadTitles.save() },
   rootThisStarts: (channel, threadId) => (markReadOnReplySwitch.on() ? rootThisStarts(channel, threadId) : null), queueOutgoingMessage,
   channelDrafts: { get: (key) => channelDrafts.get(key), set: (key, text) => channelDrafts.set(key, text), delete: (key) => channelDrafts.delete(key), save: () => channelDrafts.save() },
   mentionPicksFor: (key) => mentionPicks.get(key),
@@ -8900,7 +8910,9 @@ const channelSend = createChannelSend({
   keyboardFitted: () => (screenKeyboardRoom ? screenKeyboardRoom.roomIn(el("scroll-area")) > 0 : false),
   scrollToNewest,
 });
-const { sendChannelMessage, cancelChannelMessage, answerChannelDiscard, rememberChannelDraft, restoreChannelComposer, saveChannelDrafts, channelComposerKey, onComposerKey } = channelSend;
+const { sendChannelMessage, cancelChannelMessage, answerChannelDiscard, rememberChannelDraft, rememberThreadTitle, restoreChannelComposer, saveChannelDrafts, channelComposerKey, onComposerKey } = channelSend;
+// `#2858`: the title kept as it is typed, as the box's words are.
+el("channel-thread-title").addEventListener("input", () => rememberThreadTitle());
 // `#1840`: the Save draft buttons, the continue offers, and the setting.
 el("channel-save-draft").addEventListener("click", () => {
   void draftSync.saveNow(mainDraftKey(), el("channel-compose-text").value, mentionPicks.get(channelComposerKey()));
@@ -10285,6 +10297,7 @@ application.track(mountKeptSends({
   forgetDismissedSends: () => forgetDismissedSends(),
 }));
 channelDrafts.load();
+threadTitles.load();
 mentionPicks.load();
 // `#819 voice-page-quoted-reply-and-draft-chip`. The quick replies' drafts, and where every draft is.
 quickDrafts.load();

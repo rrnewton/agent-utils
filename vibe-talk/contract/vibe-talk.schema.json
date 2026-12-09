@@ -5126,6 +5126,10 @@
           ],
           "description": "The selected thread, for the thread view. Outside it, the one thread a channel registered as\na single conversation is scoped to: that channel has no child threads (`has_threads` is\nfalse), and its main view carries the conversation's replies as well as its root."
         },
+        "thread_container": {
+          "description": "Whether this channel contains only threads, so its composer opens one with a title\nrather than posting to the channel (`#2858 vibe-talk-discord-bridge-open-threads`).\nStamped by this server when the page is served, from what its reads already learned\n([`crate::chat::ChatClient::thread_container`]), never set by a provider: a cached or\nserved answer can lose the provider's notice saying so, and the title field must not\ndepend on that sentence surviving. Absent means false, and from an older server.",
+          "type": "boolean"
+        },
         "thread_pins_revision": {
           "description": "The revision this channel's THREAD pins are at (`#1986\nvibe-talk-one-page-complete-rows`): `pins_revision` for thread rows, so a page learns\nanother device changed a thread pin from a read it already makes, and each\n[`crate::threads::ThreadSummary::pinned`] is read against it. Absent when the store\ncannot say, and from an older server.",
           "format": "int64",

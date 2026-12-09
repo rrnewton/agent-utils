@@ -4,7 +4,7 @@
 //! keys, so each is exhausted before sorting by message activity. The inventory is pinned by the
 //! opaque cursor: an old page cannot silently use a different set of threads.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +17,8 @@ use serde_json::Value;
 
 use super::{
     fresh_post_nonce, page_request, parse_message, post_request_with_nonce, HttpDiscordClient,
-    PreparedRequest,
+    PreparedRequest, DISCORD_MAX_THREAD_NAME_LEN, THREAD_CONTAINER_NOTICE,
+    THREAD_PERMISSION_REFUSAL,
 };
 use crate::chat::ChatError;
 use crate::model::{ChannelId, Message, MessageId};
@@ -31,8 +32,6 @@ const MAX_ARCHIVE_PAGES: usize = 100;
 const SNAPSHOT_TTL: Duration = Duration::from_secs(300);
 const MAX_SNAPSHOTS: usize = 16;
 const TIMELINE_TIMEOUT: Duration = Duration::from_secs(90);
-const THREAD_CONTAINER_NOTICE: &str =
-    "This channel contains threads. Open a thread to post a reply.";
 /// The longest cursor, either direction, a caller may hand back.
 const MAX_CURSOR: usize = 8192;
 /// The longest forward cursor the bridge contract lets a bridge issue. `#203 incremental-refresh`.
@@ -45,6 +44,29 @@ const MAX_DELTA_REMOVALS: usize = 1000;
 pub(super) struct InventoryCache {
     next: AtomicU64,
     snapshots: Mutex<VecDeque<Arc<Inventory>>>,
+    /// Each channel's native kind, as a read that already happened last reported it
+    /// (`#2858`): an inventory, the startup probe, or a thread view's parent read. Kept
+    /// apart from the snapshots, which evict — opening a thread and saying whether a
+    /// channel contains only threads must cost no request, however many channels were
+    /// read since. A channel converted upstream is corrected by its next such read.
+    kinds: Mutex<HashMap<String, u64>>,
+}
+
+impl InventoryCache {
+    fn note_kind(&self, channel: &ChannelId, kind: u64) {
+        self.kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(channel.0.clone(), kind);
+    }
+
+    fn kind(&self, channel: &ChannelId) -> Option<u64> {
+        self.kinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(channel.as_str())
+            .copied()
+    }
 }
 
 #[derive(Debug)]
@@ -395,6 +417,17 @@ impl HttpDiscordClient {
         })
     }
 
+    /// The kind a channel read reported, remembered for `#2858`: every read that already
+    /// asks Discord what a channel is goes through here, so no later question has to ask.
+    fn noted_kind(&self, channel: &ChannelId, parent: &Value) -> Result<u64, ChatError> {
+        let kind = parent
+            .get("type")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| shape("channel response has no type"))?;
+        self.thread_inventory.note_kind(channel, kind);
+        Ok(kind)
+    }
+
     async fn read_thread_json(
         &self,
         path: &[&str],
@@ -600,10 +633,7 @@ impl HttpDiscordClient {
         if string_field(&parent, "id")? != channel.as_str() {
             return Err(shape("channel lookup returned a different id"));
         }
-        let parent_kind = parent
-            .get("type")
-            .and_then(Value::as_u64)
-            .ok_or_else(|| shape("channel response has no type"))?;
+        let parent_kind = self.noted_kind(channel, &parent)?;
         let mut found = BTreeMap::new();
         if matches!(parent_kind, 0 | 5 | 15 | 16) {
             let guild = string_field(&parent, "guild_id")?;
@@ -730,7 +760,7 @@ impl HttpDiscordClient {
                         return self.verified_thread(channel, id).await;
                     }
                     if *status == 403 {
-                        return Err(refused("Discord refused to start the thread. The bot needs CREATE_PUBLIC_THREADS and SEND_MESSAGES_IN_THREADS in this channel."));
+                        return Err(refused(THREAD_PERMISSION_REFUSAL));
                     }
                 }
                 Err(error)
@@ -899,7 +929,13 @@ impl HttpDiscordClient {
         if string_field(&metadata, "id")? != channel.as_str() {
             return Err(shape("channel probe returned a different channel"));
         }
-        if matches!(metadata.get("type").and_then(Value::as_u64), Some(15 | 16)) {
+        // `#2858`: the probe reads every configured channel, so it is what makes a text
+        // channel's kind knowable without a call on any send path.
+        let kind = metadata.get("type").and_then(Value::as_u64);
+        if let Some(kind) = kind {
+            self.thread_inventory.note_kind(channel, kind);
+        }
+        if matches!(kind, Some(15 | 16)) {
             let request = TimelineRequest {
                 limit,
                 ..TimelineRequest::default()
@@ -983,10 +1019,7 @@ impl HttpDiscordClient {
                 let parent = self
                     .read_thread_json(&["channels", channel.as_str()], &[])
                     .await?;
-                let parent_kind = parent
-                    .get("type")
-                    .and_then(Value::as_u64)
-                    .ok_or_else(|| shape("channel response has no type"))?;
+                let parent_kind = self.noted_kind(channel, &parent)?;
                 let mut summary = thread.summary()?;
                 summary.root = self.thread_root(channel, &thread, parent_kind).await?;
                 (messages, Some(summary), true)
@@ -1078,10 +1111,7 @@ impl HttpDiscordClient {
             let parent = self
                 .read_thread_json(&["channels", channel.as_str()], &[])
                 .await?;
-            let parent_kind = parent
-                .get("type")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| shape("channel response has no type"))?;
+            let parent_kind = self.noted_kind(channel, &parent)?;
             let mut summary = thread.summary()?;
             summary.root = self.thread_root(channel, &thread, parent_kind).await?;
             if let Some(root) = &summary.root {
@@ -1480,10 +1510,7 @@ impl HttpDiscordClient {
                     let parent = self
                         .read_thread_json(&["channels", channel.as_str()], &[])
                         .await?;
-                    parent
-                        .get("type")
-                        .and_then(Value::as_u64)
-                        .ok_or_else(|| shape("channel response has no type"))
+                    self.noted_kind(channel, &parent)
                 })
                 .await
                 .copied()
@@ -1616,6 +1643,114 @@ impl HttpDiscordClient {
             return Err(shape("message lookup returned a different message"));
         }
         Ok(message)
+    }
+
+    /// Whether a read that already happened learned this is a forum or media channel
+    /// (`#2858`). Native only: a bridge's channels are its own, and nothing here read them
+    /// as Discord kinds.
+    pub(super) fn known_thread_container(&self, channel: &ChannelId) -> bool {
+        self.thread_api == ThreadApi::Native
+            && matches!(self.thread_inventory.kind(channel), Some(15 | 16))
+    }
+
+    /// Open a thread in a forum or media channel with its first message (`#2858`): one
+    /// creation call, its answer checked to belong to the channel asked for, then the root
+    /// read back — Discord answers the thread channel, not the message, and a root needs
+    /// the author and instant only that read gives honestly.
+    ///
+    /// The kind is never asked for here. A channel no read has reported yet, and one
+    /// reported as anything else, are refused with no request sent, which is what makes
+    /// "a text channel costs no provider call" true rather than nearly true; the page only
+    /// offers a title where the kind is already known. No `nonce` goes in the message:
+    /// nothing here has verified Discord's forum creation accepts one, so a retried send
+    /// is held to one thread by this server's own ledger alone, and an opening whose
+    /// answer is lost may be opened again by hand. No tags go either, so a forum that
+    /// requires them answers Discord's own refusal.
+    pub(super) async fn thread_open(
+        &self,
+        channel: &ChannelId,
+        title: &str,
+        content: &str,
+        _key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        match self.thread_api {
+            ThreadApi::Off => {
+                return Err(refused("thread posting is disabled on this backend"));
+            }
+            // A bridge contract has no such route, and its channels must not inherit one.
+            ThreadApi::Bridge => {
+                return Err(refused("opening a thread is not supported by this backend"));
+            }
+            ThreadApi::Native => {}
+        }
+        native_id(channel.as_str())?;
+        let kind = match self.thread_inventory.kind(channel) {
+            Some(kind @ (15 | 16)) => kind,
+            Some(_) => return Err(refused(crate::chat::NOT_THREAD_CONTAINER)),
+            None => {
+                return Err(refused(
+                    "this channel has not been read yet, so whether it contains only \
+                     threads is not known; read it and try again",
+                ));
+            }
+        };
+        let count = title.chars().count();
+        if count > DISCORD_MAX_THREAD_NAME_LEN {
+            // A typed title is never silently cut, as a name derived from a root is.
+            return Err(refused(&format!(
+                "a thread title is at most {DISCORD_MAX_THREAD_NAME_LEN} characters; \
+                 this one is {count}"
+            )));
+        }
+        // The message body an ordinary post builds, mention defusing and limit included:
+        // a hand-rolled one would re-enable `@everyone`.
+        let message = post_request_with_nonce(
+            &self.api_base,
+            channel,
+            content,
+            None,
+            None,
+            &self.post_limit,
+        )?
+        .body
+        .ok_or_else(|| shape("a post request carries no body"))?;
+        let mut request =
+            self.thread_request("POST", &["channels", channel.as_str(), "threads"], &[])?;
+        request.body = Some(serde_json::json!({"name": title, "message": message}));
+        let value = match self.send(request).await {
+            Ok(value) => value,
+            Err(error) if matches!(error.cause(), ChatError::Status { status: 403, .. }) => {
+                return Err(refused(THREAD_PERMISSION_REFUSAL));
+            }
+            Err(error) => return Err(error),
+        };
+        // From here the thread may exist, whatever else fails, so every failure is a
+        // shape: a read-back 403 let through as itself would tell the send ledger
+        // "certainly not posted" about a thread standing in the channel.
+        let created = |detail: String| ChatError::Shape(detail);
+        let thread = NativeThread::parse(&value).map_err(|error| {
+            created(format!(
+                "thread creation answered something that is not a thread: {error}"
+            ))
+        })?;
+        if thread.parent != channel.as_str() {
+            return Err(created(
+                "thread creation returned a thread of a different parent".to_owned(),
+            ));
+        }
+        self.thread_root(channel, &thread, kind)
+            .await
+            .map_err(|error| {
+                created(format!(
+                    "the thread was created and its first message could not be read back: {error}"
+                ))
+            })?
+            .ok_or_else(|| {
+                created(
+                    "the thread was created and its first message could not be read back"
+                        .to_owned(),
+                )
+            })
     }
 
     pub(super) async fn thread_post(
@@ -3465,6 +3600,173 @@ mod tests {
         );
     }
 
+    /// A forum or media channel as the inventory reads it, with `creation` answering
+    /// the one creation call (`#2858`).
+    fn container_routes(kind: u64, creation: (StatusCode, Value)) -> Replies {
+        let mut routes = inventory_routes();
+        ok(
+            &mut routes,
+            "/channels/100",
+            json!({"id":"100","type":kind,"guild_id":"9"}),
+        );
+        ok(
+            &mut routes,
+            "/channels/201/messages/201",
+            message("201", "201", "older original post"),
+        );
+        ok(
+            &mut routes,
+            "/channels/301/messages/301",
+            message("301", "301", "newer original post"),
+        );
+        routes.insert("POST /channels/100/threads".into(), creation);
+        ok(
+            &mut routes,
+            "/channels/401/messages/401",
+            message("401", "401", "@everyone <@42> the first words"),
+        );
+        routes
+    }
+
+    #[tokio::test]
+    async fn opening_a_thread_makes_one_creation_call_and_reads_its_root_back() {
+        for kind in [15, 16] {
+            let routes = container_routes(kind, (StatusCode::CREATED, thread("401", "401", "100")));
+            let mock = mock(routes, ThreadApi::Native).await;
+            let channel = ChannelId("100".into());
+            assert!(!mock.client.thread_container(&channel));
+            mock.client
+                .native_probe(&channel, 2)
+                .await
+                .expect("the probe learns the kind");
+            assert!(mock.client.thread_container(&channel));
+            let before = mock.seen.lock().unwrap().len();
+            let root = mock
+                .client
+                .open_thread(
+                    &channel,
+                    "A new topic",
+                    "@everyone <@42> the first words",
+                    Some("open-key"),
+                )
+                .await
+                .expect("the thread opens");
+            assert_eq!(root.id.as_str(), "401");
+            assert_eq!(root.channel_id, channel);
+            let record = root.thread.as_ref().expect("the answer carries the thread");
+            assert_eq!(record.id, "401");
+            assert!(record.is_root);
+            assert_eq!(
+                record.root_message_id.as_ref().map(MessageId::as_str),
+                Some("401")
+            );
+            assert_eq!(
+                &mock.seen.lock().unwrap()[before..],
+                [
+                    "POST /channels/100/threads",
+                    "GET /channels/401/messages/401"
+                ],
+                "one creation call, then the root read back"
+            );
+            let bodies = mock.bodies.lock().unwrap();
+            let body = bodies.last().expect("the creation body");
+            assert_eq!(body["name"], "A new topic");
+            assert_eq!(
+                body["message"]["content"],
+                "@everyone <@42> the first words"
+            );
+            assert_eq!(body["message"]["allowed_mentions"]["parse"], json!([]));
+            assert_eq!(body["message"]["allowed_mentions"]["users"], json!(["42"]));
+            // No carrier nothing here has verified forum creation accepts.
+            assert!(body["message"].get("nonce").is_none(), "{body}");
+            assert!(body["message"].get("enforce_nonce").is_none(), "{body}");
+            assert!(body["message"].get("message_reference").is_none(), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn opening_a_thread_refuses_without_a_call_and_names_missing_permissions() {
+        let channel = ChannelId("100".into());
+        // A creation answered with another channel's thread, and a missing permission.
+        for (creation, shape, words) in [
+            (
+                (StatusCode::CREATED, thread("401", "401", "999")),
+                true,
+                "different parent",
+            ),
+            (
+                (StatusCode::FORBIDDEN, json!({"code":50013})),
+                false,
+                "CREATE_PUBLIC_THREADS",
+            ),
+        ] {
+            let mock = mock(container_routes(15, creation), ThreadApi::Native).await;
+            mock.client.native_probe(&channel, 2).await.expect("prime");
+            let before = mock.seen.lock().unwrap().clone();
+            let error = mock
+                .client
+                .open_thread(&channel, "A topic", "words", Some("k"))
+                .await
+                .expect_err("refused");
+            assert!(error.to_string().contains(words), "{error}");
+            if shape {
+                assert!(matches!(error.cause(), ChatError::Shape(_)), "{error:?}");
+                assert!(error.may_have_delivered(), "the thread may stand there");
+            } else {
+                assert!(
+                    error.to_string().contains("SEND_MESSAGES_IN_THREADS"),
+                    "{error}"
+                );
+            }
+            let seen = mock.seen.lock().unwrap();
+            assert_eq!(&seen[before.len()..], ["POST /channels/100/threads"]);
+        }
+        // A title over Discord's ceiling, in a known container: no call.
+        let forum = mock(
+            container_routes(15, (StatusCode::CREATED, thread("401", "401", "100"))),
+            ThreadApi::Native,
+        )
+        .await;
+        forum.client.native_probe(&channel, 2).await.expect("prime");
+        let before = forum.seen.lock().unwrap().clone();
+        let error = forum
+            .client
+            .open_thread(&channel, &"x".repeat(101), "words", None)
+            .await
+            .expect_err("too long");
+        assert!(error.to_string().contains("100"), "{error}");
+        assert_eq!(*forum.seen.lock().unwrap(), before);
+        // A text channel the probe read: refused, seen unchanged.
+        let mut routes = Replies::new();
+        ok(
+            &mut routes,
+            "/channels/100",
+            json!({"id":"100","type":0,"guild_id":"9"}),
+        );
+        ok(&mut routes, "/channels/100/messages?limit=2", json!([]));
+        let text = mock(routes, ThreadApi::Native).await;
+        text.client.native_probe(&channel, 2).await.expect("prime");
+        assert!(!text.client.thread_container(&channel));
+        let before = text.seen.lock().unwrap().clone();
+        let error = text
+            .client
+            .open_thread(&channel, "A topic", "words", None)
+            .await
+            .expect_err("a text channel");
+        assert!(error.to_string().contains("not a thread-only"), "{error}");
+        assert_eq!(*text.seen.lock().unwrap(), before);
+        // Unread, a bridge, and threading off: refused with nothing sent at all.
+        for mode in [ThreadApi::Native, ThreadApi::Bridge, ThreadApi::Off] {
+            let mock = mock(Replies::new(), mode).await;
+            mock.client
+                .open_thread(&channel, "A topic", "words", None)
+                .await
+                .expect_err("refused");
+            assert!(mock.seen.lock().unwrap().is_empty(), "{mode:?}");
+            assert!(!mock.client.thread_container(&channel));
+        }
+    }
+
     #[tokio::test]
     async fn forum_main_and_startup_probe_read_original_posts_without_a_main_message_endpoint() {
         for kind in [15, 16] {
@@ -3510,7 +3812,7 @@ mod tests {
             assert!(page
                 .notice
                 .as_deref()
-                .is_some_and(|notice| notice.contains("Open a thread")));
+                .is_some_and(|notice| notice == THREAD_CONTAINER_NOTICE));
             request.before = page.next_before;
             let page = mock
                 .client
@@ -3540,7 +3842,7 @@ mod tests {
                 .await
                 .expect_err("a thread must be selected before posting");
             assert!(
-                matches!(error.cause(), ChatError::Refused(detail) if detail.contains("Open a thread"))
+                matches!(error.cause(), ChatError::Refused(detail) if detail == THREAD_CONTAINER_NOTICE)
             );
             assert!(mock
                 .seen

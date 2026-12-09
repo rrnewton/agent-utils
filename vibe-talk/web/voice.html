@@ -1097,6 +1097,9 @@
                     Send raw message
                   </label>
                   <button id="channel-cancel" class="secondary" type="button">Cancel</button>
+                  <!-- `#2858`: a thread-only channel's one Send opens a thread under this title.
+                       Left column only, hidden everywhere else; no side twin. -->
+                  <input id="channel-thread-title" type="text" hidden maxlength="100" placeholder="Thread title" aria-label="Thread title" aria-describedby="channel-compose-state" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" />
                   <button id="channel-send" type="button">Send</button>
                   <!-- `#340 composer-grow-box`: see #compose-grow. After Send in the markup, so Tab
                        goes from the box to the row's buttons first; drawn at the row's start. -->

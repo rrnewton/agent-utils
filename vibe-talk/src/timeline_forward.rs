@@ -551,6 +551,8 @@ pub async fn generic_since<C: ChatClient + ?Sized>(
             stale_reason: newest.stale_reason,
             // A delta is no step back. `#2264`.
             older_pending: false,
+            // Stamped when served, never by a read. `#2858`.
+            thread_container: false,
             // What the newest page took from the cache, still not read. `#603 server-side-search`.
             held: newest.held,
             // What that page left out is still owed its re-read (`#2278`).

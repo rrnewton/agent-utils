@@ -365,7 +365,7 @@ export function exactCount(record: unknown): number | null {
 export function deltaSideState(canon: ChannelCanon, thread: { id: unknown } | null | undefined): string {
   const summary = thread ? canon.threads.find((held) => String(held.id) === String(thread.id)) : null;
   return JSON.stringify([[...canon.replyGaps], [...canon.settledByDone], [...canon.passedOver],
-    canon.scope, canon.hasThreads, summary || null]);
+    canon.scope, canon.hasThreads, canon.threadContainer, summary || null]);
 }
 
 /**
@@ -606,6 +606,9 @@ export function foldDeltaIn(
     canon.scope = payload.thread ? String(payload.thread.id) : null;
     canon.hasThreads = payload.has_threads === true;
   }
+  // `#2858`: stamped at serve time on every view, a thread's included, so it is taken from
+  // every answer rather than lost by entering a thread. Absent is false.
+  canon.threadContainer = payload.thread_container === true;
   deps.noteReplyGaps(before);
   // `#2812`: the answer's newest pins strike held root-pinned cards it does not re-serve.
   const struck = applyNewestPins(canon, payload.newest_pins || []);
@@ -712,6 +715,8 @@ export function foldPageIn(
   // instead of waiting for a later threads read to bring the same summaries.
   for (const summary of payload.threads || []) upsertThreadSummary(canon, summary);
   if (view !== "thread") canon.hasThreads = payload.has_threads === true;
+  // `#2858`: as a delta's, from every view. Absent is false.
+  canon.threadContainer = payload.thread_container === true;
   // A step back from the copy still lowers the view's floor to what it brought, or its rows are held
   // and never drawn: the projection shows the view down to its floor. It answers for no absence all
   // the same (above). `#2264 vibe-talk-all-view-older-load-stuck`: every step back of Slack's All the

@@ -206,6 +206,15 @@ impl ChatRouter {
         })
     }
 
+    /// Mark a channel of the fake backend as containing only threads (`#2858`), before a
+    /// walk seeds into it; false where this router serves no fake.
+    pub fn mark_fake_thread_container(&self, channel: &crate::model::ChannelId) -> bool {
+        self.fake.as_ref().is_some_and(|fake| {
+            fake.mark_thread_container(channel);
+            true
+        })
+    }
+
     /// A router with a single provider under the legacy key, as every pre-router deployment had:
     /// a Discord-protocol one, whose failures the watch reads as such.
     #[must_use]
@@ -983,6 +992,26 @@ impl ChatClient for ChatRouter {
             .ok()?
             .client
             .continuation_thread(channel, first)
+    }
+
+    async fn open_thread(
+        &self,
+        channel: &ChannelId,
+        title: &str,
+        content: &str,
+        key: Option<&str>,
+    ) -> Result<Message, ChatError> {
+        self.route(channel)?
+            .client
+            .open_thread(channel, title, content, key)
+            .await
+    }
+
+    /// The channel's own provider's say, from memory: a channel no provider holds contains
+    /// no threads this server can open (`#2858`).
+    fn thread_container(&self, channel: &ChannelId) -> bool {
+        self.route(channel)
+            .is_ok_and(|entry| entry.client.thread_container(channel))
     }
 
     async fn fetch_thread_message(

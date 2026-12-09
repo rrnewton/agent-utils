@@ -76,6 +76,13 @@ pub struct Fingerprint {
     /// records filed before it existed, which name unmarked posts.
     #[serde(default)]
     raw: bool,
+    /// The thread this post was asked to open, by its title (`#2858
+    /// vibe-talk-discord-bridge-open-threads`). A title is content, not placement, so unlike
+    /// `top_level` it takes part in [`Fingerprint::same_words`]: the same words under the same
+    /// key under another title are another post. Absent from records filed before it existed,
+    /// which name posts that opened nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    open_thread_title: Option<String>,
 }
 
 impl Fingerprint {
@@ -96,6 +103,7 @@ impl Fingerprint {
             text: text.to_owned(),
             top_level: false,
             raw: false,
+            open_thread_title: None,
         }
     }
 
@@ -110,6 +118,14 @@ impl Fingerprint {
     #[must_use]
     pub fn raw(mut self) -> Self {
         self.raw = true;
+        self
+    }
+
+    /// This post, asked to open a thread titled `title` (`#2858`); `None` leaves it as it was,
+    /// so a caller passes what it was given.
+    #[must_use]
+    pub fn open_thread_title(mut self, title: Option<&str>) -> Self {
+        self.open_thread_title = title.map(str::to_owned);
         self
     }
 }
@@ -269,9 +285,14 @@ enum State {
 }
 
 impl Fingerprint {
-    /// Whether `self` asks for the same words in the same channel as `other`, wherever it puts them.
+    /// Whether `self` asks for the same words in the same channel as `other`, wherever it puts
+    /// them. An open-thread title is among the words (`#2858`): the unsent rest of an opening
+    /// that landed in part carries none, so it is reached through [`Fingerprint::continues`],
+    /// which is exactly the other post its key may name.
     fn same_words(&self, other: &Self) -> bool {
-        self.channel == other.channel && self.text == other.text
+        self.channel == other.channel
+            && self.text == other.text
+            && self.open_thread_title == other.open_thread_title
     }
 
     /// Whether `self` is the unsent rest of `before`, which landed in part as `partial` says: its
