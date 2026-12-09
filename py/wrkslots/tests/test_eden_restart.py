@@ -1247,3 +1247,72 @@ def test_runner_timeout_shapes_receive_the_cap() -> None:
     assert eden._run_with_timeout(with_kwargs, ["eden", "info", "/m"], 60.0) == (0, "ok", "")
     assert seen == [15.0, 60.0]
 
+
+
+def test_in_image_discovery_mismatch_refuses_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """G3 (#2969): a mismatch is named and the daemon is never started."""
+
+    root = tmp_path / "project"
+    (root / "worktrees").mkdir(parents=True)
+    (root / "live.py").write_text("# probe\n")
+    (root / ".wrkslots.yml").write_text(
+        "schema: 2\n"
+        "machine: node-a\n"
+        "worktrees_dir: worktrees\n"
+        "layout: flat\n"
+        "default_remote: origin\n"
+        "default_landed_ref: refs/remotes/origin/main\n"
+        "heartbeat_ttl_seconds: 60\n"
+        "liveness_command: live.py\n"
+        "worktrees_image:\n"
+        "  path: worktrees.img\n"
+        "  size_bytes: 2147483648\n"
+        "eden_in_image_mounts: true\n"
+    )
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    mount.mkdir(parents=True)
+    slot_path = wrkslots_cli._slot_directory(config, "eden-a", "agent")
+    (slot_path / ".eden-state").mkdir(parents=True)
+    record = _record_for(
+        root,
+        "eden-a",
+        (
+            wrkslots_cli.Checkout(
+                name="main",
+                path=str(mount),
+                repository="/backing/repo",
+                branch=eden.EDEN_BRANCH,
+                start_point=REV,
+                remote=eden.EDEN_REMOTE,
+                remote_url_sha256=DIGEST,
+                landed_ref=eden.EDEN_LANDED_REF,
+                head=REV,
+                containing_remote_refs=(),
+                vcs="eden",
+            ),
+        ),
+    )
+    _write_row(root, record)
+
+    manager_calls: list[list[str]] = []
+
+    def manager(argv: Sequence[str], timeout: float | None = None) -> tuple[int, str, str]:
+        manager_calls.append(list(argv))
+        assert argv[0] == "systemd-run", argv
+        inner = list(argv[argv.index("--") + 1 :])
+        assert inner[:1] == ["sl"], inner
+        return (0, f"{root}\n", "")
+
+    monkeypatch.setattr(wrkslots_cli, "_eden_manager_runner", manager)
+
+    assert _run(root) == 3
+    report = json.loads(capsys.readouterr().out)
+    rows = {row["slot"]: row for row in report["eden_daemons"]}
+    assert rows["eden-a"]["status"] == "refused"
+    assert "discovery mismatch" in rows["eden-a"]["reason"]
+    assert not any(
+        call[:3] == ["systemctl", "--user", "start"] for call in manager_calls
+    )

@@ -3494,6 +3494,50 @@ absent, a per-host default under the user's local directory is
 derived (keyed by machine and project), so two projects on one host
 never share a mount namespace.
 
+With `configuration.eden_in_image_mounts: true` (requires
+`worktrees_image`), mounts live inside the worktrees image instead:
+the mount root derives under the image mount directory
+(`.slots-image/eden-mounts`), and every create proves Sapling
+discovery from the host namespace in both forms (`sl -R <mount> root`
+and `sl --cwd <mount> root`) before recording the slot. An ancestor
+repository that discovery would escape to refuses the create by name
+and rolls it back clean (daemon stopped, storage removed, nothing
+recorded); the ancestor scan and proof are recorded in the slot's
+`.eden-state/wrkslots-discovery.json`. Doctor reports an in-image
+discovery mismatch as an ERROR finding, and `restart-slot-daemons`
+refuses such a slot without starting its daemon. Redirections bind
+their targets (host-verified private) with a recorded symlink
+fallback; the forms live in `.eden-state/wrkslots-redirections.json`
+and teardown unbinds them. The `buck-out` redirection targets the
+slot's scratch buck-out root (`<build-cache-root>/buck-out`, beside
+`cargo`), so buck-out dies with the slot's build-cache root;
+`clean-caches` reports `cargo_bytes` and `buck_out_bytes` separately.
+`configuration.eden_mount_protocol: nfs` mounts new slots over
+Eden's NFS protocol (per-slot `edenfs.rc`, verified against the host
+mount table); the default stays FUSE.
+
+With `configuration.eden_in_image_mounts: true` (requires
+`worktrees_image`), mounts live inside the worktrees image instead:
+the mount root derives under the image mount directory
+(`.slots-image/eden-mounts`), and every create proves Sapling
+discovery from the host namespace in both forms (`sl -R <mount> root`
+and `sl --cwd <mount> root`) before recording the slot. An ancestor
+repository that discovery would escape to refuses the create by name
+and rolls it back clean (daemon stopped, storage removed, nothing
+recorded); the ancestor scan and proof are recorded in the slot's
+`.eden-state/wrkslots-discovery.json`. Doctor reports an in-image
+discovery mismatch as an ERROR finding, and `restart-slot-daemons`
+refuses such a slot without starting its daemon. Redirections bind
+their targets (host-verified private) with a recorded symlink
+fallback; the forms live in `.eden-state/wrkslots-redirections.json`
+and teardown unbinds them. The `buck-out` redirection targets the
+slot's scratch buck-out root (`<build-cache-root>/buck-out`, beside
+`cargo`), so buck-out dies with the slot's build-cache root;
+`clean-caches` reports `cargo_bytes` and `buck_out_bytes` separately.
+`configuration.eden_mount_protocol: nfs` mounts new slots over
+Eden's NFS protocol (per-slot `edenfs.rc`, verified against the host
+mount table); the default stays FUSE.
+
 The coordinator PID must be live for the whole create-to-remove
 sequence; a PID read from a short-lived shell is dead by the next
 command. Run the sequence under one long-lived coordinator process

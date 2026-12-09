@@ -906,6 +906,11 @@ def test_recover_absent_validate_rows_disposes_an_eden_row(
     assert [row["slot"] for row in archive.records] == ["edenstuck"]
 
 
+@pytest.fixture(autouse=True)
+def _no_build_cache_root(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+
+
 # ------------------------------------------- create failure cleanup (#1558)
 
 
@@ -959,6 +964,13 @@ class _StubEdenDaemon:
         if rest[:2] == ["redirect", "fixup"]:
             if self.fail_fixup:
                 return (1, "", "fixup boom")
+            mount = rest[rest.index("--mount") + 1]
+            for item in self.redirections:
+                backed = Path(mount) / item["repo_path"]
+                if backed.is_dir() and not backed.is_symlink():
+                    backed.rmdir()
+                if not backed.is_symlink():
+                    backed.symlink_to(item["target"], target_is_directory=True)
             if self.escape_after_fixup:
                 for item in self.redirections:
                     derived = Path(item["target"])
@@ -1012,6 +1024,7 @@ def test_retarget_creates_the_missing_derived_parent(
         [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
     )
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
     args = argparse.Namespace(
         slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
     )
@@ -1064,11 +1077,12 @@ def test_escape_refusal_stops_the_daemon(
     )
     daemon.escape_after_fixup = True
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
     args = argparse.Namespace(
         slot="slot-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
     )
 
-    with pytest.raises(wrkslots_cli.Refusal, match="escapes the slot"):
+    with pytest.raises(wrkslots_cli.Refusal, match="escapes its root"):
         wrkslots_cli._provision_eden_slot(_direct_config(tmp_path), args, slot)
 
     assert daemon.daemon_writes()
@@ -4854,3 +4868,442 @@ def test_eden_resume_salvage_needed_names_recover(
         )
     assert mount.is_dir()
     assert not any("bundle" in argv for argv in daemon.calls)
+
+
+# ------------------------------------------- in-image mounts (#2969)
+
+
+def _in_image_config(tmp_path: Path, **overrides: object) -> wrkslots_cli.Config:
+    values: dict[str, object] = {"eden_in_image_mounts": True}
+    values.update(overrides)
+    return _image_config(tmp_path, **values)
+
+
+def _host_runner_for(
+    daemon: _StubEdenDaemon,
+) -> Callable[[Sequence[str]], tuple[int, str, str]]:
+    """Fake user-manager runner: unwrap systemd-run, dispatch to the stub."""
+
+    def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        assert argv[0] == "systemd-run", argv
+        assert "PrivateMounts=no" in argv, argv
+        inner = list(argv[argv.index("--") + 1 :])
+        return daemon(inner)
+
+    return run
+
+
+def _stub_image_storage(
+    monkeypatch: pytest.MonkeyPatch, config: wrkslots_cli.Config
+) -> dict[Path, Path]:
+    from wrkslots import worktreesimage
+
+    def create_subvolume(path: Path, _quota: int) -> None:
+        path.mkdir(parents=True, exist_ok=True)
+
+    def bind_slot(
+        _control: Path, _mount_dir: Path, _slot: str, slot_path: Path
+    ) -> None:
+        slot_path.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(worktreesimage, "create_slot_subvolume", create_subvolume)
+    monkeypatch.setattr(worktreesimage, "bind_slot", bind_slot)
+
+    binds: dict[Path, Path] = {}
+
+    def bind_private(source: Path, target: Path) -> None:
+        binds[target] = source
+        # Simulate the mount for path resolution: the derived path
+        # resolves to the bound source while the bind stands.
+        target.rmdir()
+        target.symlink_to(source, target_is_directory=True)
+
+    def run(argv: list[str], *, sudo: bool = False) -> subprocess.CompletedProcess[str]:
+        if argv[:1] == ["umount"]:
+            point = Path(argv[1])
+            binds.pop(point, None)
+            if point.is_symlink():
+                point.unlink()
+                point.mkdir()
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def table() -> list[slotimage.MountEntry]:
+        return [
+            slotimage.MountEntry(
+                mount_point=target, fstype="btrfs", source="/dev/loop1"
+            )
+            for target in binds
+        ]
+
+    monkeypatch.setattr(worktreesimage, "_bind_private", bind_private)
+    monkeypatch.setattr(worktreesimage, "_run", run)
+    monkeypatch.setattr(slotimage, "verification_table", table)
+    return binds
+
+
+def test_in_image_mount_root_derives_under_the_image(tmp_path: Path) -> None:
+    from wrkslots import worktreesimage
+
+    config = _in_image_config(tmp_path)
+    root = wrkslots_cli._eden_mount_root(config)
+    assert root == worktreesimage.image_mount_dir(config.control) / "eden-mounts"
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    assert wrkslots_cli._eden_mount_in_image(config, mount)
+
+
+def test_in_image_mounts_require_the_image(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    (root / "worktrees").mkdir(parents=True)
+    (root / "live.py").write_text("# probe\n")
+    (root / ".wrkslots.yml").write_text(
+        "schema: 2\n"
+        "machine: node-a\n"
+        "worktrees_dir: worktrees\n"
+        "layout: flat\n"
+        "default_remote: origin\n"
+        "default_landed_ref: refs/remotes/origin/main\n"
+        "heartbeat_ttl_seconds: 60\n"
+        "liveness_command: live.py\n"
+        "eden_in_image_mounts: true\n"
+    )
+    with pytest.raises(wrkslots_cli.StateError, match="requires worktrees_image"):
+        wrkslots_cli._load_config(str(root), "node-a")
+
+
+def test_mount_root_inside_image_needs_the_opt_in(tmp_path: Path) -> None:
+    root = tmp_path / "project"
+    (root / "worktrees").mkdir(parents=True)
+    (root / "live.py").write_text("# probe\n")
+    base = (
+        "schema: 2\n"
+        "machine: node-a\n"
+        "worktrees_dir: worktrees\n"
+        "layout: flat\n"
+        "default_remote: origin\n"
+        "default_landed_ref: refs/remotes/origin/main\n"
+        "heartbeat_ttl_seconds: 60\n"
+        "liveness_command: live.py\n"
+        "worktrees_image:\n"
+        "  path: worktrees.img\n"
+        "  size_bytes: 2147483648\n"
+        f"eden_mount_root: {root}/.slots-image/eden-mounts\n"
+    )
+    (root / ".wrkslots.yml").write_text(base)
+    with pytest.raises(wrkslots_cli.StateError, match="outside the project"):
+        wrkslots_cli._load_config(str(root), "node-a")
+    (root / ".wrkslots.yml").write_text(base + "eden_in_image_mounts: true\n")
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    assert config.eden_in_image_mounts
+    assert wrkslots_cli._eden_mount_root(config) == (
+        root / ".slots-image/eden-mounts"
+    )
+
+
+def test_discovery_ancestors_name_marker_repositories(tmp_path: Path) -> None:
+    mount = tmp_path / "img" / "eden-mounts" / "agent" / "s1"
+    mount.mkdir(parents=True)
+    (mount / ".hg").mkdir()
+    (tmp_path / ".hg").mkdir()
+    (tmp_path / "img" / ".eden").mkdir()
+    ancestors = eden.discovery_ancestors(str(mount))
+    assert str(tmp_path) in ancestors
+    assert str(tmp_path / "img") in ancestors
+    assert str(mount) not in ancestors
+    assert ancestors[0] == str(tmp_path / "img")
+
+
+def test_discovery_proof_requires_both_forms(tmp_path: Path) -> None:
+    mount = tmp_path / "mnt"
+    mount.mkdir()
+    answers: dict[tuple[str, ...], tuple[int, str, str]] = {
+        ("sl", "-R", str(mount), "root"): (0, f"{mount}\n", ""),
+        ("sl", "--cwd", str(mount), "root"): (0, f"{tmp_path}\n", ""),
+    }
+    proven, detail = eden.discovery_proof(
+        str(mount), lambda argv: answers[tuple(argv)]
+    )
+    assert not proven
+    assert "sl --cwd" in detail and str(tmp_path) in detail
+    answers[("sl", "--cwd", str(mount), "root")] = (0, f"{mount}\n", "")
+    proven, _detail = eden.discovery_proof(
+        str(mount), lambda argv: answers[tuple(argv)]
+    )
+    assert proven
+
+
+def _provision_in_image(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, daemon: _StubEdenDaemon
+) -> tuple[wrkslots_cli.Config, Path, Path]:
+    config = _in_image_config(tmp_path)
+    config.control.mkdir(parents=True, exist_ok=True)
+    config.worktrees.mkdir(parents=True, exist_ok=True)
+    binds = _stub_image_storage(monkeypatch, config)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+    monkeypatch.setattr(wrkslots_cli, "_eden_manager_runner", _host_runner_for(daemon))
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "targets"))
+    slot_path = config.worktrees / "eden-a"
+    args = argparse.Namespace(
+        slot="eden-a", slot_type="agent", eden=["main=/backing/repo"], eden_rev=[]
+    )
+    return config, slot_path, args, binds
+
+
+def test_in_image_create_proves_discovery_and_records_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+
+    checkout, _in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    assert checkout.vcs == "eden"
+    assert daemon.cloned_mount == str(mount)
+    record = json.loads(
+        (slot_path / ".eden-state" / "wrkslots-discovery.json").read_text()
+    )
+    assert record["mount"] == str(mount)
+    assert record["proof"] == ["sl -R root", "sl --cwd root"]
+    host_calls = [
+        call for call in daemon.calls if call[:1] == ("sl",)
+    ]
+    assert ("sl", "-R", str(mount), "root") in host_calls
+    assert ("sl", "--cwd", str(mount), "root") in host_calls
+
+
+def test_in_image_escape_refuses_and_rolls_back_clean(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".hg").mkdir()
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    daemon.discovery_root = str(tmp_path)
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+
+    with pytest.raises(wrkslots_cli._EdenProvisionFailure) as failure:
+        wrkslots_cli._provision_eden_slot(config, args, slot_path)
+
+    assert "discovery escapes to" in str(failure.value)
+    assert str(tmp_path) in str(failure.value)
+    assert failure.value.cleaned
+    assert not slot_path.exists()
+    assert not mount.exists()
+    assert daemon.mounts == {} or all(
+        not mounts for mounts in daemon.mounts.values()
+    )
+
+
+def test_escape_passes_only_when_the_proof_is_skipped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Mutation red: without G1 the escaping mount would be recorded."""
+
+    (tmp_path / ".hg").mkdir()
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    daemon.discovery_root = str(tmp_path)
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+    monkeypatch.setattr(
+        eden, "discovery_proof", lambda _mount, _runner: (True, "skipped")
+    )
+
+    checkout, _in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+    assert checkout.vcs == "eden"
+
+
+def test_doctor_in_image_mismatch_is_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+    checkout, _in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    record = _eden_validate_record(config, "/backing/repo")
+    record = dataclasses.replace(
+        record,
+        slot="eden-a",
+        checkouts=(dataclasses.replace(checkout, path=str(mount)),),
+    )
+    state = wrkslots_cli.ActiveState(
+        machine=config.machine, revision=1, slots=(record,)
+    )
+    assert wrkslots_cli._eden_discovery_doctor_findings(config, [state]) == []
+
+    daemon.discovery_root = str(tmp_path)
+    findings = wrkslots_cli._eden_discovery_doctor_findings(config, [state])
+    assert len(findings) == 1
+    assert findings[0]["kind"] == "eden-discovery-mismatch"
+    assert str(findings[0]["detail"]).startswith("ERROR: in-image Eden mount:")
+
+
+def test_partition_counts_in_image_mount_by_path(tmp_path: Path) -> None:
+    image = tmp_path / "ctrl" / ".slots-image"
+    mount = image / "eden-mounts" / "agent" / "s1"
+    mount.mkdir(parents=True)
+    outer, in_image = eden.partition_checkouts([str(mount)], [str(image)])
+    assert outer == ()
+    assert in_image == (str(mount),)
+
+
+def test_in_image_redirection_binds_buck_out_to_scratch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "targets"))
+    config, slot_path, args, binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+
+    checkout, in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+
+    assert checkout.vcs == "eden"
+    buck_root = wrkslots_cli._slot_buck_out_root(config, "eden-a")
+    assert buck_root is not None
+    assert binds == {derived: buck_root}
+    assert in_slot == ()
+    forms = json.loads(
+        (slot_path / ".eden-state" / "wrkslots-redirections.json").read_text()
+    )["redirections"]
+    assert forms["buck-out"]["form"] == "bind"
+    assert forms["buck-out"]["target"] == str(buck_root)
+
+
+def test_in_image_bind_failure_falls_back_to_symlink(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from wrkslots import worktreesimage
+
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "targets"))
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+
+    def refuse_bind(_source: Path, _target: Path) -> None:
+        raise worktreesimage.WorktreesImageError("bind not visible in host")
+
+    monkeypatch.setattr(worktreesimage, "_bind_private", refuse_bind)
+    checkout, _in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+
+    assert checkout.vcs == "eden"
+    buck_root = wrkslots_cli._slot_buck_out_root(config, "eden-a")
+    assert derived.is_symlink()
+    assert os.path.realpath(derived) == str(buck_root)
+    forms = json.loads(
+        (slot_path / ".eden-state" / "wrkslots-redirections.json").read_text()
+    )["redirections"]
+    assert forms["buck-out"]["form"] == "symlink"
+    assert "bind not visible" in forms["buck-out"]["fallback_reason"]
+
+
+def test_rollback_unbinds_redirection_binds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".hg").mkdir()
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    daemon.discovery_root = str(tmp_path)
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "targets"))
+    config, slot_path, args, binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+
+    with pytest.raises(wrkslots_cli._EdenProvisionFailure) as failure:
+        wrkslots_cli._provision_eden_slot(config, args, slot_path)
+
+    assert failure.value.cleaned
+    assert binds == {}
+    assert not slot_path.exists()
+
+
+def test_nfs_protocol_writes_rc_and_verifies_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+    config = dataclasses.replace(config, eden_mount_protocol="nfs")
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    monkeypatch.setattr(
+        slotimage,
+        "verification_table",
+        lambda: [
+            slotimage.MountEntry(
+                mount_point=mount, fstype="nfs4", source="127.0.0.1:/eden"
+            )
+        ],
+    )
+
+    checkout, _in_slot, _derived = wrkslots_cli._provision_eden_slot(
+        config, args, slot_path
+    )
+
+    assert checkout.vcs == "eden"
+    rc = (slot_path / ".eden-state" / "edenfs.rc").read_text()
+    assert 'default-mount-protocol = "NFS"' in rc
+
+
+def test_nfs_protocol_refuses_a_fuse_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    config, slot_path, args, _binds = _provision_in_image(
+        tmp_path, monkeypatch, daemon
+    )
+    config = dataclasses.replace(config, eden_mount_protocol="nfs")
+    mount = wrkslots_cli._eden_mount_path(config, "eden-a", "agent")
+    monkeypatch.setattr(
+        slotimage,
+        "verification_table",
+        lambda: [
+            slotimage.MountEntry(mount_point=mount, fstype="fuse", source="edenfs:")
+        ],
+    )
+
+    with pytest.raises(wrkslots_cli._EdenProvisionFailure, match="not NFS"):
+        wrkslots_cli._provision_eden_slot(config, args, slot_path)
+    assert not slot_path.exists()

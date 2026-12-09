@@ -645,6 +645,8 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "max_active_slots",
         "eden_host_cap",
         "eden_mount_root",
+        "eden_in_image_mounts",
+        "eden_mount_protocol",
         "eden_hand_unit_patterns",
         "eden_probe_slice",
         "layout",
@@ -768,10 +770,26 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "Absolute host-local directory under which Eden checkouts mount, at "
         "<eden_mount_root>/<slot-type>/<slot> (#1730). It must live outside the project "
         "checkout, so Sapling discovery at a mount resolves to the mount itself instead of "
-        "walking to an outer working tree. Slot records, locks, journals and .eden-state "
+        "walking to an outer working tree, unless eden_in_image_mounts places it inside "
+        "the worktrees image. Slot records, locks, journals and .eden-state "
         "stay in the slot directory; only the mount moves. Absent derives a per-host "
         "default under the user's local directory. List the key in ignorable_keys so an "
         "older wrkslots ignores it instead of refusing."
+    ),
+    "eden_in_image_mounts": (
+        "Mount Eden checkouts inside the worktrees image (#2969 eden-in-image-mounts): "
+        "the mount root derives under the image mount directory, and every create proves "
+        "Sapling discovery from the host namespace (both sl forms) before recording the "
+        "slot, rolling back clean on refusal. Requires worktrees_image. Absent or false "
+        "keeps mounts outside the project. List the key in ignorable_keys so an older "
+        "wrkslots ignores it instead of refusing."
+    ),
+    "eden_mount_protocol": (
+        "Eden mount protocol for new Eden slots (#2971 eden-nfs-protocol): 'nfs' writes "
+        "[clone] default-mount-protocol = \"NFS\" into the slot's own Eden config dir "
+        "before cloning and verifies the mounted filesystem is NFS; absent or 'fuse' "
+        "keeps FUSE. The default Eden instance is never touched. List the key in "
+        "ignorable_keys so an older wrkslots ignores it instead of refusing."
     ),
     "eden_hand_unit_patterns": (
         "Unit-name patterns (each with exactly one {slot} placeholder) for per-slot Eden "
@@ -1725,6 +1743,13 @@ class Config:
     #: None (key absent) derives a per-host default under the user's
     #: local directory; slot records and storage stay in place.
     eden_mount_root: Path | None = None
+    #: Mount Eden checkouts inside the worktrees image (#2969): the
+    #: mount root derives under the image mount directory and every
+    #: create proves Sapling discovery from the host namespace
+    #: before it records the slot. Requires worktrees_image.
+    eden_in_image_mounts: bool = False
+    #: Eden mount protocol for new slots (#2971): "fuse" or "nfs".
+    eden_mount_protocol: str = "fuse"
     #: Hand-made per-slot daemon unit patterns (#2758): unit names with
     #: a ``{slot}`` placeholder, for daemons started outside wrkslots.
     #: Empty (key absent) means no hand-made unit is ever consulted.
@@ -5565,8 +5590,15 @@ def _harness_unpushed_state(
     }
 
 
-def _validate_eden_mount_root(raw: object, root: Path) -> Path:
-    """The configured Eden mount root: absolute, canonical, outside the project."""
+def _validate_eden_mount_root(
+    raw: object, root: Path, in_image_root: Path | None = None
+) -> Path:
+    """The configured Eden mount root: absolute and canonical.
+
+    Outside the project (#1730), or inside the worktrees image mount
+    tree when in-image mounts are opted in (#2969) — the create-time
+    discovery proof, not the path alone, keeps those mounts honest.
+    """
 
     value = _as_str(raw, "configuration.eden_mount_root")
     candidate = Path(value)
@@ -5581,6 +5613,10 @@ def _validate_eden_mount_root(raw: object, root: Path) -> Path:
             f"{value!r}"
         )
     if candidate == root or eden.is_inside(str(candidate), str(root)):
+        if in_image_root is not None and eden.is_inside(
+            str(candidate), str(in_image_root)
+        ):
+            return candidate
         raise StateError(
             "configuration.eden_mount_root must live outside the project "
             f"checkout ({root}), so an Eden mount discovers as itself: {value!r}"
@@ -5659,13 +5695,17 @@ def _validate_validation_exclusion_root(value: str) -> Path:
 def _eden_mount_root(config: Config) -> Path:
     """Where Eden checkouts mount on this host (#1730).
 
-    The configured root stands. Absent, a per-host default under the
-    user's local directory, keyed by machine and project so two
-    projects on one host never share a mount namespace.
+    The configured root stands. With in-image mounts opted in
+    (#2969) the root derives under the image mount directory.
+    Otherwise a per-host default under the user's local directory,
+    keyed by machine and project so two projects on one host never
+    share a mount namespace.
     """
 
     if config.eden_mount_root is not None:
         return config.eden_mount_root
+    if config.eden_in_image_mounts:
+        return worktreesimage.image_mount_dir(config.control) / "eden-mounts"
     digest = hashlib.sha256(str(config.root).encode("utf-8")).hexdigest()[:12]
     return (
         Path.home() / "local" / "wrkslots-eden-mounts" / f"{config.machine}-{digest}"
@@ -5930,6 +5970,29 @@ def _load_config(
     else:
         disk_values = None, None, None
     wt_settings, wt_skipped = _parse_worktrees_image(raw, root, worktrees, machine)
+    if "eden_in_image_mounts" in raw and not isinstance(
+        raw["eden_in_image_mounts"], bool
+    ):
+        raise StateError("configuration.eden_in_image_mounts must be a boolean")
+    eden_in_image_mounts = raw.get("eden_in_image_mounts", False) is True
+    eden_mount_protocol = _as_str(
+        raw.get("eden_mount_protocol", "fuse"), "configuration.eden_mount_protocol"
+    )
+    if eden_mount_protocol not in ("fuse", "nfs"):
+        raise StateError(
+            "configuration.eden_mount_protocol must be 'fuse' or 'nfs': "
+            f"{eden_mount_protocol!r}"
+        )
+    if eden_in_image_mounts and wt_settings is None:
+        raise StateError(
+            "configuration.eden_in_image_mounts requires worktrees_image: "
+            "in-image Eden mounts have no image to live in"
+        )
+    in_image_mount_root = (
+        worktreesimage.image_mount_dir(control)
+        if eden_in_image_mounts
+        else None
+    )
     config = Config(
         root=root,
         config_path=path,
@@ -5958,8 +6021,12 @@ def _load_config(
         eden_mount_root=(
             None
             if "eden_mount_root" not in raw
-            else _validate_eden_mount_root(raw["eden_mount_root"], root)
+            else _validate_eden_mount_root(
+                raw["eden_mount_root"], root, in_image_mount_root
+            )
         ),
+        eden_in_image_mounts=eden_in_image_mounts,
+        eden_mount_protocol=eden_mount_protocol,
         eden_hand_unit_patterns=(
             ()
             if raw.get("eden_hand_unit_patterns") is None
@@ -6177,6 +6244,13 @@ def _slot_build_cache_root(config: "Config", slot: str) -> Path | None:
     return base / f"{config.root.name}-{digest}" / slot
 
 
+def _slot_buck_out_root(config: "Config", slot: str) -> Path | None:
+    """One slot's buck-out root on scratch (#2970): beside cargo."""
+
+    root = _slot_build_cache_root(config, slot)
+    return None if root is None else root / "buck-out"
+
+
 #: Marker naming the kache mode a slot's cargo target root was built
 #: with; cargo does not rebuild when the wrapper toggles, so a mode
 #: change over a populated root refuses by name (#2946).
@@ -6217,6 +6291,7 @@ def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
     env = {
         "CARGO_TARGET_DIR": str(root / "cargo"),
         "WRKSLOTS_BUILD_CACHE_ROOT": str(root),
+        "WRKSLOTS_BUCK_OUT_ROOT": str(root / "buck-out"),
     }
     if config.kache == "opt-in" and _kache_daemon_active():
         env["RUSTC_WRAPPER"] = _kache_wrapper()
@@ -51713,13 +51788,24 @@ def _eden_discovery_doctor_findings(
                 mount = _stored_path(config, checkout.path, "checkout path")
                 if not mount.is_dir():
                     continue
-                problem = _eden_discovery_problem(str(mount))
+                if _eden_mount_in_image(config, mount):
+                    # G3 (#2969): an in-image mismatch is an ERROR,
+                    # judged by the host-namespace proof, not the
+                    # caller's namespace view.
+                    proven, detail = eden.discovery_proof(
+                        str(mount), _eden_host_runner(config)
+                    )
+                    problem = None if proven else detail
+                    prefix = "ERROR: in-image Eden mount: "
+                else:
+                    problem = _eden_discovery_problem(str(mount))
+                    prefix = ""
                 if problem is not None:
                     finding = _operational_finding(
                         "eden-discovery-mismatch",
                         record.slot,
                         record.machine,
-                        f"{problem}; use 'sl -R {mount}' until the mount "
+                        f"{prefix}{problem}; use 'sl -R {mount}' until the mount "
                         "discovers as itself again",
                     )
                     finding["checkout"] = checkout.name
@@ -52739,6 +52825,28 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
                 continue
             if not config_dir.is_dir():
                 continue
+            if _eden_mount_in_image(config, mount):
+                # G3 (#2969): a discovery mismatch is treated like a
+                # dead daemon — named, refused, never used.
+                proven, detail = eden.discovery_proof(
+                    str(mount), _eden_host_runner(config)
+                )
+                if not proven:
+                    add_row(
+                        {
+                            "slot": record.slot,
+                            "checkout": checkout.name,
+                            "mount": str(mount),
+                            "config_dir": str(config_dir),
+                            "status": "refused",
+                            "reason": (
+                                "in-image Eden mount discovery mismatch: "
+                                f"{detail}; the daemon was not started"
+                            ),
+                        }
+                    )
+                    refused += 1
+                    continue
             try:
                 status = eden.restart_slot_daemon(
                     _eden_runner,
@@ -52861,6 +52969,108 @@ def _assert_eden_discovery(mount: str, runner: eden.Runner | None = None) -> Non
             "and place Eden mounts outside any other working tree where "
             "the layout allows it"
         )
+
+
+def _eden_mount_in_image(config: Config, mount: Path) -> bool:
+    """Whether ``mount`` is an in-image Eden mount (#2969)."""
+
+    return config.eden_in_image_mounts and eden.is_inside(
+        os.path.realpath(mount),
+        os.path.realpath(worktreesimage.image_mount_dir(config.control)),
+    )
+
+
+def _eden_host_runner(config: Config) -> eden.Runner:
+    """Runner executing in the host mount namespace (#2969 G1).
+
+    The transient user-manager service form (#2758): the proof must
+    answer as the host sees the mount, never through a caller's
+    private namespace copies.
+    """
+
+    def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        command = [
+            "systemd-run",
+            "--user",
+            "--wait",
+            "--pipe",
+            "--collect",
+            "-p",
+            "PrivateMounts=no",
+        ]
+        if config.eden_probe_slice is not None:
+            command += ["-p", f"Slice={config.eden_probe_slice}"]
+        command += ["--", *argv]
+        return _eden_manager_runner(command)
+
+    return run
+
+
+def _assert_eden_mount_protocol(config: Config, mount: Path) -> None:
+    """Prove the mounted filesystem matches the configured protocol (#2971)."""
+
+    if config.eden_mount_protocol == "fuse":
+        return
+    try:
+        table = slotimage.verification_table()
+    except slotimage.ImageError as exc:
+        raise Refusal(f"cannot verify Eden mount protocol at {mount}: {exc}") from exc
+    entry = next(
+        (item for item in table if item.mount_point == mount), None
+    )
+    if entry is None or not entry.fstype.startswith("nfs"):
+        raise Refusal(
+            f"Eden mount {mount} is not NFS-mounted "
+            f"({entry.fstype if entry else 'no host mount entry'}); "
+            "configuration.eden_mount_protocol=nfs requires the "
+            "daemon's NFS server on this host"
+        )
+
+
+def _assert_eden_in_image_discovery(config: Config, mount: Path) -> tuple[str, ...]:
+    """Prove an in-image mount discovers as itself (#2969 G1+G2).
+
+    The ancestor scan runs first and is returned for the create
+    record; the proof then runs both sl forms from the host
+    namespace. A refusal names the escaping ancestor when the
+    reported root is one the scan found.
+    """
+
+    ancestors = eden.discovery_ancestors(str(mount))
+    proven, detail = eden.discovery_proof(str(mount), _eden_host_runner(config))
+    if proven:
+        return ancestors
+    escape = next(
+        (ancestor for ancestor in ancestors if ancestor in detail), None
+    )
+    named = (
+        f"discovery escapes to {escape}: " if escape is not None else ""
+    )
+    raise Refusal(
+        f"Eden in-image discovery guard: {named}{detail}. remedy: "
+        "remove the escaping ancestor repository, or keep this "
+        "project's Eden mounts outside the image "
+        "(configuration.eden_in_image_mounts)"
+    )
+
+
+def _record_eden_discovery(
+    config_dir: Path, mount: Path, ancestors: Sequence[str]
+) -> None:
+    """Record the create-time discovery scan + proof beside the state."""
+
+    payload = {
+        "schema": 1,
+        "mount": str(mount),
+        "canonical": os.path.realpath(mount),
+        "discovery_ancestors": list(ancestors),
+        "proof": ["sl -R root", "sl --cwd root"],
+        "proved_at": _utc_now(),
+    }
+    _atomic_write_json(
+        config_dir / "wrkslots-discovery.json",
+        payload,
+    )
 
 
 def _eden_known_config_dirs(config: Config) -> tuple[str, ...]:
@@ -53108,6 +53318,7 @@ class _EdenCreateFields:
     detail: str | None
     in_slot_targets: tuple[str, ...]
     derived_targets: tuple[str, ...]
+    discovery_ancestors: tuple[str, ...] = ()
 
 
 def _eden_create_journal_payload(
@@ -53158,6 +53369,14 @@ def _eden_create_journal_payload(
             "derived_targets": list(derived_targets),
         },
     }
+    if config.eden_in_image_mounts:
+        eden_section = value["eden"]
+        assert isinstance(eden_section, dict)
+        eden_section["discovery_ancestors"] = list(
+            eden.discovery_ancestors(
+                str(_eden_mount_path(config, args.slot, args.slot_type))
+            )
+        )
     if task_scope is not None:
         value["task_scope"] = _task_scope_to_obj(task_scope)
     reason = getattr(args, "harness_checkout_reason", None)
@@ -53220,7 +53439,19 @@ def _parse_eden_create_journal(
     ):
         raise StateError("eden create journal has an invalid operation_id")
     eden_raw = _as_mapping(raw["eden"], "eden create journal.eden")
-    _exact_keys(eden_raw, _EDEN_CREATE_EDEN_REQUIRED, set(), "eden create journal.eden")
+    _exact_keys(
+        eden_raw,
+        _EDEN_CREATE_EDEN_REQUIRED,
+        {"discovery_ancestors"},
+        "eden create journal.eden",
+    )
+    discovery_ancestors = tuple(
+        _as_str(item, "eden create journal.eden.discovery_ancestors item")
+        for item in _as_list(
+            eden_raw.get("discovery_ancestors", []),
+            "eden create journal.eden.discovery_ancestors",
+        )
+    )
     checkout_name = _validate_name(
         _as_str(eden_raw["checkout_name"], "eden create journal.eden.checkout_name"),
         "checkout name",
@@ -53280,6 +53511,7 @@ def _parse_eden_create_journal(
         detail=detail,
         in_slot_targets=in_slot_targets,
         derived_targets=derived_targets,
+        discovery_ancestors=discovery_ancestors,
     )
 
 
@@ -53434,13 +53666,19 @@ def _eden_remove_slot_storage(
             entry = slot_path / name
             if entry.is_symlink() or not entry.is_dir():
                 return (f"slot entry is unsafe: {entry}",)
+    buck_out_root = _slot_buck_out_root(config, slot_path.name)
+    allowed_roots = [str(slot_path)]
+    if buck_out_root is not None:
+        allowed_roots.append(str(buck_out_root))
     for target in derived_targets:
         derived = Path(target)
-        if derived.is_symlink() and not eden.is_inside(
-            os.path.realpath(derived), str(slot_path)
+        if derived.is_symlink() and not any(
+            eden.is_inside(os.path.realpath(derived), root)
+            for root in allowed_roots
         ):
             return (f"derived redirection is not this slot's symlink: {derived}",)
     problems: list[str] = []
+    problems.extend(_unbind_eden_redirections(slot_path / ".eden-state"))
     for target in derived_targets:
         derived = Path(target)
         try:
@@ -53469,6 +53707,83 @@ def _eden_remove_slot_storage(
                 shutil.rmtree(mount)
         except OSError as exc:
             problems.append(f"cannot remove eden mount {mount}: {exc}")
+    if mount is not None and not problems and _eden_mount_in_image(config, mount):
+        # G1 rollback verification (#2969): a refused in-image create
+        # leaves exactly nothing — no host mount, no mount directory,
+        # no slot storage.
+        try:
+            table = slotimage.verification_table()
+        except slotimage.ImageError as exc:
+            problems.append(f"cannot verify in-image rollback: {exc}")
+        else:
+            if any(entry.mount_point == mount for entry in table):
+                problems.append(f"eden mount still mounted after rollback: {mount}")
+        if mount.exists():
+            problems.append(f"eden mount directory remains after rollback: {mount}")
+        if slot_path.exists():
+            problems.append(f"slot storage remains after rollback: {slot_path}")
+    return tuple(problems)
+
+
+def _record_eden_redirections(
+    config_dir: Path, forms: Mapping[str, dict[str, str]]
+) -> None:
+    """Record each redirection's form (bind/symlink) beside the state."""
+
+    _atomic_write_json(
+        config_dir / "wrkslots-redirections.json",
+        {"schema": 1, "redirections": dict(forms)},
+    )
+
+
+def _load_eden_redirection_forms(
+    config_dir: Path,
+) -> dict[str, dict[str, str]]:
+    try:
+        raw = json.loads(
+            (config_dir / "wrkslots-redirections.json").read_text(
+                encoding="utf-8"
+            )
+        )
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return {}
+    forms = raw.get("redirections") if isinstance(raw, dict) else None
+    if not isinstance(forms, dict):
+        return {}
+    return {
+        str(name): {str(k): str(v) for k, v in entry.items()}
+        for name, entry in forms.items()
+        if isinstance(entry, dict)
+    }
+
+
+def _unbind_eden_redirections(config_dir: Path) -> tuple[str, ...]:
+    """Unmount bind-form redirections; verify each target is gone."""
+
+    problems: list[str] = []
+    forms = _load_eden_redirection_forms(config_dir)
+    for repo_path, entry in sorted(forms.items()):
+        if entry.get("form") != "bind":
+            continue
+        derived = entry.get("derived", "")
+        if not derived:
+            continue
+        try:
+            worktreesimage._run(["umount", derived], sudo=True)
+        except worktreesimage.WorktreesImageError as exc:
+            problems.append(
+                f"cannot unbind redirection {repo_path} at {derived}: {exc}"
+            )
+            continue
+        try:
+            table = slotimage.verification_table()
+        except slotimage.ImageError as exc:
+            problems.append(f"cannot verify redirection unbind: {exc}")
+            continue
+        if any(item.mount_point == Path(derived) for item in table):
+            problems.append(
+                f"redirection {repo_path} still mounted at {derived}"
+            )
     return tuple(problems)
 
 
@@ -53515,15 +53830,25 @@ def _provision_eden_slot(
         else:
             slot_path.mkdir()
         daemon_started = True
+        if config.eden_mount_protocol == "nfs":
+            config_dir.mkdir(parents=True, exist_ok=True)
+            (config_dir / "edenfs.rc").write_text(
+                '[clone]\ndefault-mount-protocol = "NFS"\n', encoding="utf-8"
+            )
         info, redirections = eden.provision_checkout(
             _eden_runner, str(config_dir), backing, str(mount), requested_rev
         )
+        redirection_forms: dict[str, dict[str, str]] = {}
         for item in redirections:
             if eden.is_inside(item.target, str(slot_path)):
                 continue
-            # The daemon derives targets under host scratch. Retarget by
-            # replacing the fresh derived directory with a symlink into
-            # the slot, then let fixup bind from inside the image.
+            # The daemon derives targets under host scratch. Retarget
+            # onto storage this slot owns: buck-out lands on the slot's
+            # scratch buck-out root (#2970), everything else in the
+            # slot. In-image creates bind-mount the target over the
+            # derived path (host-verified private); a bind that cannot
+            # verify falls back to the symlink form, recorded either
+            # way (#2969 C3).
             derived = Path(item.target)
             try:
                 if derived.is_symlink():
@@ -53536,16 +53861,46 @@ def _provision_eden_slot(
                     f"is not a fresh empty directory: {item.target}"
                 ) from exc
             # A fresh clone's derived parent under host scratch does not
-            # exist yet; create it before the symlink (#1558).
+            # exist yet; create it before linking (#1558).
             derived.parent.mkdir(parents=True, exist_ok=True)
-            in_slot = slot_path / f"{item.repo_path}-target"
-            in_slot.mkdir(exist_ok=True)
-            in_slot_targets.append(in_slot.name)
+            buck_root = (
+                _slot_buck_out_root(config, args.slot)
+                if item.repo_path == "buck-out"
+                else None
+            )
+            if buck_root is not None:
+                target_root = buck_root
+                target_root.mkdir(parents=True, exist_ok=True)
+            else:
+                target_root = slot_path / f"{item.repo_path}-target"
+                target_root.mkdir(exist_ok=True)
+                in_slot_targets.append(target_root.name)
             _eden_runner(
                 ["eden", "--config-dir", str(config_dir), "redirect", "unmount",
                  "--mount", str(mount)]
             )
-            derived.symlink_to(in_slot, target_is_directory=True)
+            form = "symlink"
+            form_reason = ""
+            if _eden_mount_in_image(config, mount):
+                derived.mkdir(exist_ok=True)
+                try:
+                    worktreesimage._bind_private(target_root, derived)
+                    form = "bind"
+                except worktreesimage.WorktreesImageError as exc:
+                    form_reason = str(exc)
+                    derived.rmdir()
+                    derived.symlink_to(target_root, target_is_directory=True)
+            else:
+                derived.symlink_to(target_root, target_is_directory=True)
+            redirection_forms[item.repo_path] = {
+                "form": form,
+                "target": str(target_root),
+                "derived": str(derived),
+                **({"fallback_reason": form_reason} if form_reason else {}),
+            }
+            # Record each form as it lands: a later refusal in this
+            # loop rolls back through the record, binds included.
+            _record_eden_redirections(config_dir, redirection_forms)
             derived_targets.append(str(derived))
             rc, _out, stderr = _eden_runner(
                 ["eden", "--config-dir", str(config_dir), "redirect", "fixup",
@@ -53554,16 +53909,23 @@ def _provision_eden_slot(
             if rc != 0:
                 raise Refusal(f"redirection fixup failed: {stderr.strip()}")
             resolved = os.path.realpath(item.target)
-            if not eden.is_inside(resolved, str(slot_path)):
+            if not eden.is_inside(resolved, str(target_root)):
                 raise Refusal(
-                    f"redirection {item.repo_path} target escapes the slot: {item.target}"
+                    f"redirection {item.repo_path} target escapes its "
+                    f"root {target_root}: {item.target}"
                 )
             backed = Path(mount) / item.repo_path
-            if os.stat(backed).st_dev != os.stat(slot_path).st_dev:
+            if os.stat(backed).st_dev != os.stat(target_root).st_dev:
                 raise Refusal(
-                    f"redirection {item.repo_path} is not backed by the slot image"
+                    f"redirection {item.repo_path} is not backed by "
+                    f"{target_root}"
                 )
-        _assert_eden_discovery(str(mount))
+        _assert_eden_mount_protocol(config, mount)
+        if _eden_mount_in_image(config, mount):
+            ancestors = _assert_eden_in_image_discovery(config, mount)
+            _record_eden_discovery(config_dir, mount, ancestors)
+        else:
+            _assert_eden_discovery(str(mount))
         # A buck2 project slot keeps its buck2 daemon inside the slot
         # slice (see eden.SLOT_BUCK_SETTINGS); a write failure rolls
         # the create back like any other provision step.
@@ -53966,9 +54328,11 @@ def _cmd_create(args: argparse.Namespace) -> int:
                     print(line, file=sys.stderr)
                 raise
             try:
-                _assert_eden_discovery(
-                    str(_eden_mount_path(config, args.slot, args.slot_type))
-                )
+                mount_path = _eden_mount_path(config, args.slot, args.slot_type)
+                if _eden_mount_in_image(config, mount_path):
+                    _assert_eden_in_image_discovery(config, mount_path)
+                else:
+                    _assert_eden_discovery(str(mount_path))
             except Refusal as discovery_refusal:
                 problems = _eden_stop_slot_daemon(
                     _eden_runner,
@@ -66952,8 +67316,12 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                         action = "REPORT"
             build_root = _slot_build_cache_root(config, slot)
             build_bytes = 0
+            cargo_bytes = 0
+            buck_out_bytes = 0
             if build_root is not None and hold is None:
-                build_bytes = _tree_allocated_bytes(build_root / "cargo")
+                cargo_bytes = _tree_allocated_bytes(build_root / "cargo")
+                buck_out_bytes = _tree_allocated_bytes(build_root / "buck-out")
+                build_bytes = cargo_bytes + buck_out_bytes
                 if build_bytes and slot in selected and slot not in gate_by_slot:
                     action = "REMOVED"
                     build_plans[slot] = build_root
@@ -66977,6 +67345,8 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                         None if build_root is None else str(build_root)
                     ),
                     "build_cache_bytes": build_bytes,
+                    "cargo_bytes": cargo_bytes,
+                    "buck_out_bytes": buck_out_bytes,
                     "registered": cache_slot.state == "active",
                     "state": cache_slot.state,
                     "cache_error": cache_error,
@@ -69456,10 +69826,20 @@ def _status_record(
         if checkout.vcs == "eden"
     ]
     if eden_mounts:
+        def _status_discovery_problem(mount: str) -> str | None:
+            # In-image mounts are judged by the host-namespace proof
+            # (#2969 G3), outside mounts by the caller-namespace check.
+            if _eden_mount_in_image(config, Path(mount)):
+                proven, detail = eden.discovery_proof(
+                    mount, _eden_host_runner(config)
+                )
+                return None if proven else detail
+            return _eden_discovery_problem(mount)
+
         problems = [
             problem
             for mount in eden_mounts
-            if (problem := _eden_discovery_problem(mount)) is not None
+            if (problem := _status_discovery_problem(mount)) is not None
         ]
         value["eden_discovery"] = (
             {"ok": False, "detail": problems[0]} if problems else {"ok": True, "detail": None}
@@ -69469,6 +69849,10 @@ def _status_record(
     build_cache_root = _slot_build_cache_root(config, record.slot)
     value["build_cache_root"] = (
         None if build_cache_root is None else str(build_cache_root)
+    )
+    buck_out_root = _slot_buck_out_root(config, record.slot)
+    value["buck_out_root"] = (
+        None if buck_out_root is None else str(buck_out_root)
     )
     return value
 
@@ -76412,6 +76796,12 @@ def _finish_remove_paths_in_policy(
             )
             if problems:
                 raise Refusal("Eden removal incomplete: " + "; ".join(problems))
+            unbind_problems = _unbind_eden_redirections(Path(config_dir))
+            if unbind_problems:
+                raise Refusal(
+                    "Eden redirection unbind incomplete: "
+                    + "; ".join(unbind_problems)
+                )
             removed.add(checkout.name)
         journal["removed"] = sorted(removed)
         _write_journal(config, journal, journal_path=journal_path)

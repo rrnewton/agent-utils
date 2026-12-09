@@ -413,6 +413,68 @@ def is_inside(path: str, root: str) -> bool:
     return path == root or path.startswith(root.rstrip("/") + "/")
 
 
+#: Repository markers an ancestor carries when Sapling or Git
+#: discovery from below it could resolve to that ancestor instead of
+#: the Eden mount itself (#2969 G2).
+_DISCOVERY_MARKERS = (".hg", ".eden", ".git")
+
+
+def discovery_ancestors(
+    mount: str, known_mounts: Sequence[str] = ()
+) -> tuple[str, ...]:
+    """Ancestors of ``mount`` discovery could escape to (#2969 G2).
+
+    Every proper ancestor holding a repository marker (``.hg``,
+    ``.eden`` or ``.git``, directory or file), plus every known Eden
+    mount that is a proper ancestor, nearest first. The mount itself
+    is never listed: its own ``.hg`` symlink is the checkout.
+    """
+
+    resolved_mount = Path(os.path.realpath(mount))
+    known = {os.path.realpath(item) for item in known_mounts}
+    found: list[str] = []
+    for ancestor in resolved_mount.parents:
+        text = str(ancestor)
+        if text in known or any(
+            (ancestor / marker).exists() or (ancestor / marker).is_symlink()
+            for marker in _DISCOVERY_MARKERS
+        ):
+            found.append(text)
+    return tuple(found)
+
+
+def discovery_proof(
+    mount: str, runner: Runner
+) -> tuple[bool, str]:
+    """Prove ``mount`` discovers as itself in both sl forms (#2969 G1).
+
+    Runs ``sl -R <mount> root`` and the discovery form
+    ``sl --cwd <mount> root`` through ``runner`` (the host-namespace
+    runner at create time), canonicalizes both answers, and requires
+    each to name the mount. Returns (proven, detail): on failure the
+    detail names the form and the root it reported.
+    """
+
+    canonical = os.path.realpath(mount)
+    for form, argv in (
+        ("sl -R", ("sl", "-R", mount, "root")),
+        ("sl --cwd", ("sl", "--cwd", mount, "root")),
+    ):
+        rc, stdout, stderr = runner(list(argv))
+        if rc != 0:
+            return False, (
+                f"{form} root does not answer at {mount}: "
+                f"{stderr.strip() or stdout.strip() or 'sl root failed'}"
+            )
+        reported = os.path.realpath(stdout.strip())
+        if reported != canonical:
+            return False, (
+                f"{form} root at {mount} reports {reported!r}, "
+                "not the mount itself"
+            )
+    return True, canonical
+
+
 #: Sapling store features whose content is fetched on demand: a backing
 #: carrying either is a lazy store, so later reads may go to its upstream.
 LAZY_REQUIRES = frozenset({"lazychangelog", "remotefilelog"})

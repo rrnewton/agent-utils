@@ -112,10 +112,18 @@ def test_clean_caches_removes_root(tmp_path: Path) -> None:
     assert root is not None
     (root / "cargo").mkdir(parents=True)
     (root / "cargo" / "artifact").write_bytes(b"x" * 4096)
+    (root / "buck-out").mkdir(parents=True)
+    (root / "buck-out" / "artifact").write_bytes(b"y" * 8192)
     report = command(project, "clean-caches", "--format", "json")
     assert report.returncode == 0, report.stderr
     rows = {row["slot"]: row for row in json.loads(report.stdout)["slots"]}
-    assert rows["slot01"]["build_cache_bytes"] >= 4096
+    assert rows["slot01"]["build_cache_bytes"] >= 12288
+    assert rows["slot01"]["cargo_bytes"] >= 4096
+    assert rows["slot01"]["buck_out_bytes"] >= 8192
+    assert (
+        rows["slot01"]["build_cache_bytes"]
+        == rows["slot01"]["cargo_bytes"] + rows["slot01"]["buck_out_bytes"]
+    )
     assert rows["slot01"]["build_cache_root"] == str(root)
     assert (root / "cargo").is_dir()
     cleaned = command(project, "clean-caches", "--only", "slot01", "--format", "json")
