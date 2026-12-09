@@ -14,8 +14,9 @@
 //! A request whose prompt was quarantined as a PROBABLE MISROUTE is never typed again by
 //! itself, so its owner is told at once, with the start of the message and how to send it again.
 //! An uncertain quarantine (the prompt cannot be attributed) may have been delivered, so
-//! its notice instead says to read the target pane before resending (#1427
-//! agentctl-misroute-false-positive).
+//! its notice instead calls the reach unproven and points at the receipt's same-id
+//! recheck, never at a pane to read (#1427 agentctl-misroute-false-positive; #2875
+//! agentctl-misroute-quarantine-busy-target).
 //! Requests already in that state when the service starts were reported, if at all, by the run
 //! before, so they are not reported again.
 //!
@@ -472,15 +473,20 @@ impl OwnerAlarm {
             let age = minutes(now_millis.saturating_sub(entry.admitted_at_millis));
             let reason = entry.reason.as_deref().unwrap_or_default();
             // An unattributable quarantine is uncertain: the prompt may in fact have
-            // been delivered to its target, so the owner is told to look before
-            // resending, never to send it again blind (#1427
-            // agentctl-misroute-false-positive).
+            // been delivered to its target, so the owner is never told to send it
+            // again blind (#1427 agentctl-misroute-false-positive). The decision
+            // procedure is the tool's: the receipt shows the verdict, and a resend
+            // under the request's own queue id rechecks arrival before requeueing
+            // (#2875 agentctl-misroute-quarantine-busy-target).
             let text = if reason.contains("cannot be attributed") {
                 format!(
                     "{WARNING}Your message to {agent} sent {age} min ago (\"{}\") was quarantined \
-                     as a PROBABLE MISROUTE: it may have been delivered: read the target pane \
-                     before resending. Why: {}.",
+                     as a PROBABLE MISROUTE: whether it reached {agent} is unproven, so do not \
+                     send it again yet. `agentctl receipt {agent} chat-{}` shows the verdict, \
+                     and resending under that same id rechecks arrival before requeueing. \
+                     Why: {}.",
                     entry.excerpt,
+                    entry.key,
                     cut(reason, REASON_CHARS)
                 )
             } else {
@@ -1038,9 +1044,11 @@ mod tests {
     }
 
     #[test]
-    fn an_uncertain_misroute_quarantine_tells_the_owner_to_read_the_target_pane_first() {
+    fn an_uncertain_misroute_quarantine_tells_the_owner_to_recheck_not_to_read_a_pane() {
         // #1427 agentctl-misroute-false-positive: an unattributable prompt may in fact
         // have been delivered, so the owner must not be told to send it again blind.
+        // #2875: the decision procedure is the receipt and the same-id recheck, never
+        // reading a pane.
         let mut alarm = OwnerAlarm::new(DEFAULT_AFTER);
         let certain = "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it";
         let mut entries = vec![entry("old", RequestPhase::DeliveryUncertain, 1, certain)];
@@ -1056,12 +1064,14 @@ mod tests {
         let notices = due(&mut alarm, &entries, minute(12));
         assert_eq!(notices.len(), 1, "{notices:?}");
         let text = &notices[0].text;
+        assert!(text.contains("is unproven"), "{text}");
+        assert!(text.contains("agentctl receipt coord5 chat-new"), "{text}");
         assert!(
-            text.contains("may have been delivered: read the target pane before resending"),
+            text.contains("rechecks arrival before requeueing"),
             "{text}"
         );
+        assert!(!text.contains("read the target pane"), "{text}");
         assert!(!text.contains("will not be sent again"), "{text}");
-        assert!(!text.contains("send it again"), "{text}");
     }
 
     // #1372 chat-stale-prompt-wedges-inbox: a prompt that waits only because its

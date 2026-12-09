@@ -935,7 +935,11 @@ pub fn repend_stranded_inflight(directories: &QueueDirectories) -> Result<Vec<St
 /// safe), or `unproven` (neither is proved; only a same-id recheck may decide). Persisted
 /// additively as `reached_target`; the older `reached_pane` field maps `unproven` to `yes`
 /// so an older reader, which treats every non-`yes` answer as "send it again", never invites
-/// a blind resend of an unproven prompt. New readers read `reached_target` first.
+/// a blind resend of an unproven prompt. New readers read `reached_target` first. Reading
+/// the legacy field back is conservative the other way: a legacy `yes` is proven, but a
+/// legacy `no` with no `reached_target` is only unproven, because the binary writers that
+/// wrote it collapsed unproven into `no` — treating it as proven-not would invite the
+/// duplicate resend the three-state verdict exists to prevent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReachedTarget {
     /// The prompt's text is proved in the target pane.
@@ -978,8 +982,9 @@ impl ReachedTarget {
     }
 
     /// Read a document's verdict: `reached_target` when present, else the legacy
-    /// `reached_pane` (`yes` is proven, `no` is proven-not, anything else unproven), else
-    /// `None` for a filing that records no verdict.
+    /// `reached_pane` (`yes` is proven; `no` and anything else are unproven, because a
+    /// legacy `no` also covered the unproven cases), else `None` for a filing that
+    /// records no verdict.
     #[must_use]
     pub fn from_document(document: &Map<String, Value>) -> Option<Self> {
         match document.get("reached_target").and_then(Value::as_str) {
@@ -990,10 +995,26 @@ impl ReachedTarget {
         }
         match document.get("reached_pane").and_then(Value::as_str) {
             Some("yes") => Some(Self::Proven),
-            Some("no") => Some(Self::ProvenNot),
             Some(_) => Some(Self::Unproven),
             None => None,
         }
+    }
+
+    /// Whether a document's reach record predates the three-state verdict: no valid
+    /// `reached_target`, or a recheck's verdict recorded over such a filing, which
+    /// carries `reached_legacy` so the provenance survives the recording. A legacy
+    /// record's recheck may prove arrival but never non-arrival: its stamps were not
+    /// recorded to the three-state standard, so absence of evidence on it is not
+    /// evidence of absence.
+    #[must_use]
+    pub fn is_legacy(document: &Map<String, Value>) -> bool {
+        if document.get("reached_legacy") == Some(&Value::Bool(true)) {
+            return true;
+        }
+        !matches!(
+            document.get("reached_target").and_then(Value::as_str),
+            Some("proven" | "proven_not" | "unproven")
+        )
     }
 
     /// Record this verdict on a failed item with its evidence, in both the three-state
@@ -1005,12 +1026,14 @@ impl ReachedTarget {
     }
 }
 
-/// The verdict a recovered inflight item's own stamps prove (#2874
-/// agentctl-send-pending-no-recipient): a confirmed input stamp (`paste_written_at`,
-/// `key_sent_at`, `prompt_written_at`, as a drain's `note_input_written` records) proves the
-/// text reached the pane; a paste that started with no confirmed write, or an untracked
-/// item, proves neither way. A provably untyped item never reaches this: it is repended.
-fn recovered_reach(document: &Map<String, Value>) -> (ReachedTarget, String) {
+/// The verdict an item's own stamps prove (#2874 agentctl-send-pending-no-recipient):
+/// a confirmed input stamp (`paste_written_at`, `key_sent_at`, `prompt_written_at`, as a
+/// drain's `note_input_written` records) proves the text reached the pane; a paste that
+/// started with no confirmed write, or an untracked item, proves neither way. Read by
+/// inflight recovery and by the out-of-attempts filing, whose earlier attempts left the
+/// same stamps. A provably untyped item never reaches this in recovery: it is repended.
+#[must_use]
+pub fn recovered_reach(document: &Map<String, Value>) -> (ReachedTarget, String) {
     if document.contains_key("prompt_written_at") {
         (
             ReachedTarget::Proven,
@@ -1734,6 +1757,41 @@ mod tests {
         enqueue(root, Some(id), serialize, &Blocking, |id| {
             plain_item(id, "hello")
         })
+    }
+
+    #[test]
+    fn a_legacy_reached_pane_no_without_reached_target_reads_unproven() {
+        // #2874/#2875 G1: the binary writers collapsed unproven into `no`, so a legacy
+        // `no` must never read as proven-not (safe to resend); a legacy `yes` was only
+        // ever written on proof and stays proven. `reached_target`, when present, wins.
+        let document = |value: Value| value.as_object().unwrap().clone();
+        assert_eq!(
+            ReachedTarget::from_document(&document(json!({"reached_pane": "no"}))),
+            Some(ReachedTarget::Unproven)
+        );
+        assert_eq!(
+            ReachedTarget::from_document(&document(json!({"reached_pane": "yes"}))),
+            Some(ReachedTarget::Proven)
+        );
+        assert_eq!(
+            ReachedTarget::from_document(&document(
+                json!({"reached_target": "proven_not", "reached_pane": "yes"})
+            )),
+            Some(ReachedTarget::ProvenNot)
+        );
+        assert_eq!(
+            ReachedTarget::from_document(&document(json!({"text": "no verdict"}))),
+            None
+        );
+        assert!(ReachedTarget::is_legacy(&document(
+            json!({"reached_pane": "no"})
+        )));
+        assert!(ReachedTarget::is_legacy(&document(
+            json!({"reached_target": "unproven", "reached_legacy": true})
+        )));
+        assert!(!ReachedTarget::is_legacy(&document(
+            json!({"reached_target": "unproven"})
+        )));
     }
 
     #[test]

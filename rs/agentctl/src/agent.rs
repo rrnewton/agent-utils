@@ -4122,9 +4122,14 @@ pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
 /// Recheck a failed filing's arrival evidence (#2874/#2875): the harness transcript first,
 /// then the filing's own input stamps and one look at the target's composer now. Returns
 /// the transcript proof when it proves delivery, else the three-state verdict: only
-/// proven-not lets a same-id resend requeue. A filing that predates reach records can
-/// prove arrival (a transcript entry, the prompt in the composer) but never non-arrival
-/// from its stamps, so its unproven verdict stands.
+/// proven-not lets a same-id resend requeue. A legacy filing — one whose reach record
+/// predates the three-state verdict, a legacy `reached_pane: "no"` included — can prove
+/// arrival (a transcript entry, the prompt in the composer, its stamps) but never
+/// non-arrival from absence: its stamps were not recorded to the standard a proven-not
+/// verdict needs, so a computed proven-not stands down to unproven — positive
+/// wrong-pane evidence (a peer newly showing the prompt) is arrival evidence and
+/// still decides — and a legacy proven verdict is never talked down by a later
+/// unreadable composer.
 pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -4162,21 +4167,53 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         detail,
         probable_misroute,
     );
-    // A pre-record filing's "nothing was typed" would be an assumption, not a proof: its
-    // drain never stamped what it typed. Arrival can still be proved above; non-arrival
-    // cannot, so the verdict stays unproven.
-    if agent_queue::queue::ReachedTarget::from_document(document).is_none()
-        && !explicit_typing
-        && reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot
-    {
-        return (
-            None,
-            Reach::unproven(format!(
-                "this filing predates reach records and its stamps cannot prove non-arrival; \
-                 {}",
+    // A legacy filing's proven-not would be an assumption, not a proof: its drain
+    // stamped what it typed to the binary standard whose `no` also covered unproven
+    // cases (or stamped nothing at all). Arrival can still be proved above and by the
+    // stamps; non-arrival cannot, so the verdict stands down to unproven however the
+    // composer reads now. A legacy proven verdict (a legacy `yes`) is likewise sticky:
+    // it was proof when recorded, and a composer nobody can read now does not unprove
+    // it. The standing-down keeps the reach's stamps and typing record as weighed, and
+    // marks the verdict legacy so recording it cannot launder the filing into a
+    // three-state record a later recheck would trust for non-arrival.
+    if agent_queue::queue::ReachedTarget::is_legacy(document) {
+        let recorded = agent_queue::queue::ReachedTarget::from_document(document);
+        if recorded == Some(agent_queue::queue::ReachedTarget::Proven)
+            && reach.verdict != agent_queue::queue::ReachedTarget::Proven
+        {
+            let evidence = document
+                .get("reached_pane_evidence")
+                .and_then(Value::as_str)
+                .filter(|evidence| !evidence.is_empty())
+                .map_or_else(|| reach.evidence.clone(), str::to_owned);
+            let mut sticky = Reach::yes(evidence);
+            sticky.written = reach.written;
+            sticky.typing_began = reach.typing_began;
+            sticky.legacy = true;
+            return (None, sticky);
+        }
+        // Positive wrong-pane evidence is the one proven-not a legacy recheck may
+        // keep: a peer pane newly showing the prompt proves it went elsewhere, which
+        // is arrival evidence, not an absence read as proof. A legacy misroute
+        // verdict with no fresh peer (the old uncertain-peer quarantine) proves
+        // nothing and stands down like any other legacy proven-not.
+        if reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot
+            && reach.reached_other.is_none()
+        {
+            let mut downgraded = Reach::unproven(format!(
+                "this filing's reach record predates the three-state verdict and cannot \
+                 prove non-arrival; {}",
                 reach.evidence
-            )),
-        );
+            ));
+            downgraded.reached_other = reach.reached_other;
+            downgraded.written = reach.written;
+            downgraded.typing_began = reach.typing_began;
+            downgraded.legacy = true;
+            return (None, downgraded);
+        }
+        let mut reach = reach;
+        reach.legacy = true;
+        return (None, reach);
     }
     (None, reach)
 }
@@ -4209,6 +4246,7 @@ pub(crate) fn requeue_failed_id(
         "reached_pane",
         "reached_pane_evidence",
         "reached_other",
+        "reached_legacy",
         "misroutes",
         "typing_began",
         "paste_written_at",
@@ -5966,6 +6004,11 @@ pub(crate) struct Reach {
     pub(crate) written: Map<String, Value>,
     /// Whether typing began (`paste_started_at` was stamped).
     pub(crate) typing_began: bool,
+    /// Whether the filing this verdict rechecks predates the three-state record
+    /// ([`agent_queue::queue::ReachedTarget::is_legacy`]): recording the verdict then
+    /// also records `reached_legacy`, so a later recheck still knows the filing's
+    /// stamps cannot prove non-arrival.
+    pub(crate) legacy: bool,
 }
 
 impl Reach {
@@ -5976,6 +6019,7 @@ impl Reach {
             reached_other: None,
             written: Map::new(),
             typing_began: true,
+            legacy: false,
         }
     }
     fn no(evidence: String) -> Self {
@@ -5985,6 +6029,7 @@ impl Reach {
             reached_other: None,
             written: Map::new(),
             typing_began: false,
+            legacy: false,
         }
     }
     pub(crate) fn unproven(evidence: String) -> Self {
@@ -5994,6 +6039,7 @@ impl Reach {
             reached_other: None,
             written: Map::new(),
             typing_began: true,
+            legacy: false,
         }
     }
 
@@ -6018,6 +6064,9 @@ impl Reach {
         }
         if self.typing_began {
             document.insert("typing_began".to_owned(), Value::Bool(true));
+        }
+        if self.legacy {
+            document.insert("reached_legacy".to_owned(), Value::Bool(true));
         }
     }
 }
@@ -7330,7 +7379,11 @@ pub(crate) fn store_shown(item: &mut Value, identifier: &str) {
 /// File the untyped prompt at `path` (pending, or claimed in `inflight/`) in `failed/` with
 /// `detail` as its delivery error and quarantine error, and `outcome` (`invalid_message`: nothing
 /// of it was ever typed; `possibly_submitted`: earlier attempts may have been) (#2804). The
-/// prompts behind it are not held.
+/// prompts behind it are not held. The filing records its reach verdict (#2874/#2875) so
+/// its receipt and sender notice decide the resend from the record, never from a pane
+/// someone is told to read: text that can never be typed is proven-not; an
+/// out-of-attempts filing takes the verdict its earlier attempts' stamps prove
+/// ([`agent_queue::queue::recovered_reach`]), unproven when they prove neither way.
 fn file_undelivered(
     directories: &QueueDirectories,
     path: &Path,
@@ -7338,6 +7391,41 @@ fn file_undelivered(
     detail: &str,
     outcome: &str,
 ) -> AgentResult<()> {
+    // The verdict is weighed from the stamps as they stand, before the claim stamps
+    // below are cleared; the confirmed-write stamps stay on the filing for a recheck.
+    let typing_began = document.contains_key("typing_began")
+        || document.contains_key("paste_started_at")
+        || ["paste_written_at", "key_sent_at", "prompt_written_at"]
+            .iter()
+            .any(|stamp| document.contains_key(*stamp));
+    let (verdict, evidence) = if agent_queue::text::is_undeliverable(detail) {
+        (
+            agent_queue::queue::ReachedTarget::ProvenNot,
+            "nothing was typed into the target pane: the prompt text can never be typed".to_owned(),
+        )
+    } else if agent_queue::text::is_out_of_attempts(detail) {
+        match agent_queue::queue::recovered_reach(&document).0 {
+            agent_queue::queue::ReachedTarget::Proven => (
+                agent_queue::queue::ReachedTarget::Proven,
+                "an earlier attempt recorded Herdr confirming its input in the target \
+                 pane; filed when its delivery attempts ran out"
+                    .to_owned(),
+            ),
+            _ => (
+                agent_queue::queue::ReachedTarget::Unproven,
+                "its delivery attempts ran out and its stamps do not prove whether \
+                 earlier attempts reached the target pane"
+                    .to_owned(),
+            ),
+        }
+    } else if outcome == "invalid_message" {
+        (
+            agent_queue::queue::ReachedTarget::ProvenNot,
+            "nothing was typed into the target pane".to_owned(),
+        )
+    } else {
+        agent_queue::queue::recovered_reach(&document)
+    };
     for stamp in [
         "possibly_submitted",
         "inflight_at",
@@ -7353,6 +7441,10 @@ fn file_undelivered(
     }
     document.insert("delivery_error".to_owned(), json!(detail));
     document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+    verdict.record(&mut document, &evidence);
+    if typing_began {
+        document.insert("typing_began".to_owned(), Value::Bool(true));
+    }
     atomic_json(path, &Value::Object(document))?;
     let filename = path
         .file_name()

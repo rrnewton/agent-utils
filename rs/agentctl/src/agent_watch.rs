@@ -6248,9 +6248,11 @@ fn sweep_paste_backstop(
 /// old its filing (#2874: no lookback — a watcher down longer than the old six-hour
 /// window still owes the notice, and its ledger key is kept while the filing exists):
 /// what it was, why, and what to do next (#720 agentctl-muse-stale-draft). Such a prompt
-/// is never typed again by itself, so without a notice it is simply lost. An uncertain
-/// quarantine (the prompt cannot be attributed) may have been delivered, so its notice
-/// says to read the target pane before resending instead of how to send it again (#1427
+/// is never typed again by itself, so without a notice it is simply lost. The resend
+/// decision comes from the filing's recorded reach verdict (#2875): proven-not resends,
+/// proven never does, and unproven — an uncertain quarantine (the prompt cannot be
+/// attributed) or a filing from before verdicts were recorded — goes through the
+/// same-id recheck, never a pane someone is told to read (#1427
 /// agentctl-misroute-false-positive). The notice goes to the coordinator as a priority
 /// sender. Returns a row for each such prompt, for the pass report.
 fn report_quarantines(
@@ -6309,11 +6311,13 @@ fn report_quarantines(
             )
         };
         // An unattributable quarantine is uncertain: the prompt may in fact have been
-        // delivered to its target, so the sender is told to look before resending, never
-        // to send it again blind, which duplicates a delivered request (#1427
+        // delivered to its target, so the sender is never told to send it again blind,
+        // which duplicates a delivered request (#1427
         // agentctl-misroute-false-positive).
         // A filing that records whether the text reached the target pane (#2875) says so, and
-        // the resend follows from it; only an older filing falls back to the guesses below.
+        // the resend follows from it. A filing from before verdicts were recorded decides
+        // nothing either way, so it takes the unproven path: the same-id recheck, which
+        // re-reads arrival evidence before requeueing.
         let text = if let Some((answer, evidence)) = reached_pane {
             if answer == "yes" {
                 format!(
@@ -6340,14 +6344,19 @@ fn report_quarantines(
         } else if error.contains("cannot be attributed") {
             format!(
                 "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                 MISROUTE: {id}, beginning \"{excerpt}\". Why: {error}. It may have been \
-                 delivered: read the target pane before resending."
+                 MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: {error}. \
+                 Whether it reached {agent}'s pane is unproven: this filing does not record a \
+                 verdict. Do not send it again under a new id; resending under this same id \
+                 rechecks arrival before requeueing (`agentctl receipt {agent} {id}` shows it)."
             )
         } else {
             format!(
                 "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                 MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: {error}. It \
-                 may have reached another pane, or no agent at all. {resend}"
+                 MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: {error}. \
+                 Whether it reached {agent}'s pane is unproven: this filing does not record a \
+                 verdict (it may have reached another pane, or no agent at all). Do not send \
+                 it again under a new id; resending under this same id rechecks arrival \
+                 before requeueing (`agentctl receipt {agent} {id}` shows it)."
             )
         };
         let message_id = format!("agent-watch-quarantine-{:016x}", stable_hash(&key));
@@ -6536,8 +6545,9 @@ fn report_sender_states(
 
 /// The notice a sender gets about its prompt to `agent` filed possibly submitted (#2874
 /// agentctl-send-pending-no-recipient): why, and whether the text reached the target pane
-/// (#2875), which decides the resend: `yes` never resends, `no` resends, and a filing made before
-/// drains recorded it says to read the target first.
+/// (#2875), which decides the resend: `yes` never resends, `no` resends, and `unproven` —
+/// or a filing made before drains recorded a verdict — resends only under the same id,
+/// which rechecks arrival before requeueing.
 fn possibly_submitted_notice(
     agent: &str,
     id: &str,
@@ -6673,23 +6683,81 @@ fn report_undelivered(
             rows.push(row);
             continue;
         }
-        let what = if agent_queue::text::is_out_of_attempts(error) {
-            format!(
-                "ran out of delivery attempts and will not be retried: {id}, filed {age} min ago, \
-                 beginning \"{excerpt}\". Why: {error}. Earlier attempts may have reached \
-                 {agent}: read its pane before sending it again."
+        // The resend decision comes from the filing's recorded reach verdict (#2875):
+        // proven-not resends, proven never does, and unproven — or a filing from
+        // before verdicts were recorded — resends only under the same id, whose
+        // recheck decides. An undeliverable filing's kind is itself the recorded
+        // proof that nothing was typed, so a pre-verdict one keeps the resend
+        // guidance its kind earns.
+        let (what, kept) = if agent_queue::text::is_out_of_attempts(error) {
+            let opening = format!(
+                "ran out of delivery attempts and will not be retried: {id}, filed {age} min \
+                 ago, beginning \"{excerpt}\". Why: {error}."
+            );
+            let decision = match reached_pane {
+                Some((answer, evidence)) if answer == "yes" => format!(
+                    "It reached {agent}'s pane: {evidence}. Do not send it again: a second \
+                     copy would duplicate it. `agentctl receipt {agent} {id}` shows it."
+                ),
+                Some((answer, evidence)) if answer == "unproven" => format!(
+                    "Whether it reached {agent}'s pane is unproven: {evidence}. Do not send \
+                     it again under a new id; send it again under this same id, which \
+                     rechecks arrival before requeueing. `agentctl receipt {agent} {id}` \
+                     shows it."
+                ),
+                Some((_, evidence)) => format!(
+                    "It did not reach {agent}'s pane: {evidence}. Send it again under this \
+                     same id."
+                ),
+                None => format!(
+                    "This filing does not record whether it reached {agent}'s pane. Do not \
+                     send it again under a new id; send it again under this same id, which \
+                     rechecks arrival before requeueing. `agentctl receipt {agent} {id}` \
+                     shows it."
+                ),
+            };
+            (
+                format!("{opening} {decision}"),
+                format!(
+                    "Its exact text is kept in {} (raw_text, else text).",
+                    path.display()
+                ),
             )
         } else {
-            format!(
-                "was not delivered and will not be retried: {id}, filed {age} min ago, beginning \
-                 \"{excerpt}\". Why: {error}. Nothing of it was typed, and the messages behind it \
-                 were delivered in order."
+            let decision = match reached_pane {
+                Some((answer, evidence)) if answer == "yes" => format!(
+                    "It reached {agent}'s pane: {evidence}. Do not send it again: a second \
+                     copy would duplicate it. `agentctl receipt {agent} {id}` shows it."
+                ),
+                Some((answer, evidence)) if answer == "unproven" => format!(
+                    "Whether it reached {agent}'s pane is unproven: {evidence}. Do not send \
+                     it again under a new id; send it again under this same id, which \
+                     rechecks arrival before requeueing. `agentctl receipt {agent} {id}` \
+                     shows it."
+                ),
+                _ => "Nothing of it was typed, and the messages behind it were delivered in \
+                     order."
+                    .to_owned(),
+            };
+            let kept = match reached_pane {
+                Some((answer, _)) if answer == "yes" || answer == "unproven" => format!(
+                    "Its exact text is kept in {} (raw_text, else text).",
+                    path.display()
+                ),
+                _ => format!(
+                    "Its exact text is kept in {} (raw_text, else text); fix it and send it \
+                     again.",
+                    path.display()
+                ),
+            };
+            (
+                format!(
+                    "was not delivered and will not be retried: {id}, filed {age} min ago, \
+                     beginning \"{excerpt}\". Why: {error}. {decision}"
+                ),
+                kept,
             )
         };
-        let kept = format!(
-            "Its exact text is kept in {} (raw_text, else text); fix it and send it again.",
-            path.display()
-        );
         // The sender is told on its own unless it is the agent itself or the one the
         // coordinator notice reaches anyway (a coordinator that sent it gets one notice).
         let route = notice_route(agent, &BTreeSet::new(), options);
@@ -8931,6 +8999,8 @@ mod tests {
 
     #[test]
     fn an_out_of_attempts_filing_is_told_to_its_sender_and_the_coordinator() {
+        // #2875 G3: a pre-verdict out-of-attempts filing decides nothing, so its
+        // notice gives the same-id recheck, never a pane to read.
         let options = options();
         let mut state = WatchState::default();
         let mut notifier = RecordingNotifier::default();
@@ -8945,9 +9015,55 @@ mod tests {
         for (_, text, _) in &notifier.sent {
             assert!(text.contains("ran out of delivery attempts"), "{text}");
             assert!(
-                text.contains("read its pane before sending it again"),
+                text.contains("does not record whether it reached"),
                 "{text}"
             );
+            assert!(text.contains("under this same id"), "{text}");
+            assert!(text.contains("rechecks arrival"), "{text}");
+            assert!(!text.contains("read its pane"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_out_of_attempts_notice_decides_from_the_recorded_verdict() {
+        // #2875 G3: proven-not resends under the same id; unproven rechecks.
+        let options = options();
+        for (answer, evidence, expect, absent) in [
+            (
+                "no",
+                "nothing was typed",
+                "Send it again under this same id",
+                "is unproven",
+            ),
+            (
+                "unproven",
+                "its stamps do not prove arrival",
+                "rechecks arrival before requeueing",
+                "It did not reach",
+            ),
+            (
+                "yes",
+                "Herdr confirmed the paste",
+                "Do not send it again",
+                "Send it again under this same id",
+            ),
+        ] {
+            let mut state = WatchState::default();
+            let mut notifier = RecordingNotifier::default();
+            let mut spent = filing(
+                "spent",
+                "out_of_attempts: message spent reached the maximum delivery-attempt \
+                 count (3 >= 3); it will not be retried",
+            );
+            spent.reached_pane = Some((answer.to_owned(), evidence.to_owned()));
+            let mut probe = filing_probe(vec![spent]);
+            watch_agents_once(&mut probe, &mut notifier, &mut state, 1_060.0, &options);
+            assert_eq!(notifier.sent.len(), 2, "{answer}: {:?}", notifier.sent);
+            for (_, text, _) in &notifier.sent {
+                assert!(text.contains(expect), "{answer}: {text}");
+                assert!(!text.contains(absent), "{answer}: {text}");
+                assert!(!text.contains("read its pane"), "{answer}: {text}");
+            }
         }
     }
 
@@ -10561,27 +10677,28 @@ mod tests {
             lane.contains("Why: pane wJ:pGY: PROBABLE MISROUTE"),
             "{lane}"
         );
+        // A pre-verdict quarantine decides nothing: the notice gives the same-id
+        // recheck, whose fresh-peer evidence can still requeue it (#2875 G3).
+        assert!(lane.contains("is unproven"), "{lane}");
         assert!(
-            lane.contains(
-                "`jq -r .text /r/agents/coord5/queue/failed/lane-1.json > FILE && agentctl send \
-                 coord5 --file FILE`"
-            ),
+            lane.contains("resending under this same id rechecks arrival"),
             "{lane}"
         );
+        assert!(lane.contains("agentctl receipt coord5 lane-1"), "{lane}");
+        assert!(!lane.contains("jq -r .text"), "{lane}");
         let chat = &notifier.sent[2].1;
-        assert!(
-            chat.contains("the owner can send it again in chat"),
-            "{chat}"
-        );
+        assert!(chat.contains("is unproven"), "{chat}");
+        assert!(chat.contains("agentctl receipt coord5 chat-9"), "{chat}");
         assert_eq!(notifier.urgent.len(), 3);
         watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
         assert_eq!(notifier.sent.len(), 3, "each quarantine is reported once");
     }
 
     #[test]
-    fn an_uncertain_quarantine_tells_the_sender_to_read_the_target_pane_before_resending() {
+    fn an_uncertain_quarantine_tells_the_sender_to_recheck_not_to_read_a_pane() {
         // #1427 agentctl-misroute-false-positive: an unattributable prompt may in fact
         // have been delivered, so the sender must not be told to send it again blind.
+        // #2875 G3: the decision procedure is the same-id recheck, never reading a pane.
         let options = options();
         let mut state = WatchState::default();
         let mut notifier = RecordingNotifier::default();
@@ -10604,12 +10721,17 @@ mod tests {
         watch_agents_once(&mut probe, &mut notifier, &mut state, 100_000.0, &options);
         assert_eq!(notifier.sent.len(), 1);
         let text = &notifier.sent[0].1;
+        assert!(text.contains("is unproven"), "{text}");
         assert!(
-            text.contains("may have been delivered: read the target pane before resending"),
+            text.contains("resending under this same id rechecks arrival"),
             "{text}"
         );
-        assert!(!text.contains("will not be retried"), "{text}");
-        assert!(!text.contains("send it again"), "{text}");
+        assert!(text.contains("agentctl receipt coord5 lane-9"), "{text}");
+        assert!(!text.contains("read the target pane"), "{text}");
+        assert!(
+            text.contains("Do not send it again under a new id"),
+            "{text}"
+        );
     }
 
     #[derive(Default)]

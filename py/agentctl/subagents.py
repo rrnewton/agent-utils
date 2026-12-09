@@ -159,10 +159,14 @@ def _collect_tokens(value: object, parent: str, tokens: list[str], ids: list[str
     if isinstance(value, dict):
         for key, item in value.items():
             if _is_token_key(key):
-                if isinstance(item, str) and item:
+                # A value already in marker form (#2874 recipient stamps, receipts)
+                # is public by construction: collecting it as a token would mark
+                # the marker itself and break idempotence.
+                if isinstance(item, str) and item and not _MARKER.fullmatch(item):
                     tokens.append(item)
             elif _is_token_list_key(key) and isinstance(item, list):
-                tokens.extend(v for v in item if isinstance(v, str))
+                tokens.extend(
+                    v for v in item if isinstance(v, str) and not _MARKER.fullmatch(v))
             elif key == "chain" and isinstance(item, list):
                 tokens.extend(v for v in item if isinstance(v, str) and _loader_valid(v))
             elif "token" in _normalized_key(key):
@@ -263,15 +267,19 @@ def redact_token_values(value: object) -> object:
             out: dict[str, object] = {}
             for key, sub in item.items():
                 if _is_token_key(key) and isinstance(sub, str) and sub:
-                    out[key] = token_marker(sub)
+                    # token_display, never token_marker: a value already in
+                    # marker form (a printed recipient_token stamp) stays itself,
+                    # so redaction is idempotent and the printed marker still
+                    # matches its token (#2874 G2).
+                    out[key] = token_display(sub)
                 elif (_is_token_list_key(key) or key == "chain" or "token" in _normalized_key(key)) and isinstance(sub, list):
                     out[key] = [
-                        token_marker(v) if isinstance(v, str) and (_is_token_list_key(key) or _loader_valid(v))
+                        token_display(v) if isinstance(v, str) and (_is_token_list_key(key) or _loader_valid(v))
                         else walk(v, key, own)
                         for v in sub
                     ]
                 elif "token" in _normalized_key(key) and isinstance(sub, str) and _loader_valid(sub):
-                    out[key] = token_marker(sub)
+                    out[key] = token_display(sub)
                 elif key == "archive" and isinstance(sub, str):
                     out[key] = _redact_archive(_scrub_string(sub, unique, own), own, unique)
                 else:

@@ -347,7 +347,7 @@ fn a_prompt_set_aside_at_the_pending_bound_tells_its_sender_to_resend() {
 }
 
 #[test]
-fn an_old_filing_without_reached_pane_says_to_read_the_target_first() {
+fn an_old_filing_without_reached_pane_tells_its_sender_to_recheck() {
     // #2874 MUST (a), old to new: a filing made before drains recorded reached_pane still tells
     // its sender, saying what it does not know.
     let options = options();

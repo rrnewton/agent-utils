@@ -157,3 +157,23 @@ notices ride on.
   showed the prompt) additively beside the three-state
   `reached_target` verdict of #2874
   agentctl-send-pending-no-recipient.
+- Legacy verdicts read conservatively (G1): a legacy
+  `reached_pane: "yes"` is proven, but a legacy `"no"` without
+  `reached_target` reads unproven, because the binary writers
+  collapsed unproven into `no`. A recheck on a legacy record may
+  prove arrival (transcript proof reclassifies it delivered) but
+  never non-arrival from absence; positive wrong-pane evidence
+  (a peer newly showing the prompt) still decides.
+- Every notice decides the resend from the recorded verdict
+  (G3): proven-not resends, proven never does, and unproven or
+  pre-verdict filings — the uncertain quarantine and the
+  out-of-attempts filing included, whose filings now record
+  reach (undeliverable text is proven-not; out of attempts takes
+  its stamps' verdict, else unproven) — take the same-id
+  recheck. No notice (watcher, sender, owner alarm) instructs
+  reading a pane as the decision procedure.
+- The Python transcript proof reads the scrollback tail when the
+  prompt has scrolled past the visible screen (G4), so a prompt
+  taken into a turn with more than a screen of output still
+  proves arrival and reclassifies, as the Rust harness-transcript
+  proof does.

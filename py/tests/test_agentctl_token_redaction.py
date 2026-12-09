@@ -478,6 +478,55 @@ def test_display_path_masks_only_the_generation_component() -> None:
         f"/r/.revives/{token_marker('abc123xy')}/new/agent.json")
 
 
+def test_printed_recipient_token_marker_is_not_marked_twice() -> None:
+    # #2874 G2: a recipient_token stamp is already the marker. Printing it must
+    # keep that exact marker (the Rust edition's marker for the same token),
+    # so token_matches still accepts it as the expected token.
+    from agentctl.agent import token_marker as agent_token_marker
+
+    marker = token_marker(FAKE_TOKEN)
+    assert agent_token_marker(FAKE_TOKEN) == marker
+    shown = redact_token_values({
+        "message_id": "m1",
+        "recipient_agent": "worker",
+        "recipient_token": marker,
+        "token": FAKE_TOKEN,
+    })
+    assert isinstance(shown, dict)
+    assert shown["recipient_token"] == marker
+    assert shown["token"] == marker
+    assert token_matches(str(shown["recipient_token"]), FAKE_TOKEN)
+
+
+def test_redaction_is_idempotent_on_marker_carrying_documents() -> None:
+    # #2874 G2: redact(redact(x)) == redact(x), markers in token fields, token
+    # lists, prose, and archive paths included.
+    marker = token_marker(FAKE_TOKEN)
+    other_marker = token_marker(OTHER_TOKEN)
+    document = {
+        "name": "worker",
+        "token": FAKE_TOKEN,
+        "recipient_token": marker,
+        "former_tokens": [OTHER_TOKEN, other_marker],
+        "chain": [FAKE_TOKEN],
+        "archive": f"/r/archive/worker-{marker}",
+        "record": f"/r/archive/worker-{FAKE_TOKEN}/queue/failed/m1.json",
+        "detail": f"expected token {marker} for worker-{FAKE_TOKEN} in archive/worker-{marker}",
+        "message_id": "m1-identifier",
+        "nested": [{"recipient_token": marker, "note": f"marker {marker} stays"}],
+    }
+    once = redact_token_values(document)
+    twice = redact_token_values(once)
+    assert twice == once
+    shown = json.dumps(once)
+    assert FAKE_TOKEN not in shown
+    assert OTHER_TOKEN not in shown
+    assert token_marker(marker) not in shown
+    assert isinstance(once, dict)
+    assert once["recipient_token"] == marker
+    assert once["former_tokens"] == [other_marker, other_marker]
+
+
 def test_token_shape_table_copies_stay_byte_identical() -> None:
     """Each crate packages its own copy of the shape table (#2743).
 

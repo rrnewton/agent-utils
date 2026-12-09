@@ -2504,7 +2504,10 @@ def _remove_claim_lock(inflight: str, filename: str) -> None:
 #: (a resend would duplicate it), ``proven_not`` (a resend is safe), or ``unproven``
 #: (only a same-id recheck may decide). The legacy ``reached_pane`` field maps
 #: ``unproven`` to ``"yes"`` so older readers never invite a blind resend; new readers
-#: read ``reached_target`` first. Mirrors the Rust edition's ``ReachedTarget``.
+#: read ``reached_target`` first. Reading the legacy field back is conservative the
+#: other way: a legacy ``"yes"`` is proven, but a legacy ``"no"`` with no
+#: ``reached_target`` is only unproven, because the binary writers that wrote it
+#: collapsed unproven into ``"no"``. Mirrors the Rust edition's ``ReachedTarget``.
 REACHED_PROVEN = "proven"
 REACHED_PROVEN_NOT = "proven_not"
 REACHED_UNPROVEN = "unproven"
@@ -2526,16 +2529,29 @@ def reached_target_of(document: dict[str, object]) -> str | None:
     legacy = document.get("reached_pane")
     if legacy == "yes":
         return REACHED_PROVEN
-    if legacy == "no":
-        return REACHED_PROVEN_NOT
     if isinstance(legacy, str):
+        # A legacy "no" also covered the unproven cases, so it proves nothing.
         return REACHED_UNPROVEN
     return None
 
 
+def _is_legacy_reach(document: dict[str, object]) -> bool:
+    """Whether a reach record predates the three-state verdict (#2874/#2875).
+
+    No valid ``reached_target``, or a recheck's verdict recorded over such a
+    filing, which carries ``reached_legacy`` so the provenance survives the
+    recording. A legacy record's recheck may prove arrival but never
+    non-arrival from absence.
+    """
+    if document.get("reached_legacy") is True:
+        return True
+    return document.get("reached_target") not in (
+        REACHED_PROVEN, REACHED_PROVEN_NOT, REACHED_UNPROVEN)
+
+
 def _record_reach(
     document: dict[str, object], verdict: str, evidence: str, pane: str, *,
-    reached_other: str | None = None, typing_began: bool = False,
+    reached_other: str | None = None, typing_began: bool = False, legacy: bool = False,
 ) -> None:
     """Record a reach verdict on a failed item, in both persisted shapes (#2875)."""
     document["reached_target"] = verdict
@@ -2546,6 +2562,8 @@ def _record_reach(
         document["reached_other"] = reached_other
     if typing_began:
         document["typing_began"] = True
+    if legacy:
+        document["reached_legacy"] = True
 
 
 def _fresh_peer_in(detail: str) -> str | None:
@@ -2555,13 +2573,26 @@ def _fresh_peer_in(detail: str) -> str | None:
     return fresh[0] if len(fresh) == 1 else None
 
 
+#: Scrollback tail a transcript proof reads when the visible screen does not
+#: show the prompt (#2875 G4): a prompt taken into a turn with more output
+#: than the visible screen holds has scrolled its echo past the visible rows,
+#: where the Rust edition's harness-transcript proof still finds it. The
+#: scrollback tail is this edition's reach for the same proof.
+_SCROLLBACK_PROOF_LINES = 4000
+
+
 def _composer_state(
     client: HerdrClient, info: AgentPaneInfo, typed: str,
 ) -> tuple[bool | None, bool]:
-    """``(composer holds the prompt, transcript region shows it)`` from one screen read.
+    """``(composer holds the prompt, transcript region shows it)`` for one target.
 
-    ``None`` for the composer when the screen cannot be read or no composer is
-    recognisable: unreadable proves nothing either way.
+    The composer is read from the visible screen, where it sits. The
+    transcript region is read there first and, when the prompt is not in it,
+    in the scrollback tail: a taken prompt whose turn produced more than a
+    screen of output has scrolled out of the visible rows but not out of
+    scrollback (#2875 G4). ``None`` for the composer when the visible screen
+    cannot be read or no composer is recognisable: unreadable proves nothing
+    either way, and no scrollback read is attempted then.
     """
     from agentctl.submission import _composer_is_this_text, _transcript_count, composer_view
 
@@ -2572,7 +2603,21 @@ def _composer_state(
     view = composer_view(info.agent or "", screen)
     if view is None:
         return None, False
-    return _composer_is_this_text(view, typed), _transcript_count(view, typed) > 0
+    holds = _composer_is_this_text(view, typed)
+    if _transcript_count(view, typed) > 0:
+        return holds, True
+    try:
+        scrollback = client.read(
+            info.pane_id, source="recent-unwrapped", lines=_SCROLLBACK_PROOF_LINES)
+        if not scrollback:
+            scrollback = client.read(
+                info.pane_id, source="recent", lines=_SCROLLBACK_PROOF_LINES)
+    except (HerdrUnavailable, AgentDeliveryError, OSError):
+        return holds, False
+    scroll_view = composer_view(info.agent or "", scrollback)
+    if scroll_view is not None and _transcript_count(scroll_view, typed) > 0:
+        return holds, True
+    return holds, False
 
 
 def _reached_pane(
@@ -2646,9 +2691,15 @@ def arrival_recheck(
 ) -> tuple[str | None, str, str]:
     """Recheck a failed filing's arrival evidence (#2874/#2875).
 
-    Returns ``(proof, verdict, evidence)``: the screen-transcript proof when the
-    target shows the prompt taken, else the three-state verdict. Only
-    ``proven_not`` lets a same-id resend requeue.
+    Returns ``(proof, verdict, evidence)``: the transcript proof when the
+    target shows the prompt taken (visible screen or scrollback tail), else
+    the three-state verdict. Only ``proven_not`` lets a same-id resend
+    requeue. A legacy filing — whose reach record predates the three-state
+    verdict, a legacy ``reached_pane: "no"`` included — may prove arrival but
+    never non-arrival from absence: a computed ``proven_not`` stands down to
+    ``unproven`` unless positive wrong-pane evidence (a peer newly showing
+    the prompt) decides it, and a legacy proven verdict is never talked down
+    by a later unreadable composer.
     """
     typed = str(document.get("typed_as") or document.get("text") or "")
     holds, in_transcript = _composer_state(client, info, typed)
@@ -2659,7 +2710,7 @@ def arrival_recheck(
             f"pane {info.pane_id} shows the prompt above its composer, taken",
         )
     detail = str(document.get("delivery_error") or "")
-    verdict, evidence, _other = _reached_pane(
+    verdict, evidence, other = _reached_pane(
         client, info, typed, document, detail,
         probable_misroute=document.get("probable_misroute") is True,
     )
@@ -2669,16 +2720,15 @@ def arrival_recheck(
     # that reclassifies (the Rust edition's harness-transcript proof likewise).
     if verdict == REACHED_PROVEN:
         return None, verdict, evidence
-    recorded = reached_target_of(document)
-    explicit_typing = bool(
-        document.get("typing_began") or "paste_started_at" in document
-        or any(field in document for field in _WRITTEN_STAMPS)
-    )
-    if recorded is None and not explicit_typing and verdict == REACHED_PROVEN_NOT:
-        return None, REACHED_UNPROVEN, (
-            "this filing predates reach records and its stamps cannot prove non-arrival; "
-            + evidence
-        )
+    if _is_legacy_reach(document):
+        if reached_target_of(document) == REACHED_PROVEN:
+            recorded_evidence = str(document.get("reached_pane_evidence") or "")
+            return None, REACHED_PROVEN, recorded_evidence or evidence
+        if verdict == REACHED_PROVEN_NOT and other is None:
+            return None, REACHED_UNPROVEN, (
+                "this filing's reach record predates the three-state verdict and "
+                "cannot prove non-arrival; " + evidence
+            )
     return None, verdict, evidence
 
 
@@ -2957,6 +3007,7 @@ def requeue_failed_id(
     for field in (
         "possibly_submitted", "delivery_error", "delivery_failed_at", "probable_misroute",
         "reached_target", "reached_pane", "reached_pane_evidence", "reached_other",
+        "reached_legacy",
         "misroutes", "typing_began", "paste_written_at", "key_sent_at", "prompt_written_at",
         "blocked_reason", "blocked_passes", "blocked_screen", "delivery_blocked_at",
         "stranded_at", "stranded_passes", "paste_label", "typed_as", "inflight_at",
@@ -4053,7 +4104,7 @@ def _answer_existing_id(
         updated = dict(document)
         _record_reach(updated, verdict, evidence, info.pane_id,
                       reached_other=_fresh_peer_in(str(document.get("delivery_error") or "")),
-                      typing_began=True)
+                      typing_began=True, legacy=_is_legacy_reach(document))
         _atomic_json(
             os.path.join(root, "failed", f"{message_id}.json"), updated,
             max_artifact_bytes=max_artifact_bytes,

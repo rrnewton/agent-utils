@@ -1872,3 +1872,130 @@ def test_reader_skew_new_fields_read_through_the_receipt(
     raw = json.loads((queue / "failed" / "skew-new.json").read_text(encoding="utf-8"))
     assert raw["reached_pane"] == "yes"
     assert delivery.reached_target_of(raw) == "unproven"
+
+
+def test_legacy_reached_pane_no_reads_unproven_and_its_recheck_never_proves_non_arrival(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874/#2875 G1: a legacy reached_pane "no" with no reached_target covered
+    # unproven cases, so it reads unproven; a same-id resend stays filed (the
+    # recheck may prove arrival, never non-arrival on a legacy record), and a
+    # legacy "yes" stays proven.
+    from agentctl import agent as delivery
+    from agentctl.client import AgentPaneInfo
+
+    assert delivery.reached_target_of({"reached_pane": "no"}) == delivery.REACHED_UNPROVEN
+    assert delivery.reached_target_of({"reached_pane": "yes"}) == delivery.REACHED_PROVEN
+    assert delivery.reached_target_of(
+        {"reached_target": "proven_not", "reached_pane": "yes"}) == delivery.REACHED_PROVEN_NOT
+
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.send("worker", "a first prompt makes the queue")
+    queue = Path(manager._queue("worker"))
+    _write_item(queue / "failed" / "legacy-no.json", {
+        "text": "the legacy filed prompt", "id": "legacy-no", "queued_at": 1.0,
+        "inflight_at": 1.0, "possibly_submitted": True,
+        "delivery_error": "cannot invoke Herdr: control command was cancelled",
+        "reached_pane": "no", "reached_pane_evidence": "cut before Herdr confirmed it",
+        "recipient_agent": "worker", "sender_agent": "sender-a",
+    })
+    document, code = manager.receipt("worker", "legacy-no")
+    assert code == 76
+    assert document["reached_pane"] == "unproven"
+    assert document["reached_target"] == "unproven"
+    assert "same id" in str(document["resend"])
+    assert "rechecks arrival" in str(document["resend"])
+
+    submitted = list(fake.submitted)
+    for _ in range(2):
+        with pytest.raises(AgentPossiblySubmitted, match="unproven"):
+            manager.send("worker", "the legacy filed prompt", message_id="legacy-no")
+        assert fake.submitted == submitted
+        assert (queue / "failed" / "legacy-no.json").is_file()
+
+    # The recheck itself: a readable empty composer proves nothing on a legacy
+    # record; the prompt taken above the composer proves arrival.
+    info = AgentPaneInfo(
+        pane_id="w1:p1", workspace_id="w1", tab_id="w1:t1", cwd="/work",
+        agent="claude", status="idle", terminal_id="term-1",
+        session_agent="claude", session_value="s1",
+    )
+    empty = "transcript\n────────────────\n❯\n────────────────\nfooter\n"
+    taken = "❯ the legacy filed prompt\n────────────────\n❯\n────────────────\nfooter\n"
+
+    class Stub:
+        screen = empty
+
+        def read(self, pane_id: str, *, source: str, lines: int) -> str:
+            return self.screen
+
+    stub = Stub()
+    legacy = {
+        "text": "the legacy filed prompt", "possibly_submitted": True,
+        "delivery_error": "cut", "reached_pane": "no",
+    }
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(legacy))
+    assert proof is None and verdict == delivery.REACHED_UNPROVEN
+    stub.screen = taken
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(legacy))
+    assert proof is not None and verdict == delivery.REACHED_PROVEN
+    stub.screen = empty
+    proof, verdict, _evidence = delivery.arrival_recheck(
+        cast(HerdrClient, stub), info, dict(legacy, reached_pane="yes"))
+    assert proof is None and verdict == delivery.REACHED_PROVEN
+    # Transcript proof reclassifies the legacy filing delivered.
+    stub.screen = taken
+    legacy_root = tmp_path / "legacy-queue"
+    (legacy_root / "failed").mkdir(parents=True)
+    (legacy_root / "processed").mkdir()
+    _write_item(legacy_root / "failed" / "legacy-no.json", dict(legacy, id="legacy-no"))
+    assert delivery.reclassify_unproven(
+        cast(HerdrClient, stub), info, str(legacy_root)) == ["legacy-no"]
+    assert (legacy_root / "processed" / "legacy-no.json").is_file()
+
+
+def test_recheck_proves_arrival_from_scrollback_past_the_visible_screen(tmp_path: Path) -> None:
+    # #2875 G4: the prompt was taken into a turn with more than 200 lines of
+    # output, so its echo scrolled past the visible rows. The recheck reads
+    # the scrollback tail, proves arrival, and reclassifies the filing.
+    from agentctl import agent as delivery
+    from agentctl.client import AgentPaneInfo
+
+    info = AgentPaneInfo(
+        pane_id="w1:p1", workspace_id="w1", tab_id="w1:t1", cwd="/work",
+        agent="claude", status="idle", terminal_id="term-1",
+        session_agent="claude", session_value="s1",
+    )
+    visible = "\n".join(f"output line {n}" for n in range(200)) + (
+        "\n────────────────\n❯\n────────────────\nfooter\n")
+    scrollback = (
+        "❯ the filed prompt scrolled away\n"
+        + "\n".join(f"output line {n}" for n in range(300))
+        + "\n────────────────\n❯\n────────────────\nfooter\n")
+
+    class Stub:
+        def read(self, pane_id: str, *, source: str, lines: int) -> str:
+            if source == "visible":
+                assert lines == 200
+                return visible
+            assert source in ("recent-unwrapped", "recent")
+            # The tail as Herdr would answer it: the last `lines` rows.
+            return "\n".join(scrollback.splitlines()[-lines:])
+
+    stub = Stub()
+    base: dict[str, object] = {
+        "text": "the filed prompt scrolled away", "possibly_submitted": True,
+        "typing_began": True, "delivery_error": "cut",
+        "reached_target": "unproven",
+    }
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is not None and verdict == delivery.REACHED_PROVEN
+
+    root = tmp_path / "queue"
+    (root / "failed").mkdir(parents=True)
+    (root / "processed").mkdir()
+    _write_item(root / "failed" / "scrolled-1.json", dict(base, id="scrolled-1"))
+    reclassified = delivery.reclassify_unproven(cast(HerdrClient, stub), info, str(root))
+    assert reclassified == ["scrolled-1"]
+    assert (root / "processed" / "scrolled-1.json").is_file()
+    assert not (root / "failed" / "scrolled-1.json").exists()

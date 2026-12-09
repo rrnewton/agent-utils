@@ -2740,9 +2740,11 @@ at once, in the scan that first sees it so:
 ```
 
 An uncertain quarantine (the prompt cannot be attributed to a pane) may in
-fact have been delivered to its target, so that notice instead says it may
-have been delivered and to read the target pane before resending; resending
-blind would duplicate a request the agent already acted on.
+fact have been delivered to its target, so that notice instead says whether
+it reached the agent is unproven and points at `agentctl receipt` for the
+verdict: resending under the request's same queue id rechecks arrival before
+requeueing, while resending blind would duplicate a request the agent
+already acted on.
 
 Requests already quarantined when the service starts are not reported again.
 Without an outbound helper or a channel, the warnings are only written to the

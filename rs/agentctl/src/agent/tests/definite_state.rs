@@ -903,3 +903,215 @@ fn an_enqueue_cancel_with_a_queued_copy_is_not_safe_to_retry() {
     assert!(error.still_queued(), "{error}");
     assert!(!error.safe_to_retry(), "{error}");
 }
+
+#[test]
+fn a_legacy_reached_pane_no_filing_reads_unproven_and_its_resend_stays_filed() {
+    // #2874/#2875 G1: a filing from the binary writers carries `reached_pane: "no"`
+    // with no `reached_target`; that `no` also covered unproven cases, so the receipt
+    // reads unproven with same-id-recheck guidance, and a same-id resend against a
+    // readable empty composer stays filed — the recheck may prove arrival, never
+    // non-arrival on a legacy record, however often it runs. Transcript proof still
+    // reclassifies it delivered.
+    let directory = TestDirectory::new("legacy-no");
+    file_failed(
+        directory.path(),
+        "legacy-no",
+        json!({"reached_pane": "no",
+               "reached_pane_evidence": "cut before Herdr confirmed it"}),
+    );
+    let (receipt, code) = receipt(directory.path(), "legacy-no").unwrap();
+    assert_eq!(code, RECEIPT_FAILED, "{receipt}");
+    assert_eq!(receipt["reached_pane"], "unproven", "{receipt}");
+    assert_eq!(receipt["reached_target"], "unproven", "{receipt}");
+    assert!(
+        receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("same id, which rechecks arrival"),
+        "{receipt}"
+    );
+    let fake = claude_fake("w1:p-2874-legacy-no");
+    for _ in 0..2 {
+        let error = send_identified_with_runtime(
+            &fake,
+            &claude_target("w1:p-2874-legacy-no"),
+            directory.path(),
+            "the filed prompt text",
+            quick(),
+            &FakeRuntime::default(),
+            Some("legacy-no"),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.outcome(),
+            Some(QueueOutcome::PossiblySubmitted),
+            "{error}"
+        );
+        assert!(error.to_string().contains("unproven"), "{error}");
+        assert!(
+            fake.screen.as_ref().unwrap().state().submitted.is_empty(),
+            "nothing typed"
+        );
+        assert!(directory.path().join("failed/legacy-no.json").exists());
+    }
+    // Transcript proof reclassifies it delivered, still typing nothing.
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt as a user turn".to_owned());
+    let result = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-legacy-no"),
+        directory.path(),
+        "the filed prompt text",
+        quick(),
+        &FakeRuntime::default(),
+        Some("legacy-no"),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["legacy-no"], "{result:?}");
+    assert!(
+        fake.screen.as_ref().unwrap().state().submitted.is_empty(),
+        "still nothing typed"
+    );
+    assert!(directory.path().join("processed/legacy-no.json").exists());
+}
+
+#[test]
+fn a_legacy_reached_pane_yes_filing_stays_proven() {
+    // #2874/#2875 G1: a legacy `yes` was only written on proof, so it stays proven
+    // and its resend types nothing, even with the composer now readable and empty.
+    let directory = TestDirectory::new("legacy-yes");
+    file_failed(
+        directory.path(),
+        "legacy-yes",
+        json!({"reached_pane": "yes",
+               "reached_pane_evidence": "Herdr confirmed the paste"}),
+    );
+    let (receipt, code) = receipt(directory.path(), "legacy-yes").unwrap();
+    assert_eq!(code, RECEIPT_FAILED, "{receipt}");
+    assert_eq!(receipt["reached_pane"], "yes", "{receipt}");
+    assert_eq!(receipt["reached_target"], "proven", "{receipt}");
+    assert!(
+        receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("no"),
+        "{receipt}"
+    );
+    let fake = claude_fake("w1:p-2874-legacy-yes");
+    let error = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-legacy-yes"),
+        directory.path(),
+        "the filed prompt text",
+        quick(),
+        &FakeRuntime::default(),
+        Some("legacy-yes"),
+    )
+    .unwrap_err();
+    assert!(error.to_string().contains("duplicate"), "{error}");
+    assert!(
+        fake.screen.as_ref().unwrap().state().submitted.is_empty(),
+        "nothing typed"
+    );
+    assert!(directory.path().join("failed/legacy-yes.json").exists());
+}
+
+#[test]
+fn an_undeliverable_head_files_proven_not() {
+    // #2875 G3: `file_undelivered` records reach — text that can never be typed is
+    // proven-not, so its receipt invites the resend.
+    let directory = TestDirectory::new("undeliverable-reach");
+    // Enqueue refuses blank text at the sender; a blank item reaches a drain
+    // only from an older writer, so the fixture writes it directly.
+    prepare(directory.path()).unwrap();
+    let directories = QueueDirectories::new(directory.path());
+    atomic_json(
+        &directories.inbox.join("blank-1.json"),
+        &json!({"text": "   ", "id": "blank-1", "queued_at": 1.0,
+                "delivery_attempts": 0}),
+    )
+    .unwrap();
+    let fake = claude_fake("w1:p-2875-undeliverable");
+    let result = drain_with_runtime(
+        &fake,
+        &claude_target("w1:p-2875-undeliverable"),
+        directory.path(),
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(result.quarantined, ["blank-1"], "{result:?}");
+    let record = read_private_json(&directory.path().join("failed/blank-1.json")).unwrap();
+    assert_eq!(record["reached_target"], "proven_not", "{record}");
+    assert_eq!(record["reached_pane"], "no", "{record}");
+    assert!(
+        record["reached_pane_evidence"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("nothing was typed"),
+        "{record}"
+    );
+    let (receipt, code) = receipt(directory.path(), "blank-1").unwrap();
+    assert_eq!(code, RECEIPT_FAILED, "{receipt}");
+    assert!(
+        receipt["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("yes"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn an_out_of_attempts_filing_records_the_reach_its_stamps_prove() {
+    // #2875 G3: out of attempts takes the recovered reach from its stamps — a
+    // confirmed paste proves arrival; no stamps prove neither way.
+    for (id, stamps, verdict, pane_answer) in [
+        (
+            "spent-yes",
+            json!({"paste_written_at": 5.0}),
+            "proven",
+            "yes",
+        ),
+        ("spent-maybe", json!({}), "unproven", "unproven"),
+        (
+            "spent-started",
+            json!({"paste_started_at": 5.0}),
+            "unproven",
+            "unproven",
+        ),
+    ] {
+        let directory = TestDirectory::new("out-of-attempts-reach");
+        let root = directory.path();
+        enqueue(root, "spent prompt", Some(id)).unwrap();
+        let path = root.join(format!("inbox/{id}.json"));
+        let mut document = read_private_json(&path).unwrap();
+        document["delivery_attempts"] = json!(3);
+        for (key, value) in stamps.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        atomic_json(&path, &document).unwrap();
+        let fake = claude_fake("w1:p-2875-spent");
+        let result = drain_with_runtime(
+            &fake,
+            &claude_target("w1:p-2875-spent"),
+            root,
+            quick(),
+            &FakeRuntime::default(),
+        )
+        .unwrap();
+        assert_eq!(result.quarantined, [id], "{result:?}");
+        let record = read_private_json(&root.join(format!("failed/{id}.json"))).unwrap();
+        assert_eq!(record["reached_target"], verdict, "{record}");
+        assert!(
+            record["delivery_error"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("out_of_attempts"),
+            "{record}"
+        );
+        let (receipt, code) = receipt(root, id).unwrap();
+        assert_eq!(code, RECEIPT_FAILED, "{receipt}");
+        assert_eq!(receipt["reached_pane"], pane_answer, "{receipt}");
+    }
+}

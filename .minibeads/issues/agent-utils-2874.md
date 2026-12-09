@@ -217,7 +217,14 @@ Delivered shape, after cold review of the first implementation:
 - Reach is three-state (`reached_target: proven | proven_not |
   unproven`), persisted additively; the legacy `reached_pane`
   field maps unproven to `yes` so older readers never invite a
-  duplicate resend. Unproven resend guidance is the same-id
+  duplicate resend. Reading the legacy field back is conservative
+  the other way (G1): a legacy `yes` is proven, but a legacy `no`
+  without `reached_target` reads unproven, because the binary
+  writers collapsed unproven into `no`. An arrival recheck on
+  such a legacy record may prove arrival (transcript proof
+  reclassifies it delivered) but never non-arrival from absence;
+  positive wrong-pane evidence (a peer newly showing the prompt)
+  still decides. Unproven resend guidance is the same-id
   recheck below, never a bare resend.
 - A send naming an existing explicit id answers that id's definite
   state and types nothing new. For a failed possibly-submitted or
@@ -230,6 +237,17 @@ Delivered shape, after cold review of the first implementation:
   printed), and `sender_agent` on the queue item. Pending receipts
   name the deadline and the marker; receipts answer from archive
   records after a stop; stranded-archive set-asides notify senders.
+  Printed markers are stable (G2): token redaction is idempotent
+  and never marks a marker again, so a printed `recipient_token`
+  is the same marker in both editions and still matches its token.
+- Undeliverable and out-of-attempts filings record reach too
+  (G3): text that can never be typed is proven-not; out of
+  attempts takes the verdict its stamps prove, else unproven.
+  Every notice (watcher undelivered and quarantine notices,
+  sender notices, the owner alarm) decides the resend from that
+  recorded verdict — proven-not resends, unproven and pre-verdict
+  filings take the same-id recheck — and no notice instructs
+  reading a pane as the decision procedure.
 - Blocked heads: a closed blocked-reason enum is recorded on the
   item; permanent classes file `failed` (reached-no) after
   `BLOCKED_PASS_BOUND = 3` consecutive settled passes so followers
@@ -239,10 +257,12 @@ Delivered shape, after cold review of the first implementation:
   the first pass with this build instead of being skipped.
 - `still_queued` is computed from actual queue state for explicit
   ids at every emitter, the enqueue-cancel ending included.
-- Python edition parity: three-state reach recording,
-  transcript-region proof before misroute filings, deadline-free
-  typing, the pending-expiry bound, blocked filing, same-id
-  answers, and recipient stamps are mirrored. The Python receipt
+- Python edition parity: three-state reach recording (legacy
+  mapping included), transcript proof before misroute filings —
+  read from the scrollback tail when the prompt has scrolled past
+  the visible screen, matching the Rust harness-transcript reach
+  (G4) — deadline-free typing, the pending-expiry bound, blocked
+  filing, same-id answers, and recipient stamps are mirrored. The Python receipt
   surface is `status --message ID` with the Rust document and exit
   statuses; the Rust edition answers both `receipt` and
   `status --message`. (This replaces the draft's Rust-only receipt

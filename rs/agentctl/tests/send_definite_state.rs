@@ -239,6 +239,7 @@ fn the_receipt_reports_each_end_of_a_prompt_with_a_definite_exit_status() {
         &serde_json::json!({
             "possibly_submitted": true,
             "delivery_error": "cannot invoke Herdr: control command was cancelled",
+            "reached_target": "proven_not",
             "reached_pane": "no",
             "reached_pane_evidence": "the paste into pane w1:p-lane-a was cut before Herdr \
                                       confirmed it, no key followed it, and its composer does \
@@ -253,6 +254,32 @@ fn the_receipt_reports_each_end_of_a_prompt_with_a_definite_exit_status() {
             .unwrap_or_default()
             .starts_with("yes"),
         "a prompt that never reached the pane may be resent: {document}"
+    );
+
+    // A legacy filing with only the binary `reached_pane: "no"` (G1): that
+    // `no` also covered unproven cases, so the receipt reads unproven and
+    // resends only through the same-id recheck.
+    scratch.queue_only("m-legacy", "filed by the binary writers");
+    scratch.settle(
+        "m-legacy",
+        "failed",
+        &serde_json::json!({
+            "possibly_submitted": true,
+            "delivery_error": "cannot invoke Herdr: control command was cancelled",
+            "reached_pane": "no",
+            "reached_pane_evidence": "cut before Herdr confirmed it",
+            "delivery_pane": "w1:p-lane-a"}),
+    );
+    let (code, document) = scratch.receipt("m-legacy");
+    assert_eq!(code, Some(76), "{document}");
+    assert_eq!(document["reached_pane"], "unproven", "{document}");
+    assert_eq!(document["reached_target"], "unproven", "{document}");
+    assert!(
+        document["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("same id, which rechecks arrival"),
+        "a legacy no never invites a bare resend: {document}"
     );
 
     // Set aside untyped: 65, with the reason.
