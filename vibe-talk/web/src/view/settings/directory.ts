@@ -275,7 +275,11 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     }
     render();
     const said = deps.lookup("channel-directory-state");
-    const asking = directoryAskingWords(more, channelDirectory.query);
+    // `#2963`: an automatic continuation of a partial answer keeps saying the
+    // listing is still arriving, not a bare loading line.
+    const asking = more && channelDirectory.partial
+      ? directorySummary(channelDirectory, deps.serviceName())
+      : directoryAskingWords(more, channelDirectory.query);
     said.textContent = asking;
     // `#371 channel-search-hash`. A service may take seconds to list its channels (Slack lists every
     // conversation the app is in before it can answer one search), so the line says how long this read

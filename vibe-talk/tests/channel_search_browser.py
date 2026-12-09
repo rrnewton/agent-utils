@@ -48,7 +48,7 @@ GENERAL = {**CHANNEL, "label": "#general"}
 BUILDS = {**SECOND, "label": "#team-builds"}
 DIRECTORY = ["#team-builds-archive", "#eng-ops", "#ops-private", "#random", "#partial-one", "#partial-two"]
 # The dated listing the partial probe answer rests on (`#2963`): 2026-12-09T03:04:00Z.
-PARTIAL_AS_OF_MS = 1765275840000
+PARTIAL_AS_OF_MS = 1796785440000
 # How long the fake takes over the first directory search, as Slack takes to list its channels.
 SLOW_SECONDS = 2.5
 FIRST_ROW = "#discord-log > li[data-id]"
