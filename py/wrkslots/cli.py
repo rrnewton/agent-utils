@@ -22688,6 +22688,7 @@ def _run_within_item_budget(
     input_text: str | None = None,
     timeout_refusal: Refusal | None = None,
     errors: str | None = None,
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run ``command`` as subprocess.run would, for at most ``seconds``.
 
@@ -22709,6 +22710,7 @@ def _run_within_item_budget(
         errors=errors,
         env=None if env is None else dict(env),
         start_new_session=True,
+        cwd=cwd,
     )
     stdout, stderr = _communicate_within(
         process, input_text, seconds=seconds, what=what, timeout_refusal=timeout_refusal
@@ -34140,14 +34142,21 @@ def _lsof_slot_use(
     seconds = _item_seconds_left(what)
     try:
         if seconds is None:
+            # cwd outside every slot: lsof would otherwise report
+            # its own cwd when wrkslots runs from inside the slot
+            # (an owner-invoked removal), counting the census
+            # itself as a slot use.
             completed = subprocess.run(
                 lsof_command,
                 text=True,
                 capture_output=True,
                 check=False,
+                cwd="/",
             )
         else:
-            completed = _run_within_item_budget(lsof_command, seconds=seconds, what=what)
+            completed = _run_within_item_budget(
+                lsof_command, seconds=seconds, what=what, cwd="/"
+            )
     except OSError as exc:
         raise Refusal(
             f"process use is indeterminate because lsof failed: {exc}"
@@ -34193,6 +34202,22 @@ def _lsof_use_is_recheckable(
     )
 
 
+def _finish_ignores_invoking_ancestry(
+    finish: _FinishContext, record: ActiveRecord
+) -> bool:
+    """Whether slot-use checks exclude the invoking ancestry.
+
+    A live validate owner removing its slot, and any owner-invoked
+    removal (--owner-pid), launch wrkslots from inside the slot's
+    own lineage: that ancestry is the remover, not a foreign use.
+    Every other process still refuses.
+    """
+
+    return finish.remove_owner is not None or (
+        finish.allow_live_validate_owner and record.slot_type == "validate"
+    )
+
+
 def _assert_slot_unused(
     slot_path: Path,
     record: ActiveRecord | None = None,
@@ -34227,10 +34252,12 @@ def _assert_slot_unused(
         # answers instead and status names it legacy-scan.
         scoped = _scoped_cgroup_slot_users(slot_path, record)
         if scoped is not None:
+            ancestry = _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
             users = [
                 user
                 for user in scoped
                 if not (ignore_current_process and user[0] == os.getpid())
+                and user[0] not in ancestry
             ]
             if users:
                 pid, kind, detail = users[0]
@@ -34270,6 +34297,17 @@ def _assert_slot_unused(
         raise observation.refusal
 
 
+def _invoking_ancestry_pids() -> set[int]:
+    ancestry: set[int] = set()
+    ancestor: int | None = os.getpid()
+    for _ in range(256):
+        if ancestor is None or ancestor in ancestry:
+            break
+        ancestry.add(ancestor)
+        ancestor = _read_process_parent(ancestor)
+    return ancestry
+
+
 def _observe_slot_use_once(
     slot_path: Path,
     record: ActiveRecord | None = None,
@@ -34291,7 +34329,7 @@ def _observe_slot_use_once(
         current_directory = Path.cwd().resolve(strict=True)
     except OSError as exc:
         raise Refusal(f"cannot establish the current working directory: {exc}") from exc
-    if _path_is_within(current_directory, slot_path):
+    if _path_is_within(current_directory, slot_path) and not ignore_invoking_ancestry:
         raise Refusal(
             f"the wrkslots process is running from inside slot {slot_path}; change directory and retry"
         )
@@ -34300,7 +34338,6 @@ def _observe_slot_use_once(
             census is not None
             or fallback_census is not None
             or not use_lsof
-            or ignore_invoking_ancestry
             or proc_root != Path("/proc")
             or not ignore_current_process
         ):
@@ -34361,6 +34398,16 @@ def _observe_slot_use_once(
             if strict_lsof_warnings
             else _lsof_slot_use(lsof, slot_path)
         )
+        if (
+            evidence is not None
+            and ignore_invoking_ancestry
+            and evidence.pid in _invoking_ancestry_pids()
+        ):
+            # The invoking ancestry itself (the owner shell that
+            # launched this removal from inside its slot) is not a
+            # foreign use; the /proc scan below still judges every
+            # other process.
+            evidence = None
         if evidence is not None:
             refusal = Refusal(
                 f"live process {evidence.pid} uses slot {slot_path}"
@@ -34417,14 +34464,9 @@ def _observe_slot_use_once(
         raise Refusal(f"cannot inspect live processes: {exc}") from exc
     _census_churn_for_test()
     current_pid = os.getpid()
-    invoking_ancestry: set[int] = set()
-    if ignore_invoking_ancestry:
-        ancestor: int | None = current_pid
-        for _ in range(256):
-            if ancestor is None or ancestor in invoking_ancestry:
-                break
-            invoking_ancestry.add(ancestor)
-            ancestor = _read_process_parent(ancestor)
+    invoking_ancestry: set[int] = (
+        _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
+    )
     mount_verdicts = _MountTableVerdicts(slot_path)
     # One deadline for every exiting process this scan meets (#1174).
     exit_wait = _CensusExitWait()
@@ -47546,6 +47588,7 @@ def _remove_preconditions(
     live_use_recheck: _LiveUseRecheckBudget | None = None,
     owner_consented: bool = False,
     agent_batch: _AgentRemoveBatchContext | None = None,
+    ignore_invoking_ancestry: bool = False,
 ) -> tuple[Path, tuple[Checkout, ...]]:
     if record.handoff is None:
         raise Refusal(
@@ -47597,6 +47640,7 @@ def _remove_preconditions(
             owner_consented=owner_consented,
         ),
         live_use_recheck=live_use_recheck,
+        ignore_invoking_ancestry=ignore_invoking_ancestry,
         **_agent_batch_use_check(agent_batch, slot_path),
     )
     return slot_path, final_checkouts
@@ -47890,8 +47934,8 @@ def _reclaim_preconditions(
             slot_path,
             use_check_record,
             use_lsof=use_check_record is not None,
-            ignore_invoking_ancestry=(
-                finish.allow_live_validate_owner and record.slot_type == "validate"
+            ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                finish, record
             ),
             live_use_recheck=finish.live_use_recheck,
             **_agent_batch_use_check(finish.agent_batch, slot_path),
@@ -47959,6 +48003,9 @@ def _reclaim_preconditions(
             live_use_recheck=finish.live_use_recheck,
             owner_consented=finish.owner_consented,
             agent_batch=finish.agent_batch,
+            ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                finish, record
+            ),
         )
     else:
         raise StateError("agent slot reclaim has neither salvage nor an owner handoff")
@@ -76574,9 +76621,8 @@ def _finish_remove_paths_in_policy(
             fresh_census.assert_slot_unused(
                 fenced_slot,
                 use_check_record,
-                ignore_invoking_ancestry=(
-                    finish.allow_live_validate_owner
-                    and record.slot_type == "validate"
+                ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                    finish, record
                 ),
             )
             # Do not begin destructive work after the batch evidence deadline.
@@ -76947,9 +76993,8 @@ def _finish_remove_paths_in_policy(
                     fenced_slot,
                     use_check_record,
                     use_lsof=use_check_record is not None,
-                    ignore_invoking_ancestry=(
-                        finish.allow_live_validate_owner
-                        and record.slot_type == "validate"
+                    ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                        finish, record
                     ),
                     live_use_recheck=finish.live_use_recheck,
                     **_agent_batch_use_check(
@@ -77058,9 +77103,8 @@ def _finish_remove_paths_in_policy(
                         fenced_slot,
                         use_check_record,
                         use_lsof=use_check_record is not None,
-                        ignore_invoking_ancestry=(
-                            finish.allow_live_validate_owner
-                            and record.slot_type == "validate"
+                        ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                            finish, record
                         ),
                         live_use_recheck=finish.live_use_recheck,
                         **_agent_batch_use_check(
@@ -77234,9 +77278,8 @@ def _finish_remove_paths_in_policy(
                         fenced_slot,
                         use_check_record,
                         use_lsof=use_check_record is not None,
-                        ignore_invoking_ancestry=(
-                            finish.allow_live_validate_owner
-                            and record.slot_type == "validate"
+                        ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                            finish, record
                         ),
                         live_use_recheck=finish.live_use_recheck,
                         **_agent_batch_use_check(
@@ -77266,9 +77309,8 @@ def _finish_remove_paths_in_policy(
                     fenced_slot,
                     use_check_record,
                     use_lsof=use_check_record is not None,
-                    ignore_invoking_ancestry=(
-                        finish.allow_live_validate_owner
-                        and record.slot_type == "validate"
+                    ignore_invoking_ancestry=_finish_ignores_invoking_ancestry(
+                        finish, record
                     ),
                     live_use_recheck=finish.live_use_recheck,
                     **_agent_batch_use_check(
@@ -79442,7 +79484,10 @@ def _prepare_retirement_removal(
             raise unlocked_refusal
         if agent_batch is not None:
             agent_batch.census.assert_slot_unused(
-                slot_path, _census_record(record), ignore_current_process=False
+                slot_path,
+                _census_record(record),
+                ignore_current_process=False,
+                ignore_invoking_ancestry=agent_batch.ignore_invoking_ancestry,
             )
         _assert_slot_unused(
             slot_path,
@@ -79456,7 +79501,7 @@ def _prepare_retirement_removal(
                 ),
             ),
             use_lsof=True,
-            ignore_invoking_ancestry=False,
+            ignore_invoking_ancestry=owner is not None,
             census=None,
             live_use_recheck=live_use_recheck,
             **_agent_batch_use_check(agent_batch, slot_path),
@@ -79959,6 +80004,40 @@ def _retire_absent_row(
             f"slot {args.slot!r} is at generation {record.generation}, not "
             f"{args.expected_generation}"
         )
+    if record.slot_type == "validate":
+        raise Refusal(
+            f"slot {args.slot!r} is a validate slot; retire its absent "
+            "row with 'remove --validate-complete' (absent-row recovery) "
+            "or recover-absent-validate-rows, which judge absent storage"
+        )
+    try:
+        bind_records = worktreesimage.load_bind_records(config.control)
+    except (OSError, ValueError) as exc:
+        raise Refusal(
+            f"bind records for slot {args.slot!r} cannot be read: {exc}"
+        ) from exc
+    if args.slot in bind_records:
+        raise Refusal(
+            f"slot {args.slot!r} is bind-backed (worktrees image); "
+            "retire its absent row with 'remove --validate-complete' "
+            "(absent-row recovery) or recover-absent-validate-rows, "
+            "which retire the bind record with the row"
+        )
+    # Authentication: the recorded owner itself (--owner-pid in the
+    # invoking ancestry, bound to the record below) or the
+    # coordinator in the invoking ancestry. The agent name alone
+    # proves nothing. Captured before the locks, rechecked under
+    # them, exactly as ordinary remove captures its processes.
+    retire_owner = _capture_remove_owner(getattr(args, "owner_pid", None))
+    coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
+        args.coordinator_pid, retire_owner
+    )
+    if retire_owner is not None and record.owner != retire_owner:
+        raise Refusal(
+            f"--owner-pid {retire_owner.pid} is not the assigned owner "
+            f"of slot {args.slot!r}; only its recorded owner may retire "
+            "its absent row as owner. state: REFUSED -- nothing was retired"
+        )
     with _mutation_locks(config, args.wait_lock):
         state = _load_active(config, require_repository=False)
         current = next(
@@ -79966,6 +80045,14 @@ def _retire_absent_row(
         )
         if current is None or _record_to_obj(current) != _record_to_obj(record):
             raise Refusal(f"slot {args.slot!r} changed before its row could retire")
+        _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
+        if retire_owner is not None and current.owner != retire_owner:
+            raise Refusal(
+                f"--owner-pid {retire_owner.pid} is not the assigned "
+                f"owner of slot {args.slot!r}; only its recorded owner "
+                "may retire its absent row as owner. state: REFUSED "
+                "-- nothing was retired"
+            )
         slot_path = _slot_directory(config, args.slot, record.slot_type)
         if slot_path.exists() or slot_path.is_symlink():
             raise Refusal(
@@ -80269,7 +80356,9 @@ def _cmd_remove_in_scope(
     single_refusal: Refusal | None = None
     if single_item:
         try:
-            agent_batch = _single_remove_agent_batch(config, args.slot)
+            agent_batch = _single_remove_agent_batch(
+                config, args.slot, ignore_invoking_ancestry=remove_owner is not None
+            )
         except Refusal as exc:
             single_refusal = exc
     live_use_recheck = (
@@ -80786,7 +80875,9 @@ def _cmd_remove_in_scope(
                 or admission.owner_release is not None,
                 ),
                 use_lsof=not live_validate_owner,
-                ignore_invoking_ancestry=live_validate_owner,
+                ignore_invoking_ancestry=(
+                    live_validate_owner or remove_owner is not None
+                ),
                 census=None if private_cleanup is None else private_cleanup.shared_census,
                 live_use_recheck=live_use_recheck,
                 **_agent_batch_use_check(agent_batch, slot_path),
@@ -82988,6 +83079,7 @@ def _capture_agent_remove_batch_census(
             capture_output=True,
             check=False,
             timeout=_AGENT_REMOVE_BATCH_LSOF_SECONDS,
+            cwd="/",
         )
     except subprocess.TimeoutExpired as exc:
         raise Refusal(
@@ -83087,6 +83179,7 @@ def _agent_batch_fresh_use(
     *,
     capture_generation: bool,
     proc_root: Path = Path("/proc"),
+    ignore_invoking_ancestry: bool = False,
 ) -> _LiveUseObservation | None:
     """Scan /proc once for current use of ``slot_path`` without starting lsof.
 
@@ -83114,6 +83207,7 @@ def _agent_batch_fresh_use(
         raise Refusal(f"cannot inspect live processes: {exc}") from exc
     _census_churn_for_test()
     current_pid = os.getpid()
+    ancestry = _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
     mount_verdicts = _MountTableVerdicts(slot_path)
     owner_cgroup = (
         record.owner.cgroup_path
@@ -83131,7 +83225,7 @@ def _agent_batch_fresh_use(
         pid_dir = pending.pop()
         follower.visit(pid_dir)
         pid = int(pid_dir.name)
-        if pid == current_pid:
+        if pid == current_pid or pid in ancestry:
             continue
         start_ticks: int | None = None
         if capture_generation:
@@ -83272,7 +83366,12 @@ class _AgentBatchFreshCensus:
     proc_root: Path
 
     def lookup(
-        self, slot_path: Path, record: ActiveRecord | None, *, capture_generation: bool
+        self,
+        slot_path: Path,
+        record: ActiveRecord | None,
+        *,
+        capture_generation: bool,
+        ignore_invoking_ancestry: bool = False,
     ) -> _LiveUseObservation | None:
         if slot_path not in self.targets:
             raise StateError(f"slot {slot_path} is not a target of this shared /proc walk")
@@ -83283,7 +83382,10 @@ class _AgentBatchFreshCensus:
             and _owner_cgroup_is_evidence(record)
             else None
         )
+        ancestry = _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
         for entry in self.entries:
+            if entry.pid in ancestry:
+                continue
             outcome = entry.outcomes.get(slot_path)
             if entry.first:
                 if isinstance(outcome, Refusal):
@@ -83770,6 +83872,7 @@ def _agent_batch_fenced_use(
     cancel: threading.Event | None = None,
     proc_root: Path = Path("/proc"),
     whole_device: bool = False,
+    ignore_invoking_ancestry: bool = False,
 ) -> _LiveUseObservation | _UndecidedFencedUse | None:
     """Scan /proc once for use of a fenced agent slot, without starting lsof.
 
@@ -83841,6 +83944,7 @@ def _agent_batch_fenced_use(
         raise Refusal(f"cannot inspect live processes: {exc}") from exc
     _census_churn_for_test()
     current_pid = os.getpid()
+    ancestry = _invoking_ancestry_pids() if ignore_invoking_ancestry else set()
     mount_verdicts = _MountTableVerdicts(fenced_path)
     owner_cgroup = (
         record.owner.cgroup_path
@@ -83859,7 +83963,7 @@ def _agent_batch_fenced_use(
         if stop.is_set():
             raise _ScanCancelled
         pid = int(pid_dir.name)
-        if pid == current_pid:
+        if pid == current_pid or pid in ancestry:
             continue
         start_ticks: int | None = None
         if capture_generation:
@@ -84627,6 +84731,10 @@ class _AgentRemoveBatchContext:
     """
 
     identities: dict[Path, tuple[int, int]]
+    # An owner-invoked single removal launches from inside the
+    # slot's own lineage: that ancestry is the remover, not a
+    # foreign use, exactly as the ordinary census treats it.
+    ignore_invoking_ancestry: bool = False
     image_targets: Mapping[Path, Path] = dataclasses.field(default_factory=dict)
     census: _ProcessPathCensus = dataclasses.field(
         default_factory=lambda: _ProcessPathCensus((), (), owner_cgroup_complete=False)
@@ -84940,7 +85048,11 @@ class _AgentRemoveBatchContext:
                 "shared process census covered"
             )
         _set_item_phase("process census")
-        self.census.assert_slot_unused(canonical_path, _census_record(record))
+        self.census.assert_slot_unused(
+            canonical_path,
+            _census_record(record),
+            ignore_invoking_ancestry=self.ignore_invoking_ancestry,
+        )
 
     def observe_unlocked(
         self,
@@ -84968,14 +85080,20 @@ class _AgentRemoveBatchContext:
         ):
             self.fresh_served.add(canonical_path)
             return self.fresh.lookup(
-                check_path, record, capture_generation=capture_generation
+                check_path,
+                record,
+                capture_generation=capture_generation,
+                ignore_invoking_ancestry=self.ignore_invoking_ancestry,
             )
         started = time.monotonic()
         self.fresh_scan_count += 1
         try:
             return _run_item_scan(
                 lambda _cancel: _agent_batch_fresh_use(
-                    check_path, record, capture_generation=capture_generation
+                    check_path,
+                    record,
+                    capture_generation=capture_generation,
+                    ignore_invoking_ancestry=self.ignore_invoking_ancestry,
                 ),
                 "the /proc scan before the path fence",
                 seconds=self.proc_scan_seconds,
@@ -85067,6 +85185,7 @@ class _AgentRemoveBatchContext:
                         record,
                         capture_generation=capture_generation,
                         cancel=cancel,
+                        ignore_invoking_ancestry=self.ignore_invoking_ancestry,
                         whole_device=image_file is not None,
                     ),
                     "the /proc scan after the path fence",
@@ -85085,7 +85204,10 @@ class _AgentRemoveBatchContext:
             # out; this wait bounds the in-process scan that follows it.
             return _run_item_scan(
                 lambda _cancel: _observe_slot_use_once(
-                    check_path, record, capture_generation=capture_generation
+                    check_path,
+                    record,
+                    capture_generation=capture_generation,
+                    ignore_invoking_ancestry=self.ignore_invoking_ancestry,
                 ),
                 "the lsof check after the path fence",
                 seconds=_AGENT_REMOVE_BATCH_LSOF_SECONDS,
@@ -85135,7 +85257,7 @@ def _agent_batch_use_check(
 
 
 def _single_remove_agent_batch(
-    config: Config, slot: str
+    config: Config, slot: str, *, ignore_invoking_ancestry: bool = False
 ) -> _AgentRemoveBatchContext | None:
     """Prepare ordinary remove of one agent slot as a remove-agent-batch of one.
 
@@ -85182,6 +85304,7 @@ def _single_remove_agent_batch(
         return None
     context = _AgentRemoveBatchContext(
         {slot_path: identity},
+        ignore_invoking_ancestry=ignore_invoking_ancestry,
         image_targets={} if image is None else {slot_path: image.slot_image},
         item_seconds=_agent_remove_batch_item_seconds(
             len(record.checkouts),
@@ -85231,6 +85354,7 @@ def _remove_unlocked_use_pass(
         slot_path,
         use_record,
         live_use_recheck=live_use_recheck,
+        ignore_invoking_ancestry=agent_batch.ignore_invoking_ancestry,
         **_agent_batch_use_check(agent_batch, slot_path, unlocked=True),
     )
     agent_batch.unlocked_records[slot_path] = record
@@ -88410,7 +88534,11 @@ def _recover_finish_resume(
                                 owner_consented=owner_waived,
                             ),
                             ignore_invoking_ancestry=(
-                                live_validate_owner and record.slot_type == "validate"
+                                live_validate_owner
+                                or (
+                                    processes is not None
+                                    and processes.owner is not None
+                                )
                             ),
                         )
                 except Refusal as exc:
@@ -104842,12 +104970,10 @@ class _ProcessPathCensus:
         current_pid = os.getpid()
         ignored = {current_pid} if ignore_current_process else set()
         if ignore_invoking_ancestry:
-            ancestor = _read_process_parent(current_pid)
-            for _ in range(256):
-                if ancestor is None or ancestor in ignored:
-                    break
-                ignored.add(ancestor)
-                ancestor = _read_process_parent(ancestor)
+            # The invoking ancestry includes this process itself:
+            # an owner-invoked removal launches from inside the
+            # slot, so its own cwd is the remover's, not a use.
+            ignored |= _invoking_ancestry_pids()
         if (
             record is not None
             and record.owner is not None
@@ -115274,9 +115400,12 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help=(
             "retire only the registry row of a slot whose directory is wholly absent, "
             "as its verified live owner: the recorded owner process must still be live "
-            "(pid, start time, and boot identity) and --agent must name the row's agent. "
-            "No salvage, census, or Git work runs; an image-backed row, a present "
-            "directory, and any outstanding mutation journal refuse"
+            "(pid, start time, and boot identity), --agent must name the row's agent, "
+            "and the caller must prove itself: --owner-pid naming the recorded owner "
+            "in the invoking ancestry, or the coordinator in the invoking ancestry. "
+            "No salvage, census, or Git work runs; an image-backed or bind-backed "
+            "row, a validate row, a present directory, and any outstanding mutation "
+            "journal refuse"
         ),
     )
     remove.add_argument(

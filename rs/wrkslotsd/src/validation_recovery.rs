@@ -2246,7 +2246,7 @@ pub(crate) fn validation_checkout_facts(
             ));
         }
     }
-    crate::remove_write::assert_slot_unused(checkout, i64::from(std::process::id()))?;
+    crate::remove_write::assert_slot_unused(checkout, i64::from(std::process::id()), false)?;
     Ok((head, remote_digest))
 }
 
@@ -2270,7 +2270,7 @@ pub(crate) fn validation_cargo_facts(path: &Path) -> Result<(u64, u64, u64)> {
             handoff.display()
         ));
     }
-    crate::remove_write::assert_slot_unused(path, i64::from(std::process::id()))?;
+    crate::remove_write::assert_slot_unused(path, i64::from(std::process::id()), false)?;
     open_directory_identity(
         path.parent().unwrap_or(path),
         "validation Cargo-home parent",
@@ -2319,9 +2319,9 @@ impl BatchContext {
                 target.display()
             ));
         };
-        crate::remove_write::assert_slot_unused_snapshot(&self.snapshot, canonical)?;
+        crate::remove_write::assert_slot_unused_snapshot(&self.snapshot, canonical, false)?;
         if fresh {
-            crate::remove_write::assert_slot_unused(target, i64::from(std::process::id()))?;
+            crate::remove_write::assert_slot_unused(target, i64::from(std::process::id()), false)?;
         }
         Ok(())
     }
@@ -3241,7 +3241,7 @@ pub(crate) fn frozen_release_dry_run(
         &repository,
         &digest,
         &record_target,
-        &|path| crate::remove_write::assert_slot_unused(path, i64::from(std::process::id())),
+        &|path| crate::remove_write::assert_slot_unused(path, i64::from(std::process::id()), false),
     )?;
     match disposition {
         FrozenDisposition::CurrentTerminalRemovable => {
@@ -4039,7 +4039,9 @@ print(json.dumps(out, sort_keys=True))
             &root.join("upstream-repo"),
             &"0".repeat(64),
             &record_target,
-            &|path| crate::remove_write::assert_slot_unused(path, i64::from(std::process::id())),
+            &|path| {
+                crate::remove_write::assert_slot_unused(path, i64::from(std::process::id()), false)
+            },
         );
         let driver = driver_file("validation-disposition-driver", DISPOSITION_DRIVER);
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -4100,7 +4102,9 @@ print(json.dumps(out, sort_keys=True))
             &root.join("upstream-repo"),
             &"0".repeat(64),
             &record_target,
-            &|path| crate::remove_write::assert_slot_unused(path, i64::from(std::process::id())),
+            &|path| {
+                crate::remove_write::assert_slot_unused(path, i64::from(std::process::id()), false)
+            },
         );
         // Its own driver: the first call's file was removed after that call (`#2761`).
         let driver = driver_file("validation-disposition-driver", DISPOSITION_DRIVER);

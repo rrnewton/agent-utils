@@ -2110,6 +2110,19 @@ fn translate_python_argv_routed(
             _ => Err("'worktrees-image' stays with the Python edition in this slice".to_string()),
         };
     }
+    if cmd == "remove"
+        && rest.iter().any(|arg| {
+            arg == "--validate-complete" || arg == "--retire-absent-row"
+        })
+    {
+        // Validation removal and absent-row retirement stay with
+        // the Python edition; refuse by name instead of clap's
+        // unknown-argument error.
+        return Err(
+            "remove --validate-complete and --retire-absent-row stay with the Python edition"
+                .to_string(),
+        );
+    }
     if PY_ONLY.contains(&cmd.as_str()) {
         return Err(format!(
             "'{cmd}' stays with the Python edition in this slice"

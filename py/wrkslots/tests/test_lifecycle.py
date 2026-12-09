@@ -30239,6 +30239,56 @@ def test_remove_validate_complete_refuses_non_owner_pid(
         terminate_process(recorded_owner)
 
 
+def test_remove_by_owner_from_inside_its_slot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The owner removes its released slot standing inside it.
+
+    The invoking ancestry (this process, cwd in the checkout) is the
+    remover, not a foreign use; the census excludes it exactly as
+    the Rust edition's does. A foreign process standing in the slot
+    still refuses.
+    """
+
+    from wrkslots.tests.test_lifecycle import _owner_consent_ready, _release
+
+    project, _digest = _owner_consent_ready(tmp_path)
+    released = _release(project)
+    assert released.returncode == 0, released.stderr
+    slot_checkout = checkout(project)
+    foreign = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(3600)"],
+        cwd=slot_checkout,
+    )
+    coordinator = _spawn_sleep_process()
+    monkeypatch.chdir(slot_checkout)
+    try:
+        refused = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "slot01",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", "1",
+            ]
+        )
+        assert refused == 3
+        terminate_process(foreign)
+        removed = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "slot01",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", "1",
+            ]
+        )
+        assert removed == 0
+        assert active_slots(project) == []
+    finally:
+        if foreign.poll() is None:
+            terminate_process(foreign)
+        terminate_process(coordinator)
+
+
 def test_remove_validate_complete_owner_pid_outside_ancestry_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

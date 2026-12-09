@@ -6818,7 +6818,7 @@ fn audit_record(
                 process_census_unknown = true;
             }
             Ok(snapshot) => {
-                if let Err(error) = assert_slot_unused_snapshot(snapshot, &slot_path) {
+                if let Err(error) = assert_slot_unused_snapshot(snapshot, &slot_path, false) {
                     if error.starts_with("process use is indeterminate") {
                         reasons.push(format!("process/path census failed: {error}"));
                         process_census_unknown = true;

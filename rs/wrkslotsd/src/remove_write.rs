@@ -58,7 +58,10 @@ type Result<T> = std::result::Result<T, String>;
 /// The mount-table entry mounted exactly at `path`, mirroring the
 /// Python `_mount_entry_at` (#1318).
 fn mount_entry_at(path: &Path) -> Option<crate::image_mounts::MountEntry> {
-    let entries = crate::image_dispatch::host_mount_entries();
+    // An unreadable host table proves no mount: bind identity then
+    // rests on the bind record alone, and an unrecorded mount
+    // fails closed in the fence judgement.
+    let entries = crate::image_dispatch::host_mount_entries().ok()?;
     crate::image_mounts::top_entry(path, &entries).cloned()
 }
 
@@ -68,9 +71,7 @@ fn mount_id_at(path: &Path) -> Option<i64> {
     let text = if crate::image_dispatch::in_host_mount_namespace() {
         std::fs::read_to_string("/proc/self/mountinfo").ok()?
     } else {
-        std::fs::read_to_string("/proc/1/mountinfo")
-            .or_else(|_| std::fs::read_to_string("/proc/self/mountinfo"))
-            .ok()?
+        std::fs::read_to_string("/proc/1/mountinfo").ok()?
     };
     let target = crate::image_mounts::normalize_absolute(path);
     for line in text.lines() {
@@ -1529,11 +1530,15 @@ impl ProcessSnapshot {
 pub(crate) fn assert_slot_unused_snapshot(
     snapshot: &ProcessSnapshot,
     slot_path: &Path,
+    ignore_invoking_ancestry: bool,
 ) -> Result<()> {
     let cwd = std::env::current_dir()
         .map_err(|error| format!("cannot establish the current working directory: {error}"))?;
     let cwd = cwd.canonicalize().unwrap_or(cwd);
-    if cwd == slot_path || cwd.starts_with(slot_path) {
+    // An owner-invoked removal launches from inside the slot's own
+    // lineage: its cwd there is the remover, not a foreign use
+    // (the snapshot already excludes the invoking ancestry).
+    if !ignore_invoking_ancestry && (cwd == slot_path || cwd.starts_with(slot_path)) {
         return Err(format!(
             "the wrkslots process is running from inside slot {}; change directory and retry",
             slot_path.display()
@@ -1569,9 +1574,13 @@ pub(crate) fn assert_slot_unused_snapshot(
     Ok(())
 }
 
-pub(crate) fn assert_slot_unused(slot_path: &Path, coordinator_pid: i64) -> Result<()> {
+pub(crate) fn assert_slot_unused(
+    slot_path: &Path,
+    coordinator_pid: i64,
+    ignore_invoking_ancestry: bool,
+) -> Result<()> {
     let snapshot = capture_process_snapshot(coordinator_pid, &[slot_path.to_path_buf()])?;
-    assert_slot_unused_snapshot(&snapshot, slot_path)
+    assert_slot_unused_snapshot(&snapshot, slot_path, ignore_invoking_ancestry)
 }
 
 fn repair_registration(repository: &Path, checkout_path: &Path) -> Result<()> {
@@ -5586,7 +5595,7 @@ fn prepare_remove(
             allow_unresolvable,
         )?);
     }
-    assert_slot_unused(&slot_path, coordinator_pid)?;
+    assert_slot_unused(&slot_path, coordinator_pid, owner.is_some())?;
     let agent = record
         .get("agent")
         .and_then(Value::as_str)
@@ -6186,7 +6195,7 @@ fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
             }
         }
     }
-    assert_slot_unused(&fenced_path, coordinator_pid)?;
+    assert_slot_unused(&fenced_path, coordinator_pid, owner.is_some())?;
     // Physical removal per checkout, journaling each step.
     let mut removed: Vec<String> = Vec::new();
     for checkout in current
@@ -6518,10 +6527,10 @@ mod link_tests {
         )
         .unwrap();
         // One shared capture serves every slot check in an audit.
-        assert!(assert_slot_unused_snapshot(&snapshot, &unused).is_ok());
-        let error = assert_slot_unused_snapshot(&snapshot, &slot).unwrap_err();
+        assert!(assert_slot_unused_snapshot(&snapshot, &unused, false).is_ok());
+        let error = assert_slot_unused_snapshot(&snapshot, &slot, false).unwrap_err();
         assert!(error.contains(&format!("live process {} uses slot", child.id())));
-        let error = assert_slot_unused_snapshot(&snapshot, &slot).unwrap_err();
+        let error = assert_slot_unused_snapshot(&snapshot, &slot, false).unwrap_err();
         assert!(error.contains("working directory"));
         child.kill().unwrap();
         child.wait().unwrap();
@@ -6584,7 +6593,7 @@ mod link_tests {
         let own = std::process::id() as i64;
         let audit =
             capture_audit_snapshot_at(&proc_root, own, std::slice::from_ref(&slot)).unwrap();
-        let error = assert_slot_unused_snapshot(&audit, &slot).unwrap_err();
+        let error = assert_slot_unused_snapshot(&audit, &slot, false).unwrap_err();
         assert!(
             error.contains(&format!("live process {stranger} uses slot")),
             "{error}"
@@ -6594,12 +6603,12 @@ mod link_tests {
         // flight during its census.
         let ordinary =
             capture_process_snapshot_at(&proc_root, own, std::slice::from_ref(&slot)).unwrap();
-        assert!(assert_slot_unused_snapshot(&ordinary, &slot).is_err());
+        assert!(assert_slot_unused_snapshot(&ordinary, &slot, false).is_err());
         // Without the stranger, the audit's census finds the slot unused.
         std::fs::remove_file(proc_root.join(stranger.to_string())).unwrap();
         let audit =
             capture_audit_snapshot_at(&proc_root, own, std::slice::from_ref(&slot)).unwrap();
-        assert!(assert_slot_unused_snapshot(&audit, &slot).is_ok());
+        assert!(assert_slot_unused_snapshot(&audit, &slot, false).is_ok());
         for pid in [grandchild, stranger] {
             let _ = std::process::Command::new("kill")
                 .args(["-9", &pid.to_string()])
@@ -6899,7 +6908,7 @@ mod census_gone_tests {
             std::process::id() as i64,
             std::slice::from_ref(&slot.slot),
         )
-        .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot));
+        .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot, false));
         let prefix = format!("census: process {} ", child.id());
         let notes = reset()
             .into_iter()
@@ -6943,7 +6952,7 @@ mod census_gone_tests {
                     std::process::id() as i64,
                     std::slice::from_ref(&slot.slot),
                 )
-                .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot));
+                .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot, false));
                 let prefix = format!("census: process {} ", child.id());
                 let notes: Vec<String> = reset()
                     .into_iter()
@@ -7000,7 +7009,7 @@ mod census_gone_tests {
             std::process::id() as i64,
             std::slice::from_ref(&slot.slot),
         )
-        .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot))
+        .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot, false))
     }
 
     #[test]
@@ -7145,8 +7154,11 @@ mod census_gone_tests {
                     &[slot.slot.clone(), unused.slot.clone()],
                 )
                 .unwrap();
-                assert_eq!(assert_slot_unused_snapshot(&snapshot, &unused.slot), Ok(()));
-                let error = assert_slot_unused_snapshot(&snapshot, &slot.slot).unwrap_err();
+                assert_eq!(
+                    assert_slot_unused_snapshot(&snapshot, &unused.slot, false),
+                    Ok(())
+                );
+                let error = assert_slot_unused_snapshot(&snapshot, &slot.slot, false).unwrap_err();
                 assert!(error.contains("uses slot"), "{error}");
             }
             running.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -7224,7 +7236,7 @@ mod census_gone_tests {
                 std::process::id() as i64,
                 std::slice::from_ref(&slot.slot),
             )
-            .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot));
+            .and_then(|snapshot| assert_slot_unused_snapshot(&snapshot, &slot.slot, false));
             running.store(false, std::sync::atomic::Ordering::Relaxed);
             let error = verdict.expect_err("an unproven in-use census must refuse, not clear");
             assert!(
@@ -7980,7 +7992,7 @@ pub(crate) fn slot_blockers(
             }));
         }
     }
-    if let Err(detail) = assert_slot_unused(&slot_path, i64::from(std::process::id())) {
+    if let Err(detail) = assert_slot_unused(&slot_path, i64::from(std::process::id()), false) {
         blockers.push(json!({"kind": "live-processes", "detail": detail}));
     }
     Ok(json!({

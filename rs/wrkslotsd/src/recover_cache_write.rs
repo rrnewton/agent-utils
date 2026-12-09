@@ -559,6 +559,7 @@ pub(crate) fn classify_ownerless_validate_batch(
                             crate::remove_write::assert_slot_unused(
                                 path,
                                 i64::from(std::process::id()),
+                                false,
                             )
                         },
                     )?;

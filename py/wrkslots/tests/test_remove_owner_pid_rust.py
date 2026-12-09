@@ -83,6 +83,47 @@ def test_rust_remove_by_assigned_owner(tmp_path: Path) -> None:
         terminate_process(coordinator)
 
 
+def test_rust_remove_by_owner_from_inside_its_slot(tmp_path: Path) -> None:
+    """Owner-invoked removal standing inside the slot (B3 parity).
+
+    The census excludes the invoking ancestry: the owner shell's
+    cwd in the checkout is the remover, not a foreign use.
+    """
+
+    project, _digest = _owner_consent_ready(tmp_path)
+    released = _release(project)
+    assert released.returncode == 0, released.stderr
+    coordinator = _spawn_sleep()
+    try:
+        env = dict(os.environ)
+        env["WRKSLOTSD_FIXTURE_WRITER"] = "1"
+        removed = subprocess.run(
+            [
+                str(rust_wrkslotsd()),
+                "remove",
+                "slot01",
+                "--coordinator-pid",
+                str(coordinator.pid),
+                "--owner-pid",
+                str(os.getpid()),
+                "--expected-generation",
+                "1",
+                "--root",
+                str(project),
+            ],
+            cwd=checkout(project),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=900,
+            env=env,
+        )
+        assert removed.returncode == 0, removed.stdout + removed.stderr
+        assert active_slots(project) == []
+    finally:
+        terminate_process(coordinator)
+
+
 def test_rust_remove_refuses_non_owner_pid(tmp_path: Path) -> None:
     project, _digest = _owner_consent_ready(tmp_path)
     coordinator = _spawn_sleep()
