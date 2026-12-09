@@ -10654,6 +10654,12 @@ pub struct ChannelDirectoryResponse {
     pub next_cursor: Option<String>,
     /// Whether the bridge stopped listing before the end of what its account can see.
     pub truncated: bool,
+    /// Whether more of the listing is still being walked behind this answer: follow
+    /// `next_cursor` for the rest. `#2963 vibe-talk-directory-cold-search`.
+    pub partial: bool,
+    /// When the oldest listing page behind this answer was read (ms since the epoch),
+    /// when it rests on a kept page past its fresh keep; null when read for this answer.
+    pub as_of_ms: Option<i64>,
 }
 
 /// `GET /api/v1/channel-directory` — browse the channels the bridge can see. `#19 channel-browser`.
@@ -10803,6 +10809,8 @@ pub async fn channel_directory(
         entries,
         next_cursor: page.next_cursor,
         truncated: page.truncated,
+        partial: page.partial,
+        as_of_ms: page.as_of_ms,
     })))
 }
 

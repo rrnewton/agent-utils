@@ -108,6 +108,10 @@ struct State {
     directory_status: Option<(u16, String)>,
     /// Whether the directory claims to have stopped early.
     directory_truncated: bool,
+    /// Whether the directory claims more listing is still being walked (`#2963`).
+    directory_partial: bool,
+    /// The date the directory claims its listing was read at (`#2963`).
+    directory_as_of_ms: Option<i64>,
     directory_calls: Vec<DirectoryRequest>,
     /// Times the server said its list of channels changed. `#371 channel-search-hash`.
     directory_forgotten: usize,
@@ -246,6 +250,13 @@ impl FakeDiscord {
         let mut state = self.lock();
         state.directory = Some(entries);
         state.directory_truncated = truncated;
+    }
+
+    /// Offer directory pages as partial, dated answers (`#2963`).
+    pub fn set_directory_partial(&self, partial: bool, as_of_ms: Option<i64>) {
+        let mut state = self.lock();
+        state.directory_partial = partial;
+        state.directory_as_of_ms = as_of_ms;
     }
 
     /// Answer the next directory read with this HTTP status and body.
@@ -1083,7 +1094,8 @@ impl ChatClient for FakeDiscord {
                 .collect(),
             next_cursor: (end < matching.len()).then(|| format!("offset:{end}")),
             truncated: state.directory_truncated,
-            ..Default::default()
+            partial: state.directory_partial,
+            as_of_ms: state.directory_as_of_ms,
         })
     }
 

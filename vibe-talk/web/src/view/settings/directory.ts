@@ -25,6 +25,7 @@ import {
   directoryFailureSentence,
   directoryLabel,
   directoryPath,
+  directoryShouldContinue,
   directorySummary,
   directoryWaitWords,
 } from "../../present/settings/index.ts";
@@ -42,7 +43,7 @@ interface AddRetry {
 }
 
 /** A page of the directory as the server answers it; anything else reads as no entries. */
-type DirectoryPage = { readonly entries?: unknown; readonly next_cursor?: unknown; readonly truncated?: unknown } | null;
+type DirectoryPage = { readonly entries?: unknown; readonly next_cursor?: unknown; readonly truncated?: unknown; readonly partial?: unknown; readonly as_of_ms?: unknown } | null;
 
 /** What an add answers: the channel list, and the channel added. */
 type AddedChannel = { readonly channel?: { readonly id?: unknown } | null } & Record<string, unknown>;
@@ -107,6 +108,9 @@ export interface ChannelDirectory {
   forget(id: string): void;
 }
 
+/** Most partial answers one search follows by itself (`#2963`): past it, More is the reader's. */
+const DIRECTORY_AUTO_CONTINUES = 25;
+
 /** Nothing read. Made once, where the page wires its Settings. */
 export function mountChannelDirectory(deps: ChannelDirectoryDependencies): ChannelDirectory {
   /**
@@ -117,16 +121,19 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * "release", must end showing the "release" results however the two requests race.
    */
   const channelDirectory: {
-    query: string; entries: DirectoryEntry[]; nextCursor: string | null; truncated: boolean; loading: boolean;
+    query: string; entries: DirectoryEntry[]; nextCursor: string | null; truncated: boolean; partial: boolean;
+    asOfMs: number | null; loading: boolean;
     failed: boolean; generation: number; searchTimer: ReturnType<typeof setTimeout> | null;
     ticker: ReturnType<typeof setTimeout> | null; adding: Set<string>;
     refused: Map<string, AddFailure>; retrying: Map<string, AddRetry>; addedHere: Set<string>; unsure: Set<string>;
-    resets: number; leaves: number;
+    resets: number; leaves: number; autoContinues: number;
   } = {
     query: "",
     entries: [],
     nextCursor: null,
     truncated: false,
+    partial: false,
+    asOfMs: null,
     loading: false,
     failed: false,
     generation: 0,
@@ -151,6 +158,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
      */
     resets: 0,
     leaves: 0,
+    autoContinues: 0,
   };
 
   const tracked = (entry: DirectoryEntry): boolean => directoryEntryTracked(entry, deps.known);
@@ -258,9 +266,12 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     channelDirectory.loading = true;
     channelDirectory.failed = false;
     if (!more) {
+      channelDirectory.autoContinues = 0;
       channelDirectory.entries = [];
       channelDirectory.nextCursor = null;
       channelDirectory.truncated = false;
+      channelDirectory.partial = false;
+      channelDirectory.asOfMs = null;
     }
     render();
     const said = deps.lookup("channel-directory-state");
@@ -304,8 +315,18 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
         ? payload.next_cursor
         : null;
     channelDirectory.truncated = payload !== null && payload.truncated === true;
+    channelDirectory.partial = payload !== null && payload.partial === true;
+    channelDirectory.asOfMs = payload !== null && typeof payload.as_of_ms === "number" ? payload.as_of_ms : null;
     render();
     said.textContent = directorySummary(channelDirectory, deps.serviceName());
+    // `#2963 vibe-talk-directory-cold-search`: a partial answer is still listing
+    // behind itself; follow its continuation without another search or a press of
+    // More, bounded so a listing that never completes cannot loop the page.
+    if (directoryShouldContinue(channelDirectory) && deps.listShown()
+      && channelDirectory.autoContinues < DIRECTORY_AUTO_CONTINUES) {
+      channelDirectory.autoContinues += 1;
+      await load(true);
+    }
   }
 
   /** Stop an add's retry timers, and forget that it was waiting. */
@@ -544,6 +565,8 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       channelDirectory.entries = [];
       channelDirectory.nextCursor = null;
       channelDirectory.truncated = false;
+      channelDirectory.partial = false;
+      channelDirectory.asOfMs = null;
       channelDirectory.loading = false;
       channelDirectory.failed = false;
       (deps.lookup("channel-directory-search") as HTMLInputElement).value = "";

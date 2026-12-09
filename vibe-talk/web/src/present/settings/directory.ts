@@ -94,23 +94,52 @@ function directoryFailureSentence(error: DirectoryFailure, serviceName: string):
   return `Could not load channels. ${error.detail || error.message}`;
 }
 
+/** The listing's date as a time of day, for a dated answer (`#2963`). */
+function directoryAsOfWords(asOfMs: number): string {
+  const at = new Date(asOfMs);
+  const hh = String(at.getUTCHours()).padStart(2, "0");
+  const mm = String(at.getUTCMinutes()).padStart(2, "0");
+  return `Listing as of ${hh}:${mm} UTC.`;
+}
+
+/**
+ * Whether a partial answer continues by itself: more of the listing is still being
+ * walked behind it, and the continuation is in hand. `#2963
+ * vibe-talk-directory-cold-search`.
+ */
+function directoryShouldContinue(
+  shown: { readonly partial?: boolean; readonly nextCursor: string | null },
+): boolean {
+  return shown.partial === true && shown.nextCursor !== null;
+}
+
 /** The standing sentence under the search box once a page has arrived. */
 function directorySummary(
-  shown: { readonly query: string; readonly entries: readonly unknown[]; readonly nextCursor: string | null; readonly truncated: boolean },
+  shown: {
+    readonly query: string; readonly entries: readonly unknown[]; readonly nextCursor: string | null;
+    readonly truncated: boolean; readonly partial?: boolean; readonly asOfMs?: number | null;
+  },
   serviceName: string,
 ): string {
   const count = shown.entries.length;
+  const dated = typeof shown.asOfMs === "number" ? ` ${directoryAsOfWords(shown.asOfMs)}` : "";
+  if (shown.partial) {
+    // Still listing: no matches yet is never a final none (`#2963`).
+    return count === 0
+      ? `Still listing ${serviceName} channels…${shown.query ? ` No matches for "${shown.query}" yet.` : ""}${dated}`
+      : `${count} ${count === 1 ? "channel" : "channels"} shown so far. Still listing…${dated}`;
+  }
   if (count === 0) {
     return shown.query
-      ? `No channels match "${shown.query}".`
-      : `No channels are available in ${serviceName} yet.`;
+      ? `No channels match "${shown.query}".${dated}`
+      : `No channels are available in ${serviceName} yet.${dated}`;
   }
   const many = `${count} ${count === 1 ? "channel" : "channels"} shown`;
-  if (shown.nextCursor) return `${many}. More are available.`;
+  if (shown.nextCursor) return `${many}. More are available.${dated}`;
   if (shown.truncated) {
-    return `${many}. The list stopped early, so search by name to find others.`;
+    return `${many}. The list stopped early, so search by name to find others.${dated}`;
   }
-  return `${many}.`;
+  return `${many}.${dated}`;
 }
 
 /** The label a browsed channel is added under: its name, cut to what the add form accepts. */
@@ -242,6 +271,7 @@ export {
   directoryFailureSentence,
   directoryLabel,
   directoryPath,
+  directoryShouldContinue,
   directorySummary,
   directoryWaitWords,
 };

@@ -49,6 +49,7 @@ export {
   directoryFailureSentence,
   directoryLabel,
   directoryPath,
+  directoryShouldContinue,
   directorySummary,
   directoryWaitWords,
 } from "./directory.ts";
