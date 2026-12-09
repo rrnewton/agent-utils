@@ -109,6 +109,8 @@ pub(crate) const OPTIONAL_KEYS: &[&str] = &[
     "max_active_slots",
     "eden_host_cap",
     "eden_mount_root",
+    "eden_in_image_mounts",
+    "eden_mount_protocol",
     "eden_hand_unit_patterns",
     "eden_probe_slice",
     "cache_globs",
