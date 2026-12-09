@@ -1649,6 +1649,48 @@ async fn a_cold_search_with_no_first_page_match_answers_partial_not_none() {
     assert_eq!(listings(), 8);
 }
 
+/// `#2963 vibe-talk-directory-cold-search`: warming the listing at startup walks it
+/// once behind nobody's wait, so the first search answers from kept pages; warming
+/// a warm listing asks Slack nothing, and a disabled directory warms nothing.
+#[tokio::test]
+async fn warming_the_directory_at_startup_makes_the_first_search_warm() {
+    let fake = Fake::start(wide_directory_fixture(), 4).await;
+    let client = fake.client();
+    let listings =
+        || fake.with(|state| state.calls.get("users.conversations").copied().unwrap_or(0));
+    client.warm_channel_directory().await;
+    assert_eq!(listings(), 8, "the warm did not walk the listing once");
+    let found = client
+        .discover_channels(&DirectoryRequest {
+            query: Some("team-29".to_owned()),
+            cursor: None,
+            limit: 50,
+        })
+        .await
+        .expect("search");
+    assert_eq!(
+        found
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect::<Vec<_>>(),
+        ["#team-29"]
+    );
+    assert!(!found.partial, "the warmed search answered partial");
+    assert_eq!(listings(), 8, "the warmed search asked Slack again");
+    client.warm_channel_directory().await;
+    assert_eq!(listings(), 8, "warming a warm listing listed it again");
+    client.forget_channel_directory();
+    client.warm_channel_directory().await;
+    assert_eq!(listings(), 16, "the warm after a forget did not re-walk");
+
+    let mut config = fake.config();
+    config.channel_discovery = false;
+    let disabled = HttpSlackClient::new(&config).expect("client");
+    disabled.warm_channel_directory().await;
+    assert_eq!(listings(), 16, "a disabled directory warmed");
+}
+
 /// `#2963 vibe-talk-directory-cold-search`: an answer resting on a stale kept page
 /// is dated, and a fresh one is not.
 #[tokio::test]
