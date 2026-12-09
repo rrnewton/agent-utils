@@ -9591,12 +9591,22 @@ impl BridgeState {
         let mut binding_candidates: Vec<bang::ThreadBinding> = Vec::new();
         let mut binding_endings: Vec<String> = Vec::new();
         let existing_bindings = self.thread_bindings()?;
+        // Legacy unstripped fingerprints by request key, for messages a
+        // pre-#2953 bridge stored before mention stripping: replay
+        // comparisons accept them as mention-equivalent (see
+        // `boundary_guards_mention_equivalent`).
+        let mut legacy_fingerprints: BTreeMap<String, String> = BTreeMap::new();
         let mut request_bytes = 0_u64;
 
         for event in batch.events() {
             match event {
                 CommittableEvent::MessageCreated(message) => {
                     let mut source = SavedMessage::from_inbound(message);
+                    // The form a pre-#2953 bridge stored for this message:
+                    // `!@NAME` stripped, a mention bind not. Replay
+                    // comparisons accept it as mention-equivalent so an
+                    // upgrade replay does not wedge on the new stripping.
+                    let mut legacy_source = source.clone();
                     // A `!@NAME <msg>` opener's request carries only <msg> (#917): the
                     // effective message is computed here so replay dedup sees one text.
                     if self.config.outbound_enabled
@@ -9605,6 +9615,7 @@ impl BridgeState {
                         if let Some(bang::Bang::At(_, Some(msg))) = bang::parse_bang(&source.text) {
                             source.text = msg;
                             source.thread_reply = true;
+                            legacy_source = source.clone();
                         } else if let Some(msg) = bang::parse_mention_bind(&source.text)
                             .and_then(|mention| mention.message)
                         {
@@ -9618,6 +9629,13 @@ impl BridgeState {
                         }
                     }
                     let key = message_key(&source)?;
+                    let legacy_fingerprint = if legacy_source != source {
+                        let fingerprint = saved_message_fingerprint(&legacy_source)?;
+                        legacy_fingerprints.insert(key.clone(), fingerprint.clone());
+                        Some(fingerprint)
+                    } else {
+                        None
+                    };
                     if let Some(existing) = candidate_messages.get(&key) {
                         if existing != &source {
                             return Err(ChatRuntimeError::invalid(
@@ -9631,7 +9649,7 @@ impl BridgeState {
                     if fs::symlink_metadata(&path).is_ok() {
                         let saved: RequestRecord = read_document(&path, MAX_REQUEST_RECORD_BYTES)?;
                         saved.validate(&key)?;
-                        if saved.message != source {
+                        if !saved_messages_mention_equivalent(&saved.message, &source) {
                             return Err(ChatRuntimeError::invalid(
                                 "an existing request key names different message content",
                             ));
@@ -9647,7 +9665,10 @@ impl BridgeState {
                     }
                     if let Some(retired) = self.retired_key(&key)? {
                         let fingerprint = saved_message_fingerprint(&source)?;
-                        if retired.message_fingerprint != fingerprint {
+                        if retired.message_fingerprint != fingerprint
+                            && legacy_fingerprint.as_deref()
+                                != Some(retired.message_fingerprint.as_str())
+                        {
                             return Err(ChatRuntimeError::invalid(
                                 "a retired request key names different message content",
                             ));
@@ -9659,6 +9680,20 @@ impl BridgeState {
                                 "provider cursor regressed to a retired request boundary",
                             ));
                         }
+                        continue;
+                    }
+                    // A pre-#2953 bridge already handled this message in
+                    // the batch at the current cursor (its stored guard
+                    // holds the legacy unstripped fingerprint): this is
+                    // an upgrade replay, so do not re-run its bind, bang
+                    // answer, or delivery under the new mention rules.
+                    if checkpoint.cursor.as_deref() == Some(batch.cursor().as_str())
+                        && legacy_fingerprint.is_some()
+                        && checkpoint.boundary_messages.iter().any(|guard| {
+                            guard.request_key == key
+                                && Some(&guard.message_fingerprint) == legacy_fingerprint.as_ref()
+                        })
+                    {
                         continue;
                     }
                     // Keep every original message in the replay boundary, including ignored
@@ -9768,70 +9803,103 @@ impl BridgeState {
                                 )
                             };
                             // Set when the bind below was reconstructed from a
-                            // Slack mention substitution (#2953); appended to
-                            // the bind ack in the `Bang::At` arm.
-                            let mut mention_ack_note: Option<String> = None;
+                            // Slack mention substitution (#2953): the mention,
+                            // whether the directory verified it, and the
+                            // candidates the directory ruled out. The `At`
+                            // arm renders the ack or already-bound notice
+                            // from it, reusing `mention_snapshot` below.
+                            let mut mention_reconstruction: Option<(
+                                bang::MentionBind,
+                                bool,
+                                Vec<String>,
+                            )> = None;
+                            let mut mention_snapshot: Option<bang::BangSnapshot> = None;
                             if permanent_owner && matches!(command, bang::Bang::Help) {
                                 if let Some(mention) = bang::parse_mention_bind(message.text()) {
-                                    let mention_snapshot = snapshot();
-                                    let names: Vec<&str> = mention_snapshot
+                                    let resolved_snapshot = snapshot();
+                                    let names: Vec<&str> = resolved_snapshot
                                         .agents
                                         .iter()
                                         .map(|agent| agent.name.as_str())
                                         .collect();
                                     let candidates =
                                         bang::mention_bind_candidates(&names, &mention);
-                                    // Reconstruct mention-username + suffix:
-                                    // verifying a candidate means the directory
-                                    // resolves its first token to the mentioned
-                                    // user. A transport with at least one
-                                    // successful resolve is a Verified state
-                                    // (even when none match); no transport, an
-                                    // unopenable transport, or every resolve
-                                    // failing is Unavailable.
-                                    let verification = match self.config.outbound_transport() {
-                                        Ok(Some(mut transport)) => {
-                                            let mut any_resolved = false;
-                                            let mut verified = Vec::new();
-                                            for candidate in candidates.iter().take(8) {
-                                                let token =
-                                                    bang::mention_token(&mention, candidate);
-                                                if let Ok(sender_id) = transport
-                                                    .resolve_sender(&source.channel_id, token)
-                                                {
-                                                    any_resolved = true;
-                                                    if sender_id == mention.user_id {
-                                                        verified.push((*candidate).to_owned());
-                                                    }
-                                                }
+                                    // Verify every candidate: candidate count
+                                    // is bounded by the registry snapshot, so
+                                    // no cap truncates verification into a
+                                    // false complete state. Each candidate
+                                    // is classified Verified (its username
+                                    // resolves to the mentioned user),
+                                    // Excluded (the directory answered
+                                    // definitively: a different user, or a
+                                    // non-retryable `directory_unreadable`
+                                    // lookup failure), or Unresolved
+                                    // (transport down, unsupported, or
+                                    // transient). With no candidates there
+                                    // is nothing to verify, so no transport
+                                    // is constructed.
+                                    let verification = if candidates.is_empty() {
+                                        bang::MentionVerification::default()
+                                    } else {
+                                        match self.config.outbound_transport() {
+                                            Ok(Some(mut transport)) => {
+                                                let outcomes = candidates
+                                                    .iter()
+                                                    .map(|candidate| {
+                                                        let token = bang::mention_token(
+                                                            &mention, candidate,
+                                                        );
+                                                        let outcome = match transport
+                                                            .resolve_sender(
+                                                                &source.channel_id,
+                                                                token,
+                                                            ) {
+                                                            Ok(sender_id)
+                                                                if sender_id == mention.user_id =>
+                                                            {
+                                                                bang::CandidateOutcome::Verified
+                                                            }
+                                                            Ok(_) => {
+                                                                bang::CandidateOutcome::Excluded
+                                                            }
+                                                            Err(failure)
+                                                                if failure.code
+                                                                    == "directory_unreadable"
+                                                                    && !failure.retryable =>
+                                                            {
+                                                                bang::CandidateOutcome::Excluded
+                                                            }
+                                                            Err(_) => {
+                                                                bang::CandidateOutcome::Unresolved
+                                                            }
+                                                        };
+                                                        ((*candidate).to_owned(), outcome)
+                                                    })
+                                                    .collect();
+                                                bang::MentionVerification::from_outcomes(outcomes)
                                             }
-                                            if any_resolved {
-                                                bang::MentionVerification::Verified(verified)
-                                            } else {
-                                                bang::MentionVerification::Unavailable
+                                            _ => {
+                                                bang::MentionVerification::unavailable(&candidates)
                                             }
                                         }
-                                        _ => bang::MentionVerification::Unavailable,
                                     };
                                     match bang::decide_mention_bind(
                                         &candidates,
                                         &mention,
                                         verification,
                                     ) {
-                                        bang::MentionDecision::Bind { name, verified } => {
-                                            let token =
-                                                bang::mention_token(&mention, &name).to_owned();
-                                            mention_ack_note = Some(bang::mention_bind_ack_note(
-                                                &name,
-                                                &token,
-                                                &mention.suffix,
-                                                verified,
-                                            ));
+                                        bang::MentionDecision::Bind {
+                                            name,
+                                            verified,
+                                            excluded,
+                                        } => {
+                                            mention_reconstruction =
+                                                Some((mention.clone(), verified, excluded));
                                             command = bang::Bang::At(name, mention.message.clone());
                                         }
                                         bang::MentionDecision::Collision { reason } => {
                                             bang_candidates.push(BangPost {
-                                                operation_id: bang::bang_operation_id(
+                                                operation_id: bang::mention_collision_operation_id(
                                                     &source.channel_id,
                                                     &source.message_id,
                                                 ),
@@ -9846,6 +9914,7 @@ impl BridgeState {
                                             continue;
                                         }
                                     }
+                                    mention_snapshot = Some(resolved_snapshot);
                                 }
                             }
                             if !permanent_owner {
@@ -9916,7 +9985,11 @@ impl BridgeState {
                                     continue;
                                 }
                                 bang::Bang::At(name, first) => {
-                                    let snapshot = snapshot();
+                                    // One snapshot for candidates and the
+                                    // bind lookup: a mention bind reuses
+                                    // the snapshot its resolution read.
+                                    let snapshot =
+                                        mention_snapshot.clone().unwrap_or_else(snapshot);
                                     let agent =
                                         snapshot.agents.iter().find(|agent| &agent.name == name);
                                     let Some(agent) = agent else {
@@ -9947,9 +10020,51 @@ impl BridgeState {
                                         });
                                         continue;
                                     }
-                                    let already = existing_bindings
-                                        .iter()
-                                        .any(|b| b.thread_id == source.thread_id && b.is_active());
+                                    // A mention bind in an already-bound
+                                    // thread (#2953): the thread's target
+                                    // changes only after `!end`, so post
+                                    // the reconstruction notice either way.
+                                    // Naming a different agent is not
+                                    // applied and its message is not
+                                    // delivered; naming the bound agent
+                                    // confirms the unchanged binding and
+                                    // delivers as usual below.
+                                    let already_bound_name =
+                                        bound_target.as_ref().map(|(agent, _)| agent.clone());
+                                    if let Some((mention, verified, excluded)) =
+                                        &mention_reconstruction
+                                    {
+                                        if let Some(bound_name) = &already_bound_name {
+                                            let token = bang::mention_token(mention, name);
+                                            let notice = bang::mention_already_bound_notice(
+                                                name,
+                                                token,
+                                                &mention.suffix,
+                                                *verified,
+                                                excluded,
+                                                &mention.user_id,
+                                                bound_name,
+                                            );
+                                            bang_candidates.push(BangPost {
+                                                operation_id: relay_receipt_operation_id(
+                                                    &source.channel_id,
+                                                    &source.thread_id,
+                                                    &source.message_id,
+                                                    &notice,
+                                                ),
+                                                channel_id: source.channel_id.clone(),
+                                                thread_id: source.thread_id.clone(),
+                                                body: notice,
+                                            });
+                                            if bound_name != name {
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    let already = already_bound_name.is_some()
+                                        || existing_bindings.iter().any(|b| {
+                                            b.thread_id == source.thread_id && b.is_active()
+                                        });
                                     if !already {
                                         let binding = bang::ThreadBinding {
                                             channel_id: source.channel_id.clone(),
@@ -9970,8 +10085,18 @@ impl BridgeState {
                                             "Bound to {}. Messages in this thread go to it; it replies here. Its parent has been told once.",
                                             agent.name
                                         );
-                                        if let Some(note) = &mention_ack_note {
-                                            ack.push_str(note);
+                                        if let Some((mention, verified, excluded)) =
+                                            &mention_reconstruction
+                                        {
+                                            let token = bang::mention_token(mention, &agent.name);
+                                            ack.push_str(&bang::mention_bind_ack_note(
+                                                &agent.name,
+                                                token,
+                                                &mention.suffix,
+                                                *verified,
+                                                excluded,
+                                                &mention.user_id,
+                                            ));
                                         }
                                         bang_candidates.push(BangPost {
                                             operation_id: relay_receipt_operation_id(
@@ -10095,7 +10220,11 @@ impl BridgeState {
                     != Some(batch_fingerprint.as_str())
                     || usize::try_from(checkpoint.boundary_event_count).ok()
                         != Some(batch.events().len())
-                    || checkpoint.boundary_messages != boundary_messages)
+                    || !boundary_guards_mention_equivalent(
+                        &checkpoint.boundary_messages,
+                        &boundary_messages,
+                        &legacy_fingerprints,
+                    ))
             {
                 return Err(ChatRuntimeError::invalid(
                     "current inclusive replay does not match checkpoint boundary authority",
@@ -19708,6 +19837,47 @@ fn saved_message_fingerprint(message: &SavedMessage) -> Result<String> {
     ))
 }
 
+/// `message` with a mention-substituted bind's first word stripped, as
+/// admission stores it since #2953: the effective text is the bind's
+/// message and the request is a thread reply. A message that is not a
+/// mention bind (or carries no bind message) is unchanged.
+fn mention_stripped_message(message: &SavedMessage) -> SavedMessage {
+    let mut stripped = message.clone();
+    if let Some(text) = bang::parse_mention_bind(&stripped.text).and_then(|mention| mention.message)
+    {
+        stripped.text = text;
+        stripped.thread_reply = true;
+    }
+    stripped
+}
+
+/// Whether two saved messages name the same content across the #2953
+/// boundary: identical, or identical once both are mention-stripped. A
+/// pre-#2953 bridge stored a mention bind's text unstripped, so its
+/// stored form and the stripped form admission computes now are the same
+/// message, not different content under one request key.
+fn saved_messages_mention_equivalent(left: &SavedMessage, right: &SavedMessage) -> bool {
+    left == right || mention_stripped_message(left) == mention_stripped_message(right)
+}
+
+/// Whether the stored boundary guards name the offered messages across
+/// the #2953 boundary: same keys in order, and each stored fingerprint
+/// is either the offered fingerprint or the legacy unstripped
+/// fingerprint a pre-#2953 bridge stored for that key.
+fn boundary_guards_mention_equivalent(
+    stored: &[BoundaryMessageGuard],
+    offered: &[BoundaryMessageGuard],
+    legacy_fingerprints: &BTreeMap<String, String>,
+) -> bool {
+    stored.len() == offered.len()
+        && stored.iter().zip(offered).all(|(stored, offered)| {
+            stored.request_key == offered.request_key
+                && (stored.message_fingerprint == offered.message_fingerprint
+                    || legacy_fingerprints.get(&stored.request_key)
+                        == Some(&stored.message_fingerprint))
+        })
+}
+
 fn retirement_receipts_digest(receipts: &[RetiredReplyReceipt]) -> Result<String> {
     let mut digest = Sha256::new();
     digest.update(b"agentctl.retirement.receipts.v1\0");
@@ -27146,6 +27316,12 @@ pub(crate) mod tests {
     }
 
     fn mention_registry(name: &str, agents: &[&str]) -> PathBuf {
+        let with_lifecycle: Vec<(&str, &str)> =
+            agents.iter().map(|agent| (*agent, "running")).collect();
+        mention_registry_with(name, &with_lifecycle)
+    }
+
+    fn mention_registry_with(name: &str, agents: &[(&str, &str)]) -> PathBuf {
         // Same readable-record shape as `bang_registry`: the snapshot
         // the mention resolution reads its candidates from skips
         // anything else.
@@ -27169,10 +27345,10 @@ pub(crate) mod tests {
             "coordb",
             json!({"name":"coordb","token":"t-coord","lifecycle":"running","harness":"claude","model":"opus"}),
         );
-        for agent in agents {
+        for (agent, lifecycle) in agents {
             write_agent(
                 agent,
-                json!({"name":agent,"token":format!("t-{agent}"),"lifecycle":"running","harness":"claude","model":"opus",
+                json!({"name":agent,"token":format!("t-{agent}"),"lifecycle":lifecycle,"harness":"claude","model":"opus",
                         "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
             );
         }
@@ -27187,11 +27363,20 @@ pub(crate) mod tests {
     }
 
     /// A bridge config whose outbound helper is a fake user directory:
-    /// `orbit` resolves to the synthetic `U0ORBIT001`, every other query to
-    /// `U0OTHER001`. Shell builtins only, so the cleared helper environment
-    /// needs no PATH.
+    /// `orbit` resolves to the synthetic `U0ORBIT001`, every other query
+    /// to `U0OTHER001`. Shell builtins only, so the cleared helper
+    /// environment needs no PATH.
     fn directory_config(registry: &Path) -> BridgeConfiguration {
-        let script = r#"IFS= read -r request || exit 2
+        directory_config_case(registry, "orbit) sender=U0ORBIT001 ;;")
+    }
+
+    /// A fake-directory config whose per-query behaviour is `arms` (shell
+    /// `case` arms over `$query`): an arm sets `sender` for a successful
+    /// resolve, or `ok=0` with `code`/`retryable` for a directory
+    /// failure. Unmatched queries resolve to `U0OTHER001`.
+    fn directory_config_case(registry: &Path, arms: &str) -> BridgeConfiguration {
+        let script = format!(
+            r#"IFS= read -r request || exit 2
 set -f
 id=; query=; key=
 IFS='"'
@@ -27203,12 +27388,18 @@ for part in "$@"; do
   esac
   case "$part" in id|query) key=$part ;; esac
 done
-case "$query" in orbit) sender=U0ORBIT001 ;; *) sender=U0OTHER001 ;; esac
-printf '{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{"sender_id":"%s"}}\n' "$id" "$sender""#;
+ok=1; sender=U0OTHER001; code=transport_timeout; retryable=true
+case "$query" in {arms} esac
+if [ "$ok" = 1 ]; then
+  printf '{{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{{"sender_id":"%s"}}}}\n' "$id" "$sender"
+else
+  printf '{{"version":1,"id":"%s","action":"resolve_sender","ok":false,"error":{{"code":"%s","detail":"directory lookup failed","outcome":"not_applied","retryable":%s}}}}\n' "$id" "$code" "$retryable"
+fi"#
+        );
         let mut configuration = config();
         configuration.outbound_command = Some(OutboundCommandConfiguration {
             executable: copied_shell(registry),
-            arguments: vec!["-c".to_owned(), script.to_owned()],
+            arguments: vec!["-c".to_owned(), script],
             environment: Vec::new(),
             timeout_millis: 2_000,
             shutdown_grace_millis: 50,
@@ -27536,10 +27727,18 @@ printf '{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{"s
         assert!(admission.new_bindings.is_empty());
         let body = &admission.bang_posts[0].body;
         assert!(
-            body.contains(
-                "directory says the mentioned user is none of the candidates' first tokens"
-            ),
+            body.contains("answered for every candidate and ruled them all out"),
             "{body}"
+        );
+        assert!(body.contains("`<@U0UNKNOWN1>`"), "{body}");
+        assert!(!body.contains("mention of <@"), "{body}");
+        assert_eq!(
+            admission.bang_posts[0].operation_id,
+            bang::mention_collision_operation_id("spaces/example", "spaces/example/messages/bang1")
+        );
+        assert_ne!(
+            admission.bang_posts[0].operation_id,
+            bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1")
         );
         assert!(body.contains("Nothing was bound or delivered"), "{body}");
         assert!(state.thread_bindings().unwrap().is_empty());
@@ -27570,12 +27769,18 @@ printf '{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{"s
             .find(|post| post.body.contains("Bound to orbit-example-lane"))
             .expect("bind ack");
         assert!(
-            ack.body.contains(
-                "resolved by name match; the workspace directory could not confirm the mention"
-            ),
+            ack.body.contains("the username is unconfirmed"),
             "{}",
             ack.body
         );
+        assert!(
+            ack.body
+                .contains("sole remaining suffix match for -example-lane"),
+            "{}",
+            ack.body
+        );
+        assert!(ack.body.contains("send !end"), "{}", ack.body);
+        assert!(!ack.body.contains("Slack rendered @orbit"), "{}", ack.body);
         let record = state.read_request(&admission.new_request_keys[0]).unwrap();
         assert_eq!(record.target_agent.as_deref(), Some("orbit-example-lane"));
         assert_eq!(record.message.text, "hello orbit");
@@ -27626,14 +27831,20 @@ printf '{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{"s
         assert!(admission.new_bindings.is_empty());
         assert_eq!(admission.bang_posts.len(), 1);
         let body = &admission.bang_posts[0].body;
-        assert!(body.contains("<@U0ORBIT001>"), "{body}");
+        assert!(body.contains("`<@U0ORBIT001>`"), "{body}");
+        assert!(!body.contains("mention of <@"), "{body}");
         assert!(
             body.contains("orbit-example-lane, other-example-lane"),
             "{body}"
         );
-        assert!(body.contains("ambiguous"), "{body}");
         assert!(
-            body.contains("Rename the agent so its first hyphen token is not a workspace username"),
+            body.contains("did not answer for orbit-example-lane, other-example-lane"),
+            "{body}"
+        );
+        assert!(body.contains("ambiguous"), "{body}");
+        assert!(body.contains("Send the bind again to retry"), "{body}");
+        assert!(
+            body.contains("Rename the agent so its name does not start with a workspace username"),
             "{body}"
         );
         assert!(body.contains("Nothing was bound or delivered"), "{body}");
@@ -27681,6 +27892,28 @@ printf '{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{"s
         let body = &bare.bang_posts[0].body;
         assert!(body.contains("*-nope-lane"), "{body}");
         assert!(body.contains("Nothing was bound or delivered"), "{body}");
+        // An invalid labelled reconstruction is refused by its
+        // reconstructed name, not with generic help.
+        let invalid = state
+            .admit_batch(&bang_batch_at(
+                3,
+                "bang3",
+                "bang3",
+                "!<@U0ORBIT001|Orbit>-example-lane hello",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        assert!(invalid.new_request_keys.is_empty());
+        assert!(invalid.new_bindings.is_empty());
+        let body = &invalid.bang_posts[0].body;
+        assert!(
+            body.contains("Reconstructed name: Orbit-example-lane"),
+            "{body}"
+        );
+        assert!(body.contains("not a valid agent name"), "{body}");
+        assert!(!body.contains("Owner commands"), "{body}");
+        assert!(body.contains("Nothing was bound or delivered"), "{body}");
         assert!(state.thread_bindings().unwrap().is_empty());
         assert_eq!(state.request_keys().unwrap().len(), 0);
         fs::remove_dir_all(root).unwrap();
@@ -27724,6 +27957,534 @@ printf '{"version":1,"id":"%s","action":"resolve_sender","ok":true,"receipt":{"s
         assert!(no_suffix.bang_posts[0].body.contains("Owner commands"));
         assert!(state.thread_bindings().unwrap().is_empty());
         assert_eq!(state.request_keys().unwrap().len(), 1);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_verifies_past_eight_candidates() {
+        // Verification covers every candidate, not a capped prefix: the
+        // verified candidate sorts ninth and still binds.
+        let registry = mention_registry(
+            "bang-mention-ninth-registry",
+            &[
+                "cand01-example-lane",
+                "cand02-example-lane",
+                "cand03-example-lane",
+                "cand04-example-lane",
+                "cand05-example-lane",
+                "cand06-example-lane",
+                "cand07-example-lane",
+                "cand08-example-lane",
+                "orbit-example-lane",
+            ],
+        );
+        let root = temporary("bang-mention-ninth");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.new_bindings[0].agent_name, "orbit-example-lane");
+        let record = state.read_request(&admission.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("orbit-example-lane"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_definitive_directory_error_excludes() {
+        // `orbit-x` does not exist; `nova-x` does, but the directory
+        // answers definitively that `nova` is not a unique workspace
+        // user. That excludes the only candidate, so the bind is refused
+        // as a complete mismatch rather than bound unverified.
+        let registry = mention_registry("bang-mention-nova-registry", &["nova-x"]);
+        let root = temporary("bang-mention-nova");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "nova) ok=0; code=directory_unreadable; retryable=false ;; \
+                 orbit) sender=U0ORBIT001 ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!<@U0ORBIT001>-x hello", "users/owner"))
+            .unwrap();
+        assert!(admission.new_request_keys.is_empty());
+        assert!(admission.new_bindings.is_empty());
+        let body = &admission.bang_posts[0].body;
+        assert!(body.contains("nova-x"), "{body}");
+        assert!(
+            body.contains("answered for every candidate and ruled them all out"),
+            "{body}"
+        );
+        assert!(body.contains("Nothing was bound or delivered"), "{body}");
+        assert!(state.thread_bindings().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_directory_down_single_candidate_binds_unconfirmed() {
+        // The directory transport answers nothing (retryable failure for
+        // every query): the sole candidate binds, and the ack says the
+        // username is unconfirmed instead of claiming a rendered name.
+        let registry = mention_registry("bang-mention-down-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-mention-down");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "*) ok=0; code=transport_timeout; retryable=true ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.new_bindings[0].agent_name, "orbit-example-lane");
+        let ack = admission
+            .bang_posts
+            .iter()
+            .find(|post| post.body.contains("Bound to orbit-example-lane"))
+            .expect("bind ack");
+        assert!(
+            ack.body.contains("the username is unconfirmed"),
+            "{}",
+            ack.body
+        );
+        assert!(
+            ack.body
+                .contains("sole remaining suffix match for -example-lane"),
+            "{}",
+            ack.body
+        );
+        assert!(ack.body.contains("send !end"), "{}", ack.body);
+        assert!(!ack.body.contains("Slack rendered @orbit"), "{}", ack.body);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_partial_verification_is_undecided() {
+        // One candidate verifies and the other gets no directory answer:
+        // partial verification binds nothing and invites a retry, rather
+        // than binding the verified candidate or claiming a mismatch.
+        let registry = mention_registry(
+            "bang-mention-partial-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-mention-partial");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "orbit) sender=U0ORBIT001 ;; \
+                 other) ok=0; code=transport_timeout; retryable=true ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        assert!(admission.new_request_keys.is_empty());
+        assert!(admission.new_bindings.is_empty());
+        let body = &admission.bang_posts[0].body;
+        assert!(
+            body.contains("did not answer for other-example-lane"),
+            "{body}"
+        );
+        assert!(body.contains("orbit-example-lane is verified"), "{body}");
+        assert!(body.contains("Send the bind again to retry"), "{body}");
+        assert!(!body.contains("ruled them all out"), "{body}");
+        assert!(body.contains("Nothing was bound or delivered"), "{body}");
+        assert!(state.thread_bindings().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_excluded_plus_unresolved_binds_sole_remaining() {
+        // The directory rules `orbit` out (a different user) and does not
+        // answer for `other`: the sole remaining candidate binds
+        // unverified, and the ack names the ruled-out candidate.
+        let registry = mention_registry(
+            "bang-mention-remaining-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-mention-remaining");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "orbit) sender=U0OTHER001 ;; \
+                 other) ok=0; code=transport_timeout; retryable=true ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello other",
+                "users/owner",
+            ))
+            .unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.new_bindings[0].agent_name, "other-example-lane");
+        let ack = admission
+            .bang_posts
+            .iter()
+            .find(|post| post.body.contains("Bound to other-example-lane"))
+            .expect("bind ack");
+        assert!(
+            ack.body.contains("the username is unconfirmed"),
+            "{}",
+            ack.body
+        );
+        assert!(
+            ack.body
+                .contains("the directory ruled out orbit-example-lane"),
+            "{}",
+            ack.body
+        );
+        assert!(!ack.body.contains("Slack rendered @other"), "{}", ack.body);
+        let record = state.read_request(&admission.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("other-example-lane"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_stopped_agent_cannot_be_bound() {
+        let registry = mention_registry_with(
+            "bang-mention-stopped-registry",
+            &[("orbit-example-lane", "stopped")],
+        );
+        let root = temporary("bang-mention-stopped");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        assert!(admission.new_request_keys.is_empty());
+        assert!(admission.new_bindings.is_empty());
+        let body = &admission.bang_posts[0].body;
+        assert!(
+            body.contains("orbit-example-lane is stopped and cannot be bound"),
+            "{body}"
+        );
+        assert!(state.thread_bindings().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_from_a_grantee_is_owner_only_without_candidates() {
+        // A grant holder's mention bind gets the generic owner-only
+        // refusal: no candidate names leak and nothing binds.
+        let registry = mention_registry("bang-mention-grantee-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-mention-grantee");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .grant_senders(
+                &["users/grantee".to_owned()],
+                std::time::Duration::from_secs(3600),
+                None,
+            )
+            .unwrap();
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/grantee",
+            ))
+            .unwrap();
+        assert!(admission.new_request_keys.is_empty());
+        assert!(admission.new_bindings.is_empty());
+        assert_eq!(admission.bang_posts.len(), 1);
+        let body = &admission.bang_posts[0].body;
+        assert!(body.contains("owner-only"), "{body}");
+        assert!(!body.contains("orbit-example-lane"), "{body}");
+        assert!(!body.contains("Candidates"), "{body}");
+        assert!(state.thread_bindings().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_labelled_and_bare_hyphenated_usernames_bind() {
+        // The hyphenated username `orbit-foo` reconstructs whole, both
+        // labelled (exact candidate) and bare (full-prefix candidate
+        // verified against the directory, `orbit` ruled out).
+        let registry = mention_registry(
+            "bang-mention-hyphen-registry",
+            &["orbit-foo-example-lane", "orbit-example-lane"],
+        );
+        let root = temporary("bang-mention-hyphen");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "orbit-foo) sender=U0ORBIT001 ;; orbit) sender=U0OTHER001 ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let labelled = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001|orbit-foo>-example-lane hello foo",
+                "users/owner",
+            ))
+            .unwrap();
+        assert_eq!(labelled.new_bindings.len(), 1);
+        assert_eq!(
+            labelled.new_bindings[0].agent_name,
+            "orbit-foo-example-lane"
+        );
+        let ack = labelled
+            .bang_posts
+            .iter()
+            .find(|post| post.body.contains("Bound to orbit-foo-example-lane"))
+            .expect("bind ack");
+        assert!(
+            ack.body
+                .contains("mention-username orbit-foo + -example-lane"),
+            "{}",
+            ack.body
+        );
+        let bare = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang2",
+                "!<@U0ORBIT001>-example-lane hello again",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        assert_eq!(bare.new_bindings.len(), 1);
+        assert_eq!(bare.new_bindings[0].agent_name, "orbit-foo-example-lane");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_collision_replay_dedupes_and_keeps_the_help_post() {
+        // The collision post is namespaced away from the ordinary bang
+        // answer, so a help post already queued for this message does
+        // not suppress it, and a replay reuses the collision ID.
+        let registry = mention_registry(
+            "bang-mention-collision-replay-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-mention-collision-replay");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let help_id = bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1");
+        let collision_id =
+            bang::mention_collision_operation_id("spaces/example", "spaces/example/messages/bang1");
+        assert_ne!(help_id, collision_id);
+        let posts_dir = root.join("bang-posts");
+        fs::create_dir_all(&posts_dir).unwrap();
+        fs::set_permissions(&posts_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        write_document(
+            &state.bang_post_path(&help_id),
+            &BangPost {
+                operation_id: help_id.clone(),
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/bang1".to_owned(),
+                body: bang::HELP_TEXT.to_owned(),
+            },
+        )
+        .unwrap();
+        let batch = bang_batch("!<@U0ORBIT001>-example-lane hello orbit", "users/owner");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert_eq!(admission.bang_posts[0].operation_id, collision_id);
+        assert!(admission.bang_posts[0].body.contains("Nothing was bound"));
+        let stored_help: BangPost =
+            read_document(&state.bang_post_path(&help_id), MAX_REQUEST_RECORD_BYTES).unwrap();
+        assert_eq!(stored_help.body, bang::HELP_TEXT);
+        let replay = state.admit_batch(&batch).unwrap();
+        assert!(replay.new_request_keys.is_empty());
+        assert!(replay.new_bindings.is_empty());
+        assert_eq!(replay.bang_posts.len(), 1);
+        assert_eq!(replay.bang_posts[0].operation_id, collision_id);
+        let stored_posts = fs::read_dir(&posts_dir).unwrap().count();
+        assert_eq!(stored_posts, 2, "help and collision posts coexist once");
+        assert!(state.thread_bindings().unwrap().is_empty());
+        assert_eq!(state.request_keys().unwrap().len(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_cross_version_replay_accepts_the_legacy_boundary() {
+        // A pre-#2953 bridge stored this batch unstripped (legacy guard
+        // fingerprint, legacy request content, a help post, no binding).
+        // Replaying the same batch after the upgrade must succeed as a
+        // no-op, not wedge on the new stripping, and must not duplicate
+        // the binding or the delivery.
+        let mention_text = "!<@U0ORBIT001>-example-lane hello orbit";
+        for stored_request in [true, false] {
+            let registry = mention_registry(
+                &format!("bang-mention-xver-{stored_request}-registry"),
+                &["orbit-example-lane"],
+            );
+            let root = temporary(&format!("bang-mention-xver-{stored_request}"));
+            let state = BridgeState::initialize(&root, directory_config(&registry))
+                .unwrap()
+                .with_latency_profile(Some(registry.clone()), false);
+            let batch = bang_batch(mention_text, "users/owner");
+            let admission = state.admit_batch(&batch).unwrap();
+            let key = admission.new_request_keys[0].clone();
+            // Rewrite the stored state into its pre-#2953 form.
+            let mut record = state.read_request(&key).unwrap();
+            let legacy_message = SavedMessage {
+                text: mention_text.to_owned(),
+                thread_reply: false,
+                ..record.message.clone()
+            };
+            if stored_request {
+                record.message = legacy_message.clone();
+                write_document(&state.request_path(&key), &record).unwrap();
+            } else {
+                fs::remove_file(state.request_path(&key)).unwrap();
+            }
+            let mut checkpoint = state.read_checkpoint().unwrap();
+            checkpoint.boundary_messages[0].message_fingerprint =
+                saved_message_fingerprint(&legacy_message).unwrap();
+            write_document(&state.root.join("checkpoint.json"), &checkpoint).unwrap();
+            state.save_thread_bindings(&[]).unwrap();
+            let help_id =
+                bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1");
+            write_document(
+                &state.bang_post_path(&help_id),
+                &BangPost {
+                    operation_id: help_id,
+                    channel_id: "spaces/example".to_owned(),
+                    thread_id: "spaces/example/threads/bang1".to_owned(),
+                    body: bang::HELP_TEXT.to_owned(),
+                },
+            )
+            .unwrap();
+            let replay = state
+                .admit_batch(&batch)
+                .expect("cross-version replay admits");
+            assert!(replay.new_request_keys.is_empty(), "{stored_request}");
+            assert!(replay.new_bindings.is_empty(), "{stored_request}");
+            assert!(replay.bang_posts.is_empty(), "{stored_request}");
+            assert!(
+                state.thread_bindings().unwrap().is_empty(),
+                "{stored_request}"
+            );
+            assert_eq!(
+                state.request_keys().unwrap().len(),
+                usize::from(stored_request),
+                "{stored_request}"
+            );
+            // The boundary guard migrated to the stripped fingerprint.
+            let checkpoint = state.read_checkpoint().unwrap();
+            assert_eq!(
+                checkpoint.boundary_messages[0].message_fingerprint,
+                saved_message_fingerprint(&mention_stripped_message(&legacy_message)).unwrap(),
+                "{stored_request}"
+            );
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(registry).unwrap();
+        }
+    }
+
+    #[test]
+    fn bang_mention_bind_in_a_bound_thread_posts_the_reconstruction_notice() {
+        // A thread's target changes only after `!end`: a mention bind
+        // naming another agent posts the reconstruction notice and is
+        // not applied or delivered; naming the bound agent confirms the
+        // unchanged binding and delivers.
+        let registry = mention_registry(
+            "bang-mention-bound-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-mention-bound");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let opened = state
+            .admit_batch(&bang_batch("!@orbit-example-lane first", "users/owner"))
+            .unwrap();
+        assert_eq!(opened.new_bindings.len(), 1);
+        let other = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang1",
+                "!<@U0OTHER001>-example-lane hello other",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert!(other.new_bindings.is_empty());
+        assert!(other.new_request_keys.is_empty());
+        assert_eq!(other.bang_posts.len(), 1);
+        let notice = &other.bang_posts[0].body;
+        assert!(
+            notice.contains("already bound to orbit-example-lane"),
+            "{notice}"
+        );
+        assert!(notice.contains("was not applied"), "{notice}");
+        assert!(notice.contains("Send !end"), "{notice}");
+        assert!(notice.contains("Slack rendered @other"), "{notice}");
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].agent_name, "orbit-example-lane");
+        assert_eq!(state.request_keys().unwrap().len(), 1);
+        let same = state
+            .admit_batch(&bang_batch_at(
+                3,
+                "bang3",
+                "bang1",
+                "!<@U0ORBIT001>-example-lane hello again",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert!(same.new_bindings.is_empty());
+        assert_eq!(same.new_request_keys.len(), 1);
+        let notice = &same.bang_posts[0].body;
+        assert!(
+            notice.contains("already bound to orbit-example-lane"),
+            "{notice}"
+        );
+        assert!(notice.contains("binding is unchanged"), "{notice}");
+        let record = state.read_request(&same.new_request_keys[0]).unwrap();
+        assert_eq!(record.target_agent.as_deref(), Some("orbit-example-lane"));
+        assert_eq!(record.message.text, "hello again");
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].agent_name, "orbit-example-lane");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }

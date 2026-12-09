@@ -18,7 +18,7 @@ pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, n
 - `!help` — this list\n\
 - `!who` — the sub-agents of this coordinator: the managed-by tree, Pinned (persistent lanes) first, then Ephemeral\n\
 - `!who NAME` — one agent in detail\n\
-- `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME (if Slack turns @NAME's first token into a user mention, the bind still resolves)\n\
+- `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME (if Slack turns the start of @NAME into a user mention, the bridge reconstructs the name or explains why it cannot)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
 \n\
 Talk to the coordinator by writing normally.\n\
@@ -27,9 +27,22 @@ No command handy? Just ask your coordinator in plain words (e.g. \"open a thread
 /// The outbound operation ID for one bridge-posted `!` answer: deterministic from the
 /// command message, so a provider replay reuses it and the helper dedupes the post.
 pub(crate) fn bang_operation_id(channel_id: &str, message_id: &str) -> String {
+    operation_id_with_prefix(b"chat-bang\0", channel_id, message_id)
+}
+
+/// The outbound operation ID for one mention-collision reply (#2953). Namespaced
+/// apart from [`bang_operation_id`] so the same message's ordinary `!` answer
+/// (for example a help post a pre-#2953 bridge already queued) and its
+/// collision post never share an ID: sharing one would let the earlier post's
+/// durable record suppress the collision post as a replay.
+pub(crate) fn mention_collision_operation_id(channel_id: &str, message_id: &str) -> String {
+    operation_id_with_prefix(b"chat-bang-mention-collision\0", channel_id, message_id)
+}
+
+fn operation_id_with_prefix(prefix: &[u8], channel_id: &str, message_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();
-    hasher.update(b"chat-bang\0");
+    hasher.update(prefix);
     hasher.update(channel_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(message_id.as_bytes());
@@ -192,11 +205,13 @@ impl MentionBind {
 ///
 /// Accepts a leading `!<@ID>-suffix` and `!@<@ID>-suffix`, with the ID as
 /// `<@U...>` or labelled `<@U...|label>`. The suffix is the rest of the first
-/// word after the hyphen and must be nonempty; for the labelled form the
-/// reconstructed `label-suffix` must itself be an agent name. For the bare
-/// form the suffix is validated later by candidate matching (an unmatched
-/// suffix yields a collision reply, not a silent fall-through), so only an
-/// empty or whitespace-containing suffix is rejected here.
+/// word after the hyphen and must be nonempty. Parsing is loose about the
+/// label: a labelled form whose reconstructed `label-suffix` is not a valid
+/// agent name still parses, so the decision can refuse it by its
+/// reconstructed name instead of falling through to generic help. The suffix
+/// is validated later by candidate matching (an unmatched suffix yields a
+/// collision reply, not a silent fall-through), so only an empty or
+/// whitespace-containing suffix is rejected here.
 pub(crate) fn parse_mention_bind(text: &str) -> Option<MentionBind> {
     let trimmed = text.trim_end();
     if !trimmed.starts_with('!') {
@@ -221,9 +236,7 @@ pub(crate) fn parse_mention_bind(text: &str) -> Option<MentionBind> {
     }
     let label = match label {
         Some(label) => {
-            if label.is_empty()
-                || !agent_queue::registry::is_agent_name(&format!("{label}-{suffix}"))
-            {
+            if label.is_empty() {
                 return None;
             }
             Some(label.to_owned())
@@ -239,27 +252,29 @@ pub(crate) fn parse_mention_bind(text: &str) -> Option<MentionBind> {
     })
 }
 
-/// The first hyphen-separated token of an agent name (its whole name when it
-/// has no hyphen). This token is the mention-username a reconstruction
-/// hypothesises for a `token-suffix` candidate.
-pub(crate) fn first_hyphen_token(name: &str) -> &str {
-    name.split('-').next().unwrap_or(name)
+/// The mention-username a reconstruction hypothesises for candidate `name`
+/// under `suffix`: the full prefix before `-suffix` (the name minus the
+/// suffix), so a hyphenated username like `a-b` is hypothesised whole for
+/// `a-b-example-lane`. `None` when `name` does not end in `-suffix` with a
+/// nonempty prefix.
+pub(crate) fn mention_username<'a>(name: &'a str, suffix: &str) -> Option<&'a str> {
+    let prefix = name.strip_suffix(suffix)?.strip_suffix('-')?;
+    (!prefix.is_empty()).then_some(prefix)
 }
 
-/// Registered names of the form `token-suffix` with a nonempty token, for
-/// reconstructing mention-username + suffix: sorted and deduped. The token
-/// is the name's first hyphen token, so `a-b-example-lane` does not match
-/// the suffix `example-lane`.
+/// Registered names ending in `-suffix` with a nonempty prefix, for
+/// reconstructing mention-username + suffix: sorted and deduped. The
+/// hypothesised username is the full prefix, so `a-b-example-lane` matches
+/// the suffix `example-lane` with username `a-b`, and a bare hyphenated
+/// username reconstructs exactly like a single-token one.
 pub(crate) fn mention_candidates<'a>(names: &[&'a str], suffix: &str) -> Vec<&'a str> {
     if suffix.is_empty() {
         return Vec::new();
     }
     let mut found = BTreeSet::new();
     for name in names {
-        if let Some((token, rest)) = name.split_once('-') {
-            if !token.is_empty() && rest == suffix {
-                found.insert(*name);
-            }
+        if mention_username(name, suffix).is_some() {
+            found.insert(*name);
         }
     }
     found.into_iter().collect()
@@ -288,14 +303,83 @@ pub(crate) fn mention_bind_candidates<'a>(
     }
 }
 
-/// What the bridge's user directory said about the candidates' first tokens.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub(crate) enum MentionVerification {
-    /// The directory answered: these candidate names' first tokens resolve
-    /// to the mentioned user, so each is a verified mention-username.
-    Verified(Vec<String>),
-    /// No directory answer: no transport, or every resolve failed.
-    Unavailable,
+/// What the bridge's user directory said about one candidate's
+/// mention-username (#2953).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum CandidateOutcome {
+    /// The directory resolved the candidate's username to the mentioned
+    /// user: the candidate reconstructs the name.
+    Verified,
+    /// The directory answered definitively against the candidate: its
+    /// username resolves to a different user, or the directory answered
+    /// that the username is not a unique workspace user. The candidate is
+    /// ruled out, not merely unconfirmed.
+    Excluded,
+    /// The directory gave no usable answer for this candidate (transport
+    /// down, unsupported, transient failure, or never asked): the candidate
+    /// is neither verified nor ruled out.
+    Unresolved,
+}
+
+/// Per-candidate directory outcomes for one mention bind.
+///
+/// Verification is *complete* only when every candidate has a
+/// [`CandidateOutcome::Verified`] or [`CandidateOutcome::Excluded`] answer;
+/// any unresolved candidate makes it partial, and a partial verification
+/// must never be read as the directory ruling candidates out. A candidate
+/// missing from the outcomes counts as unresolved, so an incomplete
+/// verification degrades to undecided, never to a mismatch.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(crate) struct MentionVerification {
+    pub verified: Vec<String>,
+    pub excluded: Vec<String>,
+    pub unresolved: Vec<String>,
+}
+
+impl MentionVerification {
+    /// No directory answer for any candidate (no transport, or the
+    /// transport could not be opened).
+    pub(crate) fn unavailable(candidates: &[&str]) -> Self {
+        Self {
+            verified: Vec::new(),
+            excluded: Vec::new(),
+            unresolved: candidates.iter().map(|name| (*name).to_owned()).collect(),
+        }
+    }
+
+    /// Build from one classified outcome per candidate asked.
+    pub(crate) fn from_outcomes(outcomes: Vec<(String, CandidateOutcome)>) -> Self {
+        let mut verification = Self::default();
+        for (name, outcome) in outcomes {
+            match outcome {
+                CandidateOutcome::Verified => verification.verified.push(name),
+                CandidateOutcome::Excluded => verification.excluded.push(name),
+                CandidateOutcome::Unresolved => verification.unresolved.push(name),
+            }
+        }
+        verification
+    }
+
+    /// Whether verification is complete for `effective`: every effective
+    /// candidate has a definitive (verified or excluded) answer. Any
+    /// unresolved or unanswered effective candidate makes it partial.
+    pub(crate) fn is_complete_for(&self, effective: &[String]) -> bool {
+        effective
+            .iter()
+            .all(|name| self.outcome_for(name) != CandidateOutcome::Unresolved)
+    }
+
+    fn outcome_for(&self, name: &str) -> CandidateOutcome {
+        if self.verified.iter().any(|candidate| candidate == name) {
+            CandidateOutcome::Verified
+        } else if self.excluded.iter().any(|candidate| candidate == name) {
+            CandidateOutcome::Excluded
+        } else {
+            // Listed unresolved, or never answered at all: either way the
+            // directory has not ruled this candidate out.
+            CandidateOutcome::Unresolved
+        }
+    }
 }
 
 /// Why a mention bind could not be reconstructed.
@@ -303,30 +387,51 @@ pub(crate) enum MentionVerification {
 pub(crate) enum MentionCollision {
     /// No registered agent matches the reconstructed name or pattern.
     NoCandidate,
-    /// The directory says the mentioned user is none of the candidates'
-    /// first tokens, so no candidate username reconstructs the name.
+    /// Complete verification ruled out every candidate: the directory
+    /// answered for each one and none reconstructs the name.
     DirectoryMismatch,
-    /// More than one candidate could reconstruct the name.
+    /// More than one candidate is verified as reconstructing the name.
     Ambiguous(Vec<String>),
+    /// Verification is partial: at least one candidate is unresolved, so
+    /// the directory has not decided. `verified` names any candidate
+    /// already verified (an unresolved one might match too) and
+    /// `excluded` any the directory ruled out.
+    Undecided {
+        unresolved: Vec<String>,
+        verified: Vec<String>,
+        excluded: Vec<String>,
+    },
 }
 
 /// The outcome of reconstructing a mention-substituted bind.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum MentionDecision {
-    /// Bind this agent; `verified` records whether the directory confirmed
-    /// its first token as the mention-username.
-    Bind { name: String, verified: bool },
+    /// Bind this agent. `verified` records whether the directory confirmed
+    /// its username as the mention-username; an unverified bind is only
+    /// ever the sole remaining candidate after excluded ones are removed,
+    /// with that candidate unresolved. `excluded` names the candidates
+    /// the directory ruled out on the way.
+    Bind {
+        name: String,
+        verified: bool,
+        excluded: Vec<String>,
+    },
     /// Bind nothing and explain the collision.
     Collision { reason: MentionCollision },
 }
 
-/// Decide a mention bind from its candidates and directory verification.
+/// Decide a mention bind from its candidates and per-candidate directory
+/// outcomes.
 ///
-/// The labelled form counts as its exact candidate only. Verified: exactly
-/// one verified candidate binds; zero verified candidates is a directory
-/// mismatch; more than one is ambiguous. Unavailable: exactly one candidate
-/// binds unverified by name match; zero is no candidate; more than one is
-/// ambiguous because the directory cannot decide between them.
+/// Excluded candidates are removed first. Over what remains: more than one
+/// verified candidate is ambiguous; exactly one verified candidate binds
+/// verified only when no unresolved candidate remains (an unresolved one
+/// might verify too, so that case is undecided); no verified candidate
+/// with every candidate excluded is a complete directory mismatch; no
+/// verified candidate whose sole remaining candidate is unresolved binds
+/// unverified (the directory is genuinely unavailable for it); anything
+/// else with unresolved candidates is undecided. The labelled form counts
+/// as its exact candidate only.
 pub(crate) fn decide_mention_bind(
     candidates: &[&str],
     mention: &MentionBind,
@@ -345,74 +450,152 @@ pub(crate) fn decide_mention_bind(
             reason: MentionCollision::NoCandidate,
         };
     }
-    match verification {
-        MentionVerification::Verified(verified) => {
-            let verified: BTreeSet<&str> = verified.iter().map(String::as_str).collect();
-            let confirmed: Vec<String> = effective
-                .into_iter()
-                .filter(|name| verified.contains(name.as_str()))
-                .collect();
-            match confirmed.len() {
-                1 => MentionDecision::Bind {
-                    name: confirmed.into_iter().next().unwrap_or_default(),
-                    verified: true,
-                },
-                0 => MentionDecision::Collision {
-                    reason: MentionCollision::DirectoryMismatch,
-                },
-                _ => MentionDecision::Collision {
-                    reason: MentionCollision::Ambiguous(confirmed),
-                },
-            }
+    let mut verified = Vec::new();
+    let mut excluded = Vec::new();
+    let mut unresolved = Vec::new();
+    for name in &effective {
+        match verification.outcome_for(name) {
+            CandidateOutcome::Verified => verified.push(name.clone()),
+            CandidateOutcome::Excluded => excluded.push(name.clone()),
+            CandidateOutcome::Unresolved => unresolved.push(name.clone()),
         }
-        MentionVerification::Unavailable => match effective.len() {
-            1 => MentionDecision::Bind {
-                name: effective.into_iter().next().unwrap_or_default(),
-                verified: false,
+    }
+    if verified.len() > 1 {
+        return MentionDecision::Collision {
+            reason: MentionCollision::Ambiguous(verified),
+        };
+    }
+    if let Some(name) = verified.first() {
+        if unresolved.is_empty() {
+            return MentionDecision::Bind {
+                name: name.clone(),
+                verified: true,
+                excluded,
+            };
+        }
+        return MentionDecision::Collision {
+            reason: MentionCollision::Undecided {
+                unresolved,
+                verified,
+                excluded,
             },
-            _ => MentionDecision::Collision {
-                reason: MentionCollision::Ambiguous(effective),
-            },
+        };
+    }
+    if verification.is_complete_for(&effective) {
+        // Every candidate was excluded: complete verification, and the
+        // directory ruled them all out.
+        return MentionDecision::Collision {
+            reason: MentionCollision::DirectoryMismatch,
+        };
+    }
+    if unresolved.len() == 1 {
+        // The sole remaining candidate is unresolved: the directory is
+        // genuinely unavailable for it, so bind by name match, marked
+        // unverified for the ack.
+        return MentionDecision::Bind {
+            name: unresolved.into_iter().next().unwrap_or_default(),
+            verified: false,
+            excluded,
+        };
+    }
+    MentionDecision::Collision {
+        reason: MentionCollision::Undecided {
+            unresolved,
+            verified,
+            excluded,
         },
     }
 }
 
 /// The mention-username a bind reconstructed `name` from: the label when
-/// Slack supplied one, else the bound name's first token.
+/// Slack supplied one, else the candidate's full prefix before the suffix.
 pub(crate) fn mention_token<'a>(mention: &'a MentionBind, name: &'a str) -> &'a str {
     mention
         .label
         .as_deref()
-        .unwrap_or_else(|| first_hyphen_token(name))
+        .or_else(|| mention_username(name, &mention.suffix))
+        .unwrap_or(name)
 }
 
 /// The ack note appended when a bind was reconstructed from a mention.
+///
+/// The verified note may say Slack rendered `@token`, because the
+/// directory confirmed the token is the mentioned user's username. The
+/// unverified note must not: its token is only the sole remaining
+/// candidate's hypothesised username, so it says the username is
+/// unconfirmed, names the suffix match it bound, and gives the `!end`
+/// recovery if that guess is wrong.
 pub(crate) fn mention_bind_ack_note(
     name: &str,
     token: &str,
     suffix: &str,
     verified: bool,
+    excluded: &[String],
+    user_id: &str,
 ) -> String {
     if verified {
         format!(
             " Note: Slack rendered @{token} as a user mention ({token} is a workspace \
              username); this bind was resolved to {name} by reconstructing the full agent \
-             name as mention-username {token} + -{suffix}. Renaming the agent so its first \
-             token is not a workspace username avoids the detour."
+             name as mention-username {token} + -{suffix}. Renaming the agent so its name \
+             does not start with a workspace username avoids the detour."
+        )
+    } else {
+        let ruled_out = if excluded.is_empty() {
+            String::new()
+        } else {
+            format!("; the directory ruled out {}", excluded.join(", "))
+        };
+        format!(
+            " Note: the username is unconfirmed: Slack substituted a user mention \
+             (`<@{user_id}>`) for the first part of the name, but the workspace directory \
+             could not confirm which username it was. This bind resolved to {name}, the \
+             sole remaining suffix match for -{suffix}{ruled_out}; its candidate username \
+             {token} is unconfirmed. If that is the wrong agent, send !end in this thread \
+             to end this binding, then start a new bind for the intended agent (for example \
+             by asking the coordinator in plain words to open its thread). Renaming the \
+             agent so its name does not start with a workspace username avoids the detour."
+        )
+    }
+}
+
+/// The notice posted when a mention bind lands in a thread that is already
+/// bound (#2953). A thread's bind target changes only after `!end` ends
+/// its binding, so a reconstruction naming a different agent is explained
+/// and not applied, and its message is not delivered; a reconstruction
+/// naming the bound agent itself confirms the unchanged binding and its
+/// message is delivered as usual.
+pub(crate) fn mention_already_bound_notice(
+    name: &str,
+    token: &str,
+    suffix: &str,
+    verified: bool,
+    excluded: &[String],
+    user_id: &str,
+    bound_name: &str,
+) -> String {
+    let note = mention_bind_ack_note(name, token, suffix, verified, excluded, user_id);
+    if name == bound_name {
+        format!(
+            "This thread is already bound to {bound_name}; the binding is unchanged and \
+             messages here still go to it.{note}"
         )
     } else {
         format!(
-            " Note: Slack rendered @{token} as a user mention; this bind was resolved by \
-             name match; the workspace directory could not confirm the mention. The name \
-             {name} was reconstructed from first token {token} + -{suffix}. Renaming the \
-             agent so its first token is not a workspace username avoids the detour."
+            "This thread is already bound to {bound_name}, so this bind did not change \
+             it: a thread's bind target changes only after !end ends its binding.{note} \
+             The reconstructed bind to {name} was not applied, and this message was not \
+             delivered to {name} or to {bound_name}. Send !end in this thread, then send \
+             the bind again to bind {name}."
         )
     }
 }
 
 /// The reply for a mention bind that could not be reconstructed: it names
-/// the reconstructed name (or pattern), the candidates, and the rename
-/// workaround, and states that nothing was bound or delivered.
+/// the reconstructed name (or pattern), the candidates, what the directory
+/// did and did not decide, and the rename workaround, and states that
+/// nothing was bound or delivered. The mentioned user ID is rendered in a
+/// code span so the reply does not itself mention (and ping) that user.
 pub(crate) fn render_mention_collision(
     mention: &MentionBind,
     candidates: &[&str],
@@ -420,15 +603,15 @@ pub(crate) fn render_mention_collision(
 ) -> String {
     let mut out = match &mention.label {
         Some(token) => format!(
-            "Slack rendered @{token} as a user mention of <@{}>, so the bridge received \
-             the bind as one token with the mention substituted for its first token, not \
-             as the full agent name.",
+            "Slack rendered @{token} as a user mention of `<@{}>`, so the bridge received \
+             the bind as one token with the mention substituted for the first part of the \
+             name, not as the full agent name.",
             mention.user_id
         ),
         None => format!(
-            "Slack rendered the name's first token as a user mention of a workspace user \
-             (<@{}>), so the bridge received the bind as one token with the mention \
-             substituted for its first token, not as the full agent name.",
+            "Slack rendered the first part of the name as a user mention of a workspace \
+             user (`<@{}>`), so the bridge received the bind as one token with the mention \
+             substituted for the first part of the name, not as the full agent name.",
             mention.user_id
         ),
     };
@@ -449,21 +632,56 @@ pub(crate) fn render_mention_collision(
     }
     match reason {
         MentionCollision::NoCandidate => match mention.reconstructed_name() {
+            Some(name) if !agent_queue::registry::is_agent_name(&name) => out.push_str(
+                " That reconstructed name is not a valid agent name, so it is not a \
+                 registered agent.",
+            ),
             Some(_) => out.push_str(" That reconstructed name is not a registered agent."),
             None => out.push_str(" No registered agent matches the reconstructed pattern."),
         },
         MentionCollision::DirectoryMismatch => out.push_str(
-            " The workspace directory says the mentioned user is none of the candidates' \
-             first tokens, so no candidate username reconstructs the name.",
+            " The workspace directory answered for every candidate and ruled them all \
+             out: none of the candidates' mention-usernames is the mentioned user, so no \
+             candidate username reconstructs the name.",
         ),
         MentionCollision::Ambiguous(names) => out.push_str(&format!(
-            " More than one candidate could reconstruct the name ({}), so the bind is \
-             ambiguous.",
+            " More than one candidate is verified as reconstructing the name ({}), so \
+             the bind is ambiguous.",
             names.join(", ")
         )),
+        MentionCollision::Undecided {
+            unresolved,
+            verified,
+            excluded,
+        } => {
+            out.push_str(&format!(
+                " The workspace directory did not answer for {}, so the bridge cannot \
+                 decide whether {} reconstructs the name.",
+                unresolved.join(", "),
+                unresolved.join(", ")
+            ));
+            if !verified.is_empty() {
+                out.push_str(&format!(
+                    " {} is verified, but an unresolved candidate might match too.",
+                    verified.join(", ")
+                ));
+            } else if unresolved.len() > 1 {
+                out.push_str(
+                    " More than one candidate remains, so the bind is ambiguous without \
+                     directory answers.",
+                );
+            }
+            if !excluded.is_empty() {
+                out.push_str(&format!(
+                    " The directory ruled out {}.",
+                    excluded.join(", ")
+                ));
+            }
+            out.push_str(" Send the bind again to retry once the directory answers.");
+        }
     }
     out.push_str(
-        " Rename the agent so its first hyphen token is not a workspace username, then \
+        " Rename the agent so its name does not start with a workspace username, then \
          try the bind again. Nothing was bound or delivered: this message was not \
          delivered to an agent.",
     );
@@ -1169,17 +1387,21 @@ mod tests {
         );
         assert_eq!(parse_mention_bind(" !<@U0ORBIT001>-example-lane"), None);
         assert_eq!(parse_mention_bind("!who"), None);
-        // A labelled form whose reconstruction cannot be an agent name.
+        // Parsing is loose about the label: a reconstruction that cannot
+        // be an agent name still parses, so the decision refuses it by
+        // name instead of falling through to generic help.
+        let invalid_label =
+            parse_mention_bind("!<@U0ORBIT001|Orbit>-example-lane hi").expect("loose label");
         assert_eq!(
-            parse_mention_bind("!<@U0ORBIT001|Orbit>-example-lane hi"),
-            None
+            invalid_label.reconstructed_name().as_deref(),
+            Some("Orbit-example-lane")
         );
         assert_eq!(parse_mention_bind("!<@U0ORBIT001|>-example-lane hi"), None);
         assert_eq!(parse_mention_bind("!<@>-example-lane hi"), None);
     }
 
     #[test]
-    fn mention_candidates_match_the_first_token_only() {
+    fn mention_candidates_match_the_full_username_prefix() {
         let names = [
             "other-example-lane",
             "orbit-example-lane",
@@ -1189,9 +1411,16 @@ mod tests {
             "orbit-example-lane",
             "-example-lane",
         ];
+        // Every name ending in `-suffix` is a candidate, verified by its
+        // full prefix as the username: `a-b-example-lane` hypothesises
+        // the hyphenated username `a-b`, not just its first token.
         assert_eq!(
             mention_candidates(&names, "example-lane"),
-            ["orbit-example-lane", "other-example-lane"]
+            [
+                "a-b-example-lane",
+                "orbit-example-lane",
+                "other-example-lane"
+            ]
         );
         assert_eq!(
             mention_candidates(&["a-lane", "b-lane"], "lane"),
@@ -1199,6 +1428,11 @@ mod tests {
         );
         assert!(mention_candidates(&names, "").is_empty());
         assert!(mention_candidates(&names, "missing").is_empty());
+        assert_eq!(
+            mention_username("a-b-example-lane", "example-lane"),
+            Some("a-b")
+        );
+        assert_eq!(mention_username("example-lane", "example-lane"), None);
 
         let labelled = parse_mention_bind("!<@U0ORBIT001|orbit>-example-lane hi").unwrap();
         assert_eq!(
@@ -1209,8 +1443,13 @@ mod tests {
         let bare = parse_mention_bind("!<@U0ORBIT001>-example-lane hi").unwrap();
         assert_eq!(
             mention_bind_candidates(&names, &bare),
-            ["orbit-example-lane", "other-example-lane"]
+            [
+                "a-b-example-lane",
+                "orbit-example-lane",
+                "other-example-lane"
+            ]
         );
+        assert_eq!(mention_token(&bare, "a-b-example-lane"), "a-b");
         // A hyphenated label reconstructs its exact name even though the
         // label is not the name's first token.
         let hyphen_labelled =
@@ -1232,22 +1471,43 @@ mod tests {
     fn mention_decision_reconstructs_username_plus_suffix() {
         let bare = parse_mention_bind("!<@U0ORBIT001>-example-lane hi").unwrap();
         let both = ["orbit-example-lane", "other-example-lane"];
+        let outcomes = |pairs: &[(&str, CandidateOutcome)]| {
+            MentionVerification::from_outcomes(
+                pairs
+                    .iter()
+                    .map(|(name, outcome)| ((*name).to_owned(), *outcome))
+                    .collect(),
+            )
+        };
 
-        // The directory verifies `orbit` as the mention-username, so the
-        // reconstructed name orbit + -example-lane binds.
+        // The directory verifies `orbit` as the mention-username and
+        // rules `other` out, so orbit + -example-lane binds verified.
         assert_eq!(
             decide_mention_bind(
                 &both,
                 &bare,
-                MentionVerification::Verified(vec!["orbit-example-lane".to_owned()]),
+                outcomes(&[
+                    ("orbit-example-lane", CandidateOutcome::Verified),
+                    ("other-example-lane", CandidateOutcome::Excluded),
+                ]),
             ),
             MentionDecision::Bind {
                 name: "orbit-example-lane".to_owned(),
-                verified: true
+                verified: true,
+                excluded: vec!["other-example-lane".to_owned()],
             }
         );
+        // Complete verification ruling every candidate out is the only
+        // directory mismatch.
         assert_eq!(
-            decide_mention_bind(&both, &bare, MentionVerification::Verified(Vec::new())),
+            decide_mention_bind(
+                &both,
+                &bare,
+                outcomes(&[
+                    ("orbit-example-lane", CandidateOutcome::Excluded),
+                    ("other-example-lane", CandidateOutcome::Excluded),
+                ]),
+            ),
             MentionDecision::Collision {
                 reason: MentionCollision::DirectoryMismatch
             }
@@ -1256,9 +1516,9 @@ mod tests {
             decide_mention_bind(
                 &both,
                 &bare,
-                MentionVerification::Verified(vec![
-                    "orbit-example-lane".to_owned(),
-                    "other-example-lane".to_owned(),
+                outcomes(&[
+                    ("orbit-example-lane", CandidateOutcome::Verified),
+                    ("other-example-lane", CandidateOutcome::Verified),
                 ]),
             ),
             MentionDecision::Collision {
@@ -1268,48 +1528,111 @@ mod tests {
                 ])
             }
         );
+        // Partial verification is undecided, never a mismatch and never a
+        // verified bind: one verified plus one unresolved, one candidate
+        // never answered at all, and no answers at all.
+        assert_eq!(
+            decide_mention_bind(
+                &both,
+                &bare,
+                outcomes(&[
+                    ("orbit-example-lane", CandidateOutcome::Verified),
+                    ("other-example-lane", CandidateOutcome::Unresolved),
+                ]),
+            ),
+            MentionDecision::Collision {
+                reason: MentionCollision::Undecided {
+                    unresolved: vec!["other-example-lane".to_owned()],
+                    verified: vec!["orbit-example-lane".to_owned()],
+                    excluded: Vec::new(),
+                }
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(
+                &both,
+                &bare,
+                outcomes(&[("orbit-example-lane", CandidateOutcome::Verified)]),
+            ),
+            MentionDecision::Collision {
+                reason: MentionCollision::Undecided {
+                    unresolved: vec!["other-example-lane".to_owned()],
+                    verified: vec!["orbit-example-lane".to_owned()],
+                    excluded: Vec::new(),
+                }
+            },
+            "a candidate verification never answered counts unresolved"
+        );
+        assert_eq!(
+            decide_mention_bind(&both, &bare, MentionVerification::unavailable(&both)),
+            MentionDecision::Collision {
+                reason: MentionCollision::Undecided {
+                    unresolved: vec![
+                        "orbit-example-lane".to_owned(),
+                        "other-example-lane".to_owned(),
+                    ],
+                    verified: Vec::new(),
+                    excluded: Vec::new(),
+                }
+            }
+        );
+        // Excluded candidates are removed: a sole remaining unresolved
+        // candidate binds unverified, as does a single candidate with no
+        // directory at all.
+        assert_eq!(
+            decide_mention_bind(
+                &both,
+                &bare,
+                outcomes(&[
+                    ("orbit-example-lane", CandidateOutcome::Excluded),
+                    ("other-example-lane", CandidateOutcome::Unresolved),
+                ]),
+            ),
+            MentionDecision::Bind {
+                name: "other-example-lane".to_owned(),
+                verified: false,
+                excluded: vec!["orbit-example-lane".to_owned()],
+            }
+        );
         assert_eq!(
             decide_mention_bind(
                 &["orbit-example-lane"],
                 &bare,
-                MentionVerification::Unavailable
+                MentionVerification::unavailable(&["orbit-example-lane"])
             ),
             MentionDecision::Bind {
                 name: "orbit-example-lane".to_owned(),
-                verified: false
+                verified: false,
+                excluded: Vec::new(),
             }
         );
         assert_eq!(
-            decide_mention_bind(&[], &bare, MentionVerification::Unavailable),
+            decide_mention_bind(&[], &bare, MentionVerification::default()),
             MentionDecision::Collision {
                 reason: MentionCollision::NoCandidate
             }
         );
-        assert_eq!(
-            decide_mention_bind(&both, &bare, MentionVerification::Unavailable),
-            MentionDecision::Collision {
-                reason: MentionCollision::Ambiguous(vec![
-                    "orbit-example-lane".to_owned(),
-                    "other-example-lane".to_owned(),
-                ])
-            }
-        );
 
         // Label exactness: other candidates neither bind nor make it
-        // ambiguous, and verifying only the other candidate is a mismatch.
+        // ambiguous, and excluding the exact candidate is a mismatch
+        // even when another candidate verifies.
         let labelled = parse_mention_bind("!<@U0ORBIT001|orbit>-example-lane hi").unwrap();
         assert_eq!(
-            decide_mention_bind(&both, &labelled, MentionVerification::Unavailable),
+            decide_mention_bind(&both, &labelled, MentionVerification::unavailable(&both)),
             MentionDecision::Bind {
                 name: "orbit-example-lane".to_owned(),
-                verified: false
+                verified: false,
+                excluded: Vec::new(),
             }
         );
         assert_eq!(
             decide_mention_bind(
                 &both,
                 &labelled,
-                MentionVerification::Verified(vec!["other-example-lane".to_owned()]),
+                outcomes(&[
+                    ("orbit-example-lane", CandidateOutcome::Excluded),
+                    ("other-example-lane", CandidateOutcome::Verified),
+                ]),
             ),
             MentionDecision::Collision {
                 reason: MentionCollision::DirectoryMismatch
@@ -1319,15 +1642,40 @@ mod tests {
             decide_mention_bind(
                 &["other-example-lane"],
                 &labelled,
-                MentionVerification::Unavailable
+                MentionVerification::unavailable(&["other-example-lane"])
             ),
             MentionDecision::Collision {
                 reason: MentionCollision::NoCandidate
             }
         );
 
-        let verified_note =
-            mention_bind_ack_note("orbit-example-lane", "orbit", "example-lane", true);
+        // An invalid labelled reconstruction is refused by name.
+        let invalid = parse_mention_bind("!<@U0ORBIT001|Orbit>-example-lane hi").unwrap();
+        assert_eq!(
+            decide_mention_bind(&both, &invalid, MentionVerification::unavailable(&both)),
+            MentionDecision::Collision {
+                reason: MentionCollision::NoCandidate
+            }
+        );
+        let invalid_refusal =
+            render_mention_collision(&invalid, &[], &MentionCollision::NoCandidate);
+        assert!(
+            invalid_refusal.contains("Reconstructed name: Orbit-example-lane"),
+            "{invalid_refusal}"
+        );
+        assert!(
+            invalid_refusal.contains("not a valid agent name"),
+            "{invalid_refusal}"
+        );
+
+        let verified_note = mention_bind_ack_note(
+            "orbit-example-lane",
+            "orbit",
+            "example-lane",
+            true,
+            &["other-example-lane".to_owned()],
+            "U0ORBIT001",
+        );
         assert!(
             verified_note.contains("Slack rendered @orbit as a user mention"),
             "{verified_note}"
@@ -1344,13 +1692,69 @@ mod tests {
             verified_note.contains("mention-username orbit + -example-lane"),
             "{verified_note}"
         );
-        let unverified_note =
-            mention_bind_ack_note("orbit-example-lane", "orbit", "example-lane", false);
+        // The unverified note claims no rendered username: it says the
+        // username is unconfirmed, names the sole remaining suffix match
+        // and the ruled-out candidates, and gives the `!end` recovery.
+        let unverified_note = mention_bind_ack_note(
+            "other-example-lane",
+            "other",
+            "example-lane",
+            false,
+            &["orbit-example-lane".to_owned()],
+            "U0ORBIT001",
+        );
         assert!(
-            unverified_note.contains(
-                "resolved by name match; the workspace directory could not confirm the mention"
-            ),
+            unverified_note.contains("the username is unconfirmed"),
             "{unverified_note}"
+        );
+        assert!(
+            unverified_note.contains("sole remaining suffix match for -example-lane"),
+            "{unverified_note}"
+        );
+        assert!(
+            unverified_note.contains("the directory ruled out orbit-example-lane"),
+            "{unverified_note}"
+        );
+        assert!(unverified_note.contains("send !end"), "{unverified_note}");
+        assert!(
+            !unverified_note.contains("Slack rendered @other"),
+            "{unverified_note}"
+        );
+        assert!(
+            unverified_note.contains("`<@U0ORBIT001>`"),
+            "{unverified_note}"
+        );
+
+        // Already-bound notices: a different agent is explained and not
+        // applied; the bound agent itself is confirmed unchanged.
+        let different = mention_already_bound_notice(
+            "other-example-lane",
+            "other",
+            "example-lane",
+            true,
+            &[],
+            "U0OTHER001",
+            "orbit-example-lane",
+        );
+        assert!(
+            different.contains("already bound to orbit-example-lane"),
+            "{different}"
+        );
+        assert!(different.contains("was not applied"), "{different}");
+        assert!(different.contains("Send !end"), "{different}");
+        let same = mention_already_bound_notice(
+            "orbit-example-lane",
+            "orbit",
+            "example-lane",
+            true,
+            &[],
+            "U0ORBIT001",
+            "orbit-example-lane",
+        );
+        assert!(same.contains("binding is unchanged"), "{same}");
+        assert!(
+            same.contains("already bound to orbit-example-lane"),
+            "{same}"
         );
 
         // An unknown reconstructed agent is refused by name.
@@ -1367,26 +1771,51 @@ mod tests {
         );
         assert!(
             refusal
-                .contains("Rename the agent so its first hyphen token is not a workspace username"),
+                .contains("Rename the agent so its name does not start with a workspace username"),
             "{refusal}"
         );
 
-        let ambiguous = render_mention_collision(
+        // Collision replies render the user ID in a code span (no live
+        // mention), and word complete and partial verification truthfully.
+        let mismatch = render_mention_collision(&bare, &both, &MentionCollision::DirectoryMismatch);
+        assert!(mismatch.contains("`<@U0ORBIT001>`"), "{mismatch}");
+        assert!(!mismatch.contains("mention of <@"), "{mismatch}");
+        assert!(
+            mismatch.contains("answered for every candidate and ruled them all out"),
+            "{mismatch}"
+        );
+        let undecided = render_mention_collision(
             &bare,
             &both,
-            &MentionCollision::Ambiguous(vec![
-                "orbit-example-lane".to_owned(),
-                "other-example-lane".to_owned(),
-            ]),
-        );
-        assert!(ambiguous.contains("<@U0ORBIT001>"), "{ambiguous}");
-        assert!(
-            ambiguous.contains("orbit-example-lane, other-example-lane"),
-            "{ambiguous}"
+            &MentionCollision::Undecided {
+                unresolved: vec!["other-example-lane".to_owned()],
+                verified: vec!["orbit-example-lane".to_owned()],
+                excluded: Vec::new(),
+            },
         );
         assert!(
-            ambiguous.contains("Nothing was bound or delivered"),
-            "{ambiguous}"
+            undecided.contains("did not answer for other-example-lane"),
+            "{undecided}"
+        );
+        assert!(
+            undecided.contains("Send the bind again to retry"),
+            "{undecided}"
+        );
+        assert!(!undecided.contains("ruled them all out"), "{undecided}");
+        assert!(
+            undecided.contains("Nothing was bound or delivered"),
+            "{undecided}"
+        );
+
+        // The collision post's operation ID is namespaced away from the
+        // ordinary bang answer for the same message.
+        assert_ne!(
+            bang_operation_id("spaces/example", "spaces/example/messages/1"),
+            mention_collision_operation_id("spaces/example", "spaces/example/messages/1")
+        );
+        assert_eq!(
+            mention_collision_operation_id("spaces/example", "spaces/example/messages/1"),
+            mention_collision_operation_id("spaces/example", "spaces/example/messages/1")
         );
     }
 
