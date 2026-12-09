@@ -6244,6 +6244,151 @@ fn sweep_paste_backstop(
     rows
 }
 
+/// The verdict-and-resend segment of one quarantine notice line: what the
+/// filing recorded about arrival, and what to do next. An unattributable
+/// quarantine is uncertain: the prompt may in fact have been delivered to
+/// its target, so the sender is never told to send it again blind, which
+/// duplicates a delivered request (#1427 agentctl-misroute-false-positive).
+/// A filing that records whether the text reached the target pane (#2875)
+/// says so, and the resend follows from it. A filing from before verdicts
+/// were recorded decides nothing either way, so it takes the unproven
+/// path: the same-id recheck, which re-reads arrival evidence before
+/// requeueing.
+fn quarantine_verdict(prompt: &QuarantinedPrompt) -> String {
+    let QuarantinedPrompt {
+        agent,
+        id,
+        path,
+        error,
+        owner,
+        reached_pane,
+        ..
+    } = prompt;
+    let error: String = error.chars().take(400).collect();
+    let resend = if *owner {
+        "It is one of the owner's chat requests; the chat bridge tells the owner too. If the \
+         agent did not act on it, the owner can send it again in chat."
+            .to_owned()
+    } else {
+        format!(
+            "If {agent} did not act on it, send it again from its record: \
+             `jq -r .text {} > FILE && agentctl send {agent} --file FILE`.",
+            path.display()
+        )
+    };
+    if let Some((answer, evidence)) = reached_pane {
+        if answer == "yes" {
+            format!(
+                "Why: {error}. It reached {agent}'s pane: {evidence}. Do not send it again: a \
+                 second copy would duplicate it."
+            )
+        } else if answer == "unproven" {
+            format!(
+                "Why: {error}. Whether it reached {agent}'s pane is unproven: {evidence}. Do \
+                 not send it again under a new id; resending under this same id rechecks \
+                 arrival before requeueing (`agentctl receipt {agent} {id}` shows it)."
+            )
+        } else {
+            format!("Why: {error}. It did not reach {agent}'s pane: {evidence}. {resend}")
+        }
+    } else if error.contains("cannot be attributed") {
+        format!(
+            "Why: {error}. Whether it reached {agent}'s pane is unproven: this filing does \
+             not record a verdict. Do not send it again under a new id; resending under this \
+             same id rechecks arrival before requeueing (`agentctl receipt {agent} {id}` \
+             shows it)."
+        )
+    } else {
+        format!(
+            "Why: {error}. Whether it reached {agent}'s pane is unproven: this filing does \
+             not record a verdict (it may have reached another pane, or no agent at all). Do \
+             not send it again under a new id; resending under this same id rechecks arrival \
+             before requeueing (`agentctl receipt {agent} {id}` shows it)."
+        )
+    }
+}
+
+/// One recipient's quarantine notices for a pass: a single filing keeps
+/// the long-standing single-notice wording; several filings batch into
+/// digests naming each in full (#2983 misroute-notice-flood), so a
+/// registry's stale backlog reaches the coordinator as one actionable
+/// message per recipient instead of one message per filing. A group
+/// whose rendered text would exceed the byte budget splits into
+/// consecutive chunks, each carrying full per-filing detail: exactly
+/// one notice for every realistic backlog, several only when one
+/// notice would be undeliverable past the typed-prompt limit.
+fn quarantine_notices<'a>(
+    agent: &str,
+    prompts: &'a [&'a QuarantinedPrompt],
+) -> Vec<(&'a [&'a QuarantinedPrompt], String)> {
+    if let [prompt] = prompts {
+        return vec![(
+            prompts,
+            format!(
+                "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
+                 MISROUTE and will not be retried: {}, beginning \"{}\". {}",
+                prompt.id,
+                prompt.excerpt,
+                quarantine_verdict(prompt)
+            ),
+        )];
+    }
+    // Well under the 120 KiB typed-prompt limit: a digest is typed
+    // into a composer, so chunks stay readable as well as deliverable.
+    const DIGEST_BUDGET: usize = 32 * 1024;
+    let lines: Vec<String> = prompts
+        .iter()
+        .map(|prompt| {
+            format!(
+                "\n- {}, beginning \"{}\". {}",
+                prompt.id,
+                prompt.excerpt,
+                quarantine_verdict(prompt)
+            )
+        })
+        .collect();
+    // Split into consecutive ranges whose rendered lines fit the
+    // budget; the header is two orders of magnitude under the
+    // headroom, so line bytes alone decide the split.
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    let mut bytes = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        if index > start && bytes + line.len() > DIGEST_BUDGET {
+            ranges.push((start, index));
+            start = index;
+            bytes = 0;
+        }
+        bytes += line.len();
+    }
+    ranges.push((start, prompts.len()));
+    let parts = ranges.len();
+    ranges
+        .into_iter()
+        .enumerate()
+        .map(|(index, (from, to))| {
+            let mut text = if parts == 1 {
+                format!(
+                    "[agentctl watch-agents] {} messages to {agent} were quarantined as PROBABLE \
+                     MISROUTEs and will not be retried:",
+                    prompts.len()
+                )
+            } else {
+                format!(
+                    "[agentctl watch-agents] {} messages to {agent} were quarantined as PROBABLE \
+                     MISROUTEs and will not be retried (part {} of {parts}):",
+                    prompts.len(),
+                    index + 1
+                )
+            };
+            for line in &lines[from..to] {
+                text.push_str(line);
+            }
+            (&prompts[from..to], text)
+        })
+        .collect()
+}
+
 /// Report, once each, every prompt a drain quarantined as a probable misroute, however
 /// old its filing (#2874: no lookback — a watcher down longer than the old six-hour
 /// window still owes the notice, and its ledger key is kept while the filing exists):
@@ -6253,8 +6398,11 @@ fn sweep_paste_backstop(
 /// proven never does, and unproven — an uncertain quarantine (the prompt cannot be
 /// attributed) or a filing from before verdicts were recorded — goes through the
 /// same-id recheck, never a pane someone is told to read (#1427
-/// agentctl-misroute-false-positive). The notice goes to the coordinator as a priority
-/// sender. Returns a row for each such prompt, for the pass report.
+/// agentctl-misroute-false-positive). New filings batch into one notice per recipient
+/// per pass (#2983 misroute-notice-flood): owed-ness is preserved without converting a
+/// stale backlog into one coordinator message per filing. The notice goes to the
+/// coordinator as a priority sender. Returns a row for each such prompt, for the pass
+/// report.
 fn report_quarantines(
     probe: &mut dyn Probe,
     notifier: &mut dyn Notifier,
@@ -6274,7 +6422,9 @@ fn report_quarantines(
         .quarantines_reported
         .retain(|key, _| key.starts_with(UNDELIVERED_KEY) || live.contains(key));
     let mut rows = Vec::new();
-    for prompt in prompts {
+    let mut due: BTreeMap<String, Vec<&QuarantinedPrompt>> = BTreeMap::new();
+    let mut due_keys: BTreeSet<String> = BTreeSet::new();
+    for prompt in &prompts {
         let key = format!("{}/{}", prompt.agent, prompt.id);
         let mut row = json!({"agent": prompt.agent, "id": prompt.id,
                              "path": prompt.path, "owner": prompt.owner});
@@ -6288,95 +6438,64 @@ fn report_quarantines(
             rows.push(row);
             continue;
         }
-        let QuarantinedPrompt {
-            agent,
-            id,
-            path,
-            excerpt,
-            error,
-            owner,
-            reached_pane,
-            ..
-        } = &prompt;
-        let error: String = error.chars().take(400).collect();
-        let resend = if *owner {
-            "It is one of the owner's chat requests; the chat bridge tells the owner too. If the \
-             agent did not act on it, the owner can send it again in chat."
-                .to_owned()
-        } else {
-            format!(
-                "If {agent} did not act on it, send it again from its record: \
-                 `jq -r .text {} > FILE && agentctl send {agent} --file FILE`.",
-                path.display()
-            )
-        };
-        // An unattributable quarantine is uncertain: the prompt may in fact have been
-        // delivered to its target, so the sender is never told to send it again blind,
-        // which duplicates a delivered request (#1427
-        // agentctl-misroute-false-positive).
-        // A filing that records whether the text reached the target pane (#2875) says so, and
-        // the resend follows from it. A filing from before verdicts were recorded decides
-        // nothing either way, so it takes the unproven path: the same-id recheck, which
-        // re-reads arrival evidence before requeueing.
-        let text = if let Some((answer, evidence)) = reached_pane {
-            if answer == "yes" {
-                format!(
-                    "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                     MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: \
-                     {error}. It reached {agent}'s pane: {evidence}. Do not send it again: a \
-                     second copy would duplicate it."
-                )
-            } else if answer == "unproven" {
-                format!(
-                    "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                     MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: \
-                     {error}. Whether it reached {agent}'s pane is unproven: {evidence}. Do \
-                     not send it again under a new id; resending under this same id rechecks \
-                     arrival before requeueing (`agentctl receipt {agent} {id}` shows it)."
-                )
-            } else {
-                format!(
-                    "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                     MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: \
-                     {error}. It did not reach {agent}'s pane: {evidence}. {resend}"
-                )
-            }
-        } else if error.contains("cannot be attributed") {
-            format!(
-                "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                 MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: {error}. \
-                 Whether it reached {agent}'s pane is unproven: this filing does not record a \
-                 verdict. Do not send it again under a new id; resending under this same id \
-                 rechecks arrival before requeueing (`agentctl receipt {agent} {id}` shows it)."
-            )
-        } else {
-            format!(
-                "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
-                 MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: {error}. \
-                 Whether it reached {agent}'s pane is unproven: this filing does not record a \
-                 verdict (it may have reached another pane, or no agent at all). Do not send \
-                 it again under a new id; resending under this same id rechecks arrival \
-                 before requeueing (`agentctl receipt {agent} {id}` shows it)."
-            )
-        };
-        let message_id = format!("agent-watch-quarantine-{:016x}", stable_hash(&key));
-        // A delivery to this pane just went astray, so the notice goes elsewhere (#844).
-        match tell_about(
-            notifier,
-            agent,
-            &BTreeSet::new(),
-            &text,
-            &message_id,
-            options,
-        ) {
-            Ok(outcome) => {
-                state.quarantines_reported.insert(key, prompt.failed_at);
-                row["reported"] = json!(true);
-                row["outcome"] = outcome;
-            }
-            Err(error) => row["error"] = json!(error.to_string()),
-        }
         rows.push(row);
+        due_keys.insert(key);
+        due.entry(prompt.agent.clone()).or_default().push(prompt);
+    }
+    // Rows are pushed in filing order above; a send outcome lands on its
+    // prompt's row by key, whichever order the digests go out in.
+    let mut outcomes: BTreeMap<String, Value> = BTreeMap::new();
+    let mut errors: BTreeMap<String, String> = BTreeMap::new();
+    for (agent, group) in &due {
+        for (chunk, text) in quarantine_notices(agent, group) {
+            let digest_key = chunk
+                .iter()
+                .map(|prompt| format!("{}/{}", prompt.agent, prompt.id))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let message_id = format!("agent-watch-quarantine-{:016x}", stable_hash(&digest_key));
+            // A delivery to this pane just went astray, so the notice goes elsewhere (#844).
+            match tell_about(
+                notifier,
+                agent,
+                &BTreeSet::new(),
+                &text,
+                &message_id,
+                options,
+            ) {
+                Ok(outcome) => {
+                    for prompt in chunk {
+                        let key = format!("{}/{}", prompt.agent, prompt.id);
+                        state
+                            .quarantines_reported
+                            .insert(key.clone(), prompt.failed_at);
+                        outcomes.insert(key, outcome.clone());
+                    }
+                }
+                Err(error) => {
+                    for prompt in chunk {
+                        errors.insert(format!("{}/{}", prompt.agent, prompt.id), error.to_string());
+                    }
+                }
+            }
+        }
+    }
+    for row in &mut rows {
+        let key = format!(
+            "{}/{}",
+            row["agent"].as_str().unwrap_or_default(),
+            row["id"].as_str().unwrap_or_default()
+        );
+        if !due_keys.contains(&key) {
+            continue;
+        }
+        if let Some(outcome) = outcomes.get(&key) {
+            row["reported"] = json!(true);
+            row["outcome"] = outcome.clone();
+        }
+        if let Some(error) = errors.get(&key) {
+            row["error"] = json!(error);
+        }
     }
     rows
 }
@@ -10658,40 +10777,315 @@ mod tests {
         };
         let report = watch_agents_once(&mut probe, &mut notifier, &mut state, now, &options);
         // No lookback (#2874): the filing older than the old window is owed its notice too.
+        // One recipient's filings batch into a single digest (#2983): the
+        // backlog reaches the coordinator as one message, not one per filing.
         assert_eq!(report["quarantines"].as_array().unwrap().len(), 3);
         assert_eq!(
             notifier.sent.len(),
-            3,
-            "every filing is reported once, however old"
+            1,
+            "one recipient's filings batch into one digest, however old"
         );
-        let lane = &notifier.sent[1].1;
+        let digest = &notifier.sent[0].1;
         assert!(
-            lane.contains("quarantined as a PROBABLE MISROUTE"),
-            "{lane}"
+            digest.contains("3 messages to coord5 were quarantined as PROBABLE MISROUTEs"),
+            "{digest}"
         );
+        for id in ["old", "lane-1", "chat-9"] {
+            assert!(
+                digest.contains(&format!("- {id}, beginning \"release the lock\"")),
+                "{digest}"
+            );
+            assert!(
+                digest.contains(&format!("agentctl receipt coord5 {id}")),
+                "{digest}"
+            );
+        }
         assert!(
-            lane.contains("lane-1, beginning \"release the lock\""),
-            "{lane}"
-        );
-        assert!(
-            lane.contains("Why: pane wJ:pGY: PROBABLE MISROUTE"),
-            "{lane}"
+            digest.contains("Why: pane wJ:pGY: PROBABLE MISROUTE"),
+            "{digest}"
         );
         // A pre-verdict quarantine decides nothing: the notice gives the same-id
         // recheck, whose fresh-peer evidence can still requeue it (#2875 G3).
-        assert!(lane.contains("is unproven"), "{lane}");
+        assert!(digest.contains("is unproven"), "{digest}");
         assert!(
-            lane.contains("resending under this same id rechecks arrival"),
-            "{lane}"
+            digest.contains("resending under this same id rechecks arrival"),
+            "{digest}"
         );
-        assert!(lane.contains("agentctl receipt coord5 lane-1"), "{lane}");
-        assert!(!lane.contains("jq -r .text"), "{lane}");
-        let chat = &notifier.sent[2].1;
-        assert!(chat.contains("is unproven"), "{chat}");
-        assert!(chat.contains("agentctl receipt coord5 chat-9"), "{chat}");
-        assert_eq!(notifier.urgent.len(), 3);
+        assert!(!digest.contains("jq -r .text"), "{digest}");
+        assert_eq!(notifier.urgent.len(), 1);
         watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
-        assert_eq!(notifier.sent.len(), 3, "each quarantine is reported once");
+        assert_eq!(notifier.sent.len(), 1, "each quarantine is reported once");
+        // A filing that arrives later joins the next pass's digest for its
+        // recipient, alone here, so it keeps the single-notice wording.
+        probe
+            .quarantined
+            .push(quarantined("lane-2", now + 90.0, false));
+        watch_agents_once(&mut probe, &mut notifier, &mut state, now + 120.0, &options);
+        assert_eq!(notifier.sent.len(), 2);
+        let single = &notifier.sent[1].1;
+        assert!(
+            single.contains("a message to coord5 was quarantined as a PROBABLE MISROUTE"),
+            "{single}"
+        );
+        assert!(single.contains("lane-2, beginning"), "{single}");
+        assert!(!single.contains("lane-1"), "{single}");
+    }
+
+    #[test]
+    fn quarantine_digests_batch_per_recipient() {
+        // #2983: filings across recipients queue one notice each.
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let quarantined = |agent: &str, id: &str, failed_at: f64| QuarantinedPrompt {
+            agent: agent.to_owned(),
+            id: id.to_owned(),
+            failed_at,
+            path: PathBuf::from(format!("/r/agents/{agent}/queue/failed/{id}.json")),
+            excerpt: "release the lock".to_owned(),
+            error: "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it".to_owned(),
+            owner: false,
+            reached_pane: Some(("no".to_owned(), "the target pane shows no trace".to_owned())),
+        };
+        let now = 100_000.0;
+        let mut probe = DeliveryProbe {
+            quarantined: vec![
+                quarantined("coord5", "a-1", now - 300.0),
+                quarantined("coord5", "a-2", now - 200.0),
+                quarantined("lane7", "b-1", now - 100.0),
+                quarantined("lane7", "b-2", now - 50.0),
+                quarantined("lane7", "b-3", now - 10.0),
+            ],
+            ..DeliveryProbe::default()
+        };
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, now, &options);
+        assert_eq!(report["quarantines"].as_array().unwrap().len(), 5);
+        assert_eq!(notifier.sent.len(), 2, "one digest per recipient");
+        let coord5 = &notifier.sent[0].1;
+        assert!(coord5.contains("2 messages to coord5"), "{coord5}");
+        assert!(
+            !coord5.contains("(part "),
+            "a single-chunk digest has no part suffix: {coord5}"
+        );
+        assert!(coord5.contains("- a-1, beginning"), "{coord5}");
+        assert!(coord5.contains("- a-2, beginning"), "{coord5}");
+        // Proven-not filings keep their resend guidance inside the digest.
+        assert!(
+            coord5.contains("It did not reach coord5's pane"),
+            "{coord5}"
+        );
+        assert!(
+            coord5.contains("jq -r .text /r/agents/coord5/queue/failed/a-1.json"),
+            "{coord5}"
+        );
+        let lane7 = &notifier.sent[1].1;
+        assert!(lane7.contains("3 messages to lane7"), "{lane7}");
+        assert!(lane7.contains("- b-3, beginning"), "{lane7}");
+        watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
+        assert_eq!(notifier.sent.len(), 2, "digests are reported once each");
+    }
+
+    #[test]
+    fn quarantine_digest_chunks_stay_deliverable_and_complete() {
+        // #2983: a backlog too large for one notice splits into
+        // byte-budgeted chunks, each with full per-filing detail, so
+        // no recipient's filings wedge behind an undeliverable text.
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier::default();
+        let now = 100_000.0;
+        let quarantined: Vec<QuarantinedPrompt> = (0..300)
+            .map(|index| QuarantinedPrompt {
+                agent: "coord5".to_owned(),
+                id: format!("bulk-{index:03}"),
+                failed_at: now - 1000.0 + index as f64,
+                path: PathBuf::from(format!(
+                    "/r/agents/coord5/queue/failed/bulk-{index:03}.json"
+                )),
+                excerpt: "release the lock and then follow the standing checklist through"
+                    .to_owned(),
+                error: "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it".to_owned(),
+                owner: false,
+                reached_pane: Some((
+                    "unproven".to_owned(),
+                    "no arrival evidence either way".to_owned(),
+                )),
+            })
+            .collect();
+        let mut probe = DeliveryProbe {
+            quarantined,
+            ..DeliveryProbe::default()
+        };
+        watch_agents_once(&mut probe, &mut notifier, &mut state, now, &options);
+        assert!(
+            notifier.sent.len() > 1,
+            "300 filings split into chunks, got {}",
+            notifier.sent.len()
+        );
+        for (index, (_, text, _)) in notifier.sent.iter().enumerate() {
+            assert!(
+                text.len() < 33 * 1024,
+                "chunk {index} stays near the byte budget: {} bytes",
+                text.len()
+            );
+            assert!(
+                text.contains(&format!("(part {} of {})", index + 1, notifier.sent.len())),
+                "{text}"
+            );
+        }
+        let joined: String = notifier
+            .sent
+            .iter()
+            .map(|(_, text, _)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for index in [0, 149, 299] {
+            assert!(
+                joined.contains(&format!("- bulk-{index:03}, beginning")),
+                "filing {index} keeps its full line"
+            );
+            assert!(
+                joined.contains(&format!("agentctl receipt coord5 bulk-{index:03}")),
+                "filing {index} keeps its verdict guidance"
+            );
+        }
+        assert_eq!(state.quarantines_reported.len(), 300);
+        let sent_after_first = notifier.sent.len();
+        watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
+        assert_eq!(
+            notifier.sent.len(),
+            sent_after_first,
+            "no chunk is resent on the next pass"
+        );
+    }
+
+    #[test]
+    fn a_failed_quarantine_chunk_leaves_other_chunks_reported() {
+        // #2983: one chunk's send failure marks none of its filings,
+        // while the chunks that queued stay reported; the retry
+        // re-chunks only the unmarked filings.
+        let options = options();
+        let mut state = WatchState::default();
+        let now = 100_000.0;
+        let quarantined: Vec<QuarantinedPrompt> = (0..300)
+            .map(|index| QuarantinedPrompt {
+                agent: "coord5".to_owned(),
+                id: format!("bulk-{index:03}"),
+                failed_at: now - 1000.0 + index as f64,
+                path: PathBuf::from(format!(
+                    "/r/agents/coord5/queue/failed/bulk-{index:03}.json"
+                )),
+                excerpt: "release the lock and then follow the standing checklist through"
+                    .to_owned(),
+                error: "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it".to_owned(),
+                owner: false,
+                reached_pane: Some((
+                    "unproven".to_owned(),
+                    "no arrival evidence either way".to_owned(),
+                )),
+            })
+            .collect();
+        let mut probe = DeliveryProbe {
+            quarantined,
+            ..DeliveryProbe::default()
+        };
+        // Fail only the second chunk's text (its part header).
+        let mut notifier = RecordingNotifier {
+            fail_containing: vec!["(part 2 of ".to_owned()],
+            ..RecordingNotifier::default()
+        };
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, now, &options);
+        let chunks = notifier.sent.len() + 1;
+        assert!(chunks > 2, "the backlog splits past two chunks");
+        let rows = report["quarantines"].as_array().unwrap();
+        let error_rows: Vec<&Value> = rows
+            .iter()
+            .filter(|row| row.get("error").is_some())
+            .collect();
+        assert!(
+            !error_rows.is_empty(),
+            "the failed chunk's rows carry errors"
+        );
+        for row in &error_rows {
+            let key = format!("coord5/{}", row["id"].as_str().unwrap());
+            assert!(
+                !state.quarantines_reported.contains_key(&key),
+                "failed chunk filing {key} stays unmarked"
+            );
+        }
+        assert_eq!(
+            state.quarantines_reported.len() + error_rows.len(),
+            300,
+            "every filing is either reported or in the failed chunk"
+        );
+        notifier.fail_containing.clear();
+        let sent_before_retry = notifier.sent.len();
+        watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
+        assert_eq!(
+            notifier.sent.len(),
+            sent_before_retry + 1,
+            "the retry sends only the unmarked filings, re-chunked"
+        );
+        assert_eq!(state.quarantines_reported.len(), 300);
+    }
+
+    #[test]
+    fn a_failed_quarantine_digest_marks_nothing_reported() {
+        // #2983: a digest whose send fails leaves every filing in it
+        // unreported, so the next pass retries the whole digest.
+        let options = options();
+        let mut state = WatchState::default();
+        let mut notifier = RecordingNotifier {
+            fail_containing: vec!["PROBABLE MISROUTE".to_owned()],
+            ..RecordingNotifier::default()
+        };
+        let now = 100_000.0;
+        let mut probe = DeliveryProbe {
+            quarantined: vec![
+                QuarantinedPrompt {
+                    agent: "coord5".to_owned(),
+                    id: "a-1".to_owned(),
+                    failed_at: now - 20.0,
+                    path: PathBuf::from("/r/agents/coord5/queue/failed/a-1.json"),
+                    excerpt: "release the lock".to_owned(),
+                    error: "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it"
+                        .to_owned(),
+                    owner: true,
+                    reached_pane: Some((
+                        "no".to_owned(),
+                        "the target pane shows no trace".to_owned(),
+                    )),
+                },
+                QuarantinedPrompt {
+                    agent: "coord5".to_owned(),
+                    id: "a-2".to_owned(),
+                    failed_at: now - 10.0,
+                    path: PathBuf::from("/r/agents/coord5/queue/failed/a-2.json"),
+                    excerpt: "release the lock".to_owned(),
+                    error: "pane wJ:pGY: PROBABLE MISROUTE, quarantined: target shows it"
+                        .to_owned(),
+                    owner: false,
+                    reached_pane: None,
+                },
+            ],
+            ..DeliveryProbe::default()
+        };
+        let report = watch_agents_once(&mut probe, &mut notifier, &mut state, now, &options);
+        assert!(notifier.sent.is_empty());
+        assert!(state.quarantines_reported.is_empty());
+        for row in report["quarantines"].as_array().unwrap() {
+            assert!(row.get("error").is_some(), "{row}");
+        }
+        notifier.fail_containing.clear();
+        watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
+        assert_eq!(notifier.sent.len(), 1, "the digest retries whole");
+        let digest = &notifier.sent[0].1;
+        // The owner chat filing keeps its distinct resend wording.
+        assert!(
+            digest.contains("the owner can send it again in chat"),
+            "{digest}"
+        );
+        assert_eq!(state.quarantines_reported.len(), 2);
     }
 
     #[test]
