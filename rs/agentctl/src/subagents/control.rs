@@ -950,9 +950,9 @@ impl AgentRecord {
 
     /// Tokens of this agent's earlier generations, newest last: the
     /// flat record's `former_tokens`, or a nested row's extensions
-    /// entry, as [`Self::edge`] reads its field — a nested parent's
-    /// earlier token resolves a child's edge here exactly as the
-    /// Python edition's record-kind-aware field read resolves it.
+    /// entry, as [`Self::edge`] reads its field — the field source
+    /// is the record kind's, so a nested parent's earlier token
+    /// resolves a child's edge.
     pub(super) fn former_tokens(&self) -> Vec<String> {
         let value = match &self.nested {
             Some(nested) => nested.extensions().get(FORMER_TOKENS),
