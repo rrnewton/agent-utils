@@ -456,11 +456,7 @@ impl FakeDiscord {
             // row's time read newer rows as older and never advance. The
             // `+00:00` spelling is Discord's own; `iso_from_ms` renders
             // `Z`, which the exact-instant tests rightly refuse.
-            timestamp: format!(
-                "2026-08-18T{:02}:{:02}:00+00:00",
-                12 + seq / 60,
-                seq % 60
-            ),
+            timestamp: format!("2026-08-18T{:02}:{:02}:00+00:00", 12 + seq / 60, seq % 60),
             // Empty for the same reason the real client leaves it empty: this layer knows nothing
             // about the operator's zone. A fake that pre-filled it would let a test pass with
             // `ops::stamp` deleted. See `crate::model::Message::spoken_time`.
