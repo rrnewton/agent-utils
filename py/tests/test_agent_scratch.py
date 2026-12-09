@@ -338,3 +338,17 @@ def test_cli_init_and_json(h: Harness, capsys: pytest.CaptureFixture[str]) -> No
 
 
 
+
+
+def test_force_release_tty_confirmation(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    (h.config.mount / "bad").mkdir()
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "wrong")
+    assert main(["release", "bad", "--force", "--yes", "--reason", "human"],
+                service=h.service, now=NOW) == 1
+    assert (h.config.mount / "bad").exists()
+    monkeypatch.setattr("builtins.input", lambda _prompt: "bad")
+    assert main(["release", "bad", "--force", "--yes", "--reason", "human"],
+                service=h.service, now=NOW) == 0
+    assert not (h.config.mount / "bad").exists()

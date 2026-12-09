@@ -23,7 +23,7 @@ Define the edges before coding: symlinks (not followed by default), hard links c
 - Parallel and single-thread runs give identical results on the same fixture.
 - CLI help, quickstart and RELATED_WORK comparison ship with the tool.
 
-# Slice 2 note (2026-12-09)
+## Slice 2 note (2026-12-09)
 
 `--children DEPTH` per-child rows, plus scratch/audit JSON integration.
 Slice 1 reports one row per requested subtree, so auditing a scratch root
