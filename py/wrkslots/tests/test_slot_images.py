@@ -638,6 +638,199 @@ def test_teardown_unmounts_only_recorded_images_under_the_test_root(
     assert [entry.mount_point for entry in table] == [elsewhere, foreign]
 
 
+class _FakeFuseUnmount:
+    """A fake host for ``slotimage.unmount``'s FUSE branch (#2965).
+
+    The mount table is a list the fake ``fusermount`` edits the way the real
+    one edits the kernel's: a successful attempt drops the entry, a busy
+    plain attempt raises and leaves it. Everything else the branch consults
+    (the server list, the exit wait, ``fstrim``) answers inertly, so the
+    tests judge the fallback logic and the mount-state read-back alone.
+    """
+
+    def __init__(self, tmp_path: Path, *, plain_ok: bool, lazy_ok: bool) -> None:
+        self.image = tmp_path / "slot.img"
+        self.image.write_bytes(b"")
+        self.mount_point = tmp_path / "mnt"
+        self.mount_point.mkdir()
+        self.table = [
+            slotimage.MountEntry(self.mount_point, "fuse.ext4", str(self.image))
+        ]
+        self.plain_ok = plain_ok
+        self.lazy_ok = lazy_ok
+        self.calls: list[list[str]] = []
+        self.servers: list[int] = []
+        self.servers_exit = True
+        self.released_copies: list[Path] = []
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(slotimage, "verification_table", lambda: list(self.table))
+        monkeypatch.setattr(slotimage, "_run_on_host", self._run_on_host)
+        monkeypatch.setattr(slotimage, "_fuse_servers", lambda _image: list(self.servers))
+        monkeypatch.setattr(
+            slotimage, "_wait_for_exit", lambda _pids, _timeout: self.servers_exit
+        )
+        monkeypatch.setattr(
+            slotimage,
+            "release_mount_point_copies",
+            lambda mount_point, _anchor=None: self.released_copies.append(mount_point),
+        )
+
+        class _StubSubprocess:
+            """Only ``fstrim`` runs through ``subprocess`` in this branch."""
+
+            TimeoutExpired = subprocess.TimeoutExpired
+
+            @staticmethod
+            def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(args=[], returncode=1)
+
+        monkeypatch.setattr(slotimage, "subprocess", _StubSubprocess)
+
+    def _run_on_host(
+        self, argv: list[str], *, anchor: Path | None = None, timeout: float = 120.0
+    ) -> str:
+        del anchor, timeout
+        self.calls.append(list(argv))
+        if "-uz" in argv:
+            if not self.lazy_ok:
+                raise slotimage.ImageError("fusermount exited 1: Device or resource busy")
+        elif not self.plain_ok:
+            raise slotimage.ImageError("fusermount exited 1: Device or resource busy")
+        self.table.clear()
+        return ""
+
+    @property
+    def flags(self) -> list[str]:
+        return [call[1] for call in self.calls]
+
+
+def _fake_fuse_unmount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, plain_ok: bool, lazy_ok: bool
+) -> _FakeFuseUnmount:
+    fake = _FakeFuseUnmount(tmp_path, plain_ok=plain_ok, lazy_ok=lazy_ok)
+    fake.install(monkeypatch)
+    return fake
+
+
+def test_fuse_unmount_falls_back_to_lazy_detach_when_busy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2965: a busy plain unmount detaches lazily; the table read-back decides."""
+
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=False, lazy_ok=True)
+
+    assert slotimage.unmount(fake.image, fake.mount_point) == []
+
+    assert fake.flags == ["-u", "-uz"]
+    assert fake.calls[0][2] == str(fake.mount_point)
+    assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "absent"
+    assert not slotimage.is_mounted(fake.image, fake.mount_point)
+
+
+def test_fuse_unmount_plain_success_never_detaches_lazily(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=True, lazy_ok=True)
+
+    assert slotimage.unmount(fake.image, fake.mount_point) == []
+
+    assert fake.flags == ["-u"]
+    assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "absent"
+
+
+def test_fuse_unmount_refuses_when_the_lazy_detach_also_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=False, lazy_ok=False)
+
+    with pytest.raises(slotimage.ImageError, match="lazy-detach fallback failed too"):
+        slotimage.unmount(fake.image, fake.mount_point)
+
+    assert fake.flags == ["-u", "-uz"]
+    assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "fuse"
+
+
+def test_fuse_unmount_of_an_absent_mount_is_a_noop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Teardown may unmount unconditionally: already-unmounted is success."""
+
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=True, lazy_ok=True)
+    fake.table.clear()
+
+    assert slotimage.unmount(fake.image, fake.mount_point) == []
+
+    assert fake.calls == []
+
+
+def test_fuse_unmount_lazy_detach_succeeds_while_the_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After a lazy detach the server serves its readers on; the mount is gone.
+
+    Success is the table's read-back, not the server's exit: ``mount``
+    refuses a remount while the server lives, so nothing races its flush.
+    """
+
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=False, lazy_ok=True)
+    fake.servers = [4242]
+    fake.servers_exit = False
+
+    assert slotimage.unmount(fake.image, fake.mount_point) == []
+
+    assert fake.flags == ["-u", "-uz"]
+    assert fake.released_copies == [fake.mount_point]
+    assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "absent"
+
+
+@pytest.mark.timeout(600)
+def test_fuse_unmount_with_an_open_reader_detaches_lazily(tmp_path: Path) -> None:
+    """#2965 acceptance, on a real mount: an open reader cannot refuse teardown."""
+
+    if not slotimage.fuse_available():
+        pytest.skip("no fuse2fs or /dev/fuse on this host")
+    # fusermount is setuid; under this suite's no-new-privs guard (#2685)
+    # an unrouted fusermount runs unprivileged and the kernel refuses the
+    # unmount outright. A coordinator box routes the unmount through the
+    # user manager, where it works; without that routing this host cannot
+    # unmount a FUSE mount from the test process at all (the lifecycle
+    # test above is limited the same way).
+    status = Path("/proc/self/status").read_text(encoding="utf-8")
+    if "NoNewPrivs:\t1" in status and slotimage.box_kind() is None:
+        pytest.skip(
+            "no-new-privs set and no coordinator-box routing: "
+            "setuid fusermount cannot unmount here"
+        )
+    image = tmp_path / "scratch.img"
+    mount_point = tmp_path / "mnt"
+    mount_point.mkdir()
+    slotimage.make_image_file(image, 256 * 1024 * 1024)
+    assert slotimage.mount(image, mount_point, "fuse") == "fuse"
+    descriptor: int | None = None
+    try:
+        (mount_point / "kept.txt").write_text("held open\n", encoding="utf-8")
+        descriptor = os.open(mount_point / "kept.txt", os.O_RDONLY)
+        # The plain unmount this reader refuses is the fallback's trigger;
+        # unmount must still succeed and report the image not mounted.
+        assert slotimage.unmount(image, mount_point) == []
+        assert slotimage.mount_state(image, mount_point)[0] == "absent"
+        assert slotimage.mounted_backend(image, mount_point) is None
+        # The detached file system stays live for the reader that held it.
+        assert os.read(descriptor, 64) == b"held open\n"
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        if slotimage.is_mounted(image, mount_point):
+            subprocess.run(
+                [shutil.which("fusermount") or "fusermount", "-uz", str(mount_point)],
+                capture_output=True,
+                check=False,
+            )
+    assert slotimage._wait_for_exit(slotimage._fuse_servers(image), 30)
+    assert slotimage.mount_state(image, mount_point)[0] == "absent"
+
+
 def _sandbox_host_or_skip(isolation: str) -> None:
     if shutil.which("systemd-run") is None or shutil.which("busctl") is None:
         pytest.skip("needs a systemd user manager")

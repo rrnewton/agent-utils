@@ -1520,6 +1520,22 @@ def sole_file_system_doubt(image_file: Path, mount_point: Path) -> str | None:
     return f"the image is not mounted there: {detail}"
 
 
+def _fusermount_unmount(mount_point: Path, anchor: Path | None, *, lazy: bool) -> None:
+    """One ``fusermount`` attempt against ``mount_point``, on the host.
+
+    A plain attempt (``-u``) refuses while a reader holds the file system.
+    A lazy attempt (``-uz``, #2965 restore-drill-fuse-teardown) detaches the
+    mount from the namespace at once; the file system stays alive for its
+    existing readers and the server exits when the last one closes.
+    """
+
+    _run_on_host(
+        [shutil.which("fusermount") or "fusermount", "-uz" if lazy else "-u", str(mount_point)],
+        anchor=anchor,
+        timeout=600,
+    )
+
+
 def unmount(image_file: Path, mount_point: Path) -> list[str]:
     """Unmount ``image_file`` from ``mount_point`` if it is mounted there.
 
@@ -1530,6 +1546,13 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
     or a loop mount whose image cannot be identified, is never taken for
     "not mounted" (the caller would then delete or move an image that is still
     in use).
+
+    A FUSE mount that a plain unmount cannot release because a reader still
+    holds it is detached lazily (#2965 restore-drill-fuse-teardown), so
+    teardown is never refused by a lingering reader. Success is decided by
+    the mount leaving the table: after a lazy detach the server may outlive
+    the unmount while its readers finish, and :func:`mount` refuses a remount
+    for exactly as long, so no write can race the old server's flush.
 
     A copy of the mount in another mount namespace keeps the loop device bound
     after the host unmount. It is released by replacing the empty mount-point
@@ -1574,16 +1597,26 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
         # unmount completes, so give the one call a generous
         # timeout and judge by the mount leaving the table: a
         # timed-out call whose mount is gone has succeeded.
+        lazy_detached = False
         try:
-            _run_on_host(
-                [shutil.which("fusermount") or "fusermount", "-u", str(mount_point)],
-                anchor=image_file.parent,
-                timeout=600,
-            )
-        except ImageError:
+            _fusermount_unmount(mount_point, image_file.parent, lazy=False)
+        except ImageError as plain_error:
             _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
             if is_mounted(image_file, mount_point):
-                raise
+                # Busy (#2965 restore-drill-fuse-teardown): a reader still
+                # holds the file system, so the plain unmount was refused.
+                # Detach lazily instead; the mount leaves the table at once
+                # and the reader keeps a live file system until it closes.
+                try:
+                    _fusermount_unmount(mount_point, image_file.parent, lazy=True)
+                except ImageError as lazy_error:
+                    _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
+                    if is_mounted(image_file, mount_point):
+                        raise ImageError(
+                            f"unmounting {mount_point} failed ({plain_error}); "
+                            f"the lazy-detach fallback failed too ({lazy_error})"
+                        ) from lazy_error
+                lazy_detached = True
         _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
         # A copy of the mount in another namespace (a box's, or an unrelated one)
         # keeps the file system, and so its server, alive: detach such copies
@@ -1592,8 +1625,14 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
             _forget_host_table()
             if not is_mounted(image_file, mount_point):
                 release_mount_point_copies(mount_point, image_file.parent)
-            if not _wait_for_exit(servers, 120):
-                raise ImageError(f"fuse2fs for {image_file} did not exit after unmount")
+            if not _wait_for_exit(servers, 10 if lazy_detached else 120):
+                _forget_host_table()
+                if not lazy_detached or is_mounted(image_file, mount_point):
+                    raise ImageError(f"fuse2fs for {image_file} did not exit after unmount")
+                # Lazily detached and gone from the table: the server lives
+                # only for readers that already hold the file system, and
+                # mount() refuses a remount until it exits, so the unmount
+                # has succeeded by the table's read-back.
     _forget_host_table()
     if is_mounted(image_file, mount_point):
         raise ImageError(f"{mount_point} is still mounted after unmount")

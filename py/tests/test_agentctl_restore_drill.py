@@ -48,19 +48,22 @@ import io
 import json
 import os
 import shutil
+import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from types import TracebackType
+from types import FrameType, TracebackType
 from typing import cast
 
 import pytest
 
 from tests.rust_binary import rust_agentctl
+from wrkslots import slotimage
 
 
 # End-to-end cases against a real server: inside a CPU-contained gate a
@@ -172,13 +175,126 @@ def _ps_comm(pid: int) -> str:
     return result.stdout.strip()
 
 
+# -- FUSE mount teardown (#2965 restore-drill-fuse-teardown) -----------------
+#
+# A FUSE mount outlives the process that created it, so every path out of a
+# drill test must unmount what it mounted: orderly exit, an assertion
+# between mount and teardown, a test timeout (which raises in-test, so the
+# context manager's ``__exit__`` still runs), and SIGTERM to the test
+# process itself (which runs no Python teardown at all without a handler).
+# ``Drill`` tracks its image slots and sweeps its root on every one of
+# those paths; the session fixture below is the regression check that
+# turns any leak the per-test sweep missed into a red session naming the
+# mount point, instead of a host cleanup task.
+
+#: Every test root this session mounted under (drill roots, and the roots
+#: the sweep's own tests mount scratch images under).
+_SESSION_DRILL_ROOTS: list[Path] = []
+
+
+def _register_drill_root(root: Path) -> None:
+    resolved = Path(os.path.realpath(root))
+    if resolved not in _SESSION_DRILL_ROOTS:
+        _SESSION_DRILL_ROOTS.append(resolved)
+
+
+def _root_spellings(roots: Sequence[Path]) -> tuple[Path, ...]:
+    spellings: set[Path] = set()
+    for root in roots:
+        spellings.add(Path(os.path.abspath(root)))
+        spellings.add(Path(os.path.realpath(root)))
+    return tuple(sorted(spellings))
+
+
+def _fuse_mounts_under(roots: Sequence[Path]) -> list[slotimage.MountEntry]:
+    """FUSE mounts in ``/proc/self/mountinfo`` under ``roots``, deepest first."""
+
+    spellings = _root_spellings(roots)
+    entries = [
+        entry
+        for entry in slotimage.mount_table()
+        if entry.fstype.startswith("fuse")
+        and any(
+            entry.mount_point == root or root in entry.mount_point.parents
+            for root in spellings
+        )
+    ]
+    return sorted(entries, key=lambda entry: len(entry.mount_point.parts), reverse=True)
+
+
+def _sweep_fuse_mounts(roots: Sequence[Path]) -> list[str]:
+    """Unmount every FUSE mount under ``roots``; return what still remains.
+
+    Each leftover is released through ``slotimage.unmount`` (which falls
+    back to a lazy detach when a reader holds the mount) and, if that
+    refuses or the mount survives it, through ``fusermount -uz`` directly.
+    Only mounts under the caller's own roots are touched. The returned
+    lines name each mount point still present afterwards, so a caller can
+    fail with the leak named.
+    """
+
+    for _pass in range(3):
+        entries = _fuse_mounts_under(roots)
+        if not entries:
+            return []
+        for entry in entries:
+            source = Path(entry.source)
+            if os.path.isabs(entry.source) and source.exists():
+                try:
+                    slotimage.unmount(source, entry.mount_point)
+                except (slotimage.ImageError, OSError):
+                    pass
+            slotimage._forget_host_table()
+            if entry.mount_point in {
+                found.mount_point for found in _fuse_mounts_under(roots)
+            }:
+                subprocess.run(
+                    [
+                        shutil.which("fusermount") or "fusermount",
+                        "-uz",
+                        str(entry.mount_point),
+                    ],
+                    capture_output=True,
+                    check=False,
+                    timeout=120,
+                )
+    return [
+        f"{entry.mount_point} ({entry.fstype} from {entry.source})"
+        for entry in _fuse_mounts_under(roots)
+    ]
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _drill_session_mount_sweep(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> Iterator[None]:
+    """Session-end regression check: no drill FUSE mount survives the suite.
+
+    Scans ``/proc/self/mountinfo`` for FUSE mounts under every root this
+    session used (the tracked drill roots and the session's tmp base),
+    unmounts leftovers under those roots, and fails the session naming any
+    mount point that remains.
+    """
+
+    yield
+    roots: list[Path] = [*_SESSION_DRILL_ROOTS, tmp_path_factory.getbasetemp()]
+    remaining = _sweep_fuse_mounts(roots)
+    assert not remaining, (
+        "restore-drill session left FUSE mounts behind (#2965 "
+        "restore-drill-fuse-teardown):\n  " + "\n  ".join(remaining)
+    )
+
+
 class Drill:
     """One scratch world: registry, slot project, terminal server, fake harness."""
 
     def __init__(self, root: Path, *, slot_representation: str) -> None:
-        self.herdr, compiler = _require_prerequisites()
-        self.agentctl = rust_agentctl()
+        # Teardown state first (#2965 restore-drill-fuse-teardown): the
+        # root is registered for the session sweep and the SIGTERM handler
+        # is installed before anything can mount, and a failure anywhere
+        # below still unmounts whatever was mounted on the way in.
         self.root = root
+        self.slot_representation = slot_representation
         self.project = root / "project"
         self.registry = self.project / ".agentctl"
         self.reports = root / "reports"
@@ -186,6 +302,9 @@ class Drill:
         self.log_dir = root / "fake-logs"
         self.tools_dir = root / "drill-tools"
         self.env_file = root / "launch-env.sh"
+        self.home: Path | None = None
+        self.wrapper = root / "herdr-scratch"
+        self.cert_pem = b""
         # Short (#2383): the session name is part of the session socket path, which must fit
         # sockaddr_un's 108 bytes even under a run's private temp root.
         self.session = f"d{uuid.uuid4().hex[:8]}"
@@ -193,8 +312,25 @@ class Drill:
         self.server: subprocess.Popen[bytes] | None = None
         self._server_log: io.BufferedWriter | None = None
         self.image_slots: list[str] = []
-        self.fake = _build_fake_harness(root, compiler)
-        self._prepare(slot_representation)
+        self._closed = False
+        self._session_created = False
+        self._handling_signal = False
+        self._sigterm_installed = False
+        self._previous_sigterm: Callable[[int, FrameType | None], None] | signal.Handlers | None = None
+        _register_drill_root(root)
+        self._install_sigterm_handler()
+        try:
+            self.herdr, compiler = _require_prerequisites()
+            self.agentctl = rust_agentctl()
+            self.fake = _build_fake_harness(root, compiler)
+            self._prepare(slot_representation)
+        except BaseException:
+            try:
+                self._unmount_tracked()
+            except Exception:
+                pass
+            self._restore_sigterm_handler()
+            raise
 
     # -- scratch state ----------------------------------------------------
 
@@ -335,6 +471,7 @@ class Drill:
             env["HERDR_SOCKET_PATH"] = str(self.socket)
         env["AGENTCTL_MUSE_BIN"] = str(self.fake)
         env["AGENTCTL_WRKSLOTS_BIN"] = str(WRKSLOTS_BIN)
+        assert self.home is not None
         env["HOME"] = str(self.home)
         env["XDG_DATA_HOME"] = str(self.root / "xdg-data")
         env["XDG_STATE_HOME"] = str(self.root / "xdg-state")
@@ -394,6 +531,7 @@ class Drill:
         return None
 
     def start_server(self) -> None:
+        self._session_created = True
         log = (self.root / "herdr-server.log").open("ab")
         self._server_log = log
         self.server = subprocess.Popen(
@@ -449,8 +587,15 @@ class Drill:
             "--repo", "product=repo", "--branch", f"product=drill/{slot}",
         )
         assert created.returncode == 0, created.stderr
+        # Track every image slot this drill mounted (#2965): an image
+        # representation mounts on create, and the status line confirms it
+        # for any other route to a mounted image. Teardown unmounts the
+        # tracked slots and then sweeps the root, so a slot missed here is
+        # still caught by the sweep.
         status = self.wrkslots_project("image", "status")
-        if f"/{slot} at " in status.stdout:
+        if slot not in self.image_slots and (
+            self.slot_representation == "image" or f"/{slot} at " in status.stdout
+        ):
             self.image_slots.append(slot)
 
     def start_lane(
@@ -616,31 +761,165 @@ class Drill:
 
     # -- teardown ---------------------------------------------------------------
 
-    def close(self) -> None:
-        """Leave no process, socket, session or mount behind; assert it."""
-        names: list[str] = []
+    def _lane_names(self) -> list[str]:
         agents = self.registry / "agents"
-        if agents.is_dir():
-            names = [
-                entry.name for entry in agents.iterdir()
-                if (entry / "agent.json").is_file()
-            ]
-        for name in names:
+        if not agents.is_dir():
+            return []
+        return [
+            entry.name for entry in agents.iterdir()
+            if (entry / "agent.json").is_file()
+        ]
+
+    def _kill_harnesses(self) -> None:
+        for name in self._lane_names():
             try:
                 pid = self.harness_pid(name)
             except (OSError, KeyError, ValueError):
                 continue
             if _ps_comm(pid) == FAKE_NAME:
                 os.kill(pid, 9)
-        if self.server is not None:
-            self.stop_server()
-        for slot in self.image_slots:
-            self.wrkslots_project("image", "unmount", slot)
-        deleted = self.run(
-            [str(self.herdr), "session", "delete", self.session], timeout=30,
-        )
-        assert deleted.returncode == 0, deleted.stderr
-        assert self._session_socket() is None, self.session
+
+    def _unmount_tracked(self) -> list[str]:
+        """Unmount every image slot this drill mounted; return what remains.
+
+        Unconditional (#2965 restore-drill-fuse-teardown): each tracked slot
+        is unmounted through the slot manager (idempotent for a slot a
+        reboot step already unmounted), then the drill root is swept for
+        any FUSE mount that survived -- a refused slot-manager unmount, a
+        slot mounted outside ``create_slot``, a state image -- with the
+        lazy-detach fallback when a reader holds the mount. A failure in
+        one slot never skips the rest; the returned lines name each mount
+        point still present afterwards.
+        """
+
+        problems: list[str] = []
+        for slot in list(self.image_slots):
+            try:
+                self.wrkslots_project("image", "unmount", slot, timeout=300)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                problems.append(f"unmounting image slot {slot}: {exc}")
+        try:
+            problems.extend(
+                f"FUSE mount remains: {line}" for line in _sweep_fuse_mounts([self.root])
+            )
+        except (slotimage.ImageError, OSError) as exc:
+            problems.append(f"sweeping FUSE mounts under {self.root}: {exc}")
+        return problems
+
+    def _install_sigterm_handler(self) -> None:
+        """Unmount on SIGTERM, then terminate as signalled (#2965).
+
+        Installed for the drill's lifetime only and restored by teardown.
+        SIGTERM runs no Python teardown by default, so without this the
+        drill's FUSE mounts outlive the test process.
+        """
+
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            self._previous_sigterm = cast(
+                "Callable[[int, FrameType | None], None] | signal.Handlers | None",
+                signal.getsignal(signal.SIGTERM),
+            )
+            signal.signal(signal.SIGTERM, self._handle_sigterm)
+            self._sigterm_installed = True
+        except (OSError, ValueError):
+            self._sigterm_installed = False
+
+    def _restore_sigterm_handler(self) -> None:
+        if not self._sigterm_installed:
+            return
+        self._sigterm_installed = False
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            signal.signal(
+                signal.SIGTERM,
+                self._previous_sigterm
+                if self._previous_sigterm is not None
+                else signal.SIG_DFL,
+            )
+        except (OSError, ValueError):
+            pass
+
+    def _handle_sigterm(self, signum: int, frame: FrameType | None) -> None:
+        if self._handling_signal:
+            return
+        self._handling_signal = True
+        try:
+            try:
+                self._kill_harnesses()
+            except Exception:
+                pass
+            try:
+                self._unmount_tracked()
+            except Exception:
+                pass
+        finally:
+            previous = self._previous_sigterm
+            self._restore_sigterm_handler()
+            if callable(previous):
+                previous(signum, frame)
+            else:
+                signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                os.kill(os.getpid(), signum)
+
+    def close(self) -> None:
+        """Leave no process, socket, session or mount behind; assert it.
+
+        Finally semantics (#2965 restore-drill-fuse-teardown): every step
+        is guarded so one failure cannot skip the unmount sweep, and the
+        sweep runs whether the test passed, failed an assertion, or timed
+        out in-test. Problems are collected and raised together, naming
+        any mount point left behind.
+        """
+
+        if self._closed:
+            return
+        self._closed = True
+        problems: list[str] = []
+        names = self._lane_names()
+        try:
+            try:
+                self._kill_harnesses()
+            except Exception as exc:
+                problems.append(f"killing stub harnesses: {exc}")
+            if self.server is not None:
+                try:
+                    self.stop_server()
+                except Exception as exc:
+                    problems.append(f"stopping the scratch server: {exc}")
+                    if self.server is not None and self.server.poll() is None:
+                        try:
+                            self.server.kill()
+                            self.server.wait(timeout=10)
+                        except Exception:
+                            pass
+                    self.server = None
+                    if self._server_log is not None:
+                        self._server_log.close()
+                        self._server_log = None
+        finally:
+            try:
+                problems.extend(self._unmount_tracked())
+            finally:
+                self._restore_sigterm_handler()
+        if self._session_created:
+            try:
+                deleted = self.run(
+                    [str(self.herdr), "session", "delete", self.session], timeout=30,
+                )
+                if deleted.returncode != 0:
+                    problems.append(
+                        f"deleting scratch session {self.session}: {deleted.stderr}"
+                    )
+            except Exception as exc:
+                problems.append(f"deleting scratch session {self.session}: {exc}")
+        try:
+            if self._session_socket() is not None:
+                problems.append(f"scratch session {self.session} still listed")
+        except Exception as exc:
+            problems.append(f"checking scratch session {self.session}: {exc}")
         for name in names:
             try:
                 pid = self.harness_pid(name)
@@ -649,8 +928,24 @@ class Drill:
             deadline = time.monotonic() + 5
             while _ps_comm(pid) != "" and time.monotonic() < deadline:
                 time.sleep(0.1)
-            assert _ps_comm(pid) == "", (name, pid)
-        shutil.rmtree(self.home, ignore_errors=True)
+            if _ps_comm(pid) != "":
+                problems.append(f"stub harness {name} (pid {pid}) still running")
+        try:
+            remaining = _fuse_mounts_under([self.root])
+        except (slotimage.ImageError, OSError) as exc:
+            problems.append(f"scanning FUSE mounts under {self.root}: {exc}")
+            remaining = []
+        problems.extend(
+            f"FUSE mount remains: {entry.mount_point} "
+            f"({entry.fstype} from {entry.source})"
+            for entry in remaining
+        )
+        if self.home is not None:
+            shutil.rmtree(self.home, ignore_errors=True)
+        if problems:
+            raise AssertionError(
+                "drill teardown left state behind:\n  " + "\n  ".join(problems)
+            )
 
     def __enter__(self) -> Drill:
         return self
@@ -953,3 +1248,128 @@ def test_restore_drill_missing_slot_bind_refuses_only_that_lane(
         assert drill.queued("slotlane") == []
         # Leave the mount point mountable again for teardown.
         (slot_dir / "STRAY.txt").unlink()
+
+
+# -- FUSE teardown proofs (#2965 restore-drill-fuse-teardown) -----------------
+
+
+@pytest.mark.parametrize("failure", [AssertionError, TimeoutError])
+def test_drill_failing_test_leaves_no_fuse_mount(
+    tmp_path: Path, failure: type[BaseException],
+) -> None:
+    """A drill test that fails after mounting leaves no FUSE mount behind.
+
+    ``TimeoutError`` stands in for a pytest timeout, which likewise raises
+    in-test: both exit through the context manager, whose teardown must
+    unmount unconditionally rather than only on the orderly path.
+    """
+
+    root = tmp_path / "drill"
+    root.mkdir()
+    with pytest.raises(failure):
+        with Drill(root, slot_representation="image") as drill:
+            drill.create_slot("slot01", "slotlane")
+            assert "slot01" in drill.image_slots
+            assert _fuse_mounts_under([root]), "image slot mount not visible"
+            raise failure("forced failure after mount")
+    assert _fuse_mounts_under([root]) == []
+
+
+def test_session_mount_sweep_catches_a_deliberate_leak(tmp_path: Path) -> None:
+    """The session sweep cleans a deliberately leaked mount (#2965).
+
+    The scratch image is mounted through slotimage directly, outside any
+    drill tracking, so only the sweep can release it. The pre-sweep scan
+    is the state the session check would fail on, naming the mount point.
+    """
+
+    if not slotimage.fuse_available():
+        pytest.skip("no fuse2fs or /dev/fuse on this host")
+    root = tmp_path / "leak"
+    root.mkdir()
+    _register_drill_root(root)
+    image = root / "scratch.img"
+    mount_point = root / "mnt"
+    mount_point.mkdir()
+    slotimage.make_image_file(image, 256 * 1024 * 1024)
+    assert slotimage.mount(image, mount_point, "fuse") == "fuse"
+    descriptor: int | None = None
+    try:
+        leaked = _fuse_mounts_under([root])
+        assert [entry.mount_point for entry in leaked], "leak not mounted"
+        # Hold a reader open across the sweep: the plain unmount refuses
+        # a busy mount, so only the lazy-detach fallback can release it,
+        # and the image must then report not mounted.
+        (mount_point / "held.txt").write_text("held open\n", encoding="utf-8")
+        descriptor = os.open(mount_point / "held.txt", os.O_RDONLY)
+        assert _sweep_fuse_mounts([root]) == []
+        assert _fuse_mounts_under([root]) == []
+        assert slotimage.mount_state(image, mount_point)[0] == "absent"
+        assert slotimage.mounted_backend(image, mount_point) is None
+        assert os.read(descriptor, 64) == b"held open\n"
+    finally:
+        if descriptor is not None:
+            os.close(descriptor)
+        _sweep_fuse_mounts([root])
+
+
+_SIGTERM_CHILD = """
+import sys
+import time
+from pathlib import Path
+
+from tests.test_agentctl_restore_drill import Drill
+
+root = Path(sys.argv[1])
+ready = Path(sys.argv[2])
+with Drill(root, slot_representation="image") as drill:
+    drill.create_slot("slot01", "slotlane")
+    ready.write_text("ready\\n", encoding="utf-8")
+    while True:
+        time.sleep(3600)
+"""
+
+
+def test_drill_sigterm_mid_run_leaves_no_fuse_mount(tmp_path: Path) -> None:
+    """SIGTERM to a drill test process unmounts its image slots (#2965).
+
+    The child drill signals readiness through a file once its slot image
+    is mounted; the parent then sends SIGTERM, and the child must still
+    terminate as signalled (exit by SIGTERM, not a clean exit) with no
+    FUSE mount left under its root.
+    """
+
+    _require_prerequisites()
+    root = tmp_path / "sigterm-drill"
+    root.mkdir()
+    _register_drill_root(root)
+    ready = tmp_path / "ready"
+    child_script = tmp_path / "sigterm_child.py"
+    child_script.write_text(_SIGTERM_CHILD, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(REPO_ROOT / "py")
+    process = subprocess.Popen(
+        [sys.executable, str(child_script), str(root), str(ready)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 600
+        while not ready.is_file():
+            if process.poll() is not None:
+                output = process.stdout.read() if process.stdout is not None else ""
+                raise AssertionError(f"sigterm child exited early: {output}")
+            assert time.monotonic() < deadline, "sigterm child never became ready"
+            time.sleep(0.1)
+        assert _fuse_mounts_under([root]), "child image slot mount not visible"
+        process.send_signal(signal.SIGTERM)
+        output, _ = process.communicate(timeout=300)
+        assert process.returncode == -signal.SIGTERM, output
+        assert _fuse_mounts_under([root]) == [], output
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=30)
+        _sweep_fuse_mounts([root])
