@@ -141,6 +141,20 @@ Both editions apply the same parsing rule where both parse binds.
   posts nothing and changes no binding state for bind-then-end,
   bind-end-bind, plain and mention binds alike, and end-only
   batches.
+- Pending bang posts flush independently of the replay admission's
+  return value and of active bindings. A guard-matched replay
+  returns no posts, so a flush keyed on the admission's posts (the
+  provider worker) or gated on an active binding (the owner-loop
+  auto-unbind sweep) stranded the post files a crash left pending
+  after the checkpoint: bind-then-end, end-only, help-only, and
+  who-only batches waited for an unrelated bang batch or binding.
+  The provider worker now flushes after every admission in the
+  same pass, and the sweep flushes before it examines bindings
+  (a notice the sweep queues still flushes in that sweep). The
+  flush itself is unchanged: stored bodies send once under their
+  original operation IDs in stored order, a file is deleted only
+  once the provider accepts its post, and a failed flush is only
+  logged, losing no file and holding back no batch notice.
 - Cross-version message comparison is one-sided (equal, or equal
   after stripping one side), because stripping is not idempotent
   when the bind message itself starts with a mention-bind token.

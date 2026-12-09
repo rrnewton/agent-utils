@@ -5599,6 +5599,34 @@ fn end_provider_worker(
     }
 }
 
+/// Flush pending deterministic `!` answers after one provider admission, in the same pass
+/// that admitted the batch. The flush runs whether or not this admission returned posts:
+/// a guard-matched replay returns none, because its effects are already durable, yet the
+/// post files the original admission wrote before its checkpoint may still be pending
+/// when a crash stopped the bridge before their first flush, and the redelivered batch's
+/// replay is the pass that must send them. `flush_bang_posts` is a no-op when nothing is
+/// pending, sends stored bodies under their original operation IDs in the stored order,
+/// and deletes a file only once the provider accepts its post, so a failed flush loses
+/// nothing; it is only logged here, and the batch notice below still goes out.
+fn flush_bang_posts_after_admission(
+    state: &BridgeState,
+    admission: &chat_runtime::BatchAdmission,
+    log: &dyn Fn(fmt::Arguments<'_>),
+) {
+    match state.flush_bang_posts() {
+        Ok(sent) => {
+            if sent > 0 || !admission.bang_posts.is_empty() {
+                log(format_args!(
+                    "agentctl: chat bang: posted {sent} deterministic answer(s)"
+                ));
+            }
+        }
+        Err(error) => log(format_args!(
+            "agentctl: chat bang: answer post failed, will retry: {error}"
+        )),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn provider_generation(
     state: &BridgeState,
@@ -5844,16 +5872,7 @@ where
                         admission.rejection_saves.dropped,
                     ));
                 }
-                if !admission.bang_posts.is_empty() {
-                    match state.flush_bang_posts() {
-                        Ok(sent) => log(format_args!(
-                            "agentctl: chat bang: posted {sent} deterministic answer(s)"
-                        )),
-                        Err(error) => log(format_args!(
-                            "agentctl: chat bang: answer post failed, will retry: {error}"
-                        )),
-                    }
-                }
+                flush_bang_posts_after_admission(state, &admission, log);
                 send_notice(
                     notices,
                     ProviderNotice::Batch(admission.new_request_keys),
@@ -6841,13 +6860,28 @@ fn send_parent_notices<A: ManagedApi + ?Sized>(
 
 /// End bindings whose agent has stopped, been replaced, or vanished (#917 auto-unbind),
 /// following a rename by token. One notice is queued into each ended thread.
+///
+/// Pending deterministic `!` answers flush at the top of every sweep, before any binding
+/// is examined: a committed bind-then-end, end-only, help-only, or who-only batch leaves
+/// post files pending with no binding active, and a crash before their first flush must
+/// not strand them until an unrelated bang batch or an active binding happens by. The
+/// flush sends stored bodies under their original operation IDs and deletes a file only
+/// once the provider accepts its post, so a failure loses nothing and is only logged;
+/// the sweep below still runs, and a notice it queues flushes at the foot of the same
+/// sweep as before.
 fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &ManagedAgents<'_, A>) {
+    if let Err(error) = state.flush_bang_posts() {
+        service_log(format_args!(
+            "agentctl: chat bang: answer post failed, will retry: {error}"
+        ));
+    }
     let Ok(bindings) = state.thread_bindings() else {
         return;
     };
     if bindings.iter().all(|binding| !binding.is_active()) {
         return;
     }
+    let mut queued_notice = false;
     let snapshot = chat_runtime::bang::snapshot(manager.registry());
     for binding in bindings.iter().filter(|binding| binding.is_active()) {
         let agent = snapshot
@@ -6884,10 +6918,13 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
             body,
         };
         match state.end_binding(&binding.thread_id, "agent-stopped", notice) {
-            Ok(true) => service_log(format_args!(
-                "agentctl: chat bang: unbound thread {} ({} stopped)",
-                binding.thread_id, binding.agent_name
-            )),
+            Ok(true) => {
+                queued_notice = true;
+                service_log(format_args!(
+                    "agentctl: chat bang: unbound thread {} ({} stopped)",
+                    binding.thread_id, binding.agent_name
+                ))
+            }
             Ok(false) => {}
             Err(error) => service_log(format_args!(
                 "agentctl: chat bang: auto-unbind of {} failed: {error}",
@@ -6895,10 +6932,14 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
             )),
         }
     }
-    if let Err(error) = state.flush_bang_posts() {
-        service_log(format_args!(
-            "agentctl: chat bang: unbind notice post failed, will retry: {error}"
-        ));
+    // Notices queued by this sweep flush now, in the same sweep that queued them; with
+    // none queued, the flush at the top already retried every older pending post.
+    if queued_notice {
+        if let Err(error) = state.flush_bang_posts() {
+            service_log(format_args!(
+                "agentctl: chat bang: unbind notice post failed, will retry: {error}"
+            ));
+        }
     }
 }
 
@@ -14776,6 +14817,633 @@ arrive after it; chat provider worker panicked"
         assert!(stop.take_cleanup_errors().is_empty());
         assert!(!overflowed.load(Ordering::SeqCst));
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// A provider backend that redelivers one batch and then ends: the stream a
+    /// reconnect after a crash presents. Provider sequences restart per generation,
+    /// and the batch fingerprint binds cursor and events, so the redelivery carries
+    /// sequence 1 with the committed batch's cursor and messages.
+    struct ReplayBackend {
+        batch: DeliveryBatch,
+    }
+
+    struct ReplayDriver {
+        batch: Option<DeliveryBatch>,
+    }
+
+    impl ChatSubscriptionDriver for ReplayDriver {
+        fn cancellation(&self) -> Arc<dyn ChatSubscriptionCancellation> {
+            Arc::new(unused_cancellation())
+        }
+
+        fn next_item(&mut self) -> std::result::Result<Option<SubscriptionItem>, BackendFailure> {
+            Ok(self.batch.take().map(SubscriptionItem::Batch))
+        }
+
+        fn acknowledge(
+            &mut self,
+            _delivery_id: &DeliveryId,
+        ) -> std::result::Result<(), BackendFailure> {
+            Ok(())
+        }
+    }
+
+    impl ChatSubscriptionBackend for ReplayBackend {
+        fn cancellation(&self) -> Arc<dyn ChatSubscriptionCancellation> {
+            Arc::new(unused_cancellation())
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities::new(
+                "replay-fixture",
+                ReplaySupport::Cursor,
+                false,
+                NonZeroU16::new(1).expect("one"),
+                vec![
+                    EventKind::MessageCreated,
+                    EventKind::Checkpoint,
+                    EventKind::Gap,
+                    EventKind::Heartbeat,
+                ],
+            )
+            .expect("capabilities")
+        }
+
+        fn subscribe(
+            &mut self,
+            _request: &SubscribeRequest,
+        ) -> std::result::Result<Box<dyn ChatSubscriptionDriver>, BackendFailure> {
+            Ok(Box::new(ReplayDriver {
+                batch: Some(self.batch.clone()),
+            }))
+        }
+    }
+
+    /// One bridge state whose outbound helper records every accepted send as a JSON
+    /// request line in `log`, and refuses every send while `fail_flag` exists.
+    struct BangFlushFixture {
+        fixture: std::path::PathBuf,
+        root: std::path::PathBuf,
+        registry: std::path::PathBuf,
+        log: std::path::PathBuf,
+        fail_flag: std::path::PathBuf,
+        state: BridgeState,
+    }
+
+    fn bang_flush_fixture(name: &str) -> BangFlushFixture {
+        let fixture = std::env::temp_dir().join(format!(
+            "agentctl-chat-bang-flush-{name}-{}-{}",
+            std::process::id(),
+            NEXT_STATE.fetch_add(1, AtomicOrdering::Relaxed)
+        ));
+        fs::create_dir(&fixture).expect("create bang flush fixture");
+        fs::set_permissions(&fixture, fs::Permissions::from_mode(0o700)).expect("private fixture");
+        // Readable registry records, as the bang snapshot reads them.
+        let registry = fixture.join("registry");
+        fs::create_dir_all(registry.join("agents")).expect("registry agents");
+        fs::set_permissions(&registry, fs::Permissions::from_mode(0o700))
+            .expect("private registry");
+        let registry_text = fs::canonicalize(&registry)
+            .expect("canonical registry")
+            .display()
+            .to_string();
+        let write_agent = |agent: &str, record: Value| {
+            let dir = registry.join("agents").join(agent);
+            fs::create_dir_all(&dir).expect("agent directory");
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("private agent");
+            let mut full = json!({"schema":1,"name":agent,"harness":"claude","cwd":"/tmp",
+                                  "created_at":0,"lifecycle":"running","arguments":[]});
+            for (key, value) in record.as_object().expect("agent record fields") {
+                full[key] = value.clone();
+            }
+            let path = dir.join("agent.json");
+            fs::write(&path, full.to_string()).expect("agent record");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("private record");
+        };
+        write_agent(
+            "coordb",
+            json!({"name":"coordb","token":"t-coord","lifecycle":"running","harness":"claude","model":"opus"}),
+        );
+        write_agent(
+            "worker",
+            json!({"name":"worker","token":"t-w","lifecycle":"running","harness":"muse","model":"watermelon",
+                    "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
+        );
+        let designation = registry.join("coordinator.json");
+        fs::write(
+            &designation,
+            json!({"schema":"agentctl-coordinator/v1","name":"coordb","token":"t-coord","set_at":0})
+                .to_string(),
+        )
+        .expect("coordinator designation");
+        fs::set_permissions(&designation, fs::Permissions::from_mode(0o600))
+            .expect("private designation");
+        let log = fixture.join("sends.log");
+        let fail_flag = fixture.join("helper-down");
+        let helper = fixture.join("helper");
+        fs::copy(
+            fs::canonicalize("/bin/sh").expect("canonical shell"),
+            &helper,
+        )
+        .expect("copy recording helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("private helper");
+        let script = format!(
+            "IFS= read -r request || exit 2\n\
+             id=${{request#*\\\"id\\\":\\\"}}\n\
+             id=${{id%%\\\"*}}\n\
+             if [ -f '{}' ]; then\n\
+               printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":false,\"error\":{{\"code\":\"transport_timeout\",\"detail\":\"fixture helper down\",\"outcome\":\"not_applied\",\"retryable\":true}}}}\\n' \"$id\"\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$request\" >> '{}' || exit 3\n\
+             printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,\"receipt\":{{\"message_id\":\"spaces/example/messages/post\"}}}}\\n' \"$id\"",
+            fail_flag.display(),
+            log.display()
+        );
+        let root = fixture.join("state");
+        fs::create_dir(&root).expect("create state root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private state");
+        let state = BridgeState::initialize(
+            &root,
+            BridgeConfiguration {
+                slack_workspace_url: None,
+                issue_url_template: None,
+                unknown: Default::default(),
+                subscription_plugin: "fixture".to_owned(),
+                subscription_environment: Vec::new(),
+                channel_ids: vec!["spaces/example".to_owned()],
+                allowed_senders: vec!["users/owner".to_owned()],
+                max_grant_seconds: crate::chat_runtime::DEFAULT_MAX_GRANT_SECONDS,
+                agent_name: "coordinator".to_owned(),
+                agent_label: "coordinator".to_owned(),
+                outbound_enabled: true,
+                ack_reaction: ReactionSetting::Disabled,
+                receipt_reaction: ReactionSetting::Inherit,
+                delivery_latency_reaction: Some(false),
+                delivery_latency_test_override: false,
+                reject_reaction: ReactionSetting::Inherit,
+                backend_configuration: None,
+                outbound_command: Some(chat_runtime::OutboundCommandConfiguration {
+                    unknown: Default::default(),
+                    executable: helper,
+                    arguments: vec!["-c".to_owned(), script],
+                    environment: Vec::new(),
+                    timeout_millis: 2_000,
+                    shutdown_grace_millis: 50,
+                }),
+                reply_alias_range: None,
+                slack_format: Some(SlackFormat::Markdown),
+                slack_format_by_channel: std::collections::BTreeMap::new(),
+                long_markdown_route: false,
+                relay_channels: Vec::new(),
+                labels: None,
+                reply_windows: None,
+                command_only_replies: false,
+            },
+        )
+        .expect("initialize bang flush state")
+        .with_latency_profile(Some(registry.clone()), false);
+        BangFlushFixture {
+            fixture,
+            root,
+            registry,
+            log,
+            fail_flag,
+            state,
+        }
+    }
+
+    /// One batch of owner messages in the `bang1` thread, in order, with message IDs
+    /// `{id}1`, `{id}2`, and so on.
+    fn bang_flush_batch(sequence: u64, id: &str, texts: &[&str]) -> DeliveryBatch {
+        let events = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let message = InboundMessage::new(
+                    ChannelId::new("spaces/example").expect("channel"),
+                    MessageId::new(format!("spaces/example/messages/{id}{}", index + 1))
+                        .expect("message"),
+                    ThreadId::new("spaces/example/threads/bang1").expect("thread"),
+                    SenderId::new("users/owner").expect("sender"),
+                    *text,
+                    "2026-09-21T12:00:00Z",
+                    index > 0,
+                )
+                .expect("normalized message");
+                CommittableEvent::message_created(message)
+            })
+            .collect();
+        DeliveryBatch::new(
+            EventSequence::new(sequence).expect("sequence"),
+            ProviderCursor::new(format!("cursor-{id}")).expect("cursor"),
+            DeliveryId::new(format!("delivery-{id}")).expect("delivery"),
+            events,
+        )
+        .expect("bang delivery")
+    }
+
+    /// Every stored bang post as an operation-ID-to-body map.
+    fn bang_stored_posts(root: &Path) -> BTreeMap<String, String> {
+        let mut posts = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir(root.join("bang-posts")) {
+            for entry in entries.flatten() {
+                let document: Value =
+                    serde_json::from_slice(&fs::read(entry.path()).expect("stored post"))
+                        .expect("stored post JSON");
+                posts.insert(
+                    document["operation_id"]
+                        .as_str()
+                        .expect("operation ID")
+                        .to_owned(),
+                    document["body"].as_str().expect("post body").to_owned(),
+                );
+            }
+        }
+        posts
+    }
+
+    /// The (operation ID, body) pairs the recording helper accepted, in send order.
+    fn bang_recorded_sends(log: &Path) -> Vec<(String, String)> {
+        let Ok(text) = fs::read_to_string(log) else {
+            return Vec::new();
+        };
+        text.lines()
+            .map(|line| {
+                let request: Value = serde_json::from_str(line).expect("recorded send JSON");
+                (
+                    request["id"].as_str().expect("send ID").to_owned(),
+                    request["text"].as_str().expect("send text").to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn bang_expected_posts(admission: &chat_runtime::BatchAdmission) -> BTreeMap<String, String> {
+        admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect()
+    }
+
+    fn bang_expected_sends(expected: &BTreeMap<String, String>) -> Vec<(String, String)> {
+        expected
+            .iter()
+            .map(|(id, body)| (id.clone(), body.clone()))
+            .collect()
+    }
+
+    /// Run one provider generation redelivering `batch`, returning its log lines. The
+    /// batch notice must arrive: the replay creates no requests, and a flush failure
+    /// must not hold the notice back.
+    fn run_bang_replay_generation(state: &BridgeState, batch: &DeliveryBatch) -> Vec<String> {
+        let timeouts = ProcessPhaseTimeouts::new(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        )
+        .expect("valid process fixture timeouts");
+        let stop = StopState::default();
+        let cancellation: SharedCancellation =
+            Arc::new(Mutex::new(ProviderCancellationRegistry::default()));
+        let output_wake: SharedWake = Arc::new(Mutex::new(None));
+        let overflowed = AtomicBool::new(false);
+        let (notices, receiver) = mpsc::sync_channel(PROVIDER_NOTICE_CAPACITY);
+        let lines = Mutex::new(Vec::new());
+        let ended = run_provider_generation(
+            state,
+            &stop,
+            &cancellation,
+            &notices,
+            &output_wake,
+            &overflowed,
+            timeouts,
+            || {
+                Ok((
+                    ReplayBackend {
+                        batch: batch.clone(),
+                    },
+                    unused_cancellation(),
+                ))
+            },
+            &|line| lines.lock().expect("log lines").push(line.to_string()),
+        );
+        assert!(matches!(ended, Ok(())), "{ended:?}");
+        match receiver.try_recv() {
+            Ok(ProviderNotice::Batch(keys)) => {
+                assert!(keys.is_empty(), "a replay creates no requests: {keys:?}")
+            }
+            other => panic!("the batch notice must arrive: {other:?}"),
+        }
+        lines.into_inner().expect("log lines")
+    }
+
+    #[test]
+    fn bang_provider_replay_flushes_bind_end_posts_once() {
+        // Bind then `!end` commits with its ack and ended posts pending and no
+        // binding active (crash after the checkpoint, before the first flush). The
+        // provider redelivers the batch: the replay admission returns no posts, yet
+        // the same provider pass must send the stored bodies once under their
+        // original operation IDs. A second redelivery sends nothing again.
+        let fixture = bang_flush_fixture("provider-bind-end");
+        let batch = bang_flush_batch(1, "seq1", &["!@worker hello worker", "!end"]);
+        let admission = fixture.state.admit_batch(&batch).expect("commit bind-end");
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.bang_posts.len(), 2);
+        assert!(
+            admission.bang_posts[0].body.contains("Bound to worker"),
+            "{}",
+            admission.bang_posts[0].body
+        );
+        assert!(
+            admission.bang_posts[1]
+                .body
+                .contains("Binding to worker ended"),
+            "{}",
+            admission.bang_posts[1].body
+        );
+        assert!(
+            fixture
+                .state
+                .thread_bindings()
+                .expect("bindings")
+                .iter()
+                .all(|binding| !binding.is_active()),
+            "no binding is active when the posts are stranded"
+        );
+        let expected = bang_expected_posts(&admission);
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        assert!(bang_recorded_sends(&fixture.log).is_empty());
+        let lines = run_bang_replay_generation(&fixture.state, &batch);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("posted 2 deterministic answer(s)")),
+            "{lines:?}"
+        );
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected),
+            "stored bodies send once under original operation IDs"
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        run_bang_replay_generation(&fixture.state, &batch);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected),
+            "a second redelivery sends nothing again"
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn bang_provider_replay_flushes_help_only_post_once() {
+        // A help-only batch binds nothing: its pending post has no active binding to
+        // coincide with, and the redelivery's provider pass must still send it once.
+        let fixture = bang_flush_fixture("provider-help");
+        let batch = bang_flush_batch(1, "seq1", &["!help"]);
+        let admission = fixture.state.admit_batch(&batch).expect("commit help");
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(fixture
+            .state
+            .thread_bindings()
+            .expect("bindings")
+            .is_empty());
+        let expected = bang_expected_posts(&admission);
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        run_bang_replay_generation(&fixture.state, &batch);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected)
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        run_bang_replay_generation(&fixture.state, &batch);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected),
+            "a second redelivery sends nothing again"
+        );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn bang_provider_replay_flushes_who_only_post_once() {
+        // A who-only batch likewise binds nothing: the redelivery's provider pass
+        // sends the stored registry rendering once under its original operation ID.
+        let fixture = bang_flush_fixture("provider-who");
+        let batch = bang_flush_batch(1, "seq1", &["!who"]);
+        let admission = fixture.state.admit_batch(&batch).expect("commit who");
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(admission.bang_posts[0].body.contains("worker"));
+        assert!(fixture
+            .state
+            .thread_bindings()
+            .expect("bindings")
+            .is_empty());
+        let expected = bang_expected_posts(&admission);
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        run_bang_replay_generation(&fixture.state, &batch);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected)
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        run_bang_replay_generation(&fixture.state, &batch);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected),
+            "a second redelivery sends nothing again"
+        );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn bang_provider_replay_flushes_end_only_post_once() {
+        // The bind's ack flushes on its redelivery; the end-only batch then commits
+        // with its ended post pending and the binding ended. Its redelivery (sequence
+        // 1 in the new generation, same cursor and messages) must send the stored
+        // ended body once, not re-derive "not bound".
+        let fixture = bang_flush_fixture("provider-end-only");
+        let bind = bang_flush_batch(1, "seq1", &["!@worker hello worker"]);
+        let bind_admission = fixture.state.admit_batch(&bind).expect("commit bind");
+        assert_eq!(bind_admission.new_bindings.len(), 1);
+        run_bang_replay_generation(&fixture.state, &bind);
+        let ack_sends = bang_expected_sends(&bang_expected_posts(&bind_admission));
+        assert_eq!(bang_recorded_sends(&fixture.log), ack_sends);
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        let end = bang_flush_batch(2, "seq2", &["!end"]);
+        let admission = fixture.state.admit_batch(&end).expect("commit end");
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(admission.bang_posts[0]
+            .body
+            .contains("Binding to worker ended"));
+        assert!(
+            fixture
+                .state
+                .thread_bindings()
+                .expect("bindings")
+                .iter()
+                .all(|binding| !binding.is_active()),
+            "no binding is active when the end post is stranded"
+        );
+        let expected = bang_expected_posts(&admission);
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        let redelivery = bang_flush_batch(1, "seq2", &["!end"]);
+        run_bang_replay_generation(&fixture.state, &redelivery);
+        let mut all_sends = ack_sends.clone();
+        all_sends.extend(bang_expected_sends(&expected));
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            all_sends,
+            "the ack and the stored ended body each send once"
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        run_bang_replay_generation(&fixture.state, &redelivery);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            all_sends,
+            "a second redelivery sends nothing again"
+        );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn bang_provider_flush_failure_keeps_posts_until_replay_retry() {
+        // With the helper down, the redelivery's flush fails: the generation still
+        // confirms the batch and sends its notice, the stored post stays pending
+        // under its original operation ID, and the next redelivery after the helper
+        // recovers sends it once.
+        let fixture = bang_flush_fixture("provider-flush-failure");
+        let batch = bang_flush_batch(1, "seq1", &["!help"]);
+        let admission = fixture.state.admit_batch(&batch).expect("commit help");
+        let expected = bang_expected_posts(&admission);
+        fs::write(&fixture.fail_flag, "down").expect("helper down flag");
+        let lines = run_bang_replay_generation(&fixture.state, &batch);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("answer post failed, will retry")),
+            "{lines:?}"
+        );
+        assert!(bang_recorded_sends(&fixture.log).is_empty());
+        assert_eq!(
+            bang_stored_posts(&fixture.root),
+            expected,
+            "a failed flush loses no post file"
+        );
+        fs::remove_file(&fixture.fail_flag).expect("helper recovers");
+        run_bang_replay_generation(&fixture.state, &batch);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected),
+            "the retry sends the stored body once"
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn bang_owner_sweep_flushes_posts_without_active_binding() {
+        // The owner-loop sweep flushes pending bang posts before it looks at
+        // bindings: help-only posts (no bindings at all), bind-end posts (binding
+        // ended), and end-only posts flush on the sweep, each stored body once. A
+        // bind-only post flushes too, and its live binding stays active.
+        let sweep = |fixture: &BangFlushFixture| {
+            let client = HerdrClient::with_executable("direct", Path::new("/missing/herdr"))
+                .expect("construct client");
+            let manager = ManagedAgents::new(&client, &fixture.registry).expect("manager");
+            end_dead_bindings(&fixture.state, &manager);
+        };
+        // Help-only: no bindings exist.
+        let fixture = bang_flush_fixture("sweep-help");
+        let admission = fixture
+            .state
+            .admit_batch(&bang_flush_batch(1, "seq1", &["!help"]))
+            .expect("commit help");
+        let expected = bang_expected_posts(&admission);
+        let batch = bang_flush_batch(1, "seq1", &["!help"]);
+        let replay = fixture.state.admit_batch(&batch).expect("replay help");
+        assert!(replay.bang_posts.is_empty(), "replay posts nothing new");
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        sweep(&fixture);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected)
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        sweep(&fixture);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected),
+            "a second sweep sends nothing again"
+        );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+        // Bind-end: the only binding is ended.
+        let fixture = bang_flush_fixture("sweep-bind-end");
+        let batch = bang_flush_batch(1, "seq1", &["!@worker hello worker", "!end"]);
+        let admission = fixture.state.admit_batch(&batch).expect("commit bind-end");
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert!(admission.bang_posts[0].body.contains("Bound to worker"));
+        assert!(admission.bang_posts[1]
+            .body
+            .contains("Binding to worker ended"));
+        let expected = bang_expected_posts(&admission);
+        let replay = fixture.state.admit_batch(&batch).expect("replay bind-end");
+        assert!(replay.bang_posts.is_empty(), "replay posts nothing new");
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        sweep(&fixture);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&expected)
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        assert_eq!(
+            fixture.state.thread_bindings().expect("bindings")[0].state,
+            "ended"
+        );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
+        // Bind-only, then end-only: the first sweep flushes the ack and leaves the
+        // live binding active; the second flushes the stored ended body.
+        let fixture = bang_flush_fixture("sweep-end-only");
+        let bind = fixture
+            .state
+            .admit_batch(&bang_flush_batch(1, "seq1", &["!@worker hello worker"]))
+            .expect("commit bind");
+        let ack_expected = bang_expected_posts(&bind);
+        sweep(&fixture);
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            bang_expected_sends(&ack_expected)
+        );
+        assert_eq!(
+            fixture.state.thread_bindings().expect("bindings")[0].state,
+            "active",
+            "the sweep leaves a live binding active"
+        );
+        let end_batch = bang_flush_batch(2, "seq2", &["!end"]);
+        let admission = fixture.state.admit_batch(&end_batch).expect("commit end");
+        let expected = bang_expected_posts(&admission);
+        let replay = fixture.state.admit_batch(&end_batch).expect("replay end");
+        assert!(replay.bang_posts.is_empty(), "replay posts nothing new");
+        assert_eq!(bang_stored_posts(&fixture.root), expected);
+        sweep(&fixture);
+        let mut all_sends = bang_expected_sends(&ack_expected);
+        all_sends.extend(bang_expected_sends(&expected));
+        assert_eq!(
+            bang_recorded_sends(&fixture.log),
+            all_sends,
+            "the ack and the stored ended body each send once"
+        );
+        assert!(bang_stored_posts(&fixture.root).is_empty());
+        assert_eq!(
+            fixture.state.thread_bindings().expect("bindings")[0].state,
+            "ended"
+        );
+        fs::remove_dir_all(fixture.fixture).expect("cleanup");
     }
 
     #[test]

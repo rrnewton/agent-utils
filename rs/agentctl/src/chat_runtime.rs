@@ -9725,7 +9725,13 @@ impl BridgeState {
                     // message stays in `candidate_messages`, so the
                     // boundary authority check below still verifies
                     // the replay. Do not re-run its bind, ending,
-                    // bang answer, or delivery.
+                    // bang answer, or delivery. A post file still
+                    // pending from the original admission flushes
+                    // through the service's pending-file triggers,
+                    // which run whether or not this replay returns
+                    // posts and whether or not any binding is
+                    // active, so skipping the re-derivation strands
+                    // nothing.
                     if checkpoint.cursor.as_deref() == Some(batch.cursor().as_str())
                         && bang::parse_bang(message.text()).is_some()
                     {
@@ -17610,9 +17616,29 @@ stay held until an operator repairs or deletes it, and deleting it releases ever
             .collect())
     }
 
+    /// Whether any deterministic `!` answer is still queued in `bang-posts/`. A directory
+    /// that cannot be read counts as pending, so the flush that follows surfaces the read
+    /// failure instead of mistaking it for an empty queue.
+    fn has_pending_bang_posts(&self) -> bool {
+        match fs::read_dir(self.root.join("bang-posts")) {
+            Ok(entries) => entries
+                .flatten()
+                .any(|entry| entry.path().extension().is_some_and(|ext| ext == "json")),
+            Err(error) => error.kind() != io::ErrorKind::NotFound,
+        }
+    }
+
     /// [`Self::send_pending_bang_posts`] with this state's configured outbound transport;
-    /// `Ok(0)` when no helper is configured (posts stay pending).
+    /// `Ok(0)` when no post is pending or no helper is configured (posts stay pending).
+    /// The pending files, not any admission's return value, drive the flush: a guard-matched
+    /// replay admission returns no posts, yet the post files its original admission wrote
+    /// before the checkpoint may still be waiting here after a crash before their first
+    /// flush, and they send under their original operation IDs exactly as a first flush
+    /// would send them.
     pub fn flush_bang_posts(&self) -> std::result::Result<usize, String> {
+        if !self.has_pending_bang_posts() {
+            return Ok(0);
+        }
         match self.outbound_transport() {
             Ok(Some(mut transport)) => self.send_pending_bang_posts(&mut transport),
             Ok(None) => Ok(0),
@@ -27445,6 +27471,92 @@ pub(crate) mod tests {
         );
     }
 
+    /// Flush every stored bang post through a recording transport, returning the
+    /// (operation ID, body) pairs in send order.
+    fn flush_stored_bang_posts(state: &BridgeState) -> Vec<(String, String)> {
+        let mut transport = FakeReplyTransport::default();
+        state.send_pending_bang_posts(&mut transport).unwrap();
+        transport
+            .submissions
+            .iter()
+            .map(|submission| (submission.3.clone(), submission.2.clone()))
+            .collect()
+    }
+
+    /// A committed batch whose post files are still pending — the state a crash after
+    /// the checkpoint and before the first flush leaves — replayed at the current
+    /// cursor: the replay returns no posts and creates no post files or bodies
+    /// (re-derivation would mint a body from the post-batch state under a reused
+    /// operation ID), and flushing then sends the stored bodies once under their
+    /// original operation IDs, in stored order, deletes the files, and sends nothing
+    /// on a second flush. A further replay recreates nothing.
+    fn assert_replay_flushes_stored_posts_once(
+        state: &BridgeState,
+        root: &Path,
+        batch: &DeliveryBatch,
+        expected: &BTreeMap<String, String>,
+    ) {
+        assert_eq!(
+            &stored_bang_posts(root),
+            expected,
+            "posts pending before replay"
+        );
+        let bindings_before = fs::read(root.join("thread-bindings.json")).unwrap_or_default();
+        let requests_before = state.request_keys().unwrap();
+        let replay = state.admit_batch(batch).unwrap();
+        assert!(replay.new_request_keys.is_empty(), "{replay:?}");
+        assert!(replay.new_bindings.is_empty(), "{replay:?}");
+        assert!(
+            replay.bang_posts.is_empty(),
+            "replay posts nothing new: {:?}",
+            replay.bang_posts
+        );
+        assert_eq!(
+            &stored_bang_posts(root),
+            expected,
+            "replay creates no new post file or body"
+        );
+        assert_eq!(
+            fs::read(root.join("thread-bindings.json")).unwrap_or_default(),
+            bindings_before,
+            "binding state stands"
+        );
+        assert_eq!(state.request_keys().unwrap(), requests_before);
+        let sent = flush_stored_bang_posts(state);
+        let expected_sent: Vec<(String, String)> = expected
+            .iter()
+            .map(|(id, body)| (id.clone(), body.clone()))
+            .collect();
+        assert_eq!(
+            sent, expected_sent,
+            "stored bodies send once under original operation IDs, in stored order"
+        );
+        assert!(
+            stored_bang_posts(root).is_empty(),
+            "flush deletes the sent post files"
+        );
+        assert!(
+            flush_stored_bang_posts(state).is_empty(),
+            "a second flush sends nothing again"
+        );
+        let replay = state.admit_batch(batch).unwrap();
+        assert!(
+            replay.bang_posts.is_empty(),
+            "flushed replay posts nothing new: {:?}",
+            replay.bang_posts
+        );
+        assert!(
+            stored_bang_posts(root).is_empty(),
+            "flushed replay recreates no post: {:?}",
+            stored_bang_posts(root)
+        );
+        assert_eq!(
+            fs::read(root.join("thread-bindings.json")).unwrap_or_default(),
+            bindings_before,
+            "binding state stands after flush"
+        );
+    }
+
     fn bang_registry(name: &str) -> PathBuf {
         let registry = temporary(name);
         fs::create_dir_all(registry.join("agents")).unwrap();
@@ -28974,6 +29086,303 @@ fi"#
         assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_bind_end_replay_flushes_stored_posts_once() {
+        // Bind then `!end` in one batch, committed with its ack and ended posts still
+        // pending and no binding active: the state a crash after the checkpoint and
+        // before the first flush leaves. The replay must not re-derive either post,
+        // and the flush must send the stored ack and "Binding to worker ended" bodies
+        // once under their original operation IDs — not a "not bound" body re-derived
+        // from the ended binding under the end post's ID.
+        let registry = bang_registry("bang-bind-end-replay-flush-registry");
+        let root = temporary("bang-bind-end-replay-flush");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch_multi(1, "seq1", &["!@worker hello worker", "!end"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.bang_posts.len(), 2);
+        assert!(
+            admission.bang_posts[1]
+                .body
+                .contains("Binding to worker ended"),
+            "{}",
+            admission.bang_posts[1].body
+        );
+        assert!(
+            state
+                .thread_bindings()
+                .unwrap()
+                .iter()
+                .all(|binding| !binding.is_active()),
+            "no binding is active when the posts are stranded"
+        );
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        assert_replay_flushes_stored_posts_once(&state, &root, &batch, &expected);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_help_only_replay_flushes_stored_post_once() {
+        // A help-only batch binds nothing, so no active binding ever coincides with
+        // its pending post: replay and flush must still send the stored help body
+        // once under its original operation ID.
+        let root = temporary("bang-help-replay-flush");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let batch = bang_batch("!help", "users/owner");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert_eq!(admission.bang_posts[0].body, bang::HELP_TEXT);
+        assert_eq!(
+            admission.bang_posts[0].operation_id,
+            bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1")
+        );
+        assert!(state.thread_bindings().unwrap().is_empty());
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        assert_replay_flushes_stored_posts_once(&state, &root, &batch, &expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bang_who_replay_flushes_original_snapshot_post_once() {
+        // A who-only batch renders the registry snapshot at commit time. The registry
+        // changes before the replay (worker stops), so a re-derived replay would post
+        // the new rendering under the original post's operation ID; the flush must
+        // send the stored original rendering once instead. A fresh `!who` afterwards
+        // proves the changed snapshot really renders differently.
+        let registry = bang_registry("bang-who-replay-flush-registry");
+        let root = temporary("bang-who-replay-flush");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch("!who", "users/owner");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        let original_body = admission.bang_posts[0].body.clone();
+        assert_eq!(
+            original_body,
+            bang::render_who(&bang::snapshot(&registry)),
+            "the committed post renders the snapshot at commit time"
+        );
+        assert!(state.thread_bindings().unwrap().is_empty());
+        let worker_record = registry.join("agents/worker/agent.json");
+        let mut record: Value = serde_json::from_slice(&fs::read(&worker_record).unwrap()).unwrap();
+        record["lifecycle"] = json!("stopped");
+        fs::write(&worker_record, record.to_string()).unwrap();
+        let changed_body = bang::render_who(&bang::snapshot(&registry));
+        assert_ne!(changed_body, original_body, "the snapshot change is real");
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        assert_replay_flushes_stored_posts_once(&state, &root, &batch, &expected);
+        let fresh = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang1",
+                "!who",
+                "users/owner",
+                true,
+            ))
+            .unwrap();
+        assert_eq!(fresh.bang_posts.len(), 1);
+        assert_eq!(fresh.bang_posts[0].body, changed_body);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_end_only_replay_flushes_stored_post_once() {
+        // The bind's ack flushes normally; the end-only batch then commits with its
+        // ended post pending and the binding already ended. Its replay must send the
+        // stored ended body once, not re-derive "not bound" from the ended binding.
+        let registry = bang_registry("bang-end-only-replay-flush-registry");
+        let root = temporary("bang-end-only-replay-flush");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let bind = state
+            .admit_batch(&bang_batch_multi(1, "seq1", &["!@worker hello worker"]))
+            .unwrap();
+        assert_eq!(bind.new_bindings.len(), 1);
+        assert_eq!(
+            flush_stored_bang_posts(&state).len(),
+            1,
+            "the bind ack flushes"
+        );
+        assert!(stored_bang_posts(&root).is_empty());
+        let batch = bang_batch_multi(2, "seq2", &["!end"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(
+            admission.bang_posts[0]
+                .body
+                .contains("Binding to worker ended"),
+            "{}",
+            admission.bang_posts[0].body
+        );
+        assert!(
+            state
+                .thread_bindings()
+                .unwrap()
+                .iter()
+                .all(|binding| !binding.is_active()),
+            "no binding is active when the end post is stranded"
+        );
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        assert_replay_flushes_stored_posts_once(&state, &root, &batch, &expected);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_grant_holder_replay_flushes_owner_only_post_once() {
+        // A grant holder's `!who` commits an owner-only post. The holder is then made
+        // a permanent owner, so a re-derived replay would post the real `!who` body
+        // under the owner-only post's operation ID; the replay must keep the stored
+        // owner-only body and flush it once. A fresh `!who` afterwards proves the
+        // promotion really changed the answer.
+        let registry = bang_registry("bang-grant-replay-flush-registry");
+        let root = temporary("bang-grant-replay-flush");
+        let mut state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        state
+            .grant_senders(
+                &["users/grantee".to_owned()],
+                std::time::Duration::from_secs(3600),
+                None,
+            )
+            .unwrap();
+        let batch = bang_batch("!who", "users/grantee");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(
+            admission.bang_posts[0].body.contains("owner-only"),
+            "{}",
+            admission.bang_posts[0].body
+        );
+        assert!(state.thread_bindings().unwrap().is_empty());
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        state
+            .config
+            .allowed_senders
+            .push("users/grantee".to_owned());
+        assert_replay_flushes_stored_posts_once(&state, &root, &batch, &expected);
+        let fresh = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang1",
+                "!who",
+                "users/grantee",
+                true,
+            ))
+            .unwrap();
+        assert_eq!(fresh.bang_posts.len(), 1);
+        assert_eq!(
+            fresh.bang_posts[0].body,
+            bang::render_who(&bang::snapshot(&registry))
+        );
+        assert!(!fresh.bang_posts[0].body.contains("owner-only"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_altered_text_at_cursor_is_boundary_mismatch_and_keeps_stored_posts() {
+        // The same cursor, sequence, delivery, and message ID offering different bang
+        // text is not the committed replay: admission refuses it as a boundary
+        // mismatch, and the stored post, bindings, and requests stand exactly as the
+        // commit left them. The exact replay afterwards still admits as a no-op and
+        // its stored post flushes once.
+        let root = temporary("bang-altered-text-boundary");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let batch = bang_batch_multi(1, "seq1", &["!help"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        let bindings_before = fs::read(root.join("thread-bindings.json")).unwrap_or_default();
+        let altered = bang_batch_multi(1, "seq1", &["!who"]);
+        match state.admit_batch(&altered) {
+            Err(ChatRuntimeError::BoundaryMismatch(_)) => {}
+            other => panic!("altered bang text at the cursor must mismatch: {other:?}"),
+        }
+        assert_eq!(
+            stored_bang_posts(&root),
+            expected,
+            "stored posts stand after the refusal"
+        );
+        assert_eq!(
+            fs::read(root.join("thread-bindings.json")).unwrap_or_default(),
+            bindings_before,
+            "binding state stands after the refusal"
+        );
+        assert!(state.request_keys().unwrap().is_empty());
+        assert_replay_flushes_stored_posts_once(&state, &root, &batch, &expected);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn bang_flush_failure_keeps_stored_posts_for_retry() {
+        // A failed flush deletes nothing: the stored post stays pending under its
+        // original operation ID and the retry sends it once.
+        let root = temporary("bang-flush-failure-retry");
+        let state = BridgeState::initialize(&root, config()).unwrap();
+        let admission = state
+            .admit_batch(&bang_batch("!help", "users/owner"))
+            .unwrap();
+        let expected: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        let mut failing = FakeReplyTransport {
+            fail_once: true,
+            ..FakeReplyTransport::default()
+        };
+        assert!(state.send_pending_bang_posts(&mut failing).is_err());
+        assert_eq!(
+            stored_bang_posts(&root),
+            expected,
+            "a failed flush loses no post file"
+        );
+        let sent = flush_stored_bang_posts(&state);
+        let expected_sent: Vec<(String, String)> = expected
+            .iter()
+            .map(|(id, body)| (id.clone(), body.clone()))
+            .collect();
+        assert_eq!(sent, expected_sent, "the retry sends the stored body once");
+        assert!(stored_bang_posts(&root).is_empty());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
