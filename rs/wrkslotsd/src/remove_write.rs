@@ -6318,6 +6318,16 @@ pub(crate) fn remove_slot(
     clear_journal(&cfg, &selected, &journal)?;
     validate_global(root, &cfg)?;
     let state_home_reclaimed = crate::reclaim_state::reclaim_home(&cfg.control, &slot_type, slot);
+    if let Some(root) = cfg.slot_build_cache_root(slot) {
+        if root.is_dir() && !root.is_symlink() {
+            if let Err(error) = std::fs::remove_dir_all(&root) {
+                eprintln!(
+                    "wrkslots: WARNING: slot {slot} was removed but its build cache root {} could not be deleted: {error}; delete it by hand",
+                    root.display()
+                );
+            }
+        }
+    }
     Ok(json!({
         "machine": selected,
         "slot": slot,
@@ -6552,6 +6562,7 @@ mod private_history_tests {
             default_landed_ref: "refs/heads/main".to_string(),
             machine: "testhost".to_string(),
             harness_repo: None,
+            build_cache_root: None,
             eden_mount_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
@@ -6594,6 +6605,7 @@ mod private_history_tests {
             default_landed_ref: "refs/heads/main".to_string(),
             machine: "testhost".to_string(),
             harness_repo: None,
+            build_cache_root: None,
             eden_mount_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),

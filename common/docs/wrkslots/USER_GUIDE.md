@@ -1077,6 +1077,24 @@ owner-death condition, even after its heartbeat expires. `recover-unbound-owner`
 inspected but does not turn unavailable process evidence into proof of death. Preserve such a slot
 and name it in the migration remainder rather than inventing an owner.
 
+## Per-slot build cache roots
+
+Each slot builds under its own build cache root outside the slot directory (#2946): box launches
+export `CARGO_TARGET_DIR=<root>/cargo` and `WRKSLOTS_BUILD_CACHE_ROOT=<root>`, and the root is
+bound writable in the box. The root is derived from the slot name, never stored in slot state:
+`<base>/<project>/<slot>/`, where the base is the `build_cache_root` configuration key, else
+`$WRKSLOTS_BUILD_CACHE_ROOT`, else `~/agent_scratch/targets` when `~/agent_scratch` exists, else
+the feature is off. `status` reports the root as `build_cache_root`; `remove` deletes it with the
+slot; `clean-caches` measures it as `build_cache_bytes` and clears its cargo directory like any
+other cache.
+
+With `kache: "opt-in"` in the configuration, slot builds also export `RUSTC_WRAPPER=kache` with
+`KACHE_RUSTC_PATH_NORMALIZE=0` and `KACHE_CC_PATH_NORMALIZE=0` while the shared kache daemon unit is active; an inactive daemon
+means uncached builds, and wrkslots never starts a daemon. One kache store is shared per
+filesystem, so compiled artifacts deduplicate across slots while each slot keeps its own target
+root. Toggling kache on a populated root refuses by name, because cargo does not rebuild on a
+wrapper change: run `clean-caches --only <slot>` first.
+
 ## Reclaim configured caches
 
 `clean-caches` operates only on directories selected by the configured global or per-repository

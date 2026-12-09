@@ -918,6 +918,14 @@ pub(crate) fn status_records(
                     })
             });
             object.insert("harness_checkout".to_string(), json!(harness_checkout));
+            let build_cache_root = object
+                .get("slot")
+                .and_then(Value::as_str)
+                .and_then(|slot| cfg.slot_build_cache_root(slot));
+            object.insert(
+                "build_cache_root".to_string(),
+                json!(build_cache_root.map(|root| root.to_string_lossy().into_owned())),
+            );
             if !object.contains_key("harness_checkout_reason") {
                 object.insert("harness_checkout_reason".to_string(), Value::Null);
             }

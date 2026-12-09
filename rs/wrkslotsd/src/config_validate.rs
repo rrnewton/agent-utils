@@ -31,7 +31,7 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 33] = [
+const OPTIONAL: [&str; 35] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
@@ -39,6 +39,8 @@ const OPTIONAL: [&str; 33] = [
     "eden_mount_root",
     "eden_hand_unit_patterns",
     "eden_probe_slice",
+    "build_cache_root",
+    "kache",
     "layout",
     "cache_globs",
     "repo_cache_globs",
@@ -1707,6 +1709,28 @@ pub(crate) fn validate_eden_hand_unit_patterns(value: &Value) -> Result<Vec<Stri
 }
 
 /// The configured Eden probe slice (#2758): a plain slice unit name.
+pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<String> {
+    let raw = as_str(value, "configuration.build_cache_root")?;
+    let home = std::env::var("HOME").unwrap_or_default();
+    let user = std::env::var("USER").unwrap_or_default();
+    let expanded = crate::sandbox_state::expand_path(raw, &home, &user);
+    let path = Path::new(&expanded);
+    let resolved = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        root.join(path)
+    };
+    Ok(resolved.to_string_lossy().into_owned())
+}
+
+pub(crate) fn validate_kache(value: &Value) -> Result<String> {
+    let raw = as_str(value, "configuration.kache")?;
+    if raw != "off" && raw != "opt-in" {
+        return Err("configuration.kache must be 'off' or 'opt-in'".to_owned());
+    }
+    Ok(raw.to_owned())
+}
+
 pub(crate) fn validate_eden_probe_slice(value: &Value) -> Result<String> {
     let raw = as_str(value, "configuration.eden_probe_slice")?;
     let safe = raw.ends_with(".slice")
@@ -1860,6 +1884,14 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
     let eden_probe_slice = match raw.get("eden_probe_slice") {
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(validate_eden_probe_slice(value)?)),
+    };
+    let build_cache_root = match raw.get("build_cache_root") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_build_cache_root(value, &root)?)),
+    };
+    let kache = match raw.get("kache") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(json!(validate_kache(value)?)),
     };
     let cache_globs = match raw.get("cache_globs") {
         None => Vec::new(),
@@ -2093,6 +2125,18 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
             .as_object_mut()
             .expect("config payload object")
             .insert("eden_probe_slice".to_owned(), value);
+    }
+    if let Some(value) = build_cache_root {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("build_cache_root".to_owned(), value);
+    }
+    if let Some(value) = kache {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("kache".to_owned(), value);
     }
     Ok(payload)
 }

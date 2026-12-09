@@ -22,6 +22,8 @@ pub(crate) const TOP_DOCS: &[(&str, &str)] = &[
     ("eden_hand_unit_patterns", "Unit-name patterns (each with exactly one {slot} placeholder) for per-slot Eden daemons started by hand outside wrkslots. restart-slot-daemons refuses a slot whose daemon one of these units already serves instead of starting a second daemon. Absent or empty means no hand-made unit is consulted. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
     ("eden_probe_slice", "Slice for the transient user-manager service that probes an Eden mount from the host namespace during restart-slot-daemons (a slice unit name such as app.slice). Absent means the user manager's default slice. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
     ("cache_globs", "Slot-relative globs of regenerable caches that `clean-caches` may delete."),
+    ("build_cache_root", "Root for per-slot build cache roots (#2946 slot-build-cache-roots): each slot builds under <root>/<project>/<slot>/ (CARGO_TARGET_DIR=<root>/cargo). Absent means WRKSLOTS_BUILD_CACHE_ROOT, else ~/agent_scratch/targets when ~/agent_scratch exists, else no build cache roots. List the key in ignorable_keys so an older wrkslots ignores it instead of refusing."),
+    ("kache", "Shared kache compiler cache for slot builds (#2946): 'opt-in' exports RUSTC_WRAPPER with KACHE_RUSTC_PATH_NORMALIZE=0 and KACHE_CC_PATH_NORMALIZE=0 while the kache-engine-449 daemon unit is active (inactive means uncached builds); absent or 'off' never wraps rustc. Toggling kache on a slot requires clean-caches first (cargo does not rebuild on wrapper changes). List the key in ignorable_keys."),
     ("repo_cache_globs", "Per-repository cache globs: repository name to a list of globs."),
     (
         "post_provision_hooks",
@@ -109,6 +111,8 @@ pub(crate) const OPTIONAL_KEYS: &[&str] = &[
     "eden_probe_slice",
     "cache_globs",
     "repo_cache_globs",
+    "build_cache_root",
+    "kache",
     "post_provision_hooks",
     "identity",
     "harness_repo",

@@ -1155,6 +1155,9 @@ pub(crate) struct SlotView {
     pub(crate) coordinator: bool,
     pub(crate) writable: Vec<PathBuf>,
     pub(crate) propagate: Vec<PathBuf>,
+    pub(crate) build_cache_root: Option<PathBuf>,
+    pub(crate) kache: bool,
+    pub(crate) kache_wrapper: String,
     pub(crate) eden_checkout: Option<PathBuf>,
     pub(crate) eden_backing: Option<PathBuf>,
     pub(crate) eden_hidden: Vec<PathBuf>,
@@ -2019,6 +2022,33 @@ pub(crate) fn child_environment(
             view.representation.clone(),
         );
     }
+    if !view.coordinator {
+        if let Some(root) = &view.build_cache_root {
+            env_set(
+                &mut environment,
+                "CARGO_TARGET_DIR",
+                root.join("cargo").to_string_lossy().into_owned(),
+            );
+            env_set(
+                &mut environment,
+                "WRKSLOTS_BUILD_CACHE_ROOT",
+                root.to_string_lossy().into_owned(),
+            );
+            if view.kache {
+                env_set(
+                    &mut environment,
+                    "RUSTC_WRAPPER",
+                    view.kache_wrapper.clone(),
+                );
+                env_set(
+                    &mut environment,
+                    "KACHE_RUSTC_PATH_NORMALIZE",
+                    "0".to_string(),
+                );
+                env_set(&mut environment, "KACHE_CC_PATH_NORMALIZE", "0".to_string());
+            }
+        }
+    }
     for (key, value) in &settings.env {
         env_set(&mut environment, key, expand_home(value, home));
     }
@@ -2498,6 +2528,9 @@ sys.stdout.write(json.dumps(list(result.items())) + "\n")
                 coordinator,
                 writable: Vec::new(),
                 propagate: Vec::new(),
+                build_cache_root: None,
+                kache: false,
+                kache_wrapper: "kache".to_string(),
                 eden_checkout: None,
                 eden_backing: None,
                 eden_hidden: Vec::new(),
@@ -2645,6 +2678,9 @@ sys.stdout.write("OK\n" + json.dumps(spec, sort_keys=True) + "\n")
             } else {
                 Vec::new()
             },
+            build_cache_root: None,
+            kache: false,
+            kache_wrapper: "kache".to_string(),
             eden_checkout: None,
             eden_backing: None,
             eden_hidden: Vec::new(),

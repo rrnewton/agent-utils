@@ -15,6 +15,7 @@ import errno
 import fcntl
 import fnmatch
 import functools
+import getpass
 import hashlib
 import hmac
 import io
@@ -649,6 +650,8 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "layout",
         "cache_globs",
         "repo_cache_globs",
+        "build_cache_root",
+        "kache",
         "post_provision_hooks",
         "identity",
         "harness_repo",
@@ -784,6 +787,21 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "ignorable_keys so an older wrkslots ignores it instead of refusing."
     ),
     "cache_globs": "Slot-relative globs of regenerable caches that `clean-caches` may delete.",
+    "build_cache_root": (
+        "Root for per-slot build cache roots (#2946 slot-build-cache-roots): each slot "
+        "builds under <root>/<project>/<slot>/ (CARGO_TARGET_DIR=<root>/cargo). Absent "
+        "means WRKSLOTS_BUILD_CACHE_ROOT, else ~/agent_scratch/targets when ~/agent_scratch "
+        "exists, else no build cache roots. List the key in ignorable_keys so an older "
+        "wrkslots ignores it instead of refusing."
+    ),
+    "kache": (
+        "Shared kache compiler cache for slot builds (#2946): 'opt-in' exports "
+        "RUSTC_WRAPPER with KACHE_RUSTC_PATH_NORMALIZE=0 and KACHE_CC_PATH_NORMALIZE=0 "
+        "while the kache-engine-449 "
+        "daemon unit is active (inactive means uncached builds); absent or 'off' never "
+        "wraps rustc. Toggling kache on a slot requires clean-caches first (cargo does "
+        "not rebuild on wrapper changes). List the key in ignorable_keys."
+    ),
     "repo_cache_globs": "Per-repository cache globs: repository name to a list of globs.",
     "post_provision_hooks": (
         "Shell commands run, in order, in every new checkout; an entry {command, slot_types} "
@@ -1714,6 +1732,11 @@ class Config:
     layout: str = "nested"
     cache_globs: tuple[str, ...] = ()
     repo_cache_globs: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    #: Per-slot build cache root base (#2946); None derives from the
+    #: environment or ~/agent_scratch at use time.
+    build_cache_root: Path | None = None
+    #: Shared kache compiler cache: "off" (absent) or "opt-in" (#2946).
+    kache: str = "off"
     post_provision_hooks: tuple[str, ...] = ()
     #: Per hook, parallel to ``post_provision_hooks``: the slot types it runs
     #: in, or None for every type (#1122).
@@ -5977,6 +6000,8 @@ def _load_config(
                 raw["proc_scan_bound_seconds"], "configuration.proc_scan_bound_seconds"
             )
         ),
+        build_cache_root=_parse_build_cache_root(raw, root),
+        kache=_parse_kache(raw),
         slot_representation=_parse_slot_representation(raw),
         image_settings=_parse_image_settings(raw),
         sandbox_settings=_parse_sandbox_settings(raw),
@@ -6109,6 +6134,134 @@ def _parse_worktrees_image(
             f"this host is {machine}"
         )
     return settings, None
+
+
+def _build_cache_base(config: "Config") -> Path | None:
+    """Base for per-slot build cache roots (#2946): config key, then
+    WRKSLOTS_BUILD_CACHE_ROOT, then ~/agent_scratch/targets when the
+    scratch tree exists, else None (feature off)."""
+
+    if config.build_cache_root is not None:
+        return config.build_cache_root
+    env = os.environ.get("WRKSLOTS_BUILD_CACHE_ROOT")
+    if env:
+        return Path(env)
+    scratch = Path.home() / "agent_scratch"
+    if scratch.is_dir():
+        return scratch / "targets"
+    return None
+
+
+def _slot_build_cache_root(config: "Config", slot: str) -> Path | None:
+    """One slot's build cache root, derived from the slot name (#2946).
+
+    <base>/<project-slug>/<slot>/; the slug is the project root's name
+    plus a short hash of its path, so two checkouts of one project do
+    not share roots. Nothing is stored in slot state."""
+
+    base = _build_cache_base(config)
+    if base is None:
+        return None
+    digest = hashlib.sha256(str(config.root).encode()).hexdigest()[:8]
+    return base / f"{config.root.name}-{digest}" / slot
+
+
+#: Marker naming the kache mode a slot's cargo target root was built
+#: with; cargo does not rebuild when the wrapper toggles, so a mode
+#: change over a populated root refuses by name (#2946).
+KACHE_MODE_MARKER = ".wrkslots-kache-mode"
+
+
+def _kache_daemon_active() -> bool:
+    """Whether the shared kache daemon unit is active (its custody unit
+    owns start/stop; wrkslots never starts a daemon, #2946)."""
+
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "kache-engine-449.service"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
+def _kache_wrapper() -> str:
+    """The kache wrapper path: the shared setup's binary when on PATH,
+    else the bare name (never a per-lane copy under a tools tree)."""
+
+    return shutil.which("kache") or "kache"
+
+
+def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
+    """Build cache environment for one slot's builds (#2946): the
+    per-slot cargo target root, plus the shared kache wrapper when the
+    project opted in and the daemon is active."""
+
+    root = _slot_build_cache_root(config, slot)
+    if root is None:
+        return {}
+    env = {
+        "CARGO_TARGET_DIR": str(root / "cargo"),
+        "WRKSLOTS_BUILD_CACHE_ROOT": str(root),
+    }
+    if config.kache == "opt-in" and _kache_daemon_active():
+        env["RUSTC_WRAPPER"] = _kache_wrapper()
+        env["KACHE_RUSTC_PATH_NORMALIZE"] = "0"
+        env["KACHE_CC_PATH_NORMALIZE"] = "0"
+    return env
+
+
+def _assert_kache_mode(config: "Config", slot: str) -> None:
+    """Refuse a kache mode change over a populated target root (#2946).
+
+    Records the mode the root was built with; a later run wanting the
+    other mode refuses by name with the clean-caches remedy."""
+
+    root = _slot_build_cache_root(config, slot)
+    if root is None:
+        return
+    cargo = root / "cargo"
+    want = "kache" if config.kache == "opt-in" and _kache_daemon_active() else "plain"
+    marker = cargo / KACHE_MODE_MARKER
+    try:
+        have = marker.read_text(encoding="utf-8").strip() if marker.exists() else None
+    except OSError:
+        have = None
+    if have is not None and have != want and cargo.exists() and any(cargo.iterdir()):
+        raise StateError(
+            f"slot {slot} build cache root {cargo} was built with kache mode "
+            f"{have!r} and now wants {want!r}; cargo does not rebuild on a wrapper "
+            f"change, so run wrkslots clean-caches --only {slot} first"
+        )
+    cargo.mkdir(parents=True, exist_ok=True)
+    marker.write_text(want + "\n", encoding="utf-8")
+
+
+def _parse_build_cache_root(raw: Mapping[str, object], root: Path) -> Path | None:
+    value = raw.get("build_cache_root")
+    if value is None:
+        return None
+    expanded = Path(
+        sandbox.expand_path(
+            _as_str(value, "configuration.build_cache_root"),
+            str(Path.home()),
+            getpass.getuser(),
+        )
+    )
+    return expanded if expanded.is_absolute() else root / expanded
+
+
+def _parse_kache(raw: Mapping[str, object]) -> str:
+    value = raw.get("kache")
+    if value is None:
+        return "off"
+    text = _as_str(value, "configuration.kache")
+    if text not in ("off", "opt-in"):
+        raise StateError("configuration.kache must be 'off' or 'opt-in'")
+    return text
 
 
 def _parse_sandbox_settings(raw: Mapping[str, object]) -> sandbox.SandboxSettings:
@@ -66292,10 +66445,46 @@ def _clean_caches_skip_reason(config: Config, cache: CacheDirectory) -> str | No
     return None
 
 
+def _tree_allocated_bytes(root: Path) -> int:
+    """Allocated bytes under ``root`` (0 when absent), symlinks uncounted."""
+
+    total = 0
+    if not root.is_dir() or root.is_symlink():
+        return 0
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [
+            name for name in dirnames if not (Path(dirpath) / name).is_symlink()
+        ]
+        for name in filenames:
+            try:
+                total += (Path(dirpath) / name).lstat().st_blocks * 512
+            except OSError:
+                continue
+    return total
+
+
+def _remove_build_cache_root(root: Path) -> int:
+    """Delete one slot's cargo target root, returning bytes freed (#2946).
+
+    Only the derived ``cargo`` subtree goes; the slot directory itself
+    stays for the next build. A symlinked root is left alone."""
+
+    cargo = root / "cargo"
+    if not cargo.is_dir() or cargo.is_symlink():
+        return 0
+    freed = _tree_allocated_bytes(cargo)
+    shutil.rmtree(cargo)
+    return freed
+
+
 def _cmd_clean_caches(args: argparse.Namespace) -> int:
     config = _load_config(args.project_root, args.machine)
     _assert_not_retire_frozen(config, "clean-caches")
-    if not config.cache_globs and not config.repo_cache_globs:
+    if (
+        not config.cache_globs
+        and not config.repo_cache_globs
+        and _build_cache_base(config) is None
+    ):
         raise Refusal("no cache globs are configured")
     only = tuple(args.only or ())
     for slot in only:
@@ -66461,6 +66650,7 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             for slot, error in sorted(malformed_slots.items())
         ]
         plans: dict[str, tuple[CacheDirectory, ...]] = {}
+        build_plans: dict[str, Path] = {}
         holds = _cache_slot_holds(config, cache_slots)
         if not selected:
             # A report deletes nothing, and every deletion reacquires these
@@ -66558,6 +66748,13 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                         action = "SKIPPED"
                     else:
                         action = "REPORT"
+            build_root = _slot_build_cache_root(config, slot)
+            build_bytes = 0
+            if build_root is not None and hold is None:
+                build_bytes = _tree_allocated_bytes(build_root / "cargo")
+                if build_bytes and slot in selected and slot not in gate_by_slot:
+                    action = "REMOVED"
+                    build_plans[slot] = build_root
             gate = gate_by_slot.get(slot)
             rows.append(
                 {
@@ -66574,6 +66771,10 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
                         if gate is None
                         else f"gate {gate[1]} (pid {gate[0]})"
                     ),
+                    "build_cache_root": (
+                        None if build_root is None else str(build_root)
+                    ),
+                    "build_cache_bytes": build_bytes,
                     "registered": cache_slot.state == "active",
                     "state": cache_slot.state,
                     "cache_error": cache_error,
@@ -66586,6 +66787,9 @@ def _cmd_clean_caches(args: argparse.Namespace) -> int:
             freed = 0
             for cache in plans.get(slot, ()):
                 freed += _remove_cache_directory(config, cache)
+            planned_root = build_plans.get(slot)
+            if planned_root is not None:
+                freed += _remove_build_cache_root(planned_root)
             # Totals count only bytes actually freed (#1042): a row
             # whose directories measured more, or vanished meanwhile,
             # reports what removal really reclaimed.
@@ -69060,6 +69264,10 @@ def _status_record(
         )
     value["harness_checkout"] = _is_harness_checkout(config, record)
     value["harness_checkout_reason"] = record.harness_checkout_reason
+    build_cache_root = _slot_build_cache_root(config, record.slot)
+    value["build_cache_root"] = (
+        None if build_cache_root is None else str(build_cache_root)
+    )
     return value
 
 
@@ -80817,6 +81025,23 @@ def _finish_removal_tail(
         state_home_reclaimed = _reclaim_slot_state_home(
             config, record.slot_type, record.slot
         )
+    build_cache_root = _slot_build_cache_root(config, record.slot)
+    if build_cache_root is not None and build_cache_root.is_dir() and not build_cache_root.is_symlink():
+        try:
+            freed = _tree_allocated_bytes(build_cache_root / "cargo")
+            shutil.rmtree(build_cache_root)
+            print(
+                f"wrkslots: removed build cache root {build_cache_root} "
+                f"freed={_format_gib(freed)} slot={record.slot}",
+                file=sys.stderr,
+            )
+        except OSError as exc:
+            print(
+                f"wrkslots: WARNING: slot {record.slot} was removed but its build "
+                f"cache root {build_cache_root} could not be deleted: {exc}; "
+                "delete it by hand",
+                file=sys.stderr,
+            )
     if emit:
         print(f"removed and archived slot={record.slot} generation={record.generation}")
         if state_home_reclaimed:

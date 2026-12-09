@@ -554,6 +554,13 @@ class SlotView:
     control_directory: Path
     representation: str
     project_root: Path | None = None
+    #: The slot's build cache root (#2946): bound writable in the box and
+    #: exported as the cargo target root; None when the feature is off.
+    build_cache_root: Path | None = None
+    #: Whether the shared kache wrapper applies to this slot's builds.
+    kache: bool = False
+    #: The resolved kache wrapper path exported as RUSTC_WRAPPER.
+    kache_wrapper: str = "kache"
     #: A coordinator box (``wrkslots box``) rather than one slot's box: the
     #: registry and slots are writable, and ``slot`` is the box name.
     coordinator: bool = False
@@ -973,6 +980,13 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
                 "WRKSLOTS_SLOT_REPRESENTATION": view.representation,
             }
         )
+    if not view.coordinator and view.build_cache_root is not None:
+        environment["CARGO_TARGET_DIR"] = str(view.build_cache_root / "cargo")
+        environment["WRKSLOTS_BUILD_CACHE_ROOT"] = str(view.build_cache_root)
+        if view.kache:
+            environment["RUSTC_WRAPPER"] = view.kache_wrapper
+            environment["KACHE_RUSTC_PATH_NORMALIZE"] = "0"
+            environment["KACHE_CC_PATH_NORMALIZE"] = "0"
     for key, value in settings.env:
         environment[key] = _expand_home(value, home)
     return environment

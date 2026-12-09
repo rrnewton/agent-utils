@@ -44,6 +44,8 @@ pub(crate) struct Cfg {
     /// The selected local machine; event appends may only target it (#876).
     pub(crate) machine: String,
     pub(crate) harness_repo: Option<String>,
+    /// Per-slot build cache root base (#2946); None derives at use.
+    pub(crate) build_cache_root: Option<PathBuf>,
     /// Configured Eden mount root (#1730); None derives the default.
     pub(crate) eden_mount_root: Option<PathBuf>,
     /// In-image Eden backing root `<mount>/.eden-backing` (#2102), when
@@ -65,6 +67,37 @@ pub(crate) struct Cfg {
 }
 
 impl Cfg {
+    /// One slot's build cache root, derived from the slot name
+    /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
+    /// `_slot_build_cache_root`. None when the feature is off.
+    pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
+        let base = match &self.build_cache_root {
+            Some(root) => root.clone(),
+            None => match std::env::var_os("WRKSLOTS_BUILD_CACHE_ROOT") {
+                Some(value) if !value.is_empty() => PathBuf::from(value),
+                _ => {
+                    let home = std::env::var_os("HOME")?;
+                    let scratch = PathBuf::from(home).join("agent_scratch");
+                    if !scratch.is_dir() {
+                        return None;
+                    }
+                    scratch.join("targets")
+                }
+            },
+        };
+        use sha2::{Digest, Sha256};
+        let digest = format!(
+            "{:x}",
+            Sha256::digest(self.root.to_string_lossy().as_bytes())
+        );
+        let name = self
+            .root
+            .file_name()
+            .map(|value| value.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Some(base.join(format!("{name}-{}", &digest[..8])).join(slot))
+    }
+
     /// The GIT_SSH_COMMAND for `remote`, or None when none is declared.
     pub(crate) fn ssh_command(&self, remote: &str) -> Option<String> {
         crate::config_validate::remote_ssh_command_for(&self.remote_ssh_commands, remote)
@@ -1599,6 +1632,10 @@ pub(crate) fn load_cfg(
             .get("harness_repo")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        build_cache_root: config
+            .get("build_cache_root")
+            .and_then(Value::as_str)
+            .map(PathBuf::from),
         eden_mount_root: config
             .get("eden_mount_root")
             .and_then(Value::as_str)
@@ -1666,6 +1703,7 @@ mod eden_mount_tests {
             default_landed_ref: "refs/remotes/origin/main".to_owned(),
             machine: "node-a".to_owned(),
             harness_repo: None,
+            build_cache_root: None,
             eden_mount_root: mount_root,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),

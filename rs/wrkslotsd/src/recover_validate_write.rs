@@ -1656,6 +1656,7 @@ mod tests {
             default_landed_ref: "refs/remotes/origin/main".to_string(),
             machine: "node-a".to_string(),
             harness_repo: None,
+            build_cache_root: None,
             eden_mount_root: None,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
