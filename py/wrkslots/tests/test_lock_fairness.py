@@ -968,19 +968,39 @@ def test_t7_overlap_reread_waits_for_the_writer(
     project = _project_with_slots(tmp_path)
     config = cli._load_config(str(project), "testhost")
     control = control_directory(project)
-    # Stage an overlap: slot01 active and archived at once.
-    archive_path = control / "ARCHIVED.testhost.json"
+    # Stage an overlap: slot01 active and archived at once, through
+    # the event-sourced archive writer main's loader folds.
     archive = cli._load_archive(config)
     row = next(
         record for record in cli._load_active(config).slots if record.slot == "slot01"
     )
-    cli._atomic_write_json(
-        archive_path,
-        cli._archive_to_obj(
-            cli.ArchiveState(
-                config.machine, archive.revision, (cli._record_to_obj(row),)
-            )
+    finished = "2026-09-02T00:00:00Z"
+    entry: dict[str, object] = {
+        "archive_id": f"{config.machine}:slot01:{row.generation}:{finished}",
+        "slot": "slot01",
+        "agent": row.agent,
+        "task": row.task,
+        "purpose": row.purpose,
+        "machine": config.machine,
+        "generation": row.generation,
+        "created_at": finished,
+        "finished_at": finished,
+        "mode": "remove",
+        "actor": "coordinator",
+        "physical_storage": "removed",
+        "validation": ["staged overlap for the re-read test"],
+        "limitations": [],
+        "continuation": "none needed",
+        "checkouts": cli._record_to_obj(row)["checkouts"],
+    }
+    cli._write_archive_state(
+        config,
+        cli.ArchiveState(
+            archive.machine, archive.revision + 1, (*archive.records, entry)
         ),
+        action="slot-archived",
+        slot="slot01",
+        evidence={"archive_id": entry["archive_id"]},
     )
     writer_acquired = threading.Event()
     holder_entered, holder_release = threading.Event(), threading.Event()
