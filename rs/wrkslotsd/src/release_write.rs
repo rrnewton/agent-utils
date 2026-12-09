@@ -23,8 +23,7 @@ use crate::heartbeat_write::{
     assert_caller, refuse_seal_overlap_action, release_in_effect, seal_paths,
 };
 use crate::hold_write::{
-    acquire_mutation_locks, active_document, current_hold, refuse_target_storage,
-    validate_global,
+    acquire_mutation_locks, active_document, current_hold, refuse_target_storage, validate_global,
 };
 use crate::journals_state::parse_journals;
 use crate::status_state::{process_state, read_process_identity, Identity};

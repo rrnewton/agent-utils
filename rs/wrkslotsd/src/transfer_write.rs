@@ -32,8 +32,7 @@ use crate::finish_write::{
 use crate::global_state::load_event_chain;
 use crate::heartbeat_write::{assert_caller, release_in_effect};
 use crate::hold_write::{
-    acquire_mutation_locks, active_document, refuse_target_storage_except_nested,
-    validate_global,
+    acquire_mutation_locks, active_document, refuse_target_storage_except_nested, validate_global,
 };
 use crate::journals_state::parse_journals;
 use crate::status_state::{process_state, read_process_identity, Identity};

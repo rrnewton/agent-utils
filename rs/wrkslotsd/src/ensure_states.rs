@@ -306,8 +306,7 @@ fn open_lock_file_shared(path: &Path, subject: &Path, shared: bool) -> Result<st
 /// `_READER_LOCK_WAIT_FLOOR_SECONDS`. Test-only: production readers
 /// in this edition take no shared lock.
 #[cfg(test)]
-pub(crate) const READER_LOCK_WAIT_FLOOR: std::time::Duration =
-    std::time::Duration::from_secs(300);
+pub(crate) const READER_LOCK_WAIT_FLOOR: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// How long a writer may hold intent in the drain phase (#2833),
 /// strictly below the reader floor. Tests may lower it through the
@@ -369,17 +368,14 @@ fn reader_reentry_valid(lock_path: &Path) -> bool {
     ) else {
         return false;
     };
-    let parent_now = || {
-        rustix::process::getppid().map(|parent| parent.as_raw_pid() as i64)
-    };
+    let parent_now = || rustix::process::getppid().map(|parent| parent.as_raw_pid() as i64);
     if parent_now() != Some(pid) {
         return false;
     }
     let Some(parent_pid) = rustix::process::Pid::from_raw(pid as i32) else {
         return false;
     };
-    let Ok(pidfd) =
-        rustix::process::pidfd_open(parent_pid, rustix::process::PidfdFlags::empty())
+    let Ok(pidfd) = rustix::process::pidfd_open(parent_pid, rustix::process::PidfdFlags::empty())
     else {
         return false;
     };
@@ -547,8 +543,7 @@ pub(crate) fn acquire_lock_with_deadline(
             lock_order_release("ACTIVE.global.intent");
             let seconds = global_started.elapsed().as_secs_f64();
             let class = holder_class(path, true);
-            if cap_deadline.is_some_and(|cap| cap < deadline && std::time::Instant::now() >= cap)
-            {
+            if cap_deadline.is_some_and(|cap| cap < deadline && std::time::Instant::now() >= cap) {
                 Err(format!(
                     "state lock is busy for {}; waited {seconds:.1}s for {}; held by {class} at refusal, and the writer-intent limit was reached; retry after the current command exits",
                     subject.display(),

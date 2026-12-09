@@ -22,8 +22,7 @@ use crate::handoff_state::{identity_to_obj, read_regular_file_identity, sidecar_
 use crate::handoff_write::{committed_project_file, validate_publication, write_noreplace};
 use crate::heartbeat_write::{assert_caller, identity_value};
 use crate::hold_write::{
-    acquire_mutation_locks, active_document, refuse_target_storage, storage_absent,
-    validate_global,
+    acquire_mutation_locks, active_document, refuse_target_storage, storage_absent, validate_global,
 };
 use crate::journals_state::parse_journals;
 use crate::status_state::read_process_identity;
