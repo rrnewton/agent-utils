@@ -4121,6 +4121,24 @@ impl Sink {
         }
     }
 
+    /// One measured read for the report, retried while the answer is a
+    /// transient refusal (a generation move, a busy snapshot under the
+    /// writer's checkpoint): the report must never render a failed count
+    /// read as an empty cache — live, a refill's status oscillated
+    /// 5 → 0 → 5 messages on exactly that default.
+    fn measured<T>(mut read: impl FnMut() -> Read<T>) -> Option<T> {
+        for _ in 0..5 {
+            match read() {
+                Read::Served(value) => return Some(value),
+                Read::Off | Read::Blocked => return None,
+                Read::Moved | Read::Failed(_) => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+        None
+    }
+
     /// The cache as the diagnostics report shows it, or `None` on a server whose configuration has
     /// no `[message_cache]` table and behind whose sink no cache was put: one that never had a
     /// cache says nothing of one. What the file holds is measured on the blocking pool.
@@ -4136,8 +4154,8 @@ impl Sink {
             Some(cache) => tokio::task::spawn_blocking(move || {
                 (
                     cache.bytes_on_disk(),
-                    cache.counts().served().unwrap_or_default(),
-                    cache.covered_ms().served().unwrap_or(0),
+                    Self::measured(|| cache.counts()).unwrap_or_default(),
+                    Self::measured(|| cache.covered_ms()).unwrap_or(0),
                     cache.stats(),
                     cache.blocks(),
                 )
@@ -5188,6 +5206,32 @@ mod tests {
         let doubt = Sink::stale_doubt(&view, None, true).expect("the withheld text is named");
         assert!(doubt.why.contains("without their full text"), "{doubt:?}");
         assert_eq!(doubt.as_of_ms, Some(LISTED), "{doubt:?}");
+    }
+
+    /// A measured report read rides out transient refusals instead of
+    /// rendering an empty cache: live, a refill's status oscillated
+    /// 5 → 0 → 5 messages on the old default.
+    #[test]
+    fn a_measured_read_retries_transient_refusals() {
+        let mut attempts = 0;
+        let value = Sink::measured(|| {
+            attempts += 1;
+            if attempts < 3 {
+                Read::Moved
+            } else {
+                Read::Served(7)
+            }
+        });
+        assert_eq!(value, Some(7));
+        assert_eq!(attempts, 3);
+
+        let mut attempts = 0;
+        let value: Option<u64> = Sink::measured(|| {
+            attempts += 1;
+            Read::Off
+        });
+        assert_eq!(value, None);
+        assert_eq!(attempts, 1, "a closed cache is not retried");
     }
 
     /// What one kind of read offers: `message` as the only thing it saw.
