@@ -7838,6 +7838,136 @@ mod nested_scan_tests {
         });
         assert!(super::refuse_eden_remove(&git_record, "slot-a").is_ok());
     }
+
+    fn eden_remove_fixture(tag: &str, branch: &str) -> (PathBuf, PathBuf) {
+        // A minimal project registry holding one Eden agent slot,
+        // mirroring the Python differential fixture's record shape.
+        let base = std::env::temp_dir().join(format!(
+            "wrkslots-eden-remove-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("project");
+        let worktrees = root.join("worktrees");
+        let checkout = worktrees.join("slot-a").join("repo");
+        std::fs::create_dir_all(&checkout).unwrap();
+        std::fs::create_dir_all(worktrees.join("slot-a").join(".eden-state")).unwrap();
+        std::fs::create_dir_all(base.join("backing").join(".hg").join("store")).unwrap();
+        std::fs::write(checkout.join("notes.txt"), "work\n").unwrap();
+        std::fs::write(root.join("live.py"), "# probe\n").unwrap();
+        std::fs::write(
+            root.join(".wrkslots.yml"),
+            "schema: 2\nmachine: node-a\nworktrees_dir: worktrees\n\
+             default_remote: origin\ndefault_landed_ref: refs/remotes/origin/main\n\
+             heartbeat_ttl_seconds: 60\nliveness_command: live.py\n",
+        )
+        .unwrap();
+        let own = super::read_process_identity(std::process::id() as i64).unwrap();
+        let dead = serde_json::json!({
+            "pid": 2_147_483_647_i64,
+            "start_ticks": own.start_ticks,
+            "boot_id": own.boot_id,
+            "host_id": own.host_id,
+            "cgroup_path": own.cgroup_path,
+        });
+        let head = "a".repeat(40);
+        let record = serde_json::json!({
+            "slot": "slot-a",
+            "agent": "agent-slot-a",
+            "task": "do work",
+            "purpose": "testing",
+            "machine": "node-a",
+            "generation": 1,
+            "created_at": "2026-10-26T00:00:00Z",
+            "heartbeat_at": "2026-10-26T01:00:00Z",
+            "heartbeat_ttl_seconds": 60,
+            "owner": dead,
+            "coordinator_lease": dead,
+            "coordinator_recovery_note": null,
+            "handoff": null,
+            "checkouts": [{
+                "name": "repo",
+                "path": "worktrees/slot-a/repo",
+                "repository": "../backing",
+                "branch": branch,
+                "start_point": head,
+                "remote": "eden",
+                "remote_url_sha256": "b".repeat(64),
+                "landed_ref": "refs/remotes/eden/main",
+                "head": head,
+                "containing_remote_refs": [],
+                "vcs": "eden",
+            }],
+        });
+        std::fs::write(
+            worktrees.join("ACTIVE.node-a.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 2, "machine": "node-a", "revision": 7,
+                "slots": [record],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            worktrees.join("ARCHIVED.node-a.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "schema": 2, "machine": "node-a", "revision": 3,
+                "records": [],
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        (base, root)
+    }
+
+    fn eden_remove(root: &Path) -> super::Result<serde_json::Value> {
+        super::remove_slot_inner(super::RemoveSlotRequest {
+            root: Some(root),
+            machine_override: None,
+            slot: "slot-a",
+            coordinator_pid: std::process::id() as i64,
+            owner_pid: None,
+            expected_generation: 1,
+            ignored_mode: super::IgnoredMode::Refuse,
+            allow_unresolvable: false,
+            remote_proof_paths: &[],
+        })
+    }
+
+    #[test]
+    fn eden_remove_end_to_end_refuses_by_name() {
+        // #2824 cold review: the whole Rust remove, not only the
+        // refuse_eden_remove helper, refuses an Eden record by
+        // name and removes nothing.
+        let (base, root) = eden_remove_fixture("e2e", "eden");
+        let error = eden_remove(&root).expect_err("an Eden record must refuse");
+        assert!(error.contains("Eden"), "{error}");
+        assert!(error.contains("#2824"), "{error}");
+        assert!(error.contains("Python edition"), "{error}");
+        assert!(root.join("worktrees/slot-a/repo/notes.txt").exists());
+        let active: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(root.join("worktrees/ACTIVE.node-a.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(active["slots"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn eden_remove_malformed_record_refuses() {
+        // #2824 cold review: a malformed Eden record (branch is
+        // not the fixed Eden marker) refuses by name at parse,
+        // before any removal.
+        let (base, root) = eden_remove_fixture("malformed", "main");
+        let error = eden_remove(&root).expect_err("a malformed Eden record must refuse");
+        assert!(error.contains("Eden markers"), "{error}");
+        assert!(root.join("worktrees/slot-a/repo/notes.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 /// The blocker class one checkout refusal names (#2945), matching the
