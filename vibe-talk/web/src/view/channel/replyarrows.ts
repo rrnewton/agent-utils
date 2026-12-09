@@ -5,6 +5,7 @@
 // further back), the way back, and where each adjacent arrow meets the row above. The columns'
 // records, the list and everything the jump walks are handed in; the words are the page's.
 
+import { DISCORD_PAGE_LIMIT } from "../../core/channels/index.ts";
 import { childByClass } from "../dom/index.ts";
 import { idsOf, rowShown } from "./rows.ts";
 import { setArrowReach, setMarkerLift } from "./replies.ts";
@@ -63,7 +64,7 @@ export interface ReplyArrowsDependencies {
   inView(message: unknown, view: string, threadId: string | null): boolean;
   selection(): { view: string; threadId: string | null };
   threading(): boolean;
-  olderPages(): { moreAbove: boolean; cursor: unknown; inFlight?: boolean };
+  olderPages(): { moreAbove: boolean; cursor: unknown; inFlight?: boolean; pendingAt?: string | null };
   viewKey(): string;
   channelCanon(): { views: Map<string, { more?: boolean }> };
   selectedChannelId(): unknown;
@@ -163,7 +164,8 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
   // to know a second is not coming. And since `#214 reply-arrow` the arrow is one of two, drawn by
   // whether the row above is the message it answers; see the section after this one.
 
-  /** How many older pages one tap on a reply's arrow may read, looking for what the reply answers. */
+  /** How many older pages one tap on a reply's arrow may read, looking for what the reply answers.
+   * Counted in rows (`#2851`): partial pages spend only the rows they bring. */
   const REPLY_JUMP_PAGES = 5;
 
   /**
@@ -758,10 +760,15 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
       let stalls = 0;
       // Main drawn from All takes its first step from its own read (`walkCursorOwed`, `#220`).
       while (deps.olderPages().moreAbove === true && (deps.olderPages().cursor || deps.walkCursorOwed())) {
-        if (walked >= REPLY_JUMP_PAGES) break;
+        // `#2851`: the budget is rows, not steps — a step the copy answers in
+        // part (its proven suffix, a few rows) moves the cursor without
+        // bringing a page, and counting it as one spent the whole budget on
+        // partial pages before the walk behind them landed the target's page.
+        if (walked >= REPLY_JUMP_PAGES * DISCORD_PAGE_LIMIT) break;
         const cursorBefore = deps.olderPages().cursor;
+        const rowsBefore = deps.timelineMessages().length;
         const context = deps.channelContextKey();
-        deps.setStatus(`Looking further back: page ${walked + 1} of ${REPLY_JUMP_PAGES}…`);
+        deps.setStatus(`Looking further back: page ${Math.min(REPLY_JUMP_PAGES, Math.floor(walked / DISCORD_PAGE_LIMIT) + 1)} of ${REPLY_JUMP_PAGES}…`);
         try {
           const step = deps.loadOlder();
           steps.pause();
@@ -777,12 +784,31 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
         // Another tap, another channel or another view: this walk is nobody's any more.
         if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return;
         if (arrive() || hiddenAsRead()) return;
+        // `#2851`: a step that ended `older_pending` at this cursor is a walk
+        // under way, not a stall — its answer returned at once while the walk
+        // runs behind it, so counting it here and stepping again burns the
+        // stall budget in milliseconds and abandons the seek before the walk
+        // lands. Wait for the walk to end (its `older` event retakes the step,
+        // or the recheck does), then judge this step by where the cursor and
+        // the target stand. A bare empty same-cursor answer with no walk
+        // pending still counts as a stall below, as it always has.
+        while (cursorBefore !== null &&
+            String(deps.olderPages().cursor) === String(cursorBefore) &&
+            (deps.olderPages().pendingAt === String(cursorBefore) || deps.olderPages().inFlight)) {
+          steps.pause();
+          await new Promise((resolve) => setTimeout(resolve, PULL_WAIT_MS));
+          steps.resume();
+          if (ticket !== replyJumpTicket.current() || context !== deps.channelContextKey()) return;
+          if (arrive() || hiddenAsRead()) return;
+        }
         // `#1911`: only a step that moved the cursor is one of the walk's
         // pages. A step at the same cursor is the server's copy answering
         // while its background fill runs (`#1886`): wait for the fill and
-        // step again there, a bounded number of times.
+        // step again there, a bounded number of times. The pages a moving
+        // step spends are the rows it brought (`#2851`): a partial page
+        // spends only its rows, never a whole page of the budget.
         if (String(deps.olderPages().cursor) !== String(cursorBefore)) {
-          walked += 1;
+          walked += Math.max(0, deps.timelineMessages().length - rowsBefore);
           stalls = 0;
         } else {
           stalls += 1;
@@ -798,7 +824,8 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
       } else if (historyReadToStart()) {
         deps.setStatus("Not in this channel's history.");
       } else if (walked > 0) {
-        deps.setStatus(`Further back than ${walked} page${walked === 1 ? "" : "s"} — scroll up.`);
+        const pages = Math.ceil(walked / DISCORD_PAGE_LIMIT);
+        deps.setStatus(`Further back than ${pages} page${pages === 1 ? "" : "s"} — scroll up.`);
       } else {
         deps.setStatus("Older than what is loaded.");
       }

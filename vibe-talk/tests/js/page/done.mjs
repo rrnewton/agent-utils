@@ -10,12 +10,12 @@ import { CHANNEL, CLEAR_ARMED_MS, CSS, CSS_CODE, DISCORD_POLL_MS, DONE_FLASH_FAD
   brokenModule, brokenScript, brokenScriptEach, channelRow, chooseReadMode, conversation, cssBlock, cssRules,
   delayedReply, deliver, doneButton, elidedOf, errorResponse, focusName, focused, inboxChannel,
   inboxId, json, jumpSaysArrived, keyboardPageAtTop, listCardSays, longMessage, message, newPage,
-  nodeIn, openReplyOn, openThree, outgoingRetry, outgoingRows, pagedTimeline, pickThread, press,
+  nodeIn, openReplyOn, openThree, outgoingRetry, outgoingRows, pagedTimeline, passTime, pickThread, press,
   pressCopy, pressHere, providerDown, reReadChannel, readChannel, readThroughButton, reloadWith,
   reopenedChannel, replyAndSend, replyButton, replyInStream, rowMore, rowMoreButton, rowMoreMenu,
   rowWithId, savedScopes, scopeKey, selectedId, serveByChannel, serverFloor, showDiscord, shownIds,
   sideIds, sideRow, signIn, sourceConstant, sseMessage, statusText, tallChannel, test, textOfRow,
-  threadBadge, threadData, threadPage, timelineReads, turnTodoOn, twoColumnServer, twoColumns,
+  threadBadge, threadData, threadPage, timelineAnswer, timelineReads, turnTodoOn, twoColumnServer, twoColumns,
   enterVoice, unreadChip, unreadSaid, untilDeepLink, upstreamReadButton, viewOf, withLiveChannel } from "./fixture.mjs";
 
 /** Done's act in its module (`createDoneAct`, `#624`): a patch there, a page built with patches, a slip there. */
@@ -612,6 +612,87 @@ test("`#462 webapp-deep-links`: a linked message further back than the loaded pa
   assert.match(statusText(page), /Here is the linked message/);
   const older = timelineReads(page).filter((path) => /[?&]before=/.test(path));
   assert.ok(older.length >= 3, `the walk read ${older.length} older pages for a message three pages back`);
+});
+
+test("`#2851`: a seek whose step answers pending waits for the walk instead of burning its stalls", async () => {
+  // A #2851 pending answer returns at once while the walk runs behind it. The
+  // seek used to count it a stall and step again at once, burning
+  // REPLY_JUMP_STALLS in milliseconds and abandoning the target before the
+  // walk landed (discuss-link/readjump reds). Now the seek waits for the
+  // walk's end, then judges the step by the cursor and the target.
+  const page = newPage(new Map(), SCRIPT, (p) => {
+    p.enableHistory();
+    p.setAddress({ search: `?c=${CHANNEL.id}&m=discord%3A${CHANNEL.id}%3A5001` });
+  });
+  const all = pagedTimeline(page, { steps: 4, size: 4 });
+  const serve = page.timeline;
+  const server = { walking: true, older: [] };
+  page.timeline = async (path, options) => {
+    const url = new URL(path, "http://fixture.test");
+    const before = url.searchParams.get("before");
+    if (before) {
+      server.older.push(before);
+      if (server.walking) {
+        return json(200, timelineAnswer({
+          view: url.searchParams.get("view"), has_more: true, next_before: before,
+          refresh_failed: "cache-first", older_pending: true,
+        }));
+      }
+    }
+    return serve(path, options);
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  await page.settle();
+  await passTime(page, 1000);
+  assert.equal(server.older.length, 1,
+    `the seek took ${server.older.length} steps against one pending walk, burning its stalls`);
+  assert.equal(rowWithId(page, all[1].id), undefined, "the target arrived before the walk ended");
+
+  server.walking = false;
+  await deliver(page, page.stream(),
+    `event: older\ndata: ${JSON.stringify({ channel_id: CHANNEL.id, view: "flat", before: server.older[0], ok: true })}\n\n`);
+  await untilDeepLink(page, () => Boolean(rowWithId(page, all[1].id)));
+  const landed = rowWithId(page, all[1].id);
+  assert.ok(landed, "the seek never landed after the walk ended");
+  assert.equal(landed.getAttribute("data-landed"), "true", "the seek did not land on the linked message");
+});
+
+test("`#2851`: a seek spends its page budget in rows, so partial pages do not exhaust it", async () => {
+  // The copy answers a step back in part (its proven suffix, a row or two)
+  // while its walk fetches the rest. Counting each partial step as a whole
+  // page spent the five-page budget before the target's page landed
+  // ("Further back than 5 pages" for a target twenty messages back).
+  const page = newPage(new Map(), SCRIPT, (p) => {
+    p.enableHistory();
+    p.setAddress({ search: `?c=${CHANNEL.id}&m=discord%3A${CHANNEL.id}%3A5001` });
+  });
+  const all = pagedTimeline(page, { steps: 4, size: 4 });
+  const serve = page.timeline;
+  page.timeline = async (path, options) => {
+    const url = new URL(path, "http://fixture.test");
+    const before = url.searchParams.get("before");
+    if (!before) return serve(path, options);
+    const answer = JSON.parse(await (await serve(path, options)).text());
+    // A partial page: only the newest row of the page the walk would bring,
+    // with the cursor moved just past it, until the target's own page.
+    const rows = answer.messages || [];
+    if (rows.length > 1 && !rows.some((m) => m.id === all[1].id)) {
+      return json(200, {
+        ...answer, messages: rows.slice(-1), has_more: true,
+        next_before: rows[rows.length - 1].id, refresh_failed: "cache-first",
+      });
+    }
+    return json(200, answer);
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  await untilDeepLink(page, () => Boolean(rowWithId(page, all[1].id)));
+  const landed = rowWithId(page, all[1].id);
+  assert.ok(landed, "partial pages exhausted the seek before the target's page landed");
+  assert.equal(landed.getAttribute("data-landed"), "true", "the seek did not land on the linked message");
+  const older = timelineReads(page).filter((path) => /[?&]before=/.test(path));
+  assert.ok(older.length > 5, `the seek took only ${older.length} steps; partial pages were not exercised`);
 });
 
 // --- the to-do list while things are still arriving ----------------------------------------------
