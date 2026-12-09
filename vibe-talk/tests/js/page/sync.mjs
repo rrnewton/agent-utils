@@ -5467,8 +5467,11 @@ test("`#269 approval-card-inline` x `#280 scroll-stability`: a draft arriving un
     // The list as tall as the dock leaves it at a desk once the thread's name wraps it: the landing's
     // foot within the slack, as "...and the dock and the chips changing as the thread opens" has it
     // (456px there too since `#324 live-pill-covers-row` lands the answer's day rule with it).
+    // `#2721`: the head clearance counts the connection banner, so the landing stands
+    // 52px higher in the list than it did; the list is 40px taller here so the landing
+    // again stands within the foot's slack, which is the premise this test judges.
     const area = page.el("scroll-area");
-    area.clientHeight = 456;
+    area.clientHeight = 496;
     await pickThread(page, `thread:${RUN_THREAD}`);
     const answer = () => rowWithId(page, runId(500));
     const landed = atTheHead(page, answer());
@@ -7610,3 +7613,5 @@ test("`#2569 walk-boot-signin-stall`: a right-column control the lookup cannot f
   await showDiscord(page, [message({ id: "1", content: "still here" })]);
   assert.equal(page.screen(), "main", "the page booted but could not be used");
 });
+
+

@@ -212,10 +212,20 @@ FOLLOW_CHECKS_JS = """(() => {
     const third = (bottom - top) / 3;
     const box = row.getBoundingClientRect();
     const centre = (box.top + box.bottom) / 2;
-    // `#2721`: an advance onto a row taller than the port lands top-aligned at the
-    // head (its top at the port's head plus the landing gap), never centred; a row
-    // that fits still rests centred. Either rest is a correct follow.
-    const topAligned = box.height > (bottom - top) && Math.abs(box.top - (top + 8)) <= 12;
+    // `#2721`: every autoplay advance lands top-aligned at the head (its top at the
+    // head clearance plus the landing gap), tall or short, never centred; a manual
+    // start still centres. Either rest is a correct follow here, where every
+    // recorded scroll is an advance's. The head clearance is the page's own rule
+    // (`floatingClearance`): the port's top, raised past the freshness pill, the
+    // search glass, or a notice banner shown over the head.
+    let head = top;
+    for (const id of ['channel-freshness', 'search-float', 'connection-banner', 'summarizer-health-banner']) {
+      const cover = document.getElementById(id);
+      if (!cover || cover.hidden) continue;
+      const coverBox = cover.getBoundingClientRect();
+      if (coverBox.height > 0) head = Math.max(head, coverBox.bottom);
+    }
+    const topAligned = Math.abs(box.top - (head + 8)) <= 12;
     window.__followChecks.push({ id: row.getAttribute('data-id'), scrollTop: Math.round(area.scrollTop),
                                  centred: centre >= top + third && centre <= bottom - third,
                                  topAligned });

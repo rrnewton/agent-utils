@@ -9719,13 +9719,15 @@ const readRunLineOf = (li) => li.children.find((node) => node.className === "rea
 const collapsedRows = (page) =>
   page.el("discord-log").children.filter((li) => li.hasAttribute("data-read-run"));
 /**
- * Where the floating line over the head of the list ends: the bottom of the freshness pill or the
- * search glass, whichever is lower. The rule `floatingClearance` follows, restated rather than
- * reached into, because a row landed "under the floating line" is a claim about exactly that line.
+ * Where the floating line over the head of the list ends: the lowest bottom of the freshness
+ * pill, the search glass, or a notice banner shown at the head (`#2721` widened
+ * `floatingClearance` to the banners). The rule `floatingClearance` follows, restated rather
+ * than reached into, because a row landed "under the floating line" is a claim about exactly
+ * that line.
  */
 function floatingLine(page) {
   let line = page.el("scroll-area").getBoundingClientRect().top;
-  for (const id of ["channel-freshness", "search-float"]) {
+  for (const id of ["channel-freshness", "search-float", "connection-banner", "summarizer-health-banner"]) {
     const node = page.el(id);
     if (!node.hidden && node.getBoundingClientRect().height > 0) line = Math.max(line, node.getBoundingClientRect().bottom);
   }
