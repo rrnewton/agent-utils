@@ -76,7 +76,7 @@ selectable: `quota_mode` must be `simple`.
 
 Treat the bound itself as unproven until the gated root proof below
 passes on the installed kernel and image, in that configured simple
-mode. In particular, do not yet claim that a nested subvolume, a
+mode. In particular, do not claim that a nested subvolume, a
 snapshot taken with the original, or a reflink from a neighbour stays
 within quota. The served user may be able to make all three inside
 `work/`, and simple-quota accounting was not shown here to charge them
