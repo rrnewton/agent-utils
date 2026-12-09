@@ -33,18 +33,37 @@ Two defects combine:
 
 # Design
 
-1. The bind parser resolves Slack user-mention tokens back to text
-   before matching the agent name: `<@U...>` (and the labelled
-   `<@U...|label>` form) becomes `@<username>` using the bridge's
-   user directory, so `!@<name>-...` matches the agent name the
-   owner typed. A mention token whose user cannot be resolved is
-   left as-is and simply does not match a name.
-2. When an agent name's first hyphen-separated token is a workspace
-   username, the collision is surfaced instead of falling through
-   silently: a bind attempt that fails this way gets a reply naming
-   the collision and the rename workaround, and agent creation /
-   rename warns (refuses where the surface can refuse) with the
-   same explanation.
+1. `!@...` is one command token, and the bind parser reconstructs
+   it when Slack substitutes inside it. When the bridge receives
+   `!<@U...>-example-lane` (or the `!@<@U...>-...` spelling, with the
+   labelled `<@U...|label>` form where supplied), the mention token
+   is a proper prefix of a longer `!@` token — a hyphenated suffix
+   follows immediately, with no whitespace separation — so for bind
+   purposes it is a substitution inside that token, not a genuine
+   user mention. The bridge reconstructs the full agent name as
+   mention-username + suffix: candidates are registered
+   `token-suffix` names (the labelled form counts as its exact
+   `label-suffix` candidate only), and a candidate is verified when
+   the bridge's user directory resolves its mention-username (the
+   label, else its first token) to the mentioned user. A
+   mention token that is not part of a longer `!@` token (plain
+   mention text, or `!<@U...>` with no hyphen suffix) is a
+   standalone genuine user mention and keeps its existing
+   behaviour; it is not a bind.
+2. The collision is surfaced at bind time instead of falling
+   through silently, and agent creation / rename do not warn or
+   refuse. A reconstructed bind's ack notes that Slack rendered the
+   first token as a user mention and how the name was reconstructed
+   (directory-verified, or resolved by name match when the
+   directory could not confirm the mention). A bind that cannot be
+   reconstructed — no candidate verifies, multiple candidates, or
+   the directory cannot decide between them — gets a reply naming
+   the collision, the reconstructed name or pattern, and the
+   candidates, plus the rename workaround, and states that nothing
+   was bound or delivered. Bind-time surfacing is where this
+   belongs: `agentctl start` and rename have no workspace user
+   directory, so they cannot know a name's first token is a
+   workspace username; the bridge does, at bind time.
 
 Both editions apply the same parsing rule where both parse binds.
 
@@ -58,12 +77,19 @@ Both editions apply the same parsing rule where both parse binds.
 - A bind for a name with no username collision keeps working
   unchanged (plain-text form).
 - A bind attempt for a colliding name that cannot be resolved
-  (unknown mention user) replies with the collision explanation
+  (unknown mention user, unknown reconstructed agent, or genuinely
+  ambiguous candidates) replies with the collision explanation —
+  naming the reconstructed or unknown name (or the `*-suffix`
+  pattern for the bare form), the candidates, and the rename
+  workaround, and stating that nothing was bound or delivered —
   instead of silently falling through to the default route.
-- Creating or renaming an agent to a name whose first
-  hyphen-separated token is a workspace username warns or refuses
-  with the collision explanation, naming the token and the
-  workaround.
+- The collision is surfaced at bind time (the ack note on a
+  reconstructed bind and the collision reply), not at agent
+  creation or rename: `agentctl start` and rename have no
+  workspace user directory, while the bridge does at bind time.
+- A standalone genuine user mention — plain mention text, or
+  `!<@U...>` with no hyphen suffix — still behaves as a mention,
+  not as a bind.
 - The user directory used for resolution is the bridge's existing
   one; no new persisted state beyond what the directory already
   keeps.

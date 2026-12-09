@@ -18,7 +18,7 @@ pub(crate) const HELP_TEXT: &str = "**Owner commands** (handled by the bridge, n
 - `!help` — this list\n\
 - `!who` — the sub-agents of this coordinator: the managed-by tree, Pinned (persistent lanes) first, then Ephemeral\n\
 - `!who NAME` — one agent in detail\n\
-- `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME\n\
+- `!@NAME <message>` — open a new thread bound to NAME and send it <message>; later messages in that thread go to NAME (if Slack turns @NAME's first token into a user mention, the bind still resolves)\n\
 - `!end` — in a bound thread, end the binding; later messages there go to the coordinator\n\
 \n\
 Talk to the coordinator by writing normally.\n\
@@ -154,6 +154,320 @@ pub(crate) fn parse_bang(text: &str) -> Option<Bang> {
         }
         _ => Some(Bang::Help),
     }
+}
+
+/// A `!@NAME` bind whose first token Slack rewrote as a user mention (#2953
+/// chat-bind-slack-mention-collision).
+///
+/// `!@...` is one command token. When the bridge receives
+/// `!<@U...>-example-lane`, the mention token is a proper prefix of a longer
+/// `!@` token (a hyphenated suffix follows with no whitespace), so for bind
+/// purposes it is a substitution inside that token, not a genuine user
+/// mention. The full agent name is reconstructed as mention-username +
+/// suffix. A mention token that is not part of a longer `!@` token (plain
+/// mention text, or `!<@U...>` with no hyphen suffix) stays a genuine
+/// mention and never parses here.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct MentionBind {
+    /// The mentioned workspace user ID, e.g. `U0ORBIT001`.
+    pub user_id: String,
+    /// The mention label in `<@U...|label>`, when Slack supplied one.
+    pub label: Option<String>,
+    /// The rest of the first word after the mention's hyphen.
+    pub suffix: String,
+    /// The message after the first word, trimmed; `None` when empty.
+    pub message: Option<String>,
+}
+
+impl MentionBind {
+    /// The exact reconstructed name for the labelled form (`label-suffix`).
+    pub(crate) fn reconstructed_name(&self) -> Option<String> {
+        self.label
+            .as_ref()
+            .map(|label| format!("{label}-{}", self.suffix))
+    }
+}
+
+/// Parse `text` as a mention-substituted bind, or `None` when it is not one.
+///
+/// Accepts a leading `!<@ID>-suffix` and `!@<@ID>-suffix`, with the ID as
+/// `<@U...>` or labelled `<@U...|label>`. The suffix is the rest of the first
+/// word after the hyphen and must be nonempty; for the labelled form the
+/// reconstructed `label-suffix` must itself be an agent name. For the bare
+/// form the suffix is validated later by candidate matching (an unmatched
+/// suffix yields a collision reply, not a silent fall-through), so only an
+/// empty or whitespace-containing suffix is rejected here.
+pub(crate) fn parse_mention_bind(text: &str) -> Option<MentionBind> {
+    let trimmed = text.trim_end();
+    if !trimmed.starts_with('!') {
+        return None;
+    }
+    let first = trimmed.split_whitespace().next()?;
+    let after_bang = first.strip_prefix('!')?;
+    let mention = after_bang.strip_prefix('@').unwrap_or(after_bang);
+    let inner = mention.strip_prefix("<@")?;
+    let close = inner.find('>')?;
+    let (id_and_label, after) = inner.split_at(close);
+    let suffix = after.strip_prefix(">-")?;
+    if suffix.is_empty() || suffix.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (user_id, label) = match id_and_label.split_once('|') {
+        Some((user_id, label)) => (user_id, Some(label)),
+        None => (id_and_label, None),
+    };
+    if user_id.is_empty() || !user_id.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let label = match label {
+        Some(label) => {
+            if label.is_empty()
+                || !agent_queue::registry::is_agent_name(&format!("{label}-{suffix}"))
+            {
+                return None;
+            }
+            Some(label.to_owned())
+        }
+        None => None,
+    };
+    let message = trimmed[first.len()..].trim_start().to_owned();
+    Some(MentionBind {
+        user_id: user_id.to_owned(),
+        label,
+        suffix: suffix.to_owned(),
+        message: (!message.is_empty()).then_some(message),
+    })
+}
+
+/// The first hyphen-separated token of an agent name (its whole name when it
+/// has no hyphen). This token is the mention-username a reconstruction
+/// hypothesises for a `token-suffix` candidate.
+pub(crate) fn first_hyphen_token(name: &str) -> &str {
+    name.split('-').next().unwrap_or(name)
+}
+
+/// Registered names of the form `token-suffix` with a nonempty token, for
+/// reconstructing mention-username + suffix: sorted and deduped. The token
+/// is the name's first hyphen token, so `a-b-example-lane` does not match
+/// the suffix `example-lane`.
+pub(crate) fn mention_candidates<'a>(names: &[&'a str], suffix: &str) -> Vec<&'a str> {
+    if suffix.is_empty() {
+        return Vec::new();
+    }
+    let mut found = BTreeSet::new();
+    for name in names {
+        if let Some((token, rest)) = name.split_once('-') {
+            if !token.is_empty() && rest == suffix {
+                found.insert(*name);
+            }
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The candidates a mention bind may reconstruct. The labelled form counts
+/// as its exact `label-suffix` candidate only; the bare form considers every
+/// `token-suffix` candidate.
+pub(crate) fn mention_bind_candidates<'a>(
+    names: &[&'a str],
+    mention: &MentionBind,
+) -> Vec<&'a str> {
+    match mention.reconstructed_name() {
+        // The exact reconstructed name counts even when the label itself
+        // contains a hyphen, so it is not the name's first token.
+        Some(exact) => {
+            let mut found = BTreeSet::new();
+            for name in names {
+                if *name == exact {
+                    found.insert(*name);
+                }
+            }
+            found.into_iter().collect()
+        }
+        None => mention_candidates(names, &mention.suffix),
+    }
+}
+
+/// What the bridge's user directory said about the candidates' first tokens.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MentionVerification {
+    /// The directory answered: these candidate names' first tokens resolve
+    /// to the mentioned user, so each is a verified mention-username.
+    Verified(Vec<String>),
+    /// No directory answer: no transport, or every resolve failed.
+    Unavailable,
+}
+
+/// Why a mention bind could not be reconstructed.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MentionCollision {
+    /// No registered agent matches the reconstructed name or pattern.
+    NoCandidate,
+    /// The directory says the mentioned user is none of the candidates'
+    /// first tokens, so no candidate username reconstructs the name.
+    DirectoryMismatch,
+    /// More than one candidate could reconstruct the name.
+    Ambiguous(Vec<String>),
+}
+
+/// The outcome of reconstructing a mention-substituted bind.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum MentionDecision {
+    /// Bind this agent; `verified` records whether the directory confirmed
+    /// its first token as the mention-username.
+    Bind { name: String, verified: bool },
+    /// Bind nothing and explain the collision.
+    Collision { reason: MentionCollision },
+}
+
+/// Decide a mention bind from its candidates and directory verification.
+///
+/// The labelled form counts as its exact candidate only. Verified: exactly
+/// one verified candidate binds; zero verified candidates is a directory
+/// mismatch; more than one is ambiguous. Unavailable: exactly one candidate
+/// binds unverified by name match; zero is no candidate; more than one is
+/// ambiguous because the directory cannot decide between them.
+pub(crate) fn decide_mention_bind(
+    candidates: &[&str],
+    mention: &MentionBind,
+    verification: MentionVerification,
+) -> MentionDecision {
+    let exact = mention.reconstructed_name();
+    let mut effective: Vec<String> = candidates
+        .iter()
+        .filter(|name| exact.as_deref().is_none_or(|exact| **name == exact))
+        .map(|name| (*name).to_owned())
+        .collect();
+    effective.sort();
+    effective.dedup();
+    if effective.is_empty() {
+        return MentionDecision::Collision {
+            reason: MentionCollision::NoCandidate,
+        };
+    }
+    match verification {
+        MentionVerification::Verified(verified) => {
+            let verified: BTreeSet<&str> = verified.iter().map(String::as_str).collect();
+            let confirmed: Vec<String> = effective
+                .into_iter()
+                .filter(|name| verified.contains(name.as_str()))
+                .collect();
+            match confirmed.len() {
+                1 => MentionDecision::Bind {
+                    name: confirmed.into_iter().next().unwrap_or_default(),
+                    verified: true,
+                },
+                0 => MentionDecision::Collision {
+                    reason: MentionCollision::DirectoryMismatch,
+                },
+                _ => MentionDecision::Collision {
+                    reason: MentionCollision::Ambiguous(confirmed),
+                },
+            }
+        }
+        MentionVerification::Unavailable => match effective.len() {
+            1 => MentionDecision::Bind {
+                name: effective.into_iter().next().unwrap_or_default(),
+                verified: false,
+            },
+            _ => MentionDecision::Collision {
+                reason: MentionCollision::Ambiguous(effective),
+            },
+        },
+    }
+}
+
+/// The mention-username a bind reconstructed `name` from: the label when
+/// Slack supplied one, else the bound name's first token.
+pub(crate) fn mention_token<'a>(mention: &'a MentionBind, name: &'a str) -> &'a str {
+    mention
+        .label
+        .as_deref()
+        .unwrap_or_else(|| first_hyphen_token(name))
+}
+
+/// The ack note appended when a bind was reconstructed from a mention.
+pub(crate) fn mention_bind_ack_note(
+    name: &str,
+    token: &str,
+    suffix: &str,
+    verified: bool,
+) -> String {
+    if verified {
+        format!(
+            " Note: Slack rendered @{token} as a user mention ({token} is a workspace \
+             username); this bind was resolved to {name} by reconstructing the full agent \
+             name as mention-username {token} + -{suffix}. Renaming the agent so its first \
+             token is not a workspace username avoids the detour."
+        )
+    } else {
+        format!(
+            " Note: Slack rendered @{token} as a user mention; this bind was resolved by \
+             name match; the workspace directory could not confirm the mention. The name \
+             {name} was reconstructed from first token {token} + -{suffix}. Renaming the \
+             agent so its first token is not a workspace username avoids the detour."
+        )
+    }
+}
+
+/// The reply for a mention bind that could not be reconstructed: it names
+/// the reconstructed name (or pattern), the candidates, and the rename
+/// workaround, and states that nothing was bound or delivered.
+pub(crate) fn render_mention_collision(
+    mention: &MentionBind,
+    candidates: &[&str],
+    reason: &MentionCollision,
+) -> String {
+    let mut out = match &mention.label {
+        Some(token) => format!(
+            "Slack rendered @{token} as a user mention of <@{}>, so the bridge received \
+             the bind as one token with the mention substituted for its first token, not \
+             as the full agent name.",
+            mention.user_id
+        ),
+        None => format!(
+            "Slack rendered the name's first token as a user mention of a workspace user \
+             (<@{}>), so the bridge received the bind as one token with the mention \
+             substituted for its first token, not as the full agent name.",
+            mention.user_id
+        ),
+    };
+    match mention.reconstructed_name() {
+        Some(name) => out.push_str(&format!(" Reconstructed name: {name}.")),
+        None => out.push_str(&format!(
+            " Reconstructed pattern: *-{0} (mention-username + -{0}).",
+            mention.suffix
+        )),
+    }
+    if candidates.is_empty() {
+        out.push_str(" Candidates matching that suffix: none.");
+    } else {
+        out.push_str(&format!(
+            " Candidates matching that suffix: {}.",
+            candidates.join(", ")
+        ));
+    }
+    match reason {
+        MentionCollision::NoCandidate => match mention.reconstructed_name() {
+            Some(_) => out.push_str(" That reconstructed name is not a registered agent."),
+            None => out.push_str(" No registered agent matches the reconstructed pattern."),
+        },
+        MentionCollision::DirectoryMismatch => out.push_str(
+            " The workspace directory says the mentioned user is none of the candidates' \
+             first tokens, so no candidate username reconstructs the name.",
+        ),
+        MentionCollision::Ambiguous(names) => out.push_str(&format!(
+            " More than one candidate could reconstruct the name ({}), so the bind is \
+             ambiguous.",
+            names.join(", ")
+        )),
+    }
+    out.push_str(
+        " Rename the agent so its first hyphen token is not a workspace username, then \
+         try the bind again. Nothing was bound or delivered: this message was not \
+         delivered to an agent.",
+    );
+    out
 }
 
 /// One agent as `!who` renders it, read from its `agent.json`.
@@ -800,6 +1114,280 @@ mod tests {
         assert_eq!(parse_bang("!@Bad Name hi"), Some(Bang::Help));
         assert_eq!(parse_bang("!end"), Some(Bang::End));
         assert_eq!(parse_bang("!end now"), Some(Bang::Help));
+    }
+
+    #[test]
+    fn mention_bind_parses_only_a_leading_substituted_token() {
+        // #2953: `!@orbit-example-lane` as Slack renders it, plus the
+        // labelled and `!@<@...>` spellings of the same one-token bind.
+        let bare = parse_mention_bind("!<@U0ORBIT001>-example-lane hello there")
+            .expect("bare mention bind");
+        assert_eq!(bare.user_id, "U0ORBIT001");
+        assert_eq!(bare.label, None);
+        assert_eq!(bare.suffix, "example-lane");
+        assert_eq!(bare.message.as_deref(), Some("hello there"));
+        assert_eq!(
+            parse_bang("!<@U0ORBIT001>-example-lane hi"),
+            Some(Bang::Help)
+        );
+
+        let labelled =
+            parse_mention_bind("!<@U0ORBIT001|orbit>-example-lane").expect("labelled mention bind");
+        assert_eq!(labelled.label.as_deref(), Some("orbit"));
+        assert_eq!(labelled.suffix, "example-lane");
+        assert_eq!(labelled.message, None);
+        assert_eq!(
+            labelled.reconstructed_name().as_deref(),
+            Some("orbit-example-lane")
+        );
+
+        let at_form = parse_mention_bind("!@<@U0ORBIT001>-example-lane   spaced   out ")
+            .expect("!@ mention bind");
+        assert_eq!(at_form.message.as_deref(), Some("spaced   out"));
+        let at_labelled = parse_mention_bind("!@<@U0ORBIT001|orbit>-example-lane hi")
+            .expect("!@ labelled mention bind");
+        assert_eq!(at_labelled.label.as_deref(), Some("orbit"));
+
+        let multiline = parse_mention_bind("!<@U0ORBIT001>-example-lane hello\nthere")
+            .expect("multiline message");
+        assert_eq!(multiline.message.as_deref(), Some("hello\nthere"));
+
+        // No hyphen suffix: a standalone mention, not part of a longer
+        // `!@` token, so it behaves as a mention and never binds.
+        assert_eq!(parse_mention_bind("!<@U0ORBIT001>"), None);
+        assert_eq!(parse_mention_bind("!<@U0ORBIT001> hello"), None);
+        assert_eq!(parse_mention_bind("!<@U0ORBIT001>-"), None);
+        assert_eq!(parse_mention_bind("!<@U0ORBIT001> -example-lane hi"), None);
+        assert_eq!(parse_mention_bind("<@U0ORBIT001> hello team"), None);
+        assert_eq!(parse_mention_bind("<@U0ORBIT001>-example-lane hi"), None);
+
+        // Plain and non-leading forms are not mention binds.
+        assert_eq!(parse_mention_bind("!@orbit-example-lane hi"), None);
+        assert_eq!(
+            parse_mention_bind("hello !<@U0ORBIT001>-example-lane"),
+            None
+        );
+        assert_eq!(parse_mention_bind(" !<@U0ORBIT001>-example-lane"), None);
+        assert_eq!(parse_mention_bind("!who"), None);
+        // A labelled form whose reconstruction cannot be an agent name.
+        assert_eq!(
+            parse_mention_bind("!<@U0ORBIT001|Orbit>-example-lane hi"),
+            None
+        );
+        assert_eq!(parse_mention_bind("!<@U0ORBIT001|>-example-lane hi"), None);
+        assert_eq!(parse_mention_bind("!<@>-example-lane hi"), None);
+    }
+
+    #[test]
+    fn mention_candidates_match_the_first_token_only() {
+        let names = [
+            "other-example-lane",
+            "orbit-example-lane",
+            "orbit-other",
+            "a-b-example-lane",
+            "example-lane",
+            "orbit-example-lane",
+            "-example-lane",
+        ];
+        assert_eq!(
+            mention_candidates(&names, "example-lane"),
+            ["orbit-example-lane", "other-example-lane"]
+        );
+        assert_eq!(
+            mention_candidates(&["a-lane", "b-lane"], "lane"),
+            ["a-lane", "b-lane"]
+        );
+        assert!(mention_candidates(&names, "").is_empty());
+        assert!(mention_candidates(&names, "missing").is_empty());
+
+        let labelled = parse_mention_bind("!<@U0ORBIT001|orbit>-example-lane hi").unwrap();
+        assert_eq!(
+            mention_bind_candidates(&names, &labelled),
+            ["orbit-example-lane"],
+            "the labelled form counts as its exact candidate only"
+        );
+        let bare = parse_mention_bind("!<@U0ORBIT001>-example-lane hi").unwrap();
+        assert_eq!(
+            mention_bind_candidates(&names, &bare),
+            ["orbit-example-lane", "other-example-lane"]
+        );
+        // A hyphenated label reconstructs its exact name even though the
+        // label is not the name's first token.
+        let hyphen_labelled =
+            parse_mention_bind("!<@U0ORBIT001|orbit-foo>-example-lane hi").unwrap();
+        assert_eq!(
+            mention_bind_candidates(
+                &["orbit-foo-example-lane", "orbit-example-lane"],
+                &hyphen_labelled
+            ),
+            ["orbit-foo-example-lane"]
+        );
+        assert_eq!(
+            mention_token(&hyphen_labelled, "orbit-foo-example-lane"),
+            "orbit-foo"
+        );
+    }
+
+    #[test]
+    fn mention_decision_reconstructs_username_plus_suffix() {
+        let bare = parse_mention_bind("!<@U0ORBIT001>-example-lane hi").unwrap();
+        let both = ["orbit-example-lane", "other-example-lane"];
+
+        // The directory verifies `orbit` as the mention-username, so the
+        // reconstructed name orbit + -example-lane binds.
+        assert_eq!(
+            decide_mention_bind(
+                &both,
+                &bare,
+                MentionVerification::Verified(vec!["orbit-example-lane".to_owned()]),
+            ),
+            MentionDecision::Bind {
+                name: "orbit-example-lane".to_owned(),
+                verified: true
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(&both, &bare, MentionVerification::Verified(Vec::new())),
+            MentionDecision::Collision {
+                reason: MentionCollision::DirectoryMismatch
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(
+                &both,
+                &bare,
+                MentionVerification::Verified(vec![
+                    "orbit-example-lane".to_owned(),
+                    "other-example-lane".to_owned(),
+                ]),
+            ),
+            MentionDecision::Collision {
+                reason: MentionCollision::Ambiguous(vec![
+                    "orbit-example-lane".to_owned(),
+                    "other-example-lane".to_owned(),
+                ])
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(
+                &["orbit-example-lane"],
+                &bare,
+                MentionVerification::Unavailable
+            ),
+            MentionDecision::Bind {
+                name: "orbit-example-lane".to_owned(),
+                verified: false
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(&[], &bare, MentionVerification::Unavailable),
+            MentionDecision::Collision {
+                reason: MentionCollision::NoCandidate
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(&both, &bare, MentionVerification::Unavailable),
+            MentionDecision::Collision {
+                reason: MentionCollision::Ambiguous(vec![
+                    "orbit-example-lane".to_owned(),
+                    "other-example-lane".to_owned(),
+                ])
+            }
+        );
+
+        // Label exactness: other candidates neither bind nor make it
+        // ambiguous, and verifying only the other candidate is a mismatch.
+        let labelled = parse_mention_bind("!<@U0ORBIT001|orbit>-example-lane hi").unwrap();
+        assert_eq!(
+            decide_mention_bind(&both, &labelled, MentionVerification::Unavailable),
+            MentionDecision::Bind {
+                name: "orbit-example-lane".to_owned(),
+                verified: false
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(
+                &both,
+                &labelled,
+                MentionVerification::Verified(vec!["other-example-lane".to_owned()]),
+            ),
+            MentionDecision::Collision {
+                reason: MentionCollision::DirectoryMismatch
+            }
+        );
+        assert_eq!(
+            decide_mention_bind(
+                &["other-example-lane"],
+                &labelled,
+                MentionVerification::Unavailable
+            ),
+            MentionDecision::Collision {
+                reason: MentionCollision::NoCandidate
+            }
+        );
+
+        let verified_note =
+            mention_bind_ack_note("orbit-example-lane", "orbit", "example-lane", true);
+        assert!(
+            verified_note.contains("Slack rendered @orbit as a user mention"),
+            "{verified_note}"
+        );
+        assert!(
+            verified_note.contains("orbit is a workspace username"),
+            "{verified_note}"
+        );
+        assert!(
+            verified_note.contains("resolved to orbit-example-lane"),
+            "{verified_note}"
+        );
+        assert!(
+            verified_note.contains("mention-username orbit + -example-lane"),
+            "{verified_note}"
+        );
+        let unverified_note =
+            mention_bind_ack_note("orbit-example-lane", "orbit", "example-lane", false);
+        assert!(
+            unverified_note.contains(
+                "resolved by name match; the workspace directory could not confirm the mention"
+            ),
+            "{unverified_note}"
+        );
+
+        // An unknown reconstructed agent is refused by name.
+        let unknown = parse_mention_bind("!<@U0ORBIT001|orbit>-nope-lane hi").unwrap();
+        let refusal = render_mention_collision(&unknown, &[], &MentionCollision::NoCandidate);
+        assert!(
+            refusal.contains("Reconstructed name: orbit-nope-lane"),
+            "{refusal}"
+        );
+        assert!(refusal.contains("not a registered agent"), "{refusal}");
+        assert!(
+            refusal.contains("Nothing was bound or delivered"),
+            "{refusal}"
+        );
+        assert!(
+            refusal
+                .contains("Rename the agent so its first hyphen token is not a workspace username"),
+            "{refusal}"
+        );
+
+        let ambiguous = render_mention_collision(
+            &bare,
+            &both,
+            &MentionCollision::Ambiguous(vec![
+                "orbit-example-lane".to_owned(),
+                "other-example-lane".to_owned(),
+            ]),
+        );
+        assert!(ambiguous.contains("<@U0ORBIT001>"), "{ambiguous}");
+        assert!(
+            ambiguous.contains("orbit-example-lane, other-example-lane"),
+            "{ambiguous}"
+        );
+        assert!(
+            ambiguous.contains("Nothing was bound or delivered"),
+            "{ambiguous}"
+        );
     }
 
     #[test]
