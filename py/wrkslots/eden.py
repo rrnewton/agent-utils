@@ -1148,16 +1148,64 @@ def write_slot_buck_settings(mount: Path) -> bool:
     """Write the slot-local buck2 settings into one Eden checkout.
 
     Only a buck2 project root (one holding .buckconfig) gets the
-    file; other checkouts are left byte-identical. Returns whether
-    the file was written.
+    file; other checkouts are left byte-identical. An existing
+    settings file keeps every other section and key: only the
+    [resource_control] status is merged to "off". A symlink at the
+    settings path is never followed (the write is skipped), and
+    every write lands atomically (temp file + rename in the same
+    directory). Returns whether the file was written.
     """
 
     if not (mount / ".buckconfig").is_file():
         return False
-    (mount / ".bucksettings.local.toml").write_text(
-        SLOT_BUCK_SETTINGS, encoding="utf-8"
-    )
+    target = mount / ".bucksettings.local.toml"
+    if target.is_symlink():
+        return False
+    if target.exists():
+        fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
+        try:
+            existing = os.read(fd, 1 << 20).decode("utf-8", errors="surrogateescape")
+        finally:
+            os.close(fd)
+        merged = _merge_buck_resource_control_off(existing)
+        if merged == existing:
+            return True
+        content = merged
+    else:
+        content = SLOT_BUCK_SETTINGS
+    tmp = mount / ".bucksettings.local.toml.wrkslots-tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    try:
+        os.write(fd, content.encode("utf-8", errors="surrogateescape"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp, target)
     return True
+
+
+def _merge_buck_resource_control_off(existing: str) -> str:
+    """Set [resource_control] status = "off" in one settings text."""
+
+    lines = existing.splitlines(keepends=True)
+    section: int | None = None
+    for index, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if stripped == "[resource_control]":
+                section = index
+            elif section is not None:
+                break
+        elif section is not None and re.match(r"status\s*=", stripped):
+            lines[index] = 'status = "off"\n'
+            return "".join(lines)
+    if section is None:
+        text = existing
+        if text and not text.endswith("\n"):
+            text += "\n"
+        return text + '[resource_control]\nstatus = "off"\n'
+    lines.insert(section + 1, 'status = "off"\n')
+    return "".join(lines)
 
 
 def remove_sequence(

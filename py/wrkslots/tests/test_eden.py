@@ -1253,6 +1253,36 @@ def test_eden_create_writes_slot_buck_settings_for_buck2_projects(
     assert 'status = "off"' in settings.read_text(encoding="utf-8")
 
 
+def test_write_slot_buck_settings_merges_existing_file(tmp_path: Path) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    target = tmp_path / ".bucksettings.local.toml"
+    target.write_text(
+        '[daemon]\nbuster = "x"\n\n[resource_control]\nstatus = "required"\ninit = "systemd"\n',
+        encoding="utf-8",
+    )
+    assert eden.write_slot_buck_settings(tmp_path) is True
+    text = target.read_text(encoding="utf-8")
+    assert 'buster = "x"' in text
+    assert 'status = "off"' in text
+    assert 'status = "required"' not in text
+    assert 'init = "systemd"' in text
+    target.write_text("[daemon]\n", encoding="utf-8")
+    assert eden.write_slot_buck_settings(tmp_path) is True
+    text = target.read_text(encoding="utf-8")
+    assert text.startswith("[daemon]\n")
+    assert '[resource_control]\nstatus = "off"' in text
+
+
+def test_write_slot_buck_settings_never_follows_symlink(tmp_path: Path) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.toml"
+    elsewhere.write_text("keep me\n", encoding="utf-8")
+    (tmp_path / ".bucksettings.local.toml").symlink_to(elsewhere)
+    assert eden.write_slot_buck_settings(tmp_path) is False
+    assert elsewhere.read_text(encoding="utf-8") == "keep me\n"
+    assert (tmp_path / ".bucksettings.local.toml").is_symlink()
+
+
 def test_write_slot_buck_settings_skips_non_buck2_checkouts(tmp_path: Path) -> None:
     assert eden.write_slot_buck_settings(tmp_path) is False
     assert not (tmp_path / ".bucksettings.local.toml").exists()

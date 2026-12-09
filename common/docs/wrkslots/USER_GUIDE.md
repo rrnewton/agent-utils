@@ -3303,7 +3303,12 @@ listings when the removing process has no egress to the remote. Containment and 
 ancestry are still proven against the checkouts' own objects and the proof's listed tips;
 a remote no proof covers refuses by name; salvage pushes refuse under a proof (local
 bundles still work); stale proofs (over 600 seconds) refuse before any write. Produce
-proofs where egress works with `wrkslots capture-remote-proof`. The option does not
+proofs where egress works with `wrkslots capture-remote-proof`. A proof file is
+caller-supplied evidence: its provenance (captured from the real remote, for the
+checkout's own remote URL, inside the freshness window) is the caller's
+responsibility, and a forged proof can only misstate what the remote holds --
+loss stays bounded because unproven work still salvages locally and every
+containment judgement runs against the checkout's own objects. The option does not
 apply to validation removal (`--validate-complete`), which still fetches.
 
 The journal names the worktree by device, inode and file handle. These name the same directory
