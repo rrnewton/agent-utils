@@ -4074,3 +4074,51 @@ def test_a_failed_layout_switch_puts_back_only_the_records_it_dropped(
     after = worktreesimage.load_bind_records(control)
     assert set(after) == {"s1", "s9"}
     assert after["s1"].subvolume == "s1"
+
+def test_run_wraps_privileged_commands_in_host_namespace(monkeypatch) -> None:
+    seen: list[tuple] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
+    monkeypatch.setattr(worktreesimage.privexec, "refusal", lambda *a, **k: None)
+    monkeypatch.setattr(worktreesimage.subprocess, "run", fake_run)
+    worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
+    assert seen[0][:8] == (
+        "systemd-run",
+        "--user",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "-p",
+        "PrivateMounts=no",
+        "--",
+    )
+    assert seen[0][8:11] == ("sudo", "-n", "mount")
+    seen.clear()
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
+    assert seen[0][:3] == ("sudo", "-n", "mount")
+    seen.clear()
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
+    worktreesimage._run(["true"], timeout=5)
+    assert seen[0] == ("true",)
+
+
+def test_host_mount_table_reads_host_namespace(monkeypatch) -> None:
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
+    host_entries = [object()]
+    seen: list[str] = []
+
+    def fake_table(path=Path("/proc/self/mountinfo")):
+        seen.append(str(path))
+        return host_entries
+
+    monkeypatch.setattr(worktreesimage.slotimage, "mount_table", fake_table)
+    assert worktreesimage.host_mount_table() is host_entries
+    assert seen == ["/proc/1/mountinfo"]
+    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    worktreesimage.host_mount_table()
+    assert seen[-1] == "/proc/self/mountinfo"

@@ -33,9 +33,44 @@ fn spec_refusal(argv: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option
     crate::privexec::refusal_with(argv, "wrkslotsd image_dispatch::SubprocessRunner", env)
 }
 
+pub(crate) fn in_host_mount_namespace() -> bool {
+    let link = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok();
+    match (link("self"), link("1")) {
+        (Some(own), Some(host)) => own == host,
+        _ => true,
+    }
+}
+
+/// Privileged specs run in the host mount namespace: executed in a
+/// caller's private namespace, a bind's make-private privatises only
+/// the caller's copy and the host copy stays shared. The
+/// user-manager service joins the host namespace (PrivateMounts=no).
+fn host_namespace_argv(argv: &[String]) -> Vec<String> {
+    wrap_host_namespace(argv, in_host_mount_namespace())
+}
+
+fn wrap_host_namespace(argv: &[String], in_host: bool) -> Vec<String> {
+    if in_host || !crate::privexec::runs_sudo(argv) {
+        return argv.to_vec();
+    }
+    let mut wrapped = vec![
+        "systemd-run".to_string(),
+        "--user".to_string(),
+        "--wait".to_string(),
+        "--pipe".to_string(),
+        "--collect".to_string(),
+        "-p".to_string(),
+        "PrivateMounts=no".to_string(),
+        "--".to_string(),
+    ];
+    wrapped.extend(argv.iter().cloned());
+    wrapped
+}
+
 impl PrivilegedRunner for SubprocessRunner {
     fn run(&self, spec: &CommandSpec) -> Result<RunOutcome> {
-        let Some((program, args)) = spec.argv.split_first() else {
+        let argv = host_namespace_argv(&spec.argv);
+        let Some((program, args)) = argv.split_first() else {
             return Err("cannot run an empty command".to_string());
         };
         // #2685: every privileged spec (sudo, possibly wrapped) asks the
@@ -179,8 +214,20 @@ pub(crate) fn tool_paths() -> Result<crate::image_ops::ToolPaths> {
     })
 }
 
+pub(crate) fn host_mount_entries() -> Vec<MountEntry> {
+    mount_entries()
+}
+
 fn mount_entries() -> Vec<MountEntry> {
-    std::fs::read_to_string("/proc/self/mountinfo")
+    // Bind truth lives in the host namespace: read pid 1's table
+    // when this process sits in a private namespace.
+    let path = if in_host_mount_namespace() {
+        "/proc/self/mountinfo"
+    } else {
+        "/proc/1/mountinfo"
+    };
+    std::fs::read_to_string(path)
+        .or_else(|_| std::fs::read_to_string("/proc/self/mountinfo"))
         .map(|text| parse_mountinfo(&text))
         .unwrap_or_default()
 }
@@ -1573,5 +1620,32 @@ mod privexec_tests {
         assert_eq!(super::spec_refusal(&wrapped, &opted_in), None);
         // A test build refuses even without the marker.
         assert!(super::spec_refusal(&wrapped, &|_key: &str| None).is_some());
+    }
+
+    /// S13: a privileged spec outside the host namespace is wrapped
+    /// in the user-manager service form; inside it, or unprivileged,
+    /// it runs bare.
+    #[test]
+    fn privileged_specs_wrap_for_host_namespace() {
+        let sudo = argv(&["sudo", "-n", "mount", "--bind", "a", "b"]);
+        let wrapped = super::wrap_host_namespace(&sudo, false);
+        assert_eq!(
+            &wrapped[..8],
+            argv(&[
+                "systemd-run",
+                "--user",
+                "--wait",
+                "--pipe",
+                "--collect",
+                "-p",
+                "PrivateMounts=no",
+                "--",
+            ])
+            .as_slice()
+        );
+        assert_eq!(&wrapped[8..], sudo.as_slice());
+        assert_eq!(super::wrap_host_namespace(&sudo, true), sudo);
+        let plain = argv(&["fstrim", "/m"]);
+        assert_eq!(super::wrap_host_namespace(&plain, false), plain);
     }
 }

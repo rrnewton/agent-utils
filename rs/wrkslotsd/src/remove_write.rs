@@ -58,15 +58,20 @@ type Result<T> = std::result::Result<T, String>;
 /// The mount-table entry mounted exactly at `path`, mirroring the
 /// Python `_mount_entry_at` (#1318).
 fn mount_entry_at(path: &Path) -> Option<crate::image_mounts::MountEntry> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-    let entries = crate::image_mounts::parse_mountinfo(&text);
+    let entries = crate::image_dispatch::host_mount_entries();
     crate::image_mounts::top_entry(path, &entries).cloned()
 }
 
 /// The mount ID of the mount at `path` in this namespace, mirroring
 /// Python `mount_id_at` for the bind record written after a relocation.
 fn mount_id_at(path: &Path) -> Option<i64> {
-    let text = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let text = if crate::image_dispatch::in_host_mount_namespace() {
+        std::fs::read_to_string("/proc/self/mountinfo").ok()?
+    } else {
+        std::fs::read_to_string("/proc/1/mountinfo")
+            .or_else(|_| std::fs::read_to_string("/proc/self/mountinfo"))
+            .ok()?
+    };
     let target = crate::image_mounts::normalize_absolute(path);
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();

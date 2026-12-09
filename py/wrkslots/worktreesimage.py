@@ -381,7 +381,7 @@ def classify_mount(
 ) -> str:
     """Classify the slots directory's mount state from a mount table.
 
-    Pure: callers supply the table (``slotimage.mount_table()`` in
+    Pure: callers supply the table (``host_mount_table()`` in
     production, fixtures in tests) and the directory facts, so every
     state in the design's table is testable without a real mount.
     """
@@ -416,7 +416,7 @@ def current_state(root: Path, worktrees: Path, settings: WorktreesImageSettings)
         except OSError:
             empty = False
     return classify_mount(
-        mount_dir, slotimage.mount_table(), slots_dir_exists=exists, slots_dir_empty=empty
+        mount_dir, host_mount_table(), slots_dir_exists=exists, slots_dir_empty=empty
     )
 
 
@@ -490,7 +490,7 @@ def validate_external_dir(slots_dir: Path) -> Path:
 
 
 def _mounted_at(point: Path) -> bool:
-    return any(entry.mount_point == point for entry in slotimage.mount_table())
+    return any(entry.mount_point == point for entry in host_mount_table())
 
 
 def ensure_validate_bind(slots_dir: Path) -> None:
@@ -543,7 +543,7 @@ def ensure_image_mounted(
         quick_dir = image_mount_dir(control)
         if quick_dir.is_dir() and classify_mount(
             quick_dir,
-            slotimage.mount_table(),
+            host_mount_table(),
             slots_dir_exists=True,
             slots_dir_empty=next(quick_dir.iterdir(), None) is None,
         ) == MOUNTED:
@@ -557,7 +557,7 @@ def ensure_image_mounted(
         mount_dir.mkdir(parents=True, exist_ok=True)
         state = classify_mount(
             mount_dir,
-            slotimage.mount_table(),
+            host_mount_table(),
             slots_dir_exists=True,
             slots_dir_empty=next(mount_dir.iterdir(), None) is None,
         )
@@ -584,10 +584,47 @@ def ensure_image_mounted(
 _SUDO_TIMEOUT_SECONDS = 120.0
 
 
+def _in_host_mount_namespace() -> bool:
+    """Whether this process already sits in the host mount namespace."""
+
+    try:
+        return os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt")
+    except OSError:
+        return True
+
+
+def host_mount_table() -> list[slotimage.MountEntry]:
+    """The host namespace's mount table (pid 1's view).
+
+    Bind truth lives in the host namespace: a bind made private in a
+    caller's private namespace stays shared in the host table, so
+    every classification, peer-view and unmount decision here reads
+    the host table (#1733 namespace form). Falls back to this
+    process's table when pid 1's is unreadable.
+    """
+
+    if _in_host_mount_namespace():
+        return slotimage.mount_table()
+    try:
+        return slotimage.mount_table(Path("/proc/1/mountinfo"))
+    except slotimage.ImageError:
+        return slotimage.mount_table()
+
+
 def _run(
     argv: list[str], *, sudo: bool = False, timeout: float | None = None
 ) -> subprocess.CompletedProcess[str]:
     command = (["sudo", "-n"] if sudo else []) + argv
+    if sudo and not _in_host_mount_namespace():
+        # Mount operations must land in the host namespace: executed
+        # in a caller's private namespace, a bind's make-private
+        # privatises only the caller's copy and the host copy stays
+        # shared. The user-manager service joins the host namespace
+        # (PrivateMounts=no), exactly the back-out form.
+        command = [
+            "systemd-run", "--user", "--wait", "--pipe", "--collect",
+            "-p", "PrivateMounts=no", "--", *command,
+        ]
     if sudo:
         refused = privexec.refusal(command, "worktreesimage._run")  # #2685
         if refused is not None:
@@ -804,7 +841,7 @@ def mount_image(
     direct = settings is not None and settings.direct
     state = classify_mount(
         mount_point,
-        slotimage.mount_table(),
+        host_mount_table(),
         slots_dir_exists=mount_point.is_dir(),
         slots_dir_empty=(next(mount_point.iterdir(), None) is None if mount_point.is_dir() else True),
     )
@@ -1393,7 +1430,7 @@ def make_private(
     is exactly how foreign namespaces came to hold pinning copies.
     """
 
-    table = slotimage.mount_table() if entries is None else entries
+    table = host_mount_table() if entries is None else entries
     for view in peer_views(target, table):
         _run(["mount", "--make-private", str(view)], sudo=True)
 
@@ -1525,7 +1562,7 @@ def scan_mount_holders(
     """
 
     root = _PROC_ROOT if proc_root is None else proc_root
-    table = slotimage.mount_table() if entries is None else entries
+    table = host_mount_table() if entries is None else entries
     top = _top_entry(target, table)
     views = set(peer_views(target, table))
     try:
@@ -1656,7 +1693,7 @@ def unmount_bind(
     last_error: WorktreesImageError | None = None
     for attempt in range(max(1, attempts)):
         try:
-            table = slotimage.mount_table()
+            table = host_mount_table()
         except slotimage.ImageError:
             table = []
         views = peer_views(target, table)
@@ -1671,7 +1708,7 @@ def unmount_bind(
                 # table entry at all (a stubbed table in tests) the
                 # target is still unmounted unconditionally.
                 try:
-                    fresh = slotimage.mount_table()
+                    fresh = host_mount_table()
                 except slotimage.ImageError:
                     fresh = table
                 mounted = {entry.mount_point for entry in fresh}
@@ -1719,7 +1756,7 @@ def unmount_bind_once(target: Path) -> list[Path]:
     """
 
     try:
-        table = slotimage.mount_table()
+        table = host_mount_table()
     except slotimage.ImageError as exc:
         raise WorktreesImageError(f"cannot read the mount table: {exc}") from exc
     views = peer_views(target, table)
@@ -1736,7 +1773,7 @@ def unmount_bind_once(target: Path) -> list[Path]:
         # "nothing mounted, nothing beneath" check decides.
         for _layer in range(UNMOUNT_ONCE_LAYERS):
             try:
-                fresh = {entry.mount_point for entry in slotimage.mount_table()}
+                fresh = {entry.mount_point for entry in host_mount_table()}
             except slotimage.ImageError:
                 fresh = mounted if not unmounted else set()
             if view not in fresh:
@@ -1765,7 +1802,7 @@ def unmount_point_once(path: Path) -> None:
     """
 
     try:
-        mounted = {entry.mount_point for entry in slotimage.mount_table()}
+        mounted = {entry.mount_point for entry in host_mount_table()}
     except slotimage.ImageError as exc:
         raise WorktreesImageError(f"cannot read the mount table: {exc}") from exc
     if path not in mounted:
@@ -1786,7 +1823,7 @@ def bind_identity(target: Path) -> tuple[str, str] | None:
     """``(MAJOR:MINOR, root)`` of the mount at ``target`` in this namespace."""
 
     try:
-        table = slotimage.mount_table()
+        table = host_mount_table()
     except slotimage.ImageError:
         return None
     top = _top_entry(target, table)
@@ -2057,11 +2094,19 @@ def hold_reclaim_marker(control: Path, slot: str, *, writer: str) -> Iterator[Re
             os.close(descriptor)
 
 
-def mount_id_at(mount_point: Path, mountinfo: Path = Path("/proc/self/mountinfo")) -> int | None:
+def mount_id_at(mount_point: Path, mountinfo: Path | None = None) -> int | None:
     """The mount ID of the topmost mount at ``mount_point``, or None."""
 
     try:
-        if mountinfo == Path("/proc/self/mountinfo"):
+        if mountinfo is None and _in_host_mount_namespace():
+            text = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
+        elif mountinfo is None:
+            # The bind was made in the host namespace; its mount ID
+            # lives in that namespace's table.
+            text = Path("/proc/1/mountinfo").read_text(
+                encoding="utf-8", errors="surrogateescape"
+            )
+        elif mountinfo == Path("/proc/self/mountinfo"):
             text = supervise.read_self_mountinfo(slotimage.MOUNTINFO_BYTES_LIMIT)
         else:
             text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
@@ -2176,7 +2221,7 @@ def doubled_bind_targets(
 
     records = load_bind_records(control)
     try:
-        entries = slotimage.mount_table()
+        entries = host_mount_table()
     except slotimage.ImageError:
         return []
     doubled: list[dict[str, object]] = []
@@ -2238,7 +2283,7 @@ def _collapse_slot(
 ) -> None:
     target = Path(record.target) if record.target else slots_dir / slot
     layers = [
-        entry for entry in slotimage.mount_table() if entry.mount_point == target
+        entry for entry in host_mount_table() if entry.mount_point == target
     ]
     if len(layers) < 2:
         return
@@ -2274,7 +2319,7 @@ def _collapse_slot(
         while removed < max_removals:
             fresh = [
                 entry
-                for entry in slotimage.mount_table()
+                for entry in host_mount_table()
                 if entry.mount_point == target
             ]
             if len(fresh) < 2:
@@ -2303,7 +2348,7 @@ def _collapse_slot(
             removed += 1
         remaining = [
             entry
-            for entry in slotimage.mount_table()
+            for entry in host_mount_table()
             if entry.mount_point == target
         ]
         if (
@@ -2552,7 +2597,7 @@ def ensure_binds(
     # waits on the records lock; the lock is taken, and everything
     # re-read inside it, only when a bind or a privatise is missing.
     unlocked_records = load_bind_records(control)
-    unlocked_entries = slotimage.mount_table()
+    unlocked_entries = host_mount_table()
     if not _binds_need_locked_pass(
         control, mount_dir, slots_dir, unlocked_records, unlocked_entries
     ):
@@ -2571,7 +2616,7 @@ def ensure_binds(
     # pass's one mount-table snapshot, right before any bind.
     with _records_lock(control):
         records = load_bind_records(control)
-        entries = slotimage.mount_table()
+        entries = host_mount_table()
         mounted_points = {entry.mount_point for entry in entries}
         journaled = removal_journaled_slots(control)
         for slot in sorted(records):
