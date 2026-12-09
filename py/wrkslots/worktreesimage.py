@@ -563,6 +563,14 @@ def ensure_image_mounted(
         )
         if state == MOUNTED:
             return
+        if not settings.image_file(root).is_file():
+            # A missing image file can only fail to mount; classify
+            # without reaching sudo (#2685: a read of the classified
+            # state, e.g. doctor on a fixture, must not run a
+            # privileged mount attempt).
+            raise WorktreesImageError(
+                f"worktrees image file is missing: {settings.image_file(root)}"
+            )
         _run(
             ["mount", "-o", "loop,compress=zstd:3,noatime", str(settings.image_file(root)), str(mount_dir)],
             sudo=True,

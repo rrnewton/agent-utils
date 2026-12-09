@@ -571,6 +571,12 @@ fn box_kind(entries: &[MountEntry]) -> crate::image_ops::BoxKind {
 /// (host-routed from a coordinator box).
 fn sudo_available(tools: &crate::image_ops::ToolPaths, kind: crate::image_ops::BoxKind) -> bool {
     let argv = vec![tools.sudo.clone(), "-n".to_string(), "true".to_string()];
+    let env = |key: &str| std::env::var(key).ok();
+    if crate::privexec::refusal_probe_with(&argv, "wrkslotsd image_dispatch::sudo_available", &env)
+        .is_some()
+    {
+        return false;
+    }
     let Ok(argv) = crate::image_ops::host_argv(tools, &argv, kind, true) else {
         return false;
     };

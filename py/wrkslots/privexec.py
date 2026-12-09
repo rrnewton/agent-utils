@@ -41,13 +41,22 @@ class Refused(RuntimeError):
 
 
 def refusal(
-    argv: Sequence[str], site: str, environ: Mapping[str, str] | None = None
+    argv: Sequence[str],
+    site: str,
+    environ: Mapping[str, str] | None = None,
+    *,
+    record: bool = True,
 ) -> str | None:
     """The refusal for running ``argv`` (a sudo command) at ``site``, or None to proceed.
 
     Refuses only in a test run (``WRKSLOTS_TEST_NO_SUDO=1``) without the
     ``WRKSLOTS_ALLOW_ROOT_TESTS=1`` opt-in. A refusal is also recorded in the
     canary log. The caller raises its own error type with the returned text.
+
+    ``record=False`` is for availability probes (``sudo_available``):
+    asking the policy and backing off is the compliant behaviour the
+    guard exists to force, so a probe refusal is not a canary entry.
+    Execution sites keep the default and record.
     """
 
     env = os.environ if environ is None else environ
@@ -56,7 +65,8 @@ def refusal(
     shown = list(argv[:_ARGV_SHOWN])
     more = len(argv) - len(shown)
     command = shlex.join(shown) + (f" ... ({more} more)" if more > 0 else "")
-    _record(shown, site, env)
+    if record:
+        _record(shown, site, env)
     return (
         f"privileged-exec-refused: {site} would run sudo ({command}) inside a test run "
         f"({NO_SUDO_ENV}=1); state: nothing ran. remedy: root tests run only where the "

@@ -33,7 +33,18 @@ pub(crate) fn refusal_with(
     site: &str,
     env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    refusal_in(argv, site, env, cfg!(test))
+    refusal_in(argv, site, env, cfg!(test), true)
+}
+
+/// `refusal_with` for availability probes: asking the policy and
+/// backing off is the compliant behaviour the guard forces, so a
+/// probe refusal records no canary entry (execution sites record).
+pub(crate) fn refusal_probe_with(
+    argv: &[String],
+    site: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    refusal_in(argv, site, env, cfg!(test), false)
 }
 
 /// `refusal_with`, with whether this is a test build made explicit.
@@ -42,6 +53,7 @@ fn refusal_in(
     site: &str,
     env: &dyn Fn(&str) -> Option<String>,
     test_build: bool,
+    record_entry: bool,
 ) -> Option<String> {
     let env_marked = env(NO_SUDO_ENV).as_deref() == Some("1");
     if !(test_build || env_marked) || env(ALLOW_ENV).as_deref() == Some("1") {
@@ -62,7 +74,9 @@ fn refusal_in(
     if more > 0 {
         command.push_str(&format!(" ... ({more} more)"));
     }
-    record(&shown, site, env);
+    if record_entry {
+        record(&shown, site, env);
+    }
     Some(format!(
         "privileged-exec-refused: {site} would run sudo ({command}) {context}; state: \
          nothing ran. remedy: root tests run only where the owner allows it, with \
@@ -123,18 +137,28 @@ mod tests {
     #[test]
     fn production_and_the_opt_in_proceed() {
         let command = argv(&["sudo", "-n", "true"]);
-        assert_eq!(refusal_in(&command, "site", &lookup(&[]), false), None);
+        assert_eq!(
+            refusal_in(&command, "site", &lookup(&[]), false, true),
+            None
+        );
         assert_eq!(
             refusal_in(
                 &command,
                 "site",
                 &lookup(&[(NO_SUDO_ENV, "1"), (ALLOW_ENV, "1")]),
-                false
+                false,
+                true
             ),
             None
         );
         assert_eq!(
-            refusal_in(&command, "site", &lookup(&[(NO_SUDO_ENV, "0")]), false),
+            refusal_in(
+                &command,
+                "site",
+                &lookup(&[(NO_SUDO_ENV, "0")]),
+                false,
+                true
+            ),
             None
         );
     }
@@ -183,6 +207,31 @@ mod tests {
         assert_eq!(recorded["site"], "wrkslotsd example");
         assert_eq!(recorded["test"], "t::x");
         assert_eq!(recorded["argv"][4], "a b");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_probe_refusal_records_no_canary() {
+        let dir = std::env::temp_dir().join(format!("privexec-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("canary.jsonl");
+        let _ = std::fs::remove_file(&log);
+        let log_text = log.to_string_lossy().into_owned();
+        let command = argv(&["sudo", "-n", "true"]);
+        let text = refusal_probe_with(
+            &command,
+            "wrkslotsd probe",
+            &lookup(&[(NO_SUDO_ENV, "1"), (CANARY_ENV, &log_text)]),
+        )
+        .unwrap();
+        assert!(
+            text.contains("privileged-exec-refused: wrkslotsd probe"),
+            "{text}"
+        );
+        assert!(
+            !log.exists(),
+            "a probe refusal must not record a canary entry"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

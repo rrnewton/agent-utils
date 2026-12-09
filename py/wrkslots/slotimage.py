@@ -750,7 +750,7 @@ def sudo_available() -> bool:
     """Whether `sudo -n` works without a password prompt (where image mounts run)."""
 
     probe = [shutil.which("sudo") or "sudo", "-n", "true"]
-    if privexec.refusal(probe, "slotimage.sudo_available") is not None:
+    if privexec.refusal(probe, "slotimage.sudo_available", record=False) is not None:
         return False  # #2685: a test run never probes sudo; it is unavailable here
     try:
         argv = _host_argv(probe)

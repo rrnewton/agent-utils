@@ -153,6 +153,24 @@ def test_settings_refuse_bad_values(value: dict[str, object]) -> None:
         worktreesimage.settings_from_obj(value)
 
 
+def test_ensure_image_mounted_missing_file_reaches_no_sudo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A missing image file classifies without a privileged mount attempt (#2685)."""
+
+    def forbidden(*_args: object, **_kwargs: object) -> object:
+        raise AssertionError("ensure_image_mounted reached _run for a missing image file")
+
+    monkeypatch.setattr(worktreesimage, "_run", forbidden)
+    settings = worktreesimage.settings_from_obj(
+        {"path": "wt.img", "size_bytes": 2147483648}
+    )
+    with pytest.raises(worktreesimage.WorktreesImageError, match="image file is missing"):
+        worktreesimage.ensure_image_mounted(
+            tmp_path, tmp_path / "worktrees", settings, tmp_path / "worktrees"
+        )
+
+
 def test_classify_mount_states(tmp_path: Path) -> None:
     slots = tmp_path / "slots"
     assert (

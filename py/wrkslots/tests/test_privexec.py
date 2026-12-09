@@ -79,6 +79,19 @@ def test_the_policy_proceeds_in_production_and_with_the_opt_in(tmp_path: Path) -
     assert not log.exists()
 
 
+def test_a_probe_refusal_records_no_canary(tmp_path: Path) -> None:
+    """Availability probes ask the policy and back off: no canary entry."""
+
+    log = tmp_path / "canary.jsonl"
+    env = {privexec.NO_SUDO_ENV: "1", privexec.CANARY_ENV: str(log)}
+    text = privexec.refusal(["sudo", "-n", "true"], "slotimage.sudo_available", env, record=False)
+    assert text is not None and "privileged-exec-refused" in text
+    assert not log.exists()
+    # The default (execution sites) still records.
+    assert privexec.refusal(["sudo", "-n", "true"], "slotimage._run", env) is not None
+    assert len(_entries(log)) == 1
+
+
 def test_the_policy_refuses_in_a_test_run_with_the_rust_words(tmp_path: Path) -> None:
     """The same text as rs/wrkslotsd/src/privexec.rs's unit test."""
 
@@ -143,7 +156,9 @@ def test_slot_image_exec_points_and_probe_refuse_before_anything_runs(
     with pytest.raises(slotimage.ImageError, match=_starts("slotimage.trim")):
         slotimage.trim(image)  # type: ignore[arg-type]
     sites = [entry["site"] for entry in _entries(canary)]
-    assert sites == ["slotimage._run", "slotimage.sudo_available", "slotimage.trim"]
+    # The probe (sudo_available) asked the policy and backed off, so it
+    # records no canary entry; only the execution sites record.
+    assert sites == ["slotimage._run", "slotimage.trim"]
     # An unprivileged command passes the exec point untouched.
     with pytest.raises(AssertionError, match="exec path was reached"):
         slotimage._run(["losetup", "--list"])
