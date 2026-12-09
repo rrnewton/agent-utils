@@ -350,3 +350,13 @@ def test_text_report_has_the_nightly_sections(tmp_path: Path) -> None:
     for section in ("Active:", "Paused waiting trigger:", "Alarms:", "Warnings:",
                     "Orphans:", "Diff: no baseline given", "stale_progress", "orphan_lane"):
         assert section in done.stdout
+
+
+def test_single_tracker_mirror_is_quiet(tmp_path: Path) -> None:
+    tracker = tmp_path / "own"
+    _record(tracker, "a.md", hosts=("primary", "secondary"),
+            extra=("mirror: single-tracker",))
+    done = _run(tmp_path, [tracker], [_agents(tmp_path, "primary", [_agent("lane-a")]),
+                                      _agents(tmp_path, "secondary", [_agent("lane-a")])])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _report(done)["warnings"] == []

@@ -22,7 +22,7 @@ priority_source: coordinator
 state: active
 coordinator: coordinator
 hosts: [primary host]
-lanes: [daemons]
+lanes: [daemons, reviewer-2743b]
 last_progress: '2026-12-09: bridge deduplication is live, and the bridge restarted clean.'
 next_step: '#2950 gate and landing, the #2874 fix round, and the #2953 gate.'
 stop_condition: 'The queue is empty.'

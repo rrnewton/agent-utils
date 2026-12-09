@@ -28,6 +28,7 @@ next_step: 'Owner word on the catalogue, then the first real leaf task.'
 stop_condition: 'Owner verdict on the mode.'
 resume_trigger: ''
 closure: ''
+mirror: single-tracker
 notes: 'Interim workstream record seeded per #2954 workstream-registry; epic with a workstream label until the tracker accepts the workstream type. Renamed from the seed slug so no host is named.'
 ```
 

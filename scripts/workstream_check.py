@@ -485,7 +485,7 @@ def check(records: list[Record], registries: dict[str, dict[str, Agent]],
             alarms.append(_note("stale_progress", record,
                                 f"last progress {record.progress_date.isoformat()} (Eastern), "
                                 f"today {today.isoformat()}; yesterday or today would be fresh"))
-        if len(record.hosts) > 1 and not any(r.mirror_of == record.id for r in records):
+        if len(record.hosts) > 1 and record.fields.get("mirror") != "single-tracker" and not any(r.mirror_of == record.id for r in records):
             warnings.append(_note("active_without_mirror_stub", record,
                                   f"active on {len(record.hosts)} hosts "
                                   f"({', '.join(record.hosts)}) with no mirror stub"))

@@ -28,6 +28,7 @@ next_step: 'The async gate terminal row, then the #2846 page wave on the server 
 stop_condition: 'Owner reprioritizes.'
 resume_trigger: ''
 closure: ''
+mirror: single-tracker
 notes: 'Interim workstream record seeded per #2954 workstream-registry; epic with a workstream label until the tracker accepts the workstream type. Page lanes also run on a secondary host.'
 ```
 
