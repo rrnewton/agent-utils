@@ -12113,6 +12113,24 @@ mod tests {
     }
 
     #[test]
+    fn embedded_chat_guides_teach_no_direct_slack_read() {
+        // `#1698`: reads go through vibe-talk or bridge state; the bridge's own
+        // internal calls are described without an agent recipe to copy.
+        for guide in [crate::CHAT_USER_GUIDE, crate::CHAT_QUICKSTART] {
+            for direct in [
+                "slack.user describe",
+                "slack.message list",
+                "slack.file download",
+                "slack.conversation members",
+            ] {
+                assert!(!guide.contains(direct), "a guide still teaches {direct:?}");
+            }
+        }
+        assert!(crate::CHAT_USER_GUIDE.contains("vibe-talk file --file-id="));
+        assert!(crate::CHAT_USER_GUIDE.contains("#1695"));
+    }
+
+    #[test]
     fn chat_open_thread_parses_agent_and_exactly_one_input_shape() {
         let parsed = Cli::try_parse_from([
             "agentctl",

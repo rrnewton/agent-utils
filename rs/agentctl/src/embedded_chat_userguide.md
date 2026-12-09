@@ -184,7 +184,10 @@ above the current maximum is refused before any grant is written.
 Supply raw provider sender IDs, such as Slack `U…` IDs. With a helper supporting
 `resolve_sender`, names and emails are resolved first and only IDs are saved.
 Without a directory-capable helper, use IDs directly; for the bundled Slack
-client, find one with `slack.user describe --user <unixname|email|ID>`.
+client, supply the raw ID from a message the bridge already delivered
+(`agentctl chat thread`) or from the operator; a server-backed directory
+read is `#1695`, and until it lands no agent looks a person up against
+Slack directly (`#1698`).
 An unresolved Slack name or email is refused before any grant is saved.
 `--all-members` requires `list_members` support: it enumerates the current
 members of every configured channel and writes one grant per ID, listing them
@@ -333,8 +336,7 @@ that missing capability at each subscription start.
 The rejection event carries only channel, message and sender IDs plus a reason;
 it creates no request, reply route or prompt. Before writing a reaction, the
 Slack helper looks up that exact author with
-`slack.user describe --user=ID --columns=user_id,is_bot --output=json` and
-requires boolean `is_bot=false`. Bot accounts, apps, the bridge's own replies,
+its own configured client and requires boolean `is_bot=false`. Bot accounts, apps, the bridge's own replies,
 and unknown or ambiguous author data receive no reaction. Stream `app_id` and
 `bot_id` annotations alone do not identify the author as human. A failed lookup
 never proceeds to a reaction.
@@ -3110,8 +3112,9 @@ The rescan, separate from the tail, delivers them. Every
 has caught up (it has written a heartbeat, delivered an event or proved a
 position, or ten minutes have passed), the plugin lists the channel's top-level
 history from the last `rescan_window_seconds` (a day by default) with
-`slack.message list --content-format=mrkdwn`, as the same member the tail runs
-as. It also lists the replies of each thread in that history whose newest reply
+its own configured client, as the same member the tail runs as. That listing
+is the bridge's alone: an agent reads messages through `agentctl chat
+thread` or `vibe-talk search`, never against Slack (`#1698`). It also lists the replies of each thread in that history whose newest reply
 it has not yet listed, and of each thread the stream carried a reply in during
 the last 30 minutes whose root is older than that history, and of each watched
 thread (below) whose root is older than that history. A thread whose
@@ -3140,7 +3143,9 @@ The command resolves the vibe-talk binary as `$VIBE_TALK_BIN`, else the Slack
 instance release under the user home (it is not assumed on `PATH`), and the
 command itself finds the server configuration by the documented discovery
 candidates, so it runs as printed from any directory. The running server
-fetches and caches the file; no Slack client runs per agent. The provider payload
+fetches a file once for authorised readers and caches it in memory; no Slack
+client runs per agent, and no Slack credential, signed URL or
+`cli_environment` value reaches the agent. The provider payload
 also carries `file_ids` and, for a rescued message, `delivered_by: "rescan"`.
 
 A message is delivered once whichever way it comes. The plugin keeps

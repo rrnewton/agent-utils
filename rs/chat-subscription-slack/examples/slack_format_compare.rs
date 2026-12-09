@@ -93,8 +93,8 @@ fn main() -> ExitCode {
              the vendor CLI's `slack.message send --channel-id={channel} --markdown=file://FILE --as=<APP>` and \
              with the converted mrkdwn from this harness's dry-run output via \
              `--slack-mrkdwn=file://-`, then read back with \
-             the vendor CLI's `slack.message list --channel-id={channel} --columns=message_ts,content \
-             --content-format=text` and compare blank lines, tables, headings and links"
+             `vibe-talk search` against the running server (or the channel in \
+             vibe-talk itself; #1698, never a direct Slack read) and compare blank lines, tables, headings and links"
         );
         return ExitCode::from(2);
     }

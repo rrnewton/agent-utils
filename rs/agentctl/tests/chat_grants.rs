@@ -203,7 +203,7 @@ fn slack_names_without_a_directory_are_refused_before_writing_and_raw_ids_work()
         ] {
             let run = scratch.chat("grant", &[unresolved, "--for", "1h"]);
             failed(&run, 1, "provider ID");
-            assert!(run.stderr.contains("slack.user describe"), "{}", run.stderr);
+            assert!(run.stderr.contains("#1695"), "{}", run.stderr);
             assert!(!scratch.state.join("grants.json").exists());
             assert_eq!(fs::read(&path).expect("unchanged configuration"), before);
         }

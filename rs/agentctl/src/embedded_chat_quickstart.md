@@ -94,8 +94,10 @@ directory.
    a positive whole number followed by `s`, `m`, `h`, `d` or `w`. The default
    maximum is 30 days (`max_grant_seconds`); `grant-limit` changes it in the
    existing state. Names require a directory-capable outbound helper; raw
-   provider IDs work without one. For Slack, find an ID with
-   `slack.user describe --user <unixname|email|ID>`. `--all-members` uses the
+   provider IDs work without one. For Slack, take an ID from
+   a message the bridge already delivered; a server-backed directory read
+   is `#1695`, and no agent looks a person up against Slack directly
+   (`#1698`). `--all-members` uses the
    helper to enumerate every configured channel and lists separate grants for
    its current members; later joiners get no permission. The running service
    refreshes its subscription after its current provider item or heartbeat.

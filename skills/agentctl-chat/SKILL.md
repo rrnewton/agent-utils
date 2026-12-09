@@ -211,6 +211,15 @@ reach nobody. Reply with that command, once per reply, and confirm with
 `agentctl chat sent`. The bridge told your parent coordinator once that the
 owner is talking to you directly; work the thread as your own.
 
+## Reads go through vibe-talk or bridge state
+
+Never read Slack directly (`#1698`): a thread is `agentctl chat thread`,
+history and search are `vibe-talk search`, a shared file is
+`vibe-talk file --file-id=F… --channel-id=C… --output-path=DIR` (`#1697`),
+and a person is named by the ID a delivered message already carries until
+the server-backed directory read (`#1695`) lands. Write recipes stay only
+where the single-writer bridge keeps them.
+
 ## Find a prior discussion
 
 When the owner asks where something was discussed, or to link the prior messages about a
