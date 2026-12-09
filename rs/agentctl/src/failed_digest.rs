@@ -86,7 +86,7 @@ pub fn may_have_arrived(error: &str) -> bool {
 }
 
 pub(crate) fn sender_of(document: &serde_json::Map<String, Value>, text: &str) -> String {
-    for key in ["sender", "from"] {
+    for key in ["sender_agent", "sender", "from"] {
         if let Some(sender) = document.get(key).and_then(Value::as_str) {
             if !sender.trim().is_empty() {
                 return sender.to_owned();

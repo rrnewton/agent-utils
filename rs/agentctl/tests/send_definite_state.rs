@@ -272,3 +272,193 @@ fn the_receipt_reports_each_end_of_a_prompt_with_a_definite_exit_status() {
     assert_eq!(code, Some(1), "{document}");
     assert_eq!(document["state"], "unknown", "{document}");
 }
+
+#[test]
+fn enqueue_records_the_recipient_and_the_pending_receipt_names_the_deadline() {
+    // #2874: the item records who it is for (agent + token marker, never the raw token)
+    // and who sent it, at enqueue; the pending receipt names the deadline it ends at.
+    let scratch = Scratch::new("stamps");
+    scratch.queue_only("m-stamped", "a stamped prompt");
+    let item: serde_json::Value = serde_json::from_slice(
+        &fs::read(scratch.queue().join("inbox/m-stamped.json")).expect("queued item"),
+    )
+    .expect("item JSON");
+    assert_eq!(item["recipient_agent"], "lane-a", "{item}");
+    assert_eq!(item["sender_agent"], "sender", "{item}");
+    let marker = item["recipient_token"].as_str().unwrap_or_default();
+    assert!(marker.starts_with("sha256:"), "{marker}");
+    assert_eq!(marker.len(), "sha256:".len() + 12, "{marker}");
+    assert!(
+        marker[7..].chars().all(|c| c.is_ascii_hexdigit()),
+        "{marker}"
+    );
+    let raw_token = "00000000000000000000000000000002";
+    assert!(!item.to_string().contains(raw_token), "{item}");
+    let (code, document) = scratch.receipt("m-stamped");
+    assert_eq!(code, Some(75), "{document}");
+    assert_eq!(document["recipient_agent"], "lane-a", "{document}");
+    assert_eq!(document["recipient_token"], marker, "{document}");
+    assert_eq!(document["sender"], "sender", "{document}");
+    let queued_at = item["queued_at"].as_f64().expect("queued_at");
+    let deadline = document["deadline"].as_f64().expect("a deadline");
+    assert!(
+        (deadline - queued_at - 21_600.0).abs() < 2.0,
+        "deadline is queued_at plus the bound: {document}"
+    );
+    assert!(!document.to_string().contains(raw_token), "{document}");
+}
+
+#[test]
+fn status_message_prints_the_receipt_document_with_its_exit_status() {
+    // #2874: `status NAME --message ID` is the same definite state as `receipt`.
+    let scratch = Scratch::new("status-message");
+    scratch.queue_only("m-status", "follow me");
+    let output = scratch.agentctl(&["status", "lane-a", "--message", "m-status"]);
+    assert_eq!(
+        output.status.code(),
+        Some(75),
+        "{}",
+        text_of(&output.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&output.stdout).expect("status JSON");
+    assert_eq!(document["state"], "pending", "{document}");
+    assert_eq!(document["message_id"], "m-status", "{document}");
+    assert!(document["deadline"].is_number(), "{document}");
+    assert!(
+        document["recipient_token"]
+            .as_str()
+            .is_some_and(|marker| marker.starts_with("sha256:")),
+        "{document}"
+    );
+}
+
+#[test]
+fn the_receipt_answers_from_the_archive_after_the_agent_is_stopped() {
+    // #2874: stopping archives the agent; its prompts' receipts answer from the
+    // archive record instead of "unknown agent".
+    let scratch = Scratch::new("archived-receipt");
+    scratch.queue_only("m-archived", "filed before the stop");
+    scratch.settle(
+        "m-archived",
+        "failed",
+        &serde_json::json!({
+            "possibly_submitted": true,
+            "delivery_error": "cannot invoke Herdr: control command was cancelled",
+            "reached_target": "unproven", "reached_pane": "yes",
+            "reached_pane_evidence": "its composer could not be read",
+            "delivery_pane": "w1:p-lane-a"}),
+    );
+    let registry = scratch.root.join("registry");
+    let archive = registry.join("archive/lane-a-00000000000000000000000000000002");
+    fs::create_dir_all(registry.join("archive")).expect("archive directory");
+    fs::rename(registry.join("agents/lane-a"), &archive).expect("archive the agent");
+    let (code, document) = scratch.receipt("m-archived");
+    assert_eq!(code, Some(76), "{document}");
+    assert_eq!(document["state"], "failed", "{document}");
+    assert_eq!(document["archived"], true, "{document}");
+    assert_eq!(document["agent"], "lane-a", "{document}");
+    assert_eq!(document["reached_pane"], "unproven", "{document}");
+    assert!(
+        document["resend"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("same id"),
+        "{document}"
+    );
+    assert!(
+        document["recipient_token"]
+            .as_str()
+            .is_some_and(|marker| marker.starts_with("sha256:")),
+        "{document}"
+    );
+}
+
+#[test]
+fn a_same_id_resend_answers_the_existing_state_and_types_nothing_new() {
+    // #2874: reusing an ID never queues or types a second copy.
+    let scratch = Scratch::new("same-id");
+    // Pending: the resend answers pending; one copy queues.
+    scratch.queue_only("m-same", "only once");
+    let document = scratch.queue_only("m-same", "only once");
+    assert_eq!(document["outcome"], "pending", "{document}");
+    assert_eq!(
+        document["pending"],
+        serde_json::json!(["m-same"]),
+        "{document}"
+    );
+    let inbox = scratch.queue().join("inbox");
+    assert_eq!(fs::read_dir(&inbox).expect("inbox").count(), 1);
+    // Delivered: the resend answers delivered.
+    scratch.settle(
+        "m-same",
+        "processed",
+        &serde_json::json!({"delivery_state": "queued", "confirmed_at": 1.0,
+                            "delivery_pane": "w1:p-lane-a"}),
+    );
+    let document = scratch.queue_only("m-same", "only once");
+    assert_eq!(document["outcome"], "delivered", "{document}");
+    assert_eq!(
+        document["delivered"],
+        serde_json::json!(["m-same"]),
+        "{document}"
+    );
+    // A draining send of the delivered id also answers delivered, exit 0.
+    let sent = scratch.agentctl(&["send", "lane-a", "--message-id", "m-same", "only once"]);
+    assert!(sent.status.success(), "{}", text_of(&sent.stderr));
+}
+
+#[test]
+fn a_same_id_resend_of_a_failed_filing_requeues_only_on_proven_non_arrival() {
+    // #2874: the recheck needs the target as it is now. This fixture's herdr answers
+    // nothing, so non-arrival cannot be proved here and the filing stands, answered
+    // with its state; the requeue on proof is covered where a pane can be read
+    // (agent::tests::definite_state).
+    let scratch = Scratch::new("same-id-failed");
+    scratch.queue_only("m-no", "cut before it landed");
+    scratch.settle(
+        "m-no",
+        "failed",
+        &serde_json::json!({
+            "possibly_submitted": true,
+            "delivery_error": "cannot invoke Herdr: control command was cancelled",
+            "reached_target": "proven_not", "reached_pane": "no",
+            "reached_pane_evidence": "nothing was typed", "typing_began": true}),
+    );
+    let sent = scratch.agentctl(&[
+        "send",
+        "lane-a",
+        "--queue-only",
+        "--message-id",
+        "m-no",
+        "cut before it landed",
+    ]);
+    assert_eq!(sent.status.code(), Some(76), "{}", text_of(&sent.stderr));
+    assert!(exists(&scratch.queue().join("failed/m-no.json")));
+    assert!(!exists(&scratch.queue().join("inbox/m-no.json")));
+
+    scratch.queue_only("m-yes", "pasted then cut");
+    scratch.settle(
+        "m-yes",
+        "failed",
+        &serde_json::json!({
+            "possibly_submitted": true,
+            "delivery_error": "cannot invoke Herdr: control command was cancelled",
+            "reached_target": "proven", "reached_pane": "yes",
+            "reached_pane_evidence": "Herdr confirmed the paste",
+            "paste_written_at": 5.0, "typing_began": true}),
+    );
+    let sent = scratch.agentctl(&[
+        "send",
+        "lane-a",
+        "--queue-only",
+        "--message-id",
+        "m-yes",
+        "pasted then cut",
+    ]);
+    assert_eq!(sent.status.code(), Some(76), "{}", text_of(&sent.stderr));
+    let document: serde_json::Value = serde_json::from_slice(&sent.stdout).expect("failure JSON");
+    assert_eq!(document["outcome"], "possibly_submitted", "{document}");
+    assert_eq!(document["still_queued"], false, "{document}");
+    assert!(exists(&scratch.queue().join("failed/m-yes.json")));
+    assert!(!exists(&scratch.queue().join("inbox/m-yes.json")));
+}

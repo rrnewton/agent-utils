@@ -1557,6 +1557,74 @@ fn a_prompt_the_target_never_shows_with_only_an_uncertain_peer_is_unproven_not_a
 }
 
 #[test]
+fn a_vanished_peer_does_not_downgrade_a_delivery_the_target_proves() {
+    // #2875: the peer pane vanishes between the paste and the read-back (Herdr reports
+    // pane_not_found). A vanished pane cannot hold this paste, and the target shows it
+    // where typed input lands: delivered, never quarantined for the peer's absence.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    add_bystander(&fixture);
+    fixture
+        .client
+        .scrollback
+        .lock()
+        .unwrap()
+        .insert("peer".to_owned(), vec![typed(LONG)]);
+    *fixture.client.close_after_effect.lock().unwrap() = Some("peer".to_owned());
+    send(&fixture, "worker", LONG).expect("attributed to the target despite the vanished peer");
+    assert!(failed_documents(&fixture, "worker").is_empty());
+    assert!(fixture.client.keys_sent.lock().unwrap().is_empty());
+}
+
+#[test]
+fn an_unreadable_peer_does_not_override_typed_proof_in_the_target() {
+    // #2875: the peer stays unreadable past the read-back deadline, but the target
+    // shows the prompt where typed input lands: typed proof is judged first and the
+    // unreadable peer cannot downgrade it.
+    TEST_READBACK.with(|limit| limit.set(Some(Duration::from_millis(250))));
+    let fixture = Fixture::new();
+    fixture.start(None);
+    add_bystander(&fixture);
+    *fixture.client.fail_scrollback_after_effect.lock().unwrap() =
+        Some(("peer".to_owned(), usize::MAX));
+    send(&fixture, "worker", LONG).expect("typed proof stands over the unreadable peer");
+    assert!(failed_documents(&fixture, "worker").is_empty());
+}
+
+#[test]
+fn an_unreadable_peer_downgrades_a_weak_sighting_to_unproven_not_a_misroute() {
+    // #2875: the target shows the words only in a tool's output (weak evidence) and
+    // the peer cannot be read: unproven, never a misroute — an unreadable peer
+    // creates nothing.
+    TEST_READBACK.with(|limit| limit.set(Some(Duration::from_millis(250))));
+    let fixture = Fixture::new();
+    fixture.start(None);
+    add_bystander(&fixture);
+    *fixture.client.print_after.lock().unwrap() = Some(Duration::MAX);
+    *fixture.client.fail_scrollback_after_effect.lock().unwrap() =
+        Some(("peer".to_owned(), usize::MAX));
+    *fixture.client.scrollback_on_effect.lock().unwrap() = Some((
+        "owned".to_owned(),
+        vec![
+            "● Bash(herdr pane read w1:p2)".to_owned(),
+            format!("  ⎿  {LONG}"),
+        ],
+    ));
+    let error = send(&fixture, "worker", LONG).expect_err("unproven, not attributed");
+    let message = error.to_string();
+    assert!(message.contains("delivery is unproven"), "{message}");
+    assert!(message.contains("could not be read"), "{message}");
+    assert!(!message.contains("cannot be attributed"), "{message}");
+    let failed = failed_documents(&fixture, "worker");
+    assert_eq!(failed.len(), 1);
+    assert!(
+        failed[0].get("probable_misroute").is_none(),
+        "{}",
+        failed[0]
+    );
+}
+
+#[test]
 fn a_target_showing_the_prompt_only_in_tool_output_does_not_outweigh_a_peer() {
     // #704 misroute-shared-text: the target's evidence must be where typed input lands. Words
     // in a tool's output (a coordinator reading another pane) prove nothing about this paste.
@@ -1898,27 +1966,21 @@ fn a_transient_peer_read_failure_after_submission_is_retried_and_delivered() {
 }
 
 #[test]
-fn a_peer_read_failure_that_persists_keeps_the_prompt_unproven() {
+fn a_peer_read_failure_that_persists_never_overrides_typed_proof() {
+    // #2875: the peer cannot be read at all, but the target shows the prompt where
+    // typed input lands. Typed proof is judged before peers are read, so the delivery
+    // stands; before, the peer failure quarantined it as unproven and invited a
+    // duplicate resend. (With only weak target evidence the same unreadable peer
+    // downgrades to unproven: an_unreadable_peer_downgrades_a_weak_sighting_...)
     TEST_READBACK.with(|limit| limit.set(Some(Duration::from_millis(250))));
     let fixture = Fixture::new();
     fixture.start(None);
     add_bystander(&fixture);
     *fixture.client.fail_scrollback_after_effect.lock().unwrap() =
         Some(("peer".to_owned(), usize::MAX));
-    let error = send(&fixture, "worker", LONG).expect_err("unproven while the peer cannot be read");
-    assert_eq!(
-        error.outcome(),
-        Some(agent::QueueOutcome::PossiblySubmitted),
-        "{error}"
-    );
-    assert!(
-        error
-            .to_string()
-            .contains("cannot verify peer pane peer after submission to owned"),
-        "{error}"
-    );
+    send(&fixture, "worker", LONG).expect("typed proof stands over the unreadable peer");
     assert_eq!(runs(&fixture), [LONG]);
-    assert_eq!(failed_documents(&fixture, "worker").len(), 1);
+    assert!(failed_documents(&fixture, "worker").is_empty());
 }
 
 #[test]

@@ -623,7 +623,7 @@ fn the_probe_reads_owner_requests_waiting_and_quarantines_from_the_queues() {
     write(
         queue.join("failed/ancient.json"),
         json!({"id": "ancient", "text": "x", "probable_misroute": true,
-               "delivery_failed_at": now - 2.0 * QUARANTINE_LOOKBACK_SECONDS}),
+               "delivery_failed_at": now - 2.0 * 6.0 * 3600.0}),
     );
     let waiting = probe.waiting_owner_prompts();
     assert_eq!(waiting.len(), 1, "{waiting:?}");
@@ -634,7 +634,7 @@ fn the_probe_reads_owner_requests_waiting_and_quarantines_from_the_queues() {
         waiting[0].reason.as_deref(),
         Some("a draft is in the editor")
     );
-    let quarantined = probe.quarantined_misroutes(now - QUARANTINE_LOOKBACK_SECONDS);
+    let quarantined = probe.quarantined_misroutes(now - 6.0 * 3600.0);
     assert_eq!(quarantined.len(), 1, "{quarantined:?}");
     assert_eq!(quarantined[0].id, "lost");
     assert_eq!(quarantined[0].excerpt, "release the lock");

@@ -143,7 +143,21 @@ pub fn resume_briefs<A: ManagedApi + ?Sized>(
         };
         let id = message_id("brief", boot_id, name);
         let text = render_resume_brief(template, config, report, row);
-        let row_outcome =
+        // A same-boot rerun recognises its brief by the id's definite state (#2874):
+        // a send naming an existing id answers that state instead of refusing the
+        // duplicate, so the receipt decides already-queued before anything queues.
+        let already = manager
+            .receipt(name, &id)
+            .ok()
+            .filter(|(document, _)| document["state"] != "unknown");
+        let row_outcome = if already.is_some() {
+            json!({
+                "name": name,
+                "action": "already-queued",
+                "message_id": id,
+                "outcome": "already-queued",
+            })
+        } else {
             match manager.queue_identified(name, &text, None, Some("restore-brief"), Some(&id)) {
                 Ok(result) => json!({
                     "name": name,
@@ -151,19 +165,14 @@ pub fn resume_briefs<A: ManagedApi + ?Sized>(
                     "message_id": id,
                     "outcome": json!(result)["outcome"],
                 }),
-                Err(error) if error.to_string().contains("already exists") => json!({
-                    "name": name,
-                    "action": "already-queued",
-                    "message_id": id,
-                    "outcome": "already-queued",
-                }),
                 Err(error) => json!({
                     "name": name,
                     "action": "refused",
                     "message_id": id,
                     "reason": error.to_string(),
                 }),
-            };
+            }
+        };
         briefs.push(row_outcome);
     }
     json!(briefs)

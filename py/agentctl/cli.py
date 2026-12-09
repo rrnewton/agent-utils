@@ -316,11 +316,13 @@ def parser() -> argparse.ArgumentParser:
     status_command = command("status", "Inspect saved identity, runtime state, and supported operations.", "agentctl status reviewer", named=True)
     status_command.add_argument("--show-argv", action="store_true",
         help="show full launch argument values in the launch spec (default: flag names only, values elided)")
+    status_command.add_argument("--message", metavar="MESSAGE_ID",
+        help="print only the definite state of this queued prompt (what the Rust edition's `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874)")
     send = command("send", "Submit follow-up work; uncertain delivery is retained for inspection. In a slot box, send relays to the host.",
         "agentctl send reviewer 'Please check the cancellation path too'", named=True)
     _message(send)
     _delivery(send)
-    send.add_argument("--message-id", metavar="ID", help="caller-selected interactive request ID; duplicate IDs are rejected")
+    send.add_argument("--message-id", metavar="ID", help="caller-selected interactive request ID; reusing an existing ID answers that prompt's definite state and types nothing new (a failed filing is rechecked and requeued only on proven non-arrival)")
     send.add_argument("--supersede-key", metavar="KEY",
         help="interactive only: key naming what this prompt is the latest word on, within the target's queue; queueing sets aside every still-pending prompt with the same key untyped (kept in cancelled/ as superseded, named in the output's superseded list), so only the newest copy of a periodic notice is typed (default: no key)")
     send.add_argument("--model", metavar="MODEL", help="model override for this headless turn only")
@@ -463,8 +465,10 @@ def parser() -> argparse.ArgumentParser:
         ("progress", "Declare what counts as progress for an agent, for watch-agents to judge (Rust edition only; "
          "this edition refuses).", "agentctl progress lane-a --file status.md --hours 6"),
         ("receipt", "Say where one sent prompt ended: delivered to which pane, still in transit, filed failed "
-         "with whether it reached the pane, or set aside (Rust edition only; this edition refuses).",
-         "agentctl receipt reviewer 01796601875304671607-3287431"),
+         "with whether it reached the pane, or set aside. This edition answers with `agentctl status "
+         "NAME --message ID` (the same document and exit statuses); the receipt spelling itself is "
+         "refused here.",
+         "agentctl status reviewer --message 01796601875304671607-3287431"),
     ):
         command(rust_only, purpose, example)
     for name, purpose in (
@@ -614,8 +618,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                          default_state=Path(resolve_registry(prefix.registry)) / ".chat")
     if (command_index < len(arguments) and arguments[command_index] in _RUST_ONLY
             and not {"-h", "--help"} & set(arguments[command_index + 1:])):
+        guidance = (
+            "this edition answers it with `agentctl status NAME --message ID` (the same document "
+            "and exit statuses)"
+            if arguments[command_index] == "receipt"
+            else "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)"
+        )
         print(f"agentctl: {arguments[command_index]} is implemented only by the Rust edition of agentctl; "
-              "run it with the Rust agentctl (for example DAGRUN_ENGINE=rust)", file=sys.stderr)
+              f"{guidance}", file=sys.stderr)
         return 2
     root = parser()
     args = root.parse_args(arguments)
@@ -829,6 +839,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps(_shown(result, args), indent=2, sort_keys=True), flush=True)
             return 1 if any(row.get("record_error") is True for row in result) else 0
         elif args.command == "status":
+            if getattr(args, "message", None):
+                document, code = sessions.receipt(name, args.message)
+                print(json.dumps(_shown(document, args), indent=2, sort_keys=True))
+                return code
             result = sessions.status(name, show_argv=args.show_argv)
         elif args.command == "send":
             # Every path delivers the prompt opened with its sender header (#609
@@ -975,9 +989,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(_shown(result, args), indent=2, sort_keys=True))
         return 0
     except (AgentPending, AgentPossiblySubmitted) as exc:
-        print(json.dumps(_shown({"outcome": exc.outcome, "message_id": exc.message_id,
+        failure = {"outcome": exc.outcome, "message_id": exc.message_id,
             "artifact": exc.artifact, "error": str(exc), "safe_to_retry": safe_to_retry(exc),
-            "still_queued": still_queued(exc), "resend": resend_decision(exc)}, args), sort_keys=True))
+            "still_queued": still_queued(exc), "resend": resend_decision(exc)}
+        if getattr(args, "name", "") and exc.message_id:
+            failure["target"] = args.name
+            failure["receipt"] = f"agentctl status {args.name} --message {exc.message_id}"
+        print(json.dumps(_shown(failure, args), sort_keys=True))
         if args.command == "stop":
             print(stop_refusal_message(
                 exc, prefix="agentctl", registry=args.registry, herdr_bin=args.herdr_bin,

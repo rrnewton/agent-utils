@@ -2781,20 +2781,27 @@ Slash commands still wait for idle or done.
 A message that must never block its sender on a busy agent — a coordinator's
 notice, a restore's catch-up — goes with `send --queue-only`: the prompt is
 durable in the target's queue and the command returns at once with outcome
-`pending`, the prompt's ID, its recipient (`agent` and `pane`), and `receipt`,
-the `agentctl receipt NAME ID` command that later says where the prompt ended:
-delivered (to which pane), still pending, filed failed (with `reached_pane`,
-whether its text reached the target pane: `yes` never resend, `no` resending is
-safe), or set aside (#2874 agentctl-send-pending-no-recipient). Every send that
-does not end delivered prints the same `receipt`, and the running
+`pending`, the prompt's ID, its recipient (`agent`, `pane`, and the generation's
+`sha256:<12 hex>` token marker), and `receipt`, the `agentctl receipt NAME ID`
+command that later says where the prompt ended: delivered (to which pane), still
+pending (with its `deadline`), filed failed (with `reached_pane`, whether its
+text reached the target pane: `yes` never resend, `no` resend under the same ID,
+`unproven` resend under the same ID, which rechecks arrival (transcript and
+composer) before requeueing, never under a new ID), or set aside (#2874
+agentctl-send-pending-no-recipient). The Python edition answers the same
+receipt with `agentctl status NAME --message ID`. A send naming an existing
+`--message-id` answers that ID's definite state and types nothing new. Every
+send that does not end delivered prints the same `receipt`, and the running
 `watch-agents` tells a registered sender once about each of its prompts filed
-failed, with the same `reached_pane` answer. It is not parked: the running `agentctl watch`
+failed, with the same `reached_pane` answer; a filing later transcript proof
+reclassifies delivered is told to its sender once as arrived. It is not parked: the running `agentctl watch`
 types it on its next pass (every `--interval`, 60 seconds by default) — at
 once for an idle agent, at the next tool boundary for a working Muse or
 Claude Code agent — and any later send or `agentctl drain` types it too. A
 prompt still pending past `--queue-stale-minutes` (10 by default) is a watch
-finding that names the agent and the oldest prompt's age. It refuses a
-duplicate `--message-id`, exactly as a draining send does. The watcher that
+finding that names the agent and the oldest prompt's age. A `--message-id`
+that already exists answers that prompt's definite state, exactly as a draining
+send does. The watcher that
 types them is `watch-agents` (the unit teams actually run): every pass drains
 each interactive agent's queue and reports `queue_drains`, with a prompt past
 `--queue-stale-minutes` keeping the pass not ok; `watch` runs the same drain.
@@ -3113,9 +3120,17 @@ verification finish first, bounded by the delivery's own timeouts, so a
 deadline cannot leave a prompt half-typed and filed possibly submitted.
 
 Every send ends in a definite state its sender can read (#2874
-agentctl-send-pending-no-recipient). `agentctl receipt NAME ID` says
-delivered (with the pane), pending, held, inflight, failed (with
-`reached_pane`) or cancelled. Two more `settings.json` keys bound the states
+agentctl-send-pending-no-recipient). `agentctl receipt NAME ID` (Python:
+`agentctl status NAME --message ID`) says delivered (with the pane), pending
+(with its deadline and transmission details such as the recorded recipient
+generation), held, inflight, failed (with `reached_pane`: `yes`, `no`, or
+`unproven`) or cancelled, and a stopped agent's prompts answer from its
+archive record. A prompt whose head of queue is blocked for good (a foreign
+draft, a dialog, a missing pane, a refused recipient, a binding mismatch) is
+filed failed, reached `no`, after `BLOCKED_PASS_BOUND` (3) consecutive drain
+passes recording the same permanent block with the screen settled between
+them, so the prompts behind it proceed; a merely busy lane never files for
+busyness. Two more `settings.json` keys bound the states
 that still wait for an ending:
 
 - `pending_expiry_seconds` (default 21600, six hours; at most seven days): a

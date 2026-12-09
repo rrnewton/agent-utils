@@ -1622,3 +1622,253 @@ def test_a_prompt_is_never_typed_while_a_rename_of_its_agent_is_incomplete(
     with pytest.raises(AgentDeliveryError, match="rename of 'worker' to 'reviewer' is incomplete"):
         manager.send("worker", "a prompt that must wait for the rename")
     assert fake.submitted == typed
+
+
+# #2874/#2875 fix round: definite states in this edition.
+
+def test_vanished_peer_after_the_paste_does_not_downgrade_a_proved_delivery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2875: the peer pane vanishes between the paste and the read-back; a vanished
+    # pane cannot hold this paste, and the target proves it.
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.start("bystander", cwd=str(tmp_path), harness="claude")
+    other = manager.get("bystander").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    text = "a long enough instruction for the worker only"
+    fake.transcripts[other] = [text]
+    real = fake.read_scrollback
+    gone: list[bool] = []
+
+    def vanished_peer(pane_id: str) -> str:
+        if pane_id == other and gone:
+            raise HerdrUnavailable(
+                f'pane read {pane_id}: {{"error":{{"code":"pane_not_found",'
+                f'"message":"pane {pane_id} not found"}}}}')
+        return real(pane_id)
+
+    def note_effect(effect_pane: str) -> None:
+        fake.before_effect = None
+        gone.append(True)
+
+    monkeypatch.setattr(fake, "read_scrollback", vanished_peer)
+    fake.before_effect = note_effect
+    assert manager.send("worker", text).delivered
+    assert _failed_documents(manager, "worker") == []
+
+
+def test_unreadable_peer_downgrades_a_weak_sighting_to_unproven_not_a_misroute(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2875: words only in the target's tool output are weak evidence; an unreadable
+    # peer downgrades them to unproven and creates no misroute.
+    manager, fake, pane = _started(tmp_path, monkeypatch)
+    manager.start("bystander", cwd=str(tmp_path), harness="claude")
+    other = manager.get("bystander").pane_id or ""
+    monkeypatch.setattr(subagents, "READBACK_SECONDS", 0.0)
+    text = "a long enough instruction for the worker only"
+    real = fake.read_scrollback
+    written: list[bool] = []
+
+    def unreadable_peer(pane_id: str) -> str:
+        if pane_id == other and written:
+            raise HerdrUnavailable("scrollback read failed")
+        if pane_id == pane and written:
+            return f"● Bash(herdr pane read w1:p2)\n  ⎿  {text}\n"
+        return real(pane_id)
+
+    def note_effect(effect_pane: str) -> None:
+        fake.before_effect = None
+        written.append(True)
+        fake.transcripts[pane] = []
+
+    monkeypatch.setattr(fake, "read_scrollback", unreadable_peer)
+    fake.before_effect = note_effect
+    with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven"):
+        manager.send("worker", text)
+    failed = _failed_documents(manager, "worker")
+    assert len(failed) == 1
+    assert "probable_misroute" not in failed[0]
+
+
+def test_same_id_resend_answers_delivered_and_types_nothing_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874: a send naming an existing explicit id answers its state.
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    first = manager.send("worker", "deliver once", message_id="same-1")
+    assert first.delivered == ("same-1",)
+    again = manager.send("worker", "deliver once", message_id="same-1")
+    assert again.delivered == ("same-1",)
+    assert fake.submitted.count("deliver once") == 1
+    queued = manager.queue_only("worker", "queued once", message_id="pend-1")
+    assert queued.pending == ("pend-1",)
+    again = manager.queue_only("worker", "queued once", message_id="pend-1")
+    assert again.pending == ("pend-1",)
+    inbox = list((Path(manager._queue("worker")) / "inbox").glob("*.json"))
+    assert len(inbox) == 1
+
+
+def test_enqueue_stamps_and_the_receipt_deadline_and_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874: the item records its recipient (marker only) and sender at enqueue;
+    # the receipt names the deadline.
+    manager, _fake, _pane = _started(tmp_path, monkeypatch)
+    manager.queue_only("worker", "a stamped prompt", message_id="stamped-1")
+    queue = Path(manager._queue("worker"))
+    item = json.loads((queue / "inbox" / "stamped-1.json").read_text(encoding="utf-8"))
+    assert item["recipient_agent"] == "worker"
+    marker = item["recipient_token"]
+    assert isinstance(marker, str) and marker.startswith("sha256:") and len(marker) == 19
+    record = manager.get("worker")
+    assert record.token not in json.dumps(item)
+    document, code = manager.receipt("worker", "stamped-1")
+    assert code == 75
+    assert document["state"] == "pending"
+    assert document["recipient_token"] == marker
+    assert document["recipient_agent"] == "worker"
+    assert document["deadline"] == item["queued_at"] + 21600.0
+    assert record.token not in json.dumps(document)
+
+
+def test_receipt_answers_from_the_archive_after_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, _fake, _pane = _started(tmp_path, monkeypatch)
+    manager.queue_only("worker", "filed before the stop", message_id="arch-1")
+    queue = Path(manager._queue("worker"))
+    item = json.loads((queue / "inbox" / "arch-1.json").read_text(encoding="utf-8"))
+    item.update({
+        "possibly_submitted": True, "delivery_error": "cut",
+        "reached_target": "unproven", "reached_pane": "yes",
+        "reached_pane_evidence": "its composer could not be read",
+    })
+    _write_item(queue / "failed" / "arch-1.json", item)
+    (queue / "inbox" / "arch-1.json").unlink()
+    manager.stop("worker")
+    document, code = manager.receipt("worker", "arch-1")
+    assert code == 76
+    assert document["state"] == "failed"
+    assert document["archived"] is True
+    assert document["reached_pane"] == "unproven"
+    assert "same id" in str(document["resend"])
+
+
+def test_pending_expiry_sets_aside_an_old_prompt_untyped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.queue_only("worker", "waited too long", message_id="old-1")
+    queue = Path(manager._queue("worker"))
+    path = queue / "inbox" / "old-1.json"
+    item = json.loads(path.read_text(encoding="utf-8"))
+    item["queued_at"] = item["queued_at"] - 7200.0
+    path.write_text(json.dumps(item), encoding="utf-8")
+    (manager.registry / "settings.json").write_text(
+        json.dumps({"pending_expiry_seconds": 3600}), encoding="utf-8")
+    manager.drain("worker")
+    assert "waited too long" not in fake.submitted
+    cancelled = json.loads((queue / "cancelled" / "old-1.json").read_text(encoding="utf-8"))
+    assert cancelled["cancel_reason"] == "expired"
+    assert str(cancelled["cancel_detail"]).startswith("pending_expiry:")
+    document, code = manager.receipt("worker", "old-1")
+    assert code == 65 and document["state"] == "cancelled"
+
+
+def test_blocked_pass_counting_files_only_permanent_classes() -> None:
+    # #2874: the closed blocked-reason enum and the settled-pass bound.
+    from agentctl import agent as delivery
+
+    assert delivery.classify_blocked(
+        "pane composer already holds unsubmitted text; refusing to append") == "foreign_draft"
+    assert delivery.classify_blocked("pane did not become idle/done within 0s") == "busy"
+    document: dict[str, object] = {}
+    detail = "composer already holds unsubmitted text; refusing to append"
+    assert delivery._note_blocked(document, detail, "hash-1") is False
+    assert document["blocked_passes"] == 1
+    assert delivery._note_blocked(document, detail, "hash-1") is False
+    assert delivery._note_blocked(document, detail, "hash-1") is True
+    busy: dict[str, object] = {}
+    for _ in range(5):
+        assert delivery._note_blocked(busy, "did not become idle/done within 0s", "hash-1") is False
+    assert busy["blocked_reason"] == "busy"
+    assert "blocked_passes" not in busy
+    # A changed screen restarts the count: the passes were not settled between.
+    document = {}
+    delivery._note_blocked(document, detail, "hash-1")
+    delivery._note_blocked(document, detail, "hash-2")
+    assert document["blocked_passes"] == 1
+
+
+def test_recheck_requeues_only_on_proven_non_arrival_and_reclassifies_on_proof() -> None:
+    # #2874/#2875: arrival recheck from stamps and the composer/transcript region.
+    from agentctl import agent as delivery
+    from agentctl.client import AgentPaneInfo
+
+    info = AgentPaneInfo(
+        pane_id="w1:p1", workspace_id="w1", tab_id="w1:t1", cwd="/work",
+        agent="claude", status="idle", terminal_id="term-1", session_agent="claude", session_value="s1",
+    )
+    empty = "transcript\n────────────────\n❯\n────────────────\nfooter\n"
+    taken = "❯ the filed prompt\n────────────────\n❯\n────────────────\nfooter\n"
+
+    class Stub:
+        screen = empty
+
+        def read(self, pane_id: str, *, source: str, lines: int) -> str:
+            return self.screen
+
+    stub = Stub()
+    base: dict[str, object] = {
+        "text": "the filed prompt", "possibly_submitted": True, "typing_began": True,
+        "delivery_error": "cut", "reached_target": "unproven",
+    }
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is None and verdict == delivery.REACHED_PROVEN_NOT
+    stub.screen = taken
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is not None and verdict == delivery.REACHED_PROVEN
+    stub.screen = "a grid with no composer"
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is None and verdict == delivery.REACHED_UNPROVEN
+    # A written stamp proves arrival but not delivery: no reclassify proof.
+    stub.screen = empty
+    stamped = dict(base, paste_written_at=5.0)
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, stamped)
+    assert proof is None and verdict == delivery.REACHED_PROVEN
+
+
+def test_reader_skew_new_fields_read_through_the_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874/#2875 MUST (a): records carrying the new fields (three-state reach,
+    # recipient stamps, blocked passes) parse in this edition, and the legacy
+    # reached_pane mapping never invites a blind resend of an unproven prompt.
+    from agentctl import agent as delivery
+
+    manager, _fake, _pane = _started(tmp_path, monkeypatch)
+    manager.send("worker", "a first prompt makes the queue")
+    queue = Path(manager._queue("worker"))
+    _write_item(queue / "failed" / "skew-new.json", {
+        "text": "filed with the new fields", "id": "skew-new", "queued_at": 1.0,
+        "possibly_submitted": True, "delivery_error": "cut",
+        "reached_target": "unproven", "reached_pane": "yes",
+        "reached_pane_evidence": "its composer could not be read",
+        "reached_other": "w1:p9", "recipient_agent": "worker",
+        "recipient_token": "sha256:0123456789ab", "sender_agent": "sender-a",
+        "blocked_reason": "foreign_draft", "blocked_passes": 3,
+        "typing_began": True, "future_field": {"on": True},
+    })
+    document, code = manager.receipt("worker", "skew-new")
+    assert code == 76
+    assert document["reached_pane"] == "unproven"
+    assert document["reached_target"] == "unproven"
+    assert document["reached_other"] == "w1:p9"
+    assert document["recipient_token"] == "sha256:0123456789ab"
+    assert "same id" in str(document["resend"])
+    # An old-shape reader of the same record sees reached_pane "yes": the
+    # conservative mapping, never a resend invitation.
+    raw = json.loads((queue / "failed" / "skew-new.json").read_text(encoding="utf-8"))
+    assert raw["reached_pane"] == "yes"
+    assert delivery.reached_target_of(raw) == "unproven"

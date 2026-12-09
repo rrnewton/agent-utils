@@ -1997,8 +1997,33 @@ class _WorkspaceClient:
                        else min(0.25, max(0.0, deadline - now)))
 
     def _peer_states(self, pane_id: str, text: str, before: dict[str, int]) -> dict[str, str]:
-        return {peer: self._observe(peer, text, before, peer=True)
-                for peer in before if peer not in (pane_id, self._TARGET_INPUT)}
+        """Every peer pane's read-back state (#2875).
+
+        A peer Herdr positively reports gone counts ``absent``: a vanished pane
+        cannot hold this paste. A peer that stays unreadable past the read-back
+        deadline is ``unreadable`` evidence, not an error: it may downgrade a
+        weak target sighting to unproven, but it never creates a misroute and
+        never overrides receipt or typed-in-target proof, which the caller
+        judges before it reads peers at all.
+        """
+        deadline = time.monotonic() + self._readback_seconds()
+        states: dict[str, str] = {}
+        for peer in before:
+            if peer in (pane_id, self._TARGET_INPUT):
+                continue
+            while True:
+                try:
+                    states[peer] = self._observe(peer, text, before, peer=True)
+                    break
+                except Exception as exc:
+                    if _missing_target(exc):
+                        states[peer] = "absent"
+                        break
+                    if time.monotonic() >= deadline:
+                        states[peer] = "unreadable"
+                        break
+                    time.sleep(0.05)
+        return states
 
     def _deliver_checked(
         self, pane_id: str, command: str, guarded: _GuardedTerminal,
@@ -2070,17 +2095,14 @@ class _WorkspaceClient:
             self.verify_recipient(pane_id)
         except RecipientChanged as exc:
             self._countermand(pane_id, text, "identity-changed-after-write", str(exc))
-        states = self._peer_states(pane_id, text, before)
-        fresh = [peer for peer, state in states.items() if state == "fresh"]
-        uncertain = [peer for peer, state in states.items() if state == "uncertain"]
-        if len(fresh) == 1 and not in_target:
-            self._countermand(fresh[0], text, "prompt-in-another-pane",
-                              f"not newly in pane {pane_id} after {self._readback_seconds():g}s")
-        # One paste lands in one pane. A target that printed the prompt, or newly shows it
-        # where typed input lands, received it, whatever another pane shows: the same words
-        # sent there too, or still on its screen from earlier, are no evidence against that,
-        # and quarantining a delivered prompt invites a duplicate on retry (#704
-        # misroute-shared-text).
+        # Typed-in-target proof is judged before any peer is read (#2875): one
+        # paste lands in one pane, so a target that printed the prompt, or
+        # newly shows it where typed input lands, received it whatever another
+        # pane shows or fails to show: the same words sent there too, or a peer
+        # that vanished or cannot be read, are no evidence against that, and
+        # quarantining a delivered prompt invites a duplicate on retry (#704
+        # misroute-shared-text). Peers are still read for the record, but
+        # cannot downgrade this proof.
         typed_in_target = receipt is not None and receipt.evidence in _PRINTED_EVIDENCE
         if not typed_in_target and in_target:
             try:
@@ -2088,17 +2110,25 @@ class _WorkspaceClient:
                                    > before.get(self._TARGET_INPUT, 0))
             except (HerdrUnavailable, AgentDeliveryError):
                 typed_in_target = False
-        if typed_in_target and (fresh or uncertain):
-            self._log_readback(pane_id, text, "attributed",
-                               {"in_target": True, "typed_in_target": True, "peers": states})
+        states = self._peer_states(pane_id, text, before)
+        fresh = [peer for peer, state in states.items() if state == "fresh"]
+        uncertain = [peer for peer, state in states.items() if state == "uncertain"]
+        unreadable = [peer for peer, state in states.items() if state == "unreadable"]
+        if typed_in_target:
+            if any(state != "absent" for state in states.values()):
+                self._log_readback(pane_id, text, "attributed",
+                                   {"in_target": True, "typed_in_target": True, "peers": states})
             return
+        if len(fresh) == 1 and not in_target:
+            self._countermand(fresh[0], text, "prompt-in-another-pane",
+                              f"not newly in pane {pane_id} after {self._readback_seconds():g}s")
         # A positive sighting in the target itself, outside tool output, wins over
         # ``uncertain`` peers (#1427 agentctl-misroute-false-positive): uncertain only
         # means a peer already held matching text before this send, which is no
         # evidence about where this paste landed, while the target newly showing the
         # prompt's fingerprint is. Only a peer newly showing it (``fresh``) rivals
         # the target.
-        if in_target and not fresh and uncertain:
+        if in_target and not fresh and (uncertain or unreadable):
             try:
                 shows = _shows_outside_tool_output(
                     self.client.read_scrollback(pane_id), text)
@@ -2122,9 +2152,10 @@ class _WorkspaceClient:
                 f"{'shows' if in_target else 'does not show'} it, other panes {states}; "
                 "quarantined without a note"
             )
-        # An uncertain peer still keeps words the target shows only in a tool's output from
-        # counting as delivery (#704 misroute-shared-text): such a send is unproven.
-        if in_target and not uncertain:
+        # An uncertain or unreadable peer still keeps words the target shows only in a
+        # tool's output from counting as delivery (#704 misroute-shared-text, #2875):
+        # such a send is unproven, never a misroute.
+        if in_target and not uncertain and not unreadable:
             return
         # A confirmation without target evidence proves nothing about the recipient.
         logged = self._log_readback(pane_id, text, "not-seen",
@@ -2132,6 +2163,10 @@ class _WorkspaceClient:
         held_before = (
             f"; pane(s) {', '.join(uncertain)} held the same text before this send and show "
             "nothing new, which is no sign of a misroute" if uncertain else "")
+        if unreadable:
+            held_before += (
+                f"; pane(s) {', '.join(unreadable)} could not be read, which downgrades "
+                "this verdict to unproven and is no sign of a misroute")
         raise AgentDeliveryError(
             f"prompt for agent {self.record.name!r} was submitted but never showed in pane "
             f"{pane_id} within {self._readback_seconds():g}s; delivery is unproven{held_before}"
@@ -5308,6 +5343,79 @@ class ManagedAgents:
             result["profile_drift"] = drift
         return result
 
+    def _pending_expiry(self) -> float:
+        """The registry's pending bound in seconds (#2874)."""
+        from agentctl.profiles import pending_expiry_seconds
+
+        return pending_expiry_seconds(self.registry)
+
+    def receipt(self, name: str, message_id: str) -> tuple[dict[str, object], int]:
+        """Where one sent prompt ended, as one definite state (#2874).
+
+        The Python surface is ``agentctl status NAME --message ID``; the
+        document and exit statuses mirror the Rust ``receipt``. A stopped
+        agent's prompts answer from its archive record.
+        """
+        name = self._resolve_alias(name)
+        directory = self._directory(name)
+        if directory.exists():
+            record = self._load(name)
+            document, code = agent.receipt_document(
+                self._queue(record.name), message_id,
+                pending_expiry_seconds=self._pending_expiry(),
+            )
+            document["agent"] = record.name
+            if document.get("recipient_agent") is None:
+                document["recipient_agent"] = record.name
+            if document.get("recipient_token") is None:
+                document["recipient_token"] = agent.token_marker(record.token)
+            if document.get("pane") is None and record.pane_id:
+                document["pane"] = record.pane_id
+                document["pane_source"] = "agent record"
+            return document, code
+        archived = self._archived_receipt(name, message_id)
+        if archived is not None:
+            return archived
+        raise AgentDeliveryError(f"unknown agent {name!r}; use list to inspect the registry")
+
+    def _archived_receipt(
+        self, name: str, message_id: str,
+    ) -> tuple[dict[str, object], int] | None:
+        """The receipt from ``name``'s newest archived generation (#2874)."""
+        archive = self.registry / "archive"
+        if not archive.is_dir():
+            return None
+        candidates: list[tuple[float, Path, AgentRecord]] = []
+        for entry in sorted(archive.iterdir()):
+            try:
+                record = AgentRecord.load(entry / "agent.json", name)
+            except Exception:
+                continue
+            if record.name == name:
+                candidates.append((record.created_at, entry, record))
+        if not candidates:
+            return None
+        _created, directory, record = max(candidates, key=lambda item: item[0])
+        document, code = agent.receipt_document(
+            str(directory / "queue"), message_id,
+            pending_expiry_seconds=self._pending_expiry(),
+        )
+        document["agent"] = record.name
+        document["archived"] = True
+        if document.get("recipient_agent") is None:
+            document["recipient_agent"] = record.name
+        if document.get("recipient_token") is None:
+            document["recipient_token"] = agent.token_marker(record.token)
+        if document.get("pane") is None and record.pane_id:
+            document["pane"] = record.pane_id
+            document["pane_source"] = "archived agent record"
+        if document.get("state") == "pending":
+            document["resend"] = (
+                "yes, if still wanted: the recipient was archived and this copy "
+                "was never typed by a live drain"
+            )
+        return document, code
+
     def move_to_project_workspace(self, name: str) -> dict[str, object]:
         """Move one owned interactive pane to the configured project workspace.
 
@@ -6648,10 +6756,12 @@ class ManagedAgents:
                 expected_workspace=self._project_workspace(),
                 peer_panes=self._peer_panes(record.name), claims=self._peer_claims(record.name),
             ))
+            options.setdefault("pending_expiry", self._pending_expiry())
             return agent.send(
                 client, self._target(record), self._queue(name), text,
                 message_id=message_id,
                 allow_legacy_workspace_binding=True,
+                recipient_agent=record.name, recipient_token=record.token,
                 **options,
             )
 
@@ -6661,9 +6771,43 @@ class ManagedAgents:
             record = self._load_expected(name, expected_token)
             self._assert_relay_sender_current()
             self._require_automation(record)
+            # A same-id resend of a failed filing rechecks arrival first (#2874).
+            if message_id is not None:
+                existing = agent.existing_id(self._queue(name), message_id)
+                if existing is not None and existing[0] == "failed" and existing[1] is not None:
+                    document = existing[1]
+                    client = cast(HerdrClient, _WorkspaceClient(
+                        self.client, record, queue=self._queue(record.name),
+                        expected_workspace=self._project_workspace(),
+                        peer_panes=self._peer_panes(record.name),
+                        claims=self._peer_claims(record.name),
+                    ))
+                    try:
+                        info = self._checked(record)
+                    except AgentDeliveryError:
+                        raise agent._failed_existing_error(
+                            self._queue(name), message_id, document,
+                            (agent.REACHED_UNPROVEN,
+                             "the target could not be resolved to recheck arrival, so "
+                             "the filing stands unrequeued"),
+                            None)
+                    proof, verdict, evidence = agent.arrival_recheck(client, info, document)
+                    if proof:
+                        agent.reclassify_failed_delivered(
+                            self._queue(name), message_id, proof, info.pane_id)
+                        return agent.QueueResult(
+                            message_id, (message_id,), (), (), None, "delivered")
+                    if verdict == agent.REACHED_PROVEN_NOT:
+                        agent.requeue_failed_id(self._queue(name), message_id)
+                        return agent.QueueResult(
+                            message_id, (), (), (message_id,), None, "pending")
+                    raise agent._failed_existing_error(
+                        self._queue(name), message_id, document,
+                        (verdict, evidence), None)
             return agent.queue_only(
                 self._queue(name), self._target(record), text, message_id=message_id,
                 supersede_key=supersede_key,
+                recipient_agent=record.name, recipient_token=record.token,
             )
 
     def drain(self, name: str, **options: object) -> agent.QueueResult:
@@ -6676,6 +6820,7 @@ class ManagedAgents:
                 expected_workspace=self._project_workspace(),
                 peer_panes=self._peer_panes(record.name), claims=self._peer_claims(record.name),
             ))
+            options.setdefault("pending_expiry", self._pending_expiry())
             return agent.drain(
                 client, self._target(record), self._queue(name),
                 allow_legacy_workspace_binding=True,

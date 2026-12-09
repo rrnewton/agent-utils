@@ -167,18 +167,18 @@ fn reach(composer: Option<&str>, written: &[&str], typing_began: bool, misroute:
 #[test]
 fn a_prompt_left_in_the_target_composer_reached_the_pane() {
     let answer = reach(Some("the prompt being delivered here"), &[], true, false);
-    assert!(answer.reached, "{answer:?}");
+    assert!(answer.reached(), "{answer:?}");
     assert!(answer.evidence.contains("unsubmitted"), "{answer:?}");
 }
 
 #[test]
 fn a_paste_herdr_confirmed_reached_the_pane() {
     let answer = reach(None, &["paste_written_at", "key_sent_at"], true, false);
-    assert!(answer.reached, "{answer:?}");
+    assert!(answer.reached(), "{answer:?}");
     assert!(answer.evidence.contains("paste and a key"), "{answer:?}");
     assert!(answer.evidence.contains("no longer holds it"), "{answer:?}");
     let native = reach(None, &["prompt_written_at"], true, false);
-    assert!(native.reached, "{native:?}");
+    assert!(native.reached(), "{native:?}");
 }
 
 #[test]
@@ -186,13 +186,13 @@ fn a_paste_cut_before_herdr_confirmed_it_never_reached_the_pane() {
     // Typing began, Herdr confirmed no write, and the composer does not hold the prompt: the
     // write was cut before it landed, and no submission key can have followed it.
     let answer = reach(None, &[], true, false);
-    assert!(!answer.reached, "{answer:?}");
+    assert!(!answer.reached(), "{answer:?}");
     assert!(
         answer.evidence.contains("cut before Herdr confirmed"),
         "{answer:?}"
     );
     let untyped = reach(None, &[], false, false);
-    assert!(!untyped.reached, "{untyped:?}");
+    assert!(!untyped.reached(), "{untyped:?}");
     assert!(
         untyped.evidence.contains("nothing was typed"),
         "{untyped:?}"
@@ -203,7 +203,7 @@ fn a_paste_cut_before_herdr_confirmed_it_never_reached_the_pane() {
 fn a_probable_misroute_never_reached_the_target() {
     // Even with the paste confirmed: it went to another program.
     let answer = reach(None, &["paste_written_at"], true, true);
-    assert!(!answer.reached, "{answer:?}");
+    assert!(!answer.reached(), "{answer:?}");
 }
 
 /// Rewrite the queued item `id` in `root` so it was queued `seconds_ago` before `now`: the
@@ -324,13 +324,31 @@ fn reader_skew_new_fields_round_trip_through_the_shared_item_schema() {
     let failed = json!({
         "text": "a filed prompt", "id": "skew-1", "queued_at": 1.0,
         "possibly_submitted": true, "delivery_error": "cut",
-        "reached_pane": "yes", "reached_pane_evidence": "Herdr confirmed the paste",
+        "reached_target": "unproven", "reached_pane": "yes",
+        "reached_pane_evidence": "its composer could not be read",
+        "reached_other": "w1:p9", "typing_began": true,
         "delivery_pane": "w1:p1", "paste_written_at": 2.0, "key_sent_at": 3.0,
         "prompt_written_at": 4.0,
+        "recipient_agent": "reviewer", "recipient_token": "sha256:0123456789ab",
+        "sender_agent": "coordinator",
+        "blocked_reason": "foreign_draft", "blocked_passes": 3,
+        "blocked_screen": "abc", "requeues": 1, "requeued_at": 5.0,
     });
     let item: agent_queue::schema::QueueItem = serde_json::from_value(failed.clone()).unwrap();
     assert_eq!(item.extra["reached_pane"], "yes");
+    assert_eq!(item.extra["reached_target"], "unproven");
     assert_eq!(serde_json::to_value(&item).unwrap(), failed);
+    // An old-shape reader of this record sees reached_pane "yes" — the conservative
+    // mapping — while a new reader reads the three-state verdict.
+    let document = failed.as_object().unwrap();
+    assert_eq!(
+        agent_queue::queue::ReachedTarget::from_document(document),
+        Some(agent_queue::queue::ReachedTarget::Unproven)
+    );
+    assert_eq!(
+        agent_queue::queue::ReachedTarget::Unproven.legacy_pane_value(),
+        "yes"
+    );
     let expired = json!({
         "text": "set aside", "id": "skew-2", "delivery_state": "cancelled",
         "cancel_reason": "expired", "cancel_detail": "pending_expiry: queued 7200 s before",
@@ -345,7 +363,7 @@ fn reader_skew_new_fields_round_trip_through_the_shared_item_schema() {
 #[test]
 fn reader_skew_an_old_filing_reads_as_not_recorded() {
     // #2874 MUST (a), old to new: a filing made before drains recorded reached_pane is read by
-    // the new receipt as not recorded, with the decision left to reading the target.
+    // the new receipt as not recorded, and its resend guidance is the same-id recheck.
     let directory = TestDirectory::new("skew-old-filing");
     let root = directory.path();
     prepare(root).unwrap();
@@ -366,7 +384,522 @@ fn reader_skew_an_old_filing_reads_as_not_recorded() {
         receipt["resend"]
             .as_str()
             .unwrap_or_default()
-            .starts_with("decide"),
+            .contains("same id, which rechecks arrival"),
         "{receipt}"
     );
+}
+
+/// A failed filing for `id` under `root`, as a drain would file it.
+fn file_failed(root: &Path, id: &str, extra: Value) {
+    prepare(root).unwrap();
+    let failed = root.join("failed");
+    fs::create_dir_all(&failed).unwrap();
+    fs::set_permissions(&failed, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut document = json!({
+        "text": "the filed prompt text", "id": id, "queued_at": 1.0,
+        "inflight_at": 1.0, "possibly_submitted": true,
+        "delivery_error": "cannot invoke Herdr: control command was cancelled",
+        "delivery_attempts": 1,
+    });
+    for (key, value) in extra.as_object().unwrap() {
+        document[key] = value.clone();
+    }
+    atomic_json(&failed.join(format!("{id}.json")), &document).unwrap();
+    failed_metadata(
+        &failed.join(format!("{id}.json")),
+        "possibly_submitted",
+        "cannot invoke Herdr: control command was cancelled",
+    )
+    .unwrap();
+}
+
+/// The target binding a Claude Code fake pane answers to.
+fn claude_target(pane: &str) -> Target {
+    Target {
+        pane_id: Some(pane.to_owned()),
+        session_agent: Some("claude".to_owned()),
+        session_value: Some("session-1".to_owned()),
+        expected_agent: Some("claude".to_owned()),
+        expected_workspace: Some("acme".to_owned()),
+        expected_cwd: Some(PathBuf::from("/work/mtg")),
+    }
+}
+
+/// A fake Claude Code pane on `pane` with an empty composer: Herdr reports the harness
+/// the pane draws, as the reach and recheck reads rely on it.
+fn claude_fake(pane: &str) -> FakeAgent {
+    let fake = FakeAgent::with_screen(crate::submission::fake::FakeScreen::new("claude", false))
+        .on_pane(pane);
+    {
+        let mut state = fake.state.lock().unwrap();
+        let info = state.infos.get_mut(pane).expect("fake pane");
+        info.agent = Some("claude".to_owned());
+        info.session_agent = Some("claude".to_owned());
+    }
+    fake
+}
+
+#[test]
+fn an_unreadable_composer_leaves_reach_unproven_not_no() {
+    // #2875: typing began, no write was confirmed, and the composer cannot be read: the
+    // verdict is unproven, never "no" — "no" invited a duplicate resend.
+    let screen = crate::submission::fake::FakeScreen::new("claude", false);
+    screen.state().screen_override = Some("a grid with no composer at all".to_owned());
+    let fake = FakeAgent::with_screen(screen).on_pane("w1:p-2875-unproven");
+    let mut info = fake.pane_info("w1:p-2875-unproven").unwrap();
+    info.agent = Some("claude".to_owned());
+    let answer = reached_pane(
+        &fake,
+        &info,
+        "the prompt being delivered here",
+        &Map::new(),
+        true,
+        "cannot invoke Herdr: control command was cancelled",
+        false,
+    );
+    assert_eq!(
+        answer.verdict,
+        agent_queue::queue::ReachedTarget::Unproven,
+        "{answer:?}"
+    );
+    // Persisted additively: the legacy field maps unproven to the answer old readers
+    // treat as do-not-resend, and the three-state field carries the truth.
+    let mut document = Map::new();
+    answer.record(&mut document, "w1:p-2875-unproven");
+    assert_eq!(document["reached_target"], "unproven");
+    assert_eq!(document["reached_pane"], "yes");
+    assert_eq!(
+        agent_queue::queue::ReachedTarget::from_document(&document),
+        Some(agent_queue::queue::ReachedTarget::Unproven)
+    );
+}
+
+#[test]
+fn transcript_proof_rescues_a_would_be_misroute_filing() {
+    // #2875: the read-back calls it a probable misroute, but the target's transcript
+    // proves it took the prompt: delivered, never quarantined, typed once.
+    let directory = TestDirectory::new("misroute-rescue");
+    let fake = claude_fake("w1:p-2875-rescue");
+    {
+        let mut state = fake.state.lock().unwrap();
+        state.probable_misroute_submit = true;
+        state.transcript_proof =
+            Some("the fake transcript records the prompt as a user turn".to_owned());
+    }
+    let result = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2875-rescue"),
+        directory.path(),
+        "busy target took this",
+        quick(),
+        &FakeRuntime::default(),
+        Some("rescue-1"),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["rescue-1"], "{result:?}");
+    assert!(result.quarantined.is_empty(), "{result:?}");
+    let record = read_private_json(&directory.path().join("processed/rescue-1.json")).unwrap();
+    assert_eq!(
+        record["transcript_proof"],
+        "the fake transcript records the prompt as a user turn"
+    );
+}
+
+#[test]
+fn a_probable_misroute_without_proof_records_reached_other() {
+    let directory = TestDirectory::new("misroute-other");
+    let fake = claude_fake("w1:p-2875-other");
+    fake.state.lock().unwrap().probable_misroute_submit = true;
+    let result = drain_with_runtime(
+        &fake,
+        &claude_target("w1:p-2875-other"),
+        directory.path(),
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    let _ = result;
+    enqueue(directory.path(), "went astray", Some("other-1")).unwrap();
+    let result = drain_with_runtime(
+        &fake,
+        &claude_target("w1:p-2875-other"),
+        directory.path(),
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(result.quarantined, ["other-1"], "{result:?}");
+    let record = read_private_json(&directory.path().join("failed/other-1.json")).unwrap();
+    assert_eq!(record["reached_target"], "proven_not", "{record}");
+    assert_eq!(record["reached_other"], "w1:p9", "{record}");
+    let (receipt, code) = receipt(directory.path(), "other-1").unwrap();
+    assert_eq!(code, RECEIPT_FAILED);
+    assert_eq!(receipt["reached_pane"], "no", "{receipt}");
+    assert_eq!(receipt["reached_other"], "w1:p9", "{receipt}");
+}
+
+#[test]
+fn a_recovered_inflight_prompt_records_reach_from_its_stamps() {
+    // #2874: a delivery that died after Herdr confirmed its paste is filed reached-yes;
+    // one that died with typing begun and no confirmed write is filed unproven.
+    for (id, stamps, verdict, pane_answer) in [
+        ("rec-yes", json!({"paste_written_at": 5.0}), "proven", "yes"),
+        (
+            "rec-unproven",
+            json!({"paste_started_at": 5.0}),
+            "unproven",
+            "unproven",
+        ),
+    ] {
+        let directory = TestDirectory::new("recover-reach");
+        let root = directory.path();
+        prepare(root).unwrap();
+        let directories = QueueDirectories::new(root);
+        let mut document = json!({
+            "text": "died in flight", "id": id, "queued_at": 1.0, "inflight_at": 2.0,
+            "possibly_submitted": true, "paste_tracking": true,
+        });
+        for (key, value) in stamps.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        atomic_json(&directories.inflight.join(format!("{id}.json")), &document).unwrap();
+        let recovered = agent_queue::queue::recover_inflight(&directories).unwrap();
+        assert_eq!(recovered, [id]);
+        let record = read_private_json(&directories.failed.join(format!("{id}.json"))).unwrap();
+        assert_eq!(record["reached_target"], verdict, "{record}");
+        let (receipt, code) = receipt(root, id).unwrap();
+        assert_eq!(code, RECEIPT_FAILED);
+        assert_eq!(receipt["reached_pane"], pane_answer, "{receipt}");
+    }
+}
+
+#[test]
+fn a_same_id_resend_of_a_delivered_prompt_answers_delivered_and_types_nothing() {
+    let directory = TestDirectory::new("same-id-delivered");
+    let fake = claude_fake("w1:p-2874-same-delivered");
+    let runtime = FakeRuntime::default();
+    let first = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-same-delivered"),
+        directory.path(),
+        "deliver once",
+        quick(),
+        &runtime,
+        Some("same-1"),
+    )
+    .unwrap();
+    assert_eq!(first.delivered, ["same-1"]);
+    let again = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-same-delivered"),
+        directory.path(),
+        "deliver once",
+        quick(),
+        &runtime,
+        Some("same-1"),
+    )
+    .unwrap();
+    assert_eq!(again.delivered, ["same-1"], "{again:?}");
+    assert_eq!(
+        fake.screen.as_ref().unwrap().state().submitted,
+        ["deliver once"],
+        "typed exactly once"
+    );
+}
+
+#[test]
+fn a_same_id_resend_of_a_pending_prompt_drains_its_one_copy() {
+    let directory = TestDirectory::new("same-id-pending");
+    enqueue(directory.path(), "queued once", Some("pend-1")).unwrap();
+    let fake = claude_fake("w1:p-2874-same-pending");
+    let result = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-same-pending"),
+        directory.path(),
+        "queued once",
+        quick(),
+        &FakeRuntime::default(),
+        Some("pend-1"),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["pend-1"], "{result:?}");
+    assert_eq!(
+        fake.screen.as_ref().unwrap().state().submitted,
+        ["queued once"]
+    );
+}
+
+#[test]
+fn a_same_id_resend_requeues_only_on_proven_non_arrival() {
+    // Proven-not: the same id goes back to pending and this send types it once.
+    let directory = TestDirectory::new("same-id-requeue");
+    file_failed(
+        directory.path(),
+        "filed-no",
+        json!({"reached_target": "proven_not", "reached_pane": "no",
+               "reached_pane_evidence": "nothing was typed", "typing_began": true}),
+    );
+    let fake = claude_fake("w1:p-2874-requeue");
+    let result = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-requeue"),
+        directory.path(),
+        "the filed prompt text",
+        quick(),
+        &FakeRuntime::default(),
+        Some("filed-no"),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["filed-no"], "{result:?}");
+    assert_eq!(
+        fake.screen.as_ref().unwrap().state().submitted,
+        ["the filed prompt text"]
+    );
+    let record = read_private_json(&directory.path().join("processed/filed-no.json")).unwrap();
+    assert_eq!(record["requeues"], 1, "{record}");
+}
+
+#[test]
+fn a_same_id_resend_of_an_unproven_filing_types_nothing_until_proof_decides() {
+    // Unproven with no arrival evidence either way: the resend answers the filing and
+    // types nothing. When the transcript later proves arrival, the same resend
+    // reclassifies it delivered — still typing nothing.
+    let directory = TestDirectory::new("same-id-unproven");
+    file_failed(
+        directory.path(),
+        "filed-maybe",
+        json!({"reached_target": "unproven", "reached_pane": "yes",
+               "reached_pane_evidence": "composer unreadable", "typing_began": true}),
+    );
+    let fake = claude_fake("w1:p-2874-unproven");
+    // The composer cannot be read, so the recheck stays unproven.
+    fake.screen.as_ref().unwrap().state().screen_override =
+        Some("a grid with no composer at all".to_owned());
+    let error = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-unproven"),
+        directory.path(),
+        "the filed prompt text",
+        quick(),
+        &FakeRuntime::default(),
+        Some("filed-maybe"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.outcome(),
+        Some(QueueOutcome::PossiblySubmitted),
+        "{error}"
+    );
+    assert!(error.to_string().contains("unproven"), "{error}");
+    assert!(
+        fake.screen.as_ref().unwrap().state().submitted.is_empty(),
+        "nothing typed"
+    );
+    assert!(directory.path().join("failed/filed-maybe.json").exists());
+    // Later transcript proof: the same resend reclassifies, still typing nothing.
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt as a user turn".to_owned());
+    let result = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-unproven"),
+        directory.path(),
+        "the filed prompt text",
+        quick(),
+        &FakeRuntime::default(),
+        Some("filed-maybe"),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["filed-maybe"], "{result:?}");
+    assert!(
+        fake.screen.as_ref().unwrap().state().submitted.is_empty(),
+        "still nothing typed"
+    );
+    let record = read_private_json(&directory.path().join("processed/filed-maybe.json")).unwrap();
+    assert!(record["reclassified_at"].is_number(), "{record}");
+}
+
+#[test]
+fn a_drain_reclassifies_a_filing_the_transcript_now_proves() {
+    let directory = TestDirectory::new("reclassify-sweep");
+    file_failed(
+        directory.path(),
+        "swept-1",
+        json!({"reached_target": "unproven", "reached_pane": "yes", "typing_began": true}),
+    );
+    let fake = claude_fake("w1:p-2875-sweep");
+    fake.state.lock().unwrap().transcript_proof =
+        Some("the fake transcript records the prompt as a user turn".to_owned());
+    let result = drain_with_runtime(
+        &fake,
+        &claude_target("w1:p-2875-sweep"),
+        directory.path(),
+        quick(),
+        &FakeRuntime::default(),
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["swept-1"], "{result:?}");
+    assert!(directory.path().join("processed/swept-1.json").exists());
+    assert!(!directory.path().join("failed/swept-1.json").exists());
+}
+
+#[test]
+fn enqueue_records_the_recipient_and_sender_and_the_receipt_names_the_deadline() {
+    let directory = TestDirectory::new("enqueue-stamps");
+    let stamps = EnqueueStamps {
+        recipient_agent: Some("reviewer".to_owned()),
+        recipient_token: Some("raw-token-value".to_owned()),
+        sender_agent: Some("coordinator".to_owned()),
+    };
+    let enqueued = enqueue_internal(
+        directory.path(),
+        "stamped prompt",
+        Some("stamped-1"),
+        true,
+        None,
+        false,
+        None,
+        &SystemRuntime::default(),
+        &stamps,
+    )
+    .unwrap();
+    assert_eq!(enqueued.id, "stamped-1");
+    let record = read_private_json(&directory.path().join("inbox/stamped-1.json")).unwrap();
+    assert_eq!(record["recipient_agent"], "reviewer", "{record}");
+    assert_eq!(record["sender_agent"], "coordinator", "{record}");
+    let marker = record["recipient_token"].as_str().unwrap_or_default();
+    assert!(marker.starts_with("sha256:"), "{marker}");
+    assert_eq!(marker.len(), "sha256:".len() + 12, "{marker}");
+    assert!(!record.to_string().contains("raw-token-value"), "{record}");
+    let (receipt, code) = receipt(directory.path(), "stamped-1").unwrap();
+    assert_eq!(code, RECEIPT_IN_TRANSIT, "{receipt}");
+    assert_eq!(receipt["state"], "pending", "{receipt}");
+    assert_eq!(receipt["recipient_agent"], "reviewer", "{receipt}");
+    assert_eq!(receipt["recipient_token"], marker, "{receipt}");
+    assert_eq!(receipt["sender"], "coordinator", "{receipt}");
+    let queued_at = record["queued_at"].as_f64().unwrap();
+    let deadline = receipt["deadline"].as_f64().expect("a deadline");
+    assert!(
+        (deadline - queued_at - 21_600.0).abs() < 1.0,
+        "deadline is queued_at plus the default bound: {receipt}"
+    );
+    assert!(
+        !receipt.to_string().contains("raw-token-value"),
+        "{receipt}"
+    );
+}
+
+#[test]
+fn a_permanently_blocked_head_files_at_the_bound_and_its_follower_delivers() {
+    // #2874: a foreign draft refuses the head on every pass. After BLOCKED_PASS_BOUND
+    // settled passes the head files failed reached-no; the follower then delivers.
+    let directory = TestDirectory::new("blocked-head");
+    enqueue(directory.path(), "blocked head", Some("head-1")).unwrap();
+    enqueue(directory.path(), "waiting follower", Some("follower-1")).unwrap();
+    let fake = claude_fake("w1:p-2874-blocked");
+    fake.screen.as_ref().unwrap().leave_draft("a human draft");
+    let runtime = FakeRuntime::default();
+    for pass in 1..BLOCKED_PASS_BOUND {
+        let result = drain_with_runtime(
+            &fake,
+            &claude_target("w1:p-2874-blocked"),
+            directory.path(),
+            quick(),
+            &runtime,
+        )
+        .unwrap();
+        let mut pending = result.pending.clone();
+        pending.sort();
+        assert_eq!(pending, ["follower-1", "head-1"], "pass {pass}: {result:?}");
+        let record = read_private_json(&directory.path().join("inbox/head-1.json")).unwrap();
+        assert_eq!(record["blocked_reason"], "foreign_draft", "{record}");
+        assert_eq!(record["blocked_passes"], pass, "{record}");
+    }
+    let result = drain_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-blocked"),
+        directory.path(),
+        quick(),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(result.quarantined, ["head-1"], "{result:?}");
+    let record = read_private_json(&directory.path().join("failed/head-1.json")).unwrap();
+    assert_eq!(record["reached_target"], "proven_not", "{record}");
+    assert!(
+        record["delivery_error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("blocked_foreign_draft"),
+        "{record}"
+    );
+    // The draft clears; the follower delivers on the next drain.
+    fake.screen.as_ref().unwrap().state().composer.clear();
+    let result = drain_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-blocked"),
+        directory.path(),
+        quick(),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(result.delivered, ["follower-1"], "{result:?}");
+}
+
+#[test]
+fn a_busy_lane_never_files_for_busyness() {
+    // #2874: a working pane's passes record the busy class and count nothing, however
+    // many drains run.
+    let directory = TestDirectory::new("busy-lane");
+    enqueue(directory.path(), "wait for idle", Some("busy-1")).unwrap();
+    let fake = FakeAgent::with_pane(&["working"], "w1:p-2874-busy");
+    let runtime = FakeRuntime::default();
+    for _ in 0..(BLOCKED_PASS_BOUND + 2) {
+        let result = drain_with_runtime(
+            &fake,
+            &target_for("w1:p-2874-busy"),
+            directory.path(),
+            quick(),
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(result.pending, ["busy-1"], "{result:?}");
+        assert!(result.quarantined.is_empty(), "{result:?}");
+    }
+    let record = read_private_json(&directory.path().join("inbox/busy-1.json")).unwrap();
+    assert_eq!(record["blocked_reason"], "busy", "{record}");
+    assert!(record.get("blocked_passes").is_none(), "{record}");
+}
+
+#[test]
+fn an_enqueue_cancel_with_a_queued_copy_is_not_safe_to_retry() {
+    // #2874: the deadline ends the enqueue's lock wait while a copy already queues
+    // under the explicit id: still_queued reads the queue, so safe_to_retry is false.
+    let directory = TestDirectory::new("enqueue-cancel-queued");
+    enqueue(directory.path(), "already queued", Some("cancel-1")).unwrap();
+    // Hold the delivery lock so the explicit-id enqueue waits, then give up at once.
+    let held = agent_queue::queue::lock_delivery(
+        directory.path(),
+        agent_queue::queue::directory_identity(directory.path()).unwrap(),
+        &RuntimeWaiter(&SystemRuntime::default()),
+    )
+    .unwrap();
+    let fake = claude_fake("w1:p-2874-cancel");
+    let runtime = FakeRuntime::default();
+    let error = send_identified_with_runtime(
+        &fake,
+        &claude_target("w1:p-2874-cancel"),
+        directory.path(),
+        "already queued",
+        DrainOptions {
+            deadline: Some(Duration::ZERO),
+            ..quick()
+        },
+        &runtime,
+        Some("cancel-1"),
+    )
+    .unwrap_err();
+    drop(held);
+    assert_eq!(error.outcome(), Some(QueueOutcome::Pending), "{error}");
+    assert!(error.still_queued(), "{error}");
+    assert!(!error.safe_to_retry(), "{error}");
 }

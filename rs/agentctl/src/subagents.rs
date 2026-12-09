@@ -5286,13 +5286,20 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         }
     }
 
+    /// Every peer pane's read-back state (`fresh`, `uncertain`, `absent`, or `unreadable`).
+    /// A peer Herdr positively reports gone counts `absent`: a vanished pane cannot hold
+    /// this paste, and failing the verdict on it quarantined delivered prompts (#2875).
+    /// A peer that stays unreadable past the read-back deadline is `unreadable` evidence,
+    /// not an error: it may downgrade a weak target sighting to unproven, but it never
+    /// creates a misroute and never overrides receipt or typed-in-target proof, which the
+    /// caller judges before it reads peers at all.
     fn peer_states(
         &self,
         pane_id: &str,
         text: &str,
         before: &BTreeMap<String, usize>,
         runtime: &dyn agent::AgentRuntime,
-    ) -> crate::error::Result<BTreeMap<String, &'static str>> {
+    ) -> BTreeMap<String, &'static str> {
         let deadline = runtime.monotonic() + self.readback_limit();
         let peers: Vec<String> = before
             .keys()
@@ -5307,7 +5314,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 read.map(|screen| state_of(input_occurrences(&screen, text), peer, before));
             // A transient read failure in another agent's pane is not evidence about this
             // submission. Retry only the observation, within one shared read-back deadline;
-            // never type again or skip a peer whose outcome remains unknown.
+            // never type again.
             let mut first_look = Some(first_look);
             let state = loop {
                 let look = match first_look.take() {
@@ -5320,12 +5327,18 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 match look {
                     Ok(state) => break state,
                     Err(error) => {
+                        if missing_target(&error).is_some() {
+                            break "absent";
+                        }
                         let now = runtime.monotonic();
                         if runtime.cancelled() || now >= deadline {
-                            return Err(AdapterError::unavailable(format!(
-                                "cannot verify peer pane {peer} after submission to {pane_id}: \
-                                 {error}; delivery attribution remains unproven"
-                            )));
+                            self.log_readback(
+                                pane_id,
+                                text,
+                                "peer-unreadable",
+                                &json!({"peer": peer, "detail": error.to_string()}),
+                            );
+                            break "unreadable";
                         }
                         runtime.sleep(Duration::from_millis(250).min(deadline.saturating_sub(now)));
                     }
@@ -5333,7 +5346,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
             };
             states.insert(peer.clone(), state);
         }
-        Ok(states)
+        states
     }
 
     /// After an unknown outcome: countermand a prompt that newly shows in exactly one other
@@ -5348,7 +5361,7 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         runtime: &dyn agent::AgentRuntime,
     ) -> crate::error::Result<()> {
         let in_target = self.seen_in_target(pane_id, text, before, runtime)?;
-        let states = self.peer_states(pane_id, text, before, runtime)?;
+        let states = self.peer_states(pane_id, text, before, runtime);
         let fresh: Vec<&String> = states
             .iter()
             .filter(|(_, state)| **state == "fresh")
@@ -5426,7 +5439,51 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
         };
         let in_target = in_target || collapsed.is_some();
         recipient_holds()?;
-        let states = self.peer_states(pane_id, text, before, runtime)?;
+        // Typed-in-target proof is judged before any peer is read (#2875): one paste lands
+        // in one pane, so a target that printed the prompt, or newly shows it where typed
+        // input lands, received it whatever another pane shows or fails to show — the same
+        // words sent there too, or a peer that vanished or cannot be read, are no evidence
+        // against that, and quarantining a delivered prompt invites a duplicate on retry
+        // (#704 misroute-shared-text). Peers are still read for the record, but their
+        // states cannot downgrade this proof.
+        let typed_in_target = receipt_in_target
+            || collapsed.is_some()
+            || (in_target
+                && self.client.read_scrollback(pane_id).is_ok_and(|screen| {
+                    input_occurrences(&screen, text)
+                        > before.get(TARGET_INPUT).copied().unwrap_or(0)
+                }));
+        let states = self.peer_states(pane_id, text, before, runtime);
+        if typed_in_target {
+            // The record says what proved this delivery, as the fall-through below
+            // records it: attribution over rival peers first, then the collapsed
+            // paste or queued receipt that proved it with no peer rivaling.
+            if states.values().any(|state| *state != "absent") {
+                self.log_readback(
+                    pane_id,
+                    text,
+                    "attributed",
+                    &json!({"in_target": true, "typed_in_target": true, "peers": states}),
+                );
+            } else if let Some(label) = &collapsed {
+                self.log_readback(
+                    pane_id,
+                    text,
+                    "collapsed-paste",
+                    &json!({"placeholder": label}),
+                );
+            } else if let Submission::Verified(receipt) = submission {
+                if !receipt.printed && receipt.queued {
+                    self.log_readback(
+                        pane_id,
+                        text,
+                        "queued",
+                        &json!({"receipt": true, "evidence": receipt.evidence}),
+                    );
+                }
+            }
+            return Ok(());
+        }
         let fresh: Vec<&String> = states
             .iter()
             .filter(|(_, state)| **state == "fresh")
@@ -5444,33 +5501,18 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 runtime,
             ));
         }
-        // One paste lands in one pane. A target that printed the prompt, or newly shows it
-        // where typed input lands, received it, whatever another pane shows: the same words
-        // sent there too, or still on its screen from earlier, are no evidence against that,
-        // and quarantining a delivered prompt invites a duplicate on retry (#704
-        // misroute-shared-text).
-        let typed_in_target = receipt_in_target
-            || collapsed.is_some()
-            || (in_target
-                && self.client.read_scrollback(pane_id).is_ok_and(|screen| {
-                    input_occurrences(&screen, text)
-                        > before.get(TARGET_INPUT).copied().unwrap_or(0)
-                }));
-        if typed_in_target && states.values().any(|state| *state != "absent") {
-            self.log_readback(
-                pane_id,
-                text,
-                "attributed",
-                &json!({"in_target": true, "typed_in_target": true, "peers": states}),
-            );
-            return Ok(());
-        }
         // A positive sighting in the target itself, outside tool output, wins over
-        // `uncertain` peers (#1427 agentctl-misroute-false-positive): uncertain only
-        // means a peer already held matching text before this send, which is no evidence
-        // about where this paste landed, while the target newly showing the prompt's
-        // fingerprint is. Only a peer newly showing it (`fresh`) rivals the target.
-        if in_target && fresh.is_empty() && states.values().any(|state| *state == "uncertain") {
+        // `uncertain` and `unreadable` peers (#1427 agentctl-misroute-false-positive):
+        // uncertain only means a peer already held matching text before this send, and
+        // unreadable means its screen could not be looked at; neither is evidence about
+        // where this paste landed, while the target newly showing the prompt's fingerprint
+        // is. Only a peer newly showing it (`fresh`) rivals the target.
+        if in_target
+            && fresh.is_empty()
+            && states
+                .values()
+                .any(|state| matches!(*state, "uncertain" | "unreadable"))
+        {
             let shows = self
                 .client
                 .read_scrollback(pane_id)
@@ -5507,15 +5549,22 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                 json!(states)
             )));
         }
-        // An uncertain peer still keeps words the target shows only in a tool's output from
-        // counting as delivery (#704 misroute-shared-text): the sighting outside tool output was
-        // looked for just above, so such a send is unproven, never attributed.
+        // An uncertain or unreadable peer still keeps words the target shows only in a
+        // tool's output from counting as delivery (#704 misroute-shared-text, #2875): the
+        // sighting outside tool output was looked for just above, so such a send is
+        // unproven, never attributed and never a misroute — an unreadable peer downgrades
+        // a weak sighting, it creates nothing.
         let uncertain: Vec<&String> = states
             .iter()
             .filter(|(_, state)| **state == "uncertain")
             .map(|(peer, _)| peer)
             .collect();
-        let in_target = in_target && uncertain.is_empty();
+        let unreadable: Vec<&String> = states
+            .iter()
+            .filter(|(_, state)| **state == "unreadable")
+            .map(|(peer, _)| peer)
+            .collect();
+        let in_target = in_target && uncertain.is_empty() && unreadable.is_empty();
         if let Some(label) = &collapsed {
             // The record says a collapsed paste, not the prompt's words, proved this delivery.
             self.log_readback(
@@ -5575,9 +5624,22 @@ impl<A: ManagedApi + ?Sized> WorkspaceClient<'_, A> {
                     .join(", ")
             )
         };
+        let unreadable_note = if unreadable.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "; pane(s) {} could not be read, which downgrades this verdict to unproven \
+                 and is no sign of a misroute",
+                unreadable
+                    .iter()
+                    .map(|peer| peer.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        };
         Err(AdapterError::unavailable(format!(
             "prompt for agent {} was submitted but never showed in pane {pane_id} within {}s; \
-             delivery is unproven{held_before}{}",
+             delivery is unproven{held_before}{unreadable_note}{}",
             repr(Some(&self.record.name)),
             self.readback_limit().as_secs(),
             if logged {
@@ -15041,6 +15103,28 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
                 if let Ok(queue) = self.queue(name) {
                     expired = agent::expire_pending(&queue, pending_expiry, now_millis)
                         .unwrap_or_default();
+                    // A filing the transcript now proves delivered is reclassified, so
+                    // its sender is told it arrived (#2875); the digest below then has
+                    // one fewer failure to report.
+                    if let (Ok(record), Ok(info)) = (self.load(name), self.pane_info(name)) {
+                        let client = WorkspaceClient {
+                            client: self.client,
+                            record: &record,
+                            goal_objective: Mutex::new(None),
+                            custom_submission: Mutex::new(None),
+                            queue: Some(&queue),
+                            registry: Some(&self.registry),
+                            check_prompt: true,
+                            expected_workspace: self.project_workspace().unwrap_or_default(),
+                            readback: None,
+                        };
+                        let _ = agent::reclassify_unproven(
+                            &client,
+                            &info,
+                            &queue,
+                            &agent::SystemRuntime::default(),
+                        );
+                    }
                 }
             }
             let Ok(pending) = self.pending_prompts(name) else {
@@ -15190,6 +15274,74 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
         }
         record.input_allowed()?;
         let queue = self.queue(&record.name)?;
+        // A same-id resend of a failed filing rechecks arrival before anything is queued
+        // again (#2874): transcript proof reclassifies it delivered, proven non-arrival
+        // requeues the same id for the next drain, anything else answers the filing.
+        if let Some(identifier) = message_id {
+            if let Ok(Some(agent::ExistingId::Failed(document))) =
+                agent::existing_id(&queue, identifier)
+            {
+                let client = WorkspaceClient {
+                    client: self.client,
+                    record: &record,
+                    goal_objective: Mutex::new(None),
+                    custom_submission: Mutex::new(None),
+                    queue: Some(&queue),
+                    registry: Some(&self.registry),
+                    check_prompt: true,
+                    expected_workspace: self.project_workspace()?,
+                    readback: None,
+                };
+                let runtime = agent::SystemRuntime::default();
+                match self.pane_info(&record.name) {
+                    Ok(info) => {
+                        let (proof, reach) =
+                            agent::arrival_recheck(&client, &info, &document, &runtime);
+                        if let Some(proof) = proof {
+                            agent::reclassify_failed_delivered(
+                                &queue,
+                                identifier,
+                                &proof,
+                                &info.pane_id,
+                                &runtime,
+                            )?;
+                            return Ok(agent::delivered_result(identifier));
+                        }
+                        if reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot {
+                            agent::requeue_failed_id(&queue, identifier, &runtime)?;
+                            return Ok(agent::QueueResult {
+                                message_id: identifier.to_owned(),
+                                delivered: Vec::new(),
+                                quarantined: Vec::new(),
+                                pending: vec![identifier.to_owned()],
+                                cancelled: Vec::new(),
+                                superseded: Vec::new(),
+                                blocked: None,
+                                blocked_id: None,
+                                outcome: agent::QueueOutcome::Pending,
+                            });
+                        }
+                        return Err(agent::failed_existing_error(
+                            &queue,
+                            identifier,
+                            &document,
+                            Some(&reach),
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(agent::failed_existing_error(
+                            &queue,
+                            identifier,
+                            &document,
+                            Some(&agent::Reach::unproven(
+                                "the target could not be resolved to recheck arrival, so                                  the filing stands unrequeued"
+                                    .to_owned(),
+                            )),
+                        ));
+                    }
+                }
+            }
+        }
         agent::queue_identified_managed(
             &self.target(&record)?,
             &queue,
@@ -15197,6 +15349,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             not_after,
             supersede_key,
             message_id,
+            &Self::enqueue_stamps(&record),
         )
     }
 
@@ -15241,6 +15394,7 @@ impl<'a, A: ManagedApi + ?Sized> ManagedAgents<'a, A> {
             runtime,
             Some(message_id),
             None,
+            &Self::enqueue_stamps(&record),
         )
     }
 
@@ -15336,6 +15490,7 @@ its drain would also type, so it was not queued",
             &withdrawing,
             Some(message_id),
             None,
+            &Self::enqueue_stamps(&record),
         ) {
             Ok(_) => return Ok(None),
             Err(error) => error,
@@ -16275,6 +16430,28 @@ its drain would also type, so it was not queued",
         self.viewed_message_state(&record, message_id, queued)
     }
 
+    /// The recipient stamps a send to `record`'s agent records at enqueue (#2874): its
+    /// name and generation (the marker is computed at the stamp; the raw token is never
+    /// written). The sender is derived at enqueue from the prompt's sender header.
+    fn enqueue_stamps(record: &AgentRecord) -> agent::EnqueueStamps {
+        agent::EnqueueStamps {
+            recipient_agent: Some(record.name.clone()),
+            recipient_token: Some(record.token.clone()),
+            sender_agent: None,
+        }
+    }
+
+    /// The recipient generation's token marker for `agent_name` (through a rename alias),
+    /// for a send's output to name its recipient generation (#2874); never the raw token.
+    /// `None` for an agent with no readable record.
+    pub(crate) fn recorded_token_marker(&self, agent_name: &str) -> Option<String> {
+        let effective = match self.resolve_alias(agent_name).ok()? {
+            Some((resolved, _)) => resolved,
+            None => agent_name.to_owned(),
+        };
+        Some(agent::token_marker(&self.load(&effective).ok()?.token))
+    }
+
     /// The pane `agent_name`'s record names now (through a rename alias), for a send's output to
     /// name its recipient (#2874); `None` for an agent with no pane or no readable record.
     pub(crate) fn recorded_pane(&self, agent_name: &str) -> Option<String> {
@@ -16301,7 +16478,15 @@ its drain would also type, so it was not queued",
         // Read-only, and readable while an incomplete rename or revive holds the agent: the
         // record is read without the load's refusal, which is what the hold reports. A record
         // the rename left mid-rewrite is not needed to read the queue.
-        self.directory(&effective)?;
+        let live_directory = self.directory(&effective)?;
+        if !live_directory.exists() {
+            // A stopped agent's prompts still have definite states (#2874): its archive
+            // record and queue answer the receipt, where an unknown-agent refusal would
+            // leave the sender with nothing.
+            if let Some(receipt) = self.archived_receipt(&effective, message_id)? {
+                return Ok(receipt);
+            }
+        }
         let hold = self.generation_hold(&effective);
         let record = match self.read_record(&effective) {
             Ok(record) => Some(record),
@@ -16369,7 +16554,76 @@ its drain would also type, so it was not queued",
                 document["pane_source"] = json!("agent record");
             }
         }
+        // The recipient generation as a marker, never the raw token (#2874): the item's
+        // own stamp when it has one, else the record's generation it was queued for.
+        if document["recipient_agent"].is_null() {
+            if let Some(record) = &record {
+                document["recipient_agent"] = json!(record.name);
+            }
+        }
+        if document["recipient_token"].is_null() {
+            if let Some(record) = &record {
+                document["recipient_token"] = json!(agent::token_marker(&record.token));
+            }
+        }
         Ok((document, code))
+    }
+
+    /// The receipt for `message_id` from `agent_name`'s newest archived generation (#2874):
+    /// the archive record names the agent and generation, its queue holds the prompt's
+    /// definite state. `None` when no archive holds the name.
+    fn archived_receipt(&self, agent_name: &str, message_id: &str) -> Result<Option<(Value, i32)>> {
+        let archive = self.registry.join("archive");
+        let Ok(entries) = fs::read_dir(&archive) else {
+            return Ok(None);
+        };
+        let mut candidates: Vec<(f64, PathBuf, AgentRecord)> = Vec::new();
+        for entry in entries.flatten() {
+            let directory = entry.path();
+            let path = directory.join("agent.json");
+            let Ok(bytes) = fs::read(&path) else {
+                continue;
+            };
+            let record = match nested::decode_bytes(&bytes, &path) {
+                Some(Ok(record)) => record,
+                Some(Err(_)) => continue,
+                None => match serde_json::from_slice::<AgentRecord>(&bytes) {
+                    Ok(record) => record,
+                    Err(_) => continue,
+                },
+            };
+            if record.name == agent_name {
+                candidates.push((record.created_at, directory, record));
+            }
+        }
+        candidates.sort_by(|left, right| right.0.total_cmp(&left.0));
+        let Some((_, directory, record)) = candidates.into_iter().next() else {
+            return Ok(None);
+        };
+        let (mut document, code) = agent::receipt(&directory.join("queue"), message_id)?;
+        document["agent"] = json!(record.name);
+        document["archived"] = json!(true);
+        if document["recipient_agent"].is_null() {
+            document["recipient_agent"] = json!(record.name);
+        }
+        if document["recipient_token"].is_null() {
+            document["recipient_token"] = json!(agent::token_marker(&record.token));
+        }
+        if document["pane"].is_null() {
+            if let Some(pane) = &record.pane_id {
+                document["pane"] = json!(pane);
+                document["pane_source"] = json!("archived agent record");
+            }
+        }
+        // A prompt still pending in an archived queue was set aside by the archive sweep
+        // or strands there: either way no drain will type it, and the receipt says so.
+        if document["state"] == "pending" {
+            document["resend"] = json!(
+                "yes, if still wanted: the recipient was archived and this copy was never \
+                 typed by a live drain"
+            );
+        }
+        Ok(Some((document, code)))
     }
 
     pub(crate) fn message_state_with_runtime(
@@ -16478,6 +16732,7 @@ its drain would also type, so it was not queued",
                 options,
                 identifier,
                 supersede_key,
+                &Self::enqueue_stamps(record),
             ),
             None => agent::send_managed(
                 &client,
@@ -16486,6 +16741,7 @@ its drain would also type, so it was not queued",
                 text,
                 options,
                 supersede_key,
+                &Self::enqueue_stamps(record),
             ),
         }
     }
@@ -16522,6 +16778,7 @@ its drain would also type, so it was not queued",
             text,
             options,
             message_id,
+            &Self::enqueue_stamps(record),
         )
     }
 
@@ -17576,6 +17833,7 @@ its drain would also type, so it was not queued",
             options,
             &identifier,
             None,
+            &Self::enqueue_stamps(&record),
         );
         match outcome {
             Ok(delivered) => {
@@ -20107,6 +20365,7 @@ pub(crate) mod tests {
                     scrollback_on_effect: Mutex::new(None),
                     fail_scrollback: Mutex::new(None),
                     fail_scrollback_after_effect: Mutex::new(None),
+                    close_after_effect: Mutex::new(None),
                     expected_terminals: Mutex::new(Vec::new()),
                     replace_harness_before_effect: AtomicBool::new(false),
                     swap_terminal_before_effect: AtomicBool::new(false),
@@ -20687,6 +20946,9 @@ pub(crate) mod tests {
         /// A pane and the number of reads that fail after a prompt has been written. The
         /// pre-send snapshot still succeeds, as with a transient peer failure during read-back.
         pub(crate) fail_scrollback_after_effect: Mutex<Option<(String, usize)>>,
+        /// A pane Herdr closed once a prompt has been written: its reads then fail with
+        /// pane_not_found, as a peer that vanished during read-back (#2875 test).
+        pub(crate) close_after_effect: Mutex<Option<String>>,
         /// The expected terminal sent with each input effect, in order.
         expected_terminals: Mutex<Vec<Option<String>>>,
         /// Replace the pane's harness as the next input effect reaches it.
@@ -21787,7 +22049,10 @@ pub(crate) mod tests {
                         !due
                     });
             }
-            if self.herdr_closed.lock().unwrap().contains(pane) {
+            if self.herdr_closed.lock().unwrap().contains(pane)
+                || (!self.runs.lock().unwrap().is_empty()
+                    && self.close_after_effect.lock().unwrap().as_deref() == Some(pane))
+            {
                 return Err(AdapterError::unavailable(format!(
                     r#"pane read {pane}: {{"error":{{"code":"pane_not_found","message":"pane {pane} not found"}}}}"#
                 )));

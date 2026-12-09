@@ -929,6 +929,132 @@ pub fn repend_stranded_inflight(directories: &QueueDirectories) -> Result<Vec<St
     Ok(repended)
 }
 
+/// Whether a filed prompt reached its target pane, in three states (#2875
+/// agentctl-misroute-quarantine-busy-target): `proven` (its text is in the target pane, so a
+/// resend would duplicate it), `proven_not` (it never reached the target, so a resend is
+/// safe), or `unproven` (neither is proved; only a same-id recheck may decide). Persisted
+/// additively as `reached_target`; the older `reached_pane` field maps `unproven` to `yes`
+/// so an older reader, which treats every non-`yes` answer as "send it again", never invites
+/// a blind resend of an unproven prompt. New readers read `reached_target` first.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReachedTarget {
+    /// The prompt's text is proved in the target pane.
+    Proven,
+    /// The prompt is proved never to have reached the target pane.
+    ProvenNot,
+    /// Neither arrival nor non-arrival is proved.
+    Unproven,
+}
+
+impl ReachedTarget {
+    /// The `reached_target` field value.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Proven => "proven",
+            Self::ProvenNot => "proven_not",
+            Self::Unproven => "unproven",
+        }
+    }
+
+    /// The sender-facing `reached_pane` answer: `yes`, `no`, or `unproven`.
+    #[must_use]
+    pub const fn pane_answer(self) -> &'static str {
+        match self {
+            Self::Proven => "yes",
+            Self::ProvenNot => "no",
+            Self::Unproven => "unproven",
+        }
+    }
+
+    /// The legacy `reached_pane` field value an older reader interprets safely: `unproven`
+    /// reads as `yes`, because older readers invite a resend on every other answer.
+    #[must_use]
+    pub const fn legacy_pane_value(self) -> &'static str {
+        match self {
+            Self::Proven | Self::Unproven => "yes",
+            Self::ProvenNot => "no",
+        }
+    }
+
+    /// Read a document's verdict: `reached_target` when present, else the legacy
+    /// `reached_pane` (`yes` is proven, `no` is proven-not, anything else unproven), else
+    /// `None` for a filing that records no verdict.
+    #[must_use]
+    pub fn from_document(document: &Map<String, Value>) -> Option<Self> {
+        match document.get("reached_target").and_then(Value::as_str) {
+            Some("proven") => return Some(Self::Proven),
+            Some("proven_not") => return Some(Self::ProvenNot),
+            Some("unproven") => return Some(Self::Unproven),
+            _ => {}
+        }
+        match document.get("reached_pane").and_then(Value::as_str) {
+            Some("yes") => Some(Self::Proven),
+            Some("no") => Some(Self::ProvenNot),
+            Some(_) => Some(Self::Unproven),
+            None => None,
+        }
+    }
+
+    /// Record this verdict on a failed item with its evidence, in both the three-state
+    /// field and the legacy field (see [`Self::legacy_pane_value`]).
+    pub fn record(self, document: &mut Map<String, Value>, evidence: &str) {
+        document.insert("reached_target".to_owned(), json!(self.as_str()));
+        document.insert("reached_pane".to_owned(), json!(self.legacy_pane_value()));
+        document.insert("reached_pane_evidence".to_owned(), json!(evidence));
+    }
+}
+
+/// The verdict a recovered inflight item's own stamps prove (#2874
+/// agentctl-send-pending-no-recipient): a confirmed input stamp (`paste_written_at`,
+/// `key_sent_at`, `prompt_written_at`, as a drain's `note_input_written` records) proves the
+/// text reached the pane; a paste that started with no confirmed write, or an untracked
+/// item, proves neither way. A provably untyped item never reaches this: it is repended.
+fn recovered_reach(document: &Map<String, Value>) -> (ReachedTarget, String) {
+    if document.contains_key("prompt_written_at") {
+        (
+            ReachedTarget::Proven,
+            "the delivery that died recorded Herdr confirming the prompt and its submission \
+             key in the target pane before it stopped"
+                .to_owned(),
+        )
+    } else if document.contains_key("paste_written_at") {
+        let key = if document.contains_key("key_sent_at") {
+            " and a key after it"
+        } else {
+            ""
+        };
+        (
+            ReachedTarget::Proven,
+            format!(
+                "the delivery that died recorded Herdr confirming the paste{key} in the \
+                 target pane before it stopped"
+            ),
+        )
+    } else if document.contains_key("key_sent_at") {
+        (
+            ReachedTarget::Proven,
+            "the delivery that died recorded Herdr confirming a key in the target pane on the \
+             prompt an earlier pass typed there"
+                .to_owned(),
+        )
+    } else if document.contains_key("paste_started_at") {
+        (
+            ReachedTarget::Unproven,
+            "typing began and the delivery died before Herdr confirmed the write, so whether \
+             the text reached the pane is unproven"
+                .to_owned(),
+        )
+    } else {
+        (
+            ReachedTarget::Unproven,
+            "the delivery died in flight with no record of what it typed, so whether the text \
+             reached the pane is unproven"
+                .to_owned(),
+        )
+    }
+}
+
 /// Quarantine every item left in `inflight/` as `possibly_submitted`, never replaying it, and
 /// return their identifiers. An item a tracking drainer provably never
 /// typed is returned to its pending lane instead ([`repend_never_typed`])
@@ -967,7 +1093,39 @@ pub fn recover_inflight(directories: &QueueDirectories) -> Result<Vec<String>> {
         }
         let filename = path.file_name().expect("listed path has filename");
         let destination = directories.failed.join(filename);
+        // The filing records whether the text reached the pane, from the dead delivery's
+        // own stamps, as every other possibly-submitted filing does (#2874): without it the
+        // sender cannot decide a resend. The stamps themselves stay on the record so a
+        // same-id recheck can weigh them again.
+        let filing = load_message(&path).ok().map(|mut document| {
+            let (reach, evidence) = recovered_reach(&document);
+            reach.record(&mut document, &evidence);
+            document.insert("possibly_submitted".to_owned(), Value::Bool(true));
+            document.insert(
+                "delivery_error".to_owned(),
+                json!(
+                    "recovered an inflight prompt after process restart; refusing automatic \
+                     resubmission"
+                ),
+            );
+            document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+            if document.contains_key("paste_started_at") {
+                document.insert("typing_began".to_owned(), Value::Bool(true));
+            }
+            for stamp in [
+                "paste_tracking",
+                "inflight_from",
+                "paste_started_at",
+                "delivery_claimed_at",
+            ] {
+                document.remove(stamp);
+            }
+            document
+        });
         transition(&path, &destination)?;
+        if let Some(document) = filing {
+            atomic_json(&destination, &Value::Object(document))?;
+        }
         remove_claim_lock(directories, filename);
         failed_metadata(
             &destination,

@@ -20,6 +20,33 @@ from typing import cast
 
 from agentctl.errors import AgentDeliveryError
 
+#: The default pending bound, matching the Rust edition (profiles::pending_expiry).
+DEFAULT_PENDING_EXPIRY_SECONDS = 6 * 3600.0
+
+
+def pending_expiry_seconds(registry: Path) -> float:
+    """The registry's ``pending_expiry_seconds`` setting (#2874), else the 6 h default.
+
+    A value outside 1 to 604800 seconds, or an unreadable settings file, keeps
+    the default, as the Rust reader does.
+    """
+    import math
+
+    try:
+        document = json.loads((registry / "settings.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return DEFAULT_PENDING_EXPIRY_SECONDS
+    if not isinstance(document, dict):
+        return DEFAULT_PENDING_EXPIRY_SECONDS
+    value = document.get("pending_expiry_seconds")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return DEFAULT_PENDING_EXPIRY_SECONDS
+    seconds = float(value)
+    if not math.isfinite(seconds) or not 1.0 <= seconds <= 604800.0:
+        return DEFAULT_PENDING_EXPIRY_SECONDS
+    return seconds
+
+
 SCHEMA = "agentctl-profiles/v1"
 PROFILE_PATH = Path(".agentctl/profiles.json")
 _NAME = re.compile(r"[a-z][a-z0-9-]{0,31}\Z")

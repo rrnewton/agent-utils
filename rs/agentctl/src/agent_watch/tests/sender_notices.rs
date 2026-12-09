@@ -82,19 +82,88 @@ fn a_filing_that_never_reached_the_pane_tells_its_sender_to_send_it_again() {
 }
 
 #[test]
-fn filings_from_before_the_first_notice_pass_are_left_to_the_recipients_digest() {
-    // A new watcher must not flood senders with failed/ history: only filings made after its
-    // first pass are told; the recipient's digest (#903) already covers the rest.
+fn filings_from_before_the_first_notice_pass_are_told_in_one_batch_per_sender() {
+    // #2874: an owed notice is owed however old its filing. The first pass batch-notifies
+    // senders of pre-existing filings — one message per sender carrying one notice per
+    // filing, ledger-deduped — instead of skipping them; a gap longer than the old
+    // six-hour lookback loses nothing.
     let options = options();
     let mut state = WatchState::default();
     let mut notifier = RecordingNotifier::default();
-    let mut probe = filing_probe(vec![cut_filing("old-cut", 500.0, reached("yes", "x"))]);
-    let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
-    assert!(notifier.sent.is_empty(), "{:?}", notifier.sent);
-    assert!(
-        report["undelivered"].as_array().is_none_or(Vec::is_empty),
+    let mut probe = filing_probe(vec![
+        cut_filing("old-cut", 500.0, reached("yes", "x")),
+        cut_filing("older-cut", 100.0, reached("no", "y")),
+    ]);
+    let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 100_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "one batch: {:?}", notifier.sent);
+    let (to, text, _) = &notifier.sent[0];
+    assert_eq!(to, "cl-sender");
+    assert!(text.contains("2 of your messages"), "{text}");
+    assert!(text.contains("old-cut"), "{text}");
+    assert!(text.contains("older-cut"), "{text}");
+    assert_eq!(
+        report["undelivered"][0]["told"],
+        json!(["cl-sender"]),
         "{report}"
     );
+    // Ledger-deduped: later passes tell nothing again while the filings stand.
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 200_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+}
+
+#[test]
+fn an_unproven_filing_tells_its_sender_to_resend_under_the_same_id() {
+    // #2875: unproven is not "did not reach": the guidance is the same-id recheck.
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = filing_probe(vec![cut_filing(
+        "maybe-1",
+        500.0,
+        reached("unproven", "its composer could not be read"),
+    )]);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let text = &notifier.sent[0].1;
+    assert!(text.contains("is unproven"), "{text}");
+    assert!(text.contains("under this same id"), "{text}");
+    assert!(text.contains("rechecks arrival"), "{text}");
+    assert!(!text.contains("It did not reach"), "{text}");
+}
+
+#[test]
+fn a_quarantine_older_than_the_old_lookback_still_reaches_the_coordinator() {
+    // #2874: no lookback expiry for owed notices — a watcher down for days still
+    // reports the misroute filing it finds.
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = DeliveryProbe {
+        quarantined: vec![QuarantinedPrompt {
+            agent: "coord5".to_owned(),
+            id: "lane-old".to_owned(),
+            failed_at: 1_000.0,
+            path: PathBuf::from("/r/agents/coord5/queue/failed/lane-old.json"),
+            excerpt: "release the lock".to_owned(),
+            error: "prompt for agent 'coord5' cannot be attributed: target does not show \
+                    it, other panes {\"wJ:pGZ\":\"fresh\"}; quarantined without a note"
+                .to_owned(),
+            owner: false,
+            reached_pane: reached("unproven", "its composer could not be read"),
+        }],
+        ..DeliveryProbe::default()
+    };
+    let report = watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000_000.0, &options);
+    assert_eq!(
+        report["quarantines"].as_array().map(Vec::len),
+        Some(1),
+        "{report}"
+    );
+    assert_eq!(report["quarantines"][0]["reported"], true, "{report}");
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let text = &notifier.sent[0].1;
+    assert!(text.contains("unproven"), "{text}");
+    assert!(text.contains("same id"), "{text}");
 }
 
 #[test]
@@ -258,7 +327,8 @@ fn a_prompt_set_aside_at_the_pending_bound_tells_its_sender_to_resend() {
             SenderStateKind::Expired(1_100.0, "pending_expiry: queued 21600 s before".to_owned()),
         )
     });
-    // An expiry from before the first notice pass is history, left alone.
+    // An expiry from before the first notice pass is owed its notice too (#2874):
+    // both lines ride the sender's one batched message.
     probe.states.push(item(
         "older-1",
         0.0,
@@ -273,7 +343,7 @@ fn a_prompt_set_aside_at_the_pending_bound_tells_its_sender_to_resend() {
         "{text}"
     );
     assert!(text.contains("/queue/cancelled/old-1.json"), "{text}");
-    assert!(!text.contains("older-1"), "{text}");
+    assert!(text.contains("older-1 to cl-target"), "{text}");
 }
 
 #[test]
@@ -292,6 +362,63 @@ fn an_old_filing_without_reached_pane_says_to_read_the_target_first() {
         text.contains("does not record whether it reached"),
         "{text}"
     );
+    assert!(text.contains("under this same id"), "{text}");
+}
+
+#[test]
+fn a_stranded_archived_prompt_tells_its_sender_once() {
+    // #2874: a recipient archived with prompts queued strands them; the sender is
+    // told, with the resend decision its typing history earns.
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = state_probe(vec![
+        item(
+            "stranded-1",
+            100.0,
+            SenderStateKind::Stranded { ever_typed: false },
+        ),
+        item(
+            "stranded-2",
+            100.0,
+            SenderStateKind::Stranded { ever_typed: true },
+        ),
+    ]);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let text = &notifier.sent[0].1;
+    assert!(text.contains("stranded-1 to cl-target"), "{text}");
+    assert!(text.contains("was archived"), "{text}");
+    assert!(text.contains("never typed"), "{text}");
+    assert!(text.contains("stranded-2 to cl-target"), "{text}");
+    assert!(
+        text.contains("do not send it again under a new id"),
+        "{text}"
+    );
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 2_000_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "told once: {:?}", notifier.sent);
+}
+
+#[test]
+fn a_reclassified_delivery_tells_its_sender_it_arrived() {
+    // #2875: later transcript proof reclassifies a filing delivered; its sender hears
+    // once that it did arrive.
+    let options = options();
+    let mut state = WatchState::default();
+    let mut notifier = RecordingNotifier::default();
+    let mut probe = state_probe(vec![item(
+        "arrived-1",
+        100.0,
+        SenderStateKind::ReclassifiedDelivered,
+    )]);
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 1_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "{:?}", notifier.sent);
+    let text = &notifier.sent[0].1;
+    assert!(text.contains("arrived-1 to cl-target"), "{text}");
+    assert!(text.contains("WAS delivered"), "{text}");
+    assert!(text.contains("Do not send it again"), "{text}");
+    watch_agents_once(&mut probe, &mut notifier, &mut state, 2_000.0, &options);
+    assert_eq!(notifier.sent.len(), 1, "told once: {:?}", notifier.sent);
 }
 
 #[test]

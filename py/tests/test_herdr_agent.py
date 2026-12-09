@@ -486,8 +486,9 @@ def test_multiline_busy_then_idle_is_atomic_and_confirmed(tmp_path: object) -> N
 
 def test_busy_for_more_than_thirty_seconds_still_delivers_with_turn_sized_budget(tmp_path: object) -> None:
     # Session resolution reads the matching pane once while listing and once for final
-    # validation, both before and after acquiring the canonical pane lock.
-    fake = FakeAgentHerdr(["working", "working", "working", "working", "idle", "idle"])
+    # validation, both before and after acquiring the canonical pane lock; the drain's
+    # reclassification sweep resolves the target once more (#2875).
+    fake = FakeAgentHerdr(["working", "working", "working", "working", "working", "working", "idle", "idle"])
     clock = {"now": 0.0}
 
     def monotonic() -> float:
@@ -502,6 +503,57 @@ def test_busy_for_more_than_thirty_seconds_still_delivers_with_turn_sized_budget
     )
     assert clock["now"] > 30
     assert result.delivered == (result.message_id,)
+
+
+def test_a_deadline_reached_while_typing_does_not_cut_the_prompt(tmp_path: object) -> None:
+    # #2874: the deadline ends a send's waits, never a prompt already being typed:
+    # the paste and its verification finish first.
+    fake = FakeAgentHerdr(["idle"])
+    clock = {"now": 0.0}
+
+    def monotonic() -> float:
+        return clock["now"]
+
+    def sleep(_seconds: float) -> None:
+        clock["now"] += 5.0
+
+    real_prompt = fake.prompt_agent
+
+    def slow_prompt(pane_id: str, text: str) -> SubmissionReceipt | None:
+        clock["now"] += 60.0  # the deadline passes mid-typing
+        return real_prompt(pane_id, text)
+
+    fake.prompt_agent = slow_prompt  # type: ignore[method-assign]
+    result = send(
+        client(fake), target(), str(tmp_path), "finish typing this",
+        deadline=30, sleep=sleep, monotonic=monotonic,
+    )
+    assert clock["now"] > 30
+    assert result.delivered == (result.message_id,)
+    assert fake.runs == ["finish typing this"]
+
+
+def test_an_enqueue_cancel_with_a_queued_copy_is_not_safe_to_retry(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874: still_queued is computed from the queue's actual state for explicit
+    # ids at every emitter, the enqueue-cancel ending included.
+    from agentctl.errors import safe_to_retry, still_queued
+
+    root = str(tmp_path)
+    enqueue(root, "already queued", message_id="cancel-1")
+
+    def cancelled_enqueue(*_args: object, **_kwargs: object) -> str:
+        raise AgentDeliveryError("send gave up at its deadline waiting to lock queue delivery")
+
+    monkeypatch.setattr(agent_api, "_enqueue", cancelled_enqueue)
+    monkeypatch.setattr(agent_api, "existing_id", lambda *_a, **_k: None)
+    fake = FakeAgentHerdr(["idle"])
+    with pytest.raises(AgentPending) as failure:
+        send(client(fake), target(), root, "already queued", message_id="cancel-1", deadline=0)
+    assert still_queued(failure.value) is True
+    assert safe_to_retry(failure.value) is False
+    assert fake.runs == []
 
 
 def test_done_is_submit_safe(tmp_path: object) -> None:
@@ -817,6 +869,7 @@ def test_send_inspects_terminal_artifact_when_another_drain_consumed_its_id(
         serialize: bool,
         max_artifact_bytes: int | None = None,
         deadline_end: float | None = None,
+        **_stamps: object,
     ) -> str:
         del message_id, serialize
         identifier = original_enqueue(

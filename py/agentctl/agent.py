@@ -1432,6 +1432,8 @@ def _atomic_json_create_unmasked(
 def enqueue(
     root: str, text: str, *, message_id: str | None = None, max_artifact_bytes: int | None = None,
     atomic_policy: AtomicWritePolicy | None = None,
+    recipient_agent: str | None = None, recipient_token: str | None = None,
+    sender_agent: str | None = None,
 ) -> str:
     """Persist a prompt, optionally limiting each serialized artifact's UTF-8 bytes.
 
@@ -1442,13 +1444,45 @@ def enqueue(
     with atomic_write_policy(atomic_policy):
         return _enqueue(
             root, text, message_id=message_id, serialize=True, max_artifact_bytes=max_artifact_bytes,
+            recipient_agent=recipient_agent, recipient_token=recipient_token,
+            sender_agent=sender_agent,
         )
+
+
+def _answer_existing_queue_only(
+    root: str, message_id: str, existing: tuple[str, dict[str, object] | None], *,
+    max_artifact_bytes: int | None,
+) -> QueueResult:
+    """The queue-only answer for a same-id resend: the existing state (#2874)."""
+    state, document = existing
+    if state == "delivered":
+        return QueueResult(message_id, (message_id,), (), (), None, "delivered")
+    if state == "pending":
+        return QueueResult(message_id, (), (), (message_id,), None, "pending")
+    if state == "inflight":
+        raise AgentPending(
+            f"message {message_id} is already in flight: a drain is typing it now; "
+            "nothing new was queued",
+            message_id=message_id,
+            artifact=os.path.join(root, "inflight", f"{message_id}.json"),
+            still_queued=True,
+        )
+    if state == "cancelled" and document is not None:
+        raise AgentDeliveryError(
+            f"message {message_id} was set aside untyped "
+            f"({document.get('cancel_reason')}: {document.get('cancel_detail')}); "
+            f"it is retained under {root}/cancelled and nothing new was queued"
+        )
+    assert document is not None
+    raise _failed_existing_error(root, message_id, document, None, max_artifact_bytes)
 
 
 def queue_only(
     root: str, target: Target, text: str, *, message_id: str | None = None,
     supersede_key: str | None = None,
     max_artifact_bytes: int | None = None, atomic_policy: AtomicWritePolicy | None = None,
+    recipient_agent: str | None = None, recipient_token: str | None = None,
+    sender_agent: str | None = None,
 ) -> QueueResult:
     """Queue one prompt and return at once, without draining it (#746 restore-im-back).
 
@@ -1461,6 +1495,14 @@ def queue_only(
             root, target, max_artifact_bytes=max_artifact_bytes,
             allow_legacy_workspace_binding=True,
         )
+        # A same-id resend answers the existing prompt's definite state and
+        # queues nothing new (#2874). A failed filing is answered as filed
+        # here; the managed queue path rechecks its arrival first.
+        if message_id is not None:
+            existing = existing_id(root, message_id, max_artifact_bytes=max_artifact_bytes)
+            if existing is not None:
+                return _answer_existing_queue_only(
+                    root, message_id, existing, max_artifact_bytes=max_artifact_bytes)
         superseded: list[str] = []
         enqueue_kwargs: dict[str, object] = {}
         if supersede_key is not None:
@@ -1469,6 +1511,8 @@ def queue_only(
             root, text, message_id=message_id,
             serialize=message_id is not None or supersede_key is not None,
             max_artifact_bytes=max_artifact_bytes,
+            recipient_agent=recipient_agent, recipient_token=recipient_token,
+            sender_agent=sender_agent,
             **enqueue_kwargs,  # type: ignore[arg-type]
         )
         return QueueResult(
@@ -1566,12 +1610,16 @@ def _enqueue(
     superseded_out: list[str] | None = None,
     max_artifact_bytes: int | None = None,
     deadline_end: float | None = None,
+    recipient_agent: str | None = None, recipient_token: str | None = None,
+    sender_agent: str | None = None,
 ) -> str:
     identifier, superseded = _enqueue_outcome(
         root, text, message_id=message_id, serialize=serialize,
         supersede_key=supersede_key,
         max_artifact_bytes=max_artifact_bytes,
         deadline_end=deadline_end,
+        recipient_agent=recipient_agent, recipient_token=recipient_token,
+        sender_agent=sender_agent,
     )
     if superseded_out is not None:
         superseded_out.extend(superseded)
@@ -1587,6 +1635,8 @@ def _enqueue_outcome(
     supersede_key: str | None = None,
     max_artifact_bytes: int | None = None,
     deadline_end: float | None = None,
+    recipient_agent: str | None = None, recipient_token: str | None = None,
+    sender_agent: str | None = None,
 ) -> tuple[str, list[str]]:
     max_artifact_bytes = _effective_artifact_limit(max_artifact_bytes)
     if not text:
@@ -1631,6 +1681,15 @@ def _enqueue_outcome(
         }
         if supersede_key is not None:
             document["supersede_key"] = supersede_key
+        # The recipient and sender, recorded at enqueue (#2874): additive fields an
+        # older reader carries and never acts on. The generation is a marker only.
+        if recipient_agent is not None:
+            document["recipient_agent"] = recipient_agent
+        if recipient_token is not None:
+            document["recipient_token"] = token_marker(recipient_token)
+        stamped_sender = sender_agent or _stamped_sender(text)
+        if stamped_sender is not None:
+            document["sender_agent"] = stamped_sender
         try:
             _atomic_json_create(
                 path,
@@ -2441,23 +2500,700 @@ def _remove_claim_lock(inflight: str, filename: str) -> None:
         pass
 
 
+#: Whether a filed prompt reached its target pane, in three states (#2875): ``proven``
+#: (a resend would duplicate it), ``proven_not`` (a resend is safe), or ``unproven``
+#: (only a same-id recheck may decide). The legacy ``reached_pane`` field maps
+#: ``unproven`` to ``"yes"`` so older readers never invite a blind resend; new readers
+#: read ``reached_target`` first. Mirrors the Rust edition's ``ReachedTarget``.
+REACHED_PROVEN = "proven"
+REACHED_PROVEN_NOT = "proven_not"
+REACHED_UNPROVEN = "unproven"
+
+#: Input stamps a drain records when Herdr confirms an input effect (Rust parity).
+_WRITTEN_STAMPS = ("paste_written_at", "key_sent_at", "prompt_written_at")
+
+
+def token_marker(token: str) -> str:
+    """A generation token's public marker, ``sha256:<12 hex>`` (#2743 convention)."""
+    return "sha256:" + hashlib.sha256(token.encode("utf-8")).hexdigest()[:12]
+
+
+def reached_target_of(document: dict[str, object]) -> str | None:
+    """A document's three-state reach verdict, or ``None`` when it records none."""
+    verdict = document.get("reached_target")
+    if verdict in (REACHED_PROVEN, REACHED_PROVEN_NOT, REACHED_UNPROVEN):
+        return str(verdict)
+    legacy = document.get("reached_pane")
+    if legacy == "yes":
+        return REACHED_PROVEN
+    if legacy == "no":
+        return REACHED_PROVEN_NOT
+    if isinstance(legacy, str):
+        return REACHED_UNPROVEN
+    return None
+
+
+def _record_reach(
+    document: dict[str, object], verdict: str, evidence: str, pane: str, *,
+    reached_other: str | None = None, typing_began: bool = False,
+) -> None:
+    """Record a reach verdict on a failed item, in both persisted shapes (#2875)."""
+    document["reached_target"] = verdict
+    document["reached_pane"] = "no" if verdict == REACHED_PROVEN_NOT else "yes"
+    document["reached_pane_evidence"] = evidence
+    document["delivery_pane"] = pane
+    if reached_other:
+        document["reached_other"] = reached_other
+    if typing_began:
+        document["typing_began"] = True
+
+
+def _fresh_peer_in(detail: str) -> str | None:
+    """The one peer a probable-misroute detail names as newly showing the prompt."""
+    fresh = re.findall(r"'([^']+)': 'fresh'", detail)
+    fresh += re.findall(r'"([^"]+)":\s*"fresh"', detail)
+    return fresh[0] if len(fresh) == 1 else None
+
+
+def _composer_state(
+    client: HerdrClient, info: AgentPaneInfo, typed: str,
+) -> tuple[bool | None, bool]:
+    """``(composer holds the prompt, transcript region shows it)`` from one screen read.
+
+    ``None`` for the composer when the screen cannot be read or no composer is
+    recognisable: unreadable proves nothing either way.
+    """
+    from agentctl.submission import _composer_is_this_text, _transcript_count, composer_view
+
+    try:
+        screen = client.read(info.pane_id, source="visible", lines=200)
+    except (HerdrUnavailable, AgentDeliveryError, OSError):
+        return None, False
+    view = composer_view(info.agent or "", screen)
+    if view is None:
+        return None, False
+    return _composer_is_this_text(view, typed), _transcript_count(view, typed) > 0
+
+
+def _reached_pane(
+    client: HerdrClient, info: AgentPaneInfo, typed: str,
+    document: dict[str, object], detail: str, *, probable_misroute: bool,
+) -> tuple[str, str, str | None]:
+    """The three-state reach verdict for a delivery about to be filed failed (#2875).
+
+    A misroute is proven-not for the target and names the other pane; a prompt in the
+    composer or in the transcript region above it, or one a recorded input stamp
+    confirms, is proven; an ambiguous atomic submission whose composer was read and
+    holds neither the prompt nor its transcript echo, on a screen settled between two
+    reads, is proven-not; anything unreadable stays unproven.
+    """
+    pane = info.pane_id
+    if probable_misroute:
+        return (
+            REACHED_PROVEN_NOT,
+            f"it did not reach the intended program in pane {pane}: {detail[:300]}",
+            _fresh_peer_in(detail),
+        )
+    written = [field for field in _WRITTEN_STAMPS if field in document]
+    holds, in_transcript = _composer_state(client, info, typed)
+    if holds:
+        return REACHED_PROVEN, f"the prompt sits unsubmitted in the composer of pane {pane}", None
+    if in_transcript:
+        return REACHED_PROVEN, f"pane {pane} shows the prompt above its composer, taken", None
+    if "prompt_written_at" in written:
+        return REACHED_PROVEN, f"Herdr confirmed the prompt and its submission key in pane {pane}", None
+    if "paste_written_at" in written:
+        key = " and a key after it" if "key_sent_at" in written else ""
+        return REACHED_PROVEN, f"Herdr confirmed the paste{key} in pane {pane}", None
+    if "key_sent_at" in written:
+        return (
+            REACHED_PROVEN,
+            f"Herdr confirmed a key in pane {pane} on the prompt an earlier pass typed there",
+            None,
+        )
+    typing_began = bool(
+        document.get("typing_began") or "paste_started_at" in document or written
+        or document.get("possibly_submitted") is True
+    )
+    if not typing_began:
+        return REACHED_PROVEN_NOT, f"nothing was typed into pane {pane}", None
+    if holds is False:
+        # A settled second look: the text is neither staged nor taken, so the
+        # submission was cut before it landed.
+        time.sleep(0.05)
+        holds_again, transcript_again = _composer_state(client, info, typed)
+        if holds_again:
+            return REACHED_PROVEN, f"the prompt sits unsubmitted in the composer of pane {pane}", None
+        if transcript_again:
+            return REACHED_PROVEN, f"pane {pane} shows the prompt above its composer, taken", None
+        if holds_again is False:
+            return (
+                REACHED_PROVEN_NOT,
+                f"the submission to pane {pane} was cut before it landed, and its settled "
+                "composer and transcript region do not hold the prompt",
+                None,
+            )
+    return (
+        REACHED_UNPROVEN,
+        f"the submission to pane {pane} ended ambiguously and its composer could not be "
+        "read, so whether the text reached the pane is unproven",
+        None,
+    )
+
+
+def arrival_recheck(
+    client: HerdrClient, info: AgentPaneInfo, document: dict[str, object],
+) -> tuple[str | None, str, str]:
+    """Recheck a failed filing's arrival evidence (#2874/#2875).
+
+    Returns ``(proof, verdict, evidence)``: the screen-transcript proof when the
+    target shows the prompt taken, else the three-state verdict. Only
+    ``proven_not`` lets a same-id resend requeue.
+    """
+    typed = str(document.get("typed_as") or document.get("text") or "")
+    holds, in_transcript = _composer_state(client, info, typed)
+    if in_transcript and not holds:
+        return (
+            f"pane {info.pane_id} shows the prompt above its composer, taken",
+            REACHED_PROVEN,
+            f"pane {info.pane_id} shows the prompt above its composer, taken",
+        )
+    detail = str(document.get("delivery_error") or "")
+    verdict, evidence, _other = _reached_pane(
+        client, info, typed, document, detail,
+        probable_misroute=document.get("probable_misroute") is True,
+    )
+    # Arrival is not delivery: a prompt staged in the composer, or one a written
+    # stamp confirms, reached the pane but was not necessarily taken. Only the
+    # transcript region showing it above the composer proves delivery, so only
+    # that reclassifies (the Rust edition's harness-transcript proof likewise).
+    if verdict == REACHED_PROVEN:
+        return None, verdict, evidence
+    recorded = reached_target_of(document)
+    explicit_typing = bool(
+        document.get("typing_began") or "paste_started_at" in document
+        or any(field in document for field in _WRITTEN_STAMPS)
+    )
+    if recorded is None and not explicit_typing and verdict == REACHED_PROVEN_NOT:
+        return None, REACHED_UNPROVEN, (
+            "this filing predates reach records and its stamps cannot prove non-arrival; "
+            + evidence
+        )
+    return None, verdict, evidence
+
+
+def _recovered_reach(document: dict[str, object]) -> tuple[str, str]:
+    """The verdict a recovered inflight item's own stamps prove (#2874)."""
+    if "prompt_written_at" in document:
+        return REACHED_PROVEN, (
+            "the delivery that died recorded Herdr confirming the prompt and its "
+            "submission key in the target pane before it stopped"
+        )
+    if "paste_written_at" in document:
+        key = " and a key after it" if "key_sent_at" in document else ""
+        return REACHED_PROVEN, (
+            f"the delivery that died recorded Herdr confirming the paste{key} in the "
+            "target pane before it stopped"
+        )
+    if "key_sent_at" in document:
+        return REACHED_PROVEN, (
+            "the delivery that died recorded Herdr confirming a key in the target pane "
+            "on the prompt an earlier pass typed there"
+        )
+    if "paste_started_at" in document:
+        return REACHED_UNPROVEN, (
+            "typing began and the delivery died before Herdr confirmed the write, so "
+            "whether the text reached the pane is unproven"
+        )
+    return REACHED_UNPROVEN, (
+        "the delivery died in flight with no record of what it typed, so whether the "
+        "text reached the pane is unproven"
+    )
+
+
 def _recover_inflight(inflight: str, failed: str, *, max_artifact_bytes: int | None = None) -> list[str]:
-    """Never resubmit a prompt whose process died after durable injection intent."""
+    """Never resubmit a prompt whose process died after durable injection intent.
+
+    The filing records whether the text reached the pane, from the dead delivery's
+    own stamps (#2874), as every other possibly-submitted filing does.
+    """
     recovered: list[str] = []
     for name in sorted(entry for entry in os.listdir(inflight) if entry.endswith(".json")):
         source = os.path.join(inflight, name)
         if _claim_owner_alive(inflight, name):
             # A live claim by a concurrent drain (#1480): leave it for its owner.
             continue
-        _quarantine_raw(
-            source, failed,
-            outcome="possibly_submitted",
+        destination = os.path.join(failed, name)
+        _transition(source, destination, max_artifact_bytes=max_artifact_bytes)
+        try:
+            document = _load(destination, max_artifact_bytes=max_artifact_bytes)
+        except AgentDeliveryError:
+            document = None
+        if document is not None:
+            verdict, evidence = _recovered_reach(document)
+            _record_reach(
+                document, verdict, evidence, str(document.get("delivery_pane") or ""),
+                typing_began="paste_started_at" in document,
+            )
+            document["possibly_submitted"] = True
+            document["delivery_error"] = (
+                "recovered an inflight prompt after process restart; refusing "
+                "automatic resubmission"
+            )
+            document["delivery_failed_at"] = time.time()
+            for field in ("paste_tracking", "inflight_from", "paste_started_at",
+                          "delivery_claimed_at"):
+                document.pop(field, None)
+            try:
+                _atomic_json(destination, document, max_artifact_bytes=max_artifact_bytes)
+            except AgentDeliveryError:
+                # The quarantine stands on its sidecar alone when the record cannot
+                # be rewritten within the artifact bound.
+                pass
+        _failed_metadata(
+            destination, outcome="possibly_submitted",
             error="recovered an inflight prompt after process restart; refusing automatic resubmission",
             max_artifact_bytes=max_artifact_bytes,
         )
         _remove_claim_lock(inflight, name)
         recovered.append(name[:-5])
     return recovered
+
+
+#: ``receipt`` exit statuses (Rust parity).
+RECEIPT_IN_TRANSIT = 75
+RECEIPT_FAILED = 76
+RECEIPT_SET_ASIDE = 65
+RECEIPT_UNKNOWN = 1
+
+#: The pending bound when the registry's settings do not set one: 6 hours.
+DEFAULT_PENDING_EXPIRY_SECONDS = 6 * 3600.0
+
+
+def _phase_paths(root: str, message_id: str) -> list[tuple[str, str]]:
+    """``(state, path)`` for each phase holding ``message_id``, in state order."""
+    filename = f"{message_id}.json"
+    found = []
+    for state, lane in (
+        ("pending", "inbox"), ("pending", "inbox.v2"), ("inflight", "inflight"),
+        ("delivered", "processed"), ("failed", "failed"), ("cancelled", "cancelled"),
+    ):
+        path = os.path.join(root, lane, filename)
+        if os.path.isfile(path):
+            found.append((state, path))
+    return found
+
+
+def existing_id(
+    root: str, message_id: str, *, max_artifact_bytes: int | None = None,
+) -> tuple[str, dict[str, object] | None] | None:
+    """Where an explicit id already stands: ``(state, document)`` or ``None`` (#2874)."""
+    if _MESSAGE_ID.fullmatch(message_id) is None:
+        raise AgentDeliveryError(
+            "message id must be 1-255 ASCII letters, digits, dots, underscores, or hyphens "
+            "and must start with a letter or digit"
+        )
+    found = _phase_paths(root, message_id)
+    if not found:
+        return None
+    state, path = found[0]
+    return state, _load(path, max_artifact_bytes=max_artifact_bytes)
+
+
+def id_still_queued(root: str, message_id: str) -> bool:
+    """Whether ``message_id`` is still queued for a later drain, from the queue itself."""
+    if not message_id:
+        return False
+    return any(state in ("pending", "inflight") for state, _ in _phase_paths(root, message_id))
+
+
+def _stamped_sender(text: str) -> str | None:
+    """The sender to stamp at enqueue: the prompt's sender header, else $AGENTCTL_AGENT."""
+    from agentctl import sender_header
+
+    lines = text.splitlines()
+    if lines:
+        header = sender_header.parse(lines[0].strip())
+        if header is not None and header.sender.strip():
+            return header.sender
+    env = os.environ.get("AGENTCTL_AGENT", "")
+    if env and env.strip() == env and not any(c.isspace() for c in env) and "/" not in env and "\\" not in env:
+        return env
+    return None
+
+
+def _sender_of(document: dict[str, object]) -> str:
+    """Who sent a queued prompt: its stamp, its sender fields, or its header."""
+    for key in ("sender_agent", "sender", "from"):
+        value = document.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    text = document.get("text")
+    if isinstance(text, str) and text:
+        from agentctl import sender_header
+
+        header = sender_header.parse(text.splitlines()[0])
+        if header is not None:
+            return header.sender
+    return "unknown"
+
+
+def receipt_document(
+    root: str, message_id: str, *, pending_expiry_seconds: float = DEFAULT_PENDING_EXPIRY_SECONDS,
+    max_artifact_bytes: int | None = None,
+) -> tuple[dict[str, object], int]:
+    """Where ``message_id`` ended in the queue at ``root``, as one definite state (#2874).
+
+    Mirrors the Rust ``agentctl receipt`` document and exit statuses; the Python
+    surface is ``agentctl status NAME --message ID``.
+    """
+    found = _phase_paths(root, message_id)
+    acknowledged = False
+    if not found and os.path.isdir(root):
+        for name in sorted(os.listdir(root)):
+            if name.startswith("failed-archive-"):
+                path = os.path.join(root, name, f"{message_id}.json")
+                if os.path.isfile(path):
+                    found = [("failed", path)]
+                    acknowledged = True
+                    break
+    if not found:
+        return (
+            {
+                "message_id": message_id, "state": "unknown",
+                "resend": "unknown: this queue holds no prompt with this id",
+            },
+            RECEIPT_UNKNOWN,
+        )
+    state, path = found[0]
+    document = _load(path, max_artifact_bytes=max_artifact_bytes)
+    receipt: dict[str, object] = {
+        "message_id": message_id,
+        "sender": _sender_of(document),
+        "pane": document.get("delivery_pane"),
+        "record": path,
+        "recipient_agent": document.get("recipient_agent"),
+        "recipient_token": document.get("recipient_token"),
+    }
+    not_after = document.get("not_after")
+    queued_at = document.get("queued_at")
+    deadline: float | None = None
+    if isinstance(not_after, (int, float)) and not isinstance(not_after, bool):
+        deadline = float(not_after) / 1000.0
+    elif isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
+        deadline = float(queued_at) + pending_expiry_seconds
+    if state == "pending":
+        receipt.update({
+            "state": "pending", "reason": document.get("delivery_error"),
+            "blocked_reason": document.get("blocked_reason"),
+            "blocked_passes": document.get("blocked_passes"),
+            "queued_at": queued_at, "deadline": deadline,
+            "resend": "no: it is still queued and the next drain types it",
+        })
+        return receipt, RECEIPT_IN_TRANSIT
+    if state == "inflight":
+        receipt.update({
+            "state": "inflight", "queued_at": queued_at, "deadline": deadline,
+            "resend": "no: a drain is typing it now",
+        })
+        return receipt, RECEIPT_IN_TRANSIT
+    if state == "delivered":
+        receipt.update({
+            "state": "delivered", "delivery_state": document.get("delivery_state"),
+            "confirmed_at": document.get("confirmed_at"),
+            "evidence": document.get("transcript_proof"),
+            "reclassified_at": document.get("reclassified_at"),
+            "resend": "no: it was delivered",
+        })
+        return receipt, 0
+    if state == "failed":
+        verdict = reached_target_of(document)
+        answers = {REACHED_PROVEN: "yes", REACHED_PROVEN_NOT: "no", REACHED_UNPROVEN: "unproven"}
+        resends = {
+            REACHED_PROVEN: "no: it reached the target pane, so sending it again would duplicate it",
+            REACHED_PROVEN_NOT: "yes: it never reached the target pane; send it again under this same id",
+            REACHED_UNPROVEN: (
+                "not yet: whether it reached the target pane is unproven; send it again "
+                "under this same id, which rechecks arrival before requeueing, never under "
+                "a new id"
+            ),
+        }
+        receipt.update({
+            "state": "failed", "acknowledged": acknowledged,
+            "reason": document.get("delivery_error"),
+            "probable_misroute": document.get("probable_misroute") is True,
+            "reached_pane": answers.get(verdict or "", "not recorded"),
+            "reached_target": verdict,
+            "reached_other": document.get("reached_other"),
+            "reached_pane_evidence": document.get("reached_pane_evidence"),
+            "resend": resends.get(verdict or "", (
+                "not yet: this filing records no reach verdict; send it again under this "
+                "same id, which rechecks arrival before requeueing, never under a new id"
+            )),
+        })
+        return receipt, RECEIPT_FAILED
+    receipt.update({
+        "state": "cancelled", "reason": document.get("cancel_reason"),
+        "detail": document.get("cancel_detail"),
+        "resend": (
+            "yes, if still wanted: its time bound passed and it was never typed"
+            if document.get("cancel_reason") == "expired"
+            else "only if still wanted: it was set aside untyped"
+        ),
+    })
+    return receipt, RECEIPT_SET_ASIDE
+
+
+def requeue_failed_id(
+    root: str, message_id: str, *, max_artifact_bytes: int | None = None,
+) -> None:
+    """Move a failed filing back to a pending lane under its same id (#2874).
+
+    Only a same-id resend whose recheck proved non-arrival calls this. The caller
+    holds the queue's delivery lock (the send paths serialize explicit ids).
+    """
+    failed_path = os.path.join(root, "failed", f"{message_id}.json")
+    document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
+    for field in (
+        "possibly_submitted", "delivery_error", "delivery_failed_at", "probable_misroute",
+        "reached_target", "reached_pane", "reached_pane_evidence", "reached_other",
+        "misroutes", "typing_began", "paste_written_at", "key_sent_at", "prompt_written_at",
+        "blocked_reason", "blocked_passes", "blocked_screen", "delivery_blocked_at",
+        "stranded_at", "stranded_passes", "paste_label", "typed_as", "inflight_at",
+    ):
+        document.pop(field, None)
+    document["delivery_attempts"] = 0
+    document["tui_delivery_attempts"] = 0
+    document["delivery_state"] = "pending"
+    document["requeued_at"] = time.time()
+    requeues = document.get("requeues")
+    document["requeues"] = (int(requeues) if isinstance(requeues, int) else 0) + 1
+    lane = "inbox.v2" if ("not_after" in document or "supersede_key" in document) else "inbox"
+    destination = os.path.join(root, lane, f"{message_id}.json")
+    os.makedirs(os.path.dirname(destination), mode=0o700, exist_ok=True)
+    _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
+    _transition(failed_path, destination, max_artifact_bytes=max_artifact_bytes)
+    try:
+        os.unlink(failed_path + ".error")
+    except OSError:
+        pass
+
+
+def reclassify_failed_delivered(
+    root: str, message_id: str, proof: str, pane: str, *,
+    max_artifact_bytes: int | None = None,
+) -> bool:
+    """Reclassify a failed filing as delivered on transcript proof (#2875)."""
+    failed_path = os.path.join(root, "failed", f"{message_id}.json")
+    if not os.path.isfile(failed_path):
+        return False
+    document = _load(failed_path, max_artifact_bytes=max_artifact_bytes)
+    document["transcript_proof"] = proof
+    document["delivery_state"] = "queued"
+    document["confirmed_at"] = time.time()
+    document["reclassified_at"] = time.time()
+    document.pop("possibly_submitted", None)
+    document.pop("probable_misroute", None)
+    _record_reach(document, REACHED_PROVEN, proof, pane)
+    _atomic_json(failed_path, document, max_artifact_bytes=max_artifact_bytes)
+    _transition(
+        failed_path, os.path.join(root, "processed", f"{message_id}.json"),
+        max_artifact_bytes=max_artifact_bytes,
+    )
+    try:
+        os.unlink(failed_path + ".error")
+    except OSError:
+        pass
+    return True
+
+
+def reclassify_unproven(
+    client: HerdrClient, info: AgentPaneInfo, root: str, *,
+    max_artifact_bytes: int | None = None,
+) -> list[str]:
+    """Reclassify filings the target's transcript region now proves delivered (#2875)."""
+    reclassified: list[str] = []
+    failed = os.path.join(root, "failed")
+    if not os.path.isdir(failed):
+        return reclassified
+    for name in sorted(entry for entry in os.listdir(failed) if entry.endswith(".json")):
+        try:
+            document = _load(os.path.join(failed, name), max_artifact_bytes=max_artifact_bytes)
+        except AgentDeliveryError:
+            continue
+        if document.get("possibly_submitted") is not True:
+            continue
+        proof, _verdict, _evidence = arrival_recheck(client, info, document)
+        if proof and reclassify_failed_delivered(
+            root, name[:-5], proof, info.pane_id, max_artifact_bytes=max_artifact_bytes,
+        ):
+            reclassified.append(name[:-5])
+    return reclassified
+
+
+#: Consecutive drain passes recording the same permanent blocked class with the
+#: screen settled between passes after which the prompt is filed failed (#2874).
+BLOCKED_PASS_BOUND = 3
+
+_PERMANENT_BLOCKED = frozenset({
+    "recipient_refused", "pane_missing", "binding_mismatch", "foreign_draft", "dialog_open",
+})
+
+
+def classify_blocked(detail: str) -> str:
+    """The closed blocked-reason class a drain detail names (#2874, Rust parity)."""
+    lower = detail.lower()
+    if "composer_unreadable:" in lower or "composer is unreadable" in lower:
+        return "composer_unreadable"
+    if "input_stalled:" in lower or "late_paste" in lower or "stranded_prompt" in lower:
+        return "input_stalled"
+    if ("composer already holds unsubmitted text" in lower
+            or "composer is occupied by an unattributed draft" in lower
+            or "refusing to append" in lower):
+        return "foreign_draft"
+    if any(marker in lower for marker in (
+            "pane_not_found", "workspace_not_found", "tab_not_found", "pane-missing",
+            "no such pane")):
+        return "pane_missing"
+    if any(marker in lower for marker in (
+            "target moved from locked pane", "queue is bound", "binding mismatch",
+            "does not match the queue")):
+        return "binding_mismatch"
+    if any(marker in lower for marker in (
+            "refusing input", "recipient", "workspace is", "cwd is")):
+        return "recipient_refused"
+    if "is blocked" in lower or "dialog or menu may be open" in lower:
+        return "dialog_open"
+    if any(marker in lower for marker in (
+            "did not become idle/done within", "stayed held for the drain",
+            "deadline passed", "cancelled before", "waits for the agent",
+            "did not accept the prompt", "burst pacing", "admission hold bound",
+            "composer read failed", "no composer model")):
+        return "busy"
+    return "other"
+
+
+def _settled_screen_hash(client: HerdrClient, pane: str) -> str | None:
+    """A hash of the target's visible screen, ``"pane-missing"``, or ``None`` (#2874)."""
+    try:
+        screen = client.read(pane, source="visible", lines=200)
+    except (HerdrUnavailable, AgentDeliveryError, OSError) as exc:
+        detail = str(exc).lower()
+        if any(marker in detail for marker in (
+                "pane_not_found", "workspace_not_found", "tab_not_found")):
+            return "pane-missing"
+        return None
+    return hashlib.sha256(screen.encode("utf-8")).hexdigest()
+
+
+def _note_blocked(document: dict[str, object], detail: str, screen_hash: str | None) -> bool:
+    """Record one blocked pass; ``True`` when the permanent bound files it (#2874)."""
+    reason = classify_blocked(detail)
+    previous_reason = document.get("blocked_reason")
+    previous_passes = document.get("blocked_passes")
+    previous_screen = document.get("blocked_screen")
+    document["blocked_reason"] = reason
+    if reason not in _PERMANENT_BLOCKED:
+        document.pop("blocked_passes", None)
+        document.pop("blocked_screen", None)
+        return False
+    if screen_hash is None:
+        return False
+    passes = (
+        int(previous_passes) + 1
+        if previous_reason == reason and previous_screen == screen_hash
+        and isinstance(previous_passes, int) and previous_passes > 0
+        else 1
+    )
+    document["blocked_passes"] = passes
+    document["blocked_screen"] = screen_hash
+    return passes >= BLOCKED_PASS_BOUND
+
+
+def _file_blocked(
+    root: str, path: str, document: dict[str, object], detail: str, pane: str,
+    attempts: int, *, max_artifact_bytes: int | None,
+) -> None:
+    """File a permanently blocked prompt failed: never typed, followers proceed (#2874)."""
+    reason = classify_blocked(detail)
+    filed_detail = (
+        f"blocked_{reason}: {detail}; filed after {BLOCKED_PASS_BOUND} consecutive drain "
+        "passes recording the same permanent block with the screen settled between them; "
+        "never typed"
+    )
+    document["delivery_attempts"] = attempts + 1
+    document["tui_delivery_attempts"] = attempts + 1
+    document["delivery_error"] = _bounded_error(filed_detail, max_artifact_bytes)
+    document["delivery_failed_at"] = time.time()
+    document.pop("possibly_submitted", None)
+    _record_reach(
+        document, REACHED_PROVEN_NOT,
+        f"nothing was typed into pane {pane}: the prompt was blocked ({reason}) on every pass",
+        pane,
+    )
+    for field in ("paste_tracking", "inflight_from", "paste_started_at",
+                  "delivery_claimed_at", "inflight_at"):
+        document.pop(field, None)
+    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+    failed_path = os.path.join(root, "failed", os.path.basename(path))
+    _transition(path, failed_path, max_artifact_bytes=max_artifact_bytes)
+    _failed_metadata(
+        failed_path, outcome="possibly_submitted", error=filed_detail,
+        max_artifact_bytes=max_artifact_bytes,
+    )
+
+
+def _ever_typed(document: dict[str, object]) -> bool:
+    return any(field in document for field in ("stranded_at", "typed_as", "paste_started_at", "paste_label"))
+
+
+def expire_pending(
+    root: str, bound_seconds: float, now_seconds: float, *,
+    max_artifact_bytes: int | None = None,
+) -> list[str]:
+    """Set aside never-typed prompts past the pending bound (#2874), as ``expired``.
+
+    The caller holds the queue's delivery lock. Returns the identifiers set aside.
+    """
+    expired: list[str] = []
+    cancelled = os.path.join(root, "cancelled")
+    for lane in ("inbox", "inbox.v2"):
+        lane_path = os.path.join(root, lane)
+        if not os.path.isdir(lane_path):
+            continue
+        for name in sorted(entry for entry in os.listdir(lane_path) if entry.endswith(".json")):
+            path = os.path.join(lane_path, name)
+            try:
+                document = _load(path, max_artifact_bytes=max_artifact_bytes)
+            except AgentDeliveryError:
+                continue
+            if _ever_typed(document):
+                continue
+            detail: str | None = None
+            not_after = document.get("not_after")
+            if isinstance(not_after, (int, float)) and not isinstance(not_after, bool):
+                if float(not_after) <= now_seconds * 1000.0:
+                    detail = "expired: not_after passed; never typed"
+            queued_at = document.get("queued_at")
+            if detail is None and isinstance(queued_at, (int, float)) and not isinstance(queued_at, bool):
+                waited = now_seconds - float(queued_at)
+                if waited >= bound_seconds:
+                    detail = (
+                        f"pending_expiry: queued {waited:.0f} s before, past the registry's "
+                        f"pending_expiry_seconds of {bound_seconds:.0f}; never typed"
+                    )
+            if detail is None:
+                continue
+            os.makedirs(cancelled, mode=0o700, exist_ok=True)
+            _validate_private_directory(cancelled, "queue state directory", tighten=True)
+            document["delivery_state"] = "cancelled"
+            document["cancel_reason"] = "expired"
+            document["cancel_detail"] = detail
+            document["cancelled_at"] = now_seconds
+            _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+            _transition(path, os.path.join(cancelled, name), max_artifact_bytes=max_artifact_bytes)
+            expired.append(name[:-5])
+    return expired
 
 
 def _load(path: str, *, max_artifact_bytes: int | None = None) -> dict[str, object]:
@@ -2704,11 +3440,13 @@ def drain(
     allow_legacy_workspace_binding: bool = False,
     deliver_while_working: bool = False,
     deadline: float | None = None,
+    pending_expiry: float | None = None,
 ) -> QueueResult:
     """Drain a queue, optionally sharing a bounded atomic staging domain.
 
     With `deadline` (seconds from the call), every wait — the queue
-    lock, readiness, confirmation — ends by then (#2036).
+    lock, readiness — ends by then (#2036); a prompt already being typed is
+    typed to its end first, never cut mid-typing (#2874).
 
     With ``deliver_while_working``, a Claude Code pane that is working is also typed into and
     Claude Code queues the prompt; one it never accepts is taken back out and stays pending.
@@ -2722,7 +3460,7 @@ def drain(
                       monotonic=monotonic,
                       allow_legacy_workspace_binding=allow_legacy_workspace_binding,
                       deliver_while_working=deliver_while_working,
-                      deadline=deadline)
+                      deadline=deadline, pending_expiry=pending_expiry)
 
 
 def _drain(
@@ -2730,7 +3468,7 @@ def _drain(
     working_timeout: float, max_attempts: int, max_artifact_bytes: int | None,
     sleep: Callable[[float], None], monotonic: Callable[[], float],
     allow_legacy_workspace_binding: bool, deliver_while_working: bool = False,
-    deadline: float | None = None,
+    deadline: float | None = None, pending_expiry: float | None = None,
 ) -> QueueResult:
     """Serialize and drain a FIFO; poison prompts are retained in ``failed``.
 
@@ -2773,6 +3511,18 @@ def _drain(
             with atomic_write_recovery(policy):
                 pass
         quarantined.extend(_recover_inflight(inflight, failed, max_artifact_bytes=max_artifact_bytes))
+        # Prompts past the pending bound end set aside untyped before this drain
+        # types anything (#2874), and a filing the transcript now proves delivered
+        # is reclassified (#2875).
+        if pending_expiry is not None:
+            expire_pending(
+                root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes)
+        try:
+            delivered.extend(reclassify_unproven(
+                client, resolve_target(client, target), root,
+                max_artifact_bytes=max_artifact_bytes))
+        except (AgentDeliveryError, HerdrUnavailable):
+            pass
         for path in sorted(
             (os.path.join(inbox, name) for name in os.listdir(inbox) if name.endswith(".json")),
             key=lambda path: _queue_order(path, max_artifact_bytes),
@@ -2851,12 +3601,22 @@ def _drain(
                     # never be recreated in inbox/ as pending.
                     if not os.path.exists(path):
                         break
-                    if (document.get("delivery_state") != "pending"
-                            or document.get("delivery_error") != blocked):
-                        document["delivery_state"] = "pending"
-                        document["delivery_error"] = blocked
-                        document["delivery_blocked_at"] = time.time()
-                        _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+                    document["delivery_state"] = "pending"
+                    document["delivery_error"] = blocked
+                    document["delivery_blocked_at"] = time.time()
+                    # A permanent block counted over settled passes files the
+                    # prompt, so its followers proceed (#2874); a busy lane
+                    # never files for busyness.
+                    screen_hash = _settled_screen_hash(client, locked_pane_id) if locked_pane_id else None
+                    if _note_blocked(document, blocked, screen_hash):
+                        _file_blocked(
+                            root, path, document, blocked, locked_pane_id, attempts,
+                            max_artifact_bytes=max_artifact_bytes,
+                        )
+                        quarantined.append(identifier)
+                        blocked = None
+                        break
+                    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
                     break
                 _relock()
                 # While the queue lock was released, a concurrent drain may have
@@ -2925,6 +3685,15 @@ def _drain(
                         # Nothing reached the composer: undo the at-most-once barrier so the
                         # prompt stays pending. A crash before the rename still quarantines it.
                         blocked = _bounded_error(str(staged_error), max_artifact_bytes)
+                        screen_hash = _settled_screen_hash(client, info.pane_id)
+                        if _note_blocked(document, blocked, screen_hash):
+                            _file_blocked(
+                                root, inflight_path, document, blocked, info.pane_id,
+                                attempts, max_artifact_bytes=max_artifact_bytes,
+                            )
+                            quarantined.append(identifier)
+                            blocked = None
+                            break
                         document.pop("possibly_submitted", None)
                         document.pop("inflight_at", None)
                         document.pop("delivery_claimed_at", None)
@@ -2954,12 +3723,37 @@ def _drain(
                         })
                         document["misroutes"] = misroutes
                         if len(misroutes) >= MAX_MISROUTES:
+                            # The transcript region has the last word before this
+                            # misroute filing (#2875).
+                            proof, _verdict, _evidence = arrival_recheck(client, info, document)
+                            if proof:
+                                document["transcript_proof"] = proof
+                                document.pop("possibly_submitted", None)
+                                document["delivery_state"] = "queued"
+                                document["confirmed_at"] = time.time()
+                                document["delivery_pane"] = info.pane_id
+                                _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                                _transition(
+                                    inflight_path, os.path.join(processed, os.path.basename(path)),
+                                    max_artifact_bytes=max_artifact_bytes,
+                                )
+                                delivered.append(identifier)
+                                break
                             attempts += 1
                             document["delivery_attempts"] = attempts
                             document["tui_delivery_attempts"] = attempts
                             document["delivery_error"] = _bounded_error(str(misroute_error), max_artifact_bytes)
                             document["probable_misroute"] = True
                             document["delivery_failed_at"] = time.time()
+                            _record_reach(
+                                document, REACHED_PROVEN_NOT,
+                                f"it reached another program instead of the target in pane "
+                                f"{info.pane_id}, {MAX_MISROUTES} times, and was countermanded "
+                                f"each time: {str(misroute_error)[:300]}",
+                                info.pane_id,
+                                reached_other=_fresh_peer_in(str(misroute_error)),
+                                typing_began=True,
+                            )
                             _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
                             failed_path = os.path.join(failed, os.path.basename(path))
                             _transition(inflight_path, failed_path, max_artifact_bytes=max_artifact_bytes)
@@ -2988,6 +3782,22 @@ def _drain(
                         continue
                     elif isinstance(delivery_error, _PossiblySubmitted):
                         submitted_error = delivery_error
+                        # The transcript region has the last word before the
+                        # filing, a probable misroute included (#2875).
+                        proof, verdict, evidence = arrival_recheck(client, info, document)
+                        if proof:
+                            document["transcript_proof"] = proof
+                            document.pop("possibly_submitted", None)
+                            document["delivery_state"] = "queued"
+                            document["confirmed_at"] = time.time()
+                            document["delivery_pane"] = info.pane_id
+                            _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                            _transition(
+                                inflight_path, os.path.join(processed, os.path.basename(path)),
+                                max_artifact_bytes=max_artifact_bytes,
+                            )
+                            delivered.append(identifier)
+                            break
                         attempts += 1
                         document["delivery_attempts"] = attempts
                         document["tui_delivery_attempts"] = attempts
@@ -2996,6 +3806,18 @@ def _drain(
                         if submitted_error.misroute:
                             document["probable_misroute"] = True
                         document["delivery_failed_at"] = time.time()
+                        verdict, evidence, other = _reached_pane(
+                            client, info, _typed_text(document), document,
+                            str(submitted_error),
+                            probable_misroute=submitted_error.misroute,
+                        )
+                        _record_reach(
+                            document, verdict, evidence, info.pane_id,
+                            reached_other=other, typing_began=True,
+                        )
+                        for field in ("paste_tracking", "inflight_from", "paste_started_at",
+                                      "delivery_claimed_at"):
+                            document.pop(field, None)
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
                         failed_path = os.path.join(failed, os.path.basename(path))
                         _transition(inflight_path, failed_path, max_artifact_bytes=max_artifact_bytes)
@@ -3010,6 +3832,7 @@ def _drain(
                         document.pop("delivery_claimed_at", None)
                         document["delivery_state"] = "processed"
                         document["confirmed_at"] = time.time()
+                        document["delivery_pane"] = info.pane_id
                         _atomic_json(inflight_path, document, max_artifact_bytes=max_artifact_bytes)
                         _transition(
                             inflight_path, os.path.join(processed, os.path.basename(path)),
@@ -3075,6 +3898,9 @@ def _send(
     if deadline is not None and not isinstance(deadline, (int, float)):
         raise AgentDeliveryError("deadline must be a number of seconds or None")
     deadline_end = None if deadline is None else time.monotonic() + float(deadline)
+    recipient_agent = kwargs.pop("recipient_agent", None)
+    recipient_token = kwargs.pop("recipient_token", None)
+    sender_agent = kwargs.pop("sender_agent", None)
     _bind_queue(
         root, target, max_artifact_bytes=max_artifact_bytes,
         allow_legacy_workspace_binding=allow_legacy_workspace_binding,
@@ -3084,23 +3910,88 @@ def _send(
     # and terminal-artifact inspection resolve any cross-sender consumption safely.
     # A caller-selected ID can move out of inbox while another caller is checking
     # it. Serialize that check with delivery, so the same ID cannot be recreated.
+    # A send naming an existing explicit id answers that id's definite state
+    # and types nothing new (#2874).
+    if message_id is not None:
+        existing = existing_id(root, message_id, max_artifact_bytes=max_artifact_bytes)
+        if existing is not None:
+            return _answer_existing_id(
+                client, target, root, message_id, existing,
+                drain_kwargs={
+                    "max_artifact_bytes": max_artifact_bytes,
+                    "atomic_policy": atomic_policy,
+                    "allow_legacy_workspace_binding": allow_legacy_workspace_binding,
+                    "deadline": None if deadline_end is None else max(
+                        0.0, deadline_end - time.monotonic()),
+                    **kwargs,
+                },
+                max_artifact_bytes=max_artifact_bytes,
+            )
     superseded: list[str] = []
     enqueue_kwargs: dict[str, object] = {}
     if supersede_key is not None:
         enqueue_kwargs = {"supersede_key": supersede_key, "superseded_out": superseded}
-    identifier = _enqueue(
-        root, text, message_id=message_id,
-        serialize=message_id is not None or supersede_key is not None,
-        max_artifact_bytes=max_artifact_bytes,
-        deadline_end=deadline_end,
-        **enqueue_kwargs,  # type: ignore[arg-type]
-    )
-    result = drain(client, target, root, max_artifact_bytes=max_artifact_bytes,
-                   atomic_policy=atomic_policy,
-                   allow_legacy_workspace_binding=allow_legacy_workspace_binding,
-                   deadline=None if deadline_end is None else max(
-                       0.0, deadline_end - time.monotonic()),
-                   **kwargs)  # type: ignore[arg-type]
+    try:
+        identifier = _enqueue(
+            root, text, message_id=message_id,
+            serialize=message_id is not None or supersede_key is not None,
+            max_artifact_bytes=max_artifact_bytes,
+            deadline_end=deadline_end,
+            recipient_agent=recipient_agent, recipient_token=recipient_token,  # type: ignore[arg-type]
+            sender_agent=sender_agent,  # type: ignore[arg-type]
+            **enqueue_kwargs,  # type: ignore[arg-type]
+        )
+    except AgentDeliveryError as exc:
+        # A deadline that ended the enqueue's lock wait (#2036): whether a copy
+        # already queues under this id is read from the queue itself (#2874),
+        # so this ending is never safe to retry while one does.
+        if message_id is not None and deadline_end is not None and time.monotonic() >= deadline_end:
+            raise AgentPending(
+                _bounded_error(
+                    f"send gave up at its deadline waiting to queue the prompt: {exc}; "
+                    "the queued item (if any) is intact and was not duplicated",
+                    max_artifact_bytes,
+                ),
+                message_id=message_id, artifact=root,
+                still_queued=id_still_queued(root, message_id),
+            ) from exc
+        if message_id is not None:
+            existing = existing_id(root, message_id, max_artifact_bytes=max_artifact_bytes)
+            if existing is not None:
+                return _answer_existing_id(
+                    client, target, root, message_id, existing,
+                    drain_kwargs={
+                        "max_artifact_bytes": max_artifact_bytes,
+                        "atomic_policy": atomic_policy,
+                        "allow_legacy_workspace_binding": allow_legacy_workspace_binding,
+                        "deadline": None if deadline_end is None else max(
+                            0.0, deadline_end - time.monotonic()),
+                        **kwargs,
+                    },
+                    max_artifact_bytes=max_artifact_bytes,
+                )
+        raise
+    try:
+        result = drain(client, target, root, max_artifact_bytes=max_artifact_bytes,
+                       atomic_policy=atomic_policy,
+                       allow_legacy_workspace_binding=allow_legacy_workspace_binding,
+                       deadline=None if deadline_end is None else max(
+                           0.0, deadline_end - time.monotonic()),
+                       **kwargs)  # type: ignore[arg-type]
+    except AgentDeliveryError:
+        # The drain failed before judging this prompt: its own state decides,
+        # so a prompt still queued is reported queued (#2874).
+        if id_still_queued(root, identifier):
+            raise AgentPending(
+                _bounded_error(
+                    f"message {identifier} remains pending: the drain failed before typing it",
+                    max_artifact_bytes,
+                ),
+                message_id=identifier,
+                artifact=os.path.join(root, "inbox", f"{identifier}.json"),
+                still_queued=True,
+            )
+        raise
     if superseded:
         result = QueueResult(
             message_id=result.message_id, delivered=result.delivered,
@@ -3108,6 +3999,112 @@ def _send(
             blocked=result.blocked, outcome=result.outcome,
             superseded=tuple(superseded),
         )
+    return _send_outcome(root, identifier, result, max_artifact_bytes=max_artifact_bytes)
+
+
+def _answer_existing_id(
+    client: HerdrClient, target: Target, root: str, message_id: str,
+    existing: tuple[str, dict[str, object] | None], *,
+    drain_kwargs: dict[str, object], max_artifact_bytes: int | None,
+) -> QueueResult:
+    """Answer a send naming an existing explicit id (#2874): its definite state,
+    typing nothing new. Pending drains its one queued copy; a failed filing is
+    rechecked and requeued under the same id only on proven non-arrival."""
+    state, document = existing
+    if state == "delivered":
+        return QueueResult(message_id, (message_id,), (), (), None, "delivered")
+    if state == "pending":
+        result = drain(client, target, root, **drain_kwargs)  # type: ignore[arg-type]
+        return _send_outcome(root, message_id, result, max_artifact_bytes=max_artifact_bytes)
+    if state == "inflight":
+        raise AgentPending(
+            f"message {message_id} is already in flight: a drain is typing it now; "
+            "nothing new was queued",
+            message_id=message_id,
+            artifact=os.path.join(root, "inflight", f"{message_id}.json"),
+            still_queued=True,
+        )
+    if state == "cancelled" and document is not None:
+        raise AgentDeliveryError(
+            f"message {message_id} was set aside untyped "
+            f"({document.get('cancel_reason')}: {document.get('cancel_detail')}); "
+            f"it is retained under {root}/cancelled and nothing new was queued"
+        )
+    assert document is not None
+    try:
+        info = resolve_target(client, target)
+    except (AgentDeliveryError, HerdrUnavailable):
+        raise _failed_existing_error(
+            root, message_id, document,
+            (REACHED_UNPROVEN,
+             "the target could not be resolved to recheck arrival, so the filing "
+             "stands unrequeued"),
+            max_artifact_bytes)
+    proof, verdict, evidence = arrival_recheck(client, info, document)
+    if proof:
+        reclassify_failed_delivered(
+            root, message_id, proof, info.pane_id, max_artifact_bytes=max_artifact_bytes)
+        return QueueResult(message_id, (message_id,), (), (), None, "delivered")
+    if verdict == REACHED_PROVEN_NOT:
+        requeue_failed_id(root, message_id, max_artifact_bytes=max_artifact_bytes)
+        result = drain(client, target, root, **drain_kwargs)  # type: ignore[arg-type]
+        return _send_outcome(root, message_id, result, max_artifact_bytes=max_artifact_bytes)
+    if reached_target_of(document) != verdict:
+        updated = dict(document)
+        _record_reach(updated, verdict, evidence, info.pane_id,
+                      reached_other=_fresh_peer_in(str(document.get("delivery_error") or "")),
+                      typing_began=True)
+        _atomic_json(
+            os.path.join(root, "failed", f"{message_id}.json"), updated,
+            max_artifact_bytes=max_artifact_bytes,
+        )
+    raise _failed_existing_error(
+        root, message_id, document, (verdict, evidence), max_artifact_bytes)
+
+
+def _failed_existing_error(
+    root: str, message_id: str, document: dict[str, object],
+    recheck: tuple[str, str] | None, max_artifact_bytes: int | None,
+) -> AgentPossiblySubmitted:
+    """The error answering a same-id resend of a filing that stays filed (#2874)."""
+    detail = str(document.get("delivery_error") or "unknown delivery failure")
+    if recheck is not None:
+        verdict, evidence = recheck
+    else:
+        verdict = reached_target_of(document)
+        evidence = str(document.get("reached_pane_evidence") or "")
+    decisions = {
+        REACHED_PROVEN: (
+            "it reached the target pane, so it was not requeued: sending it again "
+            "would duplicate it"
+        ),
+        REACHED_PROVEN_NOT: "it never reached the target pane",
+        REACHED_UNPROVEN: (
+            "whether it reached the target pane is unproven, so it was not requeued: "
+            "resend under this same id to recheck, never under a new id"
+        ),
+    }
+    decision = decisions.get(verdict or "", (
+        "this filing records no reach verdict, so it was not requeued: resend under "
+        "this same id to recheck, never under a new id"
+    ))
+    return AgentPossiblySubmitted(
+        _bounded_error(
+            f"message {message_id} was already filed failed: {detail}; {decision}"
+            + (f" ({evidence})" if evidence else "")
+            + f"; it is retained under {root}/failed and nothing new was typed",
+            max_artifact_bytes,
+        ),
+        message_id=message_id,
+        artifact=os.path.join(root, "failed", f"{message_id}.json"),
+    )
+
+
+def _send_outcome(
+    root: str, identifier: str, result: QueueResult, *,
+    max_artifact_bytes: int | None,
+) -> QueueResult:
+    """How a send's own prompt came out of the drain that produced ``result``."""
     filename = f"{identifier}.json"
     failed_path = os.path.join(root, "failed", filename)
     if identifier in result.quarantined or os.path.lexists(failed_path):

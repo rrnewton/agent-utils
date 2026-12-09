@@ -201,7 +201,7 @@ enum Commands {
     Tabs(TabsArgs),
     /// Watch every registered agent and tell its manager, else the coordinator, when one finished its turn with a verdict or needs a human: at a harness approval or permission prompt, idle without a verdict, stalled, blocked or silent while working, inside a long turn with input queued behind it, without progress on a declared metric, looping, or dead. One notice per episode, queued durably for its recipient; never answers a prompt and types into another agent only to interrupt a stuck turn with input queued behind it (the auto-interrupt policy, --auto-deliver-after); opt-in --auto-recover retries verified transient capacity/rate-limit stops
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --once --check-only\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --approval-minutes 5 --idle-minutes 5 --stall-minutes 30\n\nEach pass lists the registry, reads every running or starting agent except the coordinator (paused, mid-move, and agentcloud\nagents are skipped; an unreadable record is watched as unreachable), and classifies it. A condition that holds past its\nthreshold is reported once, as one message queued through the same durable path as `agentctl send`, so a busy recipient\nloses nothing; it counts as reported only once queued, and a failed send is retried on its own doubling backoff without\nholding up any other notice. The recipient is the nearest reachable agent up the agent's managed_by chain that can act on\nit (not one itself reported at a prompt, dead, or with a stuck turn), else the coordinator (`agentctl tree` shows the\nchain). A blocked agent (an approval or permission prompt, or a guardrail refusal) is reported in the pass\nthat sees it, past --min-notice-interval, and between passes a quick look every --blocked-check-seconds reads only visible\nrows for one. Log lines on standard error open with the UTC time. A verdict is a prose line (not tool output) of the agent's last reply (from its first block after the last user turn\non screen) that starts with one of --done-marker once any reply bullet is stripped (--done-marker replaces the DONE:/BLOCKED:\ndefaults). An idle agent with a verdict is reported as child-done after --child-done-seconds (default 0: the pass that sees it),\nin a message of its own that names the verdict line, once per turn, never held by --min-notice-interval; when the registry's\nlanding queue (`agentctl hold`) has agents waiting on it, the same message says who is next. An agent that was never sent\nwork, or still has prompts queued, is never reported idle, and a Claude Code view scrolled up (`N new messages (ctrl+End) ↓`\nabove the input box) is never judged stalled, idle, or finished until it is back at the bottom. Episode memory lives in\n--state-dir (default $XDG_STATE_HOME/agentctl/agent-watch); a message's queue ID is derived from its notices, so a restart\nrecognises a message that is already queued instead of sending it twice, and one watcher runs per state directory. With\n--once, exit 0 only when the team could be probed, no episode other than child-done is reported or due, and no view is\nscrolled up, 1 otherwise.\n\n\"Working\" is classified too (#570). The harness's turn timer is masked before screens are compared, and the tool\ncommands and gate steps under the agent's pinned harness process are read from /proc each pass: one that used CPU or moved\nbytes is progressing; one that did not for --stall-minutes is tool-blocked, named with what it waits on (a file lock and\nits holder, terminal input, a network socket, a pipe, an idle child); no tool and no output or token movement is\nstream-silent. The harness's own transcript (#574: Claude Code's session JSONL, Codex's rollout, Muse's journal, found\nby the record's session id or the files the harness holds open) adds the last event, the last model output, an open model\nrequest, and the tool call in flight with its command and timeout: a call no process runs for (an MCP tool, a sub-agent)\nis tool-blocked once nothing moves; untimed-tool: a call with no timeout running past --untimed-tool-minutes. The report's\n`activity` lists what each transcript says. turn-queued: inside one turn past --turn-minutes with input queued behind it.\nauto-interrupt: a stuck turn with input queued is interrupted and the input delivered (--auto-deliver-after). no-progress: a metric declared with `agentctl progress` unchanged for its hours while working.\nover-expected: a gate step past the p95 of --step-history. looping: the same command or error --loop-repeats times, or a\nretry banner, for --loop-minutes. background-wait: idle on background shells that are gone or idle.\n\nDelivery is watched too (#720): an owner (chat-bridge) request waiting undelivered in any agent's queue past\n--owner-stuck-minutes is reported with the reason its last attempt recorded, with a backoff until delivered, one live copy\nat a time, and each prompt quarantined as a PROBABLE MISROUTE in the last 6 hours is reported once with what to do next (an uncertain quarantine says to read the target pane before resending);\nboth are priority notices. A notice about an agent's own queue or composer (owner requests, a delivery jam, a held\nqueue, a draft, a misroute) is never queued to that agent or to one whose queue is stuck: it goes to the coordinator, else\na --notice-fallback, else it is logged and one owner alarm is posted through --owner-alarm-bridge (#844).\n\nQueues are drained too (#804): each pass types every interactive agent's queued prompts (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), so a `send --queue-only` prompt is delivered here, never parked; one still pending past --queue-stale-minutes is a queue_drains row naming the agent and the oldest prompt's age, and keeps the pass not ok. --check-only reports without typing.\nWithout it the watch runs until stopped; see the sample user unit in `agentctl userguide`."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --once --check-only\n  agentctl --registry ~/project/.agentctl watch-agents --coordinator coordinator --approval-minutes 5 --idle-minutes 5 --stall-minutes 30\n\nEach pass lists the registry, reads every running or starting agent except the coordinator (paused, mid-move, and agentcloud\nagents are skipped; an unreadable record is watched as unreachable), and classifies it. A condition that holds past its\nthreshold is reported once, as one message queued through the same durable path as `agentctl send`, so a busy recipient\nloses nothing; it counts as reported only once queued, and a failed send is retried on its own doubling backoff without\nholding up any other notice. The recipient is the nearest reachable agent up the agent's managed_by chain that can act on\nit (not one itself reported at a prompt, dead, or with a stuck turn), else the coordinator (`agentctl tree` shows the\nchain). A blocked agent (an approval or permission prompt, or a guardrail refusal) is reported in the pass\nthat sees it, past --min-notice-interval, and between passes a quick look every --blocked-check-seconds reads only visible\nrows for one. Log lines on standard error open with the UTC time. A verdict is a prose line (not tool output) of the agent's last reply (from its first block after the last user turn\non screen) that starts with one of --done-marker once any reply bullet is stripped (--done-marker replaces the DONE:/BLOCKED:\ndefaults). An idle agent with a verdict is reported as child-done after --child-done-seconds (default 0: the pass that sees it),\nin a message of its own that names the verdict line, once per turn, never held by --min-notice-interval; when the registry's\nlanding queue (`agentctl hold`) has agents waiting on it, the same message says who is next. An agent that was never sent\nwork, or still has prompts queued, is never reported idle, and a Claude Code view scrolled up (`N new messages (ctrl+End) ↓`\nabove the input box) is never judged stalled, idle, or finished until it is back at the bottom. Episode memory lives in\n--state-dir (default $XDG_STATE_HOME/agentctl/agent-watch); a message's queue ID is derived from its notices, so a restart\nrecognises a message that is already queued instead of sending it twice, and one watcher runs per state directory. With\n--once, exit 0 only when the team could be probed, no episode other than child-done is reported or due, and no view is\nscrolled up, 1 otherwise.\n\n\"Working\" is classified too (#570). The harness's turn timer is masked before screens are compared, and the tool\ncommands and gate steps under the agent's pinned harness process are read from /proc each pass: one that used CPU or moved\nbytes is progressing; one that did not for --stall-minutes is tool-blocked, named with what it waits on (a file lock and\nits holder, terminal input, a network socket, a pipe, an idle child); no tool and no output or token movement is\nstream-silent. The harness's own transcript (#574: Claude Code's session JSONL, Codex's rollout, Muse's journal, found\nby the record's session id or the files the harness holds open) adds the last event, the last model output, an open model\nrequest, and the tool call in flight with its command and timeout: a call no process runs for (an MCP tool, a sub-agent)\nis tool-blocked once nothing moves; untimed-tool: a call with no timeout running past --untimed-tool-minutes. The report's\n`activity` lists what each transcript says. turn-queued: inside one turn past --turn-minutes with input queued behind it.\nauto-interrupt: a stuck turn with input queued is interrupted and the input delivered (--auto-deliver-after). no-progress: a metric declared with `agentctl progress` unchanged for its hours while working.\nover-expected: a gate step past the p95 of --step-history. looping: the same command or error --loop-repeats times, or a\nretry banner, for --loop-minutes. background-wait: idle on background shells that are gone or idle.\n\nDelivery is watched too (#720): an owner (chat-bridge) request waiting undelivered in any agent's queue past\n--owner-stuck-minutes is reported with the reason its last attempt recorded, with a backoff until delivered, one live copy\nat a time, and each prompt quarantined as a PROBABLE MISROUTE is reported once with what to do next, however old its filing (an unproven quarantine says to resend under the same id, which rechecks arrival);\nboth are priority notices. A notice about an agent's own queue or composer (owner requests, a delivery jam, a held\nqueue, a draft, a misroute) is never queued to that agent or to one whose queue is stuck: it goes to the coordinator, else\na --notice-fallback, else it is logged and one owner alarm is posted through --owner-alarm-bridge (#844).\n\nQueues are drained too (#804): each pass types every interactive agent's queued prompts (at once when idle, at the next tool boundary for a working Muse or Claude Code agent), so a `send --queue-only` prompt is delivered here, never parked; one still pending past --queue-stale-minutes is a queue_drains row naming the agent and the oldest prompt's age, and keeps the pass not ok. --check-only reports without typing.\nWithout it the watch runs until stopped; see the sample user unit in `agentctl userguide`."
     )]
     WatchAgents(WatchAgents),
     /// Check every registered agent once for a health condition and exit: with --blank-working, an agent whose OSC title still reports it working while its terminal grid stays blank. One alert per episode goes to the coordinator; built for a tick or cron caller that runs one pass at a time
@@ -276,7 +276,7 @@ enum Commands {
     List(ListArgs),
     /// Show durable metadata, queue state, and the live runtime probe
     #[command(
-        after_help = "Example: agentctl status reviewer\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own."
+        after_help = "Examples:\n  agentctl status reviewer\n  agentctl status reviewer --message review-1\n\nWith --message ID, prints only that prompt's definite state (what `agentctl receipt NAME ID` prints, with its exit status: 0 delivered, 75 pending/held/inflight, 76 failed, 65 cancelled, 1 unknown), including its recipient token marker, deadline, and resend decision (#2874).\n\nWhile a blank-working episode is open for the agent (see `agentctl health --blank-working`), the report\ncarries blank_working {since, minutes, alerted}: when the blank stretch was first seen (Unix seconds), how\nmany minutes the health passes have seen it span, and whether the coordinator was told. The field is absent\nwhen no episode is open; this command records no episode of its own."
     )]
     Status(StatusArgs),
     /// Persist and deliver a prompt when the agent is ready
@@ -384,7 +384,7 @@ enum Commands {
     Cancel(Cancel),
     /// Say where one sent prompt ended: delivered (to which pane), still in transit, filed failed (and whether it reached the pane), or set aside
     #[command(
-        after_help = "Examples:\n  agentctl receipt reviewer review-1\n  agentctl receipt reviewer 01796601875304671607-3287431\n\nEvery send prints its message_id and, when it did not end delivered, the receipt command for it\n(#2874 agentctl-send-pending-no-recipient). The receipt reads the agent's queue without changing it\nand prints one JSON document: agent, message_id, sender, state, pane, and resend, which says what\nthe sender should do. state is one of:\n  delivered  confirmed; pane is the pane it reached, delivery_state processed or queued (taken into\n             the queue of a running turn), evidence the transcript proof when one decided it\n  pending    still queued; the next drain (the running watch, any later send, agentctl drain)\n             types it, or the registry's pending bound (pending_expiry_seconds, default 6 h)\n             sets it aside untyped\n  held       queued but not typed while an incomplete rename or revive leaves the agent's\n             generation unsure; reason names it, and it is delivered once that completes\n  inflight   a drain is typing it now\n  failed     filed in failed/ and never typed again; reason says why, and reached_pane (yes or no,\n             with reached_pane_evidence) says whether its text reached the target pane: yes means\n             do not resend (it would duplicate), no means resending is safe; acknowledged is true\n             once `agentctl failed ack` archived it\n  cancelled  set aside untyped (a tombstone, --ttl expiry, --supersede-key, queue retire, or\n             revive); reason and detail say which\n  unknown    the queue never held this id\nExit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. The running\n`agentctl watch-agents` also tells a registered sender once about each of its prompts filed\nfailed, with the same reached_pane answer."
+        after_help = "Examples:\n  agentctl receipt reviewer review-1\n  agentctl receipt reviewer 01796601875304671607-3287431\n\nEvery send prints its message_id and, when it did not end delivered, the receipt command for it\n(#2874 agentctl-send-pending-no-recipient). The receipt reads the agent's queue without changing it\nand prints one JSON document: agent, message_id, sender, recipient_agent, recipient_token (a\nsha256:<12 hex> marker of the recipient generation, never the raw token), state, pane, and resend,\nwhich says what the sender should do. `agentctl status NAME --message ID` prints the same\ndocument with the same exit status. A stopped agent's prompts answer from its archive record.\nstate is one of:\n  delivered  confirmed; pane is the pane it reached, delivery_state processed or queued (taken into\n             the queue of a running turn), evidence the transcript proof when one decided it\n  pending    still queued; deadline is when it ends (its --ttl, else queued_at plus the\n             registry's pending bound pending_expiry_seconds, default 6 h), blocked_reason and\n             blocked_passes name a permanent block's counted passes; the next drain types it,\n             a permanent block files it failed at the pass bound, or the deadline sets it aside\n  held       queued but not typed while an incomplete rename or revive leaves the agent's\n             generation unsure; reason names it, and it is delivered once that completes\n  inflight   a drain is typing it now\n  failed     filed in failed/ and never typed again by a drain; reason says why, and reached_pane\n             (yes, no, or unproven, with reached_pane_evidence and reached_other on a misroute)\n             says whether its text reached the target pane: yes means do not resend, no means\n             resend under the same id, unproven means resend under the same id, which rechecks\n             arrival (transcript and composer) before requeueing; acknowledged is true once\n             `agentctl failed ack` archived it. A send naming an existing --message-id answers\n             that id's state and types nothing new.\n  cancelled  set aside untyped (a tombstone, --ttl expiry, --supersede-key, queue retire, or\n             revive); reason and detail say which\n  unknown    the queue never held this id\nExit 0 delivered, 75 pending, held or inflight, 76 failed, 65 cancelled, 1 unknown. The running\n`agentctl watch-agents` also tells a registered sender once about each of its prompts filed\nfailed, with the same reached_pane answer."
     )]
     Receipt(Receipt),
     /// Inspect blocking questions; reveal collapsed forms without selecting or submitting
@@ -483,6 +483,10 @@ struct StatusArgs {
     /// Show full launch argument values in the launch spec (default: flag names only, values elided)
     #[arg(long)]
     show_argv: bool,
+    /// Print only the definite state of this queued prompt (what `agentctl receipt NAME ID`
+    /// prints, with its exit status), for a sender script following one send (#2874)
+    #[arg(long, value_name = "MESSAGE_ID")]
+    message: Option<String>,
 }
 
 #[derive(Args)]
@@ -1472,6 +1476,13 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
         if let Some(pane) = manager.recorded_pane(target) {
             document["pane"] = json!(pane);
         }
+    }
+    if document.get("recipient").is_none() {
+        document["recipient"] = json!({
+            "agent": target,
+            "pane": document.get("pane").cloned().unwrap_or(Value::Null),
+            "token": manager.recorded_token_marker(target),
+        });
     }
     let delivered = document["outcome"] == "delivered";
     if let Some(identifier) = document["message_id"]
@@ -4103,6 +4114,16 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     }
+    // A value already in marker form (#2874 recipient stamps, receipts) is public by
+    // construction: collecting it as a token would mark the marker itself.
+    fn is_marker(value: &str) -> bool {
+        value.strip_prefix("sha256:").is_some_and(|hex| {
+            hex.len() == 12
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    }
     fn is_token_key(key: &str) -> bool {
         normalized(key).ends_with("token")
     }
@@ -4127,13 +4148,15 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
             Value::Object(map) => {
                 for (key, item) in map {
                     if is_token_key(key) {
-                        if let Some(token) = item.as_str().filter(|t| !t.is_empty()) {
+                        if let Some(token) =
+                            item.as_str().filter(|t| !t.is_empty() && !is_marker(t))
+                        {
                             tokens.push(token.to_owned());
                         }
                     } else if is_token_list_key(key) {
                         if let Some(items) = item.as_array() {
                             for item in items {
-                                if let Some(token) = item.as_str() {
+                                if let Some(token) = item.as_str().filter(|t| !is_marker(t)) {
                                     tokens.push(token.to_owned());
                                 }
                             }
@@ -4293,7 +4316,9 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                     .or(name);
                 for (key, item) in map.iter_mut() {
                     if is_token_key(key) {
-                        if let Some(token) = item.as_str().filter(|t| !t.is_empty()) {
+                        if let Some(token) =
+                            item.as_str().filter(|t| !t.is_empty() && !is_marker(t))
+                        {
                             *item = Value::String(crate::subagents::token_marker(token));
                             continue;
                         }
@@ -4302,10 +4327,9 @@ pub(crate) fn redact_token_value_tree(value: &mut Value) {
                     {
                         if let Some(items) = item.as_array_mut() {
                             for entry in items.iter_mut() {
-                                if let Some(token) = entry
-                                    .as_str()
-                                    .filter(|t| is_token_list_key(key) || loader_valid(t))
-                                {
+                                if let Some(token) = entry.as_str().filter(|t| {
+                                    !is_marker(t) && (is_token_list_key(key) || loader_valid(t))
+                                }) {
                                     *entry = Value::String(crate::subagents::token_marker(token));
                                 } else {
                                     walk(entry, key, own.clone(), tokens, ids);
@@ -7406,7 +7430,14 @@ fn run(args: Cli, environment: &dyn Fn(&str) -> Option<String>) -> Result<i32, F
         } else {
             manager.list_showing(value.show_argv)?
         }),
-        Commands::Status(value) => manager.status_showing(&value.name, value.show_argv)?,
+        Commands::Status(value) => {
+            if let Some(message_id) = &value.message {
+                let (document, code) = manager.receipt(&value.name, message_id)?;
+                write_json(&document).map_err(Failure::Output)?;
+                return Ok(code);
+            }
+            manager.status_showing(&value.name, value.show_argv)?
+        }
         Commands::Prompts(value) => manager.prompts(&value.name, None, false)?,
         Commands::Answer(value) => manager.prompts(
             &value.agent.name,
@@ -12250,5 +12281,6 @@ fn ordinary_session_control_does_not_discover_plugins() {
     assert!(!plugin_discovery_required(&Commands::Status(StatusArgs {
         name: "worker".to_owned(),
         show_argv: false,
+        message: None,
     })));
 }

@@ -2031,6 +2031,56 @@ pub fn prompt_size_check(text: &str) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+/// Who a queued prompt is for and from, recorded on the item at enqueue (#2874
+/// agentctl-send-pending-no-recipient): the recipient's agent name and generation, and the
+/// sender's agent name, so every later state of the prompt names its recipient without
+/// reading the queue's binding. The generation is recorded only as a token marker
+/// ([`token_marker`]); a raw token never reaches a queue record or an output.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct EnqueueStamps {
+    /// The recipient agent's registered name, when the sender addressed one.
+    pub recipient_agent: Option<String>,
+    /// The recipient generation's raw token; stamped as its marker only.
+    pub recipient_token: Option<String>,
+    /// The sender agent's registered name, when known; derived from the prompt's sender
+    /// header or `$AGENTCTL_AGENT` when this is `None`.
+    pub sender_agent: Option<String>,
+}
+
+/// A generation token's public marker, `sha256:<12 hex>` (#2743 convention): enough to tell
+/// two generations apart in a receipt, never enough to act as one.
+#[must_use]
+pub fn token_marker(token: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(token.as_bytes()));
+    format!("sha256:{}", &digest[..12])
+}
+
+/// The sender agent a prompt's own text names: its sender header's sender, when it has one.
+fn header_sender(text: &str) -> Option<String> {
+    text.lines()
+        .next()
+        .and_then(|first| crate::sender_header::parse(first.trim()))
+        .map(|header| header.sender)
+        .filter(|sender| !sender.trim().is_empty())
+}
+
+/// The sender to stamp on an item: the caller's word, else the prompt's sender header, else
+/// `$AGENTCTL_AGENT` when it names one agent (no whitespace, no path separators).
+fn stamped_sender(stamps: &EnqueueStamps, text: &str) -> Option<String> {
+    if let Some(sender) = &stamps.sender_agent {
+        return Some(sender.clone());
+    }
+    if let Some(sender) = header_sender(text) {
+        return Some(sender);
+    }
+    std::env::var("AGENTCTL_AGENT").ok().filter(|name| {
+        !name.trim().is_empty()
+            && name.trim() == name
+            && !name.contains(char::is_whitespace)
+            && !name.contains(['/', '\\'])
+    })
+}
+
 /// Persist one prompt before any readiness or transport operation.
 pub fn enqueue(root: &Path, text: &str, message_id: Option<&str>) -> AgentResult<String> {
     Ok(enqueue_internal(
@@ -2042,6 +2092,7 @@ pub fn enqueue(root: &Path, text: &str, message_id: Option<&str>) -> AgentResult
         false,
         None,
         &SystemRuntime::default(),
+        &EnqueueStamps::default(),
     )?
     .id)
 }
@@ -2059,6 +2110,7 @@ fn enqueue_internal(
     raw: bool,
     supersede_key: Option<&str>,
     runtime: &dyn AgentRuntime,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<agent_queue::queue::Enqueued> {
     if text.is_empty() {
         return Err(AgentError::delivery("message must not be empty"));
@@ -2089,6 +2141,17 @@ fn enqueue_internal(
             }
             if let Some(key) = supersede_key {
                 item[agent_queue::queue::SUPERSEDE_KEY] = json!(key);
+            }
+            // The recipient and sender, recorded at enqueue (#2874): additive fields an
+            // older reader carries in the item's extra map and never acts on.
+            if let Some(agent) = &stamps.recipient_agent {
+                item["recipient_agent"] = json!(agent);
+            }
+            if let Some(token) = &stamps.recipient_token {
+                item["recipient_token"] = json!(token_marker(token));
+            }
+            if let Some(sender) = stamped_sender(stamps, text) {
+                item["sender_agent"] = json!(sender);
             }
             item
         },
@@ -2363,6 +2426,12 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             true
         }
     });
+    // A filing the transcript now proves delivered is reclassified before this drain
+    // types anything (#2875): its sender is told it arrived, and no resend duplicates it.
+    // A target that cannot be resolved proves nothing and leaves every filing standing.
+    if let Ok(info) = resolve_target(client, target) {
+        delivered.extend(reclassify_unproven_locked(client, &info, root, runtime));
+    }
     let mut typed = 0_usize;
     let mut blocked = None;
     // The prompt the drain stopped at, when one did (#2804): watch names it.
@@ -2601,8 +2670,9 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         crate::submission::INPUT_STALLED_KIND
                     );
                     document.insert("delivery_state".to_owned(), json!("pending"));
-                    document.insert("delivery_error".to_owned(), json!(detail));
+                    document.insert("delivery_error".to_owned(), json!(detail.clone()));
                     document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
+                    note_blocked(&mut document, &detail, None);
                     atomic_json(&path, &Value::Object(document))?;
                     blocked = Some(detail);
                     blocked_id = Some(other.clone());
@@ -2697,8 +2767,20 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         error.to_string()
                     };
                     document.insert("delivery_state".to_owned(), json!("pending"));
-                    document.insert("delivery_error".to_owned(), json!(detail));
+                    document.insert("delivery_error".to_owned(), json!(detail.clone()));
                     document.insert("delivery_blocked_at".to_owned(), json!(unix_seconds()));
+                    // A permanent block counted over settled passes files the prompt, so
+                    // the prompts behind it proceed in this drain (#2874); a busy lane
+                    // never files for busyness.
+                    let screen_hash = locked_pane_id
+                        .as_deref()
+                        .and_then(|pane| settled_screen_hash(client, pane));
+                    if note_blocked(&mut document, &detail, screen_hash.as_deref()) {
+                        let pane = locked_pane_id.clone().unwrap_or_default();
+                        file_blocked(&directories, &path, document, &detail, &pane, attempts)?;
+                        quarantined.push(identifier.clone());
+                        continue 'message;
+                    }
                     atomic_json(&path, &Value::Object(document))?;
                     blocked = Some(detail);
                     blocked_id = Some(identifier.clone());
@@ -2914,54 +2996,76 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             written: std::cell::RefCell::new(Map::new()),
                         };
                         let batch_runtime: &dyn AgentRuntime = &batch_tracking;
-                        let revert = |active: &[(BatchMember, PathBuf)],
-                                      documents: &mut [Map<String, Value>],
-                                      detail: &str,
-                                      delivered: &mut Vec<String>|
-                         -> AgentResult<()> {
-                            let _ = delivered;
-                            for (index, (member, inflight)) in active.iter().enumerate() {
-                                let document = &mut documents[index];
-                                // A member retired while the batch typed is
-                                // set aside from inflight, never returned to
-                                // its inbox lane as pending (#2022).
-                                if let Some((reason, aside_detail)) = set_aside_reason(
-                                    &directories,
-                                    &member.4,
-                                    document,
-                                    now_millis(),
-                                ) {
-                                    let document = document.clone();
-                                    set_aside(
-                                        root,
+                        // Returns the members filed at the blocked-pass bound (#2874), as
+                        // (id, pending path) pairs for the caller's bookkeeping.
+                        let revert =
+                            |active: &[(BatchMember, PathBuf)],
+                             documents: &mut [Map<String, Value>],
+                             detail: &str,
+                             delivered: &mut Vec<String>|
+                             -> AgentResult<Vec<(String, PathBuf)>> {
+                                let _ = delivered;
+                                let mut filed = Vec::new();
+                                let screen_hash = settled_screen_hash(client, &info.pane_id);
+                                for (index, (member, inflight)) in active.iter().enumerate() {
+                                    let document = &mut documents[index];
+                                    // A member retired while the batch typed is
+                                    // set aside from inflight, never returned to
+                                    // its inbox lane as pending (#2022).
+                                    if let Some((reason, aside_detail)) = set_aside_reason(
                                         &directories,
-                                        inflight,
+                                        &member.4,
                                         document,
-                                        reason,
-                                        &aside_detail,
-                                    )?;
-                                    continue;
+                                        now_millis(),
+                                    ) {
+                                        let document = document.clone();
+                                        set_aside(
+                                            root,
+                                            &directories,
+                                            inflight,
+                                            document,
+                                            reason,
+                                            &aside_detail,
+                                        )?;
+                                        continue;
+                                    }
+                                    // A permanent refusal counted over settled passes files
+                                    // the member, as a single prompt is filed (#2874).
+                                    if !document.contains_key("stranded_at")
+                                        && note_blocked(document, detail, screen_hash.as_deref())
+                                    {
+                                        let document = document.clone();
+                                        file_blocked(
+                                            &directories,
+                                            inflight,
+                                            document,
+                                            detail,
+                                            &info.pane_id,
+                                            member.2,
+                                        )?;
+                                        filed.push((member.3.clone(), member.0.clone()));
+                                        continue;
+                                    }
+                                    document.remove("possibly_submitted");
+                                    if !document.contains_key("stranded_at") {
+                                        document.remove("typed_as");
+                                    }
+                                    document.remove("inflight_at");
+                                    document.remove("paste_tracking");
+                                    document.remove("inflight_from");
+                                    document.remove("paste_started_at");
+                                    document.remove("delivery_claimed_at");
+                                    document.insert("delivery_state".to_owned(), json!("pending"));
+                                    document.insert("delivery_error".to_owned(), json!(detail));
+                                    document.insert(
+                                        "delivery_blocked_at".to_owned(),
+                                        json!(unix_seconds()),
+                                    );
+                                    atomic_json(inflight, &Value::Object(document.clone()))?;
+                                    transition(inflight, &member.0)?;
                                 }
-                                document.remove("possibly_submitted");
-                                if !document.contains_key("stranded_at") {
-                                    document.remove("typed_as");
-                                }
-                                document.remove("inflight_at");
-                                document.remove("paste_tracking");
-                                document.remove("inflight_from");
-                                document.remove("paste_started_at");
-                                document.remove("delivery_claimed_at");
-                                document.insert("delivery_state".to_owned(), json!("pending"));
-                                document.insert("delivery_error".to_owned(), json!(detail));
-                                document.insert(
-                                    "delivery_blocked_at".to_owned(),
-                                    json!(unix_seconds()),
-                                );
-                                atomic_json(inflight, &Value::Object(document.clone()))?;
-                                transition(inflight, &member.0)?;
-                            }
-                            Ok(())
-                        };
+                                Ok(filed)
+                            };
                         // Typing runs without the queue lock (#1480); the
                         // members are claimed in `inflight/` under fresh claims.
                         drop(queue_lock);
@@ -2988,9 +3092,12 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         }
                         // As for a single prompt: the harness transcript has
                         // the last word before the batch is filed failed
-                        // (#1882 agentctl-false-failed-deliveries).
+                        // (#1882 agentctl-false-failed-deliveries), a probable
+                        // misroute included (#2875): a busy target that took
+                        // the prompt proves it here, whatever the screens
+                        // suggested.
                         let outcome = match outcome {
-                            Err(failed) if !failed.probable_misroute => {
+                            Err(failed) => {
                                 let proof = documents.first().and_then(|first| {
                                     transcript_delivery_proof(
                                         client, &info, &combined, first, runtime,
@@ -3060,7 +3167,18 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                         );
                                     }
                                 }
-                                revert(&active, &mut documents, &detail, &mut delivered)?;
+                                let filed =
+                                    revert(&active, &mut documents, &detail, &mut delivered)?;
+                                let all_filed = filed.len() == active.len();
+                                for (filed_id, filed_path) in filed {
+                                    quarantined.push(filed_id);
+                                    batched.insert(filed_path);
+                                }
+                                if all_filed {
+                                    // Every member was filed at the blocked-pass bound:
+                                    // the prompts behind the batch proceed (#2874).
+                                    break 'retry;
+                                }
                                 blocked = Some(detail);
                                 blocked_id = Some(identifier.clone());
                                 // As a single prompt that never reached the composer:
@@ -3074,7 +3192,15 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                 // pending, and quarantine any member that has now
                                 // misrouted MAX_MISROUTES times, so a pane that
                                 // keeps taking the combined paste into the wrong
-                                // program does not receive it on every drain.
+                                // program does not receive it on every drain. The
+                                // transcript has the last word before a member is
+                                // filed (#2875): one proof for the combined prompt
+                                // delivers every member it carried.
+                                let batch_proof = documents.first().and_then(|first| {
+                                    transcript_delivery_proof(
+                                        client, &info, &combined, first, runtime,
+                                    )
+                                });
                                 for (index, (member, inflight)) in active.iter().enumerate() {
                                     let document = &mut documents[index];
                                     let mut misroutes = document
@@ -3086,7 +3212,36 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     let exhausted = misroutes.len() >= MAX_MISROUTES;
                                     document
                                         .insert("misroutes".to_owned(), Value::Array(misroutes));
-                                    if exhausted {
+                                    if exhausted && batch_proof.is_some() {
+                                        let proof = batch_proof.clone().expect("checked");
+                                        document
+                                            .insert("transcript_proof".to_owned(), json!(proof));
+                                        document.remove("possibly_submitted");
+                                        strip_paste_stamps(document);
+                                        document
+                                            .insert("delivery_state".to_owned(), json!("queued"));
+                                        document.insert(
+                                            "confirmed_at".to_owned(),
+                                            json!(unix_seconds()),
+                                        );
+                                        document.insert(
+                                            "delivery_pane".to_owned(),
+                                            json!(info.pane_id),
+                                        );
+                                        atomic_json(inflight, &Value::Object(document.clone()))?;
+                                        transition(
+                                            inflight,
+                                            &directories.processed.join(
+                                                member
+                                                    .0
+                                                    .file_name()
+                                                    .expect("validated queued filename"),
+                                            ),
+                                        )?;
+                                        runtime.prompt_printed(&member.3);
+                                        delivered.push(member.3.clone());
+                                        batched.insert(member.0.clone());
+                                    } else if exhausted {
                                         let attempts = member.2.saturating_add(1);
                                         document.insert(
                                             "delivery_attempts".to_owned(),
@@ -3363,11 +3518,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             }
             // Screen verification gave up after typing may have begun: before
             // the prompt is filed failed, the harness's own transcript has the
-            // last word (#1882 agentctl-false-failed-deliveries). A prompt it
-            // records as an accepted user turn was delivered, however the
-            // screen looked; it is never typed again.
+            // last word (#1882 agentctl-false-failed-deliveries), for a
+            // probable misroute too (#2875 agentctl-misroute-quarantine-busy-target):
+            // a busy target that took the prompt proves it here, whatever a
+            // peer pane suggested. A prompt it records as an accepted user
+            // turn was delivered; it is never typed again.
             let outcome = match outcome {
-                Err(failed) if !failed.probable_misroute => {
+                Err(failed) => {
                     match transcript_delivery_proof(client, &info, &typed, &document, runtime) {
                         Some(proof) => {
                             document.insert("transcript_proof".to_owned(), json!(proof));
@@ -3505,6 +3662,24 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         )?);
                         break 'retry;
                     }
+                    // A permanent refusal counted over settled passes files the prompt
+                    // failed, so its followers proceed in this drain (#2874); a stranded
+                    // or lost paste keeps its own accounting and is never counted here.
+                    if !stranded && !paste_lost {
+                        let screen_hash = settled_screen_hash(client, &info.pane_id);
+                        if note_blocked(&mut document, &detail, screen_hash.as_deref()) {
+                            file_blocked(
+                                &directories,
+                                &inflight_path,
+                                document,
+                                &detail,
+                                &info.pane_id,
+                                attempts,
+                            )?;
+                            quarantined.push(identifier.clone());
+                            break 'retry;
+                        }
+                    }
                     document.remove("inflight_at");
                     document.remove("paste_tracking");
                     document.remove("inflight_from");
@@ -3564,6 +3739,29 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     let exhausted = misroutes.len() >= MAX_MISROUTES;
                     document.insert("misroutes".to_owned(), Value::Array(misroutes));
                     if exhausted {
+                        // The transcript has the last word before this misroute filing
+                        // too (#2875): a target that took the prompt was delivered,
+                        // whatever the countermanded copies suggested.
+                        if let Some(proof) =
+                            transcript_delivery_proof(client, &info, &typed, &document, runtime)
+                        {
+                            document.insert("transcript_proof".to_owned(), json!(proof));
+                            document.remove("possibly_submitted");
+                            strip_paste_stamps(&mut document);
+                            document.insert("delivery_state".to_owned(), json!("queued"));
+                            document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
+                            document.insert("delivery_pane".to_owned(), json!(info.pane_id));
+                            atomic_json(&inflight_path, &Value::Object(document))?;
+                            transition(
+                                &inflight_path,
+                                &directories
+                                    .processed
+                                    .join(path.file_name().expect("validated queued filename")),
+                            )?;
+                            runtime.prompt_printed(&identifier);
+                            delivered.push(identifier);
+                            break 'retry;
+                        }
                         let attempts = attempts.saturating_add(1);
                         document.insert("delivery_attempts".to_owned(), json!(attempts));
                         document.insert("tui_delivery_attempts".to_owned(), json!(attempts));
@@ -3779,6 +3977,7 @@ pub(crate) fn send_identified_with_runtime<A: AgentApi + ?Sized>(
         None,
         (runtime, false),
         false,
+        &EnqueueStamps::default(),
     )
 }
 
@@ -3789,6 +3988,7 @@ pub(crate) fn send_managed<A: AgentApi + ?Sized>(
     text: &str,
     options: DrainOptions,
     supersede_key: Option<&str>,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<QueueResult> {
     send_identified_with_runtime_binding(
         client,
@@ -3800,6 +4000,7 @@ pub(crate) fn send_managed<A: AgentApi + ?Sized>(
         supersede_key,
         (&SystemRuntime::default(), true),
         false,
+        stamps,
     )
 }
 
@@ -3812,6 +4013,7 @@ pub(crate) fn send_priority_managed<A: AgentApi + ?Sized>(
     text: &str,
     options: DrainOptions,
     message_id: Option<&str>,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<QueueResult> {
     send_identified_with_runtime_binding(
         client,
@@ -3823,6 +4025,7 @@ pub(crate) fn send_priority_managed<A: AgentApi + ?Sized>(
         None,
         (&SystemRuntime::default(), true),
         true,
+        stamps,
     )
 }
 
@@ -3849,6 +4052,324 @@ pub(crate) fn drain_priority_managed<A: AgentApi + ?Sized>(
     )
 }
 
+/// Whether a prompt with `message_id` is still queued for a later drain (pending or
+/// inflight), read from the queue's actual state (#2874): the `still_queued` every send
+/// ending reports for an explicit id, never assumed from the path that produced it.
+pub(crate) fn id_still_queued(root: &Path, message_id: &str) -> bool {
+    if message_id.is_empty() {
+        return false;
+    }
+    matches!(
+        agent_queue::queue::message_state(root, message_id),
+        Ok(Some(
+            agent_queue::queue::MessageState::Pending | agent_queue::queue::MessageState::Inflight
+        ))
+    )
+}
+
+/// Where an explicit id already stands in its queue, for a same-id resend (#2874): the
+/// resend answers this state and types nothing new.
+#[derive(Clone, Debug)]
+pub(crate) enum ExistingId {
+    /// Confirmed delivered.
+    Delivered,
+    /// Queued, not typed yet.
+    Pending,
+    /// A drain is typing it now.
+    Inflight,
+    /// Filed failed, with its record.
+    Failed(Map<String, Value>),
+    /// Set aside untyped, with its record.
+    Cancelled(Map<String, Value>),
+}
+
+/// The existing state of `message_id` in the queue at `root`, or `None` when the queue
+/// never held it.
+pub(crate) fn existing_id(root: &Path, message_id: &str) -> AgentResult<Option<ExistingId>> {
+    use agent_queue::queue::MessageState;
+    let Some(state) = agent_queue::queue::message_state(root, message_id)? else {
+        return Ok(None);
+    };
+    let filename = format!("{message_id}.json");
+    let directories = QueueDirectories::new(root);
+    let load = |directory: &Path| -> AgentResult<Map<String, Value>> {
+        Ok(load_message(&directory.join(&filename))?)
+    };
+    Ok(Some(match state {
+        MessageState::Processed => ExistingId::Delivered,
+        MessageState::Pending => ExistingId::Pending,
+        MessageState::Inflight => ExistingId::Inflight,
+        MessageState::Failed => ExistingId::Failed(load(&directories.failed)?),
+        MessageState::Cancelled => ExistingId::Cancelled(load(&directories.cancelled)?),
+    }))
+}
+
+/// A delivered [`QueueResult`] for an id a same-id resend found already delivered.
+pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
+    QueueResult {
+        message_id: message_id.to_owned(),
+        delivered: vec![message_id.to_owned()],
+        quarantined: Vec::new(),
+        pending: Vec::new(),
+        cancelled: Vec::new(),
+        superseded: Vec::new(),
+        blocked: None,
+        blocked_id: None,
+        outcome: QueueOutcome::Delivered,
+    }
+}
+
+/// Recheck a failed filing's arrival evidence (#2874/#2875): the harness transcript first,
+/// then the filing's own input stamps and one look at the target's composer now. Returns
+/// the transcript proof when it proves delivery, else the three-state verdict: only
+/// proven-not lets a same-id resend requeue. A filing that predates reach records can
+/// prove arrival (a transcript entry, the prompt in the composer) but never non-arrival
+/// from its stamps, so its unproven verdict stands.
+pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    document: &Map<String, Value>,
+    runtime: &dyn AgentRuntime,
+) -> (Option<String>, Reach) {
+    let typed = document
+        .get("typed_as")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| message_text(document).ok())
+        .unwrap_or_default();
+    if let Some(proof) = transcript_delivery_proof(client, info, &typed, document, runtime) {
+        return (Some(proof.clone()), Reach::yes(proof));
+    }
+    let written: Map<String, Value> = document
+        .iter()
+        .filter(|(field, _)| input_written_field_from(field).is_some())
+        .map(|(field, stamp)| (field.clone(), stamp.clone()))
+        .collect();
+    let explicit_typing = document.contains_key("typing_began")
+        || document.contains_key("paste_started_at")
+        || !written.is_empty();
+    let detail = document
+        .get("delivery_error")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let probable_misroute = document.get("probable_misroute") == Some(&Value::Bool(true));
+    let reach = reached_pane(
+        client,
+        info,
+        &typed,
+        &written,
+        explicit_typing,
+        detail,
+        probable_misroute,
+    );
+    // A pre-record filing's "nothing was typed" would be an assumption, not a proof: its
+    // drain never stamped what it typed. Arrival can still be proved above; non-arrival
+    // cannot, so the verdict stays unproven.
+    if agent_queue::queue::ReachedTarget::from_document(document).is_none()
+        && !explicit_typing
+        && reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot
+    {
+        return (
+            None,
+            Reach::unproven(format!(
+                "this filing predates reach records and its stamps cannot prove non-arrival; \
+                 {}",
+                reach.evidence
+            )),
+        );
+    }
+    (None, reach)
+}
+
+/// Move a failed filing back to a pending lane under its same id (#2874), cleared of its
+/// failure record so the next drain types it as a fresh prompt: only a same-id resend
+/// whose recheck proved non-arrival calls this. The requeue is stamped (`requeued_at`,
+/// `requeues`) so the record keeps its history.
+pub(crate) fn requeue_failed_id(
+    root: &Path,
+    message_id: &str,
+    runtime: &dyn AgentRuntime,
+) -> AgentResult<()> {
+    let directories = QueueDirectories::new(root);
+    let waiter = RuntimeWaiter(runtime);
+    let _lock = agent_queue::queue::lock_delivery(
+        root,
+        agent_queue::queue::directory_identity(root)?,
+        &waiter,
+    )?;
+    let filename = format!("{message_id}.json");
+    let failed_path = directories.failed.join(&filename);
+    let mut document = load_message(&failed_path)?;
+    for field in [
+        "possibly_submitted",
+        "delivery_error",
+        "delivery_failed_at",
+        "probable_misroute",
+        "reached_target",
+        "reached_pane",
+        "reached_pane_evidence",
+        "reached_other",
+        "misroutes",
+        "typing_began",
+        "paste_written_at",
+        "key_sent_at",
+        "prompt_written_at",
+        "blocked_reason",
+        "blocked_passes",
+        "blocked_screen",
+        "delivery_blocked_at",
+        "stranded_at",
+        "stranded_passes",
+        "paste_label",
+        "typed_as",
+        "inflight_at",
+    ] {
+        document.remove(field);
+    }
+    document.insert("delivery_attempts".to_owned(), json!(0));
+    document.insert("tui_delivery_attempts".to_owned(), json!(0));
+    document.insert("delivery_state".to_owned(), json!("pending"));
+    document.insert("requeued_at".to_owned(), json!(unix_seconds()));
+    let requeues = document
+        .get("requeues")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        .saturating_add(1);
+    document.insert("requeues".to_owned(), json!(requeues));
+    atomic_json(&failed_path, &Value::Object(document.clone()))?;
+    let lane = if document.contains_key(agent_queue::queue::NOT_AFTER)
+        || document.contains_key(agent_queue::queue::SUPERSEDE_KEY)
+    {
+        agent_queue::queue::prepare_lane(root, &directories.inbox_v2)?;
+        &directories.inbox_v2
+    } else {
+        &directories.inbox
+    };
+    transition(&failed_path, &lane.join(&filename))?;
+    let _ = fs::remove_file(directories.failed.join(format!("{filename}.error")));
+    Ok(())
+}
+
+/// Reclassify a failed filing as delivered on transcript proof (#2875): it moves to
+/// `processed/` with the proof recorded and `reclassified_at` stamped, so the watcher
+/// tells its sender once that it did arrive. Returns whether the filing was there to move.
+pub(crate) fn reclassify_failed_delivered(
+    root: &Path,
+    message_id: &str,
+    proof: &str,
+    pane: &str,
+    runtime: &dyn AgentRuntime,
+) -> AgentResult<bool> {
+    let waiter = RuntimeWaiter(runtime);
+    let _lock = agent_queue::queue::lock_delivery(
+        root,
+        agent_queue::queue::directory_identity(root)?,
+        &waiter,
+    )?;
+    reclassify_failed_delivered_locked(root, message_id, proof, pane)
+}
+
+/// [`reclassify_failed_delivered`] with the queue's delivery lock already held.
+fn reclassify_failed_delivered_locked(
+    root: &Path,
+    message_id: &str,
+    proof: &str,
+    pane: &str,
+) -> AgentResult<bool> {
+    let directories = QueueDirectories::new(root);
+    let filename = format!("{message_id}.json");
+    let failed_path = directories.failed.join(&filename);
+    if fs::symlink_metadata(&failed_path).is_err() {
+        return Ok(false);
+    }
+    let mut document = load_message(&failed_path)?;
+    document.insert("transcript_proof".to_owned(), json!(proof));
+    document.insert("delivery_state".to_owned(), json!("queued"));
+    document.insert("confirmed_at".to_owned(), json!(unix_seconds()));
+    document.insert("delivery_pane".to_owned(), json!(pane));
+    document.insert("reclassified_at".to_owned(), json!(unix_seconds()));
+    document.remove("possibly_submitted");
+    document.remove("probable_misroute");
+    agent_queue::queue::ReachedTarget::Proven.record(&mut document, proof);
+    strip_paste_stamps(&mut document);
+    atomic_json(&failed_path, &Value::Object(document))?;
+    transition(&failed_path, &directories.processed.join(&filename))?;
+    let _ = fs::remove_file(directories.failed.join(format!("{filename}.error")));
+    Ok(true)
+}
+
+/// Reclassify every failed filing in `root` whose prompt the harness transcript now proves
+/// delivered (#2875): unproven filings above all, whose proof may only appear once the
+/// busy target's turn reaches the prompt. Returns the identifiers reclassified. Best
+/// effort per filing: one that cannot be read or proved stays filed.
+pub(crate) fn reclassify_unproven<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    root: &Path,
+    runtime: &dyn AgentRuntime,
+) -> Vec<String> {
+    reclassify_unproven_with(
+        client,
+        info,
+        root,
+        runtime,
+        |root, identifier, proof, pane| {
+            reclassify_failed_delivered(root, identifier, proof, pane, runtime)
+        },
+    )
+}
+
+/// [`reclassify_unproven`] for a caller already holding the queue's delivery lock (a
+/// drain): the moves take no second lock.
+fn reclassify_unproven_locked<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    root: &Path,
+    runtime: &dyn AgentRuntime,
+) -> Vec<String> {
+    reclassify_unproven_with(
+        client,
+        info,
+        root,
+        runtime,
+        |root, identifier, proof, pane| {
+            reclassify_failed_delivered_locked(root, identifier, proof, pane)
+        },
+    )
+}
+
+fn reclassify_unproven_with<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    root: &Path,
+    runtime: &dyn AgentRuntime,
+    reclassify: impl Fn(&Path, &str, &str, &str) -> AgentResult<bool>,
+) -> Vec<String> {
+    let directories = QueueDirectories::new(root);
+    let Ok(paths) = agent_queue::queue::json_paths(&directories.failed) else {
+        return Vec::new();
+    };
+    let mut reclassified = Vec::new();
+    for path in paths {
+        let Ok(document) = load_message(&path) else {
+            continue;
+        };
+        if document.get("possibly_submitted") != Some(&Value::Bool(true)) {
+            continue;
+        }
+        let Ok(identifier) = message_id_from_path(&path) else {
+            continue;
+        };
+        let (proof, _) = arrival_recheck(client, info, &document, runtime);
+        if let Some(proof) = proof {
+            if reclassify(root, &identifier, &proof, &info.pane_id).unwrap_or(false) {
+                reclassified.push(identifier);
+            }
+        }
+    }
+    reclassified
+}
+
 /// Queue one prompt and return at once, without draining it (#746 restore-im-back).
 ///
 /// A coordinator message must never sit inside a send for minutes while its target is
@@ -3862,12 +4383,21 @@ pub(crate) fn queue_identified_managed(
     not_after: Option<u64>,
     supersede_key: Option<&str>,
     message_id: Option<&str>,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<QueueResult> {
     let system = SystemRuntime::default();
     // Even a queue-only enqueue waits no longer than the default send
     // deadline for the queue lock (#2036).
     let runtime = UntilRuntime::after(&system, crate::profiles::DEFAULT_SEND_DEADLINE);
     bind_queue_with_runtime(root, target, &runtime, true)?;
+    // A same-id resend answers the existing prompt's definite state and queues nothing new
+    // (#2874). A failed filing is answered as filed here; the managed queue path rechecks
+    // its arrival first, where a client can read the target.
+    if let Some(identifier) = message_id {
+        if let Some(existing) = existing_id(root, identifier)? {
+            return answer_existing_queue_only(root, identifier, existing);
+        }
+    }
     let enqueued = enqueue_internal(
         root,
         text,
@@ -3877,6 +4407,7 @@ pub(crate) fn queue_identified_managed(
         false,
         supersede_key,
         &runtime,
+        stamps,
     )?;
     Ok(QueueResult {
         message_id: enqueued.id.clone(),
@@ -3891,6 +4422,220 @@ pub(crate) fn queue_identified_managed(
     })
 }
 
+/// The queue-only answer for a same-id resend: the existing prompt's state, nothing queued
+/// or typed by this call.
+fn answer_existing_queue_only(
+    root: &Path,
+    message_id: &str,
+    existing: ExistingId,
+) -> AgentResult<QueueResult> {
+    match existing {
+        ExistingId::Delivered => Ok(delivered_result(message_id)),
+        ExistingId::Pending => Ok(QueueResult {
+            message_id: message_id.to_owned(),
+            delivered: Vec::new(),
+            quarantined: Vec::new(),
+            pending: vec![message_id.to_owned()],
+            cancelled: Vec::new(),
+            superseded: Vec::new(),
+            blocked: None,
+            blocked_id: None,
+            outcome: QueueOutcome::Pending,
+        }),
+        ExistingId::Inflight => Err(AgentError::Pending(UndeliveredMessage {
+            message: format!(
+                "message {message_id} is already in flight: a drain is typing it now; nothing \
+                 new was queued"
+            ),
+            message_id: message_id.to_owned(),
+            artifact: root.join("inflight").join(format!("{message_id}.json")),
+            still_queued: true,
+        })),
+        ExistingId::Failed(document) => {
+            Err(failed_existing_error(root, message_id, &document, None))
+        }
+        ExistingId::Cancelled(document) => {
+            Err(cancelled_existing_error(root, message_id, &document))
+        }
+    }
+}
+
+/// The error answering a same-id resend of a set-aside prompt: its definite state, with
+/// nothing typed.
+fn cancelled_existing_error(
+    root: &Path,
+    message_id: &str,
+    document: &Map<String, Value>,
+) -> AgentError {
+    let reason = format!(
+        "{}: {}",
+        document
+            .get("cancel_reason")
+            .and_then(Value::as_str)
+            .unwrap_or("cancelled"),
+        document
+            .get("cancel_detail")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+    );
+    AgentError::delivery(format!(
+        "message {message_id} was set aside untyped ({reason}); it is retained under \
+         {}/cancelled and nothing new was queued",
+        root.display()
+    ))
+}
+
+/// The error answering a same-id resend of a failed filing that stays filed: the filing's
+/// verdict and resend decision, with the recheck's evidence when one ran. Types nothing.
+pub(crate) fn failed_existing_error(
+    root: &Path,
+    message_id: &str,
+    document: &Map<String, Value>,
+    recheck: Option<&Reach>,
+) -> AgentError {
+    let detail = document
+        .get("delivery_error")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown delivery failure");
+    let (verdict, evidence) = match recheck {
+        Some(reach) => (Some(reach.verdict), reach.evidence.clone()),
+        None => (
+            agent_queue::queue::ReachedTarget::from_document(document),
+            document
+                .get("reached_pane_evidence")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+        ),
+    };
+    let decision = match verdict {
+        Some(agent_queue::queue::ReachedTarget::Proven) => {
+            "it reached the target pane, so it was not requeued: sending it again would \
+             duplicate it"
+        }
+        Some(agent_queue::queue::ReachedTarget::ProvenNot) => "it never reached the target pane",
+        Some(agent_queue::queue::ReachedTarget::Unproven) => {
+            "whether it reached the target pane is unproven, so it was not requeued: resend \
+             under this same id to recheck, never under a new id"
+        }
+        None => {
+            "this filing records no reach verdict, so it was not requeued: resend under this \
+             same id to recheck, never under a new id"
+        }
+    };
+    AgentError::PossiblySubmitted(UndeliveredMessage {
+        message: format!(
+            "message {message_id} was already filed failed: {detail}; {decision}{}; it is \
+             retained under {}/failed and nothing new was typed",
+            if evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" ({evidence})")
+            },
+            root.display()
+        ),
+        message_id: message_id.to_owned(),
+        artifact: root.join("failed").join(format!("{message_id}.json")),
+        still_queued: false,
+    })
+}
+
+/// Answer a send naming an existing explicit id (#2874): the id's current definite state,
+/// typing nothing new. A pending prompt is drained (its one queued copy is typed, once); a
+/// failed filing is rechecked and requeued under the same id only on proven non-arrival,
+/// then drained; a filing the transcript now proves delivered is reclassified and answered
+/// delivered.
+#[allow(clippy::too_many_arguments)]
+fn answer_existing_id<A: AgentApi + ?Sized>(
+    client: &A,
+    target: &Target,
+    root: &Path,
+    message_id: &str,
+    existing: ExistingId,
+    options: DrainOptions,
+    runtime: &dyn AgentRuntime,
+    allow_legacy_workspace_binding: bool,
+    priority: bool,
+) -> AgentResult<QueueResult> {
+    match existing {
+        ExistingId::Delivered => Ok(delivered_result(message_id)),
+        ExistingId::Pending => {
+            let result = drain_with_runtime_binding(
+                client,
+                target,
+                root,
+                options,
+                runtime,
+                allow_legacy_workspace_binding,
+                priority.then(|| message_id.to_owned()),
+            )?;
+            send_outcome(root, message_id.to_owned(), result)
+        }
+        ExistingId::Inflight => Err(AgentError::Pending(UndeliveredMessage {
+            message: format!(
+                "message {message_id} is already in flight: a drain is typing it now; nothing \
+                 new was queued"
+            ),
+            message_id: message_id.to_owned(),
+            artifact: root.join("inflight").join(format!("{message_id}.json")),
+            still_queued: true,
+        })),
+        ExistingId::Cancelled(document) => {
+            Err(cancelled_existing_error(root, message_id, &document))
+        }
+        ExistingId::Failed(document) => {
+            // The recheck needs the target as it is now; a target that cannot be resolved
+            // cannot prove non-arrival, so the filing stands and is answered as filed.
+            let Ok(info) = resolve_target_with_runtime(client, target, runtime) else {
+                return Err(failed_existing_error(
+                    root,
+                    message_id,
+                    &document,
+                    Some(&Reach::unproven(
+                        "the target could not be resolved to recheck arrival, so the                          filing stands unrequeued"
+                            .to_owned(),
+                    )),
+                ));
+            };
+            let (proof, reach) = arrival_recheck(client, &info, &document, runtime);
+            if let Some(proof) = proof {
+                reclassify_failed_delivered(root, message_id, &proof, &info.pane_id, runtime)?;
+                return Ok(delivered_result(message_id));
+            }
+            if reach.verdict == agent_queue::queue::ReachedTarget::ProvenNot {
+                // Proven non-arrival: the same id goes back to pending and this send drains
+                // it, so the prompt is typed once, under the id its sender already holds.
+                requeue_failed_id(root, message_id, runtime)?;
+                let result = drain_with_runtime_binding(
+                    client,
+                    target,
+                    root,
+                    options,
+                    runtime,
+                    allow_legacy_workspace_binding,
+                    priority.then(|| message_id.to_owned()),
+                )?;
+                return send_outcome(root, message_id.to_owned(), result);
+            }
+            // Record the recheck's verdict on the filing when it decides more than the
+            // filing recorded, so the receipt and the sender's notice quote it.
+            if agent_queue::queue::ReachedTarget::from_document(&document) != Some(reach.verdict) {
+                let failed_path = root.join("failed").join(format!("{message_id}.json"));
+                let mut updated = document.clone();
+                reach.record(&mut updated, &info.pane_id);
+                let _ = atomic_json(&failed_path, &Value::Object(updated));
+            }
+            Err(failed_existing_error(
+                root,
+                message_id,
+                &document,
+                Some(&reach),
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn send_identified_managed<A: AgentApi + ?Sized>(
     client: &A,
     target: &Target,
@@ -3899,6 +4644,7 @@ pub(crate) fn send_identified_managed<A: AgentApi + ?Sized>(
     options: DrainOptions,
     message_id: &str,
     supersede_key: Option<&str>,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<QueueResult> {
     send_identified_with_runtime_binding(
         client,
@@ -3910,6 +4656,7 @@ pub(crate) fn send_identified_managed<A: AgentApi + ?Sized>(
         supersede_key,
         (&SystemRuntime::default(), true),
         false,
+        stamps,
     )
 }
 
@@ -3923,6 +4670,7 @@ pub(crate) fn send_identified_managed_with_runtime<A: AgentApi + ?Sized>(
     runtime: &dyn AgentRuntime,
     message_id: Option<&str>,
     supersede_key: Option<&str>,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<QueueResult> {
     send_identified_with_runtime_binding(
         client,
@@ -3934,6 +4682,7 @@ pub(crate) fn send_identified_managed_with_runtime<A: AgentApi + ?Sized>(
         supersede_key,
         (runtime, true),
         false,
+        stamps,
     )
 }
 
@@ -3948,6 +4697,7 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
     supersede_key: Option<&str>,
     runtime_and_binding_mode: (&dyn AgentRuntime, bool),
     priority: bool,
+    stamps: &EnqueueStamps,
 ) -> AgentResult<QueueResult> {
     let (runtime, allow_legacy_workspace_binding) = runtime_and_binding_mode;
     // Every wait in a send ends at its deadline, the enqueue's queue-lock
@@ -3963,6 +4713,24 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
         None => runtime,
     };
     bind_queue_with_runtime(root, target, runtime, allow_legacy_workspace_binding)?;
+    // A send naming an existing explicit id answers that id's definite state and types
+    // nothing new (#2874): a duplicate-id refusal told the sender nothing, and a resend
+    // under a new id could type the prompt twice.
+    if let Some(identifier) = message_id {
+        if let Some(existing) = existing_id(root, identifier)? {
+            return answer_existing_id(
+                client,
+                target,
+                root,
+                identifier,
+                existing,
+                options,
+                runtime,
+                allow_legacy_workspace_binding,
+                priority,
+            );
+        }
+    }
     // Explicit IDs serialize their cross-directory check against delivery transitions. Generated
     // identifiers plus no-replace creation need not wait behind a long-running drain. The drain and terminal-artifact inspection below resolve any message
     // consumed by another sender between these phases.
@@ -3975,13 +4743,17 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
         options.raw_prompt,
         supersede_key,
         runtime,
+        stamps,
     ) {
         Ok(enqueued) => enqueued,
         Err(error) if runtime.cancelled() => {
             // The deadline ended the enqueue's lock wait (#2036): the
             // prompt was not queued by this call, and any copy already
             // queued under this id is intact — name how to check or
-            // cancel it instead of waiting past the deadline.
+            // cancel it instead of waiting past the deadline. Whether a
+            // copy is queued is read from the queue itself (#2874): with
+            // one queued, a resend under a new id would deliver it twice,
+            // so this ending is never safe to retry.
             let identifier = message_id.unwrap_or_default();
             return Err(AgentError::Pending(UndeliveredMessage {
                 message: format!(
@@ -3992,13 +4764,32 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
                 ),
                 message_id: identifier.to_owned(),
                 artifact: root.to_path_buf(),
-                still_queued: false,
+                still_queued: id_still_queued(root, identifier),
             }));
         }
-        Err(error) => return Err(error),
+        Err(error) => {
+            // A concurrent sender queued this explicit id between the look above and the
+            // enqueue: answer its state, as the look would have.
+            if let Some(identifier) = message_id {
+                if let Ok(Some(existing)) = existing_id(root, identifier) {
+                    return answer_existing_id(
+                        client,
+                        target,
+                        root,
+                        identifier,
+                        existing,
+                        options,
+                        runtime,
+                        allow_legacy_workspace_binding,
+                        priority,
+                    );
+                }
+            }
+            return Err(error);
+        }
     };
     let identifier = enqueued.id;
-    let mut result = drain_with_runtime_binding(
+    let mut result = match drain_with_runtime_binding(
         client,
         target,
         root,
@@ -4006,7 +4797,38 @@ fn send_identified_with_runtime_binding<A: AgentApi + ?Sized>(
         runtime,
         allow_legacy_workspace_binding,
         priority.then(|| identifier.clone()),
-    )?;
+    ) {
+        Ok(result) => result,
+        Err(error)
+            if !matches!(
+                error,
+                AgentError::Pending(_) | AgentError::PossiblySubmitted(_)
+            ) =>
+        {
+            // The drain failed before judging this prompt (a binding or lock failure): the
+            // prompt's own state decides the answer, so a prompt still queued is reported
+            // queued, never as safely retryable (#2874). A drain error that already
+            // judged the prompt (possibly submitted after typing, say) stands as it is.
+            let unjudged = QueueResult {
+                message_id: identifier.clone(),
+                delivered: Vec::new(),
+                quarantined: Vec::new(),
+                pending: Vec::new(),
+                cancelled: Vec::new(),
+                superseded: Vec::new(),
+                blocked: None,
+                blocked_id: None,
+                outcome: QueueOutcome::Pending,
+            };
+            return match send_outcome(root, identifier.clone(), unjudged) {
+                Err(outcome @ (AgentError::Pending(_) | AgentError::PossiblySubmitted(_))) => {
+                    Err(outcome)
+                }
+                _ => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     result.superseded = enqueued.superseded;
     send_outcome(root, identifier, result)
 }
@@ -4513,21 +5335,52 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
     let document = load_message(&path)?;
     let text_field = |key: &str| document.get(key).and_then(Value::as_str).map(str::to_owned);
     let text = agent_queue::text::original(&document).unwrap_or_default();
+    // The recipient recorded at enqueue (#2874); the managed receipt fills the token marker
+    // from the agent record for a prompt queued before stamps existed.
+    let sender = text_field("sender_agent")
+        .unwrap_or_else(|| crate::failed_digest::sender_of(&document, text));
     let mut receipt = json!({
         "message_id": message_id,
-        "sender": crate::failed_digest::sender_of(&document, text),
+        "sender": sender,
         "pane": text_field("delivery_pane"),
         "record": path,
+        "recipient_agent": text_field("recipient_agent"),
+        "recipient_token": text_field("recipient_token"),
     });
+    // When a pending prompt ends: its own not_after, else the registry's pending bound
+    // from its queued_at. The registry is the queue's grandparent's parent
+    // (`<registry>/agents/<name>/queue`); a bare queue root keeps the default bound.
+    let deadline = document
+        .get(agent_queue::queue::NOT_AFTER)
+        .and_then(Value::as_u64)
+        .map(|millis| millis as f64 / 1000.0)
+        .or_else(|| {
+            let queued_at = document.get("queued_at").and_then(Value::as_f64)?;
+            let bound = root
+                .ancestors()
+                .nth(3)
+                .map(|registry| crate::profiles::pending_expiry(registry).0)
+                .unwrap_or(crate::profiles::DEFAULT_PENDING_EXPIRY);
+            Some(queued_at + bound.as_secs_f64())
+        });
     let code = match state {
         QueueMessageState::Pending => {
             receipt["state"] = json!("pending");
             receipt["reason"] = json!(text_field("delivery_error"));
+            receipt["blocked_reason"] = json!(text_field("blocked_reason"));
+            receipt["blocked_passes"] = document
+                .get("blocked_passes")
+                .cloned()
+                .unwrap_or(Value::Null);
+            receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
+            receipt["deadline"] = json!(deadline);
             receipt["resend"] = json!("no: it is still queued and the next drain types it");
             RECEIPT_IN_TRANSIT
         }
         QueueMessageState::Inflight => {
             receipt["state"] = json!("inflight");
+            receipt["queued_at"] = document.get("queued_at").cloned().unwrap_or(Value::Null);
+            receipt["deadline"] = json!(deadline);
             receipt["resend"] = json!("no: a drain is typing it now");
             RECEIPT_IN_TRANSIT
         }
@@ -4536,6 +5389,10 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["delivery_state"] = json!(text_field("delivery_state"));
             receipt["confirmed_at"] = document.get("confirmed_at").cloned().unwrap_or(Value::Null);
             receipt["evidence"] = json!(text_field("transcript_proof"));
+            receipt["reclassified_at"] = document
+                .get("reclassified_at")
+                .cloned()
+                .unwrap_or(Value::Null);
             receipt["resend"] = json!("no: it was delivered");
             0
         }
@@ -4545,14 +5402,23 @@ pub fn receipt(root: &Path, message_id: &str) -> AgentResult<(Value, i32)> {
             receipt["reason"] = json!(text_field("delivery_error"));
             receipt["probable_misroute"] =
                 json!(document.get("probable_misroute") == Some(&Value::Bool(true)));
-            let reached = text_field("reached_pane");
-            receipt["reached_pane"] = json!(reached.as_deref().unwrap_or("not recorded"));
+            let verdict = agent_queue::queue::ReachedTarget::from_document(&document);
+            receipt["reached_pane"] = json!(verdict.map_or("not recorded", |v| v.pane_answer()));
+            receipt["reached_target"] = json!(verdict.map(|v| v.as_str()));
+            receipt["reached_other"] = json!(text_field("reached_other"));
             receipt["reached_pane_evidence"] = json!(text_field("reached_pane_evidence"));
-            receipt["resend"] = json!(match reached.as_deref() {
-                Some("yes") =>
+            receipt["resend"] = json!(match verdict {
+                Some(agent_queue::queue::ReachedTarget::Proven) =>
                     "no: it reached the target pane, so sending it again would duplicate it",
-                Some("no") => "yes: it never reached the target pane, so sending it again is safe",
-                _ => "decide by reading the target: this filing predates reached_pane",
+                Some(agent_queue::queue::ReachedTarget::ProvenNot) =>
+                    "yes: it never reached the target pane; send it again under this same id",
+                Some(agent_queue::queue::ReachedTarget::Unproven) =>
+                    "not yet: whether it reached the target pane is unproven; send it again \
+                     under this same id, which rechecks arrival before requeueing, never under \
+                     a new id",
+                None =>
+                    "not yet: this filing records no reach verdict; send it again under this \
+                     same id, which rechecks arrival before requeueing, never under a new id",
             });
             RECEIPT_FAILED
         }
@@ -5078,42 +5944,100 @@ fn transcript_delivery_proof<A: AgentApi + ?Sized>(
 }
 
 /// Whether a prompt whose delivery is being filed failed reached the target pane, and the
-/// evidence (#2875 agentctl-misroute-quarantine-busy-target): `yes` means the prompt's text is in
-/// the target pane (in its composer, or taken from it), so sending it again would duplicate it;
-/// `no` means it is not, so sending it again is safe. Recorded on the failed item as
-/// `reached_pane` and `reached_pane_evidence`, quoted by `agentctl receipt` and by the notice to
-/// its sender.
+/// evidence (#2875 agentctl-misroute-quarantine-busy-target), in three states: proven (the
+/// prompt's text is in the target pane, in its composer or taken from it, so sending it again
+/// would duplicate it), proven-not (it never reached the target, so sending it again is
+/// safe), or unproven (neither is proved, so only a same-id recheck may decide). The binary
+/// answer this replaces collapsed unproven into "no" and invited duplicate resends. Recorded
+/// additively as `reached_target` with `reached_pane_evidence`; the legacy `reached_pane`
+/// field maps unproven to `yes` so older readers never invite a blind resend (see
+/// [`agent_queue::queue::ReachedTarget::legacy_pane_value`]). Quoted by `agentctl receipt`
+/// and by the notice to its sender.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Reach {
-    /// Whether the prompt reached the target pane.
-    pub(crate) reached: bool,
+    /// The three-state verdict.
+    pub(crate) verdict: agent_queue::queue::ReachedTarget,
     /// What showed it, in words.
     pub(crate) evidence: String,
+    /// The other pane the prompt is proved to have reached, on a misroute filing.
+    pub(crate) reached_other: Option<String>,
+    /// The delivery's confirmed input stamps, kept on the filing so a same-id recheck can
+    /// weigh them again.
+    pub(crate) written: Map<String, Value>,
+    /// Whether typing began (`paste_started_at` was stamped).
+    pub(crate) typing_began: bool,
 }
 
 impl Reach {
     fn yes(evidence: String) -> Self {
         Self {
-            reached: true,
+            verdict: agent_queue::queue::ReachedTarget::Proven,
             evidence,
+            reached_other: None,
+            written: Map::new(),
+            typing_began: true,
         }
     }
     fn no(evidence: String) -> Self {
         Self {
-            reached: false,
+            verdict: agent_queue::queue::ReachedTarget::ProvenNot,
             evidence,
+            reached_other: None,
+            written: Map::new(),
+            typing_began: false,
+        }
+    }
+    pub(crate) fn unproven(evidence: String) -> Self {
+        Self {
+            verdict: agent_queue::queue::ReachedTarget::Unproven,
+            evidence,
+            reached_other: None,
+            written: Map::new(),
+            typing_began: true,
         }
     }
 
-    /// Record the answer on a failed item, with the pane it was meant for.
-    fn record(&self, document: &mut Map<String, Value>, pane: &str) {
-        document.insert(
-            "reached_pane".to_owned(),
-            json!(if self.reached { "yes" } else { "no" }),
-        );
-        document.insert("reached_pane_evidence".to_owned(), json!(self.evidence));
-        document.insert("delivery_pane".to_owned(), json!(pane));
+    /// Whether the prompt is proved in the target pane.
+    #[cfg(test)]
+    pub(crate) fn reached(&self) -> bool {
+        self.verdict == agent_queue::queue::ReachedTarget::Proven
     }
+
+    /// Record the answer on a failed item, with the pane it was meant for and the input
+    /// stamps the verdict weighed.
+    fn record(&self, document: &mut Map<String, Value>, pane: &str) {
+        self.verdict.record(document, &self.evidence);
+        document.insert("delivery_pane".to_owned(), json!(pane));
+        if let Some(other) = &self.reached_other {
+            document.insert("reached_other".to_owned(), json!(other));
+        }
+        for (field, stamp) in &self.written {
+            document
+                .entry(field.clone())
+                .or_insert_with(|| stamp.clone());
+        }
+        if self.typing_began {
+            document.insert("typing_began".to_owned(), Value::Bool(true));
+        }
+    }
+}
+
+/// The pane a probable-misroute detail names as newly showing the prompt, from the peer
+/// states the read-back quoted (`other panes {"w1:p2":"fresh", ...}`): the structured
+/// `reached_other` of a misroute filing. `None` when the detail names no fresh peer (a
+/// recipient change around a write, or an older detail's shape).
+fn fresh_peer_in(detail: &str) -> Option<String> {
+    let states = detail.split("other panes ").nth(1)?;
+    let json_text = states.split(';').next()?.trim();
+    let parsed: Value = serde_json::from_str(json_text).ok()?;
+    let mut fresh = parsed
+        .as_object()?
+        .iter()
+        .filter(|(_, state)| state.as_str() == Some("fresh"))
+        .map(|(pane, _)| pane.clone());
+    let first = fresh.next()?;
+    // Exactly one fresh peer names where it went; several cannot be told apart.
+    fresh.next().is_none().then_some(first)
 }
 
 /// How many rows of the target a failed delivery reads for its composer.
@@ -5125,12 +6049,15 @@ const REACH_SCREEN_ROWS: usize = 200;
 /// a plain read, which the cancellation that may have ended the delivery cannot cut.
 ///
 /// * A probable misroute (another pane newly shows the prompt, or the pane changed program
-///   around a write) did not reach the target's program: `no`.
-/// * The target's composer holds the prompt: `yes`, unsubmitted.
-/// * Herdr confirmed the paste (or the native prompt) in the target pane: `yes`.
-/// * Nothing was typed: `no`.
-/// * Typing began but Herdr confirmed no write, and the composer does not hold the prompt: the
-///   write was cut before it landed, and no submission key followed it: `no`.
+///   around a write) did not reach the target's program: proven-not, naming the other pane.
+/// * The target's composer holds the prompt: proven, unsubmitted.
+/// * Herdr confirmed the paste (or the native prompt) in the target pane: proven.
+/// * Nothing was typed: proven-not.
+/// * Typing began but Herdr confirmed no write, and the composer was read and does not hold
+///   the prompt: the write was cut before it landed, and no submission key followed it, so
+///   proven-not.
+/// * The same with the composer unreadable: unproven — the text may sit in a composer nobody
+///   could look at, and only a same-id recheck may decide.
 fn reached_pane<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
@@ -5141,11 +6068,23 @@ fn reached_pane<A: AgentApi + ?Sized>(
     probable_misroute: bool,
 ) -> Reach {
     let pane = &info.pane_id;
+    let stamps: Map<String, Value> = written
+        .iter()
+        .filter(|(field, _)| input_written_field_from(field).is_some())
+        .map(|(field, stamp)| (field.clone(), stamp.clone()))
+        .collect();
+    let finish = |mut reach: Reach| {
+        reach.written = stamps.clone();
+        reach.typing_began = typing_began || !stamps.is_empty();
+        reach
+    };
     if probable_misroute {
-        return Reach::no(format!(
+        let mut reach = Reach::no(format!(
             "it did not reach the intended program in pane {pane}: {}",
             detail.chars().take(300).collect::<String>()
         ));
+        reach.reached_other = fresh_peer_in(detail);
+        return finish(reach);
     }
     let harness = info.agent.as_deref().unwrap_or_default();
     let composer = client
@@ -5153,18 +6092,18 @@ fn reached_pane<A: AgentApi + ?Sized>(
         .ok()
         .and_then(|screen| crate::submission::composer_holds_prompt(harness, &screen, typed));
     if composer == Some(true) {
-        return Reach::yes(format!(
+        return finish(Reach::yes(format!(
             "the prompt sits unsubmitted in the composer of pane {pane}"
-        ));
+        )));
     }
     let left = match composer {
         Some(false) => ", and its composer no longer holds it",
         _ => "",
     };
     if written.contains_key("prompt_written_at") {
-        return Reach::yes(format!(
+        return finish(Reach::yes(format!(
             "Herdr confirmed the prompt and its submission key in pane {pane}{left}"
-        ));
+        )));
     }
     if written.contains_key("paste_written_at") {
         let key = if written.contains_key("key_sent_at") {
@@ -5172,39 +6111,53 @@ fn reached_pane<A: AgentApi + ?Sized>(
         } else {
             ""
         };
-        return Reach::yes(format!(
+        return finish(Reach::yes(format!(
             "Herdr confirmed the paste{key} in pane {pane}{left}"
-        ));
+        )));
     }
     if written.contains_key("key_sent_at") {
         // A stranded prompt's flush: an earlier pass pasted it, this one pressed a key on it.
-        return Reach::yes(format!(
+        return finish(Reach::yes(format!(
             "Herdr confirmed a key in pane {pane} on the prompt an earlier pass typed there{left}"
-        ));
+        )));
     }
     if !typing_began {
-        return Reach::no(format!("nothing was typed into pane {pane}"));
+        return finish(Reach::no(format!("nothing was typed into pane {pane}")));
     }
-    Reach::no(match composer {
-        Some(_) => format!(
+    finish(match composer {
+        Some(_) => Reach::no(format!(
             "the paste into pane {pane} was cut before Herdr confirmed it, no key followed it, \
              and its composer does not hold the prompt"
-        ),
-        None => format!(
+        )),
+        None => Reach::unproven(format!(
             "the paste into pane {pane} was cut before Herdr confirmed it and no key followed \
-             it; its composer could not be read"
-        ),
+             it, and its composer could not be read, so whether the text reached the pane is \
+             unproven"
+        )),
     })
+}
+
+/// The input kind a stamp field records, or `None`: the inverse of [`input_written_field`].
+fn input_written_field_from(field: &str) -> Option<&'static str> {
+    match field {
+        "paste_written_at" => Some(INPUT_PASTE),
+        "key_sent_at" => Some(INPUT_KEY),
+        "prompt_written_at" => Some(INPUT_PROMPT),
+        _ => None,
+    }
 }
 
 /// [`Reach`] for a prompt filed after it misrouted [`MAX_MISROUTES`] times: each time another
 /// program took it and was told to ignore it, so the target never had it.
 fn misrouted_reach(pane: &str, detail: &str) -> Reach {
-    Reach::no(format!(
+    let mut reach = Reach::no(format!(
         "it reached another program instead of the target in pane {pane}, {MAX_MISROUTES} \
          times, and was countermanded each time: {}",
         detail.chars().take(300).collect::<String>()
-    ))
+    ));
+    reach.reached_other = fresh_peer_in(detail);
+    reach.typing_began = true;
+    reach
 }
 
 /// [`Reach`] for a paste filed after [`MAX_LOST_PASTE_PASSES`] passes found it never drawn: the
@@ -5224,11 +6177,243 @@ fn lost_paste_reach<A: AgentApi + ?Sized>(client: &A, info: &AgentPaneInfo, type
             "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes, and its \
              composer does not hold it"
         )),
-        None => Reach::no(format!(
-            "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes; its composer \
-             could not be read"
+        None => Reach::unproven(format!(
+            "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes and its \
+             composer could not be read, so whether the text reached the pane is unproven"
         )),
     }
+}
+
+/// Why a pending prompt's last drain stopped before typing it (#2874
+/// agentctl-send-pending-no-recipient): a closed enum recorded on the item as
+/// `blocked_reason`, so a head blocked for good is told apart from a lane that is merely
+/// busy. The permanent classes file the prompt failed at [`BLOCKED_PASS_BOUND`]; the busy
+/// classes never file for busyness.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BlockedReason {
+    /// The recipient check refused the pane: it no longer holds the recorded agent.
+    RecipientRefused,
+    /// The target pane (or its workspace or tab) is gone.
+    PaneMissing,
+    /// The queue's binding and the resolved target disagree.
+    BindingMismatch,
+    /// The composer holds a draft agentctl did not type.
+    ForeignDraft,
+    /// A dialog, menu, or blocking question holds the pane.
+    DialogOpen,
+    /// The lane is busy or a wait ran out: not ready, a lock held, a deadline passed.
+    Busy,
+    /// The composer could not be read.
+    ComposerUnreadable,
+    /// An earlier paste has not been drawn; the pane is not taking input.
+    InputStalled,
+    /// Anything else: counted as busy, never filed for it.
+    Other,
+}
+
+impl BlockedReason {
+    /// The `blocked_reason` field value.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::RecipientRefused => "recipient_refused",
+            Self::PaneMissing => "pane_missing",
+            Self::BindingMismatch => "binding_mismatch",
+            Self::ForeignDraft => "foreign_draft",
+            Self::DialogOpen => "dialog_open",
+            Self::Busy => "busy",
+            Self::ComposerUnreadable => "composer_unreadable",
+            Self::InputStalled => "input_stalled",
+            Self::Other => "other",
+        }
+    }
+
+    /// Whether this class can end a pending prompt: it will refuse the same way on every
+    /// pass until a person or a registry event changes it, so counted passes may file it.
+    pub(crate) const fn permanent(self) -> bool {
+        matches!(
+            self,
+            Self::RecipientRefused
+                | Self::PaneMissing
+                | Self::BindingMismatch
+                | Self::ForeignDraft
+                | Self::DialogOpen
+        )
+    }
+}
+
+/// Consecutive drain passes recording the same permanent [`BlockedReason`] with the
+/// screen settled between passes after which the blocked prompt is filed failed (#2874):
+/// event-counted, never a wall-clock verdict, so a busy lane's passes count for nothing
+/// and a hot machine cannot file a prompt early. Named in the issue design beside
+/// `pending_expiry_seconds`.
+pub(crate) const BLOCKED_PASS_BOUND: u64 = 3;
+
+/// The blocked class a drain's recorded `detail` names. Order matters: the specific
+/// permanent refusals are recognised before the busy fallbacks their texts can also
+/// mention.
+pub(crate) fn classify_blocked(detail: &str) -> BlockedReason {
+    let lower = detail.to_lowercase();
+    if crate::submission::is_composer_unreadable(detail) {
+        return BlockedReason::ComposerUnreadable;
+    }
+    if crate::submission::is_input_stalled(detail)
+        || crate::submission::is_late_paste_lost(detail)
+        || crate::unknown_harness::is_stranded_prompt(detail)
+    {
+        return BlockedReason::InputStalled;
+    }
+    if lower.contains("composer already holds unsubmitted text")
+        || lower.contains("composer is occupied by an unattributed draft")
+        || lower.contains("refusing to append")
+    {
+        return BlockedReason::ForeignDraft;
+    }
+    if lower.contains("pane_not_found")
+        || lower.contains("workspace_not_found")
+        || lower.contains("tab_not_found")
+        || lower.contains("pane-missing")
+        || lower.contains("no such pane")
+    {
+        return BlockedReason::PaneMissing;
+    }
+    if lower.contains("target moved from locked pane")
+        || lower.contains("queue is bound")
+        || lower.contains("binding mismatch")
+        || lower.contains("does not match the queue")
+    {
+        return BlockedReason::BindingMismatch;
+    }
+    if lower.contains("refusing input")
+        || lower.contains("recipient")
+        || lower.contains("workspace is")
+        || lower.contains("cwd is")
+    {
+        return BlockedReason::RecipientRefused;
+    }
+    if lower.contains("is blocked")
+        || lower.contains("dialog or menu may be open")
+        || lower.contains("blocking question")
+    {
+        return BlockedReason::DialogOpen;
+    }
+    if lower.contains(NOT_READY)
+        || lower.contains("stayed held for the drain")
+        || lower.contains("deadline passed")
+        || lower.contains("cancelled before")
+        || lower.contains("waits for the agent")
+        || lower.contains("did not accept the prompt")
+        || lower.contains("burst pacing")
+        || lower.contains("admission hold bound")
+        || lower.contains("composer read failed")
+        || lower.contains("no composer model")
+    {
+        return BlockedReason::Busy;
+    }
+    BlockedReason::Other
+}
+
+/// A hash of the target's visible screen now, for the settled-screen count: `Some` of the
+/// hash when the screen was read, `Some("pane-missing")` when Herdr positively reports
+/// the pane gone (a gone pane's screen is settled by definition), `None` when the screen
+/// could not be read, which settles nothing.
+fn settled_screen_hash<A: AgentApi + ?Sized>(client: &A, pane: &str) -> Option<String> {
+    match client.read(pane, "visible", Some(REACH_SCREEN_ROWS)) {
+        Ok(screen) => Some(format!("{:x}", Sha256::digest(screen.as_bytes()))),
+        Err(error) => {
+            let detail = error.to_string().to_lowercase();
+            (detail.contains("pane_not_found")
+                || detail.contains("workspace_not_found")
+                || detail.contains("tab_not_found"))
+            .then(|| "pane-missing".to_owned())
+        }
+    }
+}
+
+/// Record one blocked drain pass on `document` (#2874): the closed reason class, and —
+/// for a permanent class — the count of consecutive passes recording that class with the
+/// screen settled (unchanged) between passes. A pass whose screen could not be read, or
+/// whose screen changed, does not advance the count. Returns whether the count reached
+/// [`BLOCKED_PASS_BOUND`], so the caller files the prompt failed and its followers proceed.
+fn note_blocked(
+    document: &mut Map<String, Value>,
+    detail: &str,
+    screen_hash: Option<&str>,
+) -> bool {
+    let reason = classify_blocked(detail);
+    let previous_reason = document
+        .get("blocked_reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let previous_passes = document
+        .get("blocked_passes")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let previous_screen = document
+        .get("blocked_screen")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    document.insert("blocked_reason".to_owned(), json!(reason.as_str()));
+    if !reason.permanent() {
+        document.remove("blocked_passes");
+        document.remove("blocked_screen");
+        return false;
+    }
+    let Some(hash) = screen_hash else {
+        return false;
+    };
+    let passes = if previous_reason.as_deref() == Some(reason.as_str())
+        && previous_screen.as_deref() == Some(hash)
+        && previous_passes > 0
+    {
+        previous_passes.saturating_add(1)
+    } else {
+        1
+    };
+    document.insert("blocked_passes".to_owned(), json!(passes));
+    document.insert("blocked_screen".to_owned(), json!(hash));
+    passes >= BLOCKED_PASS_BOUND
+}
+
+/// File a permanently blocked prompt failed (#2874): never typed, so reached is
+/// proven-not and its sender may resend; the prompts behind it proceed in the same drain.
+/// `path` is the item's current file (pending lane or inflight).
+fn file_blocked(
+    directories: &QueueDirectories,
+    path: &Path,
+    mut document: Map<String, Value>,
+    detail: &str,
+    pane: &str,
+    attempts: u64,
+) -> AgentResult<()> {
+    let reason = classify_blocked(detail);
+    let filed_detail = format!(
+        "blocked_{}: {detail}; filed after {BLOCKED_PASS_BOUND} consecutive drain passes \
+         recording the same permanent block with the screen settled between them; never typed",
+        reason.as_str()
+    );
+    let attempts = attempts.saturating_add(1);
+    document.insert("delivery_attempts".to_owned(), json!(attempts));
+    document.insert("tui_delivery_attempts".to_owned(), json!(attempts));
+    document.insert("delivery_error".to_owned(), json!(filed_detail.clone()));
+    document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
+    document.remove("possibly_submitted");
+    Reach::no(format!(
+        "nothing was typed into pane {pane}: the prompt was blocked ({}) on every pass",
+        reason.as_str()
+    ))
+    .record(&mut document, pane);
+    strip_paste_stamps(&mut document);
+    document.remove("inflight_at");
+    atomic_json(path, &Value::Object(document))?;
+    let filename = path
+        .file_name()
+        .expect("validated queued filename")
+        .to_owned();
+    let failed_path = directories.failed.join(&filename);
+    transition(path, &failed_path)?;
+    failed_metadata(&failed_path, "possibly_submitted", &filed_detail)?;
+    agent_queue::queue::remove_claim_lock(directories, &filename);
+    Ok(())
 }
 
 fn deliver_one<A: AgentApi + ?Sized>(
@@ -7014,6 +8199,8 @@ mod tests {
         codex_ready_from_screen: bool,
         readiness_checks: usize,
         misroute_submit: bool,
+        /// Every submission is a probable (uncountermanded) misroute (#2875 test).
+        probable_misroute_submit: bool,
         /// The submission is cancelled before it types anything.
         cancel_submit: bool,
         /// How long each screen-driven submission took on the runtime's clock.
@@ -7282,6 +8469,17 @@ mod tests {
             if self.state.lock().expect("fake state").misroute_submit {
                 return Err(AdapterError::misroute_recovered(
                     "prompt reached the wrong program",
+                ));
+            }
+            if self
+                .state
+                .lock()
+                .expect("fake state")
+                .probable_misroute_submit
+            {
+                return Err(AdapterError::probable_misroute(
+                    "prompt for agent cannot be attributed: target does not show it, \
+                     other panes {\"w1:p9\":\"fresh\"}; quarantined without a note",
                 ));
             }
             if self.state.lock().expect("fake state").cancel_submit {
@@ -7602,25 +8800,29 @@ mod tests {
             None,
             None,
             Some("queue-only-1"),
+            &EnqueueStamps::default(),
         )
         .expect("queue");
         assert_eq!(result.outcome, QueueOutcome::Pending);
         assert_eq!(result.message_id, "queue-only-1");
         assert_eq!(result.pending, ["queue-only-1"]);
         // Nothing was typed or run: the prompt sits durable in the inbox, and a
-        // duplicate explicit ID is refused, as a send's is.
+        // same-id resend answers its pending state, queueing no second copy (#2874).
         let inbox = directory.path().join("inbox").join("queue-only-1.json");
         assert!(inbox.is_file(), "prompt is durable in the queue");
         assert!(fake.state.lock().expect("fake state").runs.is_empty());
-        assert!(queue_identified_managed(
+        let again = queue_identified_managed(
             &target(),
             directory.path(),
             "queued for later",
             None,
             None,
             Some("queue-only-1"),
+            &EnqueueStamps::default(),
         )
-        .is_err());
+        .expect("same-id resend answers pending");
+        assert_eq!(again.outcome, QueueOutcome::Pending);
+        assert_eq!(again.pending, ["queue-only-1"]);
     }
 
     #[test]
@@ -7635,6 +8837,7 @@ mod tests {
             None,
             None,
             Some("queue-only-boundary-1"),
+            &EnqueueStamps::default(),
         )
         .expect("queue");
         assert_eq!(queued.outcome, QueueOutcome::Pending);
@@ -9441,6 +10644,7 @@ mod tests {
             false,
             None,
             &SystemRuntime::default(),
+            &EnqueueStamps::default(),
         )
         .unwrap();
         assert!(root.join(format!("inbox.v2/{chat}.json")).exists());
@@ -9496,6 +10700,7 @@ mod tests {
             true,
             None,
             &SystemRuntime::default(),
+            &EnqueueStamps::default(),
         )
         .unwrap();
         enqueue(root, "second owner request", Some(&second)).unwrap();
@@ -9541,6 +10746,7 @@ mod tests {
             true,
             None,
             &SystemRuntime::default(),
+            &EnqueueStamps::default(),
         )
         .unwrap();
         enqueue(
@@ -9749,6 +10955,7 @@ mod tests {
             "urgent: jump the queue",
             while_working(),
             Some("urgent-1"),
+            &EnqueueStamps::default(),
         )
         .unwrap();
         assert_eq!(result.outcome, QueueOutcome::Delivered, "{result:?}");
@@ -10159,8 +11366,11 @@ mod tests {
             )
             .unwrap();
             FileExt::unlock(&lock).unwrap();
-            let error = sender.join().unwrap().unwrap_err();
-            assert!(error.to_string().contains("already exists"));
+            // The reserved id advanced to delivered under the lock: the waiting send
+            // answers that definite state and types nothing (#2874), where it once
+            // refused the duplicate id without saying where the prompt ended.
+            let answered = sender.join().unwrap().expect("answers delivered");
+            assert_eq!(answered.delivered, ["same-id"], "{answered:?}");
         });
         assert!(fake.runs().is_empty());
     }
@@ -10323,6 +11533,7 @@ mod tests {
             },
             "deadline-1",
             None,
+            &EnqueueStamps::default(),
         )
         .expect_err("the send gives up at its deadline");
         assert_eq!(error.outcome(), Some(QueueOutcome::Pending), "{error}");
@@ -11067,6 +12278,7 @@ mod tests {
             false,
             None,
             &SystemRuntime::default(),
+            &EnqueueStamps::default(),
         )
         .unwrap();
         assert!(root.join("inbox.v2/b-second.json").exists());
@@ -11104,6 +12316,7 @@ mod tests {
             false,
             None,
             &SystemRuntime::default(),
+            &EnqueueStamps::default(),
         )
         .unwrap();
         enqueue(root, "withdrawn by a tombstone", Some("gone")).unwrap();
@@ -11172,6 +12385,7 @@ mod tests {
             None,
             Some("notice:worker"),
             Some("notice-1"),
+            &EnqueueStamps::default(),
         )
         .expect("queue first");
         assert!(first.superseded.is_empty());
@@ -11183,6 +12397,7 @@ mod tests {
             None,
             Some("notice:worker"),
             Some("notice-2"),
+            &EnqueueStamps::default(),
         )
         .expect("queue second");
         assert_eq!(second.superseded, ["notice-1"]);
@@ -12203,6 +13418,7 @@ mod tests {
                         false,
                         None,
                         &runtime,
+                        &EnqueueStamps::default(),
                     )
                     .map(|_| ())
                 } else {

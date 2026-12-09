@@ -1007,7 +1007,7 @@ struct WatchState {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     owner_stuck_backoff: BTreeMap<String, OwnerStuckEpisode>,
     /// Each probable-misroute quarantine reported, as `AGENT/ID`, with when it was quarantined,
-    /// so each is reported once; forgotten once older than [`QUARANTINE_LOOKBACK_SECONDS`].
+    /// so each is reported once; kept while its filing exists (#2874: no lookback).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     quarantines_reported: BTreeMap<String, f64>,
     /// The sender-notice ledger (#2874 agentctl-send-pending-no-recipient), kept in its own
@@ -1334,10 +1334,6 @@ pub struct QuarantinedPrompt {
     pub reached_pane: Option<(String, String)>,
 }
 
-/// How far back a probable-misroute quarantine is reported: one older than this, found when the
-/// watcher starts, is history rather than news.
-const QUARANTINE_LOOKBACK_SECONDS: f64 = 6.0 * 3600.0;
-
 /// A prompt a drain filed in `failed/` (#2804 agentctl-queue-undeliverable-head-blocks): its text
 /// can never be typed, its delivery attempts ran out, or (#2874 agentctl-send-pending-no-recipient)
 /// its delivery ended possibly submitted, which is never retried either.
@@ -1365,14 +1361,19 @@ pub struct UndeliveredFiling {
     pub reached_pane: Option<(String, String)>,
 }
 
-/// `reached_pane` and its evidence from a failed record, when the drain recorded them.
+/// The sender-facing reach answer (`yes`, `no`, or `unproven`, #2875) and its evidence
+/// from a failed record, when the drain recorded a verdict: the three-state
+/// `reached_target` when present, else the legacy `reached_pane`.
 fn recorded_reach(document: &serde_json::Map<String, Value>) -> Option<(String, String)> {
-    let answer = document.get("reached_pane").and_then(Value::as_str)?;
+    let verdict = agent_queue::queue::ReachedTarget::from_document(document)?;
     let evidence = document
         .get("reached_pane_evidence")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    Some((answer.to_owned(), evidence.chars().take(300).collect()))
+    Some((
+        verdict.pane_answer().to_owned(),
+        evidence.chars().take(300).collect(),
+    ))
 }
 
 /// Key prefix, in the watcher state's quarantine map, of an undelivered-filing notice already
@@ -1384,9 +1385,10 @@ const UNDELIVERED_KEY: &str = "undelivered:";
 /// `delivery-notices.json` in the watch state directory, a file older watchers never open.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct DeliveryNotices {
-    /// When this watcher began telling senders: a filing or set-aside older than this was there
-    /// before the notices began and is left to the recipient's digest, so a first pass does not
-    /// flood senders with history.
+    /// When this watcher first told senders, kept for state compatibility. It no longer
+    /// gates anything (#2874): an owed notice is owed however old its filing is, and the
+    /// first pass with this build batch-notifies senders of pre-existing filings instead
+    /// of skipping them — one notice per filing, batched per sender, ledger-deduped.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     notices_since: Option<f64>,
     /// Each notice queued, keyed `KIND:AGENT/ID->SENDER`, with when it was queued; a key lasts as
@@ -1429,6 +1431,17 @@ pub enum SenderStateKind {
     Held(String),
     /// Set aside untyped at the registry's pending bound, when, and the recorded detail.
     Expired(f64, String),
+    /// Set aside because its recipient was archived (or still pending in an archived
+    /// queue): no live drain will type it. `ever_typed` distinguishes a prompt an earlier
+    /// pass typed (its arrival is for the receipt to decide) from one never typed, whose
+    /// resend is safe.
+    Stranded {
+        /// Whether an earlier pass typed toward the pane.
+        ever_typed: bool,
+    },
+    /// Filed failed, then reclassified delivered on later transcript proof (#2875): the
+    /// sender is told it did arrive, once.
+    ReclassifiedDelivered,
 }
 
 /// One process in a managed session's scope whose working directory is
@@ -6231,14 +6244,15 @@ fn sweep_paste_backstop(
     rows
 }
 
-/// Report, once each, every prompt a drain quarantined as a probable misroute within
-/// [`QUARANTINE_LOOKBACK_SECONDS`]: what it was, why, and what to do next (#720
-/// agentctl-muse-stale-draft). Such a prompt is never typed again by itself, so without a notice
-/// it is simply lost. An uncertain quarantine (the prompt cannot be attributed) may have
-/// been delivered, so its notice says to read the target pane before resending instead
-/// of how to send it again (#1427 agentctl-misroute-false-positive). The notice goes to
-/// the coordinator as a priority sender. Returns a row for each such prompt, for the
-/// pass report.
+/// Report, once each, every prompt a drain quarantined as a probable misroute, however
+/// old its filing (#2874: no lookback — a watcher down longer than the old six-hour
+/// window still owes the notice, and its ledger key is kept while the filing exists):
+/// what it was, why, and what to do next (#720 agentctl-muse-stale-draft). Such a prompt
+/// is never typed again by itself, so without a notice it is simply lost. An uncertain
+/// quarantine (the prompt cannot be attributed) may have been delivered, so its notice
+/// says to read the target pane before resending instead of how to send it again (#1427
+/// agentctl-misroute-false-positive). The notice goes to the coordinator as a priority
+/// sender. Returns a row for each such prompt, for the pass report.
 fn report_quarantines(
     probe: &mut dyn Probe,
     notifier: &mut dyn Notifier,
@@ -6246,13 +6260,19 @@ fn report_quarantines(
     now: f64,
     options: &WatchAgentsOptions,
 ) -> Vec<Value> {
-    let since = now - QUARANTINE_LOOKBACK_SECONDS;
-    // Undelivered-filing notices are kept while their filing exists (#2804), never aged out.
+    let _ = now;
+    let prompts = probe.quarantined_misroutes(0.0);
+    // Ledger keys are kept while their filing exists, never aged out (#2874);
+    // undelivered-filing keys are retained by their own report on the same rule.
+    let live: BTreeSet<String> = prompts
+        .iter()
+        .map(|prompt| format!("{}/{}", prompt.agent, prompt.id))
+        .collect();
     state
         .quarantines_reported
-        .retain(|key, at| key.starts_with(UNDELIVERED_KEY) || *at >= since);
+        .retain(|key, _| key.starts_with(UNDELIVERED_KEY) || live.contains(key));
     let mut rows = Vec::new();
-    for prompt in probe.quarantined_misroutes(since) {
+    for prompt in prompts {
         let key = format!("{}/{}", prompt.agent, prompt.id);
         let mut row = json!({"agent": prompt.agent, "id": prompt.id,
                              "path": prompt.path, "owner": prompt.owner});
@@ -6302,6 +6322,14 @@ fn report_quarantines(
                      {error}. It reached {agent}'s pane: {evidence}. Do not send it again: a \
                      second copy would duplicate it."
                 )
+            } else if answer == "unproven" {
+                format!(
+                    "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
+                     MISROUTE and will not be retried: {id}, beginning \"{excerpt}\". Why: \
+                     {error}. Whether it reached {agent}'s pane is unproven: {evidence}. Do \
+                     not send it again under a new id; resending under this same id rechecks \
+                     arrival before requeueing (`agentctl receipt {agent} {id}` shows it)."
+                )
             } else {
                 format!(
                     "[agentctl watch-agents] a message to {agent} was quarantined as a PROBABLE \
@@ -6333,9 +6361,7 @@ fn report_quarantines(
             options,
         ) {
             Ok(outcome) => {
-                state
-                    .quarantines_reported
-                    .insert(key, prompt.failed_at.max(since));
+                state.quarantines_reported.insert(key, prompt.failed_at);
                 row["reported"] = json!(true);
                 row["outcome"] = outcome;
             }
@@ -6352,6 +6378,8 @@ fn sender_state_key(kind: &SenderStateKind) -> &'static str {
         SenderStateKind::Pending(_) => "stale:",
         SenderStateKind::Held(_) => "held:",
         SenderStateKind::Expired(..) => "expired:",
+        SenderStateKind::Stranded { .. } => "stranded:",
+        SenderStateKind::ReclassifiedDelivered => "delivered:",
     }
 }
 
@@ -6375,7 +6403,9 @@ fn report_sender_states(
     let Some(states) = probe.sender_states() else {
         return Vec::new();
     };
-    let notices_since = *state.delivery_notices.notices_since.get_or_insert(now);
+    // Recorded for state compatibility; a set-aside older than the first notice pass is
+    // still owed its notice (#2874), batched with the sender's other lines below.
+    let _ = state.delivery_notices.notices_since.get_or_insert(now);
     let key_of = |item: &SenderState| {
         format!(
             "{}{}/{}->{}",
@@ -6387,7 +6417,7 @@ fn report_sender_states(
     };
     let live: BTreeSet<String> = states.iter().map(key_of).collect();
     state.delivery_notices.told.retain(|key, _| {
-        !["stale:", "held:", "expired:"]
+        !["stale:", "held:", "expired:", "stranded:", "delivered:"]
             .iter()
             .any(|prefix| key.starts_with(prefix))
             || live.contains(key)
@@ -6432,12 +6462,28 @@ fn report_sender_states(
                  told. Do not resend: `agentctl receipt {agent} {id}` shows it.",
                 reason.chars().take(300).collect::<String>()
             ),
-            SenderStateKind::Expired(at, _) if *at < notices_since => continue,
             SenderStateKind::Expired(..) => format!(
                 "{id} to {agent} (\"{excerpt}\") was set aside untyped after {waited} min at \
                  the registry's pending bound: it was NEVER typed, so sending it again is safe. \
                  Its exact text is kept in {} (text).",
                 path.display()
+            ),
+            SenderStateKind::Stranded { ever_typed: false } => format!(
+                "{id} to {agent} (\"{excerpt}\") was set aside because {agent} was archived: it \
+                 was never typed, so sending it again (to a live recipient) is safe. Its exact \
+                 text is kept in {} (text); `agentctl receipt {agent} {id}` shows it.",
+                path.display()
+            ),
+            SenderStateKind::Stranded { ever_typed: true } => format!(
+                "{id} to {agent} (\"{excerpt}\") was set aside because {agent} was archived, \
+                 after an earlier pass had typed toward it: whether it arrived is for its \
+                 receipt to decide, so do not send it again under a new id. `agentctl receipt \
+                 {agent} {id}` shows it; resending under this same id rechecks arrival."
+            ),
+            SenderStateKind::ReclassifiedDelivered => format!(
+                "{id} to {agent} (\"{excerpt}\") WAS delivered: it was first filed failed as \
+                 unproven, and the target's transcript has since proved it arrived, so it is \
+                 now recorded delivered. Do not send it again."
             ),
         };
         let key = key_of(item);
@@ -6510,14 +6556,21 @@ fn possibly_submitted_notice(
             "It reached {agent}'s pane: {evidence}. Do not send it again: a second copy would \
              duplicate it. `agentctl receipt {agent} {id}` shows it."
         ),
+        Some((answer, evidence)) if answer == "unproven" => format!(
+            "Whether it reached {agent}'s pane is unproven: {evidence}. Do not send it again \
+             under a new id; send it again under this same id, which rechecks arrival \
+             (transcript and composer) before requeueing, so it is typed only if it provably \
+             never arrived. `agentctl receipt {agent} {id}` shows it."
+        ),
         Some((_, evidence)) => format!(
-            "It did not reach {agent}'s pane: {evidence}. Send it again: its exact text is kept \
-             in {} (raw_text, else text).",
+            "It did not reach {agent}'s pane: {evidence}. Send it again under this same id: \
+             its exact text is kept in {} (raw_text, else text).",
             path.display()
         ),
         None => format!(
-            "This filing does not record whether it reached {agent}'s pane: read that pane or \
-             its transcript before sending it again. `agentctl receipt {agent} {id}` shows it."
+            "This filing does not record whether it reached {agent}'s pane. Do not send it \
+             again under a new id; send it again under this same id, which rechecks arrival \
+             before requeueing. `agentctl receipt {agent} {id}` shows it."
         ),
     };
     format!("{opening} {decision}")
@@ -6554,7 +6607,9 @@ fn report_undelivered(
         })
     });
     let registered = probe.registered_names().unwrap_or_default();
-    let notices_since = *state.delivery_notices.notices_since.get_or_insert(now);
+    // Recorded for state compatibility; pre-existing filings are owed their notices too
+    // (#2874), batched per sender below rather than skipped.
+    let _ = state.delivery_notices.notices_since.get_or_insert(now);
     // A possibly-submitted notice lasts as long as its filing stays in failed/.
     state.delivery_notices.told.retain(|key, _| {
         key.strip_prefix(UNDELIVERED_KEY).is_none_or(|rest| {
@@ -6563,6 +6618,10 @@ fn report_undelivered(
         })
     });
     let mut rows = Vec::new();
+    // Possibly-submitted notices due this pass, batched per sender: (ledger key, notice
+    // text, filed-at, row index). One message per sender carries every due filing's
+    // notice, so a first pass over pre-existing filings informs without flooding.
+    let mut ps_batches: BTreeMap<String, Vec<(String, String, f64, usize)>> = BTreeMap::new();
     for filing in filings {
         let UndeliveredFiling {
             agent,
@@ -6583,10 +6642,7 @@ fn report_undelivered(
         if !agent_queue::text::is_undeliverable(error)
             && !agent_queue::text::is_out_of_attempts(error)
         {
-            if *failed_at < notices_since
-                || sender == agent
-                || !registered.contains(sender.as_str())
-            {
+            if sender == agent || !registered.contains(sender.as_str()) {
                 continue;
             }
             let key = format!("{UNDELIVERED_KEY}{entry}->{sender}");
@@ -6607,19 +6663,12 @@ fn report_undelivered(
                     path,
                     reached_pane.as_ref(),
                 );
-                let message_id = format!(
-                    "agent-watch-undelivered-{:016x}-{sender}",
-                    stable_hash(&entry)
-                );
-                match notifier.notify_urgent(sender, &text, &message_id) {
-                    Ok(_) => {
-                        state.delivery_notices.told.insert(key, *failed_at);
-                        row["told"] = json!([sender]);
-                    }
-                    Err(error) => {
-                        row["errors"] = json!([{"to": sender, "error": error.to_string()}]);
-                    }
-                }
+                ps_batches.entry(sender.clone()).or_default().push((
+                    key,
+                    text,
+                    *failed_at,
+                    rows.len(),
+                ));
             }
             rows.push(row);
             continue;
@@ -6708,6 +6757,44 @@ fn report_undelivered(
             row["errors"] = json!(errors);
         }
         rows.push(row);
+    }
+    // One message per sender carries every due possibly-submitted notice (#2874): the
+    // anti-flood property is the batching, never skipping a pre-existing filing. Each
+    // filing's ledger key is recorded once its sender's batch is queued.
+    for (sender, items) in ps_batches {
+        let keys: Vec<&str> = items.iter().map(|(key, _, _, _)| key.as_str()).collect();
+        let text = if items.len() == 1 {
+            items[0].1.clone()
+        } else {
+            let mut text = format!(
+                "[agentctl watch-agents] {} of your messages were filed failed and will not \
+                 be retried:",
+                items.len()
+            );
+            for (_, notice, _, _) in &items {
+                text.push_str("\n\n");
+                text.push_str(notice);
+            }
+            text
+        };
+        let message_id = format!(
+            "agent-watch-undelivered-{:016x}-{sender}",
+            stable_hash(&keys.join("|"))
+        );
+        match notifier.notify_urgent(&sender, &text, &message_id) {
+            Ok(_) => {
+                for (key, _, failed_at, row_index) in &items {
+                    state.delivery_notices.told.insert(key.clone(), *failed_at);
+                    rows[*row_index]["told"] = json!([sender]);
+                }
+            }
+            Err(error) => {
+                for (_, _, _, row_index) in &items {
+                    rows[*row_index]["errors"] =
+                        json!([{"to": sender, "error": error.to_string()}]);
+                }
+            }
+        }
     }
     rows
 }
@@ -7537,6 +7624,38 @@ fn agent_queues(registry: &Path) -> Vec<(String, PathBuf)> {
         .collect()
 }
 
+/// Every archived generation's queue, by the name its record carries (#2874): a stopped
+/// agent's filings and set-asides still owe their senders notices, and no live drain
+/// will ever report them. A record this build cannot read names nothing and is skipped.
+fn archived_agent_queues(registry: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(registry.join("archive")) else {
+        return Vec::new();
+    };
+    let mut queues = Vec::new();
+    for entry in entries.flatten() {
+        let directory = entry.path();
+        let Ok(Value::Object(record)) =
+            crate::agent::read_private_json(&directory.join("agent.json"))
+        else {
+            continue;
+        };
+        let Some(name) = record.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        queues.push((name.to_owned(), directory.join("queue")));
+    }
+    queues.sort();
+    queues
+}
+
+/// Whether a queued record was ever typed toward its pane, for a stranded notice's
+/// resend decision (#2874).
+fn ever_typed_record(document: &serde_json::Map<String, Value>) -> bool {
+    ["stranded_at", "typed_as", "paste_started_at", "paste_label"]
+        .iter()
+        .any(|key| document.contains_key(*key))
+}
+
 /// The JSON records directly in `directory`, with their modification times.
 fn queue_records(directory: &Path) -> Vec<(PathBuf, SystemTime)> {
     let Ok(entries) = fs::read_dir(directory) else {
@@ -7651,13 +7770,13 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     }
 
     fn undelivered_filings(&mut self) -> Option<Vec<UndeliveredFiling>> {
-        let names = agent_queue::registry::names(&self.registry).ok()?;
+        // Live queues and archived generations' queues (#2874): a stopped recipient's
+        // filings still owe their senders notices.
+        let mut queues = agent_queues(&self.registry);
+        queues.extend(archived_agent_queues(&self.registry));
         let mut found = Vec::new();
-        for agent in names {
-            let Ok(directory) = agent_queue::registry::directory(&self.registry, &agent) else {
-                continue;
-            };
-            let failed = directory.join("queue").join(agent_queue::queue::FAILED);
+        for (agent, queue) in queues {
+            let failed = queue.join(agent_queue::queue::FAILED);
             let entries = match fs::read_dir(&failed) {
                 Ok(entries) => entries,
                 // No failed/ yet: nothing filed there.
@@ -7709,7 +7828,11 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
     fn quarantined_misroutes(&mut self, since: f64) -> Vec<QuarantinedPrompt> {
         let cutoff = UNIX_EPOCH + Duration::from_secs_f64(since.max(0.0));
         let mut found = Vec::new();
-        for (agent, queue) in agent_queues(&self.registry) {
+        // Archived queues too (#2874): a stopped recipient's misroute filing still owes
+        // its coordinator notice.
+        let mut queues = agent_queues(&self.registry);
+        queues.extend(archived_agent_queues(&self.registry));
+        for (agent, queue) in queues {
             for (path, modified) in queue_records(&queue.join("failed")) {
                 if modified < cutoff {
                     continue;
@@ -7811,17 +7934,109 @@ impl<A: ManagedApi + ?Sized> Probe for ManagedProbe<'_, A> {
             for (path, _) in queue_records(&directories.cancelled) {
                 read(&path, &|document| {
                     let detail = document.get("cancel_detail").and_then(Value::as_str)?;
-                    (document.get("cancel_reason").and_then(Value::as_str) == Some("expired")
-                        && detail.starts_with("pending_expiry:"))
-                    .then(|| {
-                        SenderStateKind::Expired(
-                            document
-                                .get("cancelled_at")
-                                .and_then(Value::as_f64)
-                                .unwrap_or(0.0),
-                            detail.to_owned(),
-                        )
-                    })
+                    match document.get("cancel_reason").and_then(Value::as_str) {
+                        Some("expired") if detail.starts_with("pending_expiry:") => {
+                            Some(SenderStateKind::Expired(
+                                document
+                                    .get("cancelled_at")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                                detail.to_owned(),
+                            ))
+                        }
+                        Some("stranded-archived" | "stranded-expired") => {
+                            Some(SenderStateKind::Stranded {
+                                ever_typed: ever_typed_record(document),
+                            })
+                        }
+                        _ => None,
+                    }
+                });
+            }
+            // A filing reclassified delivered on later transcript proof (#2875): its
+            // sender is told it arrived.
+            for (path, _) in queue_records(&directories.processed) {
+                read(&path, &|document| {
+                    document
+                        .contains_key("reclassified_at")
+                        .then_some(SenderStateKind::ReclassifiedDelivered)
+                });
+            }
+        }
+        // Archived generations (#2874): prompts their archive sweep set aside, prompts
+        // still pending there, and reclassified deliveries still owe their senders the
+        // word — no live drain will ever report them.
+        for (agent, queue) in archived_agent_queues(&self.registry) {
+            let directories = agent_queue::queue::QueueDirectories::new(&queue);
+            let mut read = |path: &Path,
+                            kind: &dyn Fn(
+                &serde_json::Map<String, Value>,
+            ) -> Option<SenderStateKind>| {
+                let Ok(Value::Object(document)) = crate::agent::read_private_json(path) else {
+                    return;
+                };
+                let Some(kind) = kind(&document) else {
+                    return;
+                };
+                let text = agent_queue::text::original(&document).unwrap_or_default();
+                found.push(SenderState {
+                    agent: agent.clone(),
+                    id: record_id(path, &document),
+                    path: path.to_path_buf(),
+                    sender: crate::failed_digest::sender_of(&document, text),
+                    excerpt: message_excerpt(text),
+                    queued_at: document
+                        .get("queued_at")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0),
+                    kind,
+                });
+            };
+            for lane in [&directories.inbox, &directories.inbox_v2] {
+                for (path, _) in queue_records(lane) {
+                    read(&path, &|document| {
+                        Some(SenderStateKind::Stranded {
+                            ever_typed: ever_typed_record(document),
+                        })
+                    });
+                }
+            }
+            for (path, _) in queue_records(&directories.cancelled) {
+                read(
+                    &path,
+                    &|document| match document.get("cancel_reason").and_then(Value::as_str) {
+                        Some("stranded-archived" | "stranded-expired") => {
+                            Some(SenderStateKind::Stranded {
+                                ever_typed: ever_typed_record(document),
+                            })
+                        }
+                        Some("expired")
+                            if document
+                                .get("cancel_detail")
+                                .and_then(Value::as_str)
+                                .is_some_and(|detail| detail.starts_with("pending_expiry:")) =>
+                        {
+                            Some(SenderStateKind::Expired(
+                                document
+                                    .get("cancelled_at")
+                                    .and_then(Value::as_f64)
+                                    .unwrap_or(0.0),
+                                document
+                                    .get("cancel_detail")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned(),
+                            ))
+                        }
+                        _ => None,
+                    },
+                );
+            }
+            for (path, _) in queue_records(&directories.processed) {
+                read(&path, &|document| {
+                    document
+                        .contains_key("reclassified_at")
+                        .then_some(SenderStateKind::ReclassifiedDelivered)
                 });
             }
         }
@@ -10319,20 +10534,21 @@ mod tests {
         let now = 100_000.0;
         let mut probe = DeliveryProbe {
             quarantined: vec![
-                quarantined("old", now - QUARANTINE_LOOKBACK_SECONDS - 60.0, false),
+                quarantined("old", now - 6.0 * 3600.0 - 60.0, false),
                 quarantined("lane-1", now - 60.0, false),
                 quarantined("chat-9", now - 30.0, true),
             ],
             ..DeliveryProbe::default()
         };
         let report = watch_agents_once(&mut probe, &mut notifier, &mut state, now, &options);
-        assert_eq!(report["quarantines"].as_array().unwrap().len(), 2);
+        // No lookback (#2874): the filing older than the old window is owed its notice too.
+        assert_eq!(report["quarantines"].as_array().unwrap().len(), 3);
         assert_eq!(
             notifier.sent.len(),
-            2,
-            "history older than the lookback is not news"
+            3,
+            "every filing is reported once, however old"
         );
-        let lane = &notifier.sent[0].1;
+        let lane = &notifier.sent[1].1;
         assert!(
             lane.contains("quarantined as a PROBABLE MISROUTE"),
             "{lane}"
@@ -10352,14 +10568,14 @@ mod tests {
             ),
             "{lane}"
         );
-        let chat = &notifier.sent[1].1;
+        let chat = &notifier.sent[2].1;
         assert!(
             chat.contains("the owner can send it again in chat"),
             "{chat}"
         );
-        assert_eq!(notifier.urgent.len(), 2);
+        assert_eq!(notifier.urgent.len(), 3);
         watch_agents_once(&mut probe, &mut notifier, &mut state, now + 60.0, &options);
-        assert_eq!(notifier.sent.len(), 2, "each quarantine is reported once");
+        assert_eq!(notifier.sent.len(), 3, "each quarantine is reported once");
     }
 
     #[test]
