@@ -39,6 +39,42 @@ export function topAlignDelta(targetTop: number, headTop: number): number {
   return targetTop - headTop;
 }
 
+/**
+ * `reader-huge-msg-scroll`. The follow for a target in a row taller than the
+ * port (the row itself, or the lit sentence inside it): never centring, which
+ * lands a huge row on its middle and yanks the list back up whenever a shorter
+ * sentence follows a taller one. A target taller than the port, or standing
+ * above it, aligns its top to the port's top (`topAlignDelta`); a target
+ * wholly in the port is left alone; a target below the port lands with its
+ * top a quarter of the port down. A forward read therefore starts at the
+ * message's top and scrolls only downward, following the part being read.
+ */
+export function tallFollowDelta(
+  targetTop: number,
+  targetBottom: number,
+  portTop: number,
+  portBottom: number,
+): number {
+  const span = portBottom - portTop;
+  if (targetBottom - targetTop > span) return topAlignDelta(targetTop, portTop);
+  if (targetTop >= portTop && targetBottom <= portBottom) return 0;
+  if (targetTop < portTop) return topAlignDelta(targetTop, portTop);
+  // Below, or out of the foot: never negative. A long sentence whose top already
+  // stands above the quarter and whose foot leaves the port is left where it is —
+  // its start is on screen, and putting its top a quarter down would scroll back up.
+  return Math.max(0, targetTop - (portTop + Math.round(span / 4)));
+}
+
+/** Whether a tall follow's target stands wholly in the port (its band: no centring). */
+export function inTallPort(
+  targetTop: number,
+  targetBottom: number,
+  portTop: number,
+  portBottom: number,
+): boolean {
+  return targetTop >= portTop && targetBottom <= portBottom;
+}
+
 // The first-visible rule Read starts by (`#2003`) lives with the DOM
 // geometry (view/dom/firstvisible.ts), shared with the Documents reader;
 // re-exported here with the follow's own geometry.

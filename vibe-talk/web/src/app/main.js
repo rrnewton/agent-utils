@@ -3223,6 +3223,7 @@ const collapsedLines = createCollapsedLines({
  */
 const readingJump = createReadingJump({
   intoView: (element, block, inline) => scrollKeeping.intoView(element, block, inline),
+  followTall: (row) => !!pageReadAloud && pageReadAloud.jumpToReadingTall(row),
   chip: () => leftEl("jump-reading"),
   rows: () => {
     if (screens.screen() !== "main" || !pageReadAloud) return [];

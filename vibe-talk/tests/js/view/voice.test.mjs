@@ -77,6 +77,33 @@ test("`#1587 autoplay-follow-scroll`: the band is the middle third; only a highl
   assert.equal(pause.paused("m2", false), false, "following stayed paused into the next read");
 });
 
+test("`reader-huge-msg-scroll`: a taller-than-port row starts at its top and its sentences follow downward only", () => {
+  const { tallFollowDelta, inTallPort } = VIEW_VOICE;
+  // Port 100..1000 (span 900). A huge row 3000 tall standing centred (top -1000):
+  // its top aligns to the port's top, never its middle to the band's middle.
+  assert.equal(tallFollowDelta(-1000, 2000, 100, 1000), -1100, "a huge row was not brought to its top");
+  // A sentence wholly in the port is left alone wherever it stands.
+  assert.equal(tallFollowDelta(120, 180, 100, 1000), 0, "a sentence near the top scrolled");
+  assert.equal(tallFollowDelta(900, 960, 100, 1000), 0, "a sentence near the bottom scrolled");
+  assert.equal(inTallPort(120, 180, 100, 1000), true);
+  assert.equal(inTallPort(80, 180, 100, 1000), false, "a sentence cut at the top counted as in the port");
+  // A sentence below the port lands a quarter down; one above aligns its top.
+  assert.equal(tallFollowDelta(1200, 1260, 100, 1000), 875, "a sentence below the port did not land a quarter down");
+  assert.equal(tallFollowDelta(40, 90, 100, 1000), -60, "a sentence above the port did not align its top");
+  // A long sentence whose top stands above the quarter and whose foot leaves the
+  // port is left alone: a quarter-down landing would scroll the list back up.
+  assert.equal(tallFollowDelta(180, 1040, 100, 1000), 0, "a long sentence out of the foot scrolled back up");
+  // Forward reading: each step's delta is never negative once the top is aligned,
+  // even where a shorter sentence follows a taller one.
+  let scroll = 0;
+  let tops = [100, 350, 600, 840, 1090, 1330];
+  for (const top of tops) {
+    const delta = tallFollowDelta(top - scroll, top - scroll + 50, 100, 1000);
+    assert.ok(delta >= 0, `the follow moved back up at sentence top ${top}: delta ${delta}`);
+    scroll += delta;
+  }
+});
+
 test("`#2527 read-start-follow-after-reader-scroll`: between Read and the read's start, a scroll with the reader's hand on the list cancels the start-follow; a page-made scroll does not; pause() pauses outright", () => {
   const { createStartScrollWatch, createFollowPause, SCROLL_KEYS } = VIEW_VOICE;
   const watch = createStartScrollWatch();

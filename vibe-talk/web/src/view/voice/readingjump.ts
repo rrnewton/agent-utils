@@ -13,6 +13,12 @@ export interface ReadingJumpDependencies {
   chip(): HTMLElement;
   /** The rows the message being read is drawn in, in lists on screen; none while nothing is read. */
   rows(): HTMLElement[];
+  /**
+   * `reader-huge-msg-scroll`. Land a jump on a row taller than the port by the
+   * tall rule (the lit sentence, top-aligned) instead of centring the row on
+   * its middle; true where it handled the landing.
+   */
+  followTall?(row: HTMLElement): boolean;
 }
 
 /** The chip's commands. */
@@ -69,6 +75,7 @@ export function createReadingJump(deps: ReadingJumpDependencies): ReadingJump {
     jump() {
       const row = watched.find((one) => one.getAttribute("data-reading") === "true") || watched[0];
       if (!row) return false;
+      if (deps.followTall && deps.followTall(row)) return true;
       deps.intoView(row, "center");
       return true;
     },

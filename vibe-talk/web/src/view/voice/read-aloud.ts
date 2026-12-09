@@ -6,7 +6,7 @@ import { cardRootOf, idsOf, rowMessages, rowSeen, REPLY_LANDING_GAP_PX } from ".
 import { browserSpeechFailure } from "../../present/notices/index.ts";
 import { isNoise } from "../../present/rows/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
-import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, SCROLL_KEYS, topAlignDelta } from "./followscroll.ts";
+import { createFollowPause, createStartScrollWatch, followBand, followBehavior, followDelta, inFollowBand, inTallPort, SCROLL_KEYS, tallFollowDelta, topAlignDelta } from "./followscroll.ts";
 import type { Message } from "../../contract/index.ts";
 import type { ApiRequestOptions } from "../../core/api/index.ts";
 import type { DeviceSettings, ReadAudioSource } from "../../core/settings/index.ts";
@@ -717,6 +717,27 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     return (readingRowsOf(String(readingShownId)) as HTMLElement[])
       .filter((row) => typeof row.getClientRects === "function" && row.getClientRects().length > 0 &&
         (style === null || style(row).visibility !== "hidden"));
+  }
+
+  /**
+   * `reader-huge-msg-scroll`. The jump-to-reading chip's landing for a row taller
+   * than the port: centring it (`#837`) would land on its middle, so the jump
+   * follows the lit sentence by the tall rule instead (its block, then the row's
+   * top, where no sentence is lit). The chip stands while a read is held too
+   * (`#837`), so the reader's own tap is explicit: a pause or a held composer
+   * never stands it down. False where the row fits the port, or the follow could
+   * not place it, leaving the chip's centred landing in charge.
+   */
+  function jumpToReadingTall(row: HTMLElement): boolean {
+    const playing = nowPlaying;
+    if (!playing || row.getAttribute("data-id") !== playing.id) return false;
+    let area: HTMLElement | null = null;
+    try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
+    if (!area || area.clientHeight <= 0) return false;
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom - rect.top <= area.clientHeight) return false;
+    followPause.reset();
+    return followReading(litSentenceRange ?? currentReadingBlock(row) ?? row, 0, true, true);
   }
 
   /** Every message row drawn for the read whose first message is `id`, in every list. A card is none. */
@@ -2322,6 +2343,22 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }));
   }
 
+  /**
+   * `reader-huge-msg-scroll`. The drawn block the read in progress is on in `row`,
+   * where it has one: what a taller-than-port row is followed by where no sentence
+   * is lit (no highlight API, or the light between blocks), so a block boundary
+   * never pulls the whole huge row back to its top or its middle.
+   */
+  function currentReadingBlock(row: Element): HTMLElement | null {
+    const playing = nowPlaying;
+    if (playing === null || !playing.segments || playing.id !== row.getAttribute("data-id")) return null;
+    const segment = playing.segments![playing.segment!]!;
+    if (!segment || segment.block === null) return null;
+    const drawn = preparedBlocksOf(row, segment.part);
+    const block = drawn ? drawn[segment.block!]! : null;
+    return block ? block.element as HTMLElement : null;
+  }
+
   /** Light the block being read in `row`, and only that one. The row is marked while one is lit. */
   function markReadingBlock(row: Element) {
     if (row.getAttribute("data-reading-marked") !== null) {
@@ -2460,15 +2497,16 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
    * scrolls never pause it, and a reader dragging or flicking is never fought
    * because only highlight advances scroll, never a timer.
    */
-  function followReading(target: { getBoundingClientRect(): DOMRect } | null, centreDeadzonePx = 0) {
+  function followReading(target: { getBoundingClientRect(): DOMRect } | null, centreDeadzonePx = 0, tall = false, explicit = false): boolean {
     const playing = nowPlaying;
-    if (!playing || playing.paused || !target || typeof target.getBoundingClientRect !== "function") return;
+    if (!playing || (playing.paused && !explicit) || !target || typeof target.getBoundingClientRect !== "function") return false;
     // `#1839` x `#1838`: while a composer holds the view the follow stands down with the
     // other scroll holders, so a resumed read never re-places its anchor over the box.
-    if (deps.composerHeld && deps.composerHeld()) return;
+    // An explicit jump (`reader-huge-msg-scroll`) is the reader's own latest act.
+    if (!explicit && deps.composerHeld && deps.composerHeld()) return false;
     let area: HTMLElement | null = null;
     try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
-    if (!area || typeof area.getBoundingClientRect !== "function") return;
+    if (!area || typeof area.getBoundingClientRect !== "function") return false;
     if (followPort !== area) {
       followPort = area;
       if (typeof area.addEventListener === "function") {
@@ -2498,16 +2536,40 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         port.bottom = Math.min(port.bottom, coverRect.top);
       }
     }
-    if (port.bottom <= port.top) return;
+    // `reader-huge-msg-scroll`: a tall target aligns to the head of the visible
+    // area, below the header, the floating glass and any banner (`#2721`'s
+    // clearance), never to the list's raw top under them. A fitting row's band
+    // keeps the port as it stood.
+    if (tall && deps.floatingClearance) {
+      try {
+        const head = deps.floatingClearance(area);
+        if (Number.isFinite(head)) port.top = Math.max(port.top, head);
+      } catch (_error) { /* the raw port stands */ }
+    }
+    if (port.bottom <= port.top) return false;
     const band = followBand(port.top, port.bottom);
     const rect = target.getBoundingClientRect();
-    if (rect.bottom <= rect.top && rect.right <= rect.left) return;
-    if (followPause.paused(playing.id, inFollowBand(rect.top, rect.bottom, band))) return;
-    const delta = followDelta(rect.top, rect.bottom, band);
-    if (delta === 0) return;
+    if (rect.bottom <= rect.top && rect.right <= rect.left) return false;
+    // `reader-huge-msg-scroll`: a target in a row taller than the port (the row
+    // itself, or its lit sentence) follows by the tall rule — top-aligned at the
+    // start, then downward steps — never by centring, which lands a huge row on
+    // its middle. Its band for the pause rule is the whole port. The caller says
+    // tall, by `#2721`'s measure (the list's client height): a row that fits the
+    // list but not the strip-cut port still centres, as it always did.
+    const tallTarget = tall;
+    const targetInBand = tallTarget
+      ? inTallPort(rect.top, rect.bottom, port.top, port.bottom)
+      : inFollowBand(rect.top, rect.bottom, band);
+    if (followPause.paused(playing.id, targetInBand)) return false;
+    const delta = tallTarget
+      ? tallFollowDelta(rect.top, rect.bottom, port.top, port.bottom)
+      : followDelta(rect.top, rect.bottom, band);
+    if (delta === 0) return true;
     // Near enough to centre already (a jump just centred this row, #837): leave it
-    // exactly where that act put it rather than re-centring by a few pixels.
-    if (centreDeadzonePx > 0 && Math.abs(delta) <= centreDeadzonePx && rect.top >= port.top && rect.bottom <= port.bottom) return;
+    // exactly where that act put it rather than re-centring by a few pixels. A tall
+    // target is never left a few pixels short of its alignment: its delta is 0
+    // only when it already stands where the tall rule puts it.
+    if (!tallTarget && centreDeadzonePx > 0 && Math.abs(delta) <= centreDeadzonePx && rect.top >= port.top && rect.bottom <= port.bottom) return true;
     followPause.noteOwnScroll();
     // The stylesheet's word on motion, as the column glide reads it (`--column-glide`
     // on #screen-main): "auto" for a reduced-motion reader, smooth otherwise. The
@@ -2522,6 +2584,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     followTargetTop = area.scrollTop + delta;
     if (typeof area.scrollBy === "function") area.scrollBy({ top: delta, behavior });
     else area.scrollTop += delta;
+    return true;
   }
 
   function sentenceHighlightSupported() {
@@ -2852,14 +2915,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     litSentenceText = litSentenceRange ? wordsOf(litSentenceRange.toString()) : "";
     // `#1588`: follow the row while it fits the port (a jump centres the row, #837, and
     // centring its first sentence would pull it off centre); only a row taller than
-    // the port is followed by its sentence, which drifts down inside it.
+    // the port is followed by its sentence, which drifts down inside it — by the tall
+    // rule (`reader-huge-msg-scroll`): top-aligned, then downward steps, so a shorter
+    // sentence after a taller one never yanks the list back up.
     const followRow = readingRowsOf(playing.id)[0] || null;
     if (followRow && litSentenceRange) {
       let area: HTMLElement | null = null;
       try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
       const portH = area ? area.clientHeight : 0;
       const rowRect = followRow.getBoundingClientRect();
-      followReading(portH > 0 && rowRect.bottom - rowRect.top > portH ? litSentenceRange : followRow, 24);
+      const tallRow = portH > 0 && rowRect.bottom - rowRect.top > portH;
+      followReading(tallRow ? litSentenceRange : followRow, 24, tallRow);
     }
   }
 
@@ -3231,8 +3297,12 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         let portH = 0;
         try { portH = deps.el("scroll-area")?.clientHeight || 0; } catch (_error) { portH = 0; }
         const rowRect = row.getBoundingClientRect();
-        if (portH > 0 && rowRect.bottom - rowRect.top > portH && litSentenceRange) {
-          followReading(litSentenceRange, 24);
+        if (portH > 0 && rowRect.bottom - rowRect.top > portH) {
+          // `reader-huge-msg-scroll`: by its sentence, else its block; with neither,
+          // no follow at all — the whole huge row would land on its top at every
+          // boundary, having started there already.
+          const target = litSentenceRange ?? currentReadingBlock(row);
+          if (target) followReading(target, 24, true);
         } else {
           followReading(row, 24);
         }
@@ -4774,11 +4844,11 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         const advanceStart = pendingAdvance;
         pendingAdvance = false;
         let landed = false;
+        let area: HTMLElement | null = null;
+        try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
+        const rect = row.getBoundingClientRect();
+        const tallerThanPort = area !== null && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight;
         if (deps.landOnTarget && deps.floatingClearance && deps.drawnTop && deps.nudge) {
-          let area: HTMLElement | null = null;
-          try { area = deps.el("scroll-area"); } catch (_error) { area = null; }
-          const rect = row.getBoundingClientRect();
-          const tallerThanPort = area !== null && area.clientHeight > 0 && rect.bottom - rect.top > area.clientHeight;
           if (area && (advanceStart || tallerThanPort)) {
             const place = (placed: HTMLElement): void => {
               const head = deps.floatingClearance!(area!) + REPLY_LANDING_GAP_PX;
@@ -4787,7 +4857,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
             landed = deps.landOnTarget(row, id, place);
           }
         }
-        if (!landed) followReading(row);
+        // `reader-huge-msg-scroll`: where the landing is not wired or refuses, a
+        // huge row still starts at its top by the tall rule, never centred.
+        if (!landed) followReading(row, 0, tallerThanPort);
       }
     }
     const begun = startPlayer(first);
@@ -5149,6 +5221,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   resumeComposerHeldRead,
   reactToHeldSentence,
   readingRowsShown,
+  jumpToReadingTall,
   get heldSentence() { return heldSentence; },
   readAloud,
   readDocument

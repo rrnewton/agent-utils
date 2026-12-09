@@ -7,7 +7,7 @@ export { createReadingJump } from "./readingjump.ts";
 export type { ReadingJump, ReadingJumpDependencies } from "./readingjump.ts";
 export type { HeldSentence, ReadAloud, ReadAloudDependencies, ScreenBox } from "./read-aloud.ts";
 export { AUTOPLAY_HISTORY_LIMIT, AUTOPLAY_WORDS, createAutoplay } from "./autoplay.ts";
-export { createFollowPause, createStartScrollWatch, firstMeaningfulVisible, followBand, followBehavior, followDelta, inFollowBand, MEANINGFUL_VISIBLE_PX, SCROLL_KEYS, topAlignDelta } from "./followscroll.ts";
+export { createFollowPause, createStartScrollWatch, firstMeaningfulVisible, followBand, followBehavior, followDelta, inFollowBand, inTallPort, MEANINGFUL_VISIBLE_PX, SCROLL_KEYS, tallFollowDelta, topAlignDelta } from "./followscroll.ts";
 export type { FollowPause, StartScrollWatch } from "./followscroll.ts";
 export type { Autoplay, AutoplayDependencies, AutoplayResume, AutoplayTrailEntry } from "./autoplay.ts";
 export { mountReadControls } from "./readcontrols.ts";
