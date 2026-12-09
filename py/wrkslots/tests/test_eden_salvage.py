@@ -530,6 +530,172 @@ def test_change_between_salvage_and_removal_refuses_then_rerun(
     assert receipt["result"] == "verified"
 
 
+def test_locked_window_change_refuses_without_salvaging_under_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Clean at the pre-lock enumeration, dirtied inside the locked
+    # window (the attested route runs the locked removal): the
+    # locked route must refuse, never salvage + verify under the
+    # global locks (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    (fixture.root / "live.py").write_text(
+        "import sys\n"
+        "print(f'agent={sys.argv[1]} rc=2 reason=no-agentctl-record')\n"
+        "sys.exit(2)\n"
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    salvage_lock_states: list[bool] = []
+    real_salvage = wrkslots_cli._salvage_eden_checkout
+
+    def recording_salvage(*a: object, **k: object) -> object:
+        salvage_lock_states.append(wrkslots_cli._MUTATION_LOCKS_HELD.get())
+        return real_salvage(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_salvage_eden_checkout", recording_salvage)
+    real_write_event = wrkslots_cli._write_event_file
+    dirtied = False
+
+    def dirty_on_reclaim_started(
+        config: object, machine: str, kind: str, payload: object
+    ) -> object:
+        nonlocal dirtied
+        result = real_write_event(config, machine, kind, payload)  # type: ignore[arg-type]
+        if kind == "reclaim-started" and not dirtied:
+            dirtied = True
+            (fixture.mount / "notes.txt").write_text("locked-window work\n")
+        return result
+
+    monkeypatch.setattr(wrkslots_cli, "_write_event_file", dirty_on_reclaim_started)
+    args = fixture.remove_args(
+        "--coordinator-authorized", "--attest-agent-stopped", "agent-eden-a",
+        "--attest-note", "in-process subagent; its task returned",
+    )
+    with pytest.raises(
+        wrkslots_cli.Refusal, match="no Eden salvage runs under the locks"
+    ):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert dirtied
+    assert fixture.receipts() == []
+    assert salvage_lock_states == []
+    assert fixture.mount.is_dir()
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
+        "eden-a"
+    ]
+
+    monkeypatch.setattr(wrkslots_cli, "_write_event_file", real_write_event)
+    args = fixture.remove_args(
+        "--coordinator-authorized", "--attest-agent-stopped", "agent-eden-a",
+        "--attest-note", "in-process subagent; its task returned",
+    )
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    receipt_path, _receipt_obj = _receipt(fixture)
+    assert (receipt_path.parent / "files" / "notes.txt").read_text() == (
+        "locked-window work\n"
+    )
+    assert salvage_lock_states and not any(salvage_lock_states)
+
+
+def test_gate_denied_dirty_checkout_persists_no_clean_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A gate-denied dirty checkout refuses, and nothing persisted
+    # for the attempt claims the checkout was clean (#2824 cold
+    # review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    with pytest.raises(wrkslots_cli.Refusal, match="coordinator-authorized"):
+        fixture.remove_args().handler(fixture.remove_args())  # type: ignore[attr-defined]
+    assert fixture.receipts() == []
+    assert fixture.mount.is_dir()
+    persisted = "\n".join(
+        path.read_text()
+        for path in sorted(fixture.config.control.rglob("*.json"))
+        if "wrkslots-salvage" not in path.parts
+    )
+    assert "eden checkout clean" not in persisted
+    assert "enumerated clean" not in persisted
+
+
+def test_clean_gate_denied_removal_persists_enumerated_clean_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A clean checkout on a gate-denied removal proceeds, and the
+    # persisted reclaim evidence states the enumeration that
+    # established there was nothing to salvage (#2824 cold review).
+    fixture = _Fixture(tmp_path, handoff=False)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    args = fixture.remove_args()
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    archived = json.loads(
+        (fixture.config.control / "ARCHIVED.node-a.json").read_text()
+    )
+    records = cast("list[dict[str, object]]", archived["records"])
+    assert len(records) == 1
+    validation = cast("list[str]", records[0]["validation"])
+    assert any("enumerated clean and accounted" in line for line in validation)
+    assert not any("eden checkout clean;" in line for line in validation)
+
+
+def test_recovery_resalvages_moved_checkout_before_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A journaled removal whose checkout changed after its archive
+    # is re-salvaged by recovery's pre-lock pass, never under the
+    # locks, and then completes (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("first\n")
+    fixture.make_base_public()
+    real_remove_paths = wrkslots_cli._finish_remove_paths
+    killed = False
+
+    def kill_once(*a: object, **k: object) -> object:
+        # A kill (not a refusal) after the finish journal is
+        # written leaves the journal for recovery; a refusal with
+        # nothing removed would clear it and rerun remove instead.
+        nonlocal killed
+        if not killed:
+            killed = True
+            raise RuntimeError("simulated interruption after finish journal")
+        return real_remove_paths(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", kill_once)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(RuntimeError, match="simulated interruption"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+    assert fixture.mount.is_dir()
+    monkeypatch.setattr(wrkslots_cli, "_finish_remove_paths", real_remove_paths)
+    (fixture.mount / "notes.txt").write_text("changed\n")
+
+    salvage_lock_states: list[bool] = []
+    real_salvage = wrkslots_cli._salvage_eden_checkout
+
+    def recording_salvage(*a: object, **k: object) -> object:
+        salvage_lock_states.append(wrkslots_cli._MUTATION_LOCKS_HELD.get())
+        return real_salvage(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_salvage_eden_checkout", recording_salvage)
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    assert recover.handler(recover) == 0
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    assert salvage_lock_states and not any(salvage_lock_states)
+    receipts = fixture.receipts()
+    assert len(receipts) == 2
+    changed = [
+        path for path in receipts
+        if (path.parent / "files" / "notes.txt").read_text() == "changed\n"
+    ]
+    assert len(changed) == 1
+
+
 def test_salvage_runs_before_eden_remove_and_is_load_bearing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:

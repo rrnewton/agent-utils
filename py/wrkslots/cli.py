@@ -37553,6 +37553,36 @@ def _eden_salvage_gate(
     return None
 
 
+def _eden_salvage_gate_denial(
+    admission: _RemovalAdmission, *, coordinator_authorized: bool
+) -> str:
+    """Why `_eden_salvage_gate` denied salvage, for evidence (#2824).
+
+    Mirrors the gate's conditions in order, so a refusal or an
+    evidence line can name the real reason no proof exists instead
+    of implying the checkout was clean.
+    """
+
+    if not coordinator_authorized:
+        return "the removal is not coordinator-authorized"
+    if admission.owner_consent is not None:
+        return (
+            "the owner consented while alive (owner-consented "
+            "removals get no Eden salvage)"
+        )
+    if admission.owner_state != "dead" and not admission.owner_unrecorded:
+        return (
+            f"the recorded owner is {admission.owner_state}, "
+            "not proven dead"
+        )
+    if not admission.expired:
+        return "the heartbeat TTL has not expired"
+    return (
+        "registered liveness is not dead and no attested-stop or "
+        "attested-never-started substitution applies"
+    )
+
+
 def _eden_status_entries(
     runner: eden.Runner, mount: Path, checkout_name: str
 ) -> tuple[eden.StatusEntry, ...]:
@@ -81164,10 +81194,25 @@ def _removal_salvage(
     eden_proofs: tuple[_EdenSalvageProof, ...] = (),
     coordinator: ProcessIdentity | None = None,
     coordinator_authorized: bool = False,
+    eden_salvage_may_run: bool = True,
 ) -> tuple[
     tuple[dict[str, object], ...], tuple[str, ...], tuple[_EdenSalvageProof, ...]
 ]:
-    """Salvage one slot and describe it, lock-free or locked alike (#1287)."""
+    """Salvage one slot and describe it (#1287, #2824).
+
+    Eden salvage itself runs only when `eden_salvage_may_run` (the
+    lock-free routes: the pre-lock salvage and the prepared
+    removal's validation). The locked route passes False: no Eden
+    salvage runs under the global locks, so a checkout that needs
+    salvage there refuses, mirroring the pre-`eden remove`
+    re-check, and a rerun lets the pre-lock salvage preserve it.
+    The Eden evidence states what was actually established per
+    checkout -- a verified archive, an enumerated clean reading,
+    or a not-mounted reading -- and a checkout needing salvage
+    without a proof refuses here, naming the gate denial when the
+    gate denied it, so persisted evidence never claims a checkout
+    was clean when it was not enumerated clean.
+    """
 
     if record.slot_type == "validate":
         return (), (
@@ -81256,37 +81301,85 @@ def _removal_salvage(
     )
     proofs = list(eden_proofs)
     eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
-    if eden_checkouts and coordinator is not None:
-        gate = _eden_salvage_gate(
-            admission,
-            coordinator_authorized=coordinator_authorized,
-            coordinator=coordinator,
-        )
-        if gate is not None and not proofs:
-            for item in eden_checkouts:
+    if eden_checkouts:
+        gate: _EdenSalvageGate | None = None
+        denial = "no coordinator identity was supplied for Eden salvage"
+        if coordinator is not None:
+            gate = _eden_salvage_gate(
+                admission,
+                coordinator_authorized=coordinator_authorized,
+                coordinator=coordinator,
+            )
+            if gate is None:
+                denial = _eden_salvage_gate_denial(
+                    admission, coordinator_authorized=coordinator_authorized
+                )
+        by_name = {proof.checkout_name: proof for proof in proofs}
+        eden_evidence: list[str] = []
+        for item in eden_checkouts:
+            proof = by_name.get(item.name)
+            if proof is None and _eden_not_mounted(config, record, item):
+                eden_evidence.append(
+                    f"checkout {item.name}: eden checkout not mounted "
+                    "(eden list); no working copy to salvage"
+                )
+                continue
+            if proof is None:
+                manifest = _enumerate_eden_manifest(config, record, item)
+                if not manifest.needed:
+                    eden_evidence.append(
+                        f"checkout {item.name}: eden checkout enumerated "
+                        "clean and accounted (no uncommitted entries, no "
+                        "unaccounted drafts, at its recorded revision); "
+                        "no Eden salvage needed"
+                    )
+                    continue
+                subjects = ", ".join(
+                    [entry.path for entry in manifest.entries]
+                    + [draft.node for draft in manifest.drafts]
+                ) or item.path
+                if not eden_salvage_may_run:
+                    raise Refusal(
+                        f"Eden salvage needed for checkout {item.name} "
+                        f"({subjects}); slot unchanged; no Eden salvage "
+                        "runs under the locks, and this checkout held no "
+                        "salvage proof when the locks were taken, so it "
+                        "changed after the pre-lock enumeration. remedy: "
+                        "rerun remove so pre-lock Eden salvage preserves "
+                        "the new state, or return the checkout to a "
+                        "clean tree at its recorded revision, then "
+                        "rerun remove"
+                    )
+                if gate is None:
+                    raise Refusal(
+                        f"Eden salvage needed for checkout {item.name} "
+                        f"({subjects}); slot unchanged; Eden salvage "
+                        f"gate denied: {denial}; Eden salvage runs only "
+                        "on the coordinator-authorized dead-owner "
+                        "removal path (--coordinator-authorized with "
+                        "the exact owner generation proven dead, its "
+                        "heartbeat TTL expired, and registered liveness "
+                        "dead or an attested stop). remedy: finish the "
+                        "slot, or rerun remove on the gated path once "
+                        "the owner is dead"
+                    )
                 proof = _salvage_eden_checkout(
                     config, record, item, gate=gate,
-                    archive_root=salvage_archive_root,
+                    archive_root=salvage_archive_root, manifest=manifest,
                 )
-                if proof is not None:
-                    proofs.append(proof)
-    if eden_checkouts:
-        # The handoff must name the Eden evidence, never an empty
-        # validation: a verified archive where salvage ran, and the
-        # clean-and-accounted reading where it did not (#2824).
-        by_name = {proof.checkout_name: proof for proof in proofs}
-        evidence += tuple(
-            (
+                if proof is None:  # the manifest needed salvage
+                    raise StateError(
+                        f"Eden salvage produced no proof for checkout {item.name}"
+                    )
+                proofs.append(proof)
+                by_name[item.name] = proof
+            eden_evidence.append(
                 f"checkout {item.name}: eden salvage archive "
-                f"{by_name[item.name].archive_dir} digest "
-                f"{by_name[item.name].digest} files "
-                f"{len(by_name[item.name].manifest.entries)} drafts "
-                f"{len(by_name[item.name].manifest.drafts)}"
+                f"{proof.archive_dir} digest {proof.digest} files "
+                f"{len(proof.manifest.entries)} drafts "
+                f"{len(proof.manifest.drafts)}"
             )
-            if item.name in by_name
-            else f"checkout {item.name}: eden checkout clean; no Eden salvage needed"
-            for item in eden_checkouts
-        )
+        evidence += tuple(eden_evidence)
     return salvage, evidence, tuple(proofs)
 
 
@@ -83222,6 +83315,11 @@ def _cmd_remove_in_scope(
                 eden_proofs=eden_proofs,
                 coordinator=coordinator,
                 coordinator_authorized=bool(args.coordinator_authorized),
+                # Under the locks (#2824 cold review): Eden salvage
+                # ran pre-lock or not at all, so a checkout needing
+                # salvage here refuses instead of salvaging under
+                # the global locks.
+                eden_salvage_may_run=False,
             )
             evidence_write = _reclaim_evidence_write(
                 record,
@@ -90297,31 +90395,23 @@ def _recover_finish(
     )
 
 
-def _recover_eden_salvage_proofs(
+def _recorded_eden_salvage_basis(
     config: Config,
     record: ActiveRecord,
-    *,
     coordinator: ProcessIdentity,
-    removed_names: set[str],
-    owner_waived: bool,
-) -> tuple[_EdenSalvageProof, ...]:
-    """Re-derive Eden salvage proofs for a resumed removal (#2824).
+    *,
+    owner_waived: bool = False,
+) -> tuple[_EdenSalvageGate | None, list[Path]]:
+    """The recorded dead-owner basis for recovery salvage (#2824).
 
-    The finish journal carries no Eden keys, so the proof comes
-    from the content-addressed archive and the recorded basis
-    events: a reclaim-started event proving coordinator-authorized
-    dead-owner admission (recovery above has already re-proved the
-    owner dead, the TTL expired and liveness). A mounted checkout
-    whose state moved after its archive is salvaged again under
-    that recorded basis; a checkout already removed verifies its
-    receipt standalone in the removal sequence.
+    The gate re-derives from the recorded basis events: the latest
+    reclaim-started event for this slot generation proving
+    coordinator-authorized admission, plus its attested-stop or
+    never-started substitution when one is recorded. The archive
+    roots are the recorded salvage root (when the reclaim named
+    one) and the default root.
     """
 
-    if record.slot_type != "agent":
-        return ()
-    eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
-    if not eden_checkouts:
-        return ()
     events = _load_events(config, record.machine)
     reclaim_started: Mapping[str, object] | None = None
     for event in events:
@@ -90357,6 +90447,102 @@ def _recover_eden_salvage_proofs(
             )
         else:
             gate = _EdenSalvageGate("dead-liveness", None, coordinator)
+    return gate, roots
+
+
+def _recover_eden_salvage_before_locks(
+    config: Config, *, coordinator: ProcessIdentity
+) -> None:
+    """Salvage moved Eden checkouts of journaled removals lock-free (#2824).
+
+    Recovery resumes under the registry locks, and no Eden salvage
+    runs under the locks, so a mounted checkout whose state moved
+    after its archive is salvaged again here, before the locks,
+    under the recorded basis. The archive is additive and
+    content-addressed, so salvaging a journal the locked recovery
+    then refuses for another reason preserves work without
+    changing the slot. A journal this peek cannot read is left to
+    the locked recovery, which refuses it by name; a checkout
+    with no recorded basis is likewise left for that refusal.
+    """
+
+    for journal_path in _outstanding_journals(config):
+        try:
+            _path, raw = _load_journal(config, selected_path=journal_path)
+        except (Refusal, StateError, OSError):
+            continue
+        if raw.get("kind") != "finish" or raw.get("mode") != "remove":
+            continue
+        try:
+            record = _record_from_obj(raw["record"], "finish journal.record")
+        except (StateError, Refusal, KeyError, TypeError):
+            continue
+        if record.slot_type != "agent" or record.machine != config.machine:
+            continue
+        eden_checkouts = [
+            item for item in record.checkouts if item.vcs == "eden"
+        ]
+        if not eden_checkouts:
+            continue
+        removed_values = raw.get("removed")
+        removed_names = (
+            {item for item in removed_values if isinstance(item, str)}
+            if isinstance(removed_values, list) else set()
+        )
+        gate, roots = _recorded_eden_salvage_basis(
+            config, record, coordinator
+        )
+        if gate is None:
+            continue
+        for checkout in eden_checkouts:
+            if checkout.name in removed_names or _eden_not_mounted(
+                config, record, checkout
+            ):
+                continue
+            manifest = _enumerate_eden_manifest(config, record, checkout)
+            if not manifest.needed:
+                continue
+            if _find_eden_salvage_proof(
+                config, record, checkout, roots, digest=manifest.digest
+            ) is not None:
+                continue
+            _salvage_eden_checkout(
+                config, record, checkout, gate=gate,
+                archive_root=roots[0], manifest=manifest,
+            )
+
+
+def _recover_eden_salvage_proofs(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    coordinator: ProcessIdentity,
+    removed_names: set[str],
+    owner_waived: bool,
+) -> tuple[_EdenSalvageProof, ...]:
+    """Re-derive Eden salvage proofs for a resumed removal (#2824).
+
+    The finish journal carries no Eden keys, so the proof comes
+    from the content-addressed archive and the recorded basis
+    events: a reclaim-started event proving coordinator-authorized
+    dead-owner admission (recovery above has already re-proved the
+    owner dead, the TTL expired and liveness). This runs under the
+    registry locks, so it never salvages: a mounted checkout whose
+    state moved after its archive was re-salvaged lock-free by
+    `_recover_eden_salvage_before_locks`, and one whose state
+    moved again after that refuses, naming the rerun remedy. A
+    checkout already removed verifies its receipt standalone in
+    the removal sequence.
+    """
+
+    if record.slot_type != "agent":
+        return ()
+    eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
+    if not eden_checkouts:
+        return ()
+    gate, roots = _recorded_eden_salvage_basis(
+        config, record, coordinator, owner_waived=owner_waived
+    )
     proofs: list[_EdenSalvageProof] = []
     for checkout in eden_checkouts:
         if checkout.name in removed_names or _eden_not_mounted(
@@ -90384,12 +90570,14 @@ def _recover_eden_salvage_proofs(
                 "salvage proof from the recorded basis events; the "
                 "slot and journal are unchanged"
             )
-        salvaged = _salvage_eden_checkout(
-            config, record, checkout, gate=gate,
-            archive_root=roots[0], manifest=manifest,
+        raise Refusal(
+            f"Eden salvage needed for checkout {checkout.name}; "
+            "slot and journal unchanged; no Eden salvage runs under "
+            "the locks, and recovery's pre-lock salvage holds no "
+            "archive for the current state, so the checkout changed "
+            "after it. remedy: rerun 'wrkslots recover' so its "
+            "pre-lock Eden salvage preserves the new state"
         )
-        if salvaged is not None:
-            proofs.append(salvaged)
     return tuple(proofs)
 
 
@@ -113861,6 +114049,10 @@ def _cmd_recover(
     # Queues without the configuration locks (#2833); the SHA gate pins the values
     # judged below: the recovery it drives rewrites rows and checkouts
     # judged from the configuration's layout, remotes and salvage policy.
+    # Eden re-salvage for journaled removals runs here, before the
+    # locks (#2824): recovery resumes under the locks, and no Eden
+    # salvage runs under them.
+    _recover_eden_salvage_before_locks(config, coordinator=coordinator)
     with _mutation_locks(config, args.wait_lock):
         _assert_remove_processes(coordinator, runner, handoff_writer, proof_fd)
         recovered_partial = _recover_partial_updates(config, args.discard_partial)
