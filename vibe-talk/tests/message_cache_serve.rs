@@ -2611,9 +2611,16 @@ async fn a_narrowed_step_back_answers_held_rows_at_once() {
     let (state, fake, _clock, _dir, channel, root_ts) =
         slack_narrowed_deployment("narrowed-older", 5).await;
     // The step-back cursor is the one the newest page handed back.
+    // `#2980 vibe-talk-at-once-tests-parallel-load`: limit=4, not 3.
+    // Coverage here is [root, reply 2) — the listing claim stops at
+    // the unsettled band — so a cursor at reply 2 misses the covered
+    // suffix by a millisecond and the untagged step walks the provider
+    // inline; the old test passed only when a behind refresh stole
+    // its one-shot hold first, and never proved a cache answer. Reply
+    // 1's cursor is inside the claim, so the file answers it.
     let newest = ok(
         &state,
-        &path(&channel, "/timeline?view=main&limit=3&reason=enter"),
+        &path(&channel, "/timeline?view=main&limit=4&reason=enter"),
         WRITE_TOKEN,
     )
     .await;
@@ -2622,6 +2629,7 @@ async fn a_narrowed_step_back_answers_held_rows_at_once() {
         .expect("a way back")
         .to_owned();
     let hold = slack_fake::Hold::new(&root_ts);
+    let arrived = Arc::clone(&hold.arrived);
     let release = Arc::clone(&hold.release);
     fake.with(|fixture| fixture.hold_replies = Some(hold));
     let reader = state.clone();
@@ -2630,11 +2638,24 @@ async fn a_narrowed_step_back_answers_held_rows_at_once() {
         &format!("/timeline?view=main&limit=50&before={cursor}"),
     );
     let request = tokio::spawn(async move { ok(&reader, &uri, WRITE_TOKEN).await });
-    let body = tokio::time::timeout(AT_ONCE, request)
+    // `#2980 vibe-talk-at-once-tests-parallel-load`: the release is never
+    // sent before the answer, so answering at all proves the step did not
+    // wait for the held provider; WAIT is a hang backstop, not a budget
+    // a loaded host can spend scheduling this task.
+    let body = tokio::time::timeout(WAIT, request)
         .await
-        .expect("the step back answered at once, upstream held")
+        .expect("the step back answered while upstream was held")
         .expect("the request ran");
-    assert_eq!(texts(&body), ["topic", "reply 0", "reply 1"], "{body}");
+    assert_eq!(texts(&body), ["topic", "reply 0"], "{body}");
+    assert!(
+        body["refresh_failed"].is_string(),
+        "the dated partial a cache answer carries, a provider page would not: {body}"
+    );
+    // A replies call is provably held, whichever task took the hold:
+    // the unproven step reads behind its answer.
+    tokio::time::timeout(WAIT, arrived.notified())
+        .await
+        .expect("a replies read reached the held provider");
     release.notify_one();
 }
 
@@ -7057,6 +7078,10 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
     let mut d = deployment("page-route-step-back").await;
     d.fill_newest(5).await;
     d.clock.advance(2 * HOUR);
+    // `#2980 vibe-talk-at-once-tests-parallel-load`: hold the newest
+    // read's behind probe, so the row below the newest page cannot land
+    // before the step and turn its pending answer into a partial one.
+    let behind_held = d.chat.hold_next_fetch();
     let newest = ok(&d.state, &path(READ_CHANNEL, "/page?limit=5"), WRITE_TOKEN).await;
     assert_eq!(texts(&newest).len(), 5, "{newest}");
     let cursor = newest["next_before"]
@@ -7072,14 +7097,19 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
         .subscribe(&ChannelId(READ_CHANNEL.to_owned()), None);
     while subscription.receiver.try_recv().is_ok() {}
     let held = d.chat.hold_next_timeline();
-    let first = tokio::time::timeout(AT_ONCE, ok(&d.state, &step, WRITE_TOKEN))
+    // The release is unsent throughout, so answering pending proves the
+    // step did not wait for the walk; WAIT is a hang backstop (`#2980`).
+    let first = tokio::time::timeout(WAIT, ok(&d.state, &step, WRITE_TOKEN))
         .await
-        .expect("the step answers at once, the walk held");
+        .expect("the step answers while the walk is held");
     assert_eq!(first["older_pending"], true, "{first}");
     assert!(texts(&first).is_empty(), "{first}");
     assert_eq!(first["has_more"], true, "{first}");
     assert_eq!(first["next_before"], cursor.as_str(), "{first}");
-    held.entered.await.expect("the walk reached the provider");
+    tokio::time::timeout(WAIT, held.entered)
+        .await
+        .expect("the walk was begun")
+        .expect("the walk reached the provider");
     held.release.send(()).expect("the walk is still out");
     let event = older_event_for(&mut ended, &cursor).await;
     assert!(event.ok, "{event:?}");
@@ -7134,20 +7164,50 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
         .expect("a way further back")
         .to_owned();
     let step2 = path(READ_CHANNEL, &format!("/page?limit=5&before={cursor2}"));
+    // `#2980`: a read behind the landed answer may still hold the
+    // backward claim, on the provider this state had then. A step that
+    // meets it only registers as waiting, and that read landing
+    // publishes this cursor ok=true — the failing walk never starts.
+    // The claim is taken synchronously inside the landed request, so
+    // waiting for it to end here names the walk below as the only one.
+    quiet(
+        &d.state,
+        &RefreshKey::timeline_backward(
+            ChannelId(READ_CHANNEL.to_owned()),
+            TimelineView::Main,
+            None,
+        ),
+    )
+    .await;
+    // `#2980`, second half: the first walk's event is published when
+    // its offers are queued, not applied, so this cursor's row may
+    // not be in the file yet — and a step from an unheld cursor walks
+    // `fetch_page`, never the `fetch_timeline` scripted below.
+    // Quiescing the writer holds the row; nothing below it was ever
+    // offered, so the step still cannot be cache-answered.
+    settled(&d.state).await;
     let counting = std::sync::Arc::new(CountingChat::new(d.chat.clone()));
     d.state.replace_chat(counting.clone());
-    for _ in 0..4 {
-        counting.fail_next(
-            "fetch_timeline",
-            Some(TimelineView::Main),
-            vibe_talk::chat::ChatError::Transport("the walk is down".to_owned()),
-        );
-    }
-    let first2 = ok(&d.state, &step2, WRITE_TOKEN).await;
-    if first2["older_pending"] == true {
-        let event2 = older_event_for(&mut ended, &cursor2).await;
-        assert!(!event2.ok, "{event2:?}");
-    }
+    counting.fail_next(
+        "fetch_timeline",
+        Some(TimelineView::Main),
+        vibe_talk::chat::ChatError::Transport("the walk is down".to_owned()),
+    );
+    let walk_held = counting.hold_next("fetch_timeline");
+    let first2 = tokio::time::timeout(WAIT, ok(&d.state, &step2, WRITE_TOKEN))
+        .await
+        .expect("the step answers pending while the failing walk is held");
+    assert_eq!(first2["older_pending"], true, "{first2}");
+    tokio::time::timeout(WAIT, walk_held.entered)
+        .await
+        .expect("the failing walk was begun")
+        .expect("the failing walk reached the provider");
+    walk_held
+        .release
+        .send(())
+        .expect("the failing walk is still out");
+    let event2 = older_event_for(&mut ended, &cursor2).await;
+    assert!(!event2.ok, "{event2:?}");
     let backed_off = ok(&d.state, &step2, WRITE_TOKEN).await;
     assert!(texts(&backed_off).is_empty(), "{backed_off}");
     assert!(
@@ -7160,6 +7220,12 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
         backed_off["refresh_failed"].is_string(),
         "retry words: {backed_off}"
     );
+    assert_eq!(
+        counting.count("fetch_timeline"),
+        1,
+        "the backed-off step began no walk"
+    );
+    drop(behind_held);
 }
 
 #[tokio::test]

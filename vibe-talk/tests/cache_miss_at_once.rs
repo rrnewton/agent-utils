@@ -444,66 +444,68 @@ async fn a_forward_miss_claims_no_progress_and_publishes_the_change() {
         .await
         .expect("the behind read landed");
     d.writer_caught_up();
-    // The next read answers from the copy the behind read filled: at once,
-    // while any refresh behind it is still held upstream. Whether the
-    // schedule's period has run out by then — and a refresh started — is
-    // real time's business, not this test's verdict.
-    let refresh_held = d.chat.hold_next_timeline();
-    let landed = tokio::time::timeout(
-        WAIT,
-        ok(
-            &d.state,
-            "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=poll",
-        ),
-    )
-    .await
-    .expect("the landed read answered while upstream was held");
+    // `#2980 vibe-talk-at-once-tests-parallel-load`: the forward miss
+    // armed a one-shot retry task waiting for the schedule, and aging
+    // the schedule wakes it too. Under load it beat the poll below to
+    // the due slot, took a hold armed by read kind through
+    // `fetch_timeline_since` (which `reads` never counts), and the
+    // count at the end read 1. So: the behind read is finished first,
+    // the refresh is held by method (the retry can never take it), and
+    // age-and-poll repeats until a poll provably starts the timeline
+    // claim — a poll that starts nothing took a kept page or lost the
+    // due slot to that retry, and neither obstacle stands twice.
+    let timeline = RefreshKey::timeline(chan(), TimelineView::Flat, None, 50);
+    d.claim_free(timeline.clone()).await;
+    let mut refresh_held = d.counting.hold_next("fetch_timeline");
+    let poll = "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=poll";
+    let landed = tokio::time::timeout(WAIT, ok(&d.state, poll))
+        .await
+        .expect("the landed read answered while upstream was held");
     assert!(texts(&landed).contains(&"a two".to_owned()), "{landed}");
-    // The kept answer is spent, the behind read's claim is waited out, and
-    // the schedule is aged due: the next poll starts its refresh, holds it
-    // upstream, and still answers from the copy at once.
-    d.claim_free(RefreshKey::timeline(chan(), TimelineView::Flat, None, 50))
-        .await;
-    d.state.refresh_schedule.age(Duration::from_secs(3600));
-    let again = tokio::time::timeout(
-        WAIT,
-        ok(
-            &d.state,
-            "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=poll",
-        ),
-    )
-    .await
-    .expect("the second poll answered while its refresh was held");
-    assert!(texts(&again).contains(&"a two".to_owned()), "{again}");
+    if d.state.message_cache.refresh_running(&timeline) {
+        // The kept page expired and the schedule was already due: this
+        // poll started the held refresh itself. Drain it, so the aged
+        // refresh below is its own read.
+        tokio::time::timeout(WAIT, refresh_held.entered)
+            .await
+            .expect("the landed poll's refresh was begun")
+            .expect("the landed poll's refresh reached upstream");
+        let _ = refresh_held.release.send(());
+        d.claim_free(timeline.clone()).await;
+        refresh_held = d.counting.hold_next("fetch_timeline");
+    }
+    let baseline = d.reads(TimelineView::Flat);
+    let mut started = false;
+    for _ in 0..4 {
+        d.state.refresh_schedule.age(Duration::from_secs(3600));
+        let body = tokio::time::timeout(WAIT, ok(&d.state, poll))
+            .await
+            .expect("an aged poll answered from the copy");
+        assert!(texts(&body).contains(&"a two".to_owned()), "{body}");
+        // The claim is taken synchronously inside the request, and no
+        // background task here claims the timeline key, so a standing
+        // claim is the refresh this poll started.
+        if d.state.message_cache.refresh_running(&timeline) {
+            started = true;
+            break;
+        }
+    }
+    assert!(started, "an aged poll started the timeline refresh");
     tokio::time::timeout(WAIT, refresh_held.entered)
         .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "refresh never entered: reads={} timeline_claim={} forward_claim={} due={} again={again}",
-                d.reads(TimelineView::Flat),
-                d.state.message_cache.refresh_running(&RefreshKey::timeline(
-                    chan(),
-                    TimelineView::Flat,
-                    None,
-                    50
-                )),
-                d.state
-                    .message_cache
-                    .refresh_running(&RefreshKey::timeline_forward(
-                        chan(),
-                        TimelineView::Flat,
-                        None
-                    )),
-                d.state
-                    .refresh_schedule
-                    .is_due(&RefreshKey::view(chan(), TimelineView::Flat, None)),
-            )
-        })
+        .expect("the aged refresh was begun")
         .expect("the aged schedule's refresh reached upstream");
+    let while_held = tokio::time::timeout(WAIT, ok(&d.state, poll))
+        .await
+        .expect("the copy answered with the refresh provably held upstream");
+    assert!(
+        texts(&while_held).contains(&"a two".to_owned()),
+        "{while_held}"
+    );
     assert_eq!(
         d.reads(TimelineView::Flat),
-        2,
-        "the aged schedule refreshed"
+        baseline + 1,
+        "one aged timeline refresh"
     );
     let _ = refresh_held.release.send(());
 }
