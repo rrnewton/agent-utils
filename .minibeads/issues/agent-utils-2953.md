@@ -123,6 +123,24 @@ Both editions apply the same parsing rule where both parse binds.
   posts nothing, a bare legacy replay creates no binding, and a
   directory answer that changes between commit and replay cannot
   flip a committed collision into a binding on replay.
+- The replay no-op covers every `!` command, not only mention
+  binds. Re-deriving a command's effects from the post-batch state
+  is unsound for any interleaving in the batch: a bind followed by
+  `!end` in one batch leaves an ended binding, so a re-run end
+  finds no target and posts "not bound" under the original end
+  post's deterministic operation ID — a different body under a
+  reused ID, which the Slack helper ledger rejects as an operation
+  conflict, wedging the bang-post queue. Seeding in-batch
+  candidates from guard-matched binds cannot repair the end of a
+  binding opened in an earlier batch, and ended records name no
+  ending message, so that case cannot be told apart from an end
+  of an unbound thread. Skipping every guard-matched command is
+  sound because admission writes the bang post files and the
+  thread bindings before the checkpoint that stores the guard, so
+  the guard match proves the effects are already durable: replay
+  posts nothing and changes no binding state for bind-then-end,
+  bind-end-bind, plain and mention binds alike, and end-only
+  batches.
 - Cross-version message comparison is one-sided (equal, or equal
   after stripping one side), because stripping is not idempotent
   when the bind message itself starts with a mention-bind token.

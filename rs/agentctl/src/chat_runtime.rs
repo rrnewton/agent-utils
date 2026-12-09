@@ -9682,25 +9682,52 @@ impl BridgeState {
                         }
                         continue;
                     }
-                    // A mention bind already handled in the batch at the
+                    // A `!` command already handled in the batch at the
                     // current cursor is a replay no-op: its boundary
                     // guard matches this message under the canonical
                     // fingerprint admission computes now, or under the
                     // legacy unstripped fingerprint a pre-#2953 bridge
-                    // stored. The guard match itself is the skip
-                    // condition, not fingerprint presence: a bare bind
-                    // (no message) stores no request and strips nothing,
-                    // so it has no legacy fingerprint, yet re-running
-                    // its resolution against the now-bound thread would
-                    // post an already-bound notice the original ack
-                    // never carried, and a directory answer that changed
-                    // since the commit could flip a collision into a
-                    // binding whose message the replay then clears.
-                    // Do not re-run its bind, bang answer, or delivery.
+                    // stored. The guard exists only once the batch's
+                    // checkpoint was written, and admission writes the
+                    // bang post files and the thread bindings before
+                    // that checkpoint, so a guard match proves every
+                    // effect of the command — its post, its binding,
+                    // its ending — is already durable. Re-deriving
+                    // those effects from the post-batch state is
+                    // unsound, because the in-batch timeline cannot be
+                    // reconstructed from the final state: a bind
+                    // followed by `!end` in one batch leaves an ended
+                    // binding, so a re-run end finds no target and
+                    // posts "not bound" under the original end post's
+                    // deterministic operation ID, a different body
+                    // under a reused ID that the Slack helper ledger
+                    // rejects, wedging the bang-post queue; a re-run
+                    // bare bind would ack again and resurrect a
+                    // candidate the merge then duplicates. Seeding
+                    // in-batch candidates from guard-matched binds
+                    // cannot repair this: an end of a binding opened
+                    // in an earlier batch has no in-batch bind to
+                    // seed from, and ended records name no ending
+                    // message, so several ended bindings of one
+                    // thread cannot be told apart from an end of an
+                    // unbound thread. Skipping every guard-matched
+                    // command is the replay that posts nothing and
+                    // changes no binding state for any interleaving
+                    // of binds, ends, and messages. It also keeps the
+                    // mention-bind guarantees: no already-bound notice
+                    // the original ack never carried, and a directory
+                    // answer that changed since the commit cannot
+                    // flip a collision into a binding. The guard match
+                    // itself is the skip condition, not fingerprint
+                    // presence: a bare bind (no message) stores no
+                    // request and strips nothing, so it has no legacy
+                    // fingerprint, yet its guard still matches. The
+                    // message stays in `candidate_messages`, so the
+                    // boundary authority check below still verifies
+                    // the replay. Do not re-run its bind, ending,
+                    // bang answer, or delivery.
                     if checkpoint.cursor.as_deref() == Some(batch.cursor().as_str())
-                        && self.config.outbound_enabled
-                        && self.config.allowed_senders.contains(&source.sender_id)
-                        && bang::parse_mention_bind(message.text()).is_some()
+                        && bang::parse_bang(message.text()).is_some()
                     {
                         let canonical_fingerprint = saved_message_fingerprint(&source)?;
                         if checkpoint.boundary_messages.iter().any(|guard| {
@@ -27326,6 +27353,98 @@ pub(crate) mod tests {
         .expect("bang delivery")
     }
 
+    /// One batch carrying several owner messages in the `bang1` thread,
+    /// in order, with message IDs `{id}1`, `{id}2`, and so on.
+    fn bang_batch_multi(sequence: u64, id: &str, texts: &[&str]) -> DeliveryBatch {
+        let events = texts
+            .iter()
+            .enumerate()
+            .map(|(index, text)| {
+                let message = InboundMessage::new(
+                    ChannelId::new("spaces/example").expect("channel"),
+                    MessageId::new(format!("spaces/example/messages/{id}{}", index + 1))
+                        .expect("message"),
+                    ThreadId::new("spaces/example/threads/bang1").expect("thread"),
+                    SenderId::new("users/owner").expect("sender"),
+                    *text,
+                    "2026-09-21T12:00:00Z",
+                    index > 0,
+                )
+                .expect("normalized message");
+                CommittableEvent::message_created(message)
+            })
+            .collect();
+        DeliveryBatch::new(
+            EventSequence::new(sequence).expect("sequence"),
+            ProviderCursor::new(format!("cursor-{id}")).expect("cursor"),
+            DeliveryId::new(format!("delivery-{id}")).expect("delivery"),
+            events,
+        )
+        .expect("bang delivery")
+    }
+
+    /// Every stored bang post as an operation-ID-to-body map.
+    fn stored_bang_posts(root: &Path) -> BTreeMap<String, String> {
+        let mut posts = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir(root.join("bang-posts")) {
+            for entry in entries.flatten() {
+                let post: BangPost =
+                    read_document(&entry.path(), MAX_REQUEST_RECORD_BYTES).unwrap();
+                posts.insert(post.operation_id, post.body);
+            }
+        }
+        posts
+    }
+
+    /// Replaying a committed batch at the current cursor is a no-op:
+    /// it returns no posts and no bindings, the stored posts and the
+    /// binding file are byte-for-byte what the commit left, and once
+    /// the stored posts have been flushed (sent and deleted) a replay
+    /// recreates none of them. A recreated post would reuse its
+    /// deterministic operation ID, and a body regenerated from the
+    /// post-batch state can differ from the original body under that
+    /// ID, which the Slack helper ledger rejects as an operation
+    /// conflict, wedging the bang-post queue.
+    fn assert_replay_noop(state: &BridgeState, root: &Path, batch: &DeliveryBatch) {
+        let posts_before = stored_bang_posts(root);
+        let bindings_before = fs::read(root.join("thread-bindings.json")).unwrap_or_default();
+        let requests_before = state.request_keys().unwrap();
+        let replay = state.admit_batch(batch).unwrap();
+        assert!(replay.new_request_keys.is_empty(), "{replay:?}");
+        assert!(replay.new_bindings.is_empty(), "{replay:?}");
+        assert!(
+            replay.bang_posts.is_empty(),
+            "replay posts nothing new: {:?}",
+            replay.bang_posts
+        );
+        assert_eq!(stored_bang_posts(root), posts_before, "stored posts stand");
+        assert_eq!(
+            fs::read(root.join("thread-bindings.json")).unwrap_or_default(),
+            bindings_before,
+            "binding state stands"
+        );
+        assert_eq!(state.request_keys().unwrap(), requests_before);
+        for entry in fs::read_dir(root.join("bang-posts")).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let replay = state.admit_batch(batch).unwrap();
+        assert!(
+            replay.bang_posts.is_empty(),
+            "flushed replay posts nothing new: {:?}",
+            replay.bang_posts
+        );
+        assert!(
+            stored_bang_posts(root).is_empty(),
+            "flushed replay recreates no post: {:?}",
+            stored_bang_posts(root)
+        );
+        assert_eq!(
+            fs::read(root.join("thread-bindings.json")).unwrap_or_default(),
+            bindings_before,
+            "binding state stands after flush"
+        );
+    }
+
     fn bang_registry(name: &str) -> PathBuf {
         let registry = temporary(name);
         fs::create_dir_all(registry.join("agents")).unwrap();
@@ -28651,6 +28770,208 @@ fi"#
         let stored_help: BangPost =
             read_document(&state.bang_post_path(&help_id), MAX_REQUEST_RECORD_BYTES).unwrap();
         assert_eq!(stored_help.body, bang::HELP_TEXT);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_then_end_same_batch_replay_posts_nothing() {
+        // A bare mention bind and `!end` in one batch: the commit
+        // posts the bind ack and "Binding to ... ended" under the
+        // end message's deterministic operation ID, and the binding
+        // ends. On replay the committed binding is already ended,
+        // so re-deriving the end from current state would post
+        // "This thread is not bound" under that same operation ID —
+        // a different body under a reused ID, which the Slack
+        // helper ledger rejects. The replay must post nothing.
+        let registry = mention_registry(
+            "bang-mention-bind-end-replay-registry",
+            &["orbit-example-lane"],
+        );
+        let root = temporary("bang-mention-bind-end-replay");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch_multi(1, "seq1", &["!<@U0ORBIT001>-example-lane", "!end"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.bang_posts.len(), 2);
+        let end_id = bang::bang_operation_id("spaces/example", "spaces/example/messages/seq12");
+        let end_post = admission
+            .bang_posts
+            .iter()
+            .find(|post| post.operation_id == end_id)
+            .expect("end post");
+        assert!(
+            end_post
+                .body
+                .contains("Binding to orbit-example-lane ended"),
+            "{}",
+            end_post.body
+        );
+        let committed_posts: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        assert_eq!(stored_bang_posts(&root), committed_posts);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].state, "ended");
+        assert_replay_noop(&state, &root, &batch);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_with_message_then_end_same_batch_replay_posts_nothing() {
+        // The with-message form: the bind's request record makes the
+        // bind itself replay-safe, but the same-batch `!end` still
+        // re-derives from the ended binding unless the replay is a
+        // no-op at the shared level.
+        let registry = mention_registry(
+            "bang-mention-msg-end-replay-registry",
+            &["orbit-example-lane"],
+        );
+        let root = temporary("bang-mention-msg-end-replay");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch_multi(
+            1,
+            "seq1",
+            &["!<@U0ORBIT001>-example-lane hello orbit", "!end"],
+        );
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.new_request_keys.len(), 1);
+        assert_eq!(admission.bang_posts.len(), 2);
+        assert!(
+            admission.bang_posts[1]
+                .body
+                .contains("Binding to orbit-example-lane ended"),
+            "{}",
+            admission.bang_posts[1].body
+        );
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        assert_replay_noop(&state, &root, &batch);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_plain_bind_with_message_then_end_same_batch_replay_posts_nothing() {
+        // The plain `!@NAME <message>` form has the identical flaw:
+        // the request record skips the bind on replay, so no
+        // in-batch candidate remains for the `!end` to end.
+        let registry = bang_registry("bang-plain-bind-end-replay-registry");
+        let root = temporary("bang-plain-bind-end-replay");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch_multi(1, "seq1", &["!@worker hello worker", "!end"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.new_request_keys.len(), 1);
+        assert_eq!(admission.bang_posts.len(), 2);
+        let end_id = bang::bang_operation_id("spaces/example", "spaces/example/messages/seq12");
+        let end_post = admission
+            .bang_posts
+            .iter()
+            .find(|post| post.operation_id == end_id)
+            .expect("end post");
+        assert!(
+            end_post.body.contains("Binding to worker ended"),
+            "{}",
+            end_post.body
+        );
+        let committed_posts: BTreeMap<String, String> = admission
+            .bang_posts
+            .iter()
+            .map(|post| (post.operation_id.clone(), post.body.clone()))
+            .collect();
+        assert_eq!(stored_bang_posts(&root), committed_posts);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        assert_replay_noop(&state, &root, &batch);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_bind_end_bind_same_batch_replay_posts_nothing() {
+        // Bind, end, bind again in one batch. In-batch candidates
+        // stay active until the merge, so the second bind sees the
+        // first binding and posts no second ack; the merge ends
+        // the one binding. A replay that re-ran the binds would
+        // resurrect an active binding (or ack again) unless the
+        // end also re-ran against a seeded candidate.
+        let registry = bang_registry("bang-bind-end-bind-replay-registry");
+        let root = temporary("bang-bind-end-bind-replay");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch_multi(1, "seq1", &["!@worker", "!end", "!@worker"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.bang_posts.len(), 2);
+        assert!(
+            admission.bang_posts[1]
+                .body
+                .contains("Binding to worker ended"),
+            "{}",
+            admission.bang_posts[1].body
+        );
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].state, "ended");
+        assert_replay_noop(&state, &root, &batch);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].state, "ended");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_end_only_batch_replay_posts_nothing() {
+        // The binding was opened in an earlier batch, so the
+        // end-only batch commits with the binding already ended on
+        // disk. No in-batch bind exists to seed a candidate from:
+        // only treating the guard-matched `!end` itself as handled
+        // keeps its replay from posting "not bound" under the
+        // original end post's operation ID.
+        let registry = bang_registry("bang-end-only-replay-registry");
+        let root = temporary("bang-end-only-replay");
+        let state = BridgeState::initialize(&root, config())
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let bind = state
+            .admit_batch(&bang_batch_multi(1, "seq1", &["!@worker hello worker"]))
+            .unwrap();
+        assert_eq!(bind.new_bindings.len(), 1);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "active");
+        let batch = bang_batch_multi(2, "seq2", &["!end"]);
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(
+            admission.bang_posts[0]
+                .body
+                .contains("Binding to worker ended"),
+            "{}",
+            admission.bang_posts[0].body
+        );
+        assert_eq!(
+            admission.bang_posts[0].operation_id,
+            bang::bang_operation_id("spaces/example", "spaces/example/messages/seq21")
+        );
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
+        assert_replay_noop(&state, &root, &batch);
+        assert_eq!(state.thread_bindings().unwrap()[0].state, "ended");
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
     }
