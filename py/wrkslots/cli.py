@@ -94207,7 +94207,7 @@ def _assert_ownerless_salvage_reachable(
             facts.remote_authority,
             network_authority=facts.network_authority,
         )
-        if _REMOTE_PROOF_SCOPE.get() is not None:
+        if _REMOTE_PROOF_SCOPE.get():
             # A proof apply proves coverage before anything is
             # recorded (#1876): a dirty checkout would need a push,
             # and an uncovered HEAD must refuse here, not after the

@@ -130,7 +130,7 @@ fn assert_remote_proof_fresh(proof: &RemoteProof) -> Result<()> {
         .map(|span| span.as_secs() as i64)
         .unwrap_or_default();
     let age = (now - captured.timestamp()) as f64;
-    if age < -60.0 || age > 600.0 {
+    if !(-60.0..=600.0).contains(&age) {
         return Err(format!(
             "remote proof captured at {} is {age:.0} seconds old; a proof must \
              be under 600 seconds old and not from the future; capture a fresh \

@@ -2778,16 +2778,16 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 } else {
                     crate::remove_write::IgnoredMode::Refuse
                 };
-                match crate::remove_write::remove_slot(
-                    root.as_deref(),
-                    machine.as_deref(),
-                    &slot,
+                match crate::remove_write::remove_slot(crate::remove_write::RemoveSlotRequest {
+                    root: root.as_deref(),
+                    machine_override: machine.as_deref(),
+                    slot: &slot,
                     coordinator_pid,
                     expected_generation,
                     ignored_mode,
-                    archive_unresolvable_private_history,
-                    &remote_proof,
-                ) {
+                    allow_unresolvable: archive_unresolvable_private_history,
+                    remote_proof_paths: &remote_proof,
+                }) {
                     Ok(value) => {
                         println!(
                             "{}",

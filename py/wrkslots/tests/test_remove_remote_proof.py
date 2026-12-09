@@ -169,3 +169,69 @@ def test_remove_remote_proof_refuses_validation_removal(
         _remove(project, "--validate-complete", "--remote-proof", str(proof)) == 3
     )
     assert target.exists()
+
+
+def test_ownerless_salvage_reachable_dirty_refuses_only_under_proof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty proof scope is no proof: dirty salvage stays reachable.
+
+    The scope holds a tuple of proofs (empty outside a proof apply);
+    the dirty-worktree refusal belongs to proof applies only, so an
+    ordinary ownerless recovery over a dirty tree must not refuse.
+    """
+
+    from types import SimpleNamespace
+
+    facts = SimpleNamespace(
+        dirty=True,
+        head="a" * 40,
+        remote_authority=SimpleNamespace(),
+        network_authority=SimpleNamespace(),
+    )
+    monkeypatch.setattr(
+        wrkslots, "_checkout_remote_unchanged", lambda *a, **k: True
+    )
+    monkeypatch.setattr(
+        wrkslots, "_submodule_salvage_checkouts", lambda *a, **k: []
+    )
+    monkeypatch.setattr(wrkslots, "_salvage_candidate", lambda *a, **k: facts)
+
+    class _Vcs:
+        def remote_heads_containing(self, *a: object, **k: object) -> list[str]:
+            return ["refs/heads/main"]
+
+        def assert_remote_authority(self, *a: object, **k: object) -> None:
+            return None
+
+    authorization = SimpleNamespace(
+        path="/project/worktrees/ownerless",
+        recorded_at="2026-12-09T00:00:00Z",
+        branch="suite/one",
+    )
+    checkout_stub = SimpleNamespace(name="worktree", remote="origin")
+    path = Path("/project/worktrees/ownerless")
+
+    wrkslots._assert_ownerless_salvage_reachable(
+        SimpleNamespace(),  # type: ignore[arg-type]
+        authorization,  # type: ignore[arg-type]
+        checkout_stub,  # type: ignore[arg-type]
+        _Vcs(),  # type: ignore[arg-type]
+        path,
+    )
+
+    proof = wrkslots._RemoteProof(
+        url=_URL,
+        captured_at=wrkslots._utc_now(),
+        refs={"refs/heads/main": "a" * 40},
+        sha256="0" * 64,
+    )
+    with wrkslots._remote_proof_scope((proof,)):
+        with pytest.raises(wrkslots.Refusal, match="is dirty"):
+            wrkslots._assert_ownerless_salvage_reachable(
+                SimpleNamespace(),  # type: ignore[arg-type]
+                authorization,  # type: ignore[arg-type]
+                checkout_stub,  # type: ignore[arg-type]
+                _Vcs(),  # type: ignore[arg-type]
+                path,
+            )

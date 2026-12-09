@@ -5591,17 +5591,32 @@ fn prepare_remove(
     })
 }
 
+/// One `remove` request: who asks, which slot generation they
+/// judged, and how ignored files, unresolvable history, and caller
+/// remote proofs (#2947) are handled.
+pub(crate) struct RemoveSlotRequest<'a> {
+    pub(crate) root: Option<&'a Path>,
+    pub(crate) machine_override: Option<&'a str>,
+    pub(crate) slot: &'a str,
+    pub(crate) coordinator_pid: i64,
+    pub(crate) expected_generation: i64,
+    pub(crate) ignored_mode: IgnoredMode,
+    pub(crate) allow_unresolvable: bool,
+    pub(crate) remote_proof_paths: &'a [PathBuf],
+}
+
 /// Remove and archive the named slot.
-pub(crate) fn remove_slot(
-    root: Option<&Path>,
-    machine_override: Option<&str>,
-    slot: &str,
-    coordinator_pid: i64,
-    expected_generation: i64,
-    ignored_mode: IgnoredMode,
-    allow_unresolvable: bool,
-    remote_proof_paths: &[PathBuf],
-) -> Result<Value> {
+pub(crate) fn remove_slot(request: RemoveSlotRequest<'_>) -> Result<Value> {
+    let RemoveSlotRequest {
+        root,
+        machine_override,
+        slot,
+        coordinator_pid,
+        expected_generation,
+        ignored_mode,
+        allow_unresolvable,
+        remote_proof_paths,
+    } = request;
     require_fixture()?;
     let proofs: Vec<crate::finish_write::RemoteProof> = remote_proof_paths
         .iter()
