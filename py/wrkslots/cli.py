@@ -791,12 +791,15 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "Root for per-slot build cache roots (#2946 slot-build-cache-roots): each slot "
         "builds under <root>/<project>/<slot>/ (CARGO_TARGET_DIR=<root>/cargo). Absent "
         "means WRKSLOTS_BUILD_CACHE_ROOT, else ~/agent_scratch/targets when ~/agent_scratch "
-        "exists, else no build cache roots. List the key in ignorable_keys so an older "
+        "exists, else no build cache roots. The value 'none' (or "
+        "WRKSLOTS_BUILD_CACHE_ROOT=none) disables derivation entirely: the rollback "
+        "switch. List the key in ignorable_keys so an older "
         "wrkslots ignores it instead of refusing."
     ),
     "kache": (
         "Shared kache compiler cache for slot builds (#2946): 'opt-in' exports "
-        "RUSTC_WRAPPER with KACHE_RUSTC_PATH_NORMALIZE=0 and KACHE_CC_PATH_NORMALIZE=0 "
+        "RUSTC_WRAPPER with KACHE_RUSTC_PATH_NORMALIZE=0, KACHE_CC_PATH_NORMALIZE=0 and "
+        "KACHE_BUILD_SCRIPT_CACHE=0 "
         "while the kache-engine-449 "
         "daemon unit is active (inactive means uncached builds); absent or 'off' never "
         "wraps rustc. Toggling kache on a slot requires clean-caches first (cargo does "
@@ -1735,6 +1738,9 @@ class Config:
     #: Per-slot build cache root base (#2946); None derives from the
     #: environment or ~/agent_scratch at use time.
     build_cache_root: Path | None = None
+    #: build_cache_root: "none" disables derivation entirely (#2946
+    #: rollback switch); WRKSLOTS_BUILD_CACHE_ROOT=none does the same.
+    build_cache_root_off: bool = False
     #: Shared kache compiler cache: "off" (absent) or "opt-in" (#2946).
     kache: str = "off"
     post_provision_hooks: tuple[str, ...] = ()
@@ -6000,7 +6006,8 @@ def _load_config(
                 raw["proc_scan_bound_seconds"], "configuration.proc_scan_bound_seconds"
             )
         ),
-        build_cache_root=_parse_build_cache_root(raw, root),
+        build_cache_root=_parse_build_cache_root(raw, root)[0],
+        build_cache_root_off=_parse_build_cache_root(raw, root)[1],
         kache=_parse_kache(raw),
         slot_representation=_parse_slot_representation(raw),
         image_settings=_parse_image_settings(raw),
@@ -6141,9 +6148,13 @@ def _build_cache_base(config: "Config") -> Path | None:
     WRKSLOTS_BUILD_CACHE_ROOT, then ~/agent_scratch/targets when the
     scratch tree exists, else None (feature off)."""
 
+    if config.build_cache_root_off:
+        return None
     if config.build_cache_root is not None:
         return config.build_cache_root
     env = os.environ.get("WRKSLOTS_BUILD_CACHE_ROOT")
+    if env == "none":
+        return None
     if env:
         return Path(env)
     scratch = Path.home() / "agent_scratch"
@@ -6211,6 +6222,7 @@ def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
         env["RUSTC_WRAPPER"] = _kache_wrapper()
         env["KACHE_RUSTC_PATH_NORMALIZE"] = "0"
         env["KACHE_CC_PATH_NORMALIZE"] = "0"
+        env["KACHE_BUILD_SCRIPT_CACHE"] = "0"
     return env
 
 
@@ -6240,18 +6252,21 @@ def _assert_kache_mode(config: "Config", slot: str) -> None:
     marker.write_text(want + "\n", encoding="utf-8")
 
 
-def _parse_build_cache_root(raw: Mapping[str, object], root: Path) -> Path | None:
+def _parse_build_cache_root(
+    raw: Mapping[str, object], root: Path
+) -> tuple[Path | None, bool]:
+    """(base, off): "none" is the explicit rollback switch (#2946)."""
+
     value = raw.get("build_cache_root")
     if value is None:
-        return None
+        return None, False
+    text = _as_str(value, "configuration.build_cache_root")
+    if text == "none":
+        return None, True
     expanded = Path(
-        sandbox.expand_path(
-            _as_str(value, "configuration.build_cache_root"),
-            str(Path.home()),
-            getpass.getuser(),
-        )
+        sandbox.expand_path(text, str(Path.home()), getpass.getuser())
     )
-    return expanded if expanded.is_absolute() else root / expanded
+    return (expanded if expanded.is_absolute() else root / expanded), False
 
 
 def _parse_kache(raw: Mapping[str, object]) -> str:

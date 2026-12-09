@@ -2046,6 +2046,11 @@ pub(crate) fn child_environment(
                     "0".to_string(),
                 );
                 env_set(&mut environment, "KACHE_CC_PATH_NORMALIZE", "0".to_string());
+                env_set(
+                    &mut environment,
+                    "KACHE_BUILD_SCRIPT_CACHE",
+                    "0".to_string(),
+                );
             }
         }
     }

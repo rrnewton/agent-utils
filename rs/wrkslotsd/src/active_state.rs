@@ -71,9 +71,14 @@ impl Cfg {
     /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
     /// `_slot_build_cache_root`. None when the feature is off.
     pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
+        // "none" is the explicit rollback switch (#2946).
+        if self.build_cache_root.as_deref() == Some(Path::new("none")) {
+            return None;
+        }
         let base = match &self.build_cache_root {
             Some(root) => root.clone(),
             None => match std::env::var_os("WRKSLOTS_BUILD_CACHE_ROOT") {
+                Some(value) if value == "none" => return None,
                 Some(value) if !value.is_empty() => PathBuf::from(value),
                 _ => {
                     let home = std::env::var_os("HOME")?;

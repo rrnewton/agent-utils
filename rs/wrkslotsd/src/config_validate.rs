@@ -1711,6 +1711,9 @@ pub(crate) fn validate_eden_hand_unit_patterns(value: &Value) -> Result<Vec<Stri
 /// The configured Eden probe slice (#2758): a plain slice unit name.
 pub(crate) fn validate_build_cache_root(value: &Value, root: &Path) -> Result<String> {
     let raw = as_str(value, "configuration.build_cache_root")?;
+    if raw == "none" {
+        return Ok(raw.to_owned());
+    }
     let home = std::env::var("HOME").unwrap_or_default();
     let user = std::env::var("USER").unwrap_or_default();
     let expanded = crate::sandbox_state::expand_path(raw, &home, &user);

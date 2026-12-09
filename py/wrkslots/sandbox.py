@@ -987,6 +987,7 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
             environment["RUSTC_WRAPPER"] = view.kache_wrapper
             environment["KACHE_RUSTC_PATH_NORMALIZE"] = "0"
             environment["KACHE_CC_PATH_NORMALIZE"] = "0"
+            environment["KACHE_BUILD_SCRIPT_CACHE"] = "0"
     for key, value in settings.env:
         environment[key] = _expand_home(value, home)
     return environment

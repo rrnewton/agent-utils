@@ -82,6 +82,19 @@ def test_rust_remove_deletes_root(tmp_path: Path) -> None:
     assert not root.exists()
 
 
+def test_rust_none_disables_root(tmp_path: Path) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + 'build_cache_root: "none"\n',
+        encoding="utf-8",
+    )
+    assert create(project, slot="slot01", agent="agent-1", branch="suite/one").returncode == 0
+    result = _rust(project, "status", "--slot", "slot01", "--format", "json")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert '"build_cache_root": null' in result.stdout
+
+
 def test_rust_config_accepts_keys(tmp_path: Path) -> None:
     project, _root = _project_with_cache(tmp_path)
     result = _rust(project, "status")

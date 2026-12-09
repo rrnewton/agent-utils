@@ -66,6 +66,28 @@ def test_kache_opt_in_requires_daemon(
     assert env["RUSTC_WRAPPER"] == cli._kache_wrapper()
     assert env["KACHE_RUSTC_PATH_NORMALIZE"] == "0"
     assert env["KACHE_CC_PATH_NORMALIZE"] == "0"
+    assert env["KACHE_BUILD_SCRIPT_CACHE"] == "0"
+
+
+def test_none_disables_derivation(tmp_path: Path) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    config_path = project / ".wrkslots.yml"
+    config_path.write_text(
+        config_path.read_text(encoding="utf-8") + 'build_cache_root: "none"\n',
+        encoding="utf-8",
+    )
+    config = cli._load_config(str(project), "testhost")
+    assert cli._slot_build_cache_root(config, "slot01") is None
+    assert cli._slot_build_cache_env(config, "slot01") == {}
+
+
+def test_env_none_disables_derivation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project, _repository, _remote = make_project(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", "none")
+    assert cli._slot_build_cache_root(config, "slot01") is None
 
 
 def test_kache_mode_change_refuses(
@@ -135,6 +157,7 @@ def test_child_environment_exports(tmp_path: Path) -> None:
     assert env["RUSTC_WRAPPER"] == "kache"
     assert env["KACHE_RUSTC_PATH_NORMALIZE"] == "0"
     assert env["KACHE_CC_PATH_NORMALIZE"] == "0"
+    assert env["KACHE_BUILD_SCRIPT_CACHE"] == "0"
 
 
 def test_status_reports_root(tmp_path: Path) -> None:
