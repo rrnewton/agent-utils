@@ -268,9 +268,11 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = 0; }")
     page.click("#read-aloud")
     viewport = page.viewport_size
-    tap_first = (lambda: page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')) if (
-        viewport is not None and viewport["width"] < 600) else (
-        lambda: page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body'))
+    def tap_first() -> None:
+        if viewport is not None and viewport["width"] < 600:
+            page.tap(f'#discord-log > li[data-id="{IDS[0]}"] .body')
+        else:
+            page.click(f'#discord-log > li[data-id="{IDS[0]}"] .body')
     try:
         page.wait_for_selector(f'#discord-log > li[data-reading="true"][data-id="{IDS[0]}"]', timeout=3000)
     except Exception:
