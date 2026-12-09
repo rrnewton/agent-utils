@@ -154,8 +154,9 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
                 "user name and home") from None
         user = entry.pw_name if user is None else user
         home = Path(entry.pw_dir) if home is None else home
-    # These three values land unquoted in shebangs and unit lines.
-    for label, value in (("python", str(python)), ("home", str(home))):
+    # These values land unquoted in shebangs and unit lines.
+    for label, value in (("python", str(python)), ("home", str(home)),
+                         ("image", str(image)), ("mount", str(mount))):
         if not re.fullmatch(r"/[A-Za-z0-9_./+@-]+", value):
             raise ScratchError(f"install {label} {value!r} must be a plain "
                                "absolute path with no space or unit specifier")
@@ -250,16 +251,31 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
      {CLI_PATH} list
      {CLI_PATH} reap
 
-6. Timer units a human enables. The image must be mounted at boot by a
-   human-owned mount unit or fstab entry first, with
-   loop,compress=zstd:3,noatime,nosuid,nodev; nothing here mounts it on
-   ordinary calls. User= is load-bearing: without it the system unit runs
-   as root, sudo sets SUDO_UID=0, and the helper refuses every reap.
-   HOME and a PATH naming the served user's own bin directories let the
-   reaper find agentctl for warnings:
+6. Units a human installs in /etc/systemd/system (root:root 0644) and
+   enables. Nothing here mounts the image on ordinary calls: the
+   pinned mount service does at boot, and the reaper requires it, so a
+   Persistent timer catch-up cannot race the mount. The guarded
+   ExecStart succeeds as active when the init mount is already active;
+   ExecStop unmounts. User= is load-bearing: without it the system
+   unit runs as root, sudo sets SUDO_UID=0, and the helper refuses
+   every reap. HOME and a PATH naming the served user's own bin
+   directories let the reaper find agentctl for warnings:
+   agent-scratch-mount.service:
+     [Unit]
+     Description=Agent scratch mount
+     After=local-fs.target
+     [Service]
+     Type=oneshot
+     RemainAfterExit=yes
+     ExecStart=/bin/sh -c '/usr/bin/mountpoint -q {mount} || /usr/bin/mount -o loop,compress=zstd:3,noatime,nosuid,nodev {image} {mount}'
+     ExecStop=/usr/bin/umount {mount}
+     [Install]
+     WantedBy=multi-user.target
    agent-scratch-reap.service:
      [Unit]
      Description=Reap expired scratch reservations
+     After=agent-scratch-mount.service
+     Requires=agent-scratch-mount.service
      [Service]
      Type=oneshot
      User={user}
@@ -274,6 +290,13 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
      Persistent=true
      [Install]
      WantedBy=timers.target
+   Then, in order: systemctl daemon-reload; systemd-analyze verify
+   agent-scratch-mount.service agent-scratch-reap.service
+   agent-scratch-reap.timer; systemctl enable --now
+   agent-scratch-mount.service (a no-op while the init mount is
+   active); one applied systemctl start agent-scratch-reap.service,
+   inspected; only then systemctl enable --now
+   agent-scratch-reap.timer.
 """
 
 

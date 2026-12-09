@@ -831,6 +831,25 @@ def test_cli_human_gates_plan_and_root_proof(
         "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" in lines
     assert "ExecStart=/usr/local/bin/agent-scratch reap " \
         "--apply --format json" in lines
+    # The mount is a pinned unit, not a delegation: its guarded start is
+    # a no-op success while the init mount is active, and the reaper
+    # requires it, so a Persistent timer catch-up cannot race the mount.
+    assert "human-owned mount unit or fstab entry" not in plan
+    assert "agent-scratch-mount.service:" in lines
+    assert "After=local-fs.target" in lines
+    assert "RemainAfterExit=yes" in lines
+    assert "ExecStart=/bin/sh -c '/usr/bin/mountpoint -q " \
+        "/mnt/agent-scratch || /usr/bin/mount -o " \
+        "loop,compress=zstd:3,noatime,nosuid,nodev " \
+        "/var/lib/agent-scratch/scratch.btrfs " \
+        "/mnt/agent-scratch'" in lines
+    assert "ExecStop=/usr/bin/umount /mnt/agent-scratch" in lines
+    assert "WantedBy=multi-user.target" in lines
+    assert "After=agent-scratch-mount.service" in lines
+    assert "Requires=agent-scratch-mount.service" in lines
+    assert plan.index("agent-scratch-mount.service:") < \
+        plan.index("agent-scratch-reap.service:") < \
+        plan.index("agent-scratch-reap.timer:")
     configs = []
     decoder = json.JSONDecoder()
     for at in (i for i in range(len(plan)) if plan.startswith("{\n", i)):
@@ -864,6 +883,13 @@ def test_cli_human_gates_plan_and_root_proof(
                          None, 212630,
                          **{"user": "newton", "home": Path("/home/newton"),
                             **bad})  # type: ignore[arg-type]
+    # The image lands unquoted in the mount unit's shell guard.
+    for image in ("/var/lib/my scratch.btrfs", "/var/lib/%i.btrfs",
+                  "/var/lib/a'b.btrfs"):
+        with pytest.raises(ScratchError):
+            install_plan(Path(image), Path("/mnt/agent-scratch"),
+                         256 * GIB, Path("/s"), None, 212630,
+                         user="newton", home=Path("/home/newton"))
     assert main(["init", "--mount", "/etc/scratch"]) == 1
     assert main(["init", "--apply"], service=h.service, now=NOW) == 1
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)

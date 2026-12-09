@@ -178,9 +178,10 @@ audit log. Non-interactive callers cannot use this path.
 There is no migration, copy-in claim, adoption, quota resize, audit walk,
 boot mount, grow, or trim command. Existing scratch outside the image
 stays outside it until a human inventories and decides each entry. The
-image must be mounted by a human-owned mount unit or fstab entry before
-ordinary calls, with `loop,compress=zstd:3,noatime,nosuid,nodev`; an
-unmounted or wrong mount refuses.
+image must be mounted by the human-enabled `agent-scratch-mount.service`
+the printed install text pins, before ordinary calls, with
+`loop,compress=zstd:3,noatime,nosuid,nodev`; the reaper requires that
+unit, and an unmounted or wrong mount refuses.
 
 Before a timer is enabled, a human must run the gated root proof on a
 fresh disposable image. The printed install text names its pinned
