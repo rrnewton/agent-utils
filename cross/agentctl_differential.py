@@ -82,6 +82,22 @@ def _normalize(value: object, conversations: set[str] | None = None) -> object:
         conversations = _generated_conversations(value)
     if isinstance(value, str) and value in conversations:
         return "<CONVERSATION_UUID>"
+    if isinstance(value, str):
+        # A receipt command names its own edition's surface (#2874): the
+        # Rust edition prints `agentctl receipt NAME ID`, the Python
+        # edition (which has no receipt command) prints its receipt
+        # surface, `agentctl status NAME --message ID`. Both name the
+        # same definite-state document, so the comparison canonicalizes
+        # the command to the receipt form; the document itself is
+        # compared exactly elsewhere.
+        receipt = re.fullmatch(r"agentctl status (\S+) --message (\S+)", value)
+        if receipt is not None:
+            return f"agentctl receipt {receipt.group(1)} {receipt.group(2)}"
+        # Token markers are minted per start, so a marker embedded in a
+        # string (an MCP text payload, a notice) can never agree across
+        # roots; presence and marker shape are the parity claim (#2874),
+        # and marker correctness itself is pinned per edition.
+        return re.sub(r"sha256:[0-9a-f]{12}", "sha256:<TOKEN>", value)
     if isinstance(value, list):
         return [_normalize(item, conversations) for item in value]
     if isinstance(value, dict):
@@ -921,7 +937,9 @@ def _lifecycle(harness: Harness, report: Report) -> None:
         _pair(harness, report, case, f"primary/{kind}/read-goal", ("goal", "worker", *_COMMON))
         text = "literal 'quotes' and $(unexpanded)\nsecond line"
         _pair(harness, report, case, f"primary/{kind}/send", ("send", "worker", text, "--message-id", "followup", *_COMMON))
-        _pair(harness, report, case, f"primary/{kind}/duplicate-id", ("send", "worker", text, "--message-id", "followup", *_COMMON), 75)
+        # A resend naming a delivered id answers its definite state and
+        # types nothing new (#2874); the exactly-once check below pins it.
+        _pair(harness, report, case, f"primary/{kind}/duplicate-id", ("send", "worker", text, "--message-id", "followup", *_COMMON))
         report.require(f"primary/{kind}/send-exactly-once", all(_submission_count(root, text) == 1
                        for root in (case.python_root, case.rust_root)), "explicit ID was delivered twice")
         typed = [_state(root).get("submitted") for root in (case.python_root, case.rust_root)]
@@ -2588,7 +2606,10 @@ def _muse14_status(harness: Harness, report: Report) -> None:
     for root in (case.python_root, case.rust_root):
         path = root / "registry/agents/foreign/queue/inbox" / "0-muse14-staged.json"
         document = json.loads(path.read_text())
-        document["queued_at"] = 101.0
+        # Oldest first, but inside the pending bound (#2874): a stamp from
+        # 1970 would end the held prompt as expired before the resumed
+        # drain could type it, which is not what this case exercises.
+        document["queued_at"] = time.time() - 60.0
         path.write_text(json.dumps(document) + "\n")
     report.require("primary/muse14/held-without-input", all(
         len(list((root / "registry/agents/foreign/queue/inbox").glob("*.json"))) == 1
@@ -2685,13 +2706,19 @@ def _handoff_and_pending(harness: Harness, report: Report) -> None:
                    _queue_snapshot(case.python_root, "registry/agents/worker/queue") == _queue_snapshot(case.rust_root, "registry/agents/worker/queue"),
                    "resume lost, duplicated, or changed the pending request")
     _change(case, {"run_mode": "fail"})
+    # Transport lost after the write (#2874/#2875): the fixture submits the
+    # prompt, so it stands newly above the composer beyond the pre-typing
+    # baseline and the screen transcript-region proof proves it taken in
+    # both editions. Delivered is the truthful definite state; the
+    # recipient never changed here, so pane-level proof is admissible.
     _pair(harness, report, case, "primary/handoff/ambiguous",
-          ("send", "worker", "uncertain request", "--message-id", "uncertain", *_COMMON), 76)
+          ("send", "worker", "uncertain request", "--message-id", "uncertain", *_COMMON))
     _change(case, {"run_mode": "normal"})
     _pair(harness, report, case, "primary/handoff/no-replay", ("drain", "worker", *_COMMON))
     report.require("primary/handoff/uncertain-retained", all(
         _submitted(root) == ["queued before handoff", "uncertain request"]
-        and (root / "registry/agents/worker/queue/failed/uncertain.json").exists()
+        and (root / "registry/agents/worker/queue/processed/uncertain.json").exists()
+        and not (root / "registry/agents/worker/queue/failed/uncertain.json").exists()
         for root in (case.python_root, case.rust_root)), "uncertain work was replayed or discarded")
 
 

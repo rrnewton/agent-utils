@@ -193,3 +193,13 @@ notices ride on.
   truthful definite state, and its checks pin the delivered
   outcome and the processed artifacts instead of a failed
   filing.
+- Gate-round clarification (2026-12-08): the agentctl
+  differential's handoff ambiguous case is the same
+  transport-lost-after-write shape (the fixture submits, then the
+  transport drops; the recipient never changed), so it expects
+  delivered in both editions, with the prompt retained in
+  `processed/` and never replayed. Screen-proof inadmissibility
+  on recipient-changed verdicts stands as implemented in both
+  editions: pane-level screen evidence never proves delivery
+  once the recipient changed, and only program-level evidence
+  (the harness transcript) rescues such a filing.

@@ -1469,8 +1469,10 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
     if !document.is_object() {
         return;
     }
+    // The recipient is the resolved record agent, never a typed alias (#2874).
+    let resolved = manager.resolved_agent_name(target);
     if document.get("agent").is_none() {
-        document["agent"] = json!(target);
+        document["agent"] = json!(resolved);
     }
     if document.get("pane").is_none() {
         if let Some(pane) = manager.recorded_pane(target) {
@@ -1479,7 +1481,7 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
     }
     if document.get("recipient").is_none() {
         document["recipient"] = json!({
-            "agent": target,
+            "agent": resolved,
             "pane": document.get("pane").cloned().unwrap_or(Value::Null),
             "token": manager.recorded_token_marker(target),
         });
@@ -1489,7 +1491,7 @@ fn name_recipient<A: crate::subagents::ManagedApi + ?Sized>(
         .as_str()
         .filter(|identifier| !delivered && !identifier.is_empty())
     {
-        document["receipt"] = json!(format!("agentctl receipt {target} {identifier}"));
+        document["receipt"] = json!(format!("agentctl receipt {resolved} {identifier}"));
     }
 }
 

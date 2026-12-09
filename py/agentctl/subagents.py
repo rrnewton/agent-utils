@@ -2366,7 +2366,18 @@ class _WorkspaceClient:
             if self.record.goal_session_id is not None and info.session_value is not None and info.session_value != self.record.goal_session_id:
                 raise HerdrUnavailable(f"agent {self.record.name!r} native session identity changed")
             if self.check_prompt and info.status in ("idle", "done") and info.agent == "claude":
-                screen = self.client.read(pane_id, source="visible", lines=200)
+                # Best-effort (#2874): a screen that cannot be read cannot
+                # clear the trust check, so it blocks as unavailable
+                # instead of raising its raw shape out of a drain.
+                try:
+                    screen = self.client.read(pane_id, source="visible", lines=200)
+                except HerdrUnavailable:
+                    raise
+                except Exception as exc:
+                    raise HerdrUnavailable(
+                        f"pane {pane_id} screen could not be read to clear the "
+                        f"workspace trust check: {exc}"
+                    ) from exc
                 if ("Quick safety check: Is this a project you created or one you trust?" in screen
                     and "No, exit" in screen and "Yes, I trust this folder" in screen):
                     raise HerdrUnavailable("Claude workspace trust prompt requires human attention; no input was submitted")
@@ -2432,7 +2443,16 @@ class _WorkspaceClient:
         visible rows, unless they hold no composer frame — a viewport scrolled away
         from the pane's bottom shows neither editor nor footer. Then the pane's bottom
         (`recent-unwrapped`) is read instead, and used when it does hold a frame."""
-        visible = self.client.read(pane_id, source="visible", lines=200)
+        # Best-effort (#2874): an unreadable screen blocks as unavailable
+        # rather than raising its raw shape out of a drain or verdict.
+        try:
+            visible = self.client.read(pane_id, source="visible", lines=200)
+        except HerdrUnavailable:
+            raise
+        except Exception as exc:
+            raise HerdrUnavailable(
+                f"pane {pane_id} screen could not be read: {exc}"
+            ) from exc
         if muse_screen_has_composer(visible):
             return visible
         try:

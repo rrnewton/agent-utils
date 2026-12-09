@@ -16457,6 +16457,16 @@ its drain would also type, so it was not queued",
         Some(agent::token_marker(&self.load(&effective).ok()?.token))
     }
 
+    /// The record agent `agent_name` resolves to (through a rename alias), for a send's
+    /// output to name its recipient (#2874): the resolved name, never the typed alias.
+    /// `agent_name` itself when no alias resolves it.
+    pub(crate) fn resolved_agent_name(&self, agent_name: &str) -> String {
+        match self.resolve_alias(agent_name) {
+            Ok(Some((resolved, _))) => resolved,
+            _ => agent_name.to_owned(),
+        }
+    }
+
     /// The pane `agent_name`'s record names now (through a rename alias), for a send's output to
     /// name its recipient (#2874); `None` for an agent with no pane or no readable record.
     pub(crate) fn recorded_pane(&self, agent_name: &str) -> Option<String> {
@@ -28200,6 +28210,15 @@ fi
         assert!(manager
             .send("worker", "task", DrainOptions::default())
             .is_err());
+        assert!(manager
+            .send_identified(
+                "worker",
+                "task",
+                DrainOptions::default(),
+                Some("request-1"),
+                None,
+            )
+            .is_err());
         assert!(manager.drain("worker", DrainOptions::default()).is_err());
         assert!(manager
             .goal("worker", Some("objective"), DrainOptions::default(), None)
@@ -28220,15 +28239,19 @@ fi
                 None,
             )
             .unwrap();
-        assert!(manager
+        // A resend naming the delivered id answers its definite state and
+        // types nothing new (#2874): delivered, with the one run standing.
+        let resent = manager
             .send_identified(
                 "worker",
                 "task",
                 DrainOptions::default(),
                 Some("request-1"),
-                None
+                None,
             )
-            .is_err());
+            .unwrap();
+        assert_eq!(resent.outcome, agent::QueueOutcome::Delivered);
+        assert_eq!(resent.delivered, ["request-1"]);
         assert_eq!(*fixture.client.runs.lock().unwrap(), ["task"]);
     }
 

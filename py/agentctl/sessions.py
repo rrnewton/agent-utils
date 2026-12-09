@@ -276,12 +276,14 @@ class Sessions(ManagedAgents):
             if warning is not None:
                 print(f"agentctl send: {warning}", file=sys.stderr)
             if options.pop("queue_only", False):
-                result = asdict(super().queue_only(name, text, message_id=message_id, supersede_key=supersede_key, expected_token=record.token))
+                result = super().queue_only(name, text, message_id=message_id, supersede_key=supersede_key, expected_token=record.token).document()
             else:
-                result = asdict(super().send(name, text, message_id=message_id, supersede_key=supersede_key, expected_token=record.token, **options))
+                result = super().send(name, text, message_id=message_id, supersede_key=supersede_key, expected_token=record.token, **options).document()
             # Name the recipient generation the send was addressed to (#2874):
-            # the marker only, never the raw token.
-            result["target"] = record.name
+            # the resolved record agent (never a typed alias), the marker
+            # only, never the raw token. The field set is the shared
+            # delivered document both editions emit.
+            result["agent"] = record.name
             result["recipient"] = {
                 "agent": record.name,
                 "pane": record.pane_id,
@@ -289,6 +291,9 @@ class Sessions(ManagedAgents):
             }
             if result.get("pane") is None and record.pane_id:
                 result["pane"] = record.pane_id
+            if result.get("outcome") != "delivered" and result.get("message_id"):
+                result["receipt"] = (
+                    f"agentctl status {record.name} --message {result['message_id']}")
             return result
         if message_id is not None:
             raise AgentDeliveryError("headless requests use monotonically numbered turns; message-id is interactive-only")

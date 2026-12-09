@@ -9,6 +9,7 @@ import shlex
 import stat
 import subprocess
 import threading
+import time
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
@@ -38,8 +39,13 @@ def test_send_queue_only_persists_pending_without_typing(tmp_path: Path, monkeyp
     assert fake.submitted == submitted_before
     queue = Path(manager._queue("worker"))
     assert (queue / "inbox" / "queue-only-1.json").is_file()
-    with pytest.raises(AgentDeliveryError):
-        manager.queue_only("worker", "queued for later", message_id="queue-only-1")
+    # A same-id queue-only resend answers the pending prompt's definite
+    # state and queues nothing new (#2874).
+    resent = manager.queue_only("worker", "queued for later", message_id="queue-only-1")
+    assert resent.outcome == "pending"
+    assert resent.pending == ("queue-only-1",)
+    assert len(list((queue / "inbox").glob("*.json"))) == 1
+    assert fake.submitted == submitted_before
     # A drain pass types the parked prompt (#804): the watcher's interval does
     # exactly this, so nothing waits for another send.
     drained = manager.drain("worker", ready_timeout=0, deliver_while_working=True)
@@ -1661,10 +1667,12 @@ def test_explicit_send_serializes_id_reservation_against_delivery_transitions(tm
     monkeypatch.setattr(agent, "_enqueue", enqueue)
     monkeypatch.setattr(agent, "_atomic_json_create", create)
     errors: list[BaseException] = []
+    results: list[agent.QueueResult] = []
 
     def sender() -> None:
         try:
-            agent.send(cast(HerdrClient, fake), target, queue, "new task", message_id="reused-id")
+            results.append(agent.send(
+                cast(HerdrClient, fake), target, queue, "new task", message_id="reused-id"))
         except BaseException as exc:
             errors.append(exc)
 
@@ -1680,7 +1688,13 @@ def test_explicit_send_serializes_id_reservation_against_delivery_transitions(tm
         os.close(lock)
         thread.join(2)
     assert not thread.is_alive()
-    assert len(errors) == 1 and "already exists" in str(errors[0])
+    # The id became delivered while the sender waited on the transition
+    # lock, so the send answers that definite state and types nothing
+    # new (#2874); no second copy is left queued either.
+    assert errors == []
+    assert [result.outcome for result in results] == ["delivered"]
+    assert results[0].delivered == ("reused-id",)
+    assert not (Path(queue) / "inbox/reused-id.json").exists()
     assert fake.submitted == []
 
 
@@ -1919,7 +1933,9 @@ def test_revive_delivers_three_queued_prompts_in_order_and_archives_none(
         agent.enqueue(str(queue), f"queued prompt {identifier}", message_id=identifier)
         item = queue / "inbox" / f"{identifier}.json"
         document = json.loads(item.read_text())
-        document["queued_at"] = 100.0 + index
+        # Oldest first, but inside the pending bound (#2874): a 1970
+        # stamp would end each prompt as expired before revive types it.
+        document["queued_at"] = time.time() - 60.0 + index
         agent._atomic_json(str(item), document)
     result = manager.revive("worker")
     assert result["queued_delivered"] == ["m-1", "m-2", "m-3"], result

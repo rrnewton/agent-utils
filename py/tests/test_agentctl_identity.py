@@ -1868,6 +1868,110 @@ def test_recheck_requeues_only_on_proven_non_arrival_and_reclassifies_on_proof()
     assert proof is None and verdict == delivery.REACHED_PROVEN
 
 
+def test_proof_reads_degrade_on_a_read_raising_client() -> None:
+    # #2874: baseline capture and every proof read are best-effort. A client
+    # whose reads raise (no visible-source support, a transport error, an
+    # attribute error from a partial fake) degrades each leg to unproven;
+    # nothing raises out of capture, verdict, or recheck.
+    from agentctl import agent as delivery
+    from agentctl.client import AgentPaneInfo
+
+    info = AgentPaneInfo(
+        pane_id="w1:p1", workspace_id="w1", tab_id="w1:t1", cwd="/work",
+        agent="claude", status="idle", terminal_id="term-1", session_agent="claude", session_value="s1",
+    )
+
+    class Raising:
+        def read(self, pane_id: str, *, source: str, lines: int) -> str:
+            raise KeyError(source)
+
+        def read_screen(self, pane_id: str) -> str:
+            raise AttributeError("no visible source")
+
+    stub = cast(HerdrClient, Raising())
+    assert delivery._capture_transcript_baseline(stub, info, "a prompt") == {
+        "visible": None, "scrollback": None}
+    assert delivery._composer_state(stub, info, "a prompt") == (None, False, False)
+    assert delivery._settled_screen_hash(stub, "w1:p1") is None
+    document: dict[str, object] = {
+        "text": "a prompt", "possibly_submitted": True, "typing_began": True,
+        "delivery_error": "cut", "reached_target": "unproven",
+    }
+    proof, verdict, _evidence = delivery.arrival_recheck(stub, info, document)
+    assert proof is None and verdict == delivery.REACHED_UNPROVEN
+
+
+def test_drain_completes_with_a_read_raising_client(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874: a drain whose screen reads all raise still completes: the
+    # unreadable screen cannot clear the trust check, so the prompt
+    # stays pending and retained, never typed and never lost.
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.queue_only("worker", "drain despite broken reads", message_id="broken-reads")
+
+    def raising_read(pane_id: str, *, source: str, lines: int) -> str:
+        raise KeyError(source)
+
+    def raising_screen(pane_id: str) -> str:
+        raise AttributeError("no visible source")
+
+    fake.read = raising_read  # type: ignore[method-assign]
+    fake.read_screen = raising_screen  # type: ignore[method-assign]
+    result = manager.drain("worker")
+    assert result.outcome == "pending"
+    assert result.pending == ("broken-reads",)
+    assert fake.submitted == []
+    queue = Path(manager._queue("worker"))
+    assert (queue / "inbox" / "broken-reads.json").is_file()
+
+
+def test_screen_proof_is_inadmissible_when_the_recipient_changed() -> None:
+    # #2874/#2875: pane-level screen evidence cannot attribute a prompt to
+    # the intended program once the recipient changed, so it never proves
+    # delivery on a recipient-changed verdict (program-level transcript
+    # proof aside, as with a probable misroute).
+    from agentctl import agent as delivery
+    from agentctl.client import AgentPaneInfo
+
+    info = AgentPaneInfo(
+        pane_id="w1:p1", workspace_id="w1", tab_id="w1:t1", cwd="/work",
+        agent="claude", status="idle", terminal_id="term-1", session_agent="claude", session_value="s1",
+    )
+    taken = "❯ the filed prompt\n────────────────\n❯\n────────────────\nfooter\n"
+
+    class Stub:
+        def read(self, pane_id: str, *, source: str, lines: int) -> str:
+            return taken
+
+        def read_screen(self, pane_id: str) -> str:
+            return taken
+
+    document: dict[str, object] = {
+        "text": "the filed prompt", "possibly_submitted": True, "typing_began": True,
+        "delivery_error": "cut", "reached_target": "unproven",
+    }
+    proof, _verdict, _evidence = delivery.arrival_recheck(
+        cast(HerdrClient, Stub()), info, dict(document))
+    assert proof is not None
+    proof, _verdict, _evidence = delivery.arrival_recheck(
+        cast(HerdrClient, Stub()), info, dict(document), screen_proof_allowed=False)
+    assert proof is None
+
+
+def test_paused_send_is_refused_and_queues_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2874: paused is a refusal, not a blocked-pending filing, in both
+    # editions — with or without a caller-supplied id.
+    manager, fake, _pane = _started(tmp_path, monkeypatch)
+    manager.pause("worker")
+    with pytest.raises(AgentDeliveryError, match="paused"):
+        manager.send("worker", "while paused", message_id="paused-1")
+    assert fake.submitted == []
+    assert not list((Path(manager._queue("worker")) / "inbox").glob("*.json"))
+
+
 def test_reader_skew_new_fields_read_through_the_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

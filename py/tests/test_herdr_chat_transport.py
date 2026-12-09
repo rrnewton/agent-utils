@@ -1590,9 +1590,10 @@ def test_named_binding_checked_again_after_poll_before_delivery(tmp_path: Path) 
 
 def test_named_binding_checked_immediately_before_terminal_submission(tmp_path: Path) -> None:
     client = NamedHarness()
-    # Tick, queue-lock resolution, then confirmation under that lock. The last
-    # readiness snapshot still describes the old occupant; run must recheck.
-    client.replace_on_probe = 3
+    # Tick, drain recheck resolution, queue-lock resolution, then
+    # confirmation under that lock. The last readiness snapshot still
+    # describes the old occupant; run must recheck.
+    client.replace_on_probe = 4
     pages = Pages({"messages": [_message("one")], "cursor": None})
     bridge = _named_bridge(tmp_path, client, pages)
     bridge.tick()

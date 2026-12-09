@@ -869,9 +869,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.command == "wait":
             result = sessions.wait(name, timeout=args.timeout)
         elif args.command == "drain":
-            from dataclasses import asdict
             outcome = sessions.drain(name, **options)
-            print(json.dumps(_shown(asdict(outcome), args), indent=2, sort_keys=True))
+            print(json.dumps(_shown(outcome.document(), args), indent=2, sort_keys=True))
             return 75 if outcome.blocked else (76 if outcome.quarantined else 0)
         elif args.command == "goal":
             result = sessions.goal(name, _text(args, optional=True), goal_command=_goal_command(args), **options)
@@ -993,8 +992,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             "artifact": exc.artifact, "error": str(exc), "safe_to_retry": safe_to_retry(exc),
             "still_queued": still_queued(exc), "resend": resend_decision(exc)}
         if getattr(args, "name", "") and exc.message_id:
-            failure["target"] = args.name
-            failure["receipt"] = f"agentctl status {args.name} --message {exc.message_id}"
+            # The shared undelivered document (#2874): the resolved record
+            # agent (never a typed alias), its pane, and its recipient
+            # generation marker, beside this edition's receipt surface.
+            from agentctl import agent as _agent
+
+            resolved = args.name
+            pane: object = None
+            token: object = None
+            try:
+                record = sessions._load(args.name)
+                resolved = record.name
+                pane = record.pane_id
+                token = _agent.token_marker(record.token)
+            except Exception:
+                pass
+            failure["agent"] = resolved
+            if pane is not None:
+                failure["pane"] = pane
+            failure["recipient"] = {"agent": resolved, "pane": pane, "token": token}
+            failure["receipt"] = f"agentctl status {resolved} --message {exc.message_id}"
         print(json.dumps(_shown(failure, args), sort_keys=True))
         if args.command == "stop":
             print(stop_refusal_message(

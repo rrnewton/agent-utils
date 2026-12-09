@@ -1726,9 +1726,18 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
 
                 def canon(item: object) -> object:
                     if isinstance(item, str):
-                        return (item.replace(pane_id, "w1:p1")
-                                .replace(tab_id, "w1:t1")
-                                .replace(terminal_id, "term-1"))
+                        # Fixture panes are unique per root (w1:p<seed>); a
+                        # snapshot rooted at an archive directory has no
+                        # state.json to name its root's pane, so pane and
+                        # tab spellings canonicalize by shape as well —
+                        # a delivery_pane stamp (#2874) must compare equal
+                        # before and after archiving.
+                        return re.sub(
+                            r"w1:t\d+", "w1:t1",
+                            re.sub(r"w1:p\d+", "w1:p1",
+                                   item.replace(pane_id, "w1:p1")
+                                   .replace(tab_id, "w1:t1")
+                                   .replace(terminal_id, "term-1")))
                     if isinstance(item, dict):
                         return {key: canon(entry) for key, entry in item.items()}
                     if isinstance(item, list):

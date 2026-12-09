@@ -174,10 +174,10 @@ def _managed(args: argparse.Namespace, client: HerdrClient) -> int:
         text = sender_header.stamp(_message(args),
                                    sender_header.resolve_current(manager.caller_agent()),
                                    sender_header.ROUTE)
-        result = manager.send(name, text, message_id=None, expected_token=None, **options).__dict__
+        result = manager.send(name, text, message_id=None, expected_token=None, **options).document()
     elif command == "drain":
         drained = manager.drain(name, **options)
-        result = drained.__dict__
+        result = drained.document()
     elif command == "status":
         result = manager.status(name)
     elif command == "read":
@@ -291,7 +291,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 client, target, queue, text, ready_timeout=args.ready_timeout,
                 working_timeout=args.working_timeout, max_attempts=args.max_attempts,
             )
-            json.dump(result.__dict__, sys.stdout, indent=2, sort_keys=True)
+            json.dump(result.document(), sys.stdout, indent=2, sort_keys=True)
             sys.stdout.write("\n")
             return 0
         if args.command == "drain":
@@ -299,7 +299,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 client, target, queue, ready_timeout=args.ready_timeout,
                 working_timeout=args.working_timeout, max_attempts=args.max_attempts,
             )
-            json.dump(result.__dict__, sys.stdout, indent=2, sort_keys=True)
+            json.dump(result.document(), sys.stdout, indent=2, sort_keys=True)
             sys.stdout.write("\n")
             if result.blocked is not None:
                 return 75

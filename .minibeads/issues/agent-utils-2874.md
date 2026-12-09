@@ -305,3 +305,26 @@ Delivered shape, after cold review of the first implementation:
   statuses; the Rust edition answers both `receipt` and
   `status --message`. (This replaces the draft's Rust-only receipt
   statement above.)
+- Gate-round clarifications (2026-12-08): delivered, pending/held,
+  and failed send documents share one field set in both editions
+  (`agent`, `pane`, `recipient {agent, pane, token}` beside the
+  queue result or failure fields); `agent` and `recipient.agent`
+  name the resolved record agent, never a typed rename alias. The
+  receipt command string names its own edition's surface (Rust
+  `agentctl receipt NAME ID`; Python, which has no receipt
+  command, `agentctl status NAME --message ID`), and the
+  differential canonicalizes that one string while comparing the
+  receipt document itself exactly. A resend naming a delivered id
+  answers delivered (rc 0) and types nothing new — the definite
+  state, replacing the pre-#2874 duplicate refusal. Paused input
+  stays a refusal (an error before anything is queued), never a
+  blocked-pending filing, in both editions. Proof reads are
+  best-effort in both editions: a screen or scrollback read that
+  fails degrades that proof leg to unproven and never raises out
+  of a drain, a verdict, or a recheck. A drain lists the prompts
+  it set aside untyped (`cancelled`: pending-bound expiry and
+  tombstone retirements), present only when nonempty. Recovery
+  and adoption preserve legacy record and queue bytes: recipient
+  and baseline stamps apply only to items the current build
+  enqueues or claims for typing, never retro-stamped onto adopted
+  legacy items by recovery, receipt, or archive reads.

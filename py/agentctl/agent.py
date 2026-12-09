@@ -92,6 +92,25 @@ class QueueResult:
     outcome: str = "delivered"
     #: Pending prompts this send's supersede key set aside untyped (#1156).
     superseded: tuple[str, ...] = ()
+    #: Prompts this drain set aside untyped in ``cancelled/`` (a tombstone
+    #: named them, or their pending bound passed, #2874). Serialized only
+    #: when nonempty, as the Rust edition's ``QueueResult`` does.
+    cancelled: tuple[str, ...] = ()
+
+    def document(self) -> dict[str, object]:
+        """This result as its shared JSON document (#2874)."""
+        document: dict[str, object] = {
+            "message_id": self.message_id,
+            "delivered": list(self.delivered),
+            "quarantined": list(self.quarantined),
+            "pending": list(self.pending),
+            "superseded": list(self.superseded),
+            "blocked": self.blocked,
+            "outcome": self.outcome,
+        }
+        if self.cancelled:
+            document["cancelled"] = list(self.cancelled)
+        return document
 
 
 class _PossiblySubmitted(AgentDeliveryError):
@@ -2648,14 +2667,18 @@ def _visible_state(
     """
     from agentctl.submission import _composer_is_this_text, composer_view, transcript_input_count
 
+    # Best-effort (#2874): proof reads degrade to ``None`` on any failure —
+    # a client without visible-source support, a transport error, or a
+    # screen shape the composer model cannot read — and never raise out of
+    # a drain, a verdict, or a recheck.
     try:
         screen = _read_visible_screen(client, info.pane_id)
-    except (HerdrUnavailable, AgentDeliveryError, OSError):
+        view = composer_view(info.agent or "", screen)
+        if view is None:
+            return None, None
+        return _composer_is_this_text(view, typed), transcript_input_count(view, typed)
+    except Exception:
         return None, None
-    view = composer_view(info.agent or "", screen)
-    if view is None:
-        return None, None
-    return _composer_is_this_text(view, typed), transcript_input_count(view, typed)
 
 
 def _scrollback_count(
@@ -2670,10 +2693,10 @@ def _scrollback_count(
         if not scrollback:
             scrollback = client.read(
                 info.pane_id, source="recent", lines=_SCROLLBACK_PROOF_LINES)
-    except (HerdrUnavailable, AgentDeliveryError, OSError):
+        view = composer_view(info.agent or "", str(scrollback))
+        return None if view is None else transcript_input_count(view, typed)
+    except Exception:
         return None
-    view = composer_view(info.agent or "", scrollback)
-    return None if view is None else transcript_input_count(view, typed)
 
 
 def _capture_transcript_baseline(
@@ -2802,6 +2825,35 @@ def _reached_pane(
 
 
 def arrival_recheck(
+    client: HerdrClient, info: AgentPaneInfo, document: dict[str, object],
+    *, probable_misroute: bool | None = None, screen_proof_allowed: bool = True,
+) -> tuple[str | None, str, str]:
+    """``_arrival_recheck``, with proof reads best-effort (#2874).
+
+    Any failure while rechecking degrades to unproven (a recorded proven
+    verdict stands): a recheck never raises out of a drain, a verdict, or
+    a resend, whatever shape the client's read failure takes.
+    """
+    try:
+        return _arrival_recheck(
+            client, info, document,
+            probable_misroute=probable_misroute,
+            screen_proof_allowed=screen_proof_allowed,
+        )
+    except Exception:
+        if reached_target_of(document) == REACHED_PROVEN:
+            recorded = str(document.get("reached_pane_evidence") or "")
+            return None, REACHED_PROVEN, recorded or (
+                f"pane {info.pane_id} recorded the prompt reached; "
+                "the recheck could not be read"
+            )
+        return None, REACHED_UNPROVEN, (
+            f"the submission to pane {info.pane_id} could not be rechecked, "
+            "so whether the text reached the pane is unproven"
+        )
+
+
+def _arrival_recheck(
     client: HerdrClient, info: AgentPaneInfo, document: dict[str, object],
     *, probable_misroute: bool | None = None, screen_proof_allowed: bool = True,
 ) -> tuple[str | None, str, str]:
@@ -3199,7 +3251,12 @@ def reclassify_unproven(
             continue
         if document.get("possibly_submitted") is not True:
             continue
-        proof, _verdict, _evidence = arrival_recheck(client, info, document)
+        try:
+            proof, _verdict, _evidence = arrival_recheck(client, info, document)
+        except Exception:
+            # A proof read that fails leaves the filing unproven (#2874);
+            # it never aborts the drain that asked.
+            continue
         if proof and reclassify_failed_delivered(
             root, name[:-5], proof, info.pane_id, max_artifact_bytes=max_artifact_bytes,
         ):
@@ -3253,7 +3310,7 @@ def _settled_screen_hash(client: HerdrClient, pane: str) -> str | None:
     """A hash of the target's visible screen, ``"pane-missing"``, or ``None`` (#2874)."""
     try:
         screen = _read_visible_screen(client, pane)
-    except (HerdrUnavailable, AgentDeliveryError, OSError) as exc:
+    except Exception as exc:
         detail = str(exc).lower()
         if any(marker in detail for marker in (
                 "pane_not_found", "workspace_not_found", "tab_not_found")):
@@ -3505,21 +3562,32 @@ def _wait_ready(
             # Native status alone cannot distinguish a question from a working composer.
             if info.agent == "claude":
                 return info
-            view = adapter.classify(client.read(info.pane_id, source="visible", lines=200))
-            if view.state in (State.WORKING, State.IDLE):
+            # Best-effort (#2874): a screen that cannot be read proves
+            # neither readiness nor a question, so the wait continues to
+            # its bound instead of raising out of the drain.
+            try:
+                view = adapter.classify(client.read(info.pane_id, source="visible", lines=200))
+            except Exception:
+                view = None
+            if view is not None and view.state in (State.WORKING, State.IDLE):
                 return info
-            if view.state == State.QUESTION:
+            if view is not None and view.state == State.QUESTION:
                 raise AgentDeliveryError(f"pane {info.pane_id} is blocked; {blocked_hint(view)}")
         codex_ready = getattr(client, "codex_idle_ready", None)
-        if (info.agent == "codex" and info.status == "unknown"
-                and callable(codex_ready) and codex_ready(info)):
+        try:
+            codex_is_ready = bool(
+                info.agent == "codex" and info.status == "unknown"
+                and callable(codex_ready) and codex_ready(info))
+        except Exception:
+            codex_is_ready = False
+        if codex_is_ready:
             return info
         if info.status == "blocked":
             detail = "Inspect agentctl prompts NAME; unsupported forms require interactive attention."
             if adapter is not None:
                 try:
                     detail = blocked_hint(adapter.classify(client.read(info.pane_id, source="visible", lines=200)))
-                except HerdrUnavailable as exc:
+                except Exception as exc:
                     detail += f" Screen read failed: {exc}"
             raise AgentDeliveryError(f"pane {info.pane_id} is blocked; {detail}")
         if info.status == "staged" and timeout > 0:
@@ -3608,7 +3676,10 @@ def _deliver_one(
             f"pane {info.pane_id} did not confirm idle/done -> working submission: {exc}",
             recipient_changed=True,
         ) from exc
-    except (HerdrUnavailable, AgentDeliveryError) as exc:
+    except Exception as exc:
+        # Confirmation failed after the prompt was written (#2874): the
+        # submission is ambiguous whatever the failure's shape, so it
+        # files as possibly submitted instead of raising out of the drain.
         raise _PossiblySubmitted(
             f"pane {info.pane_id} did not confirm idle/done -> working submission: {exc}"
         ) from exc
@@ -3684,6 +3755,7 @@ def _drain(
     lock_path = os.path.join(root, ".delivery.lock")
     delivered: list[str] = []
     quarantined: list[str] = []
+    cancelled: list[str] = []
     blocked: str | None = None
     descriptor = _open_private_lock(lock_path, "queue delivery lock")
     target_lock: _TargetLock | None = None
@@ -3704,13 +3776,16 @@ def _drain(
         # types anything (#2874), and a filing the transcript now proves delivered
         # is reclassified (#2875).
         if pending_expiry is not None:
-            expire_pending(
-                root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes)
+            cancelled.extend(expire_pending(
+                root, pending_expiry, time.time(), max_artifact_bytes=max_artifact_bytes))
         try:
             delivered.extend(reclassify_unproven(
                 client, resolve_target(client, target), root,
                 max_artifact_bytes=max_artifact_bytes))
-        except (AgentDeliveryError, HerdrUnavailable):
+        except Exception:
+            # Reclassification is best-effort proof work (#2874/#2875): a
+            # target or screen that cannot be read leaves filings as they
+            # stand and never aborts the drain.
             pass
         for path in sorted(
             (os.path.join(inbox, name) for name in os.listdir(inbox) if name.endswith(".json")),
@@ -3736,6 +3811,7 @@ def _drain(
             # is set aside untyped, never typed or written back (#2022).
             if _retired(root, os.path.basename(path)):
                 _set_aside_retired(root, path, document, max_artifact_bytes=max_artifact_bytes)
+                cancelled.append(identifier)
                 continue
             if attempts >= max_attempts:
                 blocked = _bounded_error(
@@ -3790,12 +3866,20 @@ def _drain(
                     # never be recreated in inbox/ as pending.
                     if not os.path.exists(path):
                         break
+                    # Write back only what changed: an unchanged busy
+                    # artifact is not rewritten on every pass, while a
+                    # permanent block's counted passes still persist (#2874).
+                    changed = (document.get("delivery_state") != "pending"
+                               or document.get("delivery_error") != blocked)
                     document["delivery_state"] = "pending"
                     document["delivery_error"] = blocked
-                    document["delivery_blocked_at"] = time.time()
+                    if changed:
+                        document["delivery_blocked_at"] = time.time()
                     # A permanent block counted over settled passes files the
                     # prompt, so its followers proceed (#2874); a busy lane
                     # never files for busyness.
+                    blocked_before = {field: document.get(field) for field in (
+                        "blocked_reason", "blocked_passes", "blocked_screen")}
                     screen_hash = _settled_screen_hash(client, locked_pane_id) if locked_pane_id else None
                     if _note_blocked(document, blocked, screen_hash):
                         _file_blocked(
@@ -3805,7 +3889,9 @@ def _drain(
                         quarantined.append(identifier)
                         blocked = None
                         break
-                    _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
+                    if changed or any(document.get(field) != value
+                                       for field, value in blocked_before.items()):
+                        _atomic_json(path, document, max_artifact_bytes=max_artifact_bytes)
                     break
                 _relock()
                 # While the queue lock was released, a concurrent drain may have
@@ -3851,6 +3937,7 @@ def _drain(
                     # the return to inbox (#2022).
                     if _retired(root, os.path.basename(path)):
                         _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                        cancelled.append(identifier)
                     else:
                         _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
                     break
@@ -3917,6 +4004,7 @@ def _drain(
                         # the return to inbox (#2022).
                         if _retired(root, os.path.basename(path)):
                             _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                            cancelled.append(identifier)
                             retained_path = os.path.join(root, "cancelled", os.path.basename(path))
                         else:
                             _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
@@ -3989,6 +4077,7 @@ def _drain(
                         # the return to inbox (#2022).
                         if _retired(root, os.path.basename(path)):
                             _set_aside_retired(root, inflight_path, document, max_artifact_bytes=max_artifact_bytes)
+                            cancelled.append(identifier)
                             retained_path = os.path.join(root, "cancelled", os.path.basename(path))
                             break
                         _transition(inflight_path, path, max_artifact_bytes=max_artifact_bytes)
@@ -4086,7 +4175,8 @@ def _drain(
         os.close(descriptor)
     pending = tuple(name[:-5] for name in sorted(os.listdir(inbox)) if name.endswith(".json"))
     outcome = "pending" if blocked is not None else ("possibly_submitted" if quarantined else "delivered")
-    return QueueResult("", tuple(delivered), tuple(quarantined), pending, blocked, outcome)
+    return QueueResult("", tuple(delivered), tuple(quarantined), pending, blocked, outcome,
+                       cancelled=tuple(cancelled))
 
 
 def send(
@@ -4224,7 +4314,7 @@ def _send(
             message_id=result.message_id, delivered=result.delivered,
             quarantined=result.quarantined, pending=result.pending,
             blocked=result.blocked, outcome=result.outcome,
-            superseded=tuple(superseded),
+            superseded=tuple(superseded), cancelled=result.cancelled,
         )
     return _send_outcome(root, identifier, result, max_artifact_bytes=max_artifact_bytes)
 
@@ -4387,6 +4477,7 @@ def _send_outcome(
             result.blocked,
             "delivered",
             superseded=result.superseded,
+            cancelled=result.cancelled,
         )
     raise AgentDeliveryError(
         _bounded_error(f"message {identifier} disappeared without a durable terminal artifact", max_artifact_bytes)
