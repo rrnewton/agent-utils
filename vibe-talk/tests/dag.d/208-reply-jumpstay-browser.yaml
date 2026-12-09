@@ -1,0 +1,19 @@
+steps:
+  # `#2630 vibe-talk-reply-to-back-arrow` (owner rule 370, ui-rules R12): a relay
+  # reply's arrow jump onto a row with a "Messages not loaded" seam, with loads
+  # landing above and below during and after the jump; the target moves at most
+  # 0.5 px per frame, on phone, desk and desk2.
+  - group: check
+    job: reply-jumpstay-browser
+    desc: a relay reply's arrow jump target stays put (at most 0.5 px per frame) while a seam fill lands above it, a seam fill lands below it, a step back lands above it, and a row above settles taller, in current Chromium at 412x915 by touch, 1280x800 and 1760x950 (#2630)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/reply_jumpstay_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 600
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 40
+      classification: latency-bound
+      preferred_inner_jobs: 4
