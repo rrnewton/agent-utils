@@ -1,0 +1,19 @@
+steps:
+  # `reader-highlight-sync` (owner P0): the sentence light against the scheduled loud
+  # audio — head/tail silence and pre-roll are not text, a timestamp citation weighs
+  # nothing, and a burst chunk past a short estimate never moves the light backward.
+  - group: check
+    job: read-highlight-sync-browser
+    desc: highlighted-sentence transitions against the scheduled loud audio in silence, citation and streaming-burst scenes, monotonic inside a paragraph, against a fake local-voice API at 390x844 in current Chromium (reader-highlight-sync)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && VIBE_TALK_WEB_ROOT=$PWD/target/web python3 tests/read_highlight_sync_browser.py
+    jobs_flag: ""
+    deps: [setup.contract-tools, build.page]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 60
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824

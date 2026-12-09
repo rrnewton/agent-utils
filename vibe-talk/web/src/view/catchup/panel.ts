@@ -18,6 +18,8 @@ import { hasWord } from "./strikes.ts";
 import { createStrikeIndex, type StrikeFacts } from "./strikeindex.ts";
 import { createTimelineSplit, splitLatestPair, timelineEntryKey } from "./split.ts";
 import { createComposerKeys } from "../composer/index.ts";
+import { withoutTimestampCitations } from "../../foundation/index.ts";
+export { withoutTimestampCitations };
 import { deepLinkRefFrom } from "../../foundation/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
 import type {
@@ -427,21 +429,6 @@ export function discussRefusal(error: unknown): DiscussRefusal | null {
  */
 export function isDiscussUnavailable(error: unknown): boolean {
   return discussRefusal(error)?.standing === true;
-}
-
-/**
- * `text` with its timestamp citations removed, for the device voice:
- * the Markdown form `[(09:51 ↩)](<address>)` in a raw answer and the
- * plain rendered `(09:51 ↩)` / `(09:51 ↗)` in a drawn block. Mirrors
- * speakable.rs `drop_timestamp_citations` (`#1823`).
- */
-export function withoutTimestampCitations(text: string): string {
-  return text
-    .replace(/\[\(\d{1,2}:\d{2}(?::\d{2})?\s*[↩↗]\)\]\([^)]*\)/g, "")
-    .replace(/\(\d{1,2}:\d{2}(?::\d{2})?\s*[↩↗]\)/g, "")
-    .replace(/ +([.,;:!?])/g, "$1")
-    .replace(/\s+/g, " ")
-    .trim();
 }
 
 function numberOrNull(value: unknown): number | null {

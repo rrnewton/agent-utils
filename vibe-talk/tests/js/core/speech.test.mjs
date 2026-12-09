@@ -251,3 +251,32 @@ test("`#2625 vibe-talk-read-aloud-block0-asked-twice`: machinery may ask one tic
   assert.equal(ledger.ask("ticket|0", true), true, "a gesture was capped");
   assert.equal(ledger.ask("ticket|0", false), true, "the count did not start over after a gesture");
 });
+
+test("`reader-highlight-sync`: only the loud stretch is text, and a resume counts what it skipped", () => {
+  const { heardPosition, speechPosition } = SPEECH_PIECES;
+  // 0.8 s of head silence, eight seconds said, 0.2 s of tail: at the first loud
+  // sample nothing has been said, halfway through the speech is half the text,
+  // and the tail says no more. Counting the audio whole lit sentence two 0.82 s early.
+  const silent = { startsAt: 10, endsAt: 19, finished: true, gaps: [], speechStartsAt: 10.8, speechEndsAt: 18.8 };
+  assert.deepEqual(speechPosition(silent, 10.8, 99), { said: 0, length: 8, through: 0 });
+  assert.equal(speechPosition(silent, 14.8, 99).through, 0.5);
+  assert.equal(speechPosition(silent, 19, 99).through, 1);
+  // An underrun inside the speech is not speech either.
+  const gapped = { ...silent, endsAt: 20, speechEndsAt: 19.8, gaps: [[12, 13]] };
+  assert.equal(speechPosition(gapped, 15.8, 99).through, 0.5);
+  // Still arriving, the expected speech rules until more than it has arrived.
+  const arriving = { startsAt: 0, endsAt: 3, finished: false, gaps: [], speechStartsAt: 0.8, speechEndsAt: 3 };
+  assert.ok(Math.abs(speechPosition(arriving, 2.8, 8).through - 0.25) < 1e-9);
+  assert.ok(Math.abs(speechPosition(arriving, 99, 8).said - 2.2) < 1e-9, "the clock ran on into a stall");
+  // A resume that skipped 4.8 s of audio, four of them speech: the light starts
+  // halfway, never at the top, and a second hold hears the whole of it.
+  const resumed = { startsAt: 20, endsAt: 24.2, finished: true, gaps: [],
+    speechStartsAt: 20, speechEndsAt: 24, offset: 4.8, speechOffset: 4 };
+  assert.equal(speechPosition(resumed, 20, 8).through, 0.5);
+  assert.equal(speechPosition(resumed, 24, 8).through, 1);
+  assert.deepEqual(heardPosition(resumed, 21, 8000), { heardMs: 5800, done: false });
+  // No loud samples reported: the whole audio stands, as before.
+  assert.equal(speechPosition({ startsAt: 2, endsAt: 12, finished: true, gaps: [] }, 7, 99).through, 0.5);
+  assert.deepEqual(speechPosition({ startsAt: null, endsAt: 0, finished: false, gaps: [] }, 7, 8),
+    { said: 0, length: 0, through: 0 });
+});

@@ -1,6 +1,7 @@
 // Read-aloud transport and its controls, owned together (`#624 voice-page-modularity`).
-import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, silentBefore, speechElapsedMs, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
+import { browserSpeechChunks, chunkStartSilenceMs, createBlockAskLedger, createPreparedSpeech, documentBlockGroups, documentGroupsAlign, documentListedBlockForModel, documentModelBlockForListed, documentModelPieceForListed, heardPosition, isGestureReason, isRecoverableReadFailure, joinBytes, readClock, readGroupIndex, readGroupTarget, readPieces, readSectionStarts, readTimelineWeights, recoveryWait, sentenceEnds, silenceFrameCount, speechElapsedMs, speechPosition, speechSegments, ticketEnded, ticketTooShortForBlocks, wavLayout } from "../../core/speech/index.ts";
 import { READ_NO_SPEECH_MS, cloudFailureText } from "../../present/call/index.ts";
+import { spokenSentenceLength } from "../../foundation/index.ts";
 import { DEVICE_SETTINGS, DEFAULT_READ_STEER_WIDTH_PX, MAX_READ_SPEED, MIN_READ_SPEED, clampReadSpeed, clampReadSteerWidth } from "../../core/settings/index.ts";
 import { cardRootOf, idsOf, rowMessages, rowSeen, REPLY_LANDING_GAP_PX } from "../../view/channel/index.ts";
 import { browserSpeechFailure } from "../../present/notices/index.ts";
@@ -63,7 +64,7 @@ export interface ReaderSnapshot {
   heardMs?: number;
   heardDone?: boolean;
 }
-interface Timeline { startsAt: number | null; endsAt: number; finished: boolean; gaps: readonly (readonly [number, number])[] }
+interface Timeline { startsAt: number | null; endsAt: number; finished: boolean; gaps: readonly (readonly [number, number])[]; speechStartsAt?: number | null; speechEndsAt?: number | null; offset?: number; speechOffset?: number }
 interface ReadPlayer {
   pause(): void;
   play?(): Promise<void>;
@@ -1895,6 +1896,14 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     // Where this part's audio begins and ends on the audio clock, as far as it has arrived.
     let firstAt: number | null = null;
     let lastEnd = 0;
+    // `reader-highlight-sync`: where the SPEECH begins and ends on the clock (first and last
+    // loud samples), how much audio a resume's skip dropped, and where in the original audio
+    // its speech began — so the light maps text onto the loud stretch, never the silence.
+    let speechFirstAt: number | null = null;
+    let speechLastAt: number | null = null;
+    let audioSeen = 0;
+    let onsetAudio: number | null = null;
+    let dropped = 0;
     // Where on the audio clock this part fell silent between its first sample and its last, each
     // `[from, to]`: its underruns. `#472 gate-flake-hardening`.
     const gaps: [number, number][] = [];
@@ -1955,10 +1964,18 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       endIfDone();
     };
     const schedule = (buffer: AudioBuffer) => {
+      // `reader-highlight-sync`: the original audio's own onset, dropped samples included,
+      // so a resumed part knows how much of its speech the skip held.
+      if (onsetAudio === null) {
+        const onset = loudFrom(buffer);
+        if (onset >= 0) onsetAudio = audioSeen + onset / buffer.sampleRate;
+      }
+      audioSeen += buffer.duration;
       // `#2625`: drop what a resumed read already heard, whole buffers or the head of one.
       if (skipLeftMs > 0) {
         const drop = Math.min(buffer.length, Math.round((skipLeftMs / 1000) * buffer.sampleRate));
         skipLeftMs -= (drop / buffer.sampleRate) * 1000;
+        dropped += drop / buffer.sampleRate;
         if (drop >= buffer.length) return;
         if (drop > 0) {
           const rest = context.createBuffer(buffer.numberOfChannels, buffer.length - drop, buffer.sampleRate);
@@ -2011,17 +2028,20 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       }
       node.start(speechAt);
       const startsInMs = Math.round((speechAt - now + (context.outputLatency || 0)) * 1000);
-      if (!spoke) {
-        const onset = loudFrom(buffer);
-        if (onset >= 0) {
-          spoke = true;
-          // In how many milliseconds the first loud sample reaches the speaker. Said NOW, as a
-          // number, rather than on a timer: the reader is owed this figure even if they stop first.
-          emit("speech", startsInMs + Math.round((onset / buffer.sampleRate) * 1000));
-        }
+      const onset = loudFrom(buffer);
+      if (onset >= 0) {
+        if (speechFirstAt === null) speechFirstAt = speechAt + onset / buffer.sampleRate;
+        speechLastAt = Math.max(speechLastAt || 0, speechAt + (loudTo(buffer) + 1) / buffer.sampleRate);
+      }
+      if (!spoke && onset >= 0) {
+        spoke = true;
+        // In how many milliseconds the first loud sample reaches the speaker. Said NOW, as a
+        // number, rather than on a timer: the reader is owed this figure even if they stop first.
+        emit("speech", startsInMs + Math.round((onset / buffer.sampleRate) * 1000));
       }
       clock.playAt = speechAt + buffer.duration;
-      if (firstAt === null) firstAt = playAt;
+      // The first SAMPLE, after any pre-roll: the silence the sink wakes on is not audio.
+      if (firstAt === null) firstAt = speechAt;
       lastEnd = clock.playAt;
       sounding.add(node);
       node.onended = () => {
@@ -2072,6 +2092,17 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
         }
       }
       return first;
+    };
+    /** The last frame of `buffer` loud enough to be speech, in any channel; -1 when none is. */
+    const loudTo = (buffer: AudioBuffer) => {
+      let last = -1;
+      for (let channel = 0; channel < buffer.numberOfChannels; channel += 1) {
+        const samples = buffer.getChannelData(channel);
+        for (let frame = samples.length - 1; frame > last; frame -= 1) {
+          if (Math.abs(samples[frame]!) >= SPEECH_ONSET_LEVEL) { last = frame; break; }
+        }
+      }
+      return last;
     };
     /** Whether any 10 ms window of `buffer`, in any channel, is loud enough to be speech. */
     const voicedIn = (buffer: AudioBuffer) => {
@@ -2203,7 +2234,9 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
        * silences an underrun left in between (`silentBefore`).
        */
       timeline() {
-        return { startsAt: firstAt, endsAt: lastEnd, finished: finished && waiting.length === 0, gaps: gaps.slice() };
+        return { startsAt: firstAt, endsAt: lastEnd, finished: finished && waiting.length === 0, gaps: gaps.slice(),
+          speechStartsAt: speechFirstAt, speechEndsAt: speechLastAt, offset: dropped,
+          speechOffset: onsetAudio === null ? 0 : Math.max(0, dropped - onsetAudio) };
       },
       addEventListener(type: string, fn: (...details: unknown[]) => void) {
         if (!listeners.has(type)) listeners.set(type, []);
@@ -2406,8 +2439,19 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
   const READ_SECONDS_PER_CHAR = 0.068;
   /** How often the sentence is looked for again while a block plays. */
   const SENTENCE_STEP_MS = 150;
-  /** The speaking rate the last block that arrived whole was said at, seconds per character. */
-  let learnedSecondsPerChar: number | null = null;
+  /**
+   * `reader-highlight-sync`. The speaking rate measured from speech alone, weighted by the
+   * characters it was measured over (capped, so a voice's recent blocks rule) and keyed by
+   * pace, source and voice: a short bullet's silence no longer inflates it, and a pace or
+   * voice change never inherits the old rate. Null until a block has arrived whole.
+   */
+  let learnedRate: { key: string; secondsPerChar: number; chars: number } | null = null;
+  const speakingRateKey = () => `${readSpeed}|${readAudioSource}|${witVoice}`;
+  const speakingPerChar = () => learnedRate !== null && learnedRate.key === speakingRateKey()
+    ? learnedRate.secondsPerChar
+    : READ_SECONDS_PER_CHAR / (readSpeed === null ? 1 : readSpeed / 100);
+  /** `reader-highlight-sync`: the furthest share lit in one read's segment; the light never goes back inside it. */
+  let litThrough: { key: string; through: number } | null = null;
   let sentenceTimer: ReturnType<typeof setTimeout> | null = null;
   /** The sentence lit now, as "row part block index", so an unchanged one is not set again. */
   let litSentence = "";
@@ -2602,7 +2646,13 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const chars = listed && Number(listed.chars);
     const timeline = player.timeline();
     if (!chars || chars < 40 || !timeline.finished || timeline.startsAt === null) return;
-    learnedSecondsPerChar = (timeline.endsAt - timeline.startsAt - silentBefore(timeline, timeline.endsAt)) / chars;
+    const speech = speechPosition(timeline, timeline.endsAt, 0).length;
+    if (!(speech > 0)) return;
+    const key = speakingRateKey();
+    const before = learnedRate !== null && learnedRate.key === key ? learnedRate : null;
+    const weighed = Math.min(before ? before.chars : 0, 1000);
+    learnedRate = { key, chars: weighed + chars,
+      secondsPerChar: ((before ? before.secondsPerChar * weighed : 0) + speech) / (weighed + chars) };
   }
 
   /**
@@ -2662,7 +2712,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
       while (start < end && /\s/.test(text[start]!)) start += 1;
       let last = end;
       while (last > start && /\s/.test(text[last - 1]!)) last -= 1;
-      if (last > start) found.push({ from: place(start), to: place(last), length: last - start });
+      if (last > start) found.push({ from: place(start), to: place(last), length: spokenSentenceLength(text.slice(start, last)) });
       start = end;
     }
     return found;
@@ -2879,15 +2929,15 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     }
     const listed = playing.blocks![segment.part] && playing.blocks![segment.part]![segment.block!]!;
     const chars = Number(listed && listed.chars) || sentences.reduce((sum, one) => sum + one.length, 0);
-    const pace = readSpeed === null ? 1 : readSpeed / 100;
-    const perChar = learnedSecondsPerChar === null ? READ_SECONDS_PER_CHAR / pace : learnedSecondsPerChar;
-    const arrived = timeline.endsAt - timeline.startsAt - silentBefore(timeline, timeline.endsAt);
-    const length = timeline.finished ? arrived : Math.max(arrived, chars * perChar);
-    // Nothing past the end of what has arrived has been said: the clock running on into a stall is
-    // silence before its gap is known, which only the next piece's arrival records.
-    const heard = Math.min(readAloudContext.currentTime, timeline.endsAt);
-    const said = heard - timeline.startsAt - silentBefore(timeline, heard);
-    const through = Math.min(1, Math.max(0, said / length));
+    // `reader-highlight-sync`: speech alone, never backward inside one read's segment. A
+    // burst chunk past a short estimate used to drop the share and light an earlier sentence
+    // (measured: 3 -> 1); the share now holds where it reached until the voice catches it.
+    // A jump, step or fresh read is another ticket or segment, and starts where it lands.
+    const measured = speechPosition(timeline, readAloudContext.currentTime, chars * speakingPerChar()).through;
+    const throughKey = `${readingTicket} ${playing.id} ${segment.part} ${segment.block}`;
+    const through = litThrough !== null && litThrough.key === throughKey
+      ? Math.max(litThrough.through, measured) : measured;
+    litThrough = { key: throughKey, through };
     const total = sentences.reduce((sum, one) => sum + one.length, 0);
     let reached = 0;
     let index = sentences.length - 1;
@@ -4095,9 +4145,7 @@ export function createReadAloud<Column>(deps: ReadAloudDependencies<Column>) {
     const segment = playing.segments ? playing.segments[playing.segment || 0] : null;
     const listed = segment && segment.block !== null && playing.blocks ? playing.blocks[segment.part]?.[segment.block] : null;
     const chars = Number(listed && listed.chars) || 0;
-    const pace = readSpeed === null ? 1 : readSpeed / 100;
-    const perChar = learnedSecondsPerChar === null ? READ_SECONDS_PER_CHAR / pace : learnedSecondsPerChar;
-    return heardPosition(timeline, readAloudContext.currentTime, chars * perChar * 1000);
+    return heardPosition(timeline, readAloudContext.currentTime, chars * speakingPerChar() * 1000);
   }
 
   function pauseReading() {

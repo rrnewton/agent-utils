@@ -35,10 +35,13 @@ export function heardPosition(
   expectedMs: number,
 ): { heardMs: number; done: boolean } {
   if (timeline === null || timeline.startsAt === null) return { heardMs: 0, done: false };
-  const arrived = timeline.endsAt - timeline.startsAt - silentBefore(timeline, timeline.endsAt);
+  // `reader-highlight-sync`: a resumed part's skip is part of what was heard, so a second
+  // hold resumes from the whole of it, not from the later of the two stretches.
+  const offset = timeline.offset || 0;
+  const arrived = offset + timeline.endsAt - timeline.startsAt - silentBefore(timeline, timeline.endsAt);
   const length = timeline.finished ? arrived : Math.max(arrived, expectedMs / 1000);
   const heard = Math.min(now, timeline.endsAt);
-  const said = Math.max(0, heard - timeline.startsAt - silentBefore(timeline, heard));
+  const said = offset + Math.max(0, heard - timeline.startsAt - silentBefore(timeline, heard));
   return { heardMs: Math.round(said * 1000), done: length > 0 && said >= length };
 }
 

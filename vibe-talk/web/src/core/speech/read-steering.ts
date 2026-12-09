@@ -3,10 +3,23 @@ import type { SpeechSegment } from "./pieces.ts";
 import type { PreparedBlock } from "./prepared.ts";
 
 export interface ReadTimeline {
+  /** When this part's first audio sample is due (a cold start's pre-roll, `#1800`, is before it). */
   startsAt: number | null;
   endsAt: number;
   finished: boolean;
   gaps: readonly (readonly [number, number])[];
+  /**
+   * `reader-highlight-sync`. When speech itself begins and (as far as it has arrived) ends:
+   * the first and last loud samples. A read's audio opens with 0.55-0.8 s of silence in every
+   * read measured (`#191`) and closes with more, none of it text. Absent on a player that
+   * cannot hear its samples, where the whole audio stands.
+   */
+  speechStartsAt?: number | null;
+  speechEndsAt?: number | null;
+  /** Seconds of this part's audio dropped before scheduling (a resume's skip, `#2625`). */
+  offset?: number;
+  /** Seconds of its SPEECH in that skip, from the dropped samples' own onset. */
+  speechOffset?: number;
 }
 
 
@@ -30,6 +43,44 @@ export function silentBefore(timeline: ReadTimeline, at: number) {
   let silent = 0;
   for (const [from, to] of timeline.gaps || []) silent += Math.max(0, Math.min(to, at) - from);
   return silent;
+}
+
+/**
+ * `reader-highlight-sync`. How much of a part's SPEECH had been said at `now`, how much of it
+ * there is, and the share: the sentence light's arithmetic, and the learned speaking rate's.
+ * Only the loud stretch counts — the head silence every block opens with, its tail, a cold
+ * start's pre-roll and an underrun's gaps are none of them text, and counting them lit the
+ * second sentence most of a second before it was said (measured: 0.82 s early on eight
+ * one-second sentences behind 0.8 s of head silence, worse at a fast pace, where the silence
+ * is a larger share of the block). What a resume skipped counts too (`speechOffset`, `#2625`):
+ * the remaining audio is never mapped onto the whole text. `expected` is how long the speech
+ * is expected to run (its characters at the learned pace) while it is still arriving; once it
+ * has all arrived, its own loud length rules. Nothing past what has arrived has been said:
+ * the clock running on into a stall is silence before its gap is known.
+ */
+export function speechPosition(
+  timeline: ReadTimeline,
+  now: number,
+  expected: number,
+): { said: number; length: number; through: number } {
+  if (timeline.startsAt === null) return { said: 0, length: 0, through: 0 };
+  // A player that hears its samples and has heard no loud one yet: the head silence is
+  // still arriving, and nothing beyond a resume's skip has been said.
+  if (timeline.speechStartsAt === null) {
+    const skipped = timeline.speechOffset || 0;
+    const length = Math.max(skipped, expected);
+    return { said: skipped, length, through: length > 0 ? Math.min(1, skipped / length) : 0 };
+  }
+  const origin = timeline.speechStartsAt ?? timeline.startsAt;
+  // Seconds of scheduled audio from the origin to `at`, underruns out.
+  const from = (at: number) =>
+    Math.max(0, Math.min(at, timeline.endsAt) - origin
+      - (silentBefore(timeline, Math.min(at, timeline.endsAt)) - silentBefore(timeline, origin)));
+  const offset = timeline.speechOffset || 0;
+  const arrived = offset + from(timeline.speechEndsAt ?? timeline.endsAt);
+  const length = timeline.finished ? arrived : Math.max(arrived, expected);
+  const said = Math.min(offset + from(now), arrived);
+  return { said, length, through: length > 0 ? Math.min(1, Math.max(0, said / length)) : 0 };
 }
 
 

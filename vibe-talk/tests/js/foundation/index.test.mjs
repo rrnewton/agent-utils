@@ -163,3 +163,11 @@ test("`#1898 vibe-talk-nested-slack-link-in-markdown-label`: a link nested in a 
   assert.equal(unwrappedLabel("see <https://c.example|the doc> and <https://a.example/x>"), "see the doc and https://a.example/x");
   assert.equal(unwrappedLabel("no links <@U1> [brackets]"), "no links <@U1> [brackets]");
 });
+
+test("`reader-highlight-sync`: a timestamp citation weighs nothing in a sentence's share", () => {
+  const { spokenSentenceLength } = GLYPHS;
+  assert.equal(spokenSentenceLength("Ada shipped the fix."), 20);
+  assert.equal(spokenSentenceLength("Ada shipped the fix (09:51 ↩)."), 20);
+  assert.equal(spokenSentenceLength("(09:51 ↩)."), 0, "a citation alone was said as text");
+  assert.equal(spokenSentenceLength("at 13:33 we ship (as planned)."), 30, "prose was dropped");
+});
