@@ -430,7 +430,11 @@ fn a_file_of_schema_four_rebuilds_its_index_without_positions_and_keeps_its_rows
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .expect("version");
-    assert_eq!(version, 6, "the file migrated to the latest schema");
+    assert_eq!(
+        version,
+        i64::try_from(super::schema::STEPS.len()).expect("step count fits"),
+        "the file migrated to the latest schema"
+    );
 }
 
 /// A head written before cache schema 3 does not say where the read that set it began listing, and
@@ -2902,7 +2906,10 @@ fn an_accounts_credential_fingerprint_round_trips_and_is_erased_with_it() {
         .is_some());
     fx.settle();
     let written = fx.cache.account("p").served().flatten().expect("written");
-    assert_eq!(written.credential_fingerprint.as_deref(), Some("v1:aabb:ccdd"));
+    assert_eq!(
+        written.credential_fingerprint.as_deref(),
+        Some("v1:aabb:ccdd")
+    );
     assert!(
         !format!("{written:?}").contains("ccdd"),
         "the fingerprint showed in Debug output"
@@ -2924,7 +2931,8 @@ fn an_accounts_credential_fingerprint_round_trips_and_is_erased_with_it() {
     );
 
     // A write carrying a new one replaces it, atomically with the account.
-    fx.cache.set_account("p", "U1", Some("T1"), Some("v1:1122:3344"));
+    fx.cache
+        .set_account("p", "U1", Some("T1"), Some("v1:1122:3344"));
     fx.settle();
     assert_eq!(
         fx.cache

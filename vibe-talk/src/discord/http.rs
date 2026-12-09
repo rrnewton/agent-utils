@@ -2129,7 +2129,11 @@ mod tests {
                 .credential_fingerprint(&salt, "discord", "42", None)
                 .expect("a fingerprint")
         };
-        assert_ne!(made, flipped(&|c| c.bot_token = Secret::new("def")), "token flip");
+        assert_ne!(
+            made,
+            flipped(&|c| c.bot_token = Secret::new("def")),
+            "token flip"
+        );
         assert_ne!(
             made,
             flipped(&|c| c.api_base = "https://other.example/api".to_owned()),

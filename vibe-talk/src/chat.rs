@@ -1964,7 +1964,10 @@ pub fn credential_fingerprint_hmac(
         message.extend_from_slice(part);
     }
     let tag = ring::hmac::sign(&key, &message);
-    tag.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
+    tag.as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// [`ChatClient::fetch_recent_many`]'s default: a read of several channels made of the read of

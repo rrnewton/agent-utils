@@ -1654,6 +1654,17 @@ impl ChatClient for ProfiledClient {
             .await;
     }
 
+    fn credential_fingerprint(
+        &self,
+        salt: &[u8],
+        provider_key: &str,
+        account_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<String> {
+        self.inner
+            .credential_fingerprint(salt, provider_key, account_id, workspace_id)
+    }
+
     async fn refresh_channel_directory(&self) {
         let _ = self
             .timed(
@@ -2425,6 +2436,33 @@ mod tests {
             profile.report().providers[0].shim_calls[0].count,
             1,
             "diagnostics keep the total since start"
+        );
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: the router wraps every
+    /// provider client in a [`ProfiledClient`], so the credential fingerprint
+    /// must pass through it — a wrapper that answered the trait's `None`
+    /// default would silently disable the stale serve in production.
+    #[test]
+    fn the_credential_fingerprint_passes_through_the_profiled_client() {
+        let fake = Arc::new(crate::discord::fake::FakeDiscord::new());
+        let profile = UpstreamProfile::new().provider("discord", "Discord");
+        let client = ProfiledClient::new(Arc::clone(&fake) as Arc<dyn ChatClient>, profile);
+        let salt = [7u8; 32];
+        let through = client
+            .credential_fingerprint(&salt, "discord", "42", None)
+            .expect("the inner fingerprint through the wrapper");
+        let direct = fake
+            .credential_fingerprint(&salt, "discord", "42", None)
+            .expect("the inner fingerprint");
+        assert_eq!(through, direct);
+        fake.set_credential_material("rotated-token");
+        assert_ne!(
+            client
+                .credential_fingerprint(&salt, "discord", "42", None)
+                .expect("a fingerprint after rotation"),
+            through,
+            "a rotated credential kept its fingerprint through the wrapper"
         );
     }
 }

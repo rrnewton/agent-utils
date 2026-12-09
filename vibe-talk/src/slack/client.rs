@@ -1789,7 +1789,10 @@ impl ChatClient for HttpSlackClient {
             &[
                 self.token.expose().as_bytes(),
                 self.api_base.as_bytes(),
-                self.configured_workspace_url.as_deref().unwrap_or("").as_bytes(),
+                self.configured_workspace_url
+                    .as_deref()
+                    .unwrap_or("")
+                    .as_bytes(),
             ],
         ))
     }
@@ -2255,7 +2258,11 @@ mod tests {
                 .credential_fingerprint(&salt, "slack", "U1", Some("T1"))
                 .expect("a fingerprint")
         };
-        assert_ne!(made, flipped(&|c| c.token = Secret::new("[REDACTED]")), "token flip");
+        assert_ne!(
+            made,
+            flipped(&|c| c.token = Secret::new("[REDACTED]")),
+            "token flip"
+        );
         assert_ne!(
             made,
             flipped(&|c| c.api_base = "https://other.example/api".to_owned()),

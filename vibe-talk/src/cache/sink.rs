@@ -2857,8 +2857,7 @@ impl Sink {
         let gated = |sink: &Self| {
             let routes = sink.state.routes();
             routes.fills.get(channel).is_some_and(|route| {
-                shadow::serve_eligible(&ask, route.shape)
-                    && sink.may_serve(&route.key)
+                shadow::serve_eligible(&ask, route.shape) && sink.may_serve(&route.key)
             })
         };
         if !gated(self) {
@@ -3800,10 +3799,7 @@ impl Sink {
         .flatten()?;
         let routes = self.state.routes();
         let route = routes.fills.get(channel)?;
-        (route.key == key
-            && route.shape == shape
-            && self.may_serve(&route.key))
-            .then_some(page)
+        (route.key == key && route.shape == shape && self.may_serve(&route.key)).then_some(page)
     }
 
     /// The cache and its key for `channel`, while the channel has a verified route and a cache
@@ -4542,7 +4538,7 @@ impl State {
         if let (Some(cache), Some(router)) = (&cache, &router) {
             let mut stale = HashMap::new();
             for entry in router.entries() {
-                if fingerprint_matches(cache, &entry) {
+                if fingerprint_matches(cache, entry) {
                     stale.insert(
                         entry.key.clone(),
                         StaleServe {
@@ -4888,7 +4884,7 @@ fn parse_fingerprint(recorded: &str) -> Option<(Vec<u8>, &str)> {
 }
 
 fn hex_decode(text: &str) -> Option<Vec<u8>> {
-    if !text.len().is_multiple_of(2) {
+    if text.len() % 2 != 0 {
         return None;
     }
     (0..text.len())
@@ -4904,10 +4900,7 @@ fn hex_encode(bytes: &[u8]) -> String {
 /// Whether `entry`'s running credential fingerprints to the account the file
 /// records for it (`#2962`): the recorded account is read through `account()`
 /// alone, so an erase pending or landed since answers no.
-fn fingerprint_matches(
-    cache: &MessageCache,
-    entry: &crate::providers::ProviderEntry,
-) -> bool {
+fn fingerprint_matches(cache: &MessageCache, entry: &crate::providers::ProviderEntry) -> bool {
     let Read::Served(Some(account)) = cache.account(&entry.key) else {
         return false;
     };
@@ -4959,7 +4952,8 @@ fn fingerprint_record(
         provider_key,
         &identity.id,
         identity.workspace.as_deref(),
-    )?;
+    );
+    let hmac = hmac?;
     Some(format!("v1:{}:{hmac}", hex_encode(&salt)))
 }
 
@@ -5032,7 +5026,6 @@ async fn check(
             return Checked::Unanswered;
         }
     };
-    eprintln!("CK identity ok {}", identity.id);
     let workspace = identity.workspace.as_deref();
     // The fingerprint for the identity just proven (`#2962`): recorded with the
     // account when it moves, so a later start can stale-serve on it. Computed
@@ -5068,7 +5061,6 @@ async fn check(
         Stored::Off => return Checked::Off,
         Stored::Unread => return Checked::Unanswered,
     };
-    eprintln!("CK wrote={wrote}");
     if wrote {
         match stored_account(cache, provider_key).await {
             Stored::Read(Some(account))
@@ -5369,8 +5361,17 @@ mod tests {
         let cache = state.message_cache.cache().expect("installed");
         let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
         let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
-        for n in 1..=3 {
-            state.live.publish(&channel, big_message(&channel, n, "held"));
+        {
+            let fill = state
+                .message_cache
+                .begin_foreground(crate::auth::Scope::Write, &channel)
+                .expect("a fill begins");
+            let page = TimelinePage {
+                messages: (1..=3).map(|n| big_message(&channel, n, "held")).collect(),
+                has_more: false,
+                ..TimelinePage::default()
+            };
+            fill.offer_timeline(&TimelineRequest::default(), TimelineRead::Newest, &page);
         }
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         let recorded = cache
@@ -5441,16 +5442,34 @@ mod tests {
             client_key: None,
         });
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
-        let stale = sink.stale_timeline(&channel, &ask).await.expect("still serving");
-        assert_eq!(stale.messages.len(), 2, "the deletion did not land behind the answer");
+        let stale = sink
+            .stale_timeline(&channel, &ask)
+            .await
+            .expect("still serving");
+        assert_eq!(
+            stale.messages.len(),
+            2,
+            "the deletion did not land behind the answer"
+        );
         // Diagnostics name the stale serve, and nothing else changes.
         let report = sink.report().await.expect("report");
-        assert!(report.providers[0].serve_stale, "diagnostics hid the stale serve");
+        assert!(
+            report.providers[0].serve_stale,
+            "diagnostics hid the stale serve"
+        );
         assert_eq!(report.providers[0].verification, "unverified");
 
         // Identity answers: verification lands, the stale serve ends, and the
         // fingerprint on file is the one recorded before (same material, same salt).
-        assert!(sink.identities_verified(WAIT).await);
+        let mut verified = false;
+        for _ in 0..20 {
+            if sink.identities_verified(Duration::from_secs(2)).await {
+                verified = true;
+                break;
+            }
+            sink.reverify();
+        }
+        assert!(verified, "identity never answered");
         assert_eq!(sink.verification(key), Verification::Verified);
         assert!(!sink.may_serve_stale(key));
         assert!(!sink.report().await.expect("report").providers[0].serve_stale);
@@ -5479,7 +5498,9 @@ mod tests {
         let cache = state.message_cache.cache().expect("installed");
         let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
         let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
-        state.live.publish(&channel, big_message(&channel, 1, "held"));
+        state
+            .live
+            .publish(&channel, big_message(&channel, 1, "held"));
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         let before = cache
             .account(key)
@@ -5508,7 +5529,17 @@ mod tests {
         };
         assert!(sink.stale_timeline(&channel, &ask).await.is_none());
 
-        assert!(sink.identities_verified(WAIT).await);
+        // Each fresh round spends one queued failure at once; loop rounds until
+        // identity answers through.
+        let mut verified = false;
+        for _ in 0..20 {
+            if sink.identities_verified(Duration::from_secs(2)).await {
+                verified = true;
+                break;
+            }
+            sink.reverify();
+        }
+        assert!(verified, "the rotated credential never verified");
         let after = cache
             .account(key)
             .served()
@@ -5530,7 +5561,9 @@ mod tests {
         let cache = state.message_cache.cache().expect("installed");
         let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
         let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
-        state.live.publish(&channel, big_message(&channel, 1, "held"));
+        state
+            .live
+            .publish(&channel, big_message(&channel, 1, "held"));
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
 
         fake.set_identity_id("3000000000000000002");
@@ -5569,15 +5602,13 @@ mod tests {
         let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
         let cache = state.message_cache.cache().expect("installed");
         let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
-        assert!(
-            cache
-                .account(key)
-                .served()
-                .flatten()
-                .expect("recorded")
-                .credential_fingerprint
-                .is_some()
-        );
+        assert!(cache
+            .account(key)
+            .served()
+            .flatten()
+            .expect("recorded")
+            .credential_fingerprint
+            .is_some());
 
         fake.revoke_token();
         state.message_cache.state.credential_refused(key, false);
@@ -5622,13 +5653,21 @@ mod tests {
             key,
             "3000000000000000999",
             None,
-            &[b"fake-discord-token", crate::config::DEFAULT_DISCORD_API_BASE.as_bytes()],
+            &[
+                b"fake-discord-token",
+                crate::config::DEFAULT_DISCORD_API_BASE.as_bytes(),
+            ],
         );
         let foreign = format!(
             "v1:{}:{foreign}",
             salt.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
-        cache.set_account(key, crate::discord::fake::FAKE_BOT_USER_ID, None, Some(&foreign));
+        cache.set_account(
+            key,
+            crate::discord::fake::FAKE_BOT_USER_ID,
+            None,
+            Some(&foreign),
+        );
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
 
         for _ in 0..8 {
@@ -5642,6 +5681,164 @@ mod tests {
             !sink.may_serve_stale(key),
             "a transplanted fingerprint opened the stale serve"
         );
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: an erase during the stale
+    /// serve ends it at once — the provider's erase by its epoch, the file's by
+    /// its generation — and a fresh file serves nothing stale until its first
+    /// verification records a fingerprint again.
+    #[tokio::test]
+    async fn an_erase_during_the_stale_serve_ends_it() {
+        let dir = crate::testing::TempDir::new("sink-stale-erase");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        {
+            let fill = state
+                .message_cache
+                .begin_foreground(crate::auth::Scope::Write, &channel)
+                .expect("a fill begins");
+            let page = TimelinePage {
+                messages: (1..=3).map(|n| big_message(&channel, n, "held")).collect(),
+                has_more: false,
+                ..TimelinePage::default()
+            };
+            fill.offer_timeline(&TimelineRequest::default(), TimelineRead::Newest, &page);
+        }
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+
+        for _ in 0..8 {
+            fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        }
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        assert!(sink.may_serve_stale(key), "the stale serve never opened");
+        let ask = Ask::Timeline {
+            view: TimelineView::Main,
+            thread: None,
+            limit: 50,
+        };
+        assert!(sink.stale_timeline(&channel, &ask).await.is_some());
+
+        cache.erase_provider(key);
+        assert!(
+            !sink.may_serve_stale(key),
+            "the provider erase left the stale serve open"
+        );
+        assert!(sink.stale_timeline(&channel, &ask).await.is_none());
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+
+        // The whole file: generation moves, and the fresh file records nothing
+        // until identity proves it again.
+        cache.erase_file(true).expect("erase and reopen");
+        sink.reverify();
+        assert!(!sink.may_serve_stale(key));
+        // Each fresh round spends one queued failure at once; loop rounds until
+        // identity answers through.
+        let mut verified = false;
+        for _ in 0..20 {
+            if sink.identities_verified(Duration::from_secs(2)).await {
+                verified = true;
+                break;
+            }
+            sink.reverify();
+        }
+        assert!(verified, "the fresh file never verified");
+        assert!(
+            cache
+                .account(key)
+                .served()
+                .flatten()
+                .expect("recorded")
+                .credential_fingerprint
+                .is_some(),
+            "the fresh file's verification recorded no fingerprint"
+        );
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: an ephemeral cache holds no
+    /// recorded fingerprint from a prior process, so its start serves nothing
+    /// stale: the fingerprint is recorded at its first verification, and a
+    /// re-proving round after that may stale-serve on it within the process.
+    #[tokio::test]
+    async fn an_ephemeral_cache_stale_serves_only_after_its_first_verification() {
+        let (state, fake) = crate::testing::state();
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let mut options = crate::cache::CacheOptions::memory();
+        options.clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let cache = Arc::new(MessageCache::open(options).expect("memory cache"));
+        assert!(cache.is_ephemeral());
+        for _ in 0..8 {
+            fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        }
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        // Armed now, the route snapshot reaches the writer.
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        assert!(
+            !sink.may_serve_stale(key),
+            "a fresh ephemeral cache stale-served with nothing recorded"
+        );
+        let mut verified = false;
+        for _ in 0..20 {
+            if sink.identities_verified(Duration::from_secs(2)).await {
+                verified = true;
+                break;
+            }
+            sink.reverify();
+        }
+        assert!(verified, "the ephemeral cache never verified");
+        assert!(
+            cache
+                .account(key)
+                .served()
+                .flatten()
+                .expect("recorded")
+                .credential_fingerprint
+                .is_some(),
+            "the ephemeral verification recorded no fingerprint"
+        );
+        // Rows held, then a fresh round with identity unanswered: the in-process
+        // record opens the stale serve.
+        {
+            let fill = sink
+                .begin_foreground(Caller::Write, &channel)
+                .expect("a fill begins");
+            let page = TimelinePage {
+                messages: (1..=3).map(|n| big_message(&channel, n, "held")).collect(),
+                has_more: false,
+                ..TimelinePage::default()
+            };
+            assert!(fill.offer_timeline(&TimelineRequest::default(), TimelineRead::Newest, &page));
+        }
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        assert_eq!(cache.counts().served().expect("counts").messages, 3);
+        for _ in 0..8 {
+            fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        }
+        sink.reverify();
+        assert!(
+            sink.may_serve_stale(key),
+            "the in-process record did not open the stale serve"
+        );
+        let ask = Ask::Timeline {
+            view: TimelineView::Main,
+            thread: None,
+            limit: 50,
+        };
+        let stale = sink
+            .stale_timeline(&channel, &ask)
+            .await
+            .expect("dated rows");
+        assert_eq!(stale.messages.len(), 3);
     }
 
     /// `#2847 held-gates-dated-answer`: while an erase of the channel is
