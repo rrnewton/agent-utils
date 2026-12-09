@@ -10081,11 +10081,14 @@ SCENES: tuple[Scene, ...] = (
             ("the settings screen is up", "window.__visible('screen-settings')"),
             (
                 # THE claim: a status, not a sentence, on the server's line.
-                "the update chip is up, on the server's line right after the host, and says it in at most 25 characters",
+                "the update chip is up, on the server's line right after the host and its version, and says it in at most 25 characters",
                 "(() => { const chip = document.getElementById('settings-page-update'); const text = chip.textContent.trim(); "
                 "const host = document.getElementById('settings-server-host').getBoundingClientRect(); const c = chip.getBoundingClientRect(); "
+                "const ver = document.getElementById('settings-server-version').getBoundingClientRect(); "
+                "const held = ver.width > 0; const anchor = held ? ver : host; "
                 "return window.__visible('settings-page-update') && text === 'Update available · Reload' && text.length <= 25 "
-                "&& c.left - host.right >= 4 && c.left - host.right <= 12 && c.top < host.bottom && c.bottom > host.top; })()",
+                "&& (!held || (ver.left - host.right >= 4 && ver.left - host.right <= 12)) "
+                "&& c.left - anchor.right >= 4 && c.left - anchor.right <= 12 && c.top < host.bottom && c.bottom > host.top; })()",
             ),
             (
                 "both builds are in its tooltip and in Storage and connection",
