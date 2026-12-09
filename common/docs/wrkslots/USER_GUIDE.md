@@ -75,6 +75,12 @@ type, task and purpose, owner process identity, coordinator history, heartbeat t
    agree. Unknown evidence refuses; it is not treated as
    free. `--validate-complete` lets the exact live owner remove its completed validation slot, or
    lets a later participant remove it after proven owner death without waiting out the heartbeat.
+   When the owner and the coordinator run in separate lineages, the owner invokes the removal
+   itself with `--owner-pid` naming its recorded owner process in its own ancestry (create's
+   self-binding rule): the coordinator is then recorded by identity, generation-rechecked under
+   the locks, without an ancestry requirement. A `--owner-pid` naming anyone but the recorded
+   owner refuses. `recover --coordinator-pid P --owner-pid O --slot SLOT` resumes that slot's
+   finish journal under the same owner proof.
    Process-use, path, and Git checks still run. A newly started validation removal first records an
    identity-bound private seal, releases the registry locks for both bounded process censuses, then
    reacquires the locks and revalidates the exact seal, finish journal, owner, and ACTIVE row before deletion.
@@ -3449,6 +3455,14 @@ slot directory. Eden mounts must stay outside any other working
 tree: discovery from inside a mount can walk past its `.hg` symlink
 to an outer repository, which is why the mount no longer lives under
 the project's worktrees or validate directories.
+
+A checkout whose root holds `.buckconfig` is a buck2 project: create
+writes `<mount>/.bucksettings.local.toml` with `[resource_control]
+status = "off"`, so the buck2 daemon inherits the slot's cgroup
+slice instead of spawning in buck2's own `buck2.slice`, and the
+slot's CPU and memory caps hold for the daemon and its actions. The
+file is checkout-local (never checked in) and dies with the slot;
+checkouts without `.buckconfig` get no file.
 
 Register one with an isolated project (its own `.wrkslots.yml`, its
 own worktrees root, never another team's registry):
