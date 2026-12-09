@@ -586,7 +586,7 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   assert.equal(els["summarizer-health-banner"].hidden, true, "an expected bot raised a banner");
   assert.equal(els["posting-as"].textContent, "Posting as fixture-bot");
   // The dismiss X hides the failure it was dismissed under (`#2720` synced
-  // identity; `#2979` compact line): the same trouble re-applied stays hidden
+  // identity; `#2984` compact line): the same trouble re-applied stays hidden
   // with the marker standing in its place, and a different trouble shows again.
   clientConfig.applySummarizerWarning(
     "summaries blocked: the AI gateway requires an agent identity for this request",
