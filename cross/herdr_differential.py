@@ -1591,6 +1591,27 @@ def _policy(harness: Harness, report: Report) -> None:
             expected_rc=0,
         )
 
+    # A refusal names the config in effect (#2971 herdr-run-refusal-config). Parity alone
+    # cannot prove the path is present, since both editions could omit it, so require the
+    # explicit file by name; the discovered file beside it must not be the one named.
+    case = harness.case(
+        "policy-refused-explicit-config",
+        {
+            ".herdr-run.yaml": "spool_dir: .audit-spool\n",
+            "conf/settings.yaml": "spool_dir: .audit-spool\n",
+        },
+    )
+    python, rust = harness.invoke(
+        case, ("--config", "conf/settings.yaml", "check", "curl https://example.invalid")
+    )
+    report.exact("policy/refused-explicit-config", python, rust, expected_rc=77)
+    report.require(
+        "policy/refused-explicit-config/names-the-file",
+        f"(config in effect: {ROOT_TOKEN}/conf/settings.yaml)" in python.stderr
+        and ".herdr-run.yaml" not in python.stderr,
+        _describe(python),
+    )
+
     wildcard = {".herdr-run.yaml": 'allow: ["*"]\nprefixes: []\n'}
     for label, command, expected in (
         ("tilde-user-program", "~root x", 77),

@@ -1103,10 +1103,32 @@ def _cmd_config(config: Config, agent: str) -> int:
     return 0
 
 
+def _admit_cli(command: str, config: Config) -> Admission:
+    """Admit at the CLI boundary, naming the config in effect on a refusal.
+
+    Policy follows the caller's working directory, so which file judged a
+    command is the first question a refusal raises (#2971
+    herdr-run-refusal-config). This lives here, not in the allowlist: a
+    library config parsed from text has no source path, and calling that the
+    built-in defaults would be false. A config the CLI loaded knows: a path,
+    or no file in the whole ancestor chain. The suffix keeps the allowlist
+    message a prefix, and a configuration error passes through unchanged.
+    """
+    try:
+        return admit(command, config)
+    except Refused as exc:
+        source = (
+            display(config.source_path)
+            if config.source_path
+            else "built-in defaults; no configuration file found"
+        )
+        raise Refused(f"{exc} (config in effect: {source})") from exc
+
+
 def _cmd_check(config: Config, command: str, *, json_output: bool) -> int:
     """Answer only the policy question, touching no pane and no Herdr server."""
     try:
-        admission = admit(command, config)
+        admission = _admit_cli(command, config)
     except Refused as exc:
         if json_output:
             _emit_json({"reason": str(exc), "verdict": "refused"})
@@ -1407,7 +1429,7 @@ def _cmd_net_doctor(config: Config, agent: str, environ: Mapping[str, str]) -> i
     # rendered line the policy admitted.
     command = " ".join(quote_word(token) for token in argv)
     try:
-        admission = admit(command, config)
+        admission = _admit_cli(command, config)
     except HerdrRunError as exc:
         _record_audit(
             log, agent, command, type(exc).__name__.upper(), str(exc), _net_doctor_error_fields()
@@ -1536,7 +1558,7 @@ def _run_command(
     warn_if_spool_is_tracked(config.project_root, config.spool_dir)
 
     try:
-        admission: Admission = admit(command, config)
+        admission: Admission = _admit_cli(command, config)
     except Refused as exc:
         _record_audit(log, agent, command, "REFUSED", str(exc))
         output.diagnostic(f"herdr-run: REFUSED: {exc}")

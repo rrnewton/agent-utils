@@ -501,6 +501,77 @@ def test_check_refuses_a_non_allowlisted_command(
     assert "REFUSED" in capsys.readouterr().err
 
 
+def test_refusal_names_the_config_in_effect(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Policy follows the caller's directory, so a refusal names its file (#2971 herdr-run-refusal-config)."""
+    pytest.importorskip("yaml")
+    root = Path(os.path.realpath(str(tmp_path)))
+    discovered = root / ".herdr-run.yaml"
+    discovered.write_text("spool_dir: spool\n", encoding="utf-8")
+    deep = root / "a" / "b"
+    deep.mkdir(parents=True)
+    monkeypatch.chdir(deep)
+    assert main(["check", "curl https://evil.example"]) == EXIT_REFUSED
+    assert f"(config in effect: {discovered})" in capsys.readouterr().err
+
+    assert main(["--json", "check", "curl https://evil.example"]) == EXIT_REFUSED
+    reason = json.loads(capsys.readouterr().out)["reason"]
+    assert reason.endswith(f"(config in effect: {discovered})")
+
+    # A refused run carries it in stderr and the audit detail alike.
+    assert main(["--agent", "agent", "run", "curl https://evil.example"]) == EXIT_REFUSED
+    assert f"(config in effect: {discovered})" in capsys.readouterr().err
+    with open(audit_path(str(root), "spool"), encoding="utf-8") as handle:
+        entries = [json.loads(line) for line in handle if line.strip()]
+    assert entries[-1]["detail"].endswith(f"(config in effect: {discovered})")
+
+    # An explicit file is the one named, not the discovered one.
+    explicit = root / "conf" / "settings.yaml"
+    explicit.parent.mkdir()
+    explicit.write_text("spool_dir: spool\n", encoding="utf-8")
+    monkeypatch.chdir(root)
+    assert (
+        main(["--config", "conf/settings.yaml", "check", "curl https://evil.example"])
+        == EXIT_REFUSED
+    )
+    err = capsys.readouterr().err
+    assert f"(config in effect: {explicit})" in err
+    assert str(discovered) not in err
+
+
+def test_refusal_with_no_config_file_says_built_in_defaults(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(str(tmp_path))
+    assert main(["check", "curl https://evil.example"]) == EXIT_REFUSED
+    assert (
+        "(config in effect: built-in defaults; no configuration file found)"
+        in capsys.readouterr().err
+    )
+
+
+def test_config_error_from_admission_is_not_rewritten_as_a_refusal(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: object,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(str(tmp_path))
+
+    def broken(*_args: object, **_kwargs: object) -> object:
+        raise ConfigError("home directory is not text")
+
+    monkeypatch.setattr(cli_module, "admit", broken)
+    assert main(["check", "git status"]) == EXIT_CONFIG
+    err = capsys.readouterr().err
+    assert "home directory is not text" in err
+    assert "config in effect" not in err
+
+
 def test_dry_run_refusal_never_reaches_a_pane(
     tmp_path: object,
     monkeypatch: pytest.MonkeyPatch,

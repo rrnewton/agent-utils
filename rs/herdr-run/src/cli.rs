@@ -1144,8 +1144,29 @@ pub fn check_text(program: &str, subcommand: Option<&str>, rendered: &str) -> St
     )
 }
 
+/// Admit at the CLI boundary, naming the config in effect on a refusal.
+///
+/// Policy follows the caller's working directory, so which file judged a command is the first
+/// question a refusal raises (#2971 herdr-run-refusal-config). This lives here, not in the
+/// allowlist: a library config parsed from text has no source path, and calling that the
+/// built-in defaults would be false. A config the CLI loaded knows: a path, or no file in the
+/// whole ancestor chain. The suffix keeps the allowlist message a prefix, and a configuration
+/// error passes through unchanged.
+fn admit_cli(command: &str, config: &Config) -> Result<Admission> {
+    admit(command, config).map_err(|error| {
+        if error.kind() != ErrorKind::Refused {
+            return error;
+        }
+        let source = config.source_path.as_deref().map_or_else(
+            || "built-in defaults; no configuration file found".to_owned(),
+            display,
+        );
+        HerdrRunError::refused(format!("{} (config in effect: {source})", error.message()))
+    })
+}
+
 fn command_check(config: &Config, command: &str, json_output: bool) -> Result<i32> {
-    match admit(command, config) {
+    match admit_cli(command, config) {
         Ok(admission) => {
             if json_output {
                 print_json(&json!({
@@ -1207,7 +1228,7 @@ fn run_command(config: &Config, agent: &str, json_output: bool, args: &RunOption
         Path::new(&config.project_root),
         Path::new(&config.spool_dir),
     );
-    let admission = match admit(command, config) {
+    let admission = match admit_cli(command, config) {
         Ok(admission) => admission,
         Err(error) if error.kind() == ErrorKind::Refused => {
             record_audit(&log, agent, command, "REFUSED", error.message(), Map::new());
@@ -1639,7 +1660,7 @@ fn command_net_doctor(config: &Config, agent: &str) -> Result<i32> {
         .map(|token| quote_word(token))
         .collect::<Vec<_>>()
         .join(" ");
-    let admission = match admit(&command, config) {
+    let admission = match admit_cli(&command, config) {
         Ok(admission) => admission,
         Err(error) => {
             record_audit(
@@ -2571,6 +2592,42 @@ mod tests {
             shown("git commit -m caf\u{e9}"),
             "ALLOWED: program=git subcommand=commit\nrendered: git commit -m 'caf\u{e9}'\n"
         );
+    }
+
+    /// Policy follows the caller's directory, so a refusal names the file that judged it, or
+    /// says no file did (#2971 herdr-run-refusal-config). The allowlist message stays a prefix.
+    #[test]
+    fn a_refusal_names_the_config_in_effect() {
+        let refused = |config: &Config| {
+            admit_cli("curl https://evil.example", config)
+                .unwrap_err()
+                .message()
+                .to_owned()
+        };
+        let filed = Config {
+            source_path: Some("/project/.herdr-run.yaml".to_owned()),
+            ..Config::default()
+        };
+        let message = refused(&filed);
+        assert!(
+            message.starts_with("program \"curl\" is not allowlisted"),
+            "{message}"
+        );
+        assert!(
+            message.ends_with("(config in effect: /project/.herdr-run.yaml)"),
+            "{message}"
+        );
+        assert!(refused(&Config::default())
+            .ends_with("(config in effect: built-in defaults; no configuration file found)"));
+        // An unsafe path is escaped, never printed raw.
+        let unsafe_path = Config {
+            source_path: Some("/pro\u{202e}ject/.herdr-run.yaml".to_owned()),
+            ..Config::default()
+        };
+        let message = refused(&unsafe_path);
+        assert!(message.contains("\\u{202e}"), "{message}");
+        assert!(!message.contains('\u{202e}'), "{message}");
+        assert!(admit_cli("git status", &filed).is_ok());
     }
 
     /// What `check` prints for an admitted command, unsafe characters shown escaped.

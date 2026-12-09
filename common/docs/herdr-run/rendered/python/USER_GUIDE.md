@@ -213,7 +213,9 @@ an existing one up to date instead (see "When the file is older than the tool" b
 The nearest `.herdr-run.yaml` (or `.herdr-run.yml`) found by searching upward from the working
 directory wins, `.gitignore`-style. With no configuration file at all the built-in defaults apply,
 so a project can adopt the tool with no file at all. `herdr-run status` says which file is in
-effect and `herdr-run config` prints every value resolved from it.
+effect and `herdr-run config` prints every value resolved from it, and a policy refusal names the
+config in effect itself — that file's path, or the built-in defaults with no configuration file
+found — since which file judged a command is the first question a refusal raises.
 
 Two things in that file are worth naming here, because they are decisions rather than settings:
 
