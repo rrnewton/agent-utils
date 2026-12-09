@@ -1804,10 +1804,15 @@ def _act_discord(driver: Driver) -> None:
     driver.page.wait_for_function("() => window.__visible('control-pane')", timeout=5_000)
     _ensure_pane(driver, "pane-discord")
     # A real read of the real server's channel; --fake-discord seeds it.
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     driver.settle(400)
 
@@ -2173,10 +2178,15 @@ def _act_open_channel(driver: Driver) -> None:
     # Cached rows are deliberately painted before the request answers. They are useful to a reader,
     # but they cannot certify a scene that says it read the real throwaway server. Wait for both the
     # rows and the end of the live read, so a saved snapshot alone never satisfies this precondition.
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     driver.settle(300)
 
@@ -6183,10 +6193,15 @@ def _open_discuss(driver: Driver) -> None:
     driver.load(with_token=True)
     driver.page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
     _ensure_pane(driver, "pane-discord")
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     driver.page.wait_for_function("() => window.__visible('discuss-open')", timeout=15_000)
     # The kept panel state can restore the panel already open after a reload; the button
@@ -7290,10 +7305,15 @@ def _act_glossary_button(driver: Driver) -> None:
             "() => !window.__visible('discuss-panel')", timeout=10_000
         )
     _ensure_pane(driver, "pane-discord")
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     def candidate_rects() -> list[dict[str, float]]:
         # `#2202 vibe-talk-screenshots-glossary-button-scene-order`. Skip text scene 91 already
@@ -7495,10 +7515,15 @@ def _act_glossary_wtf(driver: Driver) -> None:
             "() => !window.__visible('discuss-panel')", timeout=10_000
         )
     _ensure_pane(driver, "pane-discord")
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     # A real drag over the term (a scripted range is cleared by the list's
     # own selection keeping): "flaky ordering test" stands in the newest
@@ -7594,10 +7619,15 @@ def _act_glossary_not_found(driver: Driver) -> None:
             "() => !window.__visible('discuss-panel')", timeout=10_000
         )
     _ensure_pane(driver, "pane-discord")
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     term = "release checklist"
 
@@ -7672,10 +7702,15 @@ def _glossary_channel(driver: Driver) -> None:
         driver.click("discuss-open")
         driver.page.wait_for_function("() => !window.__visible('discuss-panel')", timeout=10_000)
     _ensure_pane(driver, "pane-discord")
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
 
 
@@ -8441,10 +8476,15 @@ def _act_composer_keyboard_open(driver: Driver) -> None:
     driver.load(with_token=True)
     driver.page.wait_for_function("() => window.__visible('control-pane')", timeout=10_000)
     _ensure_pane(driver, "pane-discord")
+    # Patience past one poll cadence (`#2851`): a cold copy answers the enter read
+    # with a dated empty page and the rows land with the read behind it, which this
+    # server (live ingestion off) publishes to nobody — the page converges at its
+    # next poll, 45 s out. The wait is on the rows and the loading line, as before;
+    # only its patience covers the cadence it may have to wait through.
     driver.page.wait_for_function(
         "() => document.querySelectorAll('#discord-log > li').length > 0 "
         "&& !window.__visible('channel-loading')",
-        timeout=15_000,
+        timeout=25_000,
     )
     shrink_keyboard(driver, "77-composer-keyboard-open", focus="#channel-compose-text")
 
