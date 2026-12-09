@@ -21,7 +21,7 @@ import threading
 import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import offline_cache_browser as fixture
 import page_sources
@@ -105,9 +105,13 @@ POPUP_SHUT = "() => { const p = document.getElementById('mention-popup'); return
 
 
 def row_names(page: Page) -> list[str]:
-    return page.evaluate(
-        "() => [...document.getElementById('mention-popup').children]"
-        ".map((row) => row.children[0].textContent)")
+    return cast(
+        "list[str]",
+        page.evaluate(
+            "() => [...document.getElementById('mention-popup').children]"
+            ".map((row) => row.children[0].textContent)"
+        ),
+    )
 
 
 def open_main(page: Page) -> None:
