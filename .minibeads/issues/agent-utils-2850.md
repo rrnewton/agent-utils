@@ -27,3 +27,7 @@ Answer every step back at once: the proven or covered-suffix rows where the copy
 # Notes
 
 From the #2843 audit, V6, paths P19-P20. Mildest violation; sequenced after the unbounded ones.
+
+## Implementation
+
+older_step no longer waits: the OLDER_WAIT timeout and the walk's oneshot are deleted. Every walk end is delivered unconditionally — Page kept under OLDER_KEPT for the walk's own cursor, one publish_older_ends over [own] ∪ waiting, claim released — so a walk completing before anything could drop a receiver still lands its page and event. The first step answers Pending at once like every repeat (source word cache-older-pending). Server reads keep their in-band provider walk (Relisted arm retained there). Tests: healthy-walk discriminator (Pending first on a healthy provider, one own-cursor event, kept re-read, one walk; red on main), jump per-step, held-walk order kept; two existing tests updated to the pending→event→re-read shape.

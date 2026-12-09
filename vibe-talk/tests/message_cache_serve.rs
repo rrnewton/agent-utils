@@ -5435,12 +5435,30 @@ async fn a_transcript_day_reads_newest_first_a_window_at_a_time() {
         .as_str()
         .expect("a way back")
         .to_owned();
+    // `#2850 older-step-no-wait`: the step answers pending at once; the
+    // walk's event lands it, and the re-read reaches the root.
+    let mut ended = state.live.subscribe_older();
     let older = ok(
         &state,
         &day(&format!("limit=2&before={}", url_encode(&cursor))),
         WRITE_TOKEN,
     )
     .await;
+    let older = if older["older_pending"] == true {
+        let event = tokio::time::timeout(WAIT, ended.recv())
+            .await
+            .expect("the walk said it ended")
+            .expect("an older event");
+        assert!(event.ok, "{event:?}");
+        ok(
+            &state,
+            &day(&format!("limit=2&before={}", url_encode(&cursor))),
+            WRITE_TOKEN,
+        )
+        .await
+    } else {
+        older
+    };
     settled(&state).await;
     assert_eq!(
         texts(&older),
@@ -5686,10 +5704,12 @@ async fn older_steps_after_a_drop_start_one_walk_and_the_step_is_then_served_fro
     assert!(step.get("older_pending").is_none(), "{step}");
     let mut words = served_from(&capture, SLACK_CH);
     assert_eq!(words.pop().as_deref(), Some("cache-older"), "{words:?}");
+    // `#2850 older-step-no-wait`: the first step answers pending at
+    // once like every repeat — no step waits out its walk.
     assert_eq!(
         words,
         [
-            "cache-older-empty",
+            "cache-older-pending",
             "cache-older-pending",
             "cache-older-pending",
             "cache-older-pending",
@@ -5726,6 +5746,81 @@ async fn older_steps_after_a_drop_start_one_walk_and_the_step_is_then_served_fro
             !lines[0].contains(text),
             "a walk line carried text: {}",
             lines[0]
+        );
+    }
+}
+
+/// `#2850 older-step-no-wait`: on a healthy provider the first step
+/// answers Pending (never the provider page in-band), the walk's end
+/// publishes exactly one event for the step's own cursor, and one
+/// re-read takes the rows — one upstream walk total. On main the first
+/// answer carried the provider's rows.
+#[tokio::test]
+async fn a_healthy_step_back_answers_pending_then_lands_by_event() {
+    let (state, fake, _clock, _dir, cursor) = dropped_after_full_history("older-healthy").await;
+    let mut ended = state.live.subscribe_older();
+    let history = fake.calls("conversations.history");
+
+    let first = ok(&state, &older_step_path(&cursor), WRITE_TOKEN).await;
+    assert!(texts(&first).is_empty(), "pending first: {first}");
+    assert_eq!(first["older_pending"], true, "{first}");
+    assert_eq!(first["next_before"], cursor.as_str(), "{first}");
+
+    let event = tokio::time::timeout(WAIT, ended.recv())
+        .await
+        .expect("the walk said it ended")
+        .expect("an older event");
+    assert_eq!(event.before, cursor, "the originating cursor's event");
+    assert!(event.ok, "{event:?}");
+    assert!(ended.try_recv().is_err(), "exactly one event for the step");
+
+    let step = ok(&state, &older_step_path(&cursor), WRITE_TOKEN).await;
+    assert_eq!(
+        texts(&step),
+        ["message 2", "message 3", "only reply"],
+        "the re-read takes the landed rows: {step}"
+    );
+    assert!(step.get("older_pending").is_none(), "{step}");
+    assert_eq!(
+        fake.calls("conversations.history"),
+        history + 1,
+        "exactly one upstream walk"
+    );
+
+    // Jump: a second step from the landed page's cursor answers
+    // Pending first again, then lands by its own event and re-read.
+    let cursor2 = step["next_before"]
+        .as_str()
+        .expect("a way further back")
+        .to_owned();
+    let first2 = ok(&state, &older_step_path(&cursor2), WRITE_TOKEN).await;
+    if first2["older_pending"] != true {
+        // Proven by the first walk's re-list: dated rows from the copy,
+        // and no second walk was begun for them.
+        assert!(!texts(&first2).is_empty(), "proven rows: {first2}");
+        let why = first2["refresh_failed"]
+            .as_str()
+            .expect("answered from the copy, dated");
+        assert!(why.contains("Answered from this server's copy"), "{first2}");
+        assert_eq!(
+            fake.calls("conversations.history"),
+            history + 1,
+            "no second walk for proven rows"
+        );
+        return;
+    }
+    if first2["older_pending"] == true {
+        let event2 = tokio::time::timeout(WAIT, ended.recv())
+            .await
+            .expect("the second walk said it ended")
+            .expect("an older event");
+        assert_eq!(event2.before, cursor2);
+        let step2 = ok(&state, &older_step_path(&cursor2), WRITE_TOKEN).await;
+        assert!(!texts(&step2).is_empty(), "the jump lands rows: {step2}");
+        assert_eq!(
+            fake.calls("conversations.history"),
+            history + 2,
+            "one walk per jump step"
         );
     }
 }
@@ -5833,6 +5928,19 @@ async fn a_step_that_waits_on_the_read_behind_a_partial_answer_is_told_when_it_e
     assert_eq!(event.before, cursor);
     assert!(event.ok, "{event:?}");
     let step = ok(&d.state, &older(&cursor), WRITE_TOKEN).await;
+    // `#2850`: that step begins the view's own walk and answers pending;
+    // its event lands the provider's page, and the re-read takes it.
+    let step = if step["older_pending"] == true {
+        let event = tokio::time::timeout(WAIT, ended.recv())
+            .await
+            .expect("the step's walk said it ended")
+            .expect("an older event");
+        assert_eq!(event.before, cursor);
+        assert!(event.ok, "{event:?}");
+        ok(&d.state, &older(&cursor), WRITE_TOKEN).await
+    } else {
+        step
+    };
     // The provider's own step, from just below the page: its rows end with message 3.
     assert_eq!(
         texts(&step).last().map(String::as_str),

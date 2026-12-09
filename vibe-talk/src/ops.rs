@@ -1772,7 +1772,7 @@ pub async fn timeline(
             }
             // `#2264 vibe-talk-all-view-older-load-stuck`: one walk of the view at a time,
             // re-listing the stretch where the copy steps from Main, the provider's own walk
-            // elsewhere; the first step waits `OLDER_WAIT` for it, every other answers at once.
+            // elsewhere; no step waits for it (`#2850 older-step-no-wait`).
             let walk = match state.message_cache.relist_view(&channel.id, request.view) {
                 Some(view) => OlderWalk::Relist {
                     below: below.clone(),
@@ -1958,18 +1958,6 @@ pub fn stand_in_after(config: &crate::config::Config) -> std::time::Duration {
 /// once; this wait is left for one whose view the cache held nothing of when the read began.
 pub const FIRST_PAINT_WAIT: std::time::Duration = std::time::Duration::from_millis(1_500);
 
-/// How long a step back (`before`) waits on the provider before it is
-/// answered from the server's copy instead (`#1886` addendum-1, owner
-/// thread 214, rule 182/#1847): the owner's log showed foreground older
-/// reads of 16-38 s served from upstream. Past this wait the read runs
-/// on in the background - each provider page it reads fills the cache -
-/// and the answer is an empty page that says there is more, at the same
-/// cursor, marked as the server's copy, so the next step back takes
-/// what landed. The same wait as a first paint's: long enough for a
-/// healthy provider to answer, short enough that a limiting one is
-/// never what the reader waits on.
-pub const OLDER_WAIT: std::time::Duration = FIRST_PAINT_WAIT;
-
 /// The page a step back is answered with while no rows can be given yet (`#1886` addendum-1,
 /// `#2264 vibe-talk-all-view-older-load-stuck`): empty, more above, the SAME cursor, marked as the
 /// server's copy. `pending` when this server's one walk of the view is under way, so the page
@@ -2123,10 +2111,11 @@ pub async fn timeline_around(
 
 /// What a step back the copy could not answer at once ([`older_from_cache`]) is answered with.
 enum OlderAnswer {
-    /// The provider's page: read in time, or kept from the view's walk that landed after an
-    /// earlier request for the same cursor.
+    /// The provider's page kept from the view's walk that landed after an earlier request for
+    /// the same cursor.
     Page(Box<crate::cache_first::LandedRead>),
-    /// The walk re-listed the stretch in time: ask the copy again.
+    /// A server read's in-band walk re-listed the stretch: ask the copy again. The page's own
+    /// step never answers this — its walk's proof arrives by event, then a re-read.
     Relisted,
     /// The view's walk is under way (begun now, or by an earlier request): no rows yet.
     Pending,
@@ -2142,17 +2131,17 @@ fn refused_unsent(error: &OpError) -> bool {
 
 /// Answer a step back the copy could not answer at once (`#2264
 /// vibe-talk-all-view-older-load-stuck`). The owner's All view showed "Loading older" for good:
-/// every step started its own provider walk from the newest page, none finished inside
-/// [`OLDER_WAIT`] under Slack's limits, each walk's answer was dropped, and sixteen page steps
+/// every step started its own provider walk from the newest page, none finished inside the
+/// step's wait under Slack's limits, each walk's answer was dropped, and sixteen page steps
 /// started sixteen walks against the owner's quota, starving live ingestion.
 ///
 /// Now there is ONE walk of a view at a time, the message cache's backward claim, begun by the
 /// first step that finds none running, and paced by the budget ([`ReadReason::OlderWalk`] holds
-/// it below live work; a refusal waits and tries again, bounded). That step waits up to
-/// [`OLDER_WAIT`] for it. Every other step of the view while it runs, and every step while a
-/// failed walk backs the view off, is answered at once and begins nothing. A walk that outlasts
-/// its request keeps what it brought for the next step from the same cursor and says it ended
-/// on the stream (`older`), so the page steps again at once.
+/// it below live work; a refusal waits and tries again, bounded). No step waits for it (`#2850
+/// older-step-no-wait`): every step is answered at once, the first with the pending page, and
+/// the walk's end keeps what it brought for the next step from the same cursor and says it
+/// ended on the stream (`older`), so the page steps again at once. Steps while a failed walk
+/// backs the view off are answered at once and begin nothing.
 ///
 /// Only the page's own step back (`reason=older`) is treated so; the server's own older reads
 /// (speech preparation, naming, a tool, ...) read as they always have.
@@ -2208,7 +2197,7 @@ async fn older_step(
         note(Source::OlderPending);
         return Ok(OlderAnswer::Pending);
     };
-    let ended = spawn_older_walk(
+    spawn_older_walk(
         state.clone(),
         caller,
         channel.clone(),
@@ -2218,29 +2207,18 @@ async fn older_step(
         claim,
         key,
     );
-    match tokio::time::timeout(OLDER_WAIT, ended).await {
-        Ok(Ok(WalkEnd::Relisted)) => Ok(OlderAnswer::Relisted),
-        Ok(Ok(WalkEnd::Page(read))) => {
-            note(Source::Upstream);
-            Ok(OlderAnswer::Page(read))
-        }
-        Ok(Ok(WalkEnd::Failed(error))) => Err(error),
-        Ok(Err(_)) => Err(OpError::Chat(ChatError::Transport(
-            "the older read stopped before it answered".to_owned(),
-        ))),
-        Err(_) => {
-            note(Source::OlderEmpty);
-            Ok(OlderAnswer::Pending)
-        }
-    }
+    note(Source::OlderPending);
+    Ok(OlderAnswer::Pending)
 }
 
-/// Begin the one walk of a view under `claim` ([`older_step`]), off the request's task, and hand
-/// back where its end will be sent. A request that stopped waiting has dropped the receiver: the
-/// walk then keeps a provider page for the next step from the same cursor
-/// ([`crate::cache_first::OLDER_KEPT`]) and publishes the stream's `older` event either way.
-/// One log line per walk (`consumer="older_walk"`): channel, view, how it read, pages, rows,
-/// refusals, outcome and milliseconds, never a message or its text.
+/// Begin the one walk of a view under `claim` ([`older_step`]), off the request's task. No
+/// request waits on it (`#2850 older-step-no-wait`): its end is delivered unconditionally —
+/// a provider page is kept for the next step from the walk's own cursor
+/// ([`crate::cache_first::OLDER_KEPT`]), the stream's `older` event is published for that
+/// cursor and every waiting one, and the claim is released — so a walk that completes before
+/// anything could drop a receiver still lands its page and its event. One log line per walk
+/// (`consumer="older_walk"`): channel, view, how it read, pages, rows, refusals, outcome and
+/// milliseconds, never a message or its text.
 #[allow(clippy::too_many_arguments)]
 fn spawn_older_walk(
     state: AppState,
@@ -2251,8 +2229,7 @@ fn spawn_older_walk(
     held: Option<std::sync::Arc<dyn crate::held_replies::HeldReplies>>,
     claim: RefreshClaim,
     key: RefreshKey,
-) -> tokio::sync::oneshot::Receiver<WalkEnd> {
-    let (sender, receiver) = tokio::sync::oneshot::channel();
+) {
     let generation = state.landed.generation();
     drop(tokio::spawn(
         crate::read_reason::ReadReason::OlderWalk.scope(crate::read_reason::hurry(
@@ -2315,31 +2292,27 @@ fn spawn_older_walk(
                     WalkEnd::Failed(error) => error.code(),
                 };
                 state.older_walks.note_outcome(&key, ok);
-                let answered = match sender.send(end) {
-                    Ok(()) => "request",
-                    Err(end) => {
-                        if let WalkEnd::Page(read) = end {
-                            state.landed.keep_for(
-                                key.clone(),
-                                request.before.clone(),
-                                generation,
-                                crate::cache_first::LandedAnswer::Page(read),
-                                crate::cache_first::OLDER_KEPT,
-                            );
-                        }
-                        publish_older_ends(
-                            &state,
-                            &channel,
-                            &request,
-                            [request.before.clone().unwrap_or_default()],
-                            ok,
-                        );
-                        "event"
-                    }
-                };
-                // The steps answered pending while this walk ran, each at its own cursor.
+                if let WalkEnd::Page(read) = end {
+                    state.landed.keep_for(
+                        key.clone(),
+                        request.before.clone(),
+                        generation,
+                        crate::cache_first::LandedAnswer::Page(read),
+                        crate::cache_first::OLDER_KEPT,
+                    );
+                }
+                // Kept before published, so an event-triggered re-read
+                // always finds the landed page; published for the walk's
+                // own cursor and every waiting one in a single delivery.
                 let waiting = state.older_walks.release(&key, claim);
-                publish_older_ends(&state, &channel, &request, waiting, ok);
+                publish_older_ends(
+                    &state,
+                    &channel,
+                    &request,
+                    std::iter::once(request.before.clone().unwrap_or_default()).chain(waiting),
+                    ok,
+                );
+                let answered = "event";
                 tracing::info!(
                     consumer = "older_walk",
                     channel = %channel,
@@ -2356,7 +2329,6 @@ fn spawn_older_walk(
             },
         )),
     ));
-    receiver
 }
 
 /// Say on the stream that the view's walk ended, for each step at `cursors` (`#2264`).
