@@ -244,9 +244,9 @@
         "state": "absent"
       },
       "parity_check": null,
-      "rust_entrypoint": null,
+      "rust_entrypoint": "rs/bin/dirsize",
       "python_entrypoint": null,
-      "note": "Rust-only crate (rs/dirsize); no Python edition."
+      "note": "Rust-only tool (rs/dirsize), dispatched as common/bin/dirsize through the tracked Cargo launcher rs/bin/dirsize; no Python edition and no per-tool engine variable, so an explicit DAGRUN_ENGINE/AGENT_UTILS_ENGINE Python request refuses as an absent mirror."
     },
     {
       "name": "local-ci-hub",

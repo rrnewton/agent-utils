@@ -108,10 +108,16 @@ them missing. Work through all of these in the same change:
    itself.
 4. Bucket the command in the dispatch-wiring test (`RUST_TOOLS` for a bin in a
    published crate, `NON_PUBLISHED_RUST_BINARIES` for one in a
-   `publish = false` crate); the test scans the Cargo manifests, so the bucket
-   must match the crate's publish flag.
-5. Register the binary in the Rust package checker and run it for the crate
-   (`--crate <name>`); register the launcher in `validation/components.json`
-   too.
+   `publish = false` crate, plus `RUST_ONLY_TOOLS` when a Rust-only command is
+   dispatched through `common/bin`); the test scans the Cargo manifests, so
+   the bucket must match the crate's publish flag.
+5. Register a published binary in the Rust package checker and run it for the
+   crate (`--crate <name>`); a `publish = false` crate stays out of that
+   checker. Register the launcher in `validation/components.json` too. A
+   command exposed through `common/bin` also needs its tracked symlink to
+   `engine-resolver` there (the editions model above dispatches it; a
+   Rust-only one gets no Python entrypoint or per-tool engine variable) and,
+   when Rust-primary, a known-answer flow in the Rust-only functional smoke
+   (`validation/rust-only/smoke.sh`, `FUNCTIONAL_BINARIES`, the container).
 6. Give the binary an embedded user guide in the crate and a rendered guide, so
    `--userguide` works from the built binary and the registry smoke passes.

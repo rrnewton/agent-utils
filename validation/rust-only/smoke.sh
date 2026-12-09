@@ -207,6 +207,21 @@ else
     bad wrkvizd "inspect over the hand-built archive failed"
 fi
 
+# dirsize: known-answer subtree (5 + 3 bytes in two files, two
+# directories counted, no bytes or times from the directories).
+mkdir -p "$WORK/dirsize/sub"
+printf '12345' >"$WORK/dirsize/a.txt"
+printf '123' >"$WORK/dirsize/sub/b.txt"
+if "$BIN_DIR/dirsize" --json "$WORK/dirsize" >"$WORK/dirsize.log" 2>&1 \
+    && grep -Eq '"bytes": *8' "$WORK/dirsize.log" \
+    && grep -Eq '"files": *2' "$WORK/dirsize.log" \
+    && grep -Eq '"dirs": *2' "$WORK/dirsize.log" \
+    && grep -Eq '"incomplete": *false' "$WORK/dirsize.log"; then
+    ok dirsize "fixture subtree totalled 8 bytes in 2 files and 2 dirs, complete"
+else
+    bad dirsize "fixture subtree did not total 8 bytes in 2 files and 2 dirs"
+fi
+
 # herdr-agent is the legacy agentctl alias: every operation it offers
 # (start/send/status/read/stop) drives a live Herdr pane, so no
 # fixture-able flow exists without a Herdr server. --help only,

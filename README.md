@@ -145,9 +145,9 @@ state. `python3 scripts/check_editions.py` proves the file still matches the
 tracked entrypoints and the Rust editions' refusal lists, and runs as a
 validation hygiene check on every change. Does everything work with only
 cargo/rustc and no python3? Not yet. The functional smoke in
-`validation/rust-only/` runs real flows with known answers for ten
+`validation/rust-only/` runs real flows with known answers for eleven
 Rust-primary tools (dagrun, tick-hub, pr-landing-planner, agentctl,
-agent-teams, agent-usage, gh-paced, herdr-run, wrkslotsd, wrkvizd),
+agent-teams, agent-usage, gh-paced, herdr-run, wrkslotsd, wrkvizd, dirsize),
 counts herdr-agent as help-only (every operation needs a live Herdr
 server), and reports cpuset-alloc as environment-BLOCKED only when its
 own systemd-scope refusal proves the limitation; the earlier host run
@@ -182,7 +182,9 @@ two-language implementation and behavioral-differential contract.
 
 `gh-paced`, `agent-usage`, `merge-queue`, `change-classify` and `dirsize` are Rust-only
 tools. They are built from `rs/gh-paced`, `rs/agent-usage`, `rs/merge-queue`,
-`rs/change-classifier` and `rs/dirsize` and ship in no package index; see the
+`rs/change-classifier` and `rs/dirsize` and ship in no package index. `dirsize` also has
+the tracked checkout launcher (`common/bin/dirsize`, built through Cargo on first use;
+an explicit Python engine request refuses, as it has no Python edition); see the
 [gh-paced quickstart](common/docs/gh-paced/QUICKSTART.md), the
 [agent-usage quickstart](common/docs/agent-usage/QUICKSTART.md), the
 [merge-queue quickstart](common/docs/merge-queue/QUICKSTART.md), the

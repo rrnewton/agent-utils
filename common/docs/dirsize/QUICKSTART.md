@@ -4,13 +4,17 @@ A disk audit needs three facts per subtree: how large it is, when anything in it
 changed, and how old its oldest entry is. Size alone cannot tell a live cache from an
 abandoned one. `dirsize` reports all three, in parallel, without following symlinks.
 
-Build it from this repository (it has no run-time dependencies):
+From an agent-utils checkout, run the tracked launcher (it builds the Rust
+edition through Cargo on first use and logs the engine it ran; there is no
+Python edition, so an explicit Python engine request refuses). `./setup rs`
+prebuilds it with the other Rust launchers:
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p dirsize
+common/bin/dirsize quickstart
+# or, once ./setup has wired ./bin:  ./bin/dirsize quickstart
 ```
 
-Ask about a few subtrees at once:
+Ask about a few subtrees at once (written `dirsize` below for the launcher above):
 
 ```bash
 dirsize ~/.cache ~/build /srv/data

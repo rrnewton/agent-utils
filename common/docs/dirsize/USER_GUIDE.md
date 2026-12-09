@@ -7,12 +7,19 @@ untouched for a year are a candidate for deletion.
 
 ## Installing
 
-Build it from the agent-utils checkout, and copy `rs/target/release/dirsize` into a
-directory on your `PATH` if you want to call it by name elsewhere:
+From an agent-utils checkout, run the tracked launcher `common/bin/dirsize`
+(`./bin/dirsize` once `./setup` has wired `./bin`). It builds the Rust edition
+through Cargo on first use, verifies the source before running it, and logs the
+engine on stderr; `./setup rs` prebuilds it with the other Rust launchers.
+There is no Python edition and no per-tool engine variable: the generic
+`DAGRUN_ENGINE` / `AGENT_UTILS_ENGINE` overrides are the only engine
+environment, and an explicit Python request refuses by name (absent mirror)
+rather than falling back. To call it elsewhere by name, build it directly and
+copy `rs/target/release/dirsize` into a directory on your `PATH`:
 
 ```bash
+common/bin/dirsize quickstart
 cargo build --release --manifest-path rs/Cargo.toml -p dirsize
-dirsize quickstart
 ```
 
 There are no run-time dependencies and no configuration. `dirsize --help` and
@@ -45,7 +52,7 @@ when errors follow it, one named entry per line.
 
 ## What counts
 
-These rules are the contract. Slice 1 has no options to change them: no follow-symlinks
+These rules are the contract. There are no options to change them: no follow-symlinks
 mode, no allocated-block mode and no per-child breakdown.
 
 | Entry | Bytes | Times | Count |

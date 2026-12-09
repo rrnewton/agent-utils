@@ -7,7 +7,11 @@
 # Python-primary with a Rust edition opt-in through WRKSLOTS_ENGINE,
 # WRKVIZ_ENGINE, and HERDR_SUBAGENTS_ENGINE respectively (see below).
 # `local-ci-hub` is Python-primary with a Rust edition opt-in through
-# LOCAL_CI_HUB_ENGINE (#2467, see below).
+# LOCAL_CI_HUB_ENGINE (#2467, see below). `dirsize` is Rust-only: no Python
+# edition and no per-tool engine variable, so the generic overrides below are
+# its only engine environment (an explicit Python request refuses as an
+# absent mirror). There is no tool table here: editions.tsv plus the tracked
+# links dispatch it exactly like the other commands.
 # Every tracked command link in this directory points here, so the top-level `./bin` symlink exposes
 # one consistent command surface after any setup mode.
 #
@@ -22,7 +26,8 @@
 #     mirror refuses (exit 127) and names its state.
 #   * The Rust default needs a Rust toolchain: its tracked launcher asks Cargo to validate the
 #     workspace cache and provenance before executing, building on first use. Without Cargo the
-#     launcher refuses and names the Python opt-in below; it never silently falls back.
+#     launcher refuses (naming the Python opt-in only when that edition will run);
+#     it never silently falls back.
 #   * Overrides: DAGRUN_ENGINE (historical name; wins when set) and AGENT_UTILS_ENGINE (the clearer
 #     name, consulted when DAGRUN_ENGINE is unset) accept `rust`/`rs` or `python`/`py`. An empty
 #     value counts as unset, as it always has. An explicit request for an edition a tool does not
@@ -32,7 +37,8 @@
 #
 # The resolved tool name is this script's invocation basename. The tracked links for `dagrun`,
 # `cpuset-alloc`, `pr-landing-planner`, `tick-hub`, `wrkviz`,
-# `parallel-experiment-runner`, `wrkslots`, `herdr-run`, and `herdr-agent` all point here.
+# `parallel-experiment-runner`, `wrkslots`, `herdr-run`, `herdr-agent`, and `dirsize`
+# all point here.
 set -euo pipefail
 
 # Locate the agent-utils root from the resolver's REAL path (follow the symlink chain), independent
@@ -474,8 +480,18 @@ case "$ENGINE" in
             TARGET="$ROOT/rs/bin/wrkvizd"
         fi
         if [[ ! -x "$TARGET" ]]; then
+            # Offer Python only when the dispatcher will run it: Python-primary
+            # tools (the wrkslots/wrkviz/local-ci-hub opt-ins included), a parity
+            # mirror, or a partial checkout with no editions model. An archived
+            # or absent mirror (tick-hub, dirsize) would refuse that request too.
+            PYTHON_HINT=""
+            if [[ -z "$ED_PRIMARY" || "$ED_PRIMARY" == "python" || "$ED_MIRROR_STATE" == "parity" ]]; then
+                PYTHON_HINT=", or run the Python edition with ${ENGINE_VAR:-DAGRUN_ENGINE}=python"
+            fi
             if [[ -e "$TARGET" || -L "$TARGET" ]]; then
-                echo "[$TOOL] engine=rust but the tracked launcher at ${TARGET#"$ROOT"/} is not executable. Refusing to silently fall back to Python. Fix the checkout (it must be the tracked symlink to cargo-runner), or run the Python edition with ${ENGINE_VAR:-DAGRUN_ENGINE}=python." >&2
+                echo "[$TOOL] engine=rust but the tracked launcher at ${TARGET#"$ROOT"/} is not executable. Refusing to silently fall back to Python. Fix the checkout (it must be the tracked symlink to cargo-runner)$PYTHON_HINT." >&2
+            elif [[ "$ED_PRIMARY" == "rust" ]]; then
+                echo "[$TOOL] engine=rust requested but no tracked launcher exists at ${TARGET#"$ROOT"/}. Refusing to silently fall back to Python. Fix the checkout (it must be the tracked symlink to cargo-runner)$PYTHON_HINT." >&2
             else
                 echo "[$TOOL] engine=rust requested but no tracked launcher exists at ${TARGET#"$ROOT"/}. Refusing to silently fall back to Python. $TOOL is Python-only: run it with no override or with ${ENGINE_VAR:-DAGRUN_ENGINE}=python." >&2
             fi

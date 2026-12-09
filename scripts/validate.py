@@ -1947,6 +1947,12 @@ def self_test() -> int:
         {"dirsize"},
     )
     expect(
+        ["rs/bin/dirsize"],
+        {RUST},
+        "the tracked dirsize Cargo launcher selects the Rust gate and the dirsize crate tests",
+        {"dirsize"},
+    )
+    expect(
         ["common/docs/merge-queue/USER_GUIDE.md"],
         {DOCS, RUST},
         "merge-queue compiles its guides into the binary, so a guide edit re-tests the crate",

@@ -204,7 +204,9 @@
     },
     "dirsize": {
       "source_prefixes": [
+        "common/bin/dirsize",
         "common/docs/dirsize/",
+        "rs/bin/dirsize",
         "rs/dirsize/"
       ],
       "reverse_dependencies": [],

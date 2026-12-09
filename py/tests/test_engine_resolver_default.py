@@ -166,3 +166,87 @@ def test_invalid_engine_values_refuse(tmp_path: Path) -> None:
         assert result.stdout == ""
         assert variable in result.stderr
         assert "is invalid" in result.stderr
+
+
+def test_rust_only_dirsize_defaults_to_rust_and_refuses_python(tmp_path: Path) -> None:
+    """dirsize: no Python edition, no per-tool variable, generic overrides only."""
+    root = tmp_path / "au"
+    (root / "common" / "bin").mkdir(parents=True)
+    (root / "rs" / "bin").mkdir(parents=True)
+    (root / "validation").mkdir(parents=True)
+    shutil.copy2(RESOLVER, root / "common" / "bin" / "engine-resolver")
+    _chmod_x(root / "common" / "bin" / "engine-resolver")
+    (root / "common" / "bin" / "dirsize").symlink_to("engine-resolver")
+    stub = root / "rs" / "bin" / "dirsize"
+    stub.write_text("#!/bin/sh\necho RS-dirsize\n")
+    _chmod_x(stub)
+    (root / "validation" / "editions.json").write_text("{}\n")
+    (root / "validation" / "editions.tsv").write_text("dirsize\trust\tabsent\t\n")
+
+    for extra_env in (None, {"DAGRUN_ENGINE": "rust"}, {"AGENT_UTILS_ENGINE": "rs"}):
+        result = _run(root, "dirsize", extra_env)
+        assert result.returncode == 0, result.stderr
+        assert result.stdout == "RS-dirsize\n"
+        assert "engine=rust" in result.stderr
+    for extra_env in (
+        {"DAGRUN_ENGINE": "python"},
+        {"DAGRUN_ENGINE": "py"},
+        {"AGENT_UTILS_ENGINE": "python"},
+    ):
+        result = _run(root, "dirsize", extra_env)
+        assert result.returncode == 127
+        assert result.stdout == ""
+        assert "absent mirror" in result.stderr
+        assert "Refusing to silently fall back" in result.stderr
+    result = _run(root, "dirsize", {"DAGRUN_ENGINE": "bogus"})
+    assert result.returncode == 2
+    assert "is invalid" in result.stderr
+    # A damaged Rust launcher must not offer the Python edition that
+    # would refuse this tool.
+    stub.chmod(stub.stat().st_mode & ~(stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH))
+    result = _run(root, "dirsize")
+    assert result.returncode == 127
+    assert "not executable" in result.stderr
+    assert "=python" not in result.stderr
+
+
+def test_missing_toolchain_offers_python_only_when_it_exists(tmp_path: Path) -> None:
+    """The Cargo launcher must not send dirsize users to a refused edition."""
+    root = tmp_path / "au"
+    (root / "common" / "bin").mkdir(parents=True)
+    (root / "rs" / "bin").mkdir(parents=True)
+    runner = root / "rs" / "bin" / "cargo-runner"
+    shutil.copy2(AU_ROOT / "rs" / "bin" / "cargo-runner", runner)
+    _chmod_x(runner)
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in ("DAGRUN_ENGINE", "AGENT_UTILS_ENGINE")
+    }
+    env.update(
+        {
+            "RUSTC": "/nonexistent/agent-utils-test-rustc",
+            "AGENT_UTILS_RS_ENSURE_ONLY": "0",
+            "AGENT_UTILS_RS_NO_BUILD": "0",
+            "AGENT_UTILS_RS_PROBE_ONLY": "0",
+        }
+    )
+    results = {}
+    for tool in ("dirsize", "dagrun", "tick-hub"):
+        (root / "rs" / "bin" / tool).symlink_to("cargo-runner")
+        results[tool] = subprocess.run(
+            [str(root / "rs" / "bin" / tool)],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            env=env,
+            check=False,
+            timeout=30,
+        )
+    assert results["dirsize"].returncode == 127, results["dirsize"].stderr
+    assert "has no Python edition" in results["dirsize"].stderr
+    assert "DAGRUN_ENGINE=python" not in results["dirsize"].stderr
+    # An archived mirror would refuse the request too.
+    assert "has no Python edition" in results["tick-hub"].stderr
+    assert results["dagrun"].returncode == 127, results["dagrun"].stderr
+    assert "DAGRUN_ENGINE=python" in results["dagrun"].stderr

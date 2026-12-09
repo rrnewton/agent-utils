@@ -75,10 +75,16 @@ for toolchain_env_name in $(compgen -e); do
 done
 unset toolchain_env_name
 
+# PYTHON_EDITION names a Python edition the dispatcher will actually run for this
+# command (parity or Python-primary in validation/editions.json): a missing-toolchain
+# refusal may offer it only then. Archived mirrors (tick-hub, pr-landing-planner),
+# the wrkslotsd/wrkvizd binaries, and Rust-only dirsize have none to offer.
+PYTHON_EDITION=""
 case "$TOOL" in
   dagrun|cpuset-alloc)
     PACKAGE="dagrun"
     PACKAGE_TOOLS=(dagrun cpuset-alloc)
+    PYTHON_EDITION="1"
     ;;
   tick-hub)
     PACKAGE="tick-hub"
@@ -91,10 +97,16 @@ case "$TOOL" in
   herdr-run)
     PACKAGE="herdr-run"
     PACKAGE_TOOLS=(herdr-run)
+    PYTHON_EDITION="1"
     ;;
   local-ci-hub)
     PACKAGE="local-ci-hub"
     PACKAGE_TOOLS=(local-ci-hub)
+    PYTHON_EDITION="1"
+    ;;
+  dirsize)
+    PACKAGE="dirsize"
+    PACKAGE_TOOLS=(dirsize)
     ;;
   wrkslotsd)
     PACKAGE="wrkslotsd"
@@ -107,6 +119,7 @@ case "$TOOL" in
   agentctl|herdr-agent|herdr-subagents)
     PACKAGE="agentctl"
     PACKAGE_TOOLS=(agentctl herdr-agent herdr-subagents)
+    PYTHON_EDITION="1"
     ;;
   cargo-runner)
     echo "cargo-runner: invoke through an rs/bin tool symlink" >&2
@@ -117,6 +130,16 @@ case "$TOOL" in
     exit 2
     ;;
 esac
+
+# The second line of a missing-toolchain refusal: offer the Python edition only
+# when this command has one the dispatcher will run.
+toolchain_hint() {
+  if [[ -n "$PYTHON_EDITION" ]]; then
+    echo "[$TOOL] $1 the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
+  else
+    echo "[$TOOL] $1 the Rust toolchain (https://rustup.rs); $TOOL has no Python edition the dispatcher will run" >&2
+  fi
+}
 
 # Resolve a command to an absolute executable path, or fail. A name carrying a slash is that
 # path (checkout-relative, as before). A bare name is searched only in the caller's absolute
@@ -517,12 +540,12 @@ fi
 # tool gets, not a build failure. A fast-path mismatch may already hold the probe's answer.
 if [[ -z "$RUSTC_BIN" ]]; then
   echo "[$TOOL] Rust source launcher requires Rust compiler '$RUSTC_REQUESTED'" >&2
-  echo "[$TOOL] install the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
+  toolchain_hint install
   exit 127
 fi
 if ! rustc_host; then
   echo "[$TOOL] Rust source launcher requires Rust compiler '$RUSTC_REQUESTED', but '$RUSTC_BIN -vV' failed or reported no safe host target" >&2
-  echo "[$TOOL] install or repair the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
+  toolchain_hint "install or repair"
   exit 127
 fi
 # Match Cargo's neutral configuration/toolchain discovery below. Otherwise an enclosing consumer
@@ -533,7 +556,7 @@ for required in cargo cp flock mktemp sha256sum; do
   if ! absolute_command_path "$required" >/dev/null; then
     echo "[$TOOL] Rust source launcher requires '$required'" >&2
     if [[ "$required" == "cargo" ]]; then
-      echo "[$TOOL] install the Rust toolchain (https://rustup.rs), or run the Python edition through the repository dispatcher with DAGRUN_ENGINE=python" >&2
+      toolchain_hint install
     fi
     exit 127
   fi

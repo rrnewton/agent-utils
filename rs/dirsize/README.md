@@ -7,8 +7,7 @@ hard links count once per subtree, directories contribute no bytes or times, and
 unreadable entries are named and mark the row incomplete.
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml -p dirsize
-dirsize ~/.cache ~/build
+common/bin/dirsize ~/.cache ~/build  # tracked launcher; builds through Cargo on first use
 dirsize --json --threads 4 /srv/a /srv/b
 ```
 

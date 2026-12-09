@@ -39,6 +39,7 @@ COPY --from=build /src/rs/target/release/tick-hub /src/rs/target/release/herdr-r
 COPY --from=build /src/rs/target/release/pr-landing-planner /usr/local/bin/
 COPY --from=build /src/rs/target/release/wrkslotsd /src/rs/target/release/wrkvizd /usr/local/bin/
 COPY --from=build /src/rs/target/release/agent-teams /src/rs/target/release/agent-usage /src/rs/target/release/gh-paced /usr/local/bin/
+COPY --from=build /src/rs/target/release/dirsize /usr/local/bin/
 COPY validation/rust-only/fixtures /usr/local/share/agent-utils-rust-only/fixtures
 COPY validation/rust-only/smoke.sh /usr/local/bin/agent-utils-rust-only-smoke
 RUN chmod +x /usr/local/bin/agent-utils-rust-only-smoke

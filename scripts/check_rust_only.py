@@ -215,7 +215,7 @@ def _self_test() -> int:
 
 FUNCTIONAL_BINARIES = (
     "agentctl", "agent-teams", "agent-usage", "cpuset-alloc", "dagrun",
-    "gh-paced", "herdr-agent", "herdr-run", "pr-landing-planner",
+    "dirsize", "gh-paced", "herdr-agent", "herdr-run", "pr-landing-planner",
     "tick-hub", "wrkslotsd", "wrkvizd",
 )
 
