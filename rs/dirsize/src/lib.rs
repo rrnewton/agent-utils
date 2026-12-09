@@ -21,6 +21,14 @@
 //! workspace lockfile, and none is needed for a queue of directories. The merge is
 //! deterministic (sums, minima, maxima, errors sorted by path then message, hard links
 //! deduplicated by key), so the thread count never changes the result.
+//!
+//! `--children DEPTH` ([`scan_with_children`]) nests a full row per immediate child,
+//! recursing DEPTH levels. Each child row is exactly the scan of that child on its own,
+//! so hard links are deduplicated within the child and again over the whole requested
+//! subtree for the parent: the parent is authoritative, and child bytes can sum to more
+//! than it when one file has names under two children. That reuses the one walker and
+//! its rules rather than a second aggregation; children partition the tree, so it costs
+//! up to one extra pass per depth level, not a rescan per child of the whole tree.
 
 #![forbid(unsafe_code)]
 
@@ -134,7 +142,20 @@ pub struct Report {
     pub incomplete: bool,
     /// Unreadable or vanished entries, sorted by path then message.
     pub errors: Vec<ReportError>,
+    /// Immediate children, sorted by path, when children were requested for this row
+    /// and it is a directory: one full row per child (directory, file, symlink or
+    /// other), each expanded in turn while depth remains. The array is present even
+    /// when empty (an empty or unreadable directory); it is absent (and omitted from
+    /// JSON) when no children were requested, the depth is exhausted, or the row is
+    /// not a directory. Absence therefore never means "empty".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub children: Option<Vec<Report>>,
 }
+
+/// The deepest `--children` the CLI accepts. Each level costs up to one more pass
+/// over the tree and multiplies the rows by the branching factor, so an unbounded
+/// depth is an accidental near-full listing; request a deeper subtree directly.
+pub const MAX_CHILDREN_DEPTH: usize = 16;
 
 #[derive(Default)]
 struct Partial {
@@ -216,9 +237,62 @@ impl Partial {
     }
 }
 
-/// Scan one requested path with `threads` workers (at least one). Subtrees are scanned
-/// one at a time by the caller, so rows stay in request order.
+/// Scan one requested path with `threads` workers (at least one), with no child rows.
+/// Subtrees are scanned one at a time by the caller, so rows stay in request order.
 pub fn scan(path: &Path, threads: usize) -> Report {
+    scan_with_children(path, threads, 0)
+}
+
+/// Scan one requested path, expanding child rows `children` levels deep (0 is
+/// [`scan`]; the CLI caps it at [`MAX_CHILDREN_DEPTH`]).
+///
+/// A directory row with depth remaining gains [`Report::children`]: every immediate
+/// child, sorted by path, scanned exactly as if requested on its own (in parallel,
+/// one child at a time) and expanded with one less level. Files, symlinks, others
+/// and missing paths gain no children. The parent row is scanned over the whole
+/// subtree independently and is authoritative -- a multi-link file named under two
+/// children counts once in the parent and once in each of those children, so child
+/// bytes can sum to more than the parent. A listing failure while expanding is
+/// merged into the row's `errors` (deduplicated against the walk's own), so a row
+/// whose children could not be listed is incomplete, never clean and empty.
+pub fn scan_with_children(path: &Path, threads: usize, children: usize) -> Report {
+    let mut report = scan_one(path, threads);
+    if children == 0 || !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir()) {
+        return report;
+    }
+    let mut paths = Vec::new();
+    let listing_error = |report: &mut Report, error: &std::io::Error| {
+        report.errors.push(ReportError {
+            path: path.to_string_lossy().into_owned(),
+            error: error.to_string(),
+        });
+    };
+    match std::fs::read_dir(path) {
+        Err(e) => listing_error(&mut report, &e),
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => paths.push(entry.path()),
+                    Err(e) => listing_error(&mut report, &e),
+                }
+            }
+        }
+    }
+    report.errors.sort();
+    report.errors.dedup();
+    report.incomplete = !report.errors.is_empty();
+    paths.sort();
+    report.children = Some(
+        paths
+            .iter()
+            .map(|child| scan_with_children(child, threads, children - 1))
+            .collect(),
+    );
+    report
+}
+
+/// The scan of one path alone, without child rows.
+fn scan_one(path: &Path, threads: usize) -> Report {
     let mut total = Partial::default();
     match std::fs::symlink_metadata(path) {
         Err(e) => total.error(path, &e),
@@ -255,6 +329,7 @@ pub fn scan(path: &Path, threads: usize) -> Report {
         duplicate_hardlinks: duplicates,
         incomplete: !total.errors.is_empty(),
         errors: total.errors,
+        children: None,
     }
 }
 

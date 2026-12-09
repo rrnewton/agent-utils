@@ -33,6 +33,7 @@ guides, so a directory literally named `quickstart` or `userguide` needs a path 
 dirsize ~/.cache ~/build
 dirsize --json /srv/a /srv/b
 dirsize --threads 4 .
+dirsize --children 1 ~/scratch
 dirsize one-file.txt a-symlink
 ```
 
@@ -45,15 +46,19 @@ dirsize one-file.txt a-symlink
   default. Subtrees are scanned one at a time, each in parallel. The thread count never
   changes the result: the merge is sums, minima and maxima, hard links deduplicated by
   device and inode, and errors sorted by path then message.
+- `--children DEPTH` — also report each directory's immediate children, recursing
+  DEPTH levels, 0 to 16; see "Per-child rows" below. 0, the default, reports only the
+  requested paths, with the same text and JSON as without the flag.
 
 A text row states the path, bytes, newest and oldest times in UTC ISO 8601 with their
 epoch seconds (`none` when there are no counted entries), the counts, and `INCOMPLETE`
-when errors follow it, one named entry per line.
+when errors follow it, one named entry per line. Child rows follow their parent,
+indented two spaces per level, each with its own errors.
 
 ## What counts
 
 These rules are the contract. There are no options to change them: no follow-symlinks
-mode, no allocated-block mode and no per-child breakdown.
+mode and no allocated-block mode. They apply to every row, child rows included.
 
 | Entry | Bytes | Times | Count |
 | --- | --- | --- | --- |
@@ -110,10 +115,94 @@ mode, no allocated-block mode and no per-child breakdown.
 `{"path", "error"}` objects sorted by path then message. Paths are printed as walked,
 with any non-UTF-8 bytes replaced in the rendering.
 
+## Per-child rows
+
+`--children 1` adds one row per immediate entry of each requested directory --
+directories, files, symlinks, others such as fifos, hidden entries included -- and `--children 2` expands
+the child directories in turn, up to 16 levels. A child row is not a summary of a
+different kind: it is exactly the row that child would get if requested on its own,
+with its bytes, newest and oldest times, counts, `incomplete` and named `errors`, so
+an unreadable child is an incomplete row naming the entry, and the exit status is 1.
+Children are sorted by path, scanned one at a time, each directory in parallel with
+`--threads`; the thread count never changes the result. Each node is scanned over its
+own subtree, and children partition the tree, so the cost is up to one extra pass per
+depth level rather than a rescan of the whole tree per child -- which is also why the
+depth is capped: request a deeper subtree directly instead of listing everything.
+For a root of many small entries `--threads 1` avoids starting workers per child.
+
+The parent row stays authoritative. Hard links are deduplicated within each child
+and again over the whole requested subtree for the parent, so a file with names under
+two children counts once in the parent and once in each of those children: child
+bytes can sum to more than the parent, and a child total is not a share of it. With
+no cross-child hard links and a tree that does not change during the walk, the
+immediate children do sum to the parent's bytes. There is no snapshot, as ever: a
+tree changing mid-walk can make parent and child rows disagree.
+
+In JSON the rows nest. This is an additive, optional key, not a new schema version:
+consumers that do not ask for children see no change, and consumers that read the
+parent fields can ignore it.
+
+```json
+[
+  {
+    "path": "/srv/scratch",
+    "bytes": 18,
+    "newest_mtime": {"epoch_seconds": 1700000000, "nanoseconds": 0, "iso8601": "2023-11-14T22:13:20Z"},
+    "oldest_mtime": {"epoch_seconds": 1000000000, "nanoseconds": 0, "iso8601": "2001-09-09T01:46:40Z"},
+    "files": 3, "symlinks": 0, "dirs": 3, "others": 0, "duplicate_hardlinks": 0,
+    "incomplete": false, "errors": [],
+    "children": [
+      {"path": "/srv/scratch/a.txt", "bytes": 5,
+       "newest_mtime": {"epoch_seconds": 1000000000, "nanoseconds": 0, "iso8601": "2001-09-09T01:46:40Z"},
+       "oldest_mtime": {"epoch_seconds": 1000000000, "nanoseconds": 0, "iso8601": "2001-09-09T01:46:40Z"},
+       "files": 1, "symlinks": 0, "dirs": 0, "others": 0, "duplicate_hardlinks": 0,
+       "incomplete": false, "errors": []},
+      {"path": "/srv/scratch/sub", "bytes": 13,
+       "newest_mtime": {"epoch_seconds": 1700000000, "nanoseconds": 0, "iso8601": "2023-11-14T22:13:20Z"},
+       "oldest_mtime": {"epoch_seconds": 1200000000, "nanoseconds": 0, "iso8601": "2008-01-10T21:20:00Z"},
+       "files": 2, "symlinks": 0, "dirs": 2, "others": 0, "duplicate_hardlinks": 0,
+       "incomplete": false, "errors": []}
+    ]
+  }
+]
+```
+
+`children` is present, possibly empty, on a directory row that still had depth
+to expand -- an empty or unreadable directory gives `[]`, the unreadable one with
+`incomplete` and its error named. It is absent when the depth is exhausted, the row
+is a file, symlink, other or missing path, or children were not requested. Absence
+therefore never means "empty".
+
+## Scratch and audit integration
+
+There is no scratch command, TTL or deletion policy in dirsize: it supplies the facts
+and the audit owns the policy. One `--children 1` run replaces enumerating a scratch
+root in the caller and requesting every entry separately:
+
+```bash
+dirsize --json --children 1 ~/scratch > audit.json   # exit 1: some row is incomplete; the JSON is still written
+# Report-only candidates for a 30-day TTL: complete entries last touched before the cutoff.
+cutoff=$(( $(date +%s) - 30*24*3600 ))
+jq -r --argjson cutoff "$cutoff" '
+  .[].children[]?
+  | select(.incomplete | not)
+  | select(.newest_mtime != null and .newest_mtime.epoch_seconds < $cutoff)
+  | [.path, .bytes, .newest_mtime.iso8601] | @tsv' audit.json
+```
+
+Three rules for that consumer. An incomplete row is never a candidate, however old
+its readable part looks: its newest time is a lower bound, so report it separately
+for a human. A null `newest_mtime` is an empty entry, which the example leaves out
+rather than guessing a policy for. And the parent row is not in `.children`, so the
+scratch root itself is never a candidate for its own audit. What happens to a
+candidate -- a report, a warning, a later deletion by something else -- is the
+consumer's decision; `bytes` on the candidate rows can overstate what deletion
+would free when hard links cross children, as above.
+
 ## Exit statuses
 
 | Status | Meaning |
 | --- | --- |
 | 0 | Every row is complete. |
 | 1 | At least one row is incomplete; its errors are named in the output. |
-| 2 | Usage error: no path, an unknown flag, or `--threads` outside 1 to 256. |
+| 2 | Usage error: no path, an unknown flag, `--threads` outside 1 to 256, or `--children` outside 0 to 16. |

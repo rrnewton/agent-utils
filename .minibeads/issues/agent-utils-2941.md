@@ -22,3 +22,21 @@ Define the edges before coding: symlinks (not followed by default), hard links c
 - Symlinks are not followed by default and a symlink loop cannot hang the walk.
 - Parallel and single-thread runs give identical results on the same fixture.
 - CLI help, quickstart and RELATED_WORK comparison ship with the tool.
+
+# Slice 2 note (2026-12-09)
+
+`--children DEPTH` per-child rows, plus scratch/audit JSON integration.
+Slice 1 reports one row per requested subtree, so auditing a scratch root
+means enumerating its entries in the caller and invoking (or requesting)
+one subtree per entry. Slice 2 adds `--children DEPTH` (0 by default, the
+Slice 1 behaviour and JSON exactly): a requested directory also reports
+each immediate child -- directory, file, symlink or other -- as a full row
+of the same shape (bytes, newest/oldest, counts, incomplete, named errors),
+recursing DEPTH levels, so `--children 1` is the per-entry scratch audit
+and `--children 2` shows what is inside each entry. The parent row stays
+authoritative: hard links are deduplicated within each child row and again
+over the whole requested subtree for the parent, so child rows can sum to
+more than the parent when one file has names under two children. No scratch
+command and no TTL or deletion policy in dirsize: the guides document the
+`--children 1 --json` shape a report-only scratch/audit consumer reads,
+applying its own age cutoff and never treating an incomplete row as clean.

@@ -26,3 +26,6 @@ a directory queue.
   is deterministic, so `--threads 1` and many threads give identical text and JSON.
 - **No browser and no deletion.** Finding a candidate is dirsize's whole job; removing
   it stays with the operator and the tools above.
+- **Per-child rows without a browser.** `--children DEPTH` nests the same auditable
+  row for each entry under its parent, for a scratch or disk audit to consume as JSON;
+  it is a stated number of levels, not an interactive tree or a largest-entries view.

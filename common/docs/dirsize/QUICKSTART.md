@@ -26,6 +26,17 @@ set the worker count (the available parallelism by default; the result is identi
 every count). Exit status 1 means some row is incomplete: an unreadable entry is named,
 never silently skipped, and the totals are a lower bound rather than a clean total.
 
+To audit what is inside a root -- one row per scratch entry, say -- add
+`--children 1` (up to 16 levels). Each immediate child gets its own full row under its
+parent, indented in text and nested in a `children` array in JSON, and the parent row
+stays authoritative: a hard-linked file named under two children counts once in the
+parent and once in each child, so child bytes can sum to more than the parent.
+
+```bash
+dirsize --children 1 ~/scratch
+dirsize --json --children 1 ~/scratch > audit.json
+```
+
 ## What to know next
 
 - Symlinks are never followed. A link counts by its own `lstat`: its link size and its
