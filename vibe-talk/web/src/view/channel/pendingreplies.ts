@@ -23,6 +23,12 @@
 //   the boxes stand below the rows, so a new height moves nothing above them, and a box set that
 //   comes out shorter is held at least as tall as the scroll position needs (`reprice`), so the
 //   list can never be clamped up under the reader. The bodies then fill the boxes as before.
+// - BOXES OUTLAST A SHORT ANSWER (`#2846`). The server answers from its copy and fills behind
+//   its answers, so a thread read may land with fewer replies than the root reports while the
+//   rest are still on their way (the next poll or stream event brings them). Boxes already
+//   standing then stay standing — clearing them would drop the reader's place and let the
+//   list clamp under them, the disruption the boxes exist to prevent — until the bodies land
+//   or the shortfall itself goes. Boxes never START without a read behind them.
 
 import { planLayoutReplies, planPendingReplies } from "../../core/channels/index.ts";
 import type { LayoutReply, PendingRepliesPlan } from "../../core/channels/index.ts";
@@ -217,6 +223,8 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
    */
   let layout: { thread: string; entries: readonly LayoutReply[] } | null = null;
   let layoutAsked: string | null = null;
+  /** How many of the layout's entries were held when it landed (`#2846`): bodies landing since move it. */
+  let layoutHeld = 0;
 
   /** The box set for `thread`'s `missing` replies: priced one per reply when its layout has landed. */
   function planFor(thread: string, missing: number, readComing: boolean): PendingRepliesPlan | null {
@@ -257,6 +265,7 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     const landed = (): void => {
       if (!answered || !Array.isArray(answered.entries) || !answered.entries.length) return;
       layout = { thread, entries: answered.entries };
+      layoutHeld = deps.heldIds ? answered.entries.filter((entry) => deps.heldIds!().has(String(entry.id))).length : 0;
       // Only boxes still standing for the same thread are priced again: the bodies may have landed
       // first, or the reader moved on, and then there is nothing to price.
       const box = container();
@@ -282,7 +291,26 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     const box = container();
     if (!box) return;
     const thread = deps.openThread();
-    const missing = thread !== null && deps.enabled() ? deps.missingReplies(thread) : 0;
+    let missing = thread !== null && deps.enabled() ? deps.missingReplies(thread) : 0;
+    // A short answer must not un-know the layout (`#2846`): the server answers from its copy
+    // and fills behind its answers, so a thread read may land carrying a root count from a
+    // copy that has not caught up with the bodies its own layout just priced — the count
+    // regresses and the shortfall reads as none. While no body the layout priced has landed
+    // since, the layout's own unheld entries are the shortfall the boxes stand for. Bodies
+    // landing move the held count: the layout is stale then, and the store's count rules.
+    if (thread !== null && layout && layout.thread === thread && deps.heldIds) {
+      const heldNow = layout.entries.filter((entry) => deps.heldIds!().has(String(entry.id))).length;
+      if (heldNow > layoutHeld) {
+        // Bodies the layout priced have landed: it is stale, and the store's count rules.
+        layout = null;
+        layoutAsked = null;
+      } else {
+        // None has landed (the held set only shrank, as a view rebuild's can): the layout
+        // still prices what is missing.
+        layoutHeld = heldNow;
+        missing = Math.max(missing, layout.entries.length - heldNow);
+      }
+    }
     if (missing > 0 && !deps.readComing() && options.read && asked !== `${thread}|${missing}`) {
       asked = `${thread}|${missing}`;
       deps.oweRead();
@@ -293,11 +321,18 @@ export function createPendingReplies(deps: PendingRepliesDependencies): PendingR
     // Nothing to draw is decided before anything is measured: a sync on every view switch and read
     // landing must cost no layout reads unless boxes really stand.
     const readComing = deps.readComing();
-    if (thread === null || missing <= 0 || !readComing || !deps.enabled()) {
+    if (thread === null || missing <= 0 || !deps.enabled()) {
       clear(box);
       return;
     }
-    const plan = planFor(thread, missing, readComing);
+    // No read behind boxes that do not stand yet: draw none. But boxes already standing outlast
+    // a short answer (`#2846`): the shortfall is still the root's own count, and the poll or
+    // stream brings the rest — clearing them here would lose the place they hold.
+    if (!readComing && !listOf(box)) {
+      clear(box);
+      return;
+    }
+    const plan = planFor(thread, missing, true);
     if (!plan) {
       clear(box);
       return;

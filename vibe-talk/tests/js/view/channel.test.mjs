@@ -5542,6 +5542,21 @@ test("`#2385` S-t1: the layout goes out before the bodies' read and prices each 
     owner.sync();
     assert.equal(calls.length, 5);
     assert.deepStrictEqual(heights(), entries.slice(1).map((one) => layoutReplyPx(one, 70)));
+    // A short answer (`#2846`): the read landed with the shortfall still standing and no read
+    // owed — the boxes stay, priced as they stand, until the bodies land or the count goes.
+    owed = false;
+    owner.sync();
+    assert.deepStrictEqual(heights(), entries.slice(1).map((one) => layoutReplyPx(one, 70)),
+      "a short answer cleared the boxes holding the reader's place");
+    // The short answer's root count regresses with it (the copy had not caught up with the
+    // bodies its layout priced): the store now reports nothing missing, yet no priced body
+    // has landed — the layout's unheld entries keep the boxes standing.
+    missing = 0;
+    owner.sync();
+    assert.deepStrictEqual(heights(), entries.slice(1).map((one) => layoutReplyPx(one, 70)),
+      "a regressed count cleared boxes whose bodies never landed");
+    missing = 3;
+    owed = true;
 
     // The bodies land: the boxes go, and a layout answered after that prices nothing.
     held = new Set(["r1", "r2", "r3", "r4"]);
