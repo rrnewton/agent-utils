@@ -590,8 +590,11 @@ def seed_backing_repo(
     _set_hgrc_value(
         staging / ".hg" / "hgrc", "remotefilelog", "cachepath", str(cachepath)
     )
+    # A no-update lazy clone's working-copy parent is the null
+    # commit, so a default `sl log` prints nothing with exit 0; the
+    # standalone proof names the public tip explicitly.
     rc, stdout, stderr = runner(
-        ["sl", "-R", str(staging), "log", "-l", "1", "-T", "{node}"]
+        ["sl", "-R", str(staging), "log", "-r", "last(public())", "-T", "{node}"]
     )
     if rc != 0 or not stdout.strip():
         raise EdenError(

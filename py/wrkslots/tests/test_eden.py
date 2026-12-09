@@ -2224,11 +2224,43 @@ def test_seed_clone_argv_and_default_rewrite(tmp_path: Path) -> None:
     # Lazy: clones the source's upstream, never the source checkout.
     assert calls[0] == ("sl", "clone", "-U", "fb:source-repo", str(staging))
     assert calls[1][:3] == ("sl", "-R", str(staging))
+    # The standalone proof names the public tip: a no-update clone's
+    # default log is the null commit (empty stdout, exit 0).
+    assert calls[1][3:6] == ("log", "-r", "last(public())")
     facts = eden.backing_facts(staging)
     assert facts["default_path"] == "fb:source-repo"
     hgrc = (staging / ".hg" / "hgrc").read_text(encoding="utf-8")
     assert f"cachepath = {cachepath}" in hgrc
     assert (source / ".hg" / "hgrc").read_text(encoding="utf-8").find("cachepath") < 0
+
+
+def test_seed_proof_passes_lazy_clone_and_refuses_empty_one(tmp_path: Path) -> None:
+    """The public-tip proof accepts a -U clone and refuses an empty one."""
+
+    source = _fake_backing(tmp_path / "source")
+    staging = tmp_path / "staging"
+
+    def run(argv: Sequence[str]) -> tuple[int, str, str]:
+        if tuple(argv[:2]) == ("sl", "clone"):
+            _fake_backing(Path(argv[-1]), default=str(source))
+            return 0, "", ""
+        # The lazy clone's public tip reads; its default log (null
+        # parent) would print nothing.
+        assert "last(public())" in argv
+        return 0, "b" * 40 + "\n", ""
+
+    eden.seed_backing_repo(run, source, staging, tmp_path / "cache")
+
+    empty = tmp_path / "empty"
+
+    def run_empty(argv: Sequence[str]) -> tuple[int, str, str]:
+        if tuple(argv[:2]) == ("sl", "clone"):
+            _fake_backing(Path(argv[-1]), default=str(source))
+            return 0, "", ""
+        return 0, "", ""
+
+    with pytest.raises(eden.EdenError, match="does not read standalone"):
+        eden.seed_backing_repo(run_empty, source, empty, tmp_path / "cache")
 
 
 def test_seed_refuses_when_clone_stays_pointed_at_source(tmp_path: Path) -> None:
