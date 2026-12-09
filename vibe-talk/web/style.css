@@ -134,26 +134,18 @@ button.secondary {
   gap: 0.65rem;
 }
 
-/* `#1564` + `#2720 vibe-talk-summaries-banner-dismiss`: the x a full 48px target
-   (R9) at the banner's reading edge, over the slot `#2723` reserves below — the
-   banner is a column (chips, then Details pinned to its foot), so the x stands
-   clear of the chips rather than on their line. */
-#summarizer-health-dismiss {
-  position: absolute;
-  top: 0.5rem;
-  inset-inline-end: 0.5rem;
-  min-width: 3rem;
-  min-height: 3rem;
-}
-
-#summarizer-health-detail {
-  padding-inline-end: 3.5rem;
-}
-
-/* The dismissed marker: the banner's own slot, in flow, one full-height tap (R9). */
+/* The dismissed marker (`#2720`): the banner's own slot, in flow, one compact
+   line of plain text at the banner's own height — one full-height tap (R9)
+   that brings the banner back, no pill. */
 #summarizer-health-marker {
-  min-height: 3rem;
-  margin: 0.5rem 0;
+  min-height: 2.75rem;
+  margin: 0.25rem 0;
+  padding: 0.3rem 0.6rem;
+  background: none;
+  border: none;
+  color: inherit;
+  text-align: start;
+  cursor: pointer;
 }
 
 #error-wrap[hidden] {
@@ -249,51 +241,60 @@ button[disabled] {
   accent-color: var(--accent);
 }
 
-/* #2723: the health banner's full reasons sit behind its Details disclosure,
-   one standing per line. The open detail overlays the list below the banner
-   instead of growing the banner in flow, so opening it moves neither the
-   row being read nor the composer (R12). */
+/* #2723: the health banner's full reasons sit behind its Details disclosure.
+   The open detail overlays the list below the banner instead of growing the
+   banner in flow, so opening it moves neither the row being read nor the
+   composer (R12). Collapsed, the banner is one line: the standings inline,
+   Details beside them, and the dismiss X at the right edge, at one height
+   for every visible standing so a live change between degraded and
+   recovered moves nothing below it (R12). */
 #summarizer-health-banner {
   position: relative;
-  /* One slot height for every visible standing, so a live change between
-     degraded and recovered moves nothing below it (R12): the two-chip
-     height, with the Details row pinned to the slot's foot. */
-  min-height: 8.75rem;
   box-sizing: border-box;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  gap: 0.6rem;
+  min-height: 2.75rem;
+  padding: 0.3rem 0.6rem;
 }
 #summarizer-health-banner[hidden] {
   display: none;
 }
 #summarizer-health-full {
-  margin-top: auto;
+  flex: 0 0 auto;
 }
 #summarizer-health-full-text {
   white-space: pre-line;
 }
 #summarizer-health-detail {
-  overflow-wrap: anywhere;
-}
-.health-line {
-  display: block;
-  width: fit-content;
-  max-width: 100%;
-  border: 1px solid var(--edge);
-  border-radius: 999px;
-  padding: 2px 10px;
-  margin-bottom: 4px;
-  /* One line per chip: a long username ellipsizes instead of wrapping the
-     banner past its reserved height (the full name is in Details). */
+  flex: 1 1 auto;
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  box-sizing: border-box;
+}
+.health-line {
+  display: inline;
+}
+.health-line + .health-line::before {
+  content: " · ";
+}
+#summarizer-health-dismiss {
+  flex: 0 0 auto;
+  min-width: 2.75rem;
+  min-height: 2.75rem;
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 1.15rem;
+  line-height: 1;
+  padding: 0;
+  cursor: pointer;
 }
 #summarizer-health-full > summary {
-  min-height: 48px;
   display: flex;
   align-items: center;
+  padding: 0.65rem 0.3rem;
   cursor: pointer;
   list-style: none;
 }

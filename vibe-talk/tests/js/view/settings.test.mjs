@@ -461,6 +461,7 @@ test("`#624 voice-page-modularity`: client-config puts its facts and settings in
   const clientConfig = createClientConfig({
     el: (id) => ({ set textContent(v) { log.push(`el ${id}=${v}`); } }),
     holdingReader: (mutate) => mutate(),
+    windowStorage: () => ({ getItem: () => null, setItem: () => {}, removeItem: () => {} }),
     setTitle: act("title"), readAloud: () => readAloud,
     providerFacts: owner("facts"), channelDirectory: owner("directory", { providerName: () => "Slack", channels: () => [] }),
     serverFacts: owner("server"), whoIsWho: owner("who"),
@@ -500,6 +501,7 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   const el = (id) => (els[id] ||= {
     textContent: "", hidden: true, children: [], listeners: {},
     addEventListener(kind, fn) { this.listeners[kind] = fn; },
+    click() { this.listeners.click?.(); },
     ownerDocument: {
       createElement: () => ({ className: "", textContent: "", title: "" }),
     },
@@ -557,7 +559,7 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
     els["summarizer-health-full-text"].textContent,
     "Messages you send now go out under fixture-bot",
   );
-  // Both standings at once stack one line each (R7), never wrap mid-standing.
+  // Both standings at once sit inline on the banner's one line, never wrap mid-standing.
   clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
   assert.deepEqual(
     els["summarizer-health-detail"].children.map((c) => [c.className, c.textContent, c.title]),
@@ -583,9 +585,28 @@ test("`#2722 vibe-talk-summaries-health-live-push`: one warning applier raises a
   clientConfig.applyPostingIdentity({ username: "fixture-bot", standing: "expected" });
   assert.equal(els["summarizer-health-banner"].hidden, true, "an expected bot raised a banner");
   assert.equal(els["posting-as"].textContent, "Posting as fixture-bot");
+  // The dismiss X hides the failure it was dismissed under (`#2720` synced
+  // identity; `#2973` compact line): the same trouble re-applied stays hidden
+  // with the marker standing in its place, and a different trouble shows again.
+  clientConfig.applySummarizerWarning(
+    "summaries blocked: the AI gateway requires an agent identity for this request",
+  );
+  assert.equal(els["summarizer-health-banner"].hidden, false, "the blocked standing did not show");
+  els["summarizer-health-dismiss"].click();
+  assert.equal(els["summarizer-health-banner"].hidden, true, "the dismiss X left the banner up");
+  assert.equal(els["summarizer-health-marker"].hidden, false, "dismissing left no marker to reopen with");
+  clientConfig.applySummarizerWarning(
+    "summaries blocked: the AI gateway requires an agent identity for this request",
+  );
+  assert.equal(els["summarizer-health-banner"].hidden, true, "the dismissed trouble came back");
+  clientConfig.applySummarizerWarning("summaries degraded for message: primary failed: boom");
+  assert.equal(els["summarizer-health-banner"].hidden, false, "a different trouble stayed dismissed");
+  assert.equal(els["summarizer-health-detail"].textContent, "Summaries may be incomplete");
   // `#2831`: every show, hide, and visible-to-visible resize above ran inside
-  // the hold (hidden at entry only for the two shows); nothing else held.
-  assert.deepEqual(holds, [true, false, true, false, false, false, false]);
+  // the hold (hidden at entry only for the shows: the first degraded, the
+  // posting show, the blocked show, and the degraded show after its dismissal);
+  // nothing else held.
+  assert.deepEqual(holds, [true, false, true, false, false, false, false, true, false, true]);
   // `#2720`: the × dismisses the standing summaries failure (its class and kind
   // kept, not its words); the marker stands in its place and brings it back.
   // The posting line is not dismissible: with both standings up, dismissing

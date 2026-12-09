@@ -528,7 +528,7 @@ const FIXTURE_TREE = {
   // outside a scroller is: parenting the list under `#screen-main` would
   // change every parent walk that reaches the root.
   "connection-banner": ["connection-detail", "dismiss-banner"],
-  "summarizer-health-banner": ["summarizer-health-detail", "summarizer-health-full"],
+  "summarizer-health-banner": ["summarizer-health-detail", "summarizer-health-full", "summarizer-health-dismiss"],
   "channel-freshness-anchor": ["channel-freshness", "page-update", "search-float"],
   "scroll-area": ["pane-voice", "pane-discord"],
   // `#241 voice-composer`. The call's message box is the last thing in its pane, inside the

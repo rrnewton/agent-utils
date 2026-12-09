@@ -8,6 +8,7 @@
 // list and the Settings boxes drawn from it, summaries, replay, and the feature settings applied
 // after the token's scope. Every owner it touches is handed in; the order below is the page's.
 
+
 /** The read-aloud owner, as client-config writes it. */
 export interface ReadAloudConfigTarget {
   agentReadAloud: unknown;
@@ -72,6 +73,7 @@ export interface ClientConfigDependencies {
   el(id: string): HTMLElement;
   /** Run `mutate`, the reader held where they are (`holdingReader`). */
   holdingReader(mutate: () => void): void;
+  /** This window's own storage (the banner dismissal's per-session store). */
   setTitle(title: string): void;
   readAloud(): ReadAloudConfigTarget;
   providerFacts: {
