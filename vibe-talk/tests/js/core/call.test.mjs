@@ -57,7 +57,16 @@ test("`#624 voice-page-modularity`: what a reconnect and a draft's fate say in t
   assert.equal(notSentDetail("declined"), spokenYesSeam("declined").detail, "a spoken no did not say what the spoken yes's table says");
   assert.equal(notSentDetail("something new"), notSentDetail("lapsed"));
   assert.deepStrictEqual([spokenOutcomeKind("refused"), spokenOutcomeKind("mystery")], ["refused", "not_armed"]);
-  assert.equal(spokenYesSeam("sent").label, "Sent by voice");
+  // `#2976 vibe-talk-voice-send-wording`. A send that went whole, in part, or unconfirmed is the
+  // frozen card ("Not confirmed: <channel>"), never a seam, so the table carries no sentence for
+  // those kinds — the long answer-lost wording the bundle used to ship was dead. The kinds
+  // themselves survive: the status line and the agent's notice still name them.
+  for (const kind of ["sent", "partial", "unconfirmed"]) {
+    assert.equal(spokenOutcomeKind(kind), kind, `${kind} stopped being an outcome`);
+    assert.deepStrictEqual(spokenYesSeam(kind), { label: undefined, detail: undefined },
+      `${kind} grew a seam beside its frozen card`);
+  }
+  assert.equal(spokenYesSeam("unknown").label, "Not confirmed");
   assert.match(spokenYesSeam("gone").detail, /no draft was waiting/);
 });
 

@@ -64,22 +64,17 @@ const NOT_SENT_SEAMS = {
 };
 
 /**
- * The transcript seam's explanation, per outcome: fixed sentences, so each one's length is a fact a
- * test can hold to the same band as every other seam. The specifics are on the status line.
+ * The transcript seam's explanation, per outcome that draws one: fixed sentences, so each one's
+ * length is a fact a test can hold to the same band as every other seam. The specifics are on the
+ * status line. A send that went whole, in part, or unconfirmed draws no seam — it is the frozen
+ * card, which already says so in a few words ("Not confirmed: <channel>") — so no sentence here
+ * names those kinds (`#2976 vibe-talk-voice-send-wording`; the long answer-lost sentence this
+ * table used to carry for them was dead wording in the bundle).
  */
 const SPOKEN_YES_SEAMS = {
-  sent:
-    "Posted after you said yes. This page decided it was a yes from what it heard, not the " +
-    "assistant, and told the assistant so.",
-  partial:
-    "Only part of the message was posted after your yes; the rest was not. The screen shows what " +
-    "is left, and the assistant was told.",
   unknown:
     "The page could not confirm whether your yes posted the message, so the assistant was told to " +
     "say so. Check the channel before sending again.",
-  unconfirmed:
-    "The chat service's answer was lost, so nobody can say whether your yes posted it. The card " +
-    "above says so, and the assistant was told.",
   refused:
     "Your yes reached the server, which refused the send, so nothing was posted. The status line " +
     "says why, and the assistant was told.",
@@ -94,17 +89,17 @@ const SPOKEN_YES_SEAMS = {
     "assistant for new words if you want them.",
 };
 
-/** The seam's label, per outcome. */
+/** The seam's label, per outcome that draws one. */
 const SPOKEN_YES_SEAM_LABELS = {
-  sent: "Sent by voice",
-  partial: "Partly sent",
   unknown: "Not confirmed",
-  unconfirmed: "Not confirmed",
   refused: "Not sent",
   gone: "Not sent",
   not_armed: "Not sent",
   declined: "Not sent",
 };
+
+/** The outcomes whose frozen card says it instead of a seam (`SPOKEN_YES_SEAMS`). */
+const CARD_OUTCOMES = new Set(["sent", "partial", "unconfirmed"]);
 
 /**
  * The "reconnected" line for a new session handed this call's record (`recap`) or nothing (`fresh`),
@@ -119,9 +114,9 @@ export function notSentDetail(why: unknown): string {
   return why === "declined" ? SPOKEN_YES_SEAMS.declined : wordsFor(NOT_SENT_SEAMS, why) || NOT_SENT_SEAMS.lapsed;
 }
 
-/** The outcome of a spoken yes that the transcript names: `kind` where a sentence says it, else `not_armed`. */
+/** The outcome of a spoken yes that the transcript names: `kind` where a seam or a card says it, else `not_armed`. */
 export function spokenOutcomeKind(kind: string): string {
-  return kind in SPOKEN_YES_SEAMS ? kind : "not_armed";
+  return kind in SPOKEN_YES_SEAMS || CARD_OUTCOMES.has(kind) ? kind : "not_armed";
 }
 
 /** The transcript seam for a spoken yes's outcome `kind` (`spokenOutcomeKind`): its label and sentence. */
