@@ -54,7 +54,10 @@ def test_remove_rebases_when_another_slot_heartbeats_during_salvage(
 
     def interleaved_salvage(
         config: cli.Config, *args: object, **kwargs: object
-    ) -> tuple[tuple[dict[str, object], ...], tuple[str, ...]]:
+    ) -> tuple[
+        tuple[dict[str, object], ...], tuple[str, ...],
+        tuple[cli._EdenSalvageProof, ...],
+    ]:
         if not renewed:
             renewed.append(_renew_other_slot(config, other))
         return original_salvage(config, *args, **kwargs)  # type: ignore[arg-type]

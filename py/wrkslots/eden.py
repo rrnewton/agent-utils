@@ -384,27 +384,225 @@ def salvage_needed(sl_status: str, current: str, recorded: str) -> bool:
     return bool(sl_status.strip()) or current != recorded
 
 
-def salvage_commands(  # kept for #2824; no caller since #2827
-    mount: str, dest: Path
+@dataclass(frozen=True)
+class StatusEntry:
+    """One ``sl status --print0 --copies`` entry (#2824)."""
+
+    status: str
+    path: str
+    copy_source: str | None = None
+
+
+def parse_status_print0(text: str) -> tuple[StatusEntry, ...]:
+    """Parse NUL-terminated status entries, with copy origins attached.
+
+    Each record is ``<code> <path>``; a record of two spaces plus a
+    path is the origin of the copied entry before it. Anything else
+    refuses: a status line wrkslots cannot read must never be
+    silently dropped from a salvage manifest.
+    """
+
+    entries: list[StatusEntry] = []
+    for record in text.split("\x00"):
+        if not record:
+            continue
+        if record.startswith("  "):
+            if not entries:
+                raise EdenError("sl status copy origin has no preceding entry")
+            previous = entries[-1]
+            entries[-1] = StatusEntry(
+                status=previous.status, path=previous.path,
+                copy_source=record[2:],
+            )
+            continue
+        if len(record) < 3 or record[1] != " " or record[0] not in "MAR!?IC":
+            raise EdenError(f"sl status entry is unreadable: {record!r}")
+        entries.append(StatusEntry(status=record[0], path=record[2:]))
+    return tuple(entries)
+
+
+def parse_manifest_debug(text: str) -> dict[str, tuple[str, str]]:
+    """Parent filenodes by path from ``sl manifest --debug`` output."""
+
+    found: dict[str, tuple[str, str]] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        parts = line.split(None, 2)
+        if len(parts) != 3 or not _NODE_RE.fullmatch(parts[0]):
+            raise EdenError(f"sl manifest --debug line is unreadable: {line!r}")
+        found[parts[2]] = (parts[0], parts[1])
+    return found
+
+
+def _present_revset(nodes: Sequence[str]) -> str:
+    return " + ".join(f"present({node})" for node in nodes)
+
+
+def _run_log(
+    runner: Runner, mount: str, revset: str, template: str, *, hidden: bool = False
+) -> str:
+    argv = ["sl", "-R", mount, "log"]
+    if hidden:
+        argv.append("--hidden")
+    argv += ["-r", revset, "-T", template]
+    rc, stdout, stderr = runner(argv)
+    if rc != 0:
+        raise EdenError(
+            f"Sapling accounting failed (sl -R {mount} log -r {revset!r}): "
+            f"{stderr.strip() or stdout.strip()}"
+        )
+    return stdout
+
+
+def maximal_public_ancestors(
+    runner: Runner, mount: str, nodes: Sequence[str]
+) -> tuple[str, ...]:
+    """The maximal public ancestors of ``nodes``: the bundle bases (#2824)."""
+
+    if not nodes:
+        return ()
+    return _run_nodes(
+        runner, mount,
+        f"max(public() & ancestors({_present_revset(nodes)}))",
+    )
+
+
+def bundle_nodes(
+    runner: Runner, mount: str, nodes: Sequence[str], bases: Sequence[str]
+) -> tuple[str, ...]:
+    """Nodes a bundle of ``nodes`` against ``bases`` carries (#2824).
+
+    The ancestors of the salvaged nodes minus the ancestors of the
+    bases, hidden nodes included, in revision order.
+    """
+
+    if not nodes:
+        return ()
+    revset = f"ancestors({_present_revset(nodes)})"
+    if bases:
+        revset += f" - ancestors({_present_revset(bases)})"
+    text = _run_log(runner, mount, revset, "{rev} {node}\n", hidden=True)
+    ordered: list[tuple[int, str]] = []
+    for line in text.splitlines():
+        rev_text, _space, node = line.partition(" ")
+        if not _NODE_RE.fullmatch(node.strip()):
+            continue
+        try:
+            ordered.append((int(rev_text), node.strip()))
+        except ValueError:
+            continue
+    ordered.sort()
+    return tuple(node for _rev, node in ordered)
+
+
+@dataclass(frozen=True)
+class DraftInfo:
+    """Parents, phase, revision and subject of one draft (#2824)."""
+
+    node: str
+    parents: tuple[str, ...]
+    phase: str
+    rev: int
+    subject: str
+
+
+def draft_parents(
+    runner: Runner, mount: str, nodes: Sequence[str]
+) -> dict[str, DraftInfo]:
+    """Parent/phase facts for ``nodes``, hidden drafts included (#2824)."""
+
+    if not nodes:
+        return {}
+    text = _run_log(
+        runner, mount, _present_revset(nodes),
+        "{node} {rev} {phase} {p1node} {p2node} {desc|firstline}\n",
+        hidden=True,
+    )
+    found: dict[str, DraftInfo] = {}
+    for line in text.splitlines():
+        parts = line.split(" ", 5)
+        if len(parts) < 5 or not _NODE_RE.fullmatch(parts[0]):
+            continue
+        try:
+            rev = int(parts[1])
+        except ValueError:
+            continue
+        parents = tuple(
+            parent for parent in parts[3:5] if parent != "0" * 40
+        )
+        found[parts[0]] = DraftInfo(
+            node=parts[0], parents=parents, phase=parts[2], rev=rev,
+            subject=parts[5] if len(parts) > 5 else "",
+        )
+    missing = [node for node in nodes if node not in found]
+    if missing:
+        raise EdenError(
+            f"Sapling draft(s) not known to the store at {mount}: "
+            + ", ".join(missing)
+        )
+    return found
+
+
+def scratch_nodes(runner: Runner, mount: str) -> frozenset[str]:
+    """Every node a scratch repository holds, hidden included (#2824)."""
+
+    text = _run_log(runner, mount, "all()", "{node}\n", hidden=True)
+    return frozenset(
+        line.strip() for line in text.splitlines() if _NODE_RE.fullmatch(line.strip())
+    )
+
+
+def salvage_commands(
+    mount: str,
+    dest: Path,
+    *,
+    draft_nodes: Sequence[str] = (),
+    bases: Sequence[str] = (),
 ) -> tuple[tuple[tuple[str, ...], str | None], ...]:
-    """Commands preserving uncommitted work as a patch plus a bundle.
+    """Commands preserving Sapling work for dead-owner salvage (#2824).
 
     Each entry is ``(argv, output_file)``: when ``output_file`` is not
     None the caller writes the command's stdout to that file (``sl
     diff`` has no ``-o`` option); the other commands write their own
-    files. The bundle holds the draft stack; the patch holds the
-    working-copy diff. Both land in the salvage archive and are read
-    back by the caller before removal proceeds, exactly like git
-    bundles.
+    files. The working-copy patch holds tracked changes; each draft
+    gets its own export patch; the bundle holds exactly the salvaged
+    drafts against their maximal public ancestors (``--base null``
+    when they have none), never the shared store's whole draft set.
     """
 
-    patch = str(dest / "working-copy.patch")
-    bundle = str(dest / "draft-stack.bundle")
-    return (
-        (("sl", "-R", mount, "diff", "--git"), patch),
-        (("sl", "-R", mount, "export", "--git", "-o", patch + ".stack", "."), None),
-        (("sl", "-R", mount, "bundle", "--all", bundle), None),
-    )
+    commands: list[tuple[tuple[str, ...], str | None]] = [
+        (("sl", "-R", mount, "diff", "--git"), str(dest / "working-copy.patch"))
+    ]
+    for index, node in enumerate(draft_nodes):
+        patch = dest / "patches" / f"{index:03d}-{node}.patch"
+        commands.append(
+            (("sl", "-R", mount, "export", "--git", "-r", node, "-o", str(patch)), None)
+        )
+    if draft_nodes:
+        bundle_argv: list[str] = ["sl", "-R", mount, "bundle"]
+        for node in draft_nodes:
+            bundle_argv += ["-r", node]
+        if bases:
+            for base in bases:
+                bundle_argv += ["--base", base]
+        else:
+            bundle_argv += ["--base", "null"]
+        bundle_argv.append(str(dest / "drafts.bundle"))
+        commands.append((tuple(bundle_argv), None))
+    return tuple(commands)
+
+
+def seed_bundle_command(
+    mount: str, bases: Sequence[str], dest: Path
+) -> tuple[str, ...]:
+    """A bundle holding ``bases`` and their ancestors, to seed a scratch (#2824)."""
+
+    argv: list[str] = ["sl", "-R", mount, "bundle"]
+    for base in bases:
+        argv += ["-r", base]
+    argv += ["--base", "null", str(dest)]
+    return tuple(argv)
 
 
 def is_inside(path: str, root: str) -> bool:

@@ -299,12 +299,25 @@ def test_salvage_and_remove_verification() -> None:
     assert eden.salvage_needed(" M file\n", REV, REV)
     assert eden.salvage_needed("", "c" * 40, REV)
     assert not eden.salvage_needed("", REV, REV)
-    commands = eden.salvage_commands("/m/one", Path("/salvage/slot"))
-    assert commands[-1][0][-1].endswith("draft-stack.bundle")
+    commands = eden.salvage_commands(
+        "/m/one", Path("/salvage/slot"),
+        draft_nodes=("a" * 40, "b" * 40), bases=("c" * 40,),
+    )
+    bundle = commands[-1][0]
+    assert bundle[-1].endswith("drafts.bundle")
+    assert "--all" not in bundle
+    assert bundle[bundle.index("--base") + 1] == "c" * 40
+    assert bundle.count("-r") == 2
+    exports = [argv for argv, _out in commands if "export" in argv]
+    assert len(exports) == 2
     assert commands[0][1] is not None and commands[0][1].endswith(
         "working-copy.patch"
     )
     assert "-o" not in commands[0][0]
+    unbased = eden.salvage_commands(
+        "/m/one", Path("/salvage/slot"), draft_nodes=("a" * 40,)
+    )
+    assert unbased[-1][0][unbased[-1][0].index("--base") + 1] == "null"
     assert eden.verify_removed((), "/m/one", ("/t/buck",), (), 10, 10) == ()
     problems = eden.verify_removed(
         ("/m/one",), "/m/one", ("/t/buck",), ("/t/buck",), 10, 99
@@ -1615,9 +1628,25 @@ class _StubEdenSalvage(_StubEdenRemoval):
         self.status_text = status
 
     def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        if argv[0] == "eden" and "info" in argv:
+            self.calls.append(tuple(argv))
+            return (
+                0,
+                json.dumps(
+                    {
+                        "mount": str(self.mount),
+                        "state_dir": "/state",
+                        "backing_repo": "/backing/repo",
+                        "checked_out_revision": "b" * 40,
+                    }
+                ),
+                "",
+            )
         if argv[0] == "sl":
             self.calls.append(tuple(argv))
             if "status" in argv:
+                if "--print0" in argv:
+                    return (0, self.status_text.replace("\n", "\x00"), "")
                 return (0, self.status_text, "")
             if "id" in argv:
                 return (0, ("b" * 40)[:12], "")
@@ -1721,20 +1750,31 @@ def test_eden_remove_clean_same_revision_skips_salvage(
     assert not any("export" in argv for argv in daemon.calls)
 
 
-def test_eden_remove_salvage_needed_refuses_before_locks(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_eden_remove_moved_revision_salvages_before_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
 ) -> None:
-    """#2827: salvage needed refuses by name, slot unchanged."""
+    """#2824: a moved revision salvages lock-free, then removes.
+
+    The archive receipt exists before the first global lock is
+    taken, so no Sapling salvage work runs under the locks (#2827).
+    """
     root = _eden_project(tmp_path)
     config = wrkslots_cli._load_config(str(root), "node-a")
     _record, mount = _eden_agent_row(config, tmp_path)
     daemon = _StubEdenSalvage(mount)
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
 
-    def forbidden_locks(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("a global lock was taken before the refusal")
+    receipts_at_lock: list[int] = []
+    real_locks = wrkslots_cli._mutation_locks
 
-    monkeypatch.setattr(wrkslots_cli, "_mutation_locks", forbidden_locks)
+    def recording_locks(*args: object, **kwargs: object) -> object:
+        receipts_at_lock.append(
+            len(list(config.control.rglob("wrkslots-salvage/**/receipt.json")))
+        )
+        return real_locks(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_mutation_locks", recording_locks)
     args = _cli_args(
         root,
         "remove",
@@ -1745,29 +1785,48 @@ def test_eden_remove_salvage_needed_refuses_before_locks(
         "1",
         "--coordinator-authorized",
     )
-    with pytest.raises(wrkslots_cli.Refusal, match="Eden salvage needed for"):
-        args.handler(args)
+    assert args.handler(args) == 0
 
-    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
-        "eden-a"
-    ]
-    assert wrkslots_cli._outstanding_journals(config) == []
-    assert mount.is_dir()
-    assert not any("bundle" in argv for argv in daemon.calls)
+    assert wrkslots_cli._load_active(config).slots == ()
+    assert receipts_at_lock and receipts_at_lock[0] == 1
+    receipts = list(config.control.rglob("wrkslots-salvage/**/receipt.json"))
+    assert len(receipts) == 1
+    receipt = json.loads(receipts[0].read_text())
+    assert receipt["source_revision"] == "b" * 40
+    assert receipt["result"] == "verified"
+    assert receipt["bundle"] is None
     sl_calls = [argv for argv in daemon.calls if argv and argv[0] == "sl"]
     assert sl_calls and all(
         "extensions.commitcloud=!" in argv for argv in sl_calls
     )
 
 
-def test_eden_remove_dirty_refuses_naming_paths(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_eden_remove_dirty_salvages_and_unauthorized_refuses_naming_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    pinned_process_evidence: None,
 ) -> None:
     root = _eden_project(tmp_path)
     config = wrkslots_cli._load_config(str(root), "node-a")
     _record, mount = _eden_agent_row(config, tmp_path)
+    (mount / "notes.txt").write_text("untracked\n")
     daemon = _StubEdenSalvage(mount, status="? notes.txt\n")
     monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    unauthorized = _cli_args(
+        root,
+        "remove",
+        "eden-a",
+        "--coordinator-pid",
+        str(os.getpid()),
+        "--expected-generation",
+        "1",
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="notes.txt"):
+        unauthorized.handler(unauthorized)
+    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
+        "eden-a"
+    ]
+    assert list(config.control.rglob("wrkslots-salvage/**/receipt.json")) == []
 
     args = _cli_args(
         root,
@@ -1779,12 +1838,11 @@ def test_eden_remove_dirty_refuses_naming_paths(
         "1",
         "--coordinator-authorized",
     )
-    with pytest.raises(wrkslots_cli.Refusal, match="notes.txt"):
-        args.handler(args)
-    assert [item.slot for item in wrkslots_cli._load_active(config).slots] == [
-        "eden-a"
-    ]
-    assert wrkslots_cli._outstanding_journals(config) == []
+    assert args.handler(args) == 0
+    assert wrkslots_cli._load_active(config).slots == ()
+    receipts = list(config.control.rglob("wrkslots-salvage/**/receipt.json"))
+    assert len(receipts) == 1
+    assert (receipts[0].parent / "files" / "notes.txt").read_text() == "untracked\n"
 
 
 def test_not_mounted_mounts_parsing() -> None:

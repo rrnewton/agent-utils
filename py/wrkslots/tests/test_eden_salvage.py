@@ -1,0 +1,830 @@
+"""Dead-owner Eden salvage on coordinator-authorized remove (#2824)."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+from collections.abc import Sequence
+from typing import cast
+from pathlib import Path
+
+import pytest
+from wrkslots import cli as wrkslots_cli
+from wrkslots import eden
+from wrkslots.tests.test_eden import _cli_args, _eden_project, _eden_validate_record, _write_row
+
+pytestmark = pytest.mark.skipif(shutil.which("sl") is None, reason="sl is not available")
+
+
+def _sl_env(tmp_path: Path) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    home = tmp_path / "home"
+    home.mkdir(parents=True, exist_ok=True)
+    env["HOME"] = str(home)
+    return env
+
+
+def _run_sl(env: dict[str, str], *args: str, cwd: Path | None = None) -> str:
+    sl = shutil.which("sl")
+    assert sl is not None
+    result = subprocess.run(
+        [sl, "--config", "ui.username=Test <t@example.invalid>", *args],
+        capture_output=True, text=True, env=env, timeout=120,
+        cwd=None if cwd is None else str(cwd),
+    )
+    assert result.returncode == 0, f"sl {' '.join(args)}: {result.stderr}"
+    return result.stdout.strip()
+
+
+class _RealSlEdenRunner:
+    """Fake Eden daemon over a real Sapling working copy."""
+
+    def __init__(self, env: dict[str, str], mount: Path, backing: Path) -> None:
+        self.env = env
+        self.mount = mount
+        self.backing = backing
+        self.calls: list[tuple[str, ...]] = []
+        self.live = True
+        self.not_mounted = False
+        self.corrupt_bundle = False
+
+    def _sl(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        sl = shutil.which("sl")
+        assert sl is not None
+        result = subprocess.run(
+            [sl, *[str(item) for item in argv[1:]]],
+            capture_output=True, text=True, env=self.env, timeout=120,
+        )
+        return (result.returncode, result.stdout, result.stderr)
+
+    def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
+        self.calls.append(tuple(argv))
+        if argv[0] == "sl":
+            result = self._sl(argv)
+            if self.corrupt_bundle and "bundle" in argv and result[0] == 0:
+                bundle = Path(argv[-1])
+                data = bytearray(bundle.read_bytes())
+                data[len(data) // 2] ^= 0xFF
+                bundle.write_bytes(bytes(data))
+            return result
+        if argv[0] == "systemctl":
+            return (0, "", "")
+        rest = list(argv[3:] if len(argv) > 2 and argv[1] == "--config-dir" else argv[1:])
+        if rest[:1] == ["info"]:
+            revision = _run_sl(self.env, "-R", str(self.mount), "log", "-r", ".", "-T", "{node}")
+            return (
+                0,
+                json.dumps({
+                    "mount": str(self.mount),
+                    "state_dir": "/state",
+                    "backing_repo": str(self.backing),
+                    "checked_out_revision": revision,
+                }),
+                "",
+            )
+        if rest[:2] == ["redirect", "list"]:
+            return (0, "[]", "")
+        if rest[:1] == ["du"]:
+            return (0, '{"orphaned_redirections": 0}', "")
+        if rest[:1] == ["remove"]:
+            self.live = False
+            shutil.rmtree(self.mount, ignore_errors=True)
+            return (0, "", "")
+        if rest[:1] == ["list"]:
+            if self.not_mounted and self.live:
+                return (0, f"{self.mount} (not mounted)\n", "")
+            return (0, f"{self.mount}\n" if self.live else "", "")
+        return (0, "", "")
+
+
+class _Fixture:
+    def __init__(self, tmp_path: Path, *, extra_yml: str = "", handoff: bool = True) -> None:
+        self.tmp_path = tmp_path
+        self.env = _sl_env(tmp_path)
+        self.root = _eden_project(tmp_path)
+        if extra_yml:
+            yml = self.root / ".wrkslots.yml"
+            yml.write_text(yml.read_text() + extra_yml)
+        self.config = wrkslots_cli._load_config(str(self.root), "node-a")
+        self.backing = tmp_path / "backing"
+        _run_sl(self.env, "init", str(self.backing))
+        (self.backing / "a.txt").write_text("one\n")
+        (self.backing / "b.txt").write_text("bee\n")
+        (self.backing / "c.txt").write_text("cee\n")
+        (self.backing / ".gitignore").write_text("*.log\n")
+        _run_sl(self.env, "-R", str(self.backing), "add", "a.txt", "b.txt", "c.txt", ".gitignore", cwd=self.backing)
+        _run_sl(self.env, "-R", str(self.backing), "commit", "-m", "base")
+        self.base = _run_sl(self.env, "-R", str(self.backing), "log", "-r", ".", "-T", "{node}")
+        self.slot_path = wrkslots_cli._slot_directory(self.config, "eden-a", "agent")
+        (self.slot_path / ".eden-state").mkdir(parents=True)
+        self.mount = self.slot_path / "checkout"
+        _run_sl(self.env, "clone", str(self.backing), str(self.mount))
+        shutil.rmtree(self.mount / ".hg" / "store")
+        (self.mount / ".hg" / "sharedpath").write_text(str(self.backing / ".hg") + "\n")
+        self.runner = _RealSlEdenRunner(self.env, self.mount, self.backing)
+        identity = wrkslots_cli._read_process_identity(os.getpid())
+        self.record = wrkslots_cli.ActiveRecord(
+            slot="eden-a", agent="agent-eden-a", task="task-1", purpose="testing",
+            slot_type="agent", machine="node-a", generation=1,
+            created_at="2026-11-15T00:00:00Z", heartbeat_at="2026-11-15T00:00:00Z",
+            heartbeat_ttl_seconds=60,
+            owner=dataclasses.replace(identity, pid=2_147_483_647),
+            coordinator_lease=identity, coordinator_recovery_note=None,
+            handoff=(
+                wrkslots_cli.Handoff(
+                    recorded_at="2026-11-15T00:00:00Z",
+                    validation=("eden salvage tests",), limitations=(), continuation="done",
+                ) if handoff else None
+            ),
+            checkouts=(
+                wrkslots_cli.Checkout(
+                    name="main",
+                    path=self.mount.relative_to(self.config.root).as_posix(),
+                    repository=str(self.backing), branch=eden.EDEN_BRANCH,
+                    start_point=self.base, remote=eden.EDEN_REMOTE,
+                    remote_url_sha256="b" * 64, landed_ref=eden.EDEN_LANDED_REF,
+                    head=self.base, containing_remote_refs=(), vcs="eden",
+                ),
+            ),
+        )
+        _write_row(self.config, self.record)
+        self.write_ledger(())
+
+    def write_ledger(self, nodes: tuple[str, ...]) -> None:
+        wrkslots_cli._write_eden_draft_ledger(
+            wrkslots_cli._eden_draft_ledger_path(self.config, self.record.checkouts[0]),
+            eden.DraftLedger(slot="eden-a", checkout="main", generation=1,
+                             nodes=tuple(sorted(nodes)),
+                             captured_at="2026-11-15T00:00:00Z", last_error=None),
+        )
+
+    def sl(self, *args: str) -> str:
+        return _run_sl(self.env, "-R", str(self.mount), *args, cwd=self.mount)
+
+    def commit(self, message: str) -> str:
+        self.sl("commit", "-m", message)
+        return self.sl("log", "-r", ".", "-T", "{node}")
+
+    def make_base_public(self) -> None:
+        # Sapling marks a childless commit public only once a draft
+        # descendant exists; the dummy child is then disowned in the
+        # ledger, as another checkout's draft would be judged.
+        tip = self.sl("log", "-r", ".", "-T", "{node}")
+        (self.mount / "dummy.txt").write_text("dummy\n")
+        self.sl("add", "dummy.txt")
+        self.sl("commit", "-m", "dummy child", "dummy.txt")
+        dummy = self.sl("log", "-r", ".", "-T", "{node}")
+        self.sl("goto", tip)
+        for hgrc in (self.mount / ".hg" / "hgrc", self.backing / ".hg" / "hgrc"):
+            existing = hgrc.read_text() if hgrc.exists() else ""
+            hgrc.write_text(existing + "\n[extensions]\nremotenames=!\n")
+        self.sl("phase", "-p", "-r", self.base)
+        _run_sl(self.env, "-R", str(self.backing), "phase", "-p", "-r", self.base)
+        assert self.sl("log", "-r", self.base, "-T", "{phase}") == "public"
+        ledger = wrkslots_cli._load_eden_draft_ledger(
+            wrkslots_cli._eden_draft_ledger_path(self.config, self.record.checkouts[0]),
+            slot="eden-a", checkout=self.record.checkouts[0], generation=1,
+        )
+        assert ledger is not None
+        wrkslots_cli._write_eden_draft_ledger(
+            wrkslots_cli._eden_draft_ledger_path(self.config, self.record.checkouts[0]),
+            dataclasses.replace(
+                ledger,
+                disowned=((dummy, "test", "2026-11-15T00:00:00Z"),),
+            ),
+        )
+
+    def remove_args(self, *extra: str) -> object:
+        return _cli_args(
+            self.root, "remove", "eden-a", "--coordinator-pid", str(os.getpid()),
+            "--expected-generation", "1", *extra,
+        )
+
+    def receipts(self) -> list[Path]:
+        return sorted(self.config.control.rglob("wrkslots-salvage/**/receipt.json"))
+
+
+def _receipt(fixture: _Fixture) -> tuple[Path, dict[str, object]]:
+    receipts = fixture.receipts()
+    assert len(receipts) == 1, receipts
+    return receipts[0], cast(
+        "dict[str, object]", json.loads(receipts[0].read_text())
+    )
+
+
+def _rows(receipt: dict[str, object], key: str) -> list[dict[str, object]]:
+    return cast("list[dict[str, object]]", receipt[key])
+
+
+def _obj(receipt: dict[str, object], key: str) -> dict[str, object]:
+    return cast("dict[str, object]", receipt[key])
+
+
+def _text(row: dict[str, object], key: str) -> str:
+    return cast("str", row[key])
+
+
+def test_untracked_file_salvaged_and_slot_removed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_bytes(b"untracked \x00\xff work\n")
+    fixture.make_base_public()
+    expected = hashlib.sha256(b"untracked \x00\xff work\n").hexdigest()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    assert not fixture.slot_path.exists()
+    receipt_path, receipt = _receipt(fixture)
+    archive = receipt_path.parent
+    assert archive.parent.name == "1"
+    assert "-eden-" in archive.name
+    copied = archive / "files" / "notes.txt"
+    assert copied.read_bytes() == b"untracked \x00\xff work\n"
+    assert hashlib.sha256(copied.read_bytes()).hexdigest() == expected
+    assert any(
+        item["path"] == "notes.txt" and item["sha256"] == expected
+        for item in _rows(receipt, "files")
+    )
+    assert receipt["result"] == "verified"
+
+
+def test_dirty_tracked_file_preserved_with_parent_hash_and_patch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    fixture.make_base_public()
+    manifest = fixture.sl("manifest", "--debug", "-r", fixture.base)
+    parent_filenode = next(
+        line.split()[0] for line in manifest.splitlines() if line.endswith(" a.txt")
+    )
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    receipt_path, receipt = _receipt(fixture)
+    assert (receipt_path.parent / "files" / "a.txt").read_text() == "two\n"
+    entry = next(
+        item for item in _rows(receipt, "files") if item["path"] == "a.txt"
+    )
+    assert entry["parent_filenode"] == parent_filenode
+    patch = _obj(receipt, "working_copy_patch")
+    patch_text = (receipt_path.parent / _text(patch, "path")).read_text()
+    assert "+two" in patch_text
+
+
+def test_unaccounted_draft_bundle_unbundles_exact_nodes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    draft = fixture.commit("own draft")
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    receipt_path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [draft]
+    bundle = receipt_path.parent / _text(_obj(receipt, "bundle"), "path")
+    scratch = tmp_path / "verify-scratch"
+    _run_sl(fixture.env, "init", str(scratch))
+    seed = tmp_path / "seed.bundle"
+    _run_sl(fixture.env, "-R", str(fixture.backing), "bundle", "-r", fixture.base,
+            "--base", "null", str(seed))
+    _run_sl(fixture.env, "-R", str(scratch), "unbundle", str(seed))
+    before = set(_run_sl(fixture.env, "-R", str(scratch), "log", "--hidden",
+                         "-r", "all()", "-T", "{node}\n").split())
+    _run_sl(fixture.env, "-R", str(scratch), "unbundle", str(bundle))
+    after = set(_run_sl(fixture.env, "-R", str(scratch), "log", "--hidden",
+                        "-r", "all()", "-T", "{node}\n").split())
+    assert after - before == {draft}
+    assert _run_sl(fixture.env, "-R", str(scratch), "log", "-r", draft,
+                   "-T", "{p1node}") == fixture.base
+
+
+def test_hidden_and_merge_drafts_salvaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "x.txt").write_text("x\n")
+    fixture.sl("add", "x.txt")
+    side = fixture.commit("side")
+    fixture.sl("goto", fixture.base)
+    (fixture.mount / "y.txt").write_text("y\n")
+    fixture.sl("add", "y.txt")
+    other = fixture.commit("other")
+    fixture.sl("merge", "--noconflict", side)
+    merge = fixture.sl("log", "-r", ".", "-T", "{node}")
+    (fixture.mount / "h.txt").write_text("h\n")
+    fixture.sl("add", "h.txt")
+    hidden = fixture.commit("hidden draft")
+    fixture.write_ledger((hidden,))
+    fixture.sl("hide", "-r", hidden)
+    fixture.sl("goto", merge)
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    _path, receipt = _receipt(fixture)
+    nodes = {_text(item, "node") for item in _rows(receipt, "drafts")}
+    assert nodes == {side, other, merge, hidden}
+    merge_entry = next(
+        item for item in _rows(receipt, "drafts") if item["node"] == merge
+    )
+    assert sorted(cast("list[str]", merge_entry["parents"])) == sorted(
+        [side, other]
+    )
+    patch_results = {
+        _text(item, "node"): _text(item, "result")
+        for item in _rows(_obj(receipt, "verification"), "patches")
+    }
+    assert patch_results[merge] == "bundle-only"
+    assert patch_results[hidden] == "import-verified"
+    bundle_nodes = cast("list[str]", _obj(receipt, "bundle")["nodes"])
+    assert set(bundle_nodes) == nodes
+
+
+def test_corrupted_bundle_refuses_and_keeps_everything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    fixture.runner.corrupt_bundle = True
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("own draft")
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="Eden salvage"):
+        args.handler(args)  # type: ignore[attr-defined]
+
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == ["eden-a"]
+    assert fixture.mount.is_dir()
+    assert not any(call[3:4] == ("remove",) for call in fixture.runner.calls if call[0] == "eden")
+    _path, receipt = _receipt(fixture)
+    assert receipt["result"] == "failed"
+    assert _obj(receipt, "verification")["failed_check"]
+
+
+def test_change_between_salvage_and_removal_refuses_then_rerun(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("first\n")
+    fixture.make_base_public()
+    real_begin = wrkslots_cli._begin_finish
+    mutated = False
+
+    def mutate_then_begin(*a: object, **k: object) -> object:
+        nonlocal mutated
+        if not mutated:
+            mutated = True
+            (fixture.mount / "notes.txt").write_text("changed\n")
+        return real_begin(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", mutate_then_begin)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="changed after.*salvage"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.mount.is_dir()
+    assert not any(call[3:4] == ("remove",) for call in fixture.runner.calls if call[0] == "eden")
+
+    monkeypatch.setattr(wrkslots_cli, "_begin_finish", real_begin)
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    receipts = fixture.receipts()
+    assert len(receipts) == 2
+    changed = [
+        path for path in receipts
+        if (path.parent / "files" / "notes.txt").read_text() == "changed\n"
+    ]
+    assert len(changed) == 1
+    receipt = json.loads(changed[0].read_text())
+    assert receipt["result"] == "verified"
+
+
+def test_salvage_runs_before_eden_remove_and_is_load_bearing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "a.txt").write_text("draft\n")
+    fixture.commit("own draft")
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    calls = fixture.runner.calls
+    bundle_at = next(i for i, c in enumerate(calls) if "bundle" in c)
+    unbundle_at = next(i for i, c in enumerate(calls) if "unbundle" in c)
+    remove_at = next(i for i, c in enumerate(calls) if c[0] == "eden" and c[3:4] == ("remove",))
+    assert bundle_at < unbundle_at < remove_at
+
+    # Mutation: with the salvage core disabled, the same removal refuses
+    # and eden remove is never reached.
+    fixture2 = _Fixture(tmp_path / "second")
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture2.runner)
+    (fixture2.mount / "a.txt").write_text("draft\n")
+    fixture2.commit("own draft")
+    fixture2.make_base_public()
+    monkeypatch.setattr(
+        wrkslots_cli, "_salvage_eden_checkout", lambda *a, **k: None
+    )
+    args = fixture2.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert not any(c[3:4] == ("remove",) for c in fixture2.runner.calls if c[0] == "eden")
+
+
+def test_gate_cases_refuse_without_archiving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # Dirty Eden without --coordinator-authorized.
+    fixture = _Fixture(tmp_path / "unauthorized")
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    with pytest.raises(wrkslots_cli.Refusal, match="coordinator-authorized"):
+        fixture.remove_args().handler(fixture.remove_args())  # type: ignore[attr-defined]
+    assert fixture.receipts() == []
+    assert fixture.mount.is_dir()
+
+    # Live owner, coordinator-authorized.
+    fixture = _Fixture(tmp_path / "live")
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    live_record = dataclasses.replace(
+        fixture.record,
+        owner=wrkslots_cli._read_process_identity(os.getpid()),
+    )
+    state = wrkslots_cli._load_active(fixture.config)
+    wrkslots_cli._write_active_state(
+        fixture.config, wrkslots_cli._replace_record(state, live_record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.receipts() == []
+    assert fixture.mount.is_dir()
+
+
+def test_validate_eden_dirty_refuses_without_archiving(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    root = _eden_project(tmp_path)
+    config = wrkslots_cli._load_config(str(root), "node-a")
+    record = _eden_validate_record(config, "/backing/repo")
+    record = dataclasses.replace(
+        record,
+        owner=dataclasses.replace(
+            wrkslots_cli._read_process_identity(os.getpid()), pid=2_147_483_647
+        ),
+    )
+    _write_row(config, record)
+    slot_path = wrkslots_cli._slot_directory(config, "edenstuck", "validate")
+    mount = slot_path / "checkout"
+    (slot_path / ".eden-state").mkdir(parents=True)
+    env = _sl_env(tmp_path)
+    backing = tmp_path / "backing"
+    _run_sl(env, "init", str(backing))
+    (backing / "a.txt").write_text("one\n")
+    _run_sl(env, "-R", str(backing), "add", "a.txt", cwd=backing)
+    _run_sl(env, "-R", str(backing), "commit", "-m", "base")
+    base = _run_sl(env, "-R", str(backing), "log", "-r", ".", "-T", "{node}")
+    _run_sl(env, "clone", str(backing), str(mount))
+    shutil.rmtree(mount / ".hg" / "store")
+    (mount / ".hg" / "sharedpath").write_text(str(backing / ".hg") + "\n")
+    record = dataclasses.replace(
+        record,
+        checkouts=(
+            dataclasses.replace(
+                record.checkouts[0], head=base, start_point=base,
+                repository=str(backing),
+            ),
+        ),
+    )
+    state = wrkslots_cli._load_active(config)
+    wrkslots_cli._write_active_state(
+        config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="edenstuck", evidence={},
+    )
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(config, record.checkouts[0]),
+        eden.DraftLedger(slot="edenstuck", checkout="main", generation=1,
+                         nodes=(), captured_at="2026-11-15T00:00:00Z",
+                         last_error=None),
+    )
+    (mount / "notes.txt").write_text("work\n")
+    runner = _RealSlEdenRunner(env, mount, backing)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", runner)
+    args = _cli_args(
+        root, "remove", "edenstuck", "--coordinator-pid", str(os.getpid()),
+        "--expected-generation", "1", "--coordinator-authorized",
+    )
+    with pytest.raises(wrkslots_cli.Refusal):
+        args.handler(args)
+    assert sorted(config.control.rglob("wrkslots-salvage/**/receipt.json")) == []
+    assert mount.is_dir()
+
+
+def test_attested_stop_salvages_and_receipt_carries_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    (fixture.root / "live.py").write_text(
+        "import sys\n"
+        "print(f'agent={sys.argv[1]} rc=2 reason=no-agentctl-record')\n"
+        "sys.exit(2)\n"
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    args = fixture.remove_args(
+        "--coordinator-authorized", "--attest-agent-stopped", "agent-eden-a",
+        "--attest-note", "in-process subagent; its task returned",
+    )
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+    _path, receipt = _receipt(fixture)
+    assert receipt["attest_note"] == "in-process subagent; its task returned"
+    assert receipt["basis"] == "attested-stop"
+
+
+def test_preservation_kinds_and_exclusions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path, extra_yml="cache_globs:\n  - cache\n")
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "a.txt").write_text("two\n")
+    fixture.sl("rm", "b.txt")
+    (fixture.mount / "c.txt").unlink()
+    (fixture.mount / "ignored.log").write_text("log\n")
+    (fixture.mount / "cache").mkdir()
+    (fixture.mount / "cache" / "out.bin").write_bytes(b"\x00\x01")
+    (fixture.mount / "prov.txt").write_text("prov\n")
+    (fixture.mount / "link.txt").symlink_to("a.txt")
+    script = fixture.mount / "run.sh"
+    script.write_text("#!/bin/sh\ntrue\n")
+    script.chmod(0o755)
+    record = dataclasses.replace(
+        fixture.record,
+        checkouts=(
+            dataclasses.replace(
+                fixture.record.checkouts[0],
+                provisioned=(
+                    wrkslots_cli.ProvisionedPath(
+                        path="prov.txt", kind="file",
+                        sha256=hashlib.sha256(b"prov\n").hexdigest(),
+                    ),
+                ),
+            ),
+        ),
+    )
+    state = wrkslots_cli._load_active(fixture.config)
+    wrkslots_cli._write_active_state(
+        fixture.config, wrkslots_cli._replace_record(state, record),
+        action="slot-created", slot="eden-a", evidence={},
+    )
+    fixture.make_base_public()
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    receipt_path, receipt = _receipt(fixture)
+    by_path = {
+        _text(item, "path"): item for item in _rows(receipt, "files")
+    }
+    assert by_path["b.txt"]["status"] == "R"
+    assert by_path["b.txt"]["parent_filenode"]
+    assert by_path["c.txt"]["status"] == "!"
+    assert by_path["c.txt"]["parent_filenode"]
+    assert by_path["ignored.log"]["status"] == "I"
+    assert by_path["link.txt"]["kind"] == "symlink"
+    assert by_path["link.txt"]["target"] == "a.txt"
+    assert (receipt_path.parent / "files" / "link.txt").is_symlink()
+    assert by_path["run.sh"]["executable"] is True
+    assert os.access(receipt_path.parent / "files" / "run.sh", os.X_OK)
+    assert "cache/out.bin" not in by_path
+    assert "prov.txt" not in by_path
+    excluded = _obj(receipt, "excluded")
+    assert cast("int", excluded["cache_globs"]) >= 1
+    assert cast("int", excluded["provisioned"]) >= 1
+
+
+def test_handoff_entry_refuses_before_copying(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "HANDOFF-notes.txt").write_text("private\n")
+    fixture.make_base_public()
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="HANDOFF"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert fixture.receipts() == []
+    assert fixture.mount.is_dir()
+
+
+def test_reader_skew_no_new_state_fields(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    journals: list[dict[str, object]] = []
+    real_write = wrkslots_cli._write_journal
+
+    def capture(config: object, journal: dict[str, object], **k: object) -> object:
+        journals.append(dict(journal))
+        return real_write(config, journal, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_write_journal", capture)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    allowed = wrkslots_cli._FINISH_JOURNAL_REQUIRED | wrkslots_cli._FINISH_JOURNAL_OPTIONAL
+    assert journals
+    for journal in journals:
+        assert set(journal) <= allowed
+        assert journal["salvage"] == []
+    receipt_path, _receipt_obj = _receipt(fixture)
+    assert "wrkslots-salvage" in receipt_path.parts
+    assert not list(fixture.config.control.rglob("receipt.json")) or all(
+        "wrkslots-salvage" in path.parts
+        for path in fixture.config.control.rglob("receipt.json")
+    )
+
+
+def test_guide_and_remove_help_describe_gated_salvage() -> None:
+    guide = (
+        Path(__file__).resolve().parents[3] / "common" / "docs" / "wrkslots" / "USER_GUIDE.md"
+    ).read_text()
+    assert "first salvages Sapling work (patch plus draft bundle with read-back" not in guide
+    assert "wrkslots-salvage/<machine>/<slot>/<generation>" in guide
+    retirement = guide[guide.index("Retirement is `wrkslots remove"):]
+    retirement = retirement[: retirement.index("Authentication is Sapling")]
+    assert "--coordinator-authorized" in retirement
+    assert "live owner" in retirement
+    parser = wrkslots_cli._build_parser()
+    subparsers = next(
+        action for action in parser._actions
+        if isinstance(getattr(action, "choices", None), dict)
+        and "remove" in cast("dict[str, object]", action.choices)
+    )
+    remove_parser = cast(
+        "dict[str, object]", subparsers.choices
+    )["remove"]
+    help_text = cast("argparse.ArgumentParser", remove_parser).format_help()
+    assert "Eden" in help_text
+    assert "dead-owner" in help_text
+    assert "validate" in help_text.lower()
+
+
+def test_recovery_rederives_proof_and_verifies_receipt_standalone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    (fixture.mount / "notes.txt").write_text("work\n")
+    fixture.make_base_public()
+    real_update = wrkslots_cli._finish_state_update
+    interrupted = False
+
+    def interrupt_once(*a: object, **k: object) -> object:
+        nonlocal interrupted
+        if not interrupted:
+            interrupted = True
+            raise wrkslots_cli.Refusal("simulated interruption after eden remove")
+        return real_update(*a, **k)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(wrkslots_cli, "_finish_state_update", interrupt_once)
+    args = fixture.remove_args("--coordinator-authorized")
+    with pytest.raises(wrkslots_cli.Refusal, match="simulated interruption"):
+        args.handler(args)  # type: ignore[attr-defined]
+    assert not fixture.mount.exists()
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+    receipt_path, _receipt_obj = _receipt(fixture)
+    archived_notes = receipt_path.parent / "files" / "notes.txt"
+    archived_notes.write_text("corrupted\n")
+
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    with pytest.raises(wrkslots_cli.Refusal, match="Eden salvage verification failed"):
+        recover.handler(recover)
+    assert wrkslots_cli._outstanding_journals(fixture.config)
+    assert [row.slot for row in wrkslots_cli._load_active(fixture.config).slots] == [
+        "eden-a"
+    ]
+    failed = json.loads(receipt_path.read_text())
+    assert failed["result"] == "failed"
+
+    archived_notes.write_text("work\n")
+    recover = _cli_args(
+        fixture.root, "recover", "--coordinator-authorized",
+        "--coordinator-pid", str(os.getpid()),
+    )
+    assert recover.handler(recover) == 0
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+
+
+def test_eden_salvage_gate_variants() -> None:
+    coordinator = wrkslots_cli._read_process_identity(os.getpid())
+
+    def admission(**overrides: object) -> wrkslots_cli._RemovalAdmission:
+        fields: dict[str, object] = {
+            "age": 3600.0, "expired": True, "owner_state": "dead",
+            "detail": "dead", "live_validate_owner": False,
+            "owner_consent": None, "owner_release": None,
+            "consent_liveness": None, "attested_stop": None,
+            "attested_never_started": None,
+            "dead_liveness_detail": "registered liveness dead",
+            "owner_unrecorded": False,
+        }
+        fields.update(overrides)
+        return wrkslots_cli._RemovalAdmission(**fields)  # type: ignore[arg-type]
+
+    gate = wrkslots_cli._eden_salvage_gate(
+        admission(), coordinator_authorized=True, coordinator=coordinator
+    )
+    assert gate is not None and gate.basis == "dead-liveness"
+    assert wrkslots_cli._eden_salvage_gate(
+        admission(), coordinator_authorized=False, coordinator=coordinator
+    ) is None
+    consent = wrkslots_cli._OwnerConsent(
+        handoff_path=Path("/handoff"), sha256="a" * 64,
+        intent_sequence=1, read_sequence=2, writer=coordinator,
+    )
+    assert wrkslots_cli._eden_salvage_gate(
+        admission(owner_consent=consent, owner_state="live"),
+        coordinator_authorized=True, coordinator=coordinator,
+    ) is None
+    assert wrkslots_cli._eden_salvage_gate(
+        admission(owner_state="live"),
+        coordinator_authorized=True, coordinator=coordinator,
+    ) is None
+    assert wrkslots_cli._eden_salvage_gate(
+        admission(expired=False),
+        coordinator_authorized=True, coordinator=coordinator,
+    ) is None
+    assert wrkslots_cli._eden_salvage_gate(
+        admission(dead_liveness_detail=None),
+        coordinator_authorized=True, coordinator=coordinator,
+    ) is None
+    attested = wrkslots_cli._AttestedStop(
+        note="stopped", liveness_detail="unregistered",
+    )
+    gate = wrkslots_cli._eden_salvage_gate(
+        admission(attested_stop=attested, dead_liveness_detail=None),
+        coordinator_authorized=True, coordinator=coordinator,
+    )
+    assert gate is not None
+    assert gate.basis == "attested-stop" and gate.attest_note == "stopped"
+    gate = wrkslots_cli._eden_salvage_gate(
+        admission(owner_unrecorded=True),
+        coordinator_authorized=True, coordinator=coordinator,
+    )
+    assert gate is not None and gate.basis == "dead-liveness"
+
+
+def test_salvage_commands_are_scoped() -> None:
+    commands = eden.salvage_commands(
+        "/m/one", Path("/salvage/slot"),
+        draft_nodes=("a" * 40, "b" * 40), bases=("c" * 40,),
+    )
+    flat = [argv for argv, _out in commands]
+    assert not any("--all" in argv for argv in flat)
+    bundle = next(argv for argv in flat if "bundle" in argv)
+    assert "--base" in bundle and "c" * 40 in bundle
+    assert bundle.count("-r") == 2
+    exports = [argv for argv in flat if "export" in argv]
+    assert len(exports) == 2
+
+
+def test_status_print0_parsing() -> None:
+    raw = "M a.txt\x00A c.txt\x00  a.txt\x00R b.txt\x00? u.txt\x00! gone.txt\x00"
+    entries = eden.parse_status_print0(raw)
+    assert [(entry.status, entry.path) for entry in entries] == [
+        ("M", "a.txt"), ("A", "c.txt"), ("R", "b.txt"), ("?", "u.txt"), ("!", "gone.txt"),
+    ]
+    assert entries[1].copy_source == "a.txt"
+    with pytest.raises(eden.EdenError):
+        eden.parse_status_print0("X bad.txt\x00")

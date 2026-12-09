@@ -3682,14 +3682,40 @@ off it, or let its own slot land it.
 
 Retirement is `wrkslots remove <slot> --coordinator-pid <pid>
 --expected-generation N` (there is no `retire` verb;
-`retire-pending` only batches `remove`). For an agent slot, remove
-first salvages Sapling work (patch plus draft bundle with read-back
-under `<control>/wrkslots-salvage/<slot>-<name>/`), then runs its
-process, mount, Git and path checks, then `eden remove` and stops
-the slot's private daemon. Salvage that cannot complete refuses
-removal; nothing is deleted first. A validate slot skips salvage —
-use an agent slot when the salvage evidence matters. Never delete
-a checkout by hand to make a registry look consistent.
+`retire-pending` only batches `remove`). Eden salvage runs on
+one path only: a coordinator-authorized dead-owner removal
+(`--coordinator-authorized` with the exact owner generation
+proven dead, its heartbeat TTL expired, and registered liveness
+dead or an attested-stop / never-started substitution). On that
+path, remove first salvages Sapling work lock-free — working-copy
+files copied byte for byte (symlinks by target, removed and
+missing files recorded with their parent version's hash), a
+draft bundle against the drafts' maximal public ancestors with
+per-commit patches, and a working-copy patch — then read-back
+verifies the archive (every file re-hashed, the bundle
+unbundled into a scratch repository seeded with its public
+bases and checked for the exact node set, patches imported
+exactly where the chain is importable) under
+`<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/<checkout>-eden-<digest>/`
+with a `receipt.json` naming the coordinator, the basis and
+the verification result. Cache-glob and unchanged provisioned
+paths are excluded and counted in the receipt; `HANDOFF*`
+entries refuse before anything is copied. The checkout is then
+re-checked against the archive before `eden remove` stops the
+slot's private daemon. Salvage that cannot complete, or a
+checkout that changes after salvage, refuses removal and keeps
+everything; rerun remove so the new state is salvaged. An
+interrupted removal re-derives its proof from the archive and
+the recorded basis events on `wrkslots recover`, and a resume
+after `eden remove` verifies the receipt standalone.
+
+Every other removal gets no Eden salvage: a live owner
+(including an owner-consented one), a validate slot and the
+owner's own `finish` refuse a dirty or unaccounted Eden
+checkout by name and archive nothing, so the work is finished
+or preserved by hand first. Use an agent slot when the salvage
+evidence matters. Never delete a checkout by hand to make a
+registry look consistent.
 
 Authentication is Sapling's and the submit tool's, tested inside
 the checkout once it exists: `sl id` and `sl status` must answer in

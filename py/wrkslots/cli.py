@@ -37324,6 +37324,1255 @@ def _assert_eden_checkout_safe(
     return dataclasses.replace(checkout, head=info.revision)
 
 
+@dataclasses.dataclass(frozen=True)
+class _EdenSalvageGate:
+    """The dead-owner basis that authorizes Eden salvage (#2824)."""
+
+    basis: str
+    attest_note: str | None
+    coordinator: ProcessIdentity
+
+
+@dataclasses.dataclass(frozen=True)
+class _EdenFileEntry:
+    path: str
+    status: str
+    kind: str
+    sha256: str | None
+    size: int
+    executable: bool
+    copy_source: str | None
+    parent_filenode: str | None
+    target: str | None
+
+
+@dataclasses.dataclass(frozen=True)
+class _EdenManifest:
+    """One Eden checkout's salvageable state, content-addressed (#2824)."""
+
+    checkout_name: str
+    source_revision: str
+    recorded_head: str
+    backing_repo: str
+    entries: tuple[_EdenFileEntry, ...]
+    drafts: tuple[eden.DraftInfo, ...]
+    bases: tuple[str, ...]
+    bundle_nodes: tuple[str, ...]
+    excluded_cache: tuple[str, ...]
+    excluded_provisioned: tuple[str, ...]
+    wc_patch: bytes
+    digest: str
+
+    @property
+    def needed(self) -> bool:
+        return bool(
+            self.entries or self.drafts
+            or self.source_revision != self.recorded_head
+        )
+
+
+@dataclasses.dataclass(frozen=True)
+class _EdenSalvageProof:
+    """In-memory proof of one verified Eden salvage archive (#2824).
+
+    Never persisted: the finish journal gains no keys for Eden
+    salvage, and a resumed removal re-derives the proof from the
+    content-addressed archive under the salvage root.
+    """
+
+    checkout_name: str
+    archive_dir: Path
+    receipt_path: Path
+    digest: str
+    source_revision: str
+    manifest: _EdenManifest
+
+
+def _eden_manifest_payload(manifest: _EdenManifest) -> dict[str, object]:
+    return {
+        "checkout": manifest.checkout_name,
+        "source_revision": manifest.source_revision,
+        "files": [
+            {
+                "path": entry.path,
+                "status": entry.status,
+                "kind": entry.kind,
+                "sha256": entry.sha256,
+                "bytes": entry.size,
+                "executable": entry.executable,
+                "copy_source": entry.copy_source,
+                "parent_filenode": entry.parent_filenode,
+                "target": entry.target,
+            }
+            for entry in manifest.entries
+        ],
+        "drafts": [
+            {
+                "node": draft.node,
+                "parents": list(draft.parents),
+                "phase": draft.phase,
+                "rev": draft.rev,
+                "subject": draft.subject,
+            }
+            for draft in manifest.drafts
+        ],
+        "bases": list(manifest.bases),
+        "bundle_nodes": list(manifest.bundle_nodes),
+        "excluded_cache": list(manifest.excluded_cache),
+        "excluded_provisioned": list(manifest.excluded_provisioned),
+        "working_copy_patch_sha256": (
+            hashlib.sha256(manifest.wc_patch).hexdigest()
+            if manifest.wc_patch else None
+        ),
+    }
+
+
+def _eden_manifest_digest(payload: Mapping[str, object]) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+
+
+def _eden_salvage_gate(
+    admission: _RemovalAdmission,
+    *,
+    coordinator_authorized: bool,
+    coordinator: ProcessIdentity,
+) -> _EdenSalvageGate | None:
+    """The gated dead-owner basis for Eden salvage, or None (#2824).
+
+    Only a coordinator-authorized removal whose admission proves the
+    exact owner generation dead (or no owner ever recorded), the
+    heartbeat TTL expired, and registered liveness dead or an
+    attested-stop / never-started substitution may salvage Eden
+    work. A live owner, owner-consented included, gets none.
+    """
+
+    if not coordinator_authorized:
+        return None
+    if admission.owner_consent is not None:
+        return None
+    if admission.owner_state != "dead" and not admission.owner_unrecorded:
+        return None
+    if not admission.expired:
+        return None
+    if admission.attested_stop is not None:
+        return _EdenSalvageGate(
+            "attested-stop", admission.attested_stop.note, coordinator
+        )
+    if admission.attested_never_started is not None:
+        return _EdenSalvageGate(
+            "attested-never-started",
+            admission.attested_never_started.note,
+            coordinator,
+        )
+    if admission.dead_liveness_detail is not None:
+        return _EdenSalvageGate("dead-liveness", None, coordinator)
+    if (
+        admission.owner_release is not None
+        and admission.owner_state == "dead"
+        and admission.consent_liveness is not None
+        and admission.consent_liveness[0] == "dead"
+    ):
+        return _EdenSalvageGate("dead-liveness", None, coordinator)
+    return None
+
+
+def _eden_status_entries(
+    runner: eden.Runner, mount: Path, checkout_name: str
+) -> tuple[eden.StatusEntry, ...]:
+    entries: dict[str, eden.StatusEntry] = {}
+    for argv in (
+        ["sl", "-R", str(mount), "status", "--print0", "--copies", "--root-relative"],
+        ["sl", "-R", str(mount), "status", "--print0", "-i", "--root-relative"],
+    ):
+        rc, stdout, stderr = runner(argv)
+        if rc != 0:
+            raise Refusal(
+                f"checkout {checkout_name} Sapling status failed: {stderr.strip()}"
+            )
+        try:
+            parsed = eden.parse_status_print0(stdout)
+        except eden.EdenError as exc:
+            raise Refusal(str(exc)) from exc
+        for entry in parsed:
+            entries.setdefault(entry.path, entry)
+    return tuple(entries[path] for path in sorted(entries))
+
+
+def _eden_expanded_entries(
+    mount: Path, checkout_name: str, entries: Sequence[eden.StatusEntry]
+) -> list[tuple[str, str, str | None]]:
+    """Status entries with directory entries expanded to their files."""
+
+    expanded: list[tuple[str, str, str | None]] = []
+    for entry in entries:
+        path = entry.path
+        parts = tuple(part for part in path.split("/") if part)
+        if (
+            not parts or path.startswith("/") or ".." in parts
+            or parts[0] in {".hg", ".eden"}
+        ):
+            raise Refusal(
+                f"checkout {checkout_name} Sapling status names an unsafe "
+                f"path {path!r}; refusing Eden salvage"
+            )
+        target = mount.joinpath(*parts)
+        try:
+            metadata = target.lstat()
+        except FileNotFoundError:
+            expanded.append((path, entry.status, entry.copy_source))
+            continue
+        except OSError as exc:
+            raise Refusal(
+                f"checkout {checkout_name} cannot inspect {path}: {exc}"
+            ) from exc
+        if stat.S_ISDIR(metadata.st_mode) and not stat.S_ISLNK(metadata.st_mode):
+            found: list[tuple[str, str, str | None]] = []
+            for dirpath, dirnames, filenames in os.walk(target):
+                dirnames.sort()
+                for name in sorted([*dirnames, *filenames]):
+                    child = Path(dirpath) / name
+                    if child.is_dir() and not child.is_symlink():
+                        continue
+                    relative = child.relative_to(mount).as_posix()
+                    found.append((relative, entry.status, entry.copy_source))
+            if not found:
+                expanded.append((path, entry.status, entry.copy_source))
+            else:
+                expanded.extend(found)
+            continue
+        expanded.append((path, entry.status, entry.copy_source))
+    return expanded
+
+
+def _enumerate_eden_manifest(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    *,
+    runner: eden.Runner | None = None,
+) -> _EdenManifest:
+    """Enumerate one Eden checkout's salvageable state (#2824).
+
+    Daemon and revision proof from ``eden info`` cross-checked with
+    the working-copy parent; entries from ``sl status --print0
+    --copies`` plus ignored entries; own drafts from the per-checkout
+    ledger scoping and ``classify_drafts``, whose unaccounted set is
+    the salvage set. Unjudged drafts refuse here (through the ledger
+    scoping), before anything is copied.
+    """
+
+    if runner is None:
+        runner = _eden_remove_sl
+    mount = _stored_path(config, checkout.path, "checkout path")
+    slot_path = _eden_slot_path(config, mount, checkout)
+    config_dir = str(slot_path / ".eden-state")
+    rc, stdout, stderr = runner(
+        ["eden", "--config-dir", config_dir, "info", str(mount)]
+    )
+    if rc != 0:
+        raise Refusal(
+            f"checkout {checkout.name} Eden daemon does not answer: {stderr.strip()}"
+        )
+    try:
+        info = eden.parse_info(stdout)
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    if os.path.realpath(info.mount) != os.path.realpath(str(mount)):
+        raise Refusal(
+            f"checkout {checkout.name} Eden daemon reports mount "
+            f"{info.mount!r}, not {mount}; refusing Eden salvage"
+        )
+    rc, stdout, stderr = runner(
+        ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
+    )
+    if rc != 0:
+        raise Refusal(
+            f"checkout {checkout.name} Sapling revision read failed: {stderr.strip()}"
+        )
+    source_revision = stdout.strip()
+    if not eden._NODE_RE.fullmatch(source_revision):
+        raise Refusal(
+            f"checkout {checkout.name} Sapling revision is unreadable: "
+            f"{source_revision!r}"
+        )
+    if source_revision != info.revision:
+        raise Refusal(
+            f"checkout {checkout.name} Eden revision {info.revision} does "
+            f"not match its working-copy parent {source_revision}; "
+            "refusing Eden salvage"
+        )
+    raw_entries = _eden_expanded_entries(
+        mount, checkout.name, _eden_status_entries(runner, mount, checkout.name)
+    )
+    for path, _status, _copy in raw_entries:
+        if Path(path).name.startswith("HANDOFF"):
+            raise Refusal(
+                f"checkout {checkout.name} contains HANDOFF entry {path}; "
+                "Eden salvage never copies HANDOFF* files. state: REFUSED "
+                "-- nothing was copied or removed. remedy: preserve the "
+                "handoff with write-handoff and read-handoff, then rerun remove"
+            )
+    cache_globs = _cache_globs_for(config, checkout.name)
+    tolerated = [
+        entry.path
+        for entry in checkout.provisioned
+        if _provisioned_unchanged(mount, entry)
+    ]
+
+    def provisioned_covered(path: str) -> bool:
+        if any(
+            path == item or path.startswith(item.rstrip("/") + "/")
+            for item in tolerated
+        ):
+            return True
+        parts = tuple(part for part in path.split("/") if part)
+        for pattern in config.provisioned_allowlist:
+            pattern_parts = _glob_pattern_parts(pattern)
+            if any(
+                _glob_parts_match(pattern_parts, parts[:end])
+                for end in range(1, len(parts) + 1)
+            ):
+                return True
+        return False
+
+    parent_manifest: dict[str, tuple[str, str]] = {}
+    if any(status in "MR!" for _path, status, _copy in raw_entries):
+        rc, stdout, stderr = runner(
+            ["sl", "-R", str(mount), "manifest", "--debug", "-r", source_revision]
+        )
+        if rc != 0:
+            raise Refusal(
+                f"checkout {checkout.name} Sapling manifest read failed: "
+                f"{stderr.strip()}"
+            )
+        try:
+            parent_manifest = eden.parse_manifest_debug(stdout)
+        except eden.EdenError as exc:
+            raise Refusal(str(exc)) from exc
+    entries: list[_EdenFileEntry] = []
+    excluded_cache: list[str] = []
+    excluded_provisioned: list[str] = []
+    for path, status, copy_source in raw_entries:
+        if any(_cache_glob_contains_path(pattern, path) for pattern in cache_globs):
+            if status in "MAR!":
+                raise Refusal(
+                    f"configured cache policy for checkout {checkout.name} "
+                    f"overlaps tracked source at {path}; narrow cache_globs "
+                    "before Eden salvage"
+                )
+            excluded_cache.append(path)
+            continue
+        if provisioned_covered(path):
+            excluded_provisioned.append(path)
+            continue
+        parent_filenode = (
+            parent_manifest[path][0]
+            if status in "MR!" and path in parent_manifest else None
+        )
+        if status in "R!" and parent_filenode is None:
+            raise Refusal(
+                f"checkout {checkout.name} removed path {path} has no "
+                "parent version in the working-copy manifest; refusing "
+                "Eden salvage"
+            )
+        target = mount.joinpath(*path.split("/"))
+        try:
+            metadata = target.lstat()
+        except FileNotFoundError:
+            if status not in "R!":
+                raise Refusal(
+                    f"checkout {checkout.name} Sapling status names "
+                    f"missing path {path} with status {status}; refusing "
+                    "Eden salvage"
+                )
+            entries.append(_EdenFileEntry(
+                path=path, status=status, kind="missing", sha256=None,
+                size=0, executable=False, copy_source=copy_source,
+                parent_filenode=parent_filenode, target=None,
+            ))
+            continue
+        except OSError as exc:
+            raise Refusal(
+                f"checkout {checkout.name} cannot inspect {path}: {exc}"
+            ) from exc
+        if stat.S_ISLNK(metadata.st_mode):
+            link_target = os.readlink(target)
+            entries.append(_EdenFileEntry(
+                path=path, status=status, kind="symlink",
+                sha256=hashlib.sha256(
+                    link_target.encode("utf-8", "surrogateescape")
+                ).hexdigest(),
+                size=len(link_target.encode("utf-8", "surrogateescape")),
+                executable=False, copy_source=copy_source,
+                parent_filenode=parent_filenode, target=link_target,
+            ))
+        elif stat.S_ISDIR(metadata.st_mode):
+            entries.append(_EdenFileEntry(
+                path=path, status=status, kind="directory",
+                sha256=hashlib.sha256(b"").hexdigest(), size=0,
+                executable=False, copy_source=copy_source,
+                parent_filenode=parent_filenode, target=None,
+            ))
+        elif stat.S_ISREG(metadata.st_mode):
+            digest, size = _sha256_regular_file(
+                target, f"Eden salvage file {path}"
+            )
+            entries.append(_EdenFileEntry(
+                path=path, status=status, kind="file", sha256=digest,
+                size=size, executable=bool(metadata.st_mode & 0o111),
+                copy_source=copy_source,
+                parent_filenode=parent_filenode, target=None,
+            ))
+        else:
+            raise Refusal(
+                f"checkout {checkout.name} path {path} is not a file, "
+                "symlink or directory; refusing Eden salvage"
+            )
+    own_author = (
+        None if config.identity is None
+        else f"{config.identity.name} <{config.identity.email}>"
+    )
+    own_nodes = _eden_scoped_draft_nodes(
+        config, checkout, slot=record.slot, generation=record.generation,
+        runner=runner, author=own_author, created_at=record.created_at,
+        candidates_since=(
+            record.handoff.recorded_at if record.handoff is not None
+            else record.created_at
+        ),
+    )
+    try:
+        accounting = eden.classify_drafts(
+            _accounting_runner(_eden_runner, offline=True),
+            str(mount), checkout.name, source_revision,
+            own_nodes=own_nodes, own_author=own_author,
+        )
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    draft_nodes = tuple(sorted({
+        node for node, _subject in _as_commit_pairs(accounting.get("unaccounted"))
+    }))
+    try:
+        draft_info = eden.draft_parents(runner, str(mount), draft_nodes)
+        bases = eden.maximal_public_ancestors(runner, str(mount), draft_nodes)
+        bundled = eden.bundle_nodes(runner, str(mount), draft_nodes, bases)
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    drafts = tuple(sorted(
+        (draft_info[node] for node in draft_nodes),
+        key=lambda item: (item.rev, item.node),
+    ))
+    rc, stdout, stderr = runner(["sl", "-R", str(mount), "diff", "--git"])
+    if rc != 0:
+        raise Refusal(
+            f"checkout {checkout.name} Sapling diff failed: {stderr.strip()}"
+        )
+    manifest = _EdenManifest(
+        checkout_name=checkout.name,
+        source_revision=source_revision,
+        recorded_head=checkout.head,
+        backing_repo=info.backing_repo,
+        entries=tuple(entries),
+        drafts=drafts,
+        bases=bases,
+        bundle_nodes=bundled,
+        excluded_cache=tuple(sorted(excluded_cache)),
+        excluded_provisioned=tuple(sorted(excluded_provisioned)),
+        wc_patch=stdout.encode("utf-8", "surrogateescape"),
+        digest="",
+    )
+    return dataclasses.replace(
+        manifest, digest=_eden_manifest_digest(_eden_manifest_payload(manifest))
+    )
+
+
+def _eden_archive_parent(config: Config, record: ActiveRecord, root: Path) -> Path:
+    return (
+        root / _LOCAL_SALVAGE_DIRECTORY / record.machine / record.slot
+        / str(record.generation)
+    )
+
+
+def _eden_archive_dir(parent: Path, checkout_name: str, digest: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", checkout_name).strip("-.") or "checkout"
+    return parent / f"{safe}-eden-{digest}"
+
+
+def _write_eden_salvage_bytes(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with open(path, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _copy_eden_salvage_file(source: Path, dest: Path) -> str:
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    digest = hashlib.sha256()
+    with open(source, "rb") as reader, open(dest, "wb") as writer:
+        while True:
+            chunk = reader.read(1024 * 1024)
+            if not chunk:
+                break
+            digest.update(chunk)
+            writer.write(chunk)
+        writer.flush()
+        os.fsync(writer.fileno())
+    return digest.hexdigest()
+
+
+def _eden_receipt_payload(
+    record: ActiveRecord,
+    checkout: Checkout,
+    mount: Path,
+    manifest: _EdenManifest,
+    gate: _EdenSalvageGate,
+    *,
+    bundle: Mapping[str, object] | None,
+    patches: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    payload = _eden_manifest_payload(manifest)
+    return {
+        "schema": 1,
+        "kind": "wrkslots-eden-salvage",
+        "machine": record.machine,
+        "slot": record.slot,
+        "generation": record.generation,
+        "checkout": checkout.name,
+        "mount": str(mount),
+        "backing_repo": manifest.backing_repo,
+        "source_revision": manifest.source_revision,
+        "recorded_head": manifest.recorded_head,
+        "digest": manifest.digest,
+        "recorded_at": _utc_now(),
+        "coordinator": _identity_to_obj(gate.coordinator),
+        "coordinator_authorized": True,
+        "basis": gate.basis,
+        "attest_note": gate.attest_note,
+        "manifest": payload,
+        "files": payload["files"],
+        "drafts": [
+            {
+                "node": draft.node,
+                "parents": list(draft.parents),
+                "phase": draft.phase,
+                "rev": draft.rev,
+                "subject": draft.subject,
+                "patch": patch["patch"],
+                "patch_sha256": patch["patch_sha256"],
+            }
+            for draft, patch in zip(manifest.drafts, patches, strict=True)
+        ] if patches else [],
+        "bundle": bundle,
+        "working_copy_patch": (
+            {
+                "path": "working-copy.patch",
+                "sha256": hashlib.sha256(manifest.wc_patch).hexdigest(),
+                "bytes": len(manifest.wc_patch),
+            }
+            if manifest.wc_patch else None
+        ),
+        "excluded": {
+            "cache_globs": len(manifest.excluded_cache),
+            "provisioned": len(manifest.excluded_provisioned),
+            "cache_paths": list(manifest.excluded_cache),
+            "provisioned_paths": list(manifest.excluded_provisioned),
+        },
+        "verification": {
+            "files": "pending",
+            "bundle": "pending" if bundle is not None else "none",
+            "patches": [],
+            "working_copy_patch": "pending" if manifest.wc_patch else "none",
+            "failed_check": None,
+            "detail": None,
+        },
+        "result": "pending",
+    }
+
+
+def _load_eden_receipt(archive_dir: Path) -> dict[str, object]:
+    path = archive_dir / "receipt.json"
+    receipt = _strict_json_object(
+        _read_bounded_regular_file(path, "Eden salvage receipt", _JOURNAL_BYTES_LIMIT),
+        "Eden salvage receipt",
+    )
+    if receipt.get("kind") != "wrkslots-eden-salvage" or receipt.get("schema") != 1:
+        raise Refusal(f"Eden salvage receipt at {path} has an unknown shape")
+    return dict(receipt)
+
+
+def _manifest_from_receipt(
+    receipt: Mapping[str, object], archive_dir: Path
+) -> _EdenManifest:
+    payload = _as_mapping(receipt.get("manifest"), "Eden salvage receipt.manifest")
+    def optional_text(value: object) -> str | None:
+        return value if isinstance(value, str) else None
+
+    entries: list[_EdenFileEntry] = []
+    for item in _as_list(payload.get("files"), "Eden salvage receipt.manifest.files"):
+        entry = _as_mapping(item, "Eden salvage receipt file")
+        entries.append(_EdenFileEntry(
+            path=_as_str(entry.get("path"), "receipt file.path"),
+            status=_as_str(entry.get("status"), "receipt file.status"),
+            kind=_as_str(entry.get("kind"), "receipt file.kind"),
+            sha256=optional_text(entry.get("sha256")),
+            size=_as_int(entry.get("bytes"), "receipt file.bytes"),
+            executable=entry.get("executable") is True,
+            copy_source=optional_text(entry.get("copy_source")),
+            parent_filenode=optional_text(entry.get("parent_filenode")),
+            target=optional_text(entry.get("target")),
+        ))
+    drafts: list[eden.DraftInfo] = []
+    for item in _as_list(payload.get("drafts"), "Eden salvage receipt.manifest.drafts"):
+        entry = _as_mapping(item, "Eden salvage receipt draft")
+        drafts.append(eden.DraftInfo(
+            node=_as_str(entry.get("node"), "receipt draft.node"),
+            parents=tuple(
+                _as_str(parent, "receipt draft parent")
+                for parent in _as_list(entry.get("parents"), "receipt draft.parents")
+            ),
+            phase=_as_str(entry.get("phase"), "receipt draft.phase"),
+            rev=_as_int(entry.get("rev"), "receipt draft.rev"),
+            subject=_as_str(entry.get("subject"), "receipt draft.subject"),
+        ))
+    wc_patch = b""
+    patch_info = receipt.get("working_copy_patch")
+    if isinstance(patch_info, Mapping):
+        patch_path = archive_dir / _as_str(patch_info.get("path"), "receipt patch.path")
+        wc_patch = patch_path.read_bytes()
+    manifest = _EdenManifest(
+        checkout_name=_as_str(receipt.get("checkout"), "receipt.checkout"),
+        source_revision=_as_str(receipt.get("source_revision"), "receipt.source_revision"),
+        recorded_head=_as_str(receipt.get("recorded_head"), "receipt.recorded_head"),
+        backing_repo=_as_str(receipt.get("backing_repo"), "receipt.backing_repo"),
+        entries=tuple(entries),
+        drafts=tuple(drafts),
+        bases=tuple(
+            _as_str(base, "receipt base")
+            for base in _as_list(payload.get("bases"), "receipt.manifest.bases")
+        ),
+        bundle_nodes=tuple(
+            _as_str(node, "receipt bundle node")
+            for node in _as_list(payload.get("bundle_nodes"), "receipt.manifest.bundle_nodes")
+        ),
+        excluded_cache=tuple(
+            _as_str(path, "receipt excluded cache")
+            for path in _as_list(payload.get("excluded_cache"), "receipt.manifest.excluded_cache")
+        ),
+        excluded_provisioned=tuple(
+            _as_str(path, "receipt excluded provisioned")
+            for path in _as_list(payload.get("excluded_provisioned"), "receipt.manifest.excluded_provisioned")
+        ),
+        wc_patch=wc_patch,
+        digest=_as_str(receipt.get("digest"), "receipt.digest"),
+    )
+    if _eden_manifest_digest(_eden_manifest_payload(manifest)) != manifest.digest:
+        raise Refusal(
+            f"Eden salvage receipt at {archive_dir} does not match its manifest digest"
+        )
+    return manifest
+
+
+def _verify_eden_archive_files(
+    archive_dir: Path, receipt: Mapping[str, object]
+) -> str | None:
+    """Re-hash every archived file; the failed check name, or None."""
+
+    for item in _as_list(receipt.get("files"), "Eden salvage receipt.files"):
+        entry = _as_mapping(item, "Eden salvage receipt file")
+        path = _as_str(entry.get("path"), "receipt file.path")
+        kind = _as_str(entry.get("kind"), "receipt file.kind")
+        archived = archive_dir.joinpath("files", *path.split("/"))
+        if kind == "missing":
+            if archived.exists() or archived.is_symlink():
+                return f"files:{path}"
+            continue
+        if kind == "directory":
+            if not archived.is_dir() or archived.is_symlink():
+                return f"files:{path}"
+            continue
+        if kind == "symlink":
+            if not archived.is_symlink():
+                return f"files:{path}"
+            target = os.readlink(archived)
+            if target != entry.get("target"):
+                return f"files:{path}"
+            if hashlib.sha256(
+                target.encode("utf-8", "surrogateescape")
+            ).hexdigest() != entry.get("sha256"):
+                return f"files:{path}"
+            continue
+        try:
+            digest, size = _sha256_regular_file(archived, f"Eden salvage file {path}")
+        except Refusal:
+            return f"files:{path}"
+        if digest != entry.get("sha256") or size != entry.get("bytes"):
+            return f"files:{path}"
+        if bool(archived.stat(follow_symlinks=False).st_mode & 0o111) != (
+            entry.get("executable") is True
+        ):
+            return f"files:{path}"
+    bundle = receipt.get("bundle")
+    if isinstance(bundle, Mapping):
+        bundle_path = archive_dir / _as_str(bundle.get("path"), "receipt bundle.path")
+        try:
+            digest, size = _sha256_regular_file(bundle_path, "Eden salvage bundle")
+        except Refusal:
+            return "bundle"
+        if digest != bundle.get("sha256") or size != bundle.get("bytes"):
+            return "bundle"
+    patch_info = receipt.get("working_copy_patch")
+    if isinstance(patch_info, Mapping):
+        patch_path = archive_dir / _as_str(patch_info.get("path"), "receipt patch.path")
+        try:
+            digest, size = _sha256_regular_file(patch_path, "Eden salvage patch")
+        except Refusal:
+            return "working-copy-patch"
+        if digest != patch_info.get("sha256") or size != patch_info.get("bytes"):
+            return "working-copy-patch"
+    for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts"):
+        entry = _as_mapping(item, "Eden salvage receipt draft")
+        patch_path = archive_dir / _as_str(entry.get("patch"), "receipt draft.patch")
+        try:
+            digest, _size = _sha256_regular_file(patch_path, "Eden salvage draft patch")
+        except Refusal:
+            return f"patch:{entry.get('node')}"
+        if digest != entry.get("patch_sha256"):
+            return f"patch:{entry.get('node')}"
+    return None
+
+
+def _eden_verify_scratch(
+    runner: eden.Runner, parent: Path, prefix: str
+) -> Path:
+    scratch = Path(tempfile.mkdtemp(prefix=prefix, dir=str(parent)))
+    scratch.rmdir()
+    rc, _out, stderr = runner(["sl", "init", str(scratch)])
+    if rc != 0:
+        raise Refusal(f"Eden salvage verification scratch init failed: {stderr.strip()}")
+    return scratch
+
+
+def _verify_eden_archive(
+    archive_dir: Path,
+    receipt: Mapping[str, object],
+    *,
+    runner: eden.Runner,
+    source: Path,
+    full: bool = True,
+) -> dict[str, object]:
+    """Read back one Eden salvage archive (#2824).
+
+    Every archived file is re-hashed; the bundle is unbundled into a
+    scratch repository seeded with its public bases and checked for
+    the exact node set with parents and phases; draft patches are
+    imported exactly where the chain is importable (merge drafts
+    are covered by the bundle proof and marked bundle-only); the
+    working-copy patch is applied at the source revision and its
+    files compared. Returns the verification record; a failed
+    check is named in it, never raised past this record.
+    """
+
+    verification: dict[str, object] = {
+        "files": "verified",
+        "bundle": "none",
+        "patches": [],
+        "working_copy_patch": "none",
+        "failed_check": None,
+        "detail": None,
+    }
+
+    def fail(check: str, detail: str) -> dict[str, object]:
+        verification["failed_check"] = check
+        verification["detail"] = detail[:1024]
+        return verification
+
+    failed = _verify_eden_archive_files(archive_dir, receipt)
+    if failed is not None:
+        verification["files"] = "failed"
+        return fail(failed, f"archived content does not match its receipt ({failed})")
+    if not full:
+        verification["bundle"] = "sha256" if isinstance(receipt.get("bundle"), Mapping) else "none"
+        verification["working_copy_patch"] = (
+            "sha256" if isinstance(receipt.get("working_copy_patch"), Mapping) else "none"
+        )
+        return verification
+    manifest = _manifest_from_receipt(receipt, archive_dir)
+    bundle_info = receipt.get("bundle")
+    patch_results: list[dict[str, object]] = []
+    scratch_root = Path(tempfile.mkdtemp(prefix=".eden-verify-", dir=str(archive_dir.parent)))
+    try:
+        if isinstance(bundle_info, Mapping):
+            graph = _eden_verify_scratch(runner, scratch_root, "graph-")
+            if manifest.bases:
+                seed = scratch_root / "seed.bundle"
+                rc, _out, stderr = runner(
+                    list(eden.seed_bundle_command(str(source), manifest.bases, seed))
+                )
+                if rc != 0:
+                    return fail("bundle-seed", stderr.strip())
+                rc, _out, stderr = runner(["sl", "-R", str(graph), "unbundle", str(seed)])
+                if rc != 0:
+                    return fail("bundle-seed", stderr.strip())
+            before = eden.scratch_nodes(runner, str(graph))
+            bundle_path = archive_dir / _as_str(bundle_info.get("path"), "receipt bundle.path")
+            rc, _out, stderr = runner(
+                ["sl", "-R", str(graph), "unbundle", str(bundle_path)]
+            )
+            if rc != 0:
+                return fail("bundle-unbundle", stderr.strip() or "sl unbundle failed")
+            after = eden.scratch_nodes(runner, str(graph))
+            if after - before != set(manifest.bundle_nodes):
+                return fail(
+                    "bundle-node-set",
+                    "unbundled node set does not match the recorded bundle nodes",
+                )
+            try:
+                found = eden.draft_parents(
+                    runner, str(graph), tuple(draft.node for draft in manifest.drafts)
+                )
+            except eden.EdenError as exc:
+                return fail("bundle-parents", str(exc))
+            for draft in manifest.drafts:
+                observed = found[draft.node]
+                if observed.parents != draft.parents:
+                    return fail(
+                        "bundle-parents",
+                        f"draft {draft.node} parents changed in the bundle",
+                    )
+                if observed.phase != "draft":
+                    return fail(
+                        "bundle-phase",
+                        f"draft {draft.node} is {observed.phase} after unbundle",
+                    )
+            verification["bundle"] = "verified"
+        # Patch and working-copy verification in a clone of the
+        # source, whose datastore carries the tree data bundles do
+        # not (#2824): import --exact recomputes each commit hash
+        # from its patch at its recorded parent.
+        clone = scratch_root / "clone"
+        rc, _out, stderr = runner(["sl", "clone", str(source), str(clone)])
+        if rc != 0:
+            return fail("patch-scratch", stderr.strip() or "sl clone failed")
+        if isinstance(bundle_info, Mapping):
+            bundle_path = archive_dir / _as_str(bundle_info.get("path"), "receipt bundle.path")
+            runner(["sl", "-R", str(clone), "unbundle", str(bundle_path)])
+        draft_entries = [
+            _as_mapping(item, "Eden salvage receipt draft")
+            for item in _as_list(receipt.get("drafts"), "Eden salvage receipt.drafts")
+        ]
+        for draft, entry in zip(manifest.drafts, draft_entries, strict=True):
+            if len(draft.parents) > 1:
+                patch_results.append({
+                    "node": draft.node, "result": "bundle-only",
+                    "reason": "merge draft; covered by the bundle proof",
+                })
+                continue
+            parent = draft.parents[0] if draft.parents else "null"
+            rc, _out, _err = runner(["sl", "-R", str(clone), "goto", parent])
+            if rc != 0:
+                runner(["sl", "-R", str(clone), "pull", "-r", parent, str(source)])
+                rc, _out, _err = runner(["sl", "-R", str(clone), "goto", parent])
+            if rc != 0:
+                patch_results.append({
+                    "node": draft.node, "result": "bundle-only",
+                    "reason": "parent unavailable in the verification scratch",
+                })
+                continue
+            patch_path = archive_dir / _as_str(entry.get("patch"), "receipt draft.patch")
+            rc, _out, stderr = runner(
+                ["sl", "-R", str(clone), "import", "--exact", str(patch_path)]
+            )
+            if rc != 0:
+                return fail(f"patch-import:{draft.node}", stderr.strip())
+            rc, stdout, _err = runner(
+                ["sl", "-R", str(clone), "log", "-r", ".", "-T", "{node}"]
+            )
+            if rc != 0 or stdout.strip() != draft.node:
+                return fail(
+                    f"patch-import:{draft.node}",
+                    "import --exact did not reproduce the recorded commit",
+                )
+            patch_results.append({"node": draft.node, "result": "import-verified"})
+        verification["patches"] = patch_results
+        patch_info = receipt.get("working_copy_patch")
+        if isinstance(patch_info, Mapping):
+            rc, _out, _err = runner(
+                ["sl", "-R", str(clone), "goto", manifest.source_revision]
+            )
+            if rc != 0:
+                runner([
+                    "sl", "-R", str(clone), "pull", "-r",
+                    manifest.source_revision, str(source),
+                ])
+                rc, _out, _err = runner(
+                    ["sl", "-R", str(clone), "goto", manifest.source_revision]
+                )
+            if rc != 0:
+                verification["working_copy_patch"] = "sha256-only"
+            else:
+                patch_path = archive_dir / _as_str(
+                    patch_info.get("path"), "receipt patch.path"
+                )
+                rc, _out, stderr = runner(
+                    ["sl", "-R", str(clone), "import", "--no-commit", str(patch_path)]
+                )
+                if rc != 0:
+                    return fail("working-copy-patch", stderr.strip())
+                for file_entry in manifest.entries:
+                    if file_entry.status not in "MA":
+                        continue
+                    applied = clone.joinpath(*file_entry.path.split("/"))
+                    if file_entry.kind == "symlink":
+                        if not applied.is_symlink() or os.readlink(applied) != file_entry.target:
+                            return fail(
+                                "working-copy-patch",
+                                f"applied patch does not reproduce {file_entry.path}",
+                            )
+                    elif file_entry.kind == "file":
+                        try:
+                            digest, _size = _sha256_regular_file(
+                                applied, f"applied patch file {file_entry.path}"
+                            )
+                        except Refusal:
+                            return fail(
+                                "working-copy-patch",
+                                f"applied patch does not reproduce {file_entry.path}",
+                            )
+                        if digest != file_entry.sha256:
+                            return fail(
+                                "working-copy-patch",
+                                f"applied patch does not reproduce {file_entry.path}",
+                            )
+                for file_entry in manifest.entries:
+                    # Only an sl rm removal is encoded in the patch;
+                    # a missing (!) file is preserved by its parent
+                    # filenode record, and sl diff does not encode
+                    # its absence (#2824).
+                    if file_entry.status == "R":
+                        applied = clone.joinpath(*file_entry.path.split("/"))
+                        if applied.exists() or applied.is_symlink():
+                            return fail(
+                                "working-copy-patch",
+                                f"applied patch leaves removed {file_entry.path} present",
+                            )
+                verification["working_copy_patch"] = "verified"
+    except eden.EdenError as exc:
+        return fail("bundle-node-set", str(exc))
+    finally:
+        shutil.rmtree(scratch_root, ignore_errors=True)
+    return verification
+
+
+def _salvage_eden_checkout(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    *,
+    gate: _EdenSalvageGate,
+    archive_root: Path | None,
+    manifest: _EdenManifest | None = None,
+    runner: eden.Runner | None = None,
+) -> _EdenSalvageProof | None:
+    """Preserve one Eden checkout's work in a verified archive (#2824).
+
+    Files are copied byte for byte (symlinks by target), unaccounted
+    drafts are bundled against their maximal public ancestors and
+    exported per commit, and everything lands staged under
+    ``<archive_root>/wrkslots-salvage/<machine>/<slot>/<generation>/
+    <checkout>-eden-<digest>/``, fsynced, read back, then renamed
+    into place. A failure keeps the archive and its receipt (which
+    records the failed check) and refuses; nothing is deleted.
+    """
+
+    if runner is None:
+        runner = _eden_remove_sl
+    if manifest is None:
+        manifest = _enumerate_eden_manifest(config, record, checkout, runner=runner)
+    if not manifest.needed:
+        return None
+    mount = _stored_path(config, checkout.path, "checkout path")
+    root = archive_root or _default_salvage_archive_root(config)
+    checked = _local_salvage_archive_root(config, str(root))
+    assert checked is not None
+    parent = _eden_archive_parent(config, record, checked)
+    _prepare_local_salvage_directory(checked, parent)
+    final = _eden_archive_dir(parent, checkout.name, manifest.digest)
+    if final.exists() or final.is_symlink():
+        try:
+            existing = _load_eden_receipt(final)
+            if existing.get("digest") == manifest.digest and existing.get("result") == "verified":
+                verification = _verify_eden_archive(
+                    final, existing, runner=runner, source=mount, full=False
+                )
+                if verification["failed_check"] is None:
+                    return _EdenSalvageProof(
+                        checkout_name=checkout.name, archive_dir=final,
+                        receipt_path=final / "receipt.json",
+                        digest=manifest.digest,
+                        source_revision=manifest.source_revision,
+                        manifest=manifest,
+                    )
+        except (Refusal, StateError, OSError):
+            pass
+        aside = final.with_name(final.name + ".failed")
+        counter = 1
+        while aside.exists() or aside.is_symlink():
+            counter += 1
+            aside = final.with_name(f"{final.name}.failed-{counter}")
+        os.rename(final, aside)
+        _fsync_directory(parent)
+    staging = parent / f".{final.name}.staging"
+    if staging.exists() or staging.is_symlink():
+        aside = parent / f".{final.name}.interrupted"
+        counter = 1
+        while aside.exists() or aside.is_symlink():
+            counter += 1
+            aside = parent / f".{final.name}.interrupted-{counter}"
+        os.rename(staging, aside)
+        _fsync_directory(parent)
+    staging.mkdir(mode=0o700)
+    failure: tuple[str, str] | None = None
+    bundle_info: dict[str, object] | None = None
+    patch_infos: list[dict[str, object]] = []
+    try:
+        for entry in manifest.entries:
+            if entry.kind == "missing":
+                continue
+            dest = staging.joinpath("files", *entry.path.split("/"))
+            if entry.kind == "directory":
+                dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            if entry.kind == "symlink":
+                assert entry.target is not None
+                os.symlink(entry.target, dest)
+                continue
+            copied = _copy_eden_salvage_file(
+                mount.joinpath(*entry.path.split("/")), dest
+            )
+            os.chmod(dest, 0o700 if entry.executable else 0o600)
+            if copied != entry.sha256:
+                failure = (
+                    f"copy:{entry.path}",
+                    "file changed while it was copied; rerun remove so "
+                    "the new state is salvaged",
+                )
+                break
+        if failure is None and manifest.wc_patch:
+            _write_eden_salvage_bytes(staging / "working-copy.patch", manifest.wc_patch)
+        if failure is None and manifest.drafts:
+            (staging / "patches").mkdir(mode=0o700)
+            draft_nodes = tuple(draft.node for draft in manifest.drafts)
+            for argv, _output in eden.salvage_commands(
+                str(mount), staging, draft_nodes=draft_nodes, bases=manifest.bases
+            ):
+                if "diff" in argv:
+                    continue
+                rc, _out, stderr = runner(list(argv))
+                if rc != 0:
+                    failure = (
+                        "bundle" if "bundle" in argv else "export",
+                        stderr.strip() or f"{' '.join(argv[:4])} failed",
+                    )
+                    break
+            if failure is None:
+                bundle_path = staging / "drafts.bundle"
+                digest, size = _sha256_regular_file(bundle_path, "Eden salvage bundle")
+                bundle_info = {
+                    "path": "drafts.bundle",
+                    "sha256": digest,
+                    "bytes": size,
+                    "bases": list(manifest.bases),
+                    "nodes": list(manifest.bundle_nodes),
+                }
+                for index, draft in enumerate(manifest.drafts):
+                    patch_name = f"patches/{index:03d}-{draft.node}.patch"
+                    patch_digest, _size = _sha256_regular_file(
+                        staging / patch_name, "Eden salvage draft patch"
+                    )
+                    patch_infos.append({
+                        "patch": patch_name, "patch_sha256": patch_digest,
+                    })
+    except (OSError, Refusal) as exc:
+        failure = ("copy", str(exc))
+    receipt = _eden_receipt_payload(
+        record, checkout, mount, manifest, gate,
+        bundle=bundle_info, patches=patch_infos,
+    )
+    if failure is not None:
+        receipt["verification"] = {
+            "files": "failed", "bundle": "failed" if bundle_info else "none",
+            "patches": [], "working_copy_patch": "failed",
+            "failed_check": failure[0], "detail": failure[1][:1024],
+        }
+        receipt["result"] = "failed"
+    else:
+        _atomic_write_json(staging / "receipt.json", receipt)
+        verification = _verify_eden_archive(
+            staging, receipt, runner=runner, source=mount, full=True
+        )
+        receipt["verification"] = verification
+        receipt["result"] = "failed" if verification["failed_check"] else "verified"
+    _atomic_write_json(staging / "receipt.json", receipt)
+    for directory in sorted(
+        (path for path in staging.rglob("*") if path.is_dir() and not path.is_symlink()),
+        reverse=True,
+    ):
+        _fsync_directory(directory)
+    _fsync_directory(staging)
+    os.rename(staging, final)
+    _fsync_directory(parent)
+    if receipt["result"] != "verified":
+        failed_verification = _as_mapping(
+            receipt["verification"], "Eden salvage verification"
+        )
+        raise Refusal(
+            f"Eden salvage verification failed "
+            f"({failed_verification.get('failed_check')}) for checkout "
+            f"{checkout.name}: {failed_verification.get('detail')}; the archive "
+            f"is kept at {final} with its receipt recording the failed "
+            "check; the slot is unchanged and nothing was removed"
+        )
+    return _EdenSalvageProof(
+        checkout_name=checkout.name, archive_dir=final,
+        receipt_path=final / "receipt.json", digest=manifest.digest,
+        source_revision=manifest.source_revision, manifest=manifest,
+    )
+
+
+def _assert_eden_salvage_current(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    proof: _EdenSalvageProof,
+    *,
+    full_verify: bool = False,
+    runner: eden.Runner | None = None,
+) -> Checkout:
+    """The clean re-check: fresh state still matches the salvage (#2824)."""
+
+    if runner is None:
+        runner = _eden_remove_sl
+    manifest = _enumerate_eden_manifest(config, record, checkout, runner=runner)
+    if (
+        manifest.digest != proof.digest
+        or manifest.source_revision != proof.source_revision
+    ):
+        raise Refusal(
+            f"checkout {checkout.name} changed after Eden salvage "
+            f"(salvaged digest {proof.digest[:12]}, current "
+            f"{manifest.digest[:12]}); the slot is unchanged and nothing "
+            "was removed. remedy: rerun remove so the new state is salvaged"
+        )
+    receipt = _load_eden_receipt(proof.archive_dir)
+    if receipt.get("digest") != proof.digest:
+        raise Refusal(
+            f"Eden salvage archive {proof.archive_dir} no longer verifies; "
+            "the slot is unchanged and nothing was removed"
+        )
+    # The fresh verification below decides, not the receipt's
+    # recorded result: an archive restored after a recorded
+    # failure verifies again here, and one corrupted after its
+    # salvage fails here (#2824).
+    mount = _stored_path(config, checkout.path, "checkout path")
+    verification = _verify_eden_archive(
+        proof.archive_dir, receipt, runner=runner, source=mount, full=full_verify
+    )
+    if verification["failed_check"] is not None:
+        receipt["verification"] = verification
+        receipt["result"] = "failed"
+        _atomic_write_json(proof.receipt_path, receipt)
+        raise Refusal(
+            f"Eden salvage verification failed ({verification['failed_check']}) "
+            f"for checkout {checkout.name}: {verification.get('detail')}; "
+            f"the archive is kept at {proof.archive_dir} with its receipt "
+            "recording the failed check; the slot is unchanged"
+        )
+    return dataclasses.replace(checkout, head=manifest.source_revision)
+
+
+def _find_eden_salvage_proof(
+    config: Config,
+    record: ActiveRecord,
+    checkout: Checkout,
+    roots: Sequence[Path],
+    *,
+    digest: str | None = None,
+    runner: eden.Runner | None = None,
+) -> _EdenSalvageProof | None:
+    """Re-derive a proof from the content-addressed archive (#2824)."""
+
+    if runner is None:
+        runner = _eden_remove_sl
+    for root in roots:
+        parent = _eden_archive_parent(config, record, root)
+        if not parent.is_dir():
+            continue
+        candidates: list[tuple[str, Path, dict[str, object]]] = []
+        for candidate in sorted(parent.glob("*-eden-*")):
+            if not candidate.is_dir() or candidate.name.endswith(".failed"):
+                continue
+            try:
+                receipt = _load_eden_receipt(candidate)
+            except (Refusal, StateError, OSError):
+                continue
+            if (
+                receipt.get("checkout") != checkout.name
+                or receipt.get("slot") != record.slot
+                or receipt.get("generation") != record.generation
+            ):
+                continue
+            if digest is not None and receipt.get("digest") != digest:
+                continue
+            recorded = receipt.get("recorded_at")
+            candidates.append(
+                (recorded if isinstance(recorded, str) else "", candidate, receipt)
+            )
+        # The newest archive for this checkout is the one the
+        # interrupted removal relied on; an older archive for an
+        # earlier state never substitutes for it (#2824).
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        for _recorded, candidate, receipt in candidates[:1]:
+            manifest = _manifest_from_receipt(receipt, candidate)
+            backing = Path(manifest.backing_repo)
+            source = backing if backing.exists() else _stored_path(
+                config, checkout.path, "checkout path"
+            )
+            verification = _verify_eden_archive(
+                candidate, receipt, runner=runner, source=source, full=True
+            )
+            if verification["failed_check"] is not None:
+                receipt["verification"] = verification
+                receipt["result"] = "failed"
+                _atomic_write_json(candidate / "receipt.json", receipt)
+                raise Refusal(
+                    f"Eden salvage verification failed "
+                    f"({verification['failed_check']}) for checkout "
+                    f"{checkout.name}: {verification.get('detail')}; the "
+                    f"archive is kept at {candidate} with its receipt "
+                    "recording the failed check; nothing was removed"
+                )
+            return _EdenSalvageProof(
+                checkout_name=checkout.name, archive_dir=candidate,
+                receipt_path=candidate / "receipt.json",
+                digest=manifest.digest,
+                source_revision=manifest.source_revision, manifest=manifest,
+            )
+    return None
+
+
+def _eden_not_mounted(config: Config, record: ActiveRecord, checkout: Checkout) -> bool:
+    mount = _stored_path(config, checkout.path, "checkout path")
+    slot_path = _slot_directory(config, record.slot, record.slot_type)
+    config_dir = str(slot_path / ".eden-state")
+    rc, stdout, _stderr = _eden_runner(
+        ["eden", "--config-dir", config_dir, "list"]
+    )
+    return rc == 0 and str(mount) in eden.not_mounted_mounts(stdout)
+
+
 def _assert_checkout_safe(
     config: Config,
     checkout: Checkout,
@@ -45069,11 +46318,11 @@ def _salvage_agent_slot(
     self_sourced_names: set[str] = set()
     for checkout in record.checkouts:
         if checkout.vcs == "eden":
-            # Eden salvage runs in the Eden remove sequence
-            # (_finish_remove_paths), never through Git (#1204).
+            # Eden salvage is its own dead-owner path (#2824),
+            # never through Git (#1204).
             print(
                 f"wrkslots: checkout {checkout.name}: skipping Git salvage: "
-                "Eden checkout, salvaged in the Eden remove sequence",
+                "Eden checkout, preserved by Eden dead-owner salvage",
                 file=sys.stderr,
             )
             continue
@@ -45810,6 +47059,10 @@ def _assert_salvage_still_matches(
     unlisted_names: set[str] = set()
     selected_checkouts = record.checkouts if checkouts is None else checkouts
     for checkout in selected_checkouts:
+        if checkout.vcs == "eden":
+            # Eden checkouts carry no Git salvage receipt; their
+            # proof is the Eden salvage archive (#2824).
+            continue
         path = (
             _stored_path(config, checkout.path, "checkout path")
             if paths is None
@@ -48299,13 +49552,45 @@ def _reclaim_preconditions(
             **_agent_batch_use_check(finish.agent_batch, slot_path),
         )
     final: list[Checkout] = []
+    eden_proofs = {proof.checkout_name: proof for proof in finish.eden_salvage}
     for checkout in record.checkouts:
         if checkout.vcs == "eden":
-            final.append(
-                _assert_eden_checkout_safe(
-                    config, checkout, runner=_eden_remove_sl
+            proof = eden_proofs.get(checkout.name)
+            if proof is not None:
+                final.append(
+                    _assert_eden_salvage_current(config, record, checkout, proof)
                 )
-            )
+            elif record.slot_type == "agent" and _eden_not_mounted(
+                config, record, checkout
+            ):
+                # A resume after eden remove: the removal sequence
+                # verifies the salvage receipt standalone (#2824).
+                final.append(checkout)
+            elif record.slot_type == "agent":
+                # No proof for this checkout: prove by enumeration
+                # that nothing needs salvage (no preservable entry,
+                # no unaccounted draft, no revision move), so a
+                # draft or file appearing after another checkout's
+                # salvage still refuses here (#2824).
+                manifest = _enumerate_eden_manifest(config, record, checkout)
+                if manifest.needed:
+                    raise Refusal(
+                        f"Eden salvage needed for checkout {checkout.name}; "
+                        "the slot is unchanged and nothing was removed. "
+                        "remedy: rerun remove with --coordinator-authorized "
+                        "on the dead-owner path so Eden salvage preserves "
+                        "it, or return the checkout to a clean tree at "
+                        "its recorded revision"
+                    )
+                final.append(
+                    dataclasses.replace(checkout, head=manifest.source_revision)
+                )
+            else:
+                final.append(
+                    _assert_eden_checkout_safe(
+                        config, checkout, runner=_eden_remove_sl
+                    )
+                )
             continue
         path = _stored_path(config, checkout.path, "checkout path")
         _relative, repository = _stored_repository_path(config, checkout.repository)
@@ -48353,6 +49638,12 @@ def _reclaim_preconditions(
         _assert_salvage_still_matches(
             config, record, finish.salvage, vcs, defer_lost_proofs=True
         )
+    elif eden_proofs:
+        # Eden proofs supersede draft accounting for the salvaged
+        # drafts: the loop above re-checked each salvaged checkout
+        # against its archive and proved every other Eden checkout
+        # needs no salvage (#2824).
+        pass
     elif record.handoff is not None:
         return _remove_preconditions(
             config,
@@ -52796,77 +54087,103 @@ def _eden_offline_argv(argv: Sequence[str]) -> list[str]:
     return command
 
 
-def _refuse_eden_salvage_before_locks(
-    config: Config, record: ActiveRecord | None
-) -> None:
-    """Refuse an Eden removal that needs salvage, before any lock (#2827).
+def _eden_salvage_before_locks(
+    config: Config,
+    record: ActiveRecord | None,
+    args: argparse.Namespace,
+    *,
+    coordinator: ProcessIdentity,
+    handoff_writer: ProcessIdentity | None,
+    salvage_archive_root: Path | None,
+    agent_batch: _AgentRemoveBatchContext | None,
+) -> tuple[_EdenSalvageProof, ...]:
+    """Salvage Eden work lock-free, or refuse before any lock (#2824).
 
     Salvage preserves work the removal would destroy; running it
     under the global locks froze every heartbeat on the host
-    behind one Sapling network wait. Until the lock-free salvage
-    path lands, a removal whose Eden checkout needs salvage
-    refuses here, by name, with the slot unchanged, and the
-    locked sequence refuses the same way if the checkout changes
-    inside the locked window. A checkout with an outstanding
-    finish journal is a resume: this check skips it, and the
-    locked sequence refuses salvage-needed resumes by name too,
-    keeping the journal. A not-mounted checkout likewise falls
-    through to the locked sequence, which refuses or resumes
-    exactly as before.
+    behind one Sapling network wait (#2827), so enumeration and
+    archiving happen here, before the locks. Only the gated
+    dead-owner path salvages: coordinator-authorized, the exact
+    owner generation dead, the heartbeat TTL expired, and
+    registered liveness dead or an attested-stop / never-started
+    substitution. Every other removal that needs Eden salvage
+    refuses here by name, without archiving, with the slot
+    unchanged. A checkout with an outstanding finish journal is a
+    resume: this step skips it, and recovery re-derives the proof
+    from the archive. A not-mounted checkout likewise falls
+    through to the removal sequence.
     """
 
     if record is None or record.slot_type != "agent":
-        return
-    if not _record_is_eden(record):
-        return
+        return ()
+    eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
+    if not eden_checkouts:
+        return ()
     for journal_path in _outstanding_journals(config):
         try:
             _path, raw = _load_journal(config, selected_path=journal_path)
         except (Refusal, StateError, OSError):
             continue
         if raw.get("kind") == "finish" and raw.get("slot") == record.slot:
-            return
-    for checkout in record.checkouts:
-        if checkout.vcs != "eden":
+            return ()
+    manifests: list[tuple[Checkout, _EdenManifest]] = []
+    for checkout in eden_checkouts:
+        if _eden_not_mounted(config, record, checkout):
             continue
-        mount = _stored_path(config, checkout.path, "checkout path")
-        slot_path = _slot_directory(config, record.slot, record.slot_type)
-        config_dir = str(slot_path / ".eden-state")
-        rc_l, list_out, _e = _eden_remove_sl(
-            ["eden", "--config-dir", config_dir, "list"]
+        manifests.append(
+            (checkout, _enumerate_eden_manifest(config, record, checkout))
         )
-        if rc_l == 0 and str(mount) in eden.not_mounted_mounts(list_out):
-            continue
-        rc, status, stderr = _eden_remove_sl(
-            ["sl", "-R", str(mount), "status"]
+    needed = [(item, manifest) for item, manifest in manifests if manifest.needed]
+    if not needed:
+        return ()
+    admission = _removal_admission(
+        config,
+        record,
+        coordinator=coordinator,
+        retirement_candidate=getattr(args, "_retirement_candidate", None),
+        attest_agent=getattr(args, "attest_agent_stopped", None),
+        never_started_agent=getattr(args, "attest_never_started", None),
+        attest_note=getattr(args, "attest_note", None),
+        validate_complete=False,
+        coordinator_authorized=bool(getattr(args, "coordinator_authorized", False)),
+        include_owner_consented=(
+            getattr(args, "include_owner_consented", False) is True
+        ),
+        handoff_writer=handoff_writer,
+        agent_batch=agent_batch,
+        unlocked_refusal=None,
+    )
+    gate = _eden_salvage_gate(
+        admission,
+        coordinator_authorized=bool(getattr(args, "coordinator_authorized", False)),
+        coordinator=coordinator,
+    )
+    if gate is None:
+        paths = [
+            entry.path
+            for _item, manifest in needed
+            for entry in manifest.entries
+        ] or [item.path for item, _manifest in needed]
+        raise Refusal(
+            f"Eden salvage needed for {', '.join(paths)}; slot "
+            "unchanged; Eden salvage runs only on the "
+            "coordinator-authorized dead-owner removal path "
+            "(--coordinator-authorized with the exact owner generation "
+            "proven dead, its heartbeat TTL expired, and registered "
+            "liveness dead or an attested stop); live-owner, "
+            "owner-consented and validate removals get no Eden "
+            "salvage. remedy: finish the slot, or rerun remove on "
+            "the gated path once the owner is dead"
         )
-        if rc != 0:
-            raise Refusal(
-                f"checkout {checkout.name} Sapling status failed: "
-                f"{stderr.strip()}; slot unchanged"
-            )
-        rc2, ident, _e = _eden_remove_sl(
-            ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
+    proofs: list[_EdenSalvageProof] = []
+    for checkout, manifest in needed:
+        proof = _salvage_eden_checkout(
+            config, record, checkout, gate=gate,
+            archive_root=salvage_archive_root, manifest=manifest,
         )
-        if rc2 != 0:
-            raise Refusal(
-                f"checkout {checkout.name} Sapling revision read "
-                f"failed: {_e.strip()}; slot unchanged"
-            )
-        current = ident.strip()
-        if eden.salvage_needed(status, current, checkout.head):
-            dirty = [
-                line[2:]
-                for line in status.splitlines()
-                if len(line) > 2 and line[1] == " "
-            ]
-            paths = dirty or [checkout.path]
-            raise Refusal(
-                f"Eden salvage needed for {', '.join(paths)}; slot "
-                "unchanged; salvage by hand or with the #2824 path, "
-                "return the checkout to a clean tree at its recorded "
-                "revision, then rerun remove"
-            )
+        if proof is not None:
+            proofs.append(proof)
+    return tuple(proofs)
 
 
 def _eden_remove_sl(argv: Sequence[str]) -> tuple[int, str, str]:
@@ -77035,50 +78352,121 @@ def _finish_remove_paths_in_policy(
                     and str(mount) in eden.not_mounted_mounts(list_out)
                 )
             if record.slot_type == "agent" and not not_mounted:
-                rc, status, stderr = _eden_remove_sl(["sl", "-R", str(mount), "status"])
-                if rc != 0:
-                    raise Refusal(f"Eden salvage status failed: {stderr.strip()}")
-                # The full node, never `sl id`'s 12-char short hash
-                # (#2827): comparing the short form with the recorded
-                # full head never matched, so salvage ran on every
-                # mounted agent Eden remove.
-                rc2, ident, _e = _eden_remove_sl(
-                    ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
+                # The clean re-check immediately before eden remove
+                # (#2824): a salvaged checkout must still match its
+                # archive exactly, with the archive read back in
+                # full; anything else that needs salvage refuses.
+                # No salvage runs under the locks, on any route
+                # (#2827): a fresh removal salvaged before the
+                # locks, so reaching here without a proof means
+                # the checkout changed inside the locked window
+                # or this is a journaled resume whose checkout
+                # changed after its journal. Either way the
+                # refusal keeps the slot (and any journal).
+                proof = next(
+                    (
+                        item for item in finish.eden_salvage
+                        if item.checkout_name == checkout.name
+                    ),
+                    None,
                 )
-                if rc2 != 0:
-                    raise Refusal(
-                        f"Eden salvage revision read failed for checkout "
-                        f"{checkout.name}: {_e.strip()}; slot unchanged"
+                if proof is not None:
+                    _assert_eden_salvage_current(
+                        config, record, checkout, proof, full_verify=True
                     )
-                current = ident.strip()
-                if eden.salvage_needed(status, current, checkout.head):
-                    # No salvage runs under the locks, on any route
-                    # (#2827): a fresh removal was refused before
-                    # the locks, so reaching here means the
-                    # checkout changed inside the locked window or
-                    # this is a journaled resume whose checkout
-                    # changed after its journal. Either way the
-                    # refusal keeps the slot (and any journal)
-                    # for the operator.
-                    dirty = [
-                        line[2:]
-                        for line in status.splitlines()
-                        if len(line) > 2 and line[1] == " "
-                    ]
-                    paths = dirty or [checkout.path]
-                    next_step = (
-                        "then run 'wrkslots recover' (the journal "
-                        "is retained)"
-                        if finish.journaled_resume
-                        else "then rerun remove"
+                else:
+                    rc, status, stderr = _eden_remove_sl(
+                        ["sl", "-R", str(mount), "status"]
                     )
-                    raise Refusal(
-                        f"Eden salvage needed for {', '.join(paths)}; "
-                        "slot unchanged; salvage by hand or with "
-                        "the #2824 path, return the checkout to a "
-                        "clean tree at its recorded revision, "
-                        f"{next_step}"
+                    if rc != 0:
+                        raise Refusal(f"Eden salvage status failed: {stderr.strip()}")
+                    # The full node, never `sl id`'s 12-char short
+                    # hash (#2827): comparing the short form with
+                    # the recorded full head never matched.
+                    rc2, ident, _e = _eden_remove_sl(
+                        ["sl", "-R", str(mount), "log", "-r", ".", "-T", "{node}"]
                     )
+                    if rc2 != 0:
+                        raise Refusal(
+                            f"Eden salvage revision read failed for checkout "
+                            f"{checkout.name}: {_e.strip()}; slot unchanged"
+                        )
+                    current = ident.strip()
+                    if eden.salvage_needed(status, current, checkout.head):
+                        dirty = [
+                            line[2:]
+                            for line in status.splitlines()
+                            if len(line) > 2 and line[1] == " "
+                        ]
+                        paths = dirty or [checkout.path]
+                        next_step = (
+                            "then run 'wrkslots recover' (the journal "
+                            "is retained)"
+                            if finish.journaled_resume
+                            else "then rerun remove"
+                        )
+                        raise Refusal(
+                            f"Eden salvage needed for {', '.join(paths)}; "
+                            "slot unchanged; rerun remove with "
+                            "--coordinator-authorized on the dead-owner "
+                            "path so Eden salvage preserves it, or "
+                            "return the checkout to a clean tree at "
+                            "its recorded revision, "
+                            f"{next_step}"
+                        )
+                    # Clean by status and revision: a draft
+                    # appearing after the reclaim re-check still
+                    # refuses (enumeration proves none is
+                    # unaccounted).
+                    manifest = _enumerate_eden_manifest(config, record, checkout)
+                    if manifest.needed:
+                        raise Refusal(
+                            f"Eden salvage needed for checkout "
+                            f"{checkout.name}; slot unchanged; rerun "
+                            "remove with --coordinator-authorized on "
+                            "the dead-owner path so Eden salvage "
+                            "preserves it, then rerun remove"
+                        )
+            elif record.slot_type == "agent" and not_mounted:
+                # A resume after eden remove verifies the salvage
+                # receipt standalone before teardown proceeds
+                # (#2824); a clean removal has no archive and
+                # proceeds as before.
+                proof = next(
+                    (
+                        item for item in finish.eden_salvage
+                        if item.checkout_name == checkout.name
+                    ),
+                    None,
+                )
+                if proof is None:
+                    proof = _find_eden_salvage_proof(
+                        config, record, checkout,
+                        (_default_salvage_archive_root(config),),
+                    )
+                elif checkout.name in removed:
+                    pass
+                else:
+                    receipt = _load_eden_receipt(proof.archive_dir)
+                    backing = Path(proof.manifest.backing_repo)
+                    verification = _verify_eden_archive(
+                        proof.archive_dir, receipt, runner=_eden_remove_sl,
+                        source=backing if backing.exists() else mount,
+                        full=True,
+                    )
+                    if verification["failed_check"] is not None:
+                        receipt["verification"] = verification
+                        receipt["result"] = "failed"
+                        _atomic_write_json(proof.receipt_path, receipt)
+                        raise Refusal(
+                            f"Eden salvage verification failed "
+                            f"({verification['failed_check']}) for "
+                            f"checkout {checkout.name}: "
+                            f"{verification.get('detail')}; the archive "
+                            f"is kept at {proof.archive_dir} with its "
+                            "receipt recording the failed check; the "
+                            "slot and journal are unchanged"
+                        )
             targets: tuple[str, ...]
             if not_mounted:
                 targets = ()
@@ -77135,7 +78523,12 @@ def _finish_remove_paths_in_policy(
             mount = _stored_path(config, checkout.path, "checkout path")
             if mount != slot_path / "checkout" and mount.is_dir() and not mount.is_symlink():
                 shutil.rmtree(mount)
-        _remove_slot_directory(config, slot_path)
+        # A resume interrupted after the slot directory itself was
+        # removed finds it already gone (#2824): the journal's
+        # removed set proves the teardown ran, so completion only
+        # records the state update.
+        if slot_path.exists() or slot_path.is_symlink():
+            _remove_slot_directory(config, slot_path)
         return journal
     # A remove-agent-batch item whose budget is spent stops before its fence.
     _item_seconds_left("the path fence")
@@ -79696,18 +81089,23 @@ def _removal_salvage(
     archive_drifted: bool,
     archive_private_history: bool,
     ignored_mode: _IgnoredMode = "refuse",
-) -> tuple[tuple[dict[str, object], ...], tuple[str, ...]]:
+    eden_proofs: tuple[_EdenSalvageProof, ...] = (),
+    coordinator: ProcessIdentity | None = None,
+    coordinator_authorized: bool = False,
+) -> tuple[
+    tuple[dict[str, object], ...], tuple[str, ...], tuple[_EdenSalvageProof, ...]
+]:
     """Salvage one slot and describe it, lock-free or locked alike (#1287)."""
 
     if record.slot_type == "validate":
         return (), (
             "slot type validate: authored work is excluded by construction, so salvage was not run",
-        )
+        ), ()
     if not record.checkouts and record.import_source is not None:
         return (), (
             "historical agent slot contains no checkout and its exact contents were "
             "verified before deletion, so there was no checkout to salvage",
-        )
+        ), ()
     # Drift is archived only when the owner is proven dead: its exact
     # process identity is gone (or no owner was ever recorded) and the
     # registered liveness command answered dead. Without a release that
@@ -79784,14 +81182,40 @@ def _removal_salvage(
         )
         for item in salvage
     )
-    if _record_is_eden(record):
-        # Eden salvage runs in the Eden remove sequence; the handoff
-        # must still name that evidence, never an empty validation.
-        evidence += tuple(
-            f"checkout {item.name}: eden salvage in Eden remove sequence"
-            for item in record.checkouts
+    proofs = list(eden_proofs)
+    eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
+    if eden_checkouts and coordinator is not None:
+        gate = _eden_salvage_gate(
+            admission,
+            coordinator_authorized=coordinator_authorized,
+            coordinator=coordinator,
         )
-    return salvage, evidence
+        if gate is not None and not proofs:
+            for item in eden_checkouts:
+                proof = _salvage_eden_checkout(
+                    config, record, item, gate=gate,
+                    archive_root=salvage_archive_root,
+                )
+                if proof is not None:
+                    proofs.append(proof)
+    if eden_checkouts:
+        # The handoff must name the Eden evidence, never an empty
+        # validation: a verified archive where salvage ran, and the
+        # clean-and-accounted reading where it did not (#2824).
+        by_name = {proof.checkout_name: proof for proof in proofs}
+        evidence += tuple(
+            (
+                f"checkout {item.name}: eden salvage archive "
+                f"{by_name[item.name].archive_dir} digest "
+                f"{by_name[item.name].digest} files "
+                f"{len(by_name[item.name].manifest.entries)} drafts "
+                f"{len(by_name[item.name].manifest.drafts)}"
+            )
+            if item.name in by_name
+            else f"checkout {item.name}: eden checkout clean; no Eden salvage needed"
+            for item in eden_checkouts
+        )
+    return salvage, evidence, tuple(proofs)
 
 
 def _reclaim_evidence_write(
@@ -79893,6 +81317,7 @@ class _PreparedRemoval:
     salvage: tuple[dict[str, object], ...]
     evidence_record: ActiveRecord | None
     evidence_payload: dict[str, object] | None
+    eden_salvage: tuple[_EdenSalvageProof, ...] = ()
 
 
 def _assert_prepared_removal_current(
@@ -79996,6 +81421,7 @@ def _prepare_retirement_removal(
     salvage_archive_root: Path | None,
     wait_deadline: float | None = None,
     owner: ProcessIdentity | None = None,
+    eden_proofs: tuple[_EdenSalvageProof, ...] = (),
 ) -> _PreparedRemoval | None:
     """Validate and plan one retire-pending candidate with no lock held (#1287).
 
@@ -80221,7 +81647,7 @@ def _prepare_retirement_removal(
         )
         if not _event_files(_event_directory(config, record.machine)):
             return None
-        salvage, evidence = _removal_salvage(
+        salvage, evidence, eden_salvage = _removal_salvage(
             config,
             record,
             admission,
@@ -80237,6 +81663,9 @@ def _prepare_retirement_removal(
                 if bool(getattr(args, "discard_ignored", False))
                 else "refuse"
             ),
+            eden_proofs=eden_proofs,
+            coordinator=coordinator,
+            coordinator_authorized=bool(args.coordinator_authorized),
         )
         evidence_write = _reclaim_evidence_write(
             record,
@@ -80259,6 +81688,7 @@ def _prepare_retirement_removal(
             salvage=salvage,
             evidence_record=None if evidence_write is None else evidence_write[0],
             evidence_payload=None if evidence_write is None else evidence_write[1],
+            eden_salvage=eden_salvage,
         )
     except (_LockBusy, _RetirementDeferred):
         raise
@@ -81104,10 +82534,20 @@ def _cmd_remove_in_scope(
             archive_drifted=bool(getattr(args, "archive_drifted_checkouts", False)),
             archive_private_history=bool(getattr(args, "archive_private_history", False)),
         )
-    # An Eden removal that needs salvage refuses here, before any
-    # global lock (#2827): salvage under the locks froze every
-    # heartbeat on the host behind one Sapling network wait.
-    _refuse_eden_salvage_before_locks(config, _preflight_record)
+    # Eden salvage runs here, before any global lock (#2824):
+    # salvage under the locks froze every heartbeat on the host
+    # behind one Sapling network wait (#2827). Only the gated
+    # dead-owner path salvages; the rest refuse here by name.
+    with _agent_batch_item_deadline(agent_batch):
+        eden_proofs = _eden_salvage_before_locks(
+            config,
+            _preflight_record,
+            args,
+            coordinator=coordinator,
+            handoff_writer=handoff_writer,
+            salvage_archive_root=salvage_archive_root,
+            agent_batch=agent_batch,
+        )
     # A plain remove of one agent slot is a guarded item too (#1367
     # piece 2b): it validates lock-free and commits one record, like a
     # batch item, instead of holding the configuration flock across its
@@ -81152,6 +82592,7 @@ def _cmd_remove_in_scope(
                 salvage_archive_root=salvage_archive_root,
                 wait_deadline=getattr(args, "_wait_deadline", None),
                 owner=remove_owner,
+                eden_proofs=eden_proofs,
             )
     wait_deadline = getattr(args, "_wait_deadline", None)
     # Queues without the configuration locks (#2833); the SHA gate pins the
@@ -81337,6 +82778,7 @@ def _cmd_remove_in_scope(
                     )
                 ),
                 salvage=prepared_removal.salvage,
+                eden_salvage=prepared_removal.eden_salvage,
                 validate_complete=False,
                 allow_live_validate_owner=admission.live_validate_owner,
                 remove_owner=remove_owner,
@@ -81695,7 +83137,7 @@ def _cmd_remove_in_scope(
                     ),
                 },
             )
-            salvage, evidence = _removal_salvage(
+            salvage, evidence, eden_salvage = _removal_salvage(
                 config,
                 record,
                 admission,
@@ -81705,6 +83147,9 @@ def _cmd_remove_in_scope(
                     getattr(args, "archive_private_history", False)
                 ),
                 ignored_mode=ignored_mode,
+                eden_proofs=eden_proofs,
+                coordinator=coordinator,
+                coordinator_authorized=bool(args.coordinator_authorized),
             )
             evidence_write = _reclaim_evidence_write(
                 record,
@@ -81735,6 +83180,7 @@ def _cmd_remove_in_scope(
                     and bool(getattr(args, "archive_nested_cache_repositories", False))
                 ),
                 salvage=salvage,
+                eden_salvage=eden_salvage,
                 validate_complete=bool(args.validate_complete),
                 allow_live_validate_owner=admission.live_validate_owner,
                 remove_owner=remove_owner,
@@ -88779,6 +90225,102 @@ def _recover_finish(
     )
 
 
+def _recover_eden_salvage_proofs(
+    config: Config,
+    record: ActiveRecord,
+    *,
+    coordinator: ProcessIdentity,
+    removed_names: set[str],
+    owner_waived: bool,
+) -> tuple[_EdenSalvageProof, ...]:
+    """Re-derive Eden salvage proofs for a resumed removal (#2824).
+
+    The finish journal carries no Eden keys, so the proof comes
+    from the content-addressed archive and the recorded basis
+    events: a reclaim-started event proving coordinator-authorized
+    dead-owner admission (recovery above has already re-proved the
+    owner dead, the TTL expired and liveness). A mounted checkout
+    whose state moved after its archive is salvaged again under
+    that recorded basis; a checkout already removed verifies its
+    receipt standalone in the removal sequence.
+    """
+
+    if record.slot_type != "agent":
+        return ()
+    eden_checkouts = [item for item in record.checkouts if item.vcs == "eden"]
+    if not eden_checkouts:
+        return ()
+    events = _load_events(config, record.machine)
+    reclaim_started: Mapping[str, object] | None = None
+    for event in events:
+        if event.get("kind") != "reclaim-started":
+            continue
+        payload = event.get("payload")
+        if (
+            isinstance(payload, Mapping)
+            and payload.get("slot") == record.slot
+            and payload.get("generation") == record.generation
+        ):
+            reclaim_started = payload
+    roots: list[Path] = []
+    if reclaim_started is not None:
+        recorded_root = reclaim_started.get("salvage_archive_root")
+        if isinstance(recorded_root, str) and recorded_root:
+            roots.append(Path(recorded_root))
+    roots.append(_default_salvage_archive_root(config))
+    gate: _EdenSalvageGate | None = None
+    if (
+        not owner_waived
+        and reclaim_started is not None
+        and reclaim_started.get("coordinator_authorized") is True
+    ):
+        attested_stop = _recorded_attested_stop(record, events)
+        if attested_stop is not None:
+            gate = _EdenSalvageGate("attested-stop", attested_stop.note, coordinator)
+        elif _recorded_never_started(record, events) is not None:
+            never_started = _recorded_never_started(record, events)
+            assert never_started is not None
+            gate = _EdenSalvageGate(
+                "attested-never-started", never_started.note, coordinator
+            )
+        else:
+            gate = _EdenSalvageGate("dead-liveness", None, coordinator)
+    proofs: list[_EdenSalvageProof] = []
+    for checkout in eden_checkouts:
+        if checkout.name in removed_names or _eden_not_mounted(
+            config, record, checkout
+        ):
+            proof = _find_eden_salvage_proof(
+                config, record, checkout, roots
+            )
+            if proof is not None:
+                proofs.append(proof)
+            continue
+        manifest = _enumerate_eden_manifest(config, record, checkout)
+        if not manifest.needed:
+            continue
+        proof = _find_eden_salvage_proof(
+            config, record, checkout, roots, digest=manifest.digest
+        )
+        if proof is not None:
+            proofs.append(proof)
+            continue
+        if gate is None:
+            raise Refusal(
+                f"Eden salvage needed for checkout {checkout.name}; "
+                "recovery cannot re-derive a gated dead-owner Eden "
+                "salvage proof from the recorded basis events; the "
+                "slot and journal are unchanged"
+            )
+        salvaged = _salvage_eden_checkout(
+            config, record, checkout, gate=gate,
+            archive_root=roots[0], manifest=manifest,
+        )
+        if salvaged is not None:
+            proofs.append(salvaged)
+    return tuple(proofs)
+
+
 def _recover_finish_resume(
     config: Config,
     path: Path,
@@ -89294,6 +90836,13 @@ def _recover_finish_resume(
             mode=mode,
             actor=actor,
             salvage=salvage,
+            eden_salvage=_recover_eden_salvage_proofs(
+                config,
+                record,
+                coordinator=coordinator,
+                removed_names=set(removed_names),
+                owner_waived=owner_waived,
+            ),
             validate_complete=validate_complete,
             allow_live_validate_owner=live_validate_owner,
             private_cleanup=private_cleanup,
@@ -107987,6 +109536,10 @@ class _FinishContext:
     mode: str
     actor: str
     salvage: tuple[Mapping[str, object], ...] = ()
+    # Verified Eden salvage archives for this removal (#2824).
+    # In-memory only: the finish journal gains no keys for Eden
+    # salvage, and recovery re-derives these from the archives.
+    eden_salvage: tuple[_EdenSalvageProof, ...] = ()
     validate_complete: bool = False
     allow_live_validate_owner: bool = False
     # The --owner-pid identity of an owner-invoked removal, in-memory
@@ -115849,7 +117402,15 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "the control directory (or --salvage-archive-root). For an allowed remote, an "
             "explicit --salvage-archive-root permits a verified local bundle only when remote "
             "preservation refuses. Salvage never stages a HANDOFF* file. Validate slots skip "
-            "salvage. Ambiguity refuses. One narrow "
+            "salvage. Eden (Sapling) checkouts are salvaged only on the coordinator-authorized "
+            "dead-owner path: --coordinator-authorized with the exact owner generation proven "
+            "dead, the heartbeat TTL expired, and registered liveness dead or an attested stop; "
+            "their files, per-commit patches, working-copy patch and draft bundle against the "
+            "drafts' maximal public ancestors are archived with a receipt under "
+            "<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/ and read back before "
+            "eden remove. A live owner (owner-consented included), a validate slot and finish "
+            "get no Eden salvage: a dirty or unaccounted Eden checkout refuses there and "
+            "archives nothing. Ambiguity refuses. One narrow "
             "exception covers an agent slot whose recorded owner is still alive: removal proceeds "
             "only when it is --coordinator-authorized, the heartbeat TTL has expired, the current "
             "slot generation carries a completed write-handoff whose recorded writer is exactly "
@@ -115891,7 +117452,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "record that this cleanup was coordinator-authorized. Optional provenance when the "
             "recorded owner is dead; required, together with an expired heartbeat and a read, "
             "owner-written current-generation handoff, to release an agent slot whose recorded "
-            "owner is still alive"
+            "owner is still alive. Required for Eden salvage: only this flag on the proven "
+            "dead-owner path (owner generation absent, heartbeat TTL expired, registered "
+            "liveness dead or attested stop) salvages a dirty or unaccounted Eden checkout"
         ),
     )
     remove.add_argument(

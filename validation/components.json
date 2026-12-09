@@ -520,6 +520,7 @@
         "py/wrkslots/tests/test_e2e_stress.py",
         "py/wrkslots/tests/test_eden.py",
         "py/wrkslots/tests/test_eden_restart.py",
+        "py/wrkslots/tests/test_eden_salvage.py",
         "py/wrkslots/tests/test_ensure_states_rust.py",
         "py/wrkslots/tests/test_event_index.py",
         "py/wrkslots/tests/test_event_memo.py",

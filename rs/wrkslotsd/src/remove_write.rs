@@ -4088,6 +4088,28 @@ fn private_history_refusal(slot: &str, sub_name: &str, history: &PrivateHistory)
     )
 }
 
+/// Eden removal stays with the Python edition (#2824): its gated
+/// dead-owner salvage, the `eden remove` sequence and the archive
+/// read-back are implemented there. This edition refuses an Eden
+/// checkout removal by name, before any Git salvage is attempted
+/// on a Sapling mount, so it never deletes Eden work unpreserved.
+fn refuse_eden_remove(record: &Value, slot: &str) -> Result<()> {
+    let has_eden = record
+        .get("checkouts")
+        .and_then(Value::as_array)
+        .is_some_and(|checkouts| {
+            checkouts
+                .iter()
+                .any(|checkout| checkout.get("vcs").and_then(Value::as_str) == Some("eden"))
+        });
+    if has_eden {
+        return Err(format!(
+            "slot {slot} holds an Eden checkout; Eden removal and its coordinator-authorized dead-owner salvage (#2824) stay with the Python edition. state: REFUSED -- nothing was removed. remedy: rerun remove with the Python edition"
+        ));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn salvage_gate(
     cfg: &Cfg,
@@ -5437,6 +5459,7 @@ fn prepare_remove(
             "remove for slot type '{slot_type}' stays with the Python edition for now"
         ));
     }
+    refuse_eden_remove(&record, slot)?;
     crate::reclaim_state::prepare_reclaim(&cfg.control, &slot_type, slot)?;
     refuse_target_storage(root, slot)?;
     refuse_undeclared_nested_linked_worktree(cfg, &record, slot, &slot_type)?;
@@ -7796,6 +7819,24 @@ mod nested_scan_tests {
         assert_eq!(outcome.mounts, vec![(blocked.clone(), Some(13))]);
         assert!(outcome.dead.is_empty(), "{:?}", outcome.dead);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn eden_remove_refuses_by_name() {
+        // #2824: Eden removal and its dead-owner salvage stay with
+        // the Python edition; this edition refuses by name.
+        let eden_record = serde_json::json!({
+            "checkouts": [{"name": "main", "vcs": "eden"}]
+        });
+        let error = super::refuse_eden_remove(&eden_record, "eden-a")
+            .expect_err("an Eden record must refuse");
+        assert!(error.contains("Eden"), "{error}");
+        assert!(error.contains("#2824"), "{error}");
+        assert!(error.contains("Python edition"), "{error}");
+        let git_record = serde_json::json!({
+            "checkouts": [{"name": "main", "vcs": "git"}]
+        });
+        assert!(super::refuse_eden_remove(&git_record, "slot-a").is_ok());
     }
 }
 
