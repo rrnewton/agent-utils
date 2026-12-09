@@ -415,7 +415,6 @@ mod tests {
             "yes, i trust this folder",
             "trust this workspace",
             "do you trust",
-            "workspace trust",
             "do you trust the contents of this project",
         ];
         expected.sort_unstable();

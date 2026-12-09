@@ -171,15 +171,168 @@ def muse_startup_metadata(screen: str) -> tuple[str | None, str | None]:
     return None, None
 
 
+def _trust_yes_no(label: str) -> bool:
+    """Whether a lowercased option label opens with a yes/no word."""
+    for prefix in ("yes", "no"):
+        if label.startswith(prefix):
+            rest = label[len(prefix):]
+            if not rest or not (rest[0].isascii() and rest[0].isalpha()):
+                return True
+    return False
+
+
+# The trust classifiers must classify the same screens in both
+# editions, so the Python mirror uses the Rust edition's string
+# semantics rather than Python's: lines split only on \n (with a
+# trailing \r stripped), whitespace is the Unicode White_Space
+# property Rust's char::is_whitespace uses (Python's set differs
+# only by \x1c-\x1f), and case folding is ASCII-only (the Kelvin
+# sign does not fold to k).
+_RUST_WHITESPACE = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+
+
+def _rust_lines(screen: str) -> list[str]:
+    if not screen:
+        return []
+    # Rust lines(): \r is stripped only as part of a \r\n ending, so
+    # a final \r with no following \n stays on its line.
+    parts = screen.split("\n")
+    terminated = parts[:-1]
+    lines = [part[:-1] if part.endswith("\r") else part for part in terminated]
+    if parts[-1] != "":
+        lines.append(parts[-1])
+    return lines
+
+
+def _rust_strip(text: str) -> str:
+    return text.strip(_RUST_WHITESPACE)
+
+
+def _rust_lstrip(text: str) -> str:
+    return text.lstrip(_RUST_WHITESPACE)
+
+
+def _ascii_lower(text: str) -> str:
+    return "".join(chr(ord(char) + 32) if "A" <= char <= "Z" else char for char in text)
+
+
 def muse_trust_prompt(screen: str) -> bool:
-    """Recognize only explicit workspace-trust questions."""
-    lowered = screen.lower()
-    return (
-        "trust this workspace" in lowered
-        or ("do you trust" in lowered
-            and ("workspace" in lowered or "folder" in lowered))
-        or "workspace trust" in lowered
-    )
+    """Recognize only Muse's workspace-trust dialog.
+
+    An explicit trust question with a selectable option block anchored
+    at the screen bottom, drawn before any composer exists. Transcript
+    prose mentioning trust — a review line, a quoted probe error, a
+    quoted question — is not the dialog, however the words appear
+    (#2969 muse-trust-prompt-false-positive).
+    """
+    if muse_verified_process_composer(screen) or muse_screen_has_composer(screen):
+        return False
+    lines = _rust_lines(screen)
+    last = len(lines)
+    while last > 0 and not _rust_strip(lines[last - 1]):
+        last -= 1
+    if last == 0:
+        return False
+    for index, line in enumerate(lines):
+        # The question may wrap onto the next line.
+        if index + 1 < len(lines):
+            joined = f"{_rust_strip(line)} {_rust_strip(lines[index + 1])}"
+        else:
+            joined = _rust_strip(line)
+        lowered = _ascii_lower(joined)
+        if not (
+            "do you trust" in lowered
+            or "trust this workspace" in lowered
+            or "trust this folder" in lowered
+        ):
+            continue
+        # A turn marker on or above the question means a conversation
+        # quoted it; the dialog is drawn on a fresh screen with no
+        # transcript.
+        own = _rust_lstrip(line)
+        if own.startswith(("◆", "◇", "❯")):
+            continue
+        if any(
+            "◆" in above or "◇" in above or _rust_lstrip(above).startswith("❯")
+            for above in lines[:index]
+        ):
+            continue
+        # The option block sits below the question, past any body
+        # lines and blank padding: rows with an optional cursor and
+        # optional numbering, contiguous once started, anchored at
+        # the screen bottom with at most one footer line below. A
+        # turn marker between the question and the block means a
+        # conversation intervened, so the scan stops there.
+        cursor_row: tuple[int | None, str] | None = None
+        numbers: list[int] = []
+        block_last = 0
+        for offset, raw in enumerate(lines[index + 1:last]):
+            row_index = index + 1 + offset
+            text = _rust_strip(raw)
+            if not text:
+                continue
+            if text.startswith(("◆", "◇")):
+                break
+            cursor = text[0] in "❯›⟩"
+            rest = _rust_lstrip(text[1:]) if cursor else text
+            split_at = [at for at in (rest.find("."), rest.find(")")) if at >= 0]
+            number: int | None = None
+            label = rest
+            if split_at:
+                at = min(split_at)
+                digits, tail = rest[:at], rest[at + 1:]
+                if (
+                    digits
+                    and digits.isascii()
+                    and digits.isdigit()
+                    and bool(tail)
+                    and tail[0] in _RUST_WHITESPACE
+                ):
+                    # Mirror the Rust edition's u32 parse: leading
+                    # zeros do not overflow, an overflowing value is
+                    # no number, and the label still strips.
+                    label = _rust_strip(tail)
+                    normalized = digits.lstrip("0") or "0"
+                    if len(normalized) <= 10 and int(normalized) <= 4294967295:
+                        number = int(normalized)
+            if cursor or number is not None:
+                block_last = row_index
+                if number is not None:
+                    numbers.append(number)
+                if cursor:
+                    cursor_row = (number, _ascii_lower(label))
+            elif _trust_yes_no(_ascii_lower(label)):
+                # An unnumbered plain option row extends the block;
+                # without this the row plus a footer reads as two
+                # lines below the block and the dialog is missed.
+                block_last = row_index
+            elif cursor_row is not None or numbers:
+                break
+        if cursor_row is None:
+            continue
+        cursor_number, label = cursor_row
+        # Anchored at the bottom: at most one nonblank line below
+        # the block, and that line is a footer hint, never a turn
+        # marker (a marker below means the dialog was quoted).
+        below = [line for line in lines[block_last + 1:last] if _rust_strip(line)]
+        if len(below) > 1:
+            continue
+        if below and _rust_lstrip(below[0]).startswith(("◆", "◇", "❯")):
+            continue
+        # A numbered block is a continuing sequence around the
+        # cursor: some other row numbered one step away.
+        numbered_block = (
+            cursor_number is not None
+            and len(numbers) >= 2
+            and any(abs(other - cursor_number) == 1 for other in numbers)
+        )
+        if _trust_yes_no(label) or numbered_block:
+            return True
+    return False
 
 
 def muse_hooks_trust_prompt(screen: str) -> bool:
@@ -189,8 +342,12 @@ def muse_hooks_trust_prompt(screen: str) -> bool:
     without trusting) takes the pane before any composer exists (#1893
     agentctl-launch-failed-but-live). This loose match only names the
     state; answering takes the strict match in `muse_hooks_trust_dialog`.
+    A screen with a composer is a live session, so scrollback prose
+    quoting the dialog's words never names the state (#2969).
     """
-    lowered = screen.lower()
+    if muse_verified_process_composer(screen) or muse_screen_has_composer(screen):
+        return False
+    lowered = _ascii_lower(screen)
     return "review plugin hooks" in lowered and "continue without trusting" in lowered
 
 

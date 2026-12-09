@@ -756,13 +756,142 @@ pub(crate) fn muse_startup_metadata(screen: &str) -> (Option<String>, Option<Str
     (None, None)
 }
 
-/// Recognize only explicit workspace-trust questions.
+/// Recognize only Muse's workspace-trust dialog: an explicit trust
+/// question with a selectable option block anchored at the screen
+/// bottom, drawn before any composer exists. Transcript prose
+/// mentioning trust — a review line, a quoted probe error, a quoted
+/// question — is not the dialog, however the words appear (#2969
+/// muse-trust-prompt-false-positive).
 pub(crate) fn muse_trust_prompt(screen: &str) -> bool {
-    let lowered = screen.to_ascii_lowercase();
-    lowered.contains("trust this workspace")
-        || (lowered.contains("do you trust")
-            && (lowered.contains("workspace") || lowered.contains("folder")))
-        || lowered.contains("workspace trust")
+    if muse_verified_process_composer(screen) || muse_screen_has_composer(screen) {
+        return false;
+    }
+    let lines: Vec<&str> = screen.lines().collect();
+    let mut last = lines.len();
+    while last > 0 && lines[last - 1].trim().is_empty() {
+        last -= 1;
+    }
+    if last == 0 {
+        return false;
+    }
+    for (index, line) in lines.iter().enumerate() {
+        // The question may wrap onto the next line.
+        let joined = match lines.get(index + 1) {
+            Some(next) => format!("{} {}", line.trim(), next.trim()),
+            None => line.trim().to_owned(),
+        };
+        let lowered = joined.to_ascii_lowercase();
+        let question = lowered.contains("do you trust")
+            || lowered.contains("trust this workspace")
+            || lowered.contains("trust this folder");
+        if !question {
+            continue;
+        }
+        // A turn marker on or above the question means a conversation
+        // quoted it; the dialog is drawn on a fresh screen with no
+        // transcript.
+        let own = line.trim_start();
+        if own.starts_with('◆') || own.starts_with('◇') || own.starts_with('❯') {
+            continue;
+        }
+        if lines[..index].iter().any(|above| {
+            above.contains('◆') || above.contains('◇') || above.trim_start().starts_with('❯')
+        }) {
+            continue;
+        }
+        // The option block sits below the question, past any body
+        // lines and blank padding: rows with an optional cursor and
+        // optional numbering, contiguous once started, anchored at
+        // the screen bottom with at most one footer line below. A
+        // turn marker between the question and the block means a
+        // conversation intervened, so the scan stops there.
+        let yes_no = |label: &str| {
+            ["yes", "no"].iter().any(|prefix| {
+                label.strip_prefix(prefix).is_some_and(|rest| {
+                    !rest
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic())
+                })
+            })
+        };
+        let mut cursor_row: Option<(Option<u32>, String)> = None;
+        let mut numbers: Vec<u32> = Vec::new();
+        let mut block_last = 0usize;
+        for (offset, raw) in lines[index + 1..last].iter().enumerate() {
+            let row_index = index + 1 + offset;
+            let text = raw.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if text.starts_with('◆') || text.starts_with('◇') {
+                break;
+            }
+            let (cursor, rest) = match text.chars().next() {
+                Some(glyph @ ('❯' | '›' | '⟩')) => {
+                    (true, text[glyph.len_utf8()..].trim_start())
+                }
+                _ => (false, text),
+            };
+            let (number, label) = match rest.split_once(['.', ')']) {
+                Some((digits, label))
+                    if !digits.is_empty()
+                        && digits.bytes().all(|byte| byte.is_ascii_digit())
+                        && label.starts_with(char::is_whitespace) =>
+                {
+                    (digits.parse::<u32>().ok(), label.trim())
+                }
+                _ => (None, rest),
+            };
+            if cursor || number.is_some() {
+                block_last = row_index;
+                if let Some(number) = number {
+                    numbers.push(number);
+                }
+                if cursor {
+                    cursor_row = Some((number, label.to_ascii_lowercase()));
+                }
+            } else if yes_no(&label.to_ascii_lowercase()) {
+                // An unnumbered plain option row extends the block;
+                // without this the row plus a footer reads as two
+                // lines below the block and the dialog is missed.
+                block_last = row_index;
+            } else if cursor_row.is_some() || !numbers.is_empty() {
+                break;
+            }
+        }
+        let Some((cursor_number, label)) = cursor_row else {
+            continue;
+        };
+        // Anchored at the bottom: at most one nonblank line below
+        // the block, and that line is a footer hint, never a turn
+        // marker (a marker below means the dialog was quoted).
+        let below: Vec<&str> = lines[block_last + 1..last]
+            .iter()
+            .copied()
+            .filter(|line| !line.trim().is_empty())
+            .collect();
+        if below.len() > 1 {
+            continue;
+        }
+        if let Some(footer) = below.first() {
+            let footer = footer.trim_start();
+            if footer.starts_with('◆') || footer.starts_with('◇') || footer.starts_with('❯') {
+                continue;
+            }
+        }
+        // A numbered block is a continuing sequence around the
+        // cursor: some other row numbered one step away. Requiring
+        // every row within one step of the cursor would reject a
+        // three-option block whenever the cursor sits at an edge.
+        let numbered_block = cursor_number.is_some_and(|number| {
+            numbers.len() >= 2 && numbers.iter().any(|other| other.abs_diff(number) == 1)
+        });
+        if yes_no(&label) || numbered_block {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether `screen` shows Muse 1.4.24's plugin-hooks trust dialog ("Review plugin
@@ -772,8 +901,13 @@ pub(crate) fn muse_trust_prompt(screen: &str) -> bool {
 /// The dialog takes the pane before any composer exists, so a launch that only
 /// waits for an idle composer reads it as a launch that never came up. This
 /// loose match only names the state; answering takes the strict match in
-/// [`muse_hooks_trust_dialog`].
+/// [`muse_hooks_trust_dialog`]. A screen with a composer is a live session,
+/// so scrollback prose quoting the dialog's words never names the state
+/// (#2969 muse-trust-prompt-false-positive).
 pub(crate) fn muse_hooks_trust_prompt(screen: &str) -> bool {
+    if muse_verified_process_composer(screen) || muse_screen_has_composer(screen) {
+        return false;
+    }
     let lowered = screen.to_ascii_lowercase();
     lowered.contains("review plugin hooks") && lowered.contains("continue without trusting")
 }
@@ -5042,6 +5176,143 @@ mod tests {
         assert!(!muse_verified_process_idle_composer(HOOKS_TRUST_DIALOG));
         assert!(!muse_verified_process_composer(HOOKS_TRUST_DIALOG));
         assert!(!muse_hooks_trust_prompt("Do you trust this workspace?\n"));
+        // Scrollback prose quoting the dialog's words above a live
+        // composer is not the dialog (#2969): the pane is idle, not
+        // waiting on hooks trust.
+        let quoted = format!(
+            "◆ Review plugin hooks: Continue without trusting is one option\n{}\n❯\n{}\n  kiki · high · /work · YOLO\n",
+            "─".repeat(40),
+            "─".repeat(40)
+        );
+        assert!(!muse_hooks_trust_prompt(&quoted));
+        assert_eq!(muse_verified_pane_status("idle", &quoted), "idle");
+    }
+
+    #[test]
+    fn a_muse_trust_dialog_needs_its_question_and_options() {
+        // The dialog as Muse draws it before any composer exists.
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n❯ Yes\n  No\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Muse Code at Meta\n\nDo you trust the contents of this folder?\n  Yes\n❯ No\n"
+        ));
+        // Transcript prose mentioning trust is not the dialog (#2969):
+        // a review line, the probe's own quoted refusal, and a quoted
+        // question above a working composer all stay deliverable.
+        assert!(!muse_trust_prompt(
+            "◆ Workspace trust/screen reads block as HerdrUnavailable instead of raising\n"
+        ));
+        assert!(!muse_trust_prompt(
+            "hooks_trust coordinator: Muse workspace trust prompt requires human attention; no input was submitted\n"
+        ));
+        assert!(!muse_trust_prompt(&format!(
+            "◆ The dialog asks: Do you trust this workspace?\n❯ Yes\n  No\n{}\n❯\n{}\n  kiki · high · /work · YOLO\n",
+            "─".repeat(40),
+            "─".repeat(40)
+        )));
+        // A question with no selectable options is prose, not a dialog.
+        assert!(!muse_trust_prompt("Do you trust this workspace?\n"));
+        // Muse's form widget numbers its options and pads with blanks
+        // and body lines between the question and the block.
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 1. Yes, I trust this workspace\n  2. No, exit\n"
+        ));
+        assert!(muse_trust_prompt(&format!(
+            "Do you trust this workspace?\n/work/p\nMuse will read files here.\n{}⟩ 1. Yes\n  2. No\nUp/Down to choose, Enter to confirm.\n",
+            "\n".repeat(11)
+        )));
+        // A wrapped question still classifies.
+        assert!(muse_trust_prompt(
+            "Do you trust the contents of this\nfolder?\n❯ Yes\n  No\n"
+        ));
+        // A question line opening with a turn marker is quoted
+        // conversation, as is a yes-prefixed user turn below it.
+        assert!(!muse_trust_prompt(
+            "◆ Do you trust this workspace?\n❯ yes, go ahead\n"
+        ));
+        // A quoted dialog high in a scrolled viewport, with more
+        // content below its options, is not anchored at the bottom.
+        assert!(!muse_trust_prompt(
+            "Do you trust this workspace?\n❯ Yes\n  No\n◆ Later output\nmore\nmore\n"
+        ));
+        // An unnumbered plain option row extends the block, so the
+        // row plus a footer still anchors; a blank between the
+        // unnumbered rows does not split the block either.
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n❯ Yes\n  No\nUp/Down to choose, Enter to confirm.\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n❯ Yes\n\n  No\n"
+        ));
+        // A three-option numbered block classifies with the cursor
+        // at either edge, and numbered body lines before the
+        // options do not poison the sequence.
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 1. Trust and continue\n  2. Review contents\n  3. Exit\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n  1. Trust and continue\n  2. Review contents\n⟩ 3. Exit\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n1. Files here are read.\n2. Commands may run.\n⟩ 3. Trust and continue\n  4. Exit\n"
+        ));
+        // Non-continuing numbers are not an option block.
+        assert!(!muse_trust_prompt(
+            "Do you trust this workspace?\n  1. Trust and continue\n⟩ 3. Review contents\n  5. Exit\n"
+        ));
+        // A blank between the options and the footer still anchors,
+        // and tall blank padding between question and block is
+        // scanned to the bottom.
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 1. Yes\n  2. No\n\nUp/Down to choose, Enter to confirm.\n"
+        ));
+        assert!(muse_trust_prompt(&format!(
+            "Do you trust this workspace?\n{}⟩ 1. Yes\n  2. No\n",
+            "\n".repeat(30)
+        )));
+        // Exactly one turn-marker line below a quoted dialog is
+        // still quoted conversation, not a footer.
+        assert!(!muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 1. Yes, I trust this workspace\n  2. No, exit\n◆ Later output\n"
+        ));
+        // A turn marker between a quoted question and a later
+        // yes-turn means the conversation intervened.
+        assert!(!muse_trust_prompt(
+            "Do you trust this workspace?\n◆ Thinking about it\n❯ Yes\n"
+        ));
+        // String semantics are pinned with the Python mirror so the
+        // same screen classifies the same way in both editions:
+        // lines split only on \n, whitespace is the Unicode
+        // White_Space property (no \x1c-\x1f), case folding is
+        // ASCII-only, and u32 parsing is by value.
+        assert!(!muse_trust_prompt(
+            "Do you trust this workspace?\r❯ Yes\r  No\r"
+        ));
+        assert!(!muse_trust_prompt(
+            "Trust this\u{b}workspace?\n❯ Yes\n  No\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n❯\u{b}Yes\n  No\n"
+        ));
+        assert!(!muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 1.\u{1f}Trust and continue\n  2.\u{1f}Exit\n"
+        ));
+        assert!(muse_trust_prompt(
+            "\u{1c}❯ earlier turn\nDo you trust this workspace?\n❯ Yes\n  No\n"
+        ));
+        assert!(!muse_trust_prompt(
+            "Trust this wor\u{212a}space?\n❯ Yes\n  No\n"
+        ));
+        assert!(!muse_hooks_trust_prompt(
+            "Review plugin hoo\u{212a}s\nContinue without trusting\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 00000000001. Trust and continue\n  2. Exit\n"
+        ));
+        assert!(muse_trust_prompt(
+            "Do you trust this workspace?\n⟩ 1.\u{a0}Yes\n  2.\u{a0}No\n"
+        ));
         assert!(!muse_hooks_trust_prompt(&format!(
             "Muse Code 1.4.24\n{}\n❯\n{}\n  kiki · high · /work · YOLO\n",
             "─".repeat(40),

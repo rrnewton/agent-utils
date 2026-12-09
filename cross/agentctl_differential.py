@@ -2254,7 +2254,13 @@ def _workspace_policy(harness: Harness, report: Report) -> None:
                    f"unobserved wrong-kernel launch was incorrectly retired: {stopped!r}")
     _retire_fixture_processes(wrong_identity, report)
 
-    trust = harness.case("primary-muse-trust", {"screen": "Do you trust this workspace? yes / no"})
+    # The dialog as Muse draws it: question, cursor option block, no
+    # composer (#2969: both editions require dialog evidence, not the
+    # bare phrase, so the fixture draws the real shape).
+    trust = harness.case(
+        "primary-muse-trust",
+        {"screen": "Do you trust this workspace?\n❯ Yes\n  No\n"},
+    )
     outcomes = harness.invoke(trust, _with_effort((
         "start", "worker", "--cwd", "<ROOT>", "--workspace-id", "w1",
         "--harness", "muse", *_COMMON,

@@ -14,13 +14,15 @@ pub struct Muse;
 static MARKERS: ScreenMarkers = ScreenMarkers {
     // Muse draws its queued inputs as a block (`◆ Queued input`), read by `turn_state`.
     queue_hints: &[],
-    // Its approval and workspace-trust prompts.
+    // Its approval and workspace-trust prompts. The bare words
+    // "workspace trust" are not a marker: transcript prose mentioning
+    // them is not a prompt (#2969 muse-trust-prompt-false-positive).
     approval: &[
         "approval required",
         "requires approval",
         "approve this",
         "trust this workspace",
-        "workspace trust",
+        "do you trust",
     ],
     reply_bullets: &['◆'],
     user_turn_glyphs: &['❯'],

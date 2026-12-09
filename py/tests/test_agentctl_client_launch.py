@@ -31,6 +31,7 @@ from agentctl.client import (
     muse_prompt_is_exact_composer,
     muse_prompt_transcript_count,
     muse_startup_metadata,
+    muse_trust_prompt,
     muse_verified_process_composer,
     muse_verified_process_goal_paused,
     muse_verified_process_idle_composer,
@@ -943,6 +944,119 @@ HOOKS_TRUST_DIALOG_REAL = (
     "  3. Continue without trusting\n"
     "Up/Down to choose, Enter to confirm. Esc continues without trusting.\n"
 )
+
+
+def test_muse_trust_dialog_needs_its_question_and_options() -> None:
+    # The dialog as Muse draws it before any composer exists (#2969).
+    assert muse_trust_prompt("Do you trust this workspace?\n❯ Yes\n  No\n")
+    assert muse_trust_prompt(
+        "Muse Code at Meta\n\nDo you trust the contents of this folder?\n  Yes\n❯ No\n"
+    )
+    # Transcript prose mentioning trust is not the dialog: a review
+    # line, the probe's own quoted refusal, and a quoted question
+    # above a working composer all stay deliverable.
+    assert not muse_trust_prompt(
+        "◆ Workspace trust/screen reads block as HerdrUnavailable instead of raising\n"
+    )
+    assert not muse_trust_prompt(
+        "hooks_trust coordinator: Muse workspace trust prompt requires human attention; no input was submitted\n"
+    )
+    assert not muse_trust_prompt(
+        "◆ The dialog asks: Do you trust this workspace?\n❯ Yes\n  No\n"
+        + "─" * 40 + "\n❯\n" + "─" * 40 + "\n  kiki · high · /work · YOLO\n"
+    )
+    # A question with no selectable options is prose, not a dialog.
+    assert not muse_trust_prompt("Do you trust this workspace?\n")
+    assert not muse_trust_prompt("Do you trust this workspace? yes / no\n")
+    # Muse's form widget numbers its options and pads with blanks
+    # and body lines between the question and the block.
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 1. Yes, I trust this workspace\n  2. No, exit\n"
+    )
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n/work/p\nMuse will read files here.\n"
+        + "\n" * 11
+        + "⟩ 1. Yes\n  2. No\nUp/Down to choose, Enter to confirm.\n"
+    )
+    # A wrapped question still classifies.
+    assert muse_trust_prompt(
+        "Do you trust the contents of this\nfolder?\n❯ Yes\n  No\n"
+    )
+    # An unnumbered plain option row extends the block, so the row
+    # plus a footer still anchors; a blank between the unnumbered
+    # rows does not split the block either.
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n❯ Yes\n  No\nUp/Down to choose, Enter to confirm.\n"
+    )
+    assert muse_trust_prompt("Do you trust this workspace?\n❯ Yes\n\n  No\n")
+    # A three-option numbered block classifies with the cursor at
+    # either edge; non-continuing numbers are not an option block.
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 1. Trust and continue\n  2. Review contents\n  3. Exit\n"
+    )
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n  1. Trust and continue\n  2. Review contents\n⟩ 3. Exit\n"
+    )
+    assert not muse_trust_prompt(
+        "Do you trust this workspace?\n  1. Trust and continue\n⟩ 3. Review contents\n  5. Exit\n"
+    )
+    # A blank between the options and the footer still anchors.
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 1. Yes\n  2. No\n\nUp/Down to choose, Enter to confirm.\n"
+    )
+    # A question line opening with a turn marker is quoted
+    # conversation, as is a quoted dialog with later output below.
+    assert not muse_trust_prompt("◆ Do you trust this workspace?\n❯ yes, go ahead\n")
+    assert not muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 1. Yes, I trust this workspace\n  2. No, exit\n◆ Later output\n"
+    )
+    assert not muse_trust_prompt(
+        "Do you trust this workspace?\n◆ Thinking about it\n❯ Yes\n"
+    )
+    # Hooks-dialog words quoted above a live composer do not name
+    # the pane waiting on hooks trust.
+    assert not muse_hooks_trust_prompt(
+        "◆ Review plugin hooks: Continue without trusting is one option\n"
+        + "─" * 40 + "\n❯\n" + "─" * 40 + "\n  kiki · high · /work · YOLO\n"
+    )
+    # A quoted dialog high in a scrolled viewport, with more
+    # content below its options, is not anchored at the bottom.
+    assert not muse_trust_prompt(
+        "Do you trust this workspace?\n❯ Yes\n  No\n◆ Later output\nmore\nmore\n"
+    )
+    # Numbered body lines before the options do not poison the
+    # sequence, and tall blank padding is scanned to the bottom.
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n1. Files here are read.\n2. Commands may run.\n"
+        "⟩ 3. Trust and continue\n  4. Exit\n"
+    )
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n" + "\n" * 30 + "⟩ 1. Yes\n  2. No\n"
+    )
+    # String semantics match the Rust edition exactly, so the same
+    # screen classifies the same way in both: lines split only on
+    # \n, whitespace is the Unicode White_Space property (no
+    # \x1c-\x1f), case folding is ASCII-only, and u32 parsing is
+    # by value.
+    assert not muse_trust_prompt("Do you trust this workspace?\r❯ Yes\r  No\r")
+    assert not muse_trust_prompt("Trust this\x0bworkspace?\n❯ Yes\n  No\n")
+    assert muse_trust_prompt("Do you trust this workspace?\n❯\x0bYes\n  No\n")
+    assert not muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 1.\x1fTrust and continue\n  2.\x1fExit\n"
+    )
+    assert muse_trust_prompt(
+        "\x1c❯ earlier turn\nDo you trust this workspace?\n❯ Yes\n  No\n"
+    )
+    assert not muse_trust_prompt("Trust this wor\u212apace?\n❯ Yes\n  No\n")
+    assert not muse_hooks_trust_prompt(
+        "Review plugin hoo\u212as\nContinue without trusting\n"
+    )
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 00000000001. Trust and continue\n  2. Exit\n"
+    )
+    assert muse_trust_prompt(
+        "Do you trust this workspace?\n⟩ 1.\xa0Yes\n  2.\xa0No\n"
+    )
 
 
 def test_custom_muse_launch_names_the_hooks_trust_dialog_and_never_answers_it() -> None:
