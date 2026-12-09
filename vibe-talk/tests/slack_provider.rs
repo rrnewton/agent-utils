@@ -1576,10 +1576,23 @@ async fn a_cold_search_answers_after_one_listing_page_and_completes_behind_it() 
         cursor: None,
         limit: 50,
     };
-    let first = client.discover_channels(&request).await.expect("first page");
-    assert_eq!(listings(), 1, "the cold answer waited on more than one page");
-    assert!(first.partial, "the bounded answer did not say it is partial");
-    assert!(first.next_cursor.is_some(), "the bounded answer lost its continuation");
+    let first = client
+        .discover_channels(&request)
+        .await
+        .expect("first page");
+    assert_eq!(
+        listings(),
+        1,
+        "the cold answer waited on more than one page"
+    );
+    assert!(
+        first.partial,
+        "the bounded answer did not say it is partial"
+    );
+    assert!(
+        first.next_cursor.is_some(),
+        "the bounded answer lost its continuation"
+    );
     assert_eq!(
         first
             .entries
@@ -1590,7 +1603,11 @@ async fn a_cold_search_answers_after_one_listing_page_and_completes_behind_it() 
         "the first page's matches were not the answer"
     );
     client.refresh_channel_directory().await;
-    assert_eq!(listings(), 8, "the walk behind the answer re-asked for pages");
+    assert_eq!(
+        listings(),
+        8,
+        "the walk behind the answer re-asked for pages"
+    );
     let mut names: Vec<String> = first.entries.into_iter().map(|entry| entry.name).collect();
     let mut cursor = first.next_cursor;
     while let Some(at) = cursor {
@@ -1602,7 +1619,10 @@ async fn a_cold_search_answers_after_one_listing_page_and_completes_behind_it() 
             })
             .await
             .expect("continuation");
-        assert!(!page.partial, "a continuation over the kept listing stayed partial");
+        assert!(
+            !page.partial,
+            "a continuation over the kept listing stayed partial"
+        );
         names.extend(page.entries.into_iter().map(|entry| entry.name));
         cursor = page.next_cursor;
     }
@@ -1629,7 +1649,10 @@ async fn a_cold_search_with_no_first_page_match_answers_partial_not_none() {
         .expect("first page");
     assert_eq!(listings(), 1);
     assert!(first.entries.is_empty());
-    assert!(first.partial, "an empty partial answer read as a final none");
+    assert!(
+        first.partial,
+        "an empty partial answer read as a final none"
+    );
     client.refresh_channel_directory().await;
     let mut names = Vec::new();
     let mut cursor = first.next_cursor;
@@ -1794,7 +1817,11 @@ async fn discovery_warms_the_rest_of_the_listing_behind_a_browse() {
         .expect("page");
     assert!(page.next_cursor.is_some(), "the browse ended the listing");
     assert!(page.partial, "the bounded browse did not say it is partial");
-    assert_eq!(page.entries.len(), 4, "the browse held back its page's entries");
+    assert_eq!(
+        page.entries.len(),
+        4,
+        "the browse held back its page's entries"
+    );
     assert_eq!(listings(), 1, "the browse walked past its page");
     // 21 memberships in pages of 4: six pages in all. The refresh the answer leaves
     // behind walks the rest; a second refresh finds every page fresh and asks nothing.

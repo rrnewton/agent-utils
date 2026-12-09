@@ -1887,7 +1887,8 @@ impl HttpSlackClient {
         let mut stale_age: Option<std::time::Duration> = None;
         let dated = |stale_age: Option<std::time::Duration>| {
             stale_age.map(|age| {
-                crate::ops::now_ms().saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX))
+                crate::ops::now_ms()
+                    .saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX))
             })
         };
         for _ in 0..DISCOVERY_PAGES {

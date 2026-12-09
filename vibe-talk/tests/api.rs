@@ -5305,7 +5305,9 @@ async fn the_channel_directory_marks_tracked_channels_and_pages_through_the_back
 #[tokio::test]
 async fn the_channel_directory_carries_partial_and_dated_pages() {
     let (harness, _store) = directory_harness();
-    harness.discord.set_directory_partial(true, Some(1_700_000_000_000));
+    harness
+        .discord
+        .set_directory_partial(true, Some(1_700_000_000_000));
     let (status, page) = call(
         &harness,
         "GET",

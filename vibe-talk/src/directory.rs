@@ -293,8 +293,8 @@ pub fn parse_directory_page(
         entries,
         next_cursor,
         truncated,
-            ..Default::default()
-        })
+        ..Default::default()
+    })
 }
 
 #[cfg(test)]

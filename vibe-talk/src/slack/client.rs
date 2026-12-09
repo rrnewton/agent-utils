@@ -408,10 +408,8 @@ impl HttpSlackClient {
     /// `#371 channel-search-hash`.
     #[must_use]
     pub fn with_directory_keep(mut self, keep: Duration) -> Self {
-        self.directory_pages = crate::directory::Kept::with_stale_horizon(
-            keep,
-            crate::directory::DIRECTORY_STALE_MAX,
-        );
+        self.directory_pages =
+            crate::directory::Kept::with_stale_horizon(keep, crate::directory::DIRECTORY_STALE_MAX);
         self
     }
 
