@@ -8009,7 +8009,9 @@ class ManagedAgents:
             self._save(record)
             return self._goal_result(record, goal_command)
 
-    def _assert_slot_retireable(self, record: AgentRecord) -> None:
+    def _assert_slot_retireable(
+        self, record: AgentRecord
+    ) -> tuple[str, str, str, int] | None:
         """Refuse retirement while the lane's wrkslots slot cannot be removed (#2945).
 
         Agent teardown and slot teardown move hand in hand: stopping a
@@ -8019,10 +8021,14 @@ class ManagedAgents:
         judgement is wrkslots' own (`slot-blockers`), never a second
         implementation here; when it cannot be made, stopping refuses
         rather than retiring the lane and stranding the slot.
+
+        Returns ``(slot, project, executable, generation)`` for the
+        removal that follows a successful stop, or None when the lane
+        holds no slot or the slot is already gone.
         """
         slot = record.slot
         if not slot:
-            return
+            return None
         project = record.slot_project or discovered_slot_project(record.cwd)
         executable = wrkslots_executable(self.registry)
         if not executable or not project:
@@ -8043,7 +8049,7 @@ class ManagedAgents:
             ) from exc
         if judged.returncode != 0:
             if "is not an active slot" in judged.stderr:
-                return
+                return None
             raise AgentDeliveryError(
                 f"refusing to stop {record.name!r}: judging wrkslots slot {slot!r} "
                 f"failed: {judged.stderr.strip()}; resolve the slot first, then stop"
@@ -8053,6 +8059,9 @@ class ManagedAgents:
             blockers = document["blockers"]
             if not isinstance(blockers, list):
                 raise TypeError("blockers is not a list")
+            generation = document["generation"]
+            if not isinstance(generation, int) or isinstance(generation, bool):
+                raise TypeError("generation is not an integer")
         except (ValueError, KeyError, TypeError) as exc:
             raise AgentDeliveryError(
                 f"refusing to stop {record.name!r}: wrkslots slot {slot!r} "
@@ -8071,6 +8080,50 @@ class ManagedAgents:
                 f"handoff), or remove the slot first with 'wrkslots remove {slot}', "
                 "then stop"
             )
+        return slot, project, executable, generation
+
+    def _remove_slot_after_retire(
+        self,
+        record: AgentRecord,
+        judgement: tuple[str, str, str, int] | None,
+        result: dict[str, object],
+    ) -> dict[str, object]:
+        """Remove the retired lane's slot (#2945 Slice 2).
+
+        Runs only after the lane's own retirement succeeded and the
+        pre-stop judgement found no blockers. A removal refusal is
+        loud: the lane stays retired, the slot stays, and the error
+        names both facts plus the manual remedy, so no lane retires
+        silently leaving its slot behind.
+        """
+
+        if judgement is None:
+            return result
+        slot, project, executable, generation = judgement
+        try:
+            removed = subprocess.run(
+                [
+                    executable, "--project-root", project, "remove", slot,
+                    "--coordinator-pid", str(os.getpid()),
+                    "--expected-generation", str(generation),
+                ],
+                cwd=project, capture_output=True, text=True, timeout=3600, check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise AgentDeliveryError(
+                f"agent {record.name!r} retired, but removing its wrkslots "
+                f"slot {slot!r} failed: {exc}; the slot remains: remove it "
+                f"with 'wrkslots remove {slot}'"
+            ) from exc
+        if removed.returncode != 0:
+            detail = (removed.stderr or removed.stdout).strip()
+            raise AgentDeliveryError(
+                f"agent {record.name!r} retired, but wrkslots remove of its "
+                f"slot {slot!r} refused: {detail}; the slot remains: clear "
+                f"the refusal and remove it with 'wrkslots remove {slot}'"
+            )
+        result["slot_removal"] = {"slot": slot, "removed": True}
+        return result
 
     def stop(
         self, name: str, *, expected_token: str | None = None,
@@ -8149,24 +8202,33 @@ class ManagedAgents:
                 raise _with_recovery(AgentDeliveryError(
                     f"refusing to stop {name!r}: move is incomplete"
                 ), RecoveryAction("move", name=name, token=record.token))
-            self._assert_slot_retireable(record)
+            slot_judgement = self._assert_slot_retireable(record)
             if retire_dead_native:
                 assert expected_token is not None and expected_record_sha256 is not None
-                return self._retire_dead_native(
-                    record, expected_token=expected_token,
-                    expected_record_sha256=expected_record_sha256,
+                return self._remove_slot_after_retire(
+                    record, slot_judgement,
+                    self._retire_dead_native(
+                        record, expected_token=expected_token,
+                        expected_record_sha256=expected_record_sha256,
+                    ),
                 )
             if retire_dead_adoption:
                 assert expected_token is not None and expected_record_sha256 is not None
-                return self._retire_dead_adoption(
-                    record, expected_token=expected_token,
-                    expected_record_sha256=expected_record_sha256,
+                return self._remove_slot_after_retire(
+                    record, slot_judgement,
+                    self._retire_dead_adoption(
+                        record, expected_token=expected_token,
+                        expected_record_sha256=expected_record_sha256,
+                    ),
                 )
             if recover_legacy_adoption:
-                return self._recover_legacy_adoption(
-                    record, expected_token=expected_token,
-                    expected_record_sha256=expected_record_sha256,
-                    expected_token_explicit=expected_token_explicit,
+                return self._remove_slot_after_retire(
+                    record, slot_judgement,
+                    self._recover_legacy_adoption(
+                        record, expected_token=expected_token,
+                        expected_record_sha256=expected_record_sha256,
+                        expected_token_explicit=expected_token_explicit,
+                    ),
                 )
             if expected_record_sha256 is not None:
                 raise AgentDeliveryError(
@@ -8174,10 +8236,13 @@ class ManagedAgents:
                 )
             recovery = self._dead_adoption_stop_recovery(record)
             try:
-                return self._stop_runtime(
-                    record, expected_token=expected_token,
-                    expected_token_explicit=expected_token_explicit,
-                    discard_queued_input=discard_queued_input,
+                return self._remove_slot_after_retire(
+                    record, slot_judgement,
+                    self._stop_runtime(
+                        record, expected_token=expected_token,
+                        expected_token_explicit=expected_token_explicit,
+                        discard_queued_input=discard_queued_input,
+                    ),
                 )
             except HerdrRunError as exc:
                 if recovery is not None and exc.recovery_action is None:

@@ -38,13 +38,26 @@ _CLEAN = {"slot": "slot-a", "generation": 1, "removable": True, "blockers": []}
 
 def _fake_wrkslots(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> Path:
     script = tmp_path / "fake-wrkslots"
+    log = tmp_path / "fake-wrkslots.log"
+    monkeypatch.setenv("FAKE_WRKSLOTS_LOG", str(log))
     script.write_text(
         "#!/bin/sh\n"
         f"mode={mode}\n"
+        "printf '%s\\n' \"$*\" >> \"$FAKE_WRKSLOTS_LOG\"\n"
+        "case \" $* \" in\n"
+        "  *\" remove \"*)\n"
+        "    if [ \"$mode\" = remove-refuse ]; then\n"
+        "      echo 'REFUSED: owner is still live' >&2\n"
+        "      exit 3\n"
+        "    fi\n"
+        "    echo 'removed and archived slot=slot-a generation=1'\n"
+        "    exit 0\n"
+        "    ;;\n"
+        "esac\n"
         "if [ \"$mode\" = blocked ]; then\n"
         f"  printf '%s' '{json.dumps(_BLOCKED)}'\n"
         "  exit 0\n"
-        "elif [ \"$mode\" = clean ]; then\n"
+        "elif [ \"$mode\" = clean ] || [ \"$mode\" = remove-refuse ]; then\n"
         f"  printf '%s' '{json.dumps(_CLEAN)}'\n"
         "  exit 0\n"
         "elif [ \"$mode\" = gone ]; then\n"
@@ -92,6 +105,29 @@ def test_stop_proceeds_when_slot_removable(
     manager = _slotted_worker(tmp_path, monkeypatch)
     result = manager.stop("worker")
     assert result["pane_closed"] is True
+    # Slice 2: the slot is removed after the lane retires.
+    assert result["slot_removal"] == {"slot": "slot-a", "removed": True}
+    calls = (tmp_path / "fake-wrkslots.log").read_text(encoding="utf-8")
+    assert "remove slot-a" in calls
+    assert "--expected-generation 1" in calls
+    assert "--coordinator-pid" in calls
+
+
+def test_stop_reports_remove_refusal_loudly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _fake_wrkslots(tmp_path, monkeypatch, "remove-refuse")
+    manager = _slotted_worker(tmp_path, monkeypatch)
+    with pytest.raises(AgentDeliveryError) as caught:
+        manager.stop("worker")
+    message = str(caught.value)
+    assert "retired" in message
+    assert "slot-a" in message
+    assert "owner is still live" in message
+    assert "wrkslots remove slot-a" in message
+    # The lane retired; only the slot remains.
+    with pytest.raises(AgentDeliveryError):
+        manager._load("worker")
 
 
 def test_stop_proceeds_when_slot_already_gone(
@@ -101,6 +137,9 @@ def test_stop_proceeds_when_slot_already_gone(
     manager = _slotted_worker(tmp_path, monkeypatch)
     result = manager.stop("worker")
     assert result["pane_closed"] is True
+    assert "slot_removal" not in result
+    calls = (tmp_path / "fake-wrkslots.log").read_text(encoding="utf-8")
+    assert " remove " not in calls
 
 
 def test_stop_refuses_when_judgement_fails(

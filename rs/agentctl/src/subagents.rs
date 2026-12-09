@@ -19108,9 +19108,12 @@ its drain would also type, so it was not queued",
     /// judgement is wrkslots' own (`slot-blockers`), never a second
     /// implementation here; when it cannot be made, stopping refuses
     /// rather than retiring the lane and stranding the slot.
-    fn assert_slot_retireable(&self, record: &AgentRecord) -> Result<()> {
+    fn assert_slot_retireable(
+        &self,
+        record: &AgentRecord,
+    ) -> Result<Option<(String, PathBuf, PathBuf, i64)>> {
         let Some(slot) = record.slot.as_deref().filter(|slot| !slot.is_empty()) else {
-            return Ok(());
+            return Ok(None);
         };
         let project = record
             .slot_project
@@ -19177,7 +19180,7 @@ its drain would also type, so it was not queued",
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             if stderr.contains("is not an active slot") {
-                return Ok(());
+                return Ok(None);
             }
             return Err(fail(format!(
                 "refusing to stop {:?}: judging wrkslots slot {slot:?} failed: {}; \
@@ -19200,6 +19203,16 @@ its drain would also type, so it was not queued",
                 fail(format!(
                     "refusing to stop {:?}: wrkslots slot {slot:?} blocker judgement was \
                      unreadable: blockers is not a list",
+                    record.name
+                ))
+            })?;
+        let generation = document
+            .get("generation")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                fail(format!(
+                    "refusing to stop {:?}: wrkslots slot {slot:?} blocker judgement was \
+                     unreadable: generation is not an integer",
                     record.name
                 ))
             })?;
@@ -19227,7 +19240,96 @@ its drain would also type, so it was not queued",
                 record.name
             )));
         }
-        Ok(())
+        Ok(Some((slot.to_owned(), project, executable, generation)))
+    }
+
+    /// Remove the retired lane's slot (#2945 Slice 2).
+    ///
+    /// Runs only after the lane's own retirement succeeded and the
+    /// pre-stop judgement found no blockers. A removal refusal is
+    /// loud: the lane stays retired, the slot stays, and the error
+    /// names both facts plus the manual remedy.
+    fn remove_slot_after_retire(
+        &self,
+        lane: &str,
+        judgement: Option<(String, PathBuf, PathBuf, i64)>,
+        mut result: Value,
+    ) -> Result<Value> {
+        let Some((slot, project, executable, generation)) = judgement else {
+            return Ok(result);
+        };
+        let mut command = std::process::Command::new(&executable);
+        command
+            .arg("--project-root")
+            .arg(&project)
+            .args(["remove", &slot])
+            .arg("--coordinator-pid")
+            .arg(std::process::id().to_string())
+            .arg("--expected-generation")
+            .arg(generation.to_string())
+            .current_dir(&project)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = command.spawn().map_err(|error| {
+            fail(format!(
+                "agent {lane:?} retired, but removing its wrkslots slot {slot:?} \
+                 failed: {error}; the slot remains: remove it with \
+                 'wrkslots remove {slot}'"
+            ))
+        })?;
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(fail(format!(
+                        "agent {lane:?} retired, but removing its wrkslots slot {slot:?} \
+                         timed out after 3600s; the slot remains: remove it with \
+                         'wrkslots remove {slot}'"
+                    )));
+                }
+                Err(error) => {
+                    return Err(fail(format!(
+                        "agent {lane:?} retired, but removing its wrkslots slot {slot:?} \
+                         failed: {error}; the slot remains: remove it with \
+                         'wrkslots remove {slot}'"
+                    )));
+                }
+            }
+        }
+        let output = child.wait_with_output().map_err(|error| {
+            fail(format!(
+                "agent {lane:?} retired, but removing its wrkslots slot {slot:?} \
+                 failed: {error}; the slot remains: remove it with \
+                 'wrkslots remove {slot}'"
+            ))
+        })?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = if stderr.trim().is_empty() {
+                String::from_utf8_lossy(&output.stdout).trim().to_owned()
+            } else {
+                stderr.trim().to_owned()
+            };
+            return Err(fail(format!(
+                "agent {lane:?} retired, but wrkslots remove of its slot {slot:?} \
+                 refused: {detail}; the slot remains: clear the refusal and \
+                 remove it with 'wrkslots remove {slot}'"
+            )));
+        }
+        if let Some(object) = result.as_object_mut() {
+            object.insert(
+                "slot_removal".to_owned(),
+                json!({"slot": slot, "removed": true}),
+            );
+        }
+        Ok(result)
     }
 
     /// Close an owned pane, or only unregister a foreign runtime, then archive state.
@@ -19330,7 +19432,7 @@ its drain would also type, so it was not queued",
                 "refusing to stop {agent_name:?}: move is incomplete"
             )));
         }
-        self.assert_slot_retireable(&record)?;
+        let slot_judgement = self.assert_slot_retireable(&record)?;
         let retirement = if options.retire_dead_adoption || options.retire_dead_native {
             let pinned = self.pinned_agent_directory(agent_name)?;
             let queue = self.retirement_queue_locks(&pinned)?;
@@ -19349,13 +19451,15 @@ its drain would also type, so it was not queued",
             let (pinned, queue) = retirement
                 .as_ref()
                 .expect("retirement pins and locks are held");
-            return self.retire_dead_adoption_locked(&record, pinned, queue, options);
+            let result = self.retire_dead_adoption_locked(&record, pinned, queue, options)?;
+            return self.remove_slot_after_retire(&record.name, slot_judgement, result);
         }
         if options.retire_dead_native {
             let (pinned, queue) = retirement
                 .as_ref()
                 .expect("retirement pins and locks are held");
-            return self.retire_dead_native_locked(&record, pinned, queue, options);
+            let result = self.retire_dead_native_locked(&record, pinned, queue, options)?;
+            return self.remove_slot_after_retire(&record.name, slot_judgement, result);
         }
         if options.recover_legacy_adoption {
             let pane_id = record
@@ -19364,7 +19468,8 @@ its drain would also type, so it was not queued",
                 .ok_or_else(|| fail("legacy adopted record has no pane identity"))?;
             let _pane_lock = self.pane_lock(pane_id)?;
             let pinned = self.pinned_agent_directory(agent_name)?;
-            return self.recover_legacy_adoption_locked(&record, &pinned, options);
+            let result = self.recover_legacy_adoption_locked(&record, &pinned, options)?;
+            return self.remove_slot_after_retire(&record.name, slot_judgement, result);
         }
         if options.expected_record_sha256.is_some() {
             return Err(fail(
@@ -19389,7 +19494,9 @@ its drain would also type, so it was not queued",
                     .any(|pane| pane.pane_id == pane_id)
                 {
                     if let Some((missing, detail)) = self.closed_foreign_target(&record) {
-                        return self.archive_closed_foreign(agent_name, record, missing, &detail);
+                        let result =
+                            self.archive_closed_foreign(agent_name, record, missing, &detail)?;
+                        return self.remove_slot_after_retire(agent_name, slot_judgement, result);
                     }
                 }
             }
@@ -19451,13 +19558,14 @@ its drain would also type, so it was not queued",
             record.lifecycle = "stopped".to_owned();
             self.save(&record)?;
             self.move_to_archive(agent_name, &destination, &archive)?;
-            return Ok(json!({
+            let result = json!({
                 "name": agent_name,
                 "archive": destination,
                 "pane_closed": false,
                 "tab_closed": false,
                 "runtime_preserved": true,
-            }));
+            });
+            return self.remove_slot_after_retire(agent_name, slot_judgement, result);
         }
         let panes = self.client.panes()?;
         if record.is_owned_native()
@@ -19477,7 +19585,9 @@ its drain would also type, so it was not queued",
                 }
                 let _pane_lock = self.pane_lock(&recorded[0].pane_id)?;
                 let pinned = self.pinned_agent_directory(agent_name)?;
-                return self.retire_managed_dead_locked(&record, &pinned, options, recovery);
+                let result =
+                    self.retire_managed_dead_locked(&record, &pinned, options, recovery)?;
+                return self.remove_slot_after_retire(&record.name, slot_judgement, result);
             }
         }
         if panes.iter().any(|pane| {
@@ -19578,7 +19688,7 @@ its drain would also type, so it was not queued",
         if !discarded_queued_input.is_empty() {
             stopped["discarded_queued_input"] = json!(discarded_queued_input);
         }
-        Ok(stopped)
+        self.remove_slot_after_retire(&record.name, slot_judgement, stopped)
     }
 }
 
@@ -24160,7 +24270,11 @@ fi
         let bin = fixture.root.join("bin");
         fs::create_dir_all(&bin).unwrap();
         let script = bin.join("wrkslots");
-        fs::write(&script, "#!/bin/sh\ncat \"$FAKE_BLOCKERS\"\n").unwrap();
+        fs::write(
+            &script,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$FAKE_BLOCKERS_LOG\"\ncase \" $* \" in *\" remove \"*) if [ -n \"$FAKE_REMOVE_REFUSE\" ]; then echo 'REFUSED: owner is still live' >&2; exit 3; fi; echo removed; exit 0;; esac\ncat \"$FAKE_BLOCKERS\"\n",
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt as _;
@@ -24173,6 +24287,8 @@ fi
         record.slot = Some("slot-a".to_string());
         record.slot_project = Some(fixture.root.to_string_lossy().into_owned());
         manager.save(&record).unwrap();
+        let log = fixture.root.join("fake-wrkslots.log");
+        std::env::set_var("FAKE_BLOCKERS_LOG", &log);
         let blocked = fixture.root.join("blocked.json");
         fs::write(
             &blocked,
@@ -24193,6 +24309,47 @@ fi
         std::env::set_var("FAKE_BLOCKERS", &clean);
         let stopped = manager.stop("worker").unwrap();
         assert_eq!(stopped["pane_closed"], true);
+        // Slice 2: the slot is removed after the lane retires.
+        assert_eq!(stopped["slot_removal"]["slot"], "slot-a");
+        assert_eq!(stopped["slot_removal"]["removed"], true);
+        let calls = fs::read_to_string(fixture.root.join("fake-wrkslots.log")).unwrap();
+        assert!(calls.contains("remove slot-a"), "{calls}");
+        assert!(calls.contains("--expected-generation 1"), "{calls}");
+        std::env::remove_var("FAKE_BLOCKERS");
+        // A remove refusal is loud: retired lane, remaining slot named.
+        let fixture2 = Fixture::new();
+        fixture2.start(None);
+        let bin2 = fixture2.root.join("bin");
+        fs::create_dir_all(&bin2).unwrap();
+        let script2 = bin2.join("wrkslots");
+        fs::write(
+            &script2,
+            "#!/bin/sh\ncase \" $* \" in *\" remove \"*) echo 'REFUSED: owner is still live' >&2; exit 3;; esac\ncat \"$FAKE_BLOCKERS\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mut permissions = fs::metadata(&script2).unwrap().permissions();
+            permissions.set_mode(0o755);
+            fs::set_permissions(&script2, permissions).unwrap();
+        }
+        let manager2 = fixture2.manager();
+        let mut record2 = manager2.load("worker").unwrap();
+        record2.slot = Some("slot-a".to_string());
+        record2.slot_project = Some(fixture2.root.to_string_lossy().into_owned());
+        manager2.save(&record2).unwrap();
+        let clean2 = fixture2.root.join("clean.json");
+        fs::write(
+            &clean2,
+            r#"{"slot":"slot-a","generation":1,"removable":true,"blockers":[]}"#,
+        )
+        .unwrap();
+        std::env::set_var("FAKE_BLOCKERS", &clean2);
+        let error = manager2.stop("worker").unwrap_err();
+        assert!(error.to_string().contains("retired"), "{error}");
+        assert!(error.to_string().contains("owner is still live"), "{error}");
+        assert!(manager2.load("worker").is_err());
         std::env::remove_var("FAKE_BLOCKERS");
     }
 
