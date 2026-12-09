@@ -80,6 +80,24 @@ fn path(channel: &str, rest: &str) -> String {
 }
 
 /// Wait for every shadow evaluation to be counted, and for the cache's writer.
+/// The older event for one step's cursor, in the form that step
+/// holds: a walk end publishes its served cursor and the plain id
+/// alias (`#2851`), and a consumer takes its own form.
+async fn older_event_for(
+    ended: &mut tokio::sync::broadcast::Receiver<vibe_talk::contract::LiveOlderEvent>,
+    cursor: &str,
+) -> vibe_talk::contract::LiveOlderEvent {
+    loop {
+        let event = tokio::time::timeout(WAIT, ended.recv())
+            .await
+            .expect("a walk said it ended")
+            .expect("an older event");
+        if event.before == cursor {
+            return event;
+        }
+    }
+}
+
 async fn settled(state: &AppState) {
     assert!(
         state.message_cache.shadow_settled(WAIT).await,
@@ -5445,10 +5463,7 @@ async fn a_transcript_day_reads_newest_first_a_window_at_a_time() {
     )
     .await;
     let older = if older["older_pending"] == true {
-        let event = tokio::time::timeout(WAIT, ended.recv())
-            .await
-            .expect("the walk said it ended")
-            .expect("an older event");
+        let event = older_event_for(&mut ended, &cursor).await;
         assert!(event.ok, "{event:?}");
         ok(
             &state,
@@ -5686,10 +5701,7 @@ async fn older_steps_after_a_drop_start_one_walk_and_the_step_is_then_served_fro
     );
 
     hold.release.notify_one();
-    let event = tokio::time::timeout(WAIT, ended.recv())
-        .await
-        .expect("the walk said it ended")
-        .expect("an older event");
+    let event = older_event_for(&mut ended, &cursor).await;
     assert_eq!(event.channel_id.as_str(), SLACK_CH);
     assert_eq!(event.view, TimelineView::Flat);
     assert_eq!(event.before, cursor);
@@ -5766,13 +5778,15 @@ async fn a_healthy_step_back_answers_pending_then_lands_by_event() {
     assert_eq!(first["older_pending"], true, "{first}");
     assert_eq!(first["next_before"], cursor.as_str(), "{first}");
 
-    let event = tokio::time::timeout(WAIT, ended.recv())
-        .await
-        .expect("the walk said it ended")
-        .expect("an older event");
+    let event = older_event_for(&mut ended, &cursor).await;
     assert_eq!(event.before, cursor, "the originating cursor's event");
     assert!(event.ok, "{event:?}");
-    assert!(ended.try_recv().is_err(), "exactly one event for the step");
+    // Exactly one event for the step's cursor: the plain-id alias
+    // (`#2851`) is a different stepper's form, never a second event
+    // for this cursor.
+    while let Ok(extra) = ended.try_recv() {
+        assert_ne!(extra.before, cursor, "a second event for the step");
+    }
 
     let step = ok(&state, &older_step_path(&cursor), WRITE_TOKEN).await;
     assert_eq!(
@@ -5810,10 +5824,7 @@ async fn a_healthy_step_back_answers_pending_then_lands_by_event() {
         return;
     }
     if first2["older_pending"] == true {
-        let event2 = tokio::time::timeout(WAIT, ended.recv())
-            .await
-            .expect("the second walk said it ended")
-            .expect("an older event");
+        let event2 = older_event_for(&mut ended, &cursor2).await;
         assert_eq!(event2.before, cursor2);
         let step2 = ok(&state, &older_step_path(&cursor2), WRITE_TOKEN).await;
         assert!(!texts(&step2).is_empty(), "the jump lands rows: {step2}");
@@ -5845,10 +5856,7 @@ async fn a_failed_older_walk_says_so_on_the_stream_and_backs_the_view_off() {
         .await
         .expect("the walk's read reached Slack");
     hold.release.notify_one();
-    let event = tokio::time::timeout(WAIT, ended.recv())
-        .await
-        .expect("the walk said it ended")
-        .expect("an older event");
+    let event = older_event_for(&mut ended, &cursor).await;
     assert!(!event.ok, "{event:?}");
     let history = fake.calls("conversations.history");
     let backed_off = ok(&state, &older_step_path(&cursor), WRITE_TOKEN).await;
@@ -5871,10 +5879,7 @@ async fn a_failed_older_walk_says_so_on_the_stream_and_backs_the_view_off() {
     let step = ok(&state, &older_step_path(&cursor), WRITE_TOKEN).await;
     let step = if step["older_pending"] == true {
         // The walk outlasted the step's wait: it ends on the stream, and the step is the copy's.
-        let event = tokio::time::timeout(WAIT, ended.recv())
-            .await
-            .expect("the retry's walk said it ended")
-            .expect("an older event");
+        let event = older_event_for(&mut ended, &cursor).await;
         assert!(event.ok, "{event:?}");
         ok(&state, &older_step_path(&cursor), WRITE_TOKEN).await
     } else {
@@ -5921,20 +5926,14 @@ async fn a_step_that_waits_on_the_read_behind_a_partial_answer_is_told_when_it_e
     let waiting = ok(&d.state, &older(&cursor), WRITE_TOKEN).await;
     assert_eq!(waiting["older_pending"], true, "{waiting}");
     held.release.send(()).expect("the read behind is waiting");
-    let event = tokio::time::timeout(WAIT, ended.recv())
-        .await
-        .expect("the waiting step was told the read ended")
-        .expect("an older event");
+    let event = older_event_for(&mut ended, &cursor).await;
     assert_eq!(event.before, cursor);
     assert!(event.ok, "{event:?}");
     let step = ok(&d.state, &older(&cursor), WRITE_TOKEN).await;
     // `#2850`: that step begins the view's own walk and answers pending;
     // its event lands the provider's page, and the re-read takes it.
     let step = if step["older_pending"] == true {
-        let event = tokio::time::timeout(WAIT, ended.recv())
-            .await
-            .expect("the step's walk said it ended")
-            .expect("an older event");
+        let event = older_event_for(&mut ended, &cursor).await;
         assert_eq!(event.before, cursor);
         assert!(event.ok, "{event:?}");
         ok(&d.state, &older(&cursor), WRITE_TOKEN).await
@@ -7072,10 +7071,7 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
     assert_eq!(first["next_before"], cursor.as_str(), "{first}");
     held.entered.await.expect("the walk reached the provider");
     held.release.send(()).expect("the walk is still out");
-    let event = tokio::time::timeout(WAIT, ended.recv())
-        .await
-        .expect("the walk said it ended")
-        .expect("an older event");
+    let event = older_event_for(&mut ended, &cursor).await;
     assert!(event.ok, "{event:?}");
     // The step lands the way the page consumes it: the re-read takes
     // the walk's kept page whole, or the covered suffix at once with
@@ -7100,10 +7096,7 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
             if body["older_pending"] != true {
                 break body;
             }
-            let event_mid = tokio::time::timeout(WAIT, ended.recv())
-                .await
-                .expect("a walk said it ended")
-                .expect("an older event");
+            let event_mid = older_event_for(&mut ended, &cursor_mid).await;
             assert!(event_mid.ok, "{event_mid:?}");
         }
     } else {
@@ -7142,10 +7135,7 @@ async fn a_page_step_back_answers_pending_then_lands_and_backs_off_honestly() {
     }
     let first2 = ok(&d.state, &step2, WRITE_TOKEN).await;
     if first2["older_pending"] == true {
-        let event2 = tokio::time::timeout(WAIT, ended.recv())
-            .await
-            .expect("the failed walk said it ended")
-            .expect("an older event");
+        let event2 = older_event_for(&mut ended, &cursor2).await;
         assert!(!event2.ok, "{event2:?}");
     }
     let backed_off = ok(&d.state, &step2, WRITE_TOKEN).await;

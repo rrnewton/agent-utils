@@ -2345,14 +2345,36 @@ fn publish_older_ends(
     cursors: impl IntoIterator<Item = String>,
     ok: bool,
 ) {
+    let mut published: Vec<String> = Vec::new();
     for before in cursors {
-        state.live.publish_older(crate::contract::LiveOlderEvent {
-            channel_id: channel.clone(),
-            view: request.view,
-            thread_id: request.thread_id.clone(),
-            before,
-            ok,
-        });
+        // A step's cursor is held in two forms: the served-cursor
+        // envelope a timeline step carries, and the plain message id
+        // a page step carries (`#2851 page-route-cache-answer`). The
+        // event names the cursor the stepper holds, so a served
+        // cursor is also published under its oldest message's id;
+        // each form matches only its own steppers.
+        let alias = crate::timeline_served::decode(
+            &before,
+            channel,
+            request.view,
+            request.thread_id.as_deref(),
+        )
+        .ok()
+        .flatten()
+        .and_then(|below| below.oldest().map(|(_, id)| id.to_owned()));
+        for cursor in std::iter::once(before).chain(alias) {
+            if published.contains(&cursor) {
+                continue;
+            }
+            published.push(cursor.clone());
+            state.live.publish_older(crate::contract::LiveOlderEvent {
+                channel_id: channel.clone(),
+                view: request.view,
+                thread_id: request.thread_id.clone(),
+                before: cursor,
+                ok,
+            });
+        }
     }
 }
 
