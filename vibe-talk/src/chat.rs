@@ -1089,6 +1089,25 @@ pub trait ChatClient: Send + Sync {
         false
     }
 
+    /// A fingerprint of everything [`ChatClient::identity`] depends on, for
+    /// `provider_key`'s recorded account (`#2962
+    /// vibe-talk-restart-reprove-serve-stale`): a salted HMAC the cache file keeps
+    /// beside the account, so a later start can prove same-account without the
+    /// network and serve dated answers while re-proving. `None` by default: a
+    /// provider whose identity inputs are not enumerated offers no stale serve and
+    /// fails closed. The fingerprint changes iff an identity input changes; it is
+    /// computed from the credential inside the provider module, and only the
+    /// fingerprint string leaves it.
+    fn credential_fingerprint(
+        &self,
+        _salt: &[u8],
+        _provider_key: &str,
+        _account_id: &str,
+        _workspace_id: Option<&str>,
+    ) -> Option<String> {
+        None
+    }
+
     /// Ask the provider which account the configured credential belongs to.
     ///
     /// # Errors
@@ -1914,6 +1933,38 @@ pub fn heads_in_order(
     parts: Vec<(Vec<usize>, HeadAnswers)>,
 ) -> HeadAnswers {
     answers_in_order(channels, parts, "a head read", "head")
+}
+
+/// The credential fingerprint every provider offering one shares (`#2962
+/// vibe-talk-restart-reprove-serve-stale`): `HMAC-SHA256(key = salt, msg =
+/// "vibe-talk-2962-v1" ‖ provider_key ‖ account_id ‖ workspace_id ‖ fields…)`, every
+/// part length-prefixed so no two tuples collide by boundary. Binding the account
+/// and workspace into the message makes a fingerprint row transplanted to another
+/// provider or account useless. Returns the HMAC as hex; the caller records it as
+/// `v1:<salt_hex>:<hmac_hex>`.
+#[must_use]
+pub fn credential_fingerprint_hmac(
+    salt: &[u8],
+    provider_key: &str,
+    account_id: &str,
+    workspace_id: Option<&str>,
+    fields: &[&[u8]],
+) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt);
+    let mut parts: Vec<&[u8]> = vec![
+        b"vibe-talk-2962-v1",
+        provider_key.as_bytes(),
+        account_id.as_bytes(),
+        workspace_id.unwrap_or("").as_bytes(),
+    ];
+    parts.extend_from_slice(fields);
+    let mut message = Vec::new();
+    for part in parts {
+        message.extend_from_slice(&(part.len() as u64).to_be_bytes());
+        message.extend_from_slice(part);
+    }
+    let tag = ring::hmac::sign(&key, &message);
+    tag.as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// [`ChatClient::fetch_recent_many`]'s default: a read of several channels made of the read of

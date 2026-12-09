@@ -158,6 +158,13 @@ struct State {
     /// next request, and a fake whose 401 cleared itself would let a caller that simply retries
     /// past a bad token look correct.
     token_revoked: bool,
+    /// The account `identity` answers as, when a test moved it (`#2962`).
+    identity_id: Option<String>,
+    /// The credential material the fingerprint is made from (`#2962`): rotating it
+    /// models a token rotation; `None` is the fake's standing token.
+    credential_material: Option<String>,
+    /// Transport failures queued for `identity` (`#2962`): consumed one per ask.
+    identity_failures: std::collections::VecDeque<ChatError>,
     /// Queued rate-limit answers. Each one is spent by the next request that is actually SENT, so
     /// a request the limiter held back does not consume one.
     rate_limits: VecDeque<RateLimit>,
@@ -727,6 +734,24 @@ impl FakeDiscord {
         self.lock().token_revoked = true;
     }
 
+    /// Answer `identity` as another account from now on (`#2962`): the credential
+    /// now belongs to `id`, as a swapped token would.
+    pub fn set_identity_id(&self, id: &str) {
+        self.lock().identity_id = Some(id.to_owned());
+    }
+
+    /// Rotate the credential material the fingerprint is made from (`#2962`),
+    /// without changing which account `identity` answers as.
+    pub fn set_credential_material(&self, material: &str) {
+        self.lock().credential_material = Some(material.to_owned());
+    }
+
+    /// Fail the next `identity` ask with `error` (`#2962`): a transport failure
+    /// leaves the account unproven, never refused.
+    pub fn fail_identity_once(&self, error: ChatError) {
+        self.lock().identity_failures.push_back(error);
+    }
+
     /// How many reads this fake has been asked for.
     ///
     /// Lets a test prove a read did *not* happen — "the probe was skipped" is otherwise
@@ -1115,6 +1140,27 @@ impl ChatClient for FakeDiscord {
         self.lock().upstream_read_marks_enabled
     }
 
+    fn credential_fingerprint(
+        &self,
+        salt: &[u8],
+        provider_key: &str,
+        account_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<String> {
+        let material = self
+            .lock()
+            .credential_material
+            .clone()
+            .unwrap_or_else(|| "fake-discord-token".to_owned());
+        Some(crate::chat::credential_fingerprint_hmac(
+            salt,
+            provider_key,
+            account_id,
+            workspace_id,
+            &[material.as_bytes(), DEFAULT_DISCORD_API_BASE.as_bytes()],
+        ))
+    }
+
     fn posting_identity(&self) -> Option<ChatIdentity> {
         Some(ChatIdentity {
             id: FAKE_BOT_USER_ID.to_owned(),
@@ -1138,9 +1184,16 @@ impl ChatClient for FakeDiscord {
                 if let Some(rejected) = self.rejected_token() {
                     return Err(rejected);
                 }
+                if let Some(failure) = self.lock().identity_failures.pop_front() {
+                    return Err(failure);
+                }
                 Ok(Attempt::Done(
                     ChatIdentity {
-                        id: FAKE_BOT_USER_ID.to_owned(),
+                        id: self
+                            .lock()
+                            .identity_id
+                            .clone()
+                            .unwrap_or_else(|| FAKE_BOT_USER_ID.to_owned()),
                         username: FAKE_BOT_USERNAME.to_owned(),
                         workspace: None,
                     },

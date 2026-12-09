@@ -1648,6 +1648,24 @@ impl ChatClient for HttpDiscordClient {
         }
     }
 
+    fn credential_fingerprint(
+        &self,
+        salt: &[u8],
+        provider_key: &str,
+        account_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<String> {
+        // Everything the identity request depends on: the bot token and the API
+        // base it is asked at (`#2962`).
+        Some(crate::chat::credential_fingerprint_hmac(
+            salt,
+            provider_key,
+            account_id,
+            workspace_id,
+            &[self.bot_token.expose().as_bytes(), self.api_base.as_bytes()],
+        ))
+    }
+
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         let identity = async {
             let value = self.send(identity_request(&self.api_base)).await?;

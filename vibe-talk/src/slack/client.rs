@@ -189,6 +189,10 @@ pub struct HttpSlackClient {
     /// The workspace's own origin (`https://acme.slack.com`), as configured or as `auth.test`
     /// reported it, where a message's permalink lives. `#408 copy-upstream-link`.
     workspace_url: Mutex<Option<String>>,
+    /// The workspace URL exactly as configured: fingerprint material (`#2962`), kept
+    /// apart from the learned origin above so the fingerprint is stable before and
+    /// after `auth.test` reports one.
+    configured_workspace_url: Option<String>,
     /// The workspace's team id as `auth.test` reported it, where a message's address in
     /// Slack's own app names it. `#481 slack-app-deep-link`.
     team_id: Mutex<Option<String>>,
@@ -325,6 +329,7 @@ impl HttpSlackClient {
                     .as_deref()
                     .and_then(crate::upstream_url::workspace_origin),
             ),
+            configured_workspace_url: config.workspace_url.clone(),
             team_id: Mutex::new(None),
             users: Mutex::new(HashMap::new()),
             group_members: GroupMembers::default(),
@@ -1767,6 +1772,28 @@ impl ChatClient for HttpSlackClient {
     /// `users.info` (the cache authors' names go through, best effort), and by the handle
     /// `auth.test` reports only when no display name can be had. A handle may be a number, which
     /// names nobody to a reader. `#325 provider-diagnostics-ids`.
+    fn credential_fingerprint(
+        &self,
+        salt: &[u8],
+        provider_key: &str,
+        account_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Option<String> {
+        // Everything `auth.test` depends on: the token and the API base it is
+        // asked at; the workspace URL rides along conservatively (`#2962`).
+        Some(crate::chat::credential_fingerprint_hmac(
+            salt,
+            provider_key,
+            account_id,
+            workspace_id,
+            &[
+                self.token.expose().as_bytes(),
+                self.api_base.as_bytes(),
+                self.configured_workspace_url.as_deref().unwrap_or("").as_bytes(),
+            ],
+        ))
+    }
+
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         // `#1847 vibe-talk-slack-communication-audit`: tag the token's own
         // account lookup, so its `auth.test` and `users.info` tally as

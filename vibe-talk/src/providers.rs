@@ -1528,6 +1528,16 @@ mod tests {
         async fn warm_channel_directory(&self) {
             self.inner.warm_channel_directory().await
         }
+        fn credential_fingerprint(
+            &self,
+            salt: &[u8],
+            provider_key: &str,
+            account_id: &str,
+            workspace_id: Option<&str>,
+        ) -> Option<String> {
+            self.inner
+                .credential_fingerprint(salt, provider_key, account_id, workspace_id)
+        }
         async fn identity(&self) -> Result<ChatIdentity, ChatError> {
             self.inner.identity().await
         }
