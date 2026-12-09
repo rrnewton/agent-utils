@@ -372,7 +372,9 @@ def test_foreign_parent_ancestry_bundled_and_patch_verified(
         dataclasses.replace(
             ledger,
             nodes=(child,),
-            disowned=(*ledger.disowned, (parent, "test", "2026-11-15T00:00:00Z")),
+            disowned=tuple(
+                sorted((*ledger.disowned, (parent, "test", "2026-11-15T00:00:00Z")))
+            ),
         ),
     )
 
