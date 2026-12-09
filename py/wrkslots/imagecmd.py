@@ -113,8 +113,11 @@ def register(subparsers: argparse._SubParsersAction[_ParserT], formatter: type[a
             "wrkslots command mounts them again; use this before copying an image file. "
             "Copies of the mount in other mount namespaces are released too; if one is still "
             "in use and keeps the image's loop device bound, the command says so and exits 3, "
-            "because the image file is then still open. An image attached to two loop devices "
-            "is refused."
+            "because the image file is then still open. A FUSE mount a reader still holds "
+            "is detached lazily instead, and if its fuse2fs still serves that reader "
+            "afterwards the command says so and exits 3 too: the next command refuses to "
+            "remount the image until the reader closes. An image attached to two loop "
+            "devices is refused."
         ),
         formatter_class=formatter,
     )
@@ -2060,6 +2063,23 @@ def _cmd_image_unmount(args: argparse.Namespace) -> int:
         except slotimage.ImageError as exc:
             raise _refuse(str(exc)) from exc
         cli._refresh_owned_mounts(config)
+    lingering = [
+        (image_file, servers)
+        for image_file in (image.slot_image, image.state_image)
+        if (servers := slotimage.fuse_servers(image_file))
+    ]
+    if lingering:
+        held = "; ".join(
+            f"fuse2fs ({', '.join(map(str, servers))}) still serves {image_file}"
+            for image_file, servers in lingering
+        )
+        raise _refuse(
+            f"unmounted {args.slot_type}/{args.slot} on this host, but {held} "
+            "for readers that hold it after a lazy detach (#2965 "
+            "restore-drill-fuse-teardown). Do not copy or change the image file "
+            "until those readers close and the server exits; the next wrkslots "
+            "command refuses to remount it until then"
+        )
     if residual:
         raise _refuse(
             f"unmounted {args.slot_type}/{args.slot} on this host, but {', '.join(residual)} "
@@ -2235,10 +2255,34 @@ def _convert_to_worktree(
         kept = image.directory.with_name(f".{record.slot}.pre-worktree-image")
         slotimage.unmount(image.state_image, image.state_mount)
         slotimage.unmount(image.slot_image, image.location)
+        lingering = [
+            (image_file, servers)
+            for image_file in (image.slot_image, image.state_image)
+            if (servers := slotimage.fuse_servers(image_file))
+        ]
+        if lingering:
+            # The same quiescence guard destroy/discard apply (#2965):
+            # renaming the kept image away and putting the worktree in
+            # its place would leave a lingering reader writing to a
+            # ghost file system nobody mounts again.
+            shutil.rmtree(staging)
+            held = "; ".join(
+                f"fuse2fs ({', '.join(map(str, servers))}) still serves {image_file}"
+                for image_file, servers in lingering
+            )
+            raise _refuse(
+                f"conversion to worktree abandoned; {held} for readers that "
+                "hold it after a lazy detach. The slot image is left "
+                "unmounted where it was; retry once those readers close"
+            )
         os.rename(image.directory, kept)
         print(f"kept the pre-conversion image directory at {kept}")
     else:
-        slotimage.discard_files(image)
+        try:
+            slotimage.discard_files(image)
+        except slotimage.ImageError:
+            shutil.rmtree(staging)
+            raise
     slotimage.remove_mount_point(slot_path, image.directory.parent)
     os.rename(staging, slot_path)
 

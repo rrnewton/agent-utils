@@ -16,7 +16,7 @@ import re
 import shutil
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -660,16 +660,37 @@ class _FakeFuseUnmount:
         self.lazy_ok = lazy_ok
         self.calls: list[list[str]] = []
         self.servers: list[int] = []
-        self.servers_exit = True
+        # Seconds a server needs to exit; None means it never does. The
+        # fake exit wait honors it against the timeout it is given, so a
+        # test can pin which wait (the lazy detach's 10 s, the plain
+        # path's 120 s) the unmount actually used.
+        self.servers_exit_after: float | None = 0.0
+        self.exit_waits: list[float] = []
+        self.wait_timeouts: list[float] = []
         self.released_copies: list[Path] = []
+
+    def _wait_for_exit(self, pids: list[int], timeout: float) -> bool:
+        self.exit_waits.append(timeout)
+        if not pids:
+            return True
+        if self.servers_exit_after is not None and timeout >= self.servers_exit_after:
+            self.servers = [pid for pid in self.servers if pid not in pids]
+            return True
+        return False
 
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(slotimage, "verification_table", lambda: list(self.table))
         monkeypatch.setattr(slotimage, "_run_on_host", self._run_on_host)
         monkeypatch.setattr(slotimage, "_fuse_servers", lambda _image: list(self.servers))
-        monkeypatch.setattr(
-            slotimage, "_wait_for_exit", lambda _pids, _timeout: self.servers_exit
-        )
+        monkeypatch.setattr(slotimage, "_wait_for_exit", self._wait_for_exit)
+        monkeypatch.setattr(slotimage, "_via_user_manager", lambda _anchor=None: False)
+        real_wait_until = slotimage._wait_until
+
+        def recording_wait_until(condition: Callable[[], bool], timeout: float) -> bool:
+            self.wait_timeouts.append(timeout)
+            return real_wait_until(condition, timeout)
+
+        monkeypatch.setattr(slotimage, "_wait_until", recording_wait_until)
         monkeypatch.setattr(
             slotimage,
             "release_mount_point_copies",
@@ -694,9 +715,13 @@ class _FakeFuseUnmount:
         self.calls.append(list(argv))
         if "-uz" in argv:
             if not self.lazy_ok:
-                raise slotimage.ImageError("fusermount exited 1: Device or resource busy")
+                raise slotimage.ImageError(
+                    "fusermount exited 1: lazy detach busy refusal"
+                )
         elif not self.plain_ok:
-            raise slotimage.ImageError("fusermount exited 1: Device or resource busy")
+            raise slotimage.ImageError(
+                "fusermount exited 1: plain unmount busy (Device or resource busy)"
+            )
         self.table.clear()
         return ""
 
@@ -726,6 +751,12 @@ def test_fuse_unmount_falls_back_to_lazy_detach_when_busy(
     assert fake.calls[0][2] == str(fake.mount_point)
     assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "absent"
     assert not slotimage.is_mounted(fake.image, fake.mount_point)
+    # The plain refusal reported busy, so the fallback was reached
+    # after one immediate read-back, without polling the 60 s grace
+    # wait a timed-out call keeps (the busy fake cases once cost that
+    # wait each). The later 60 s read-back returns at once: its
+    # condition already holds.
+    assert fake.wait_timeouts[0] == 0
 
 
 def test_fuse_unmount_plain_success_never_detaches_lazily(
@@ -744,10 +775,16 @@ def test_fuse_unmount_refuses_when_the_lazy_detach_also_fails(
 ) -> None:
     fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=False, lazy_ok=False)
 
-    with pytest.raises(slotimage.ImageError, match="lazy-detach fallback failed too"):
+    with pytest.raises(slotimage.ImageError) as caught:
         slotimage.unmount(fake.image, fake.mount_point)
 
+    # Both failures are named, with their distinct texts: the refusal
+    # must not read as one attempt's error alone.
+    assert "plain unmount busy" in str(caught.value)
+    assert "lazy detach busy refusal" in str(caught.value)
+    assert "lazy-detach fallback failed too" in str(caught.value)
     assert fake.flags == ["-u", "-uz"]
+    assert fake.wait_timeouts == [0, 0]
     assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "fuse"
 
 
@@ -775,13 +812,343 @@ def test_fuse_unmount_lazy_detach_succeeds_while_the_server_lingers(
 
     fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=False, lazy_ok=True)
     fake.servers = [4242]
-    fake.servers_exit = False
+    fake.servers_exit_after = None
 
     assert slotimage.unmount(fake.image, fake.mount_point) == []
 
     assert fake.flags == ["-u", "-uz"]
     assert fake.released_copies == [fake.mount_point]
     assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "absent"
+    # The lazy path's second exit wait is the short 10 s one, not the
+    # plain path's 120 s: the server is expected to linger for its
+    # readers, and the table read-back already decided success.
+    assert fake.exit_waits == [10, 10]
+
+
+def test_fuse_unmount_plain_success_waits_for_a_slow_server_exit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The fake exit wait honors its timeout: a server needing 30 s
+    outlives the first 10 s wait, so the copies are released and the
+    plain path's 120 s wait is what lets the unmount succeed."""
+
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=True, lazy_ok=True)
+    fake.servers = [4242]
+    fake.servers_exit_after = 30.0
+
+    assert slotimage.unmount(fake.image, fake.mount_point) == []
+
+    assert fake.flags == ["-u"]
+    assert fake.exit_waits == [10, 120]
+    assert fake.released_copies == [fake.mount_point]
+    assert fake.servers == []
+
+
+class _FakeSlotHost:
+    """A fake host holding one FUSE slot image whose unmount is busy (#2965).
+
+    Both images are mounted in the fake table. The slot image's plain
+    unmount reports busy, its lazy detach succeeds, and its fuse2fs
+    lingers for the reader that held it -- the state every caller that
+    would change, move, or delete the image must refuse in. The state
+    image unmounts plainly. Everything else the lifecycle functions
+    consult (loop attachments, the offline tools, remounts, mount-point
+    renames) is inert or recorded, so the tests judge the quiescence
+    refusal and what it left untouched.
+    """
+
+    def __init__(self, tmp_path: Path) -> None:
+        directory = tmp_path / "slot-images" / "agent" / "s1"
+        directory.mkdir(parents=True)
+        location = tmp_path / "slots" / "s1"
+        location.mkdir(parents=True)
+        self.image = slotimage.SlotImage(
+            directory=directory,
+            slot="s1",
+            slot_type="agent",
+            location=location,
+            ceiling_bytes=1024,
+            state_ceiling_bytes=512,
+            backend="fuse",
+            created_at="2026-01-01T00:00:00+00:00",
+            phase="ready",
+        )
+        self.image.slot_image.write_bytes(b"s" * 1024)
+        self.image.state_image.write_bytes(b"t" * 512)
+        self.image.state_mount.mkdir()
+        slotimage._write_record(self.image)
+        self.table = [
+            slotimage.MountEntry(location, "fuse.ext4", str(self.image.slot_image)),
+            slotimage.MountEntry(
+                self.image.state_mount, "fuse.ext4", str(self.image.state_image)
+            ),
+        ]
+        self.servers: dict[Path, list[int]] = {self.image.slot_image: [4242]}
+        self.calls: list[list[str]] = []
+        self.run_calls: list[list[str]] = []
+        self.mount_calls: list[tuple[Path, Path]] = []
+        self.renames: list[tuple[Path, Path]] = []
+
+    def _run_on_host(
+        self, argv: list[str], *, anchor: Path | None = None, timeout: float = 120.0
+    ) -> str:
+        del anchor, timeout
+        self.calls.append(list(argv))
+        mount_point = Path(argv[-1])
+        if "-uz" not in argv and mount_point == self.image.location:
+            raise slotimage.ImageError(
+                "fusermount exited 1: plain unmount busy (Device or resource busy)"
+            )
+        self.table = [entry for entry in self.table if entry.mount_point != mount_point]
+        return ""
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(slotimage, "verification_table", lambda: list(self.table))
+        monkeypatch.setattr(slotimage, "_run_on_host", self._run_on_host)
+        monkeypatch.setattr(
+            slotimage, "_fuse_servers", lambda image: list(self.servers.get(image, []))
+        )
+        monkeypatch.setattr(slotimage, "_wait_for_exit", lambda pids, _timeout: not pids)
+        monkeypatch.setattr(slotimage, "_via_user_manager", lambda _anchor=None: False)
+        monkeypatch.setattr(slotimage, "DISCARD_STALE_COPIES", set())
+        monkeypatch.setattr(
+            slotimage,
+            "release_mount_point_copies",
+            lambda _mount_point, _anchor=None: None,
+        )
+        monkeypatch.setattr(
+            slotimage,
+            "image_attachments",
+            lambda image_file, mount_point=None, **_kwargs: slotimage.ImageAttachments(
+                image_file, mount_point, (), None, ()
+            ),
+        )
+
+        def recording_run(argv: list[str], **_kwargs: object) -> str:
+            self.run_calls.append(list(argv))
+            return ""
+
+        monkeypatch.setattr(slotimage, "_run", recording_run)
+
+        def recording_mount(
+            image_file: Path, mount_point: Path, _preference: str, *, fresh: bool = False
+        ) -> str:
+            del fresh
+            self.mount_calls.append((image_file, mount_point))
+            return "fuse"
+
+        monkeypatch.setattr(slotimage, "mount", recording_mount)
+
+        def recording_rename(source: Path, destination: Path, _anchor: Path | None = None) -> None:
+            self.renames.append((source, destination))
+
+        monkeypatch.setattr(slotimage, "rename_mount_point", recording_rename)
+
+        class _StubSubprocess:
+            TimeoutExpired = subprocess.TimeoutExpired
+
+            @staticmethod
+            def run(*_args: object, **_kwargs: object) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(args=[], returncode=1)
+
+        monkeypatch.setattr(slotimage, "subprocess", _StubSubprocess)
+
+    @property
+    def flags(self) -> list[str]:
+        return [call[1] for call in self.calls]
+
+
+def test_grow_refuses_before_truncate_while_the_fuse_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2965: a busy unmount's lingering server must not be resized under.
+
+    The lazy detach succeeds and the mount leaves the table, but the
+    server keeps its cached superblock; grow must refuse before the
+    truncate and the offline tools, with the image bytes unchanged.
+    """
+
+    host = _FakeSlotHost(tmp_path)
+    host.install(monkeypatch)
+    before = host.image.slot_image.read_bytes()
+    record_before = host.image.record_path.read_bytes()
+
+    with pytest.raises(slotimage.ImageError, match="still serves"):
+        slotimage.grow(host.image, 4096)
+
+    assert host.flags == ["-u", "-uz"]
+    assert host.image.slot_image.read_bytes() == before
+    assert host.image.slot_image.stat().st_size == 1024
+    assert host.run_calls == []
+    assert host.image.record_path.read_bytes() == record_before
+
+
+def test_grow_refuses_offline_while_a_server_lingers_unmounted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The offline guard itself sees the server: no mount, no loop
+    device, but a fuse2fs from an earlier lazy detach still serves the
+    image, so the truncate and tools are refused the same way."""
+
+    host = _FakeSlotHost(tmp_path)
+    host.install(monkeypatch)
+    host.table.clear()
+    before = host.image.slot_image.read_bytes()
+
+    with pytest.raises(slotimage.ImageError, match="still serves"):
+        slotimage.grow(host.image, 4096)
+
+    assert host.calls == []
+    assert host.image.slot_image.read_bytes() == before
+    assert host.run_calls == []
+
+
+def test_relocate_refuses_before_the_record_write_while_the_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2965: relocate must not half-move a slot whose remount would be
+    refused. The refusal lands after the unmount and before the moved
+    record: record and mount point stay where they were."""
+
+    host = _FakeSlotHost(tmp_path)
+    host.install(monkeypatch)
+    record_before = host.image.record_path.read_bytes()
+    destination = host.image.location.parent / "s1-moved"
+
+    with pytest.raises(slotimage.ImageError, match="still serves"):
+        slotimage.relocate(host.image, destination)
+
+    assert host.flags == ["-u", "-uz"]
+    assert host.image.record_path.read_bytes() == record_before
+    assert host.image.location.is_dir()
+    assert not destination.exists()
+    assert host.renames == []
+    assert host.mount_calls == []
+    assert slotimage.mount_state(host.image.slot_image, host.image.location)[0] == "absent"
+
+
+def test_destroy_refuses_before_unlink_while_the_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2965: destroy must not delete an image a lingering server still
+    serves its readers from. Nothing is unlinked or removed."""
+
+    host = _FakeSlotHost(tmp_path)
+    host.install(monkeypatch)
+
+    with pytest.raises(slotimage.ImageError, match="still serves"):
+        slotimage.destroy(host.image)
+
+    assert host.image.slot_image.exists()
+    assert host.image.state_image.exists()
+    assert host.image.record_path.exists()
+    assert host.image.location.is_dir()
+    assert host.image.state_mount.is_dir()
+    assert host.image.directory.is_dir()
+
+
+def test_discard_files_refuses_before_unlink_while_the_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2965: the convert path's discard gets the same quiescence guard
+    as destroy, before any image is unlinked."""
+
+    host = _FakeSlotHost(tmp_path)
+    host.install(monkeypatch)
+
+    with pytest.raises(slotimage.ImageError, match="still serves"):
+        slotimage.discard_files(host.image)
+
+    assert host.image.slot_image.exists()
+    assert host.image.state_image.exists()
+    assert host.image.record_path.exists()
+    assert host.image.state_mount.is_dir()
+    assert host.image.directory.is_dir()
+
+
+def test_mount_refuses_while_a_fuse_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pairing every refusal above relies on: after a lazy detach,
+    ``mount`` refuses a remount while the old server still serves the
+    image, so no second file system races its flush."""
+
+    fake = _fake_fuse_unmount(tmp_path, monkeypatch, plain_ok=True, lazy_ok=True)
+    fake.table.clear()
+    fake.servers = [4242]
+    monkeypatch.delenv("WRKSLOTS_IMAGE_BACKEND", raising=False)
+    monkeypatch.setattr(slotimage, "fuse_available", lambda: True)
+    fuse_mount_calls: list[tuple[Path, Path]] = []
+    monkeypatch.setattr(
+        slotimage,
+        "_fuse_mount",
+        lambda image_file, mount_point: fuse_mount_calls.append((image_file, mount_point)),
+    )
+
+    with pytest.raises(slotimage.ImageError, match="still serves"):
+        slotimage.mount(fake.image, fake.mount_point, "fuse")
+
+    assert fuse_mount_calls == []
+
+
+def test_image_unmount_message_refuses_the_remount_claim_while_a_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``image unmount`` must not promise the next command remounts a
+    slot whose fuse2fs still serves a lingering reader: it says the
+    remount is refused until the reader closes instead."""
+
+    import contextlib
+
+    host = _FakeSlotHost(tmp_path)
+    monkeypatch.setattr(imagecmd, "_config", lambda _args, **_kwargs: object())
+    monkeypatch.setattr(imagecmd, "_load_image", lambda _config, _type, _slot: host.image)
+    monkeypatch.setattr(cli, "_mutation_locks", lambda _config, _wait: contextlib.nullcontext())
+    monkeypatch.setattr(cli, "_assert_slot_unused", lambda _location: None)
+    monkeypatch.setattr(cli, "_refresh_owned_mounts", lambda _config: None)
+    monkeypatch.setattr(slotimage, "unmount", lambda _image, _point: [])
+    monkeypatch.setattr(
+        slotimage,
+        "fuse_servers",
+        lambda image_file: [4242] if image_file == host.image.slot_image else [],
+    )
+    args = argparse.Namespace(slot_type="agent", slot="s1", wait_lock=False)
+
+    with pytest.raises(cli.Refusal) as caught:
+        imagecmd._cmd_image_unmount(args)
+
+    assert "still serves" in str(caught.value)
+    assert "refuses to remount it until then" in str(caught.value)
+    assert "the next wrkslots command remounts it" not in str(caught.value)
+
+
+def test_convert_to_worktree_keep_original_refuses_while_a_server_lingers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The keep-original convert renames the image directory away after
+    unmounting; a lingering server gets the same refusal as destroy and
+    discard, before the rename, with the staging copy cleaned up."""
+
+    host = _FakeSlotHost(tmp_path)
+    monkeypatch.setattr(imagecmd, "_load_image", lambda _config, _type, _slot: host.image)
+    monkeypatch.setattr(slotimage, "copy_tree", lambda _source, _destination: None)
+    monkeypatch.setattr(slotimage, "unmount", lambda _image, _point: [])
+    monkeypatch.setattr(
+        slotimage,
+        "fuse_servers",
+        lambda image_file: [4242] if image_file == host.image.slot_image else [],
+    )
+    record = argparse.Namespace(slot_type="agent", slot="s1")
+
+    with pytest.raises(cli.Refusal, match="still serves"):
+        imagecmd._convert_to_worktree(
+            object(), record, host.image.location, keep_original=True  # type: ignore[arg-type]
+        )
+
+    assert host.image.directory.is_dir()
+    assert host.image.slot_image.exists()
+    assert not list(host.image.directory.parent.glob(".s1.convert-*"))
+    assert not list(host.image.directory.parent.glob(".s1.pre-worktree-image"))
 
 
 @pytest.mark.timeout(600)
@@ -795,12 +1162,15 @@ def test_fuse_unmount_with_an_open_reader_detaches_lazily(tmp_path: Path) -> Non
     # unmount outright. A coordinator box routes the unmount through the
     # user manager, where it works; without that routing this host cannot
     # unmount a FUSE mount from the test process at all (the lifecycle
-    # test above is limited the same way).
+    # test above is limited the same way). A slot's box cannot mount a
+    # slot image at all -- its mounts are private to it -- so it skips
+    # for that reason too, routed or not.
     status = Path("/proc/self/status").read_text(encoding="utf-8")
-    if "NoNewPrivs:\t1" in status and slotimage.box_kind() is None:
+    kind = slotimage.box_kind()
+    if kind == "slot" or ("NoNewPrivs:\t1" in status and kind != "coordinator"):
         pytest.skip(
-            "no-new-privs set and no coordinator-box routing: "
-            "setuid fusermount cannot unmount here"
+            "no-new-privs set or inside a slot box, with no coordinator-box "
+            "routing: setuid fusermount cannot unmount here"
         )
     image = tmp_path / "scratch.img"
     mount_point = tmp_path / "mnt"

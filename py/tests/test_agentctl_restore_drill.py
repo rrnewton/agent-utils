@@ -207,12 +207,19 @@ def _root_spellings(roots: Sequence[Path]) -> tuple[Path, ...]:
 
 
 def _fuse_mounts_under(roots: Sequence[Path]) -> list[slotimage.MountEntry]:
-    """FUSE mounts in ``/proc/self/mountinfo`` under ``roots``, deepest first."""
+    """FUSE mounts in the host table under ``roots``, deepest first.
+
+    Reads slotimage's verification table (the host's, not a box's own
+    possibly stale copy) with its cache forgotten first, so a mount an
+    unmount just released is never read back as still present, and a
+    mount made since the cache was read is never missed.
+    """
 
     spellings = _root_spellings(roots)
+    slotimage._forget_host_table()
     entries = [
         entry
-        for entry in slotimage.mount_table()
+        for entry in slotimage.verification_table()
         if entry.fstype.startswith("fuse")
         and any(
             entry.mount_point == root or root in entry.mount_point.parents
@@ -231,37 +238,88 @@ def _sweep_fuse_mounts(roots: Sequence[Path]) -> list[str]:
     Only mounts under the caller's own roots are touched. The returned
     lines name each mount point still present afterwards, so a caller can
     fail with the leak named.
+
+    No per-mount or per-scan failure escapes (#2965
+    restore-drill-fuse-teardown): a ``fusermount -uz`` that times out, an
+    unmount that raises, and a mount scan that raises (a supervised
+    mountinfo read can fail as ``SupervisedFailure``, which is neither
+    ``ImageError`` nor ``OSError``) are each caught where they occur, the
+    remaining mounts are still processed, and the sweep returns the
+    mounts it last saw rather than stopping unnamed. A scan that fails
+    before any mount was seen returns the scan failure itself, so the
+    caller still fails with the roots named instead of passing blind.
     """
 
+    remaining: dict[Path, slotimage.MountEntry] = {}
+    scan_problem: str | None = None
+
+    def scan() -> list[slotimage.MountEntry] | None:
+        nonlocal scan_problem
+        try:
+            return _fuse_mounts_under(roots)
+        except Exception as exc:
+            scan_problem = (
+                f"scanning FUSE mounts under {', '.join(map(str, roots))}: {exc}"
+            )
+            return None
+
+    def still_present(entry: slotimage.MountEntry) -> bool:
+        entries = scan()
+        if entries is None:
+            return True
+        return entry.mount_point in {found.mount_point for found in entries}
+
     for _pass in range(3):
-        entries = _fuse_mounts_under(roots)
+        entries = scan()
+        if entries is None:
+            break
         if not entries:
             return []
+        remaining = {entry.mount_point: entry for entry in entries}
         for entry in entries:
-            source = Path(entry.source)
-            if os.path.isabs(entry.source) and source.exists():
+            try:
+                source = Path(entry.source)
+                if os.path.isabs(entry.source) and source.exists():
+                    try:
+                        slotimage.unmount(source, entry.mount_point)
+                    except Exception:
+                        pass
+                slotimage._forget_host_table()
+                if not still_present(entry):
+                    remaining.pop(entry.mount_point, None)
+                    continue
                 try:
-                    slotimage.unmount(source, entry.mount_point)
-                except (slotimage.ImageError, OSError):
-                    pass
-            slotimage._forget_host_table()
-            if entry.mount_point in {
-                found.mount_point for found in _fuse_mounts_under(roots)
-            }:
-                subprocess.run(
-                    [
-                        shutil.which("fusermount") or "fusermount",
-                        "-uz",
-                        str(entry.mount_point),
-                    ],
-                    capture_output=True,
-                    check=False,
-                    timeout=120,
-                )
-    return [
+                    subprocess.run(
+                        [
+                            shutil.which("fusermount") or "fusermount",
+                            "-uz",
+                            str(entry.mount_point),
+                        ],
+                        capture_output=True,
+                        check=False,
+                        timeout=120,
+                    )
+                except Exception:
+                    continue
+                if not still_present(entry):
+                    remaining.pop(entry.mount_point, None)
+            except Exception:
+                continue
+        if not remaining:
+            return []
+    entries = scan()
+    if entries is not None:
+        return [
+            f"{entry.mount_point} ({entry.fstype} from {entry.source})"
+            for entry in entries
+        ]
+    lines = [
         f"{entry.mount_point} ({entry.fstype} from {entry.source})"
-        for entry in _fuse_mounts_under(roots)
+        for entry in remaining.values()
     ]
+    if not lines and scan_problem is not None:
+        lines = [f"{scan_problem}; FUSE mounts there could not be verified"]
+    return lines
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -270,7 +328,7 @@ def _drill_session_mount_sweep(
 ) -> Iterator[None]:
     """Session-end regression check: no drill FUSE mount survives the suite.
 
-    Scans ``/proc/self/mountinfo`` for FUSE mounts under every root this
+    Scans the host mount table for FUSE mounts under every root this
     session used (the tracked drill roots and the session's tmp base),
     unmounts leftovers under those roots, and fails the session naming any
     mount point that remains.
@@ -796,13 +854,17 @@ class Drill:
         for slot in list(self.image_slots):
             try:
                 self.wrkslots_project("image", "unmount", slot, timeout=300)
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except Exception as exc:
                 problems.append(f"unmounting image slot {slot}: {exc}")
         try:
             problems.extend(
                 f"FUSE mount remains: {line}" for line in _sweep_fuse_mounts([self.root])
             )
-        except (slotimage.ImageError, OSError) as exc:
+        except Exception as exc:
+            # The sweep catches its own per-mount failures; this backstop
+            # keeps anything unforeseen (a supervised scan failure is
+            # neither ImageError nor OSError) from escaping teardown and
+            # skipping the steps after the sweep.
             problems.append(f"sweeping FUSE mounts under {self.root}: {exc}")
         return problems
 
@@ -859,10 +921,16 @@ class Drill:
             previous = self._previous_sigterm
             self._restore_sigterm_handler()
             if callable(previous):
-                previous(signum, frame)
-            else:
-                signal.signal(signal.SIGTERM, signal.SIG_DFL)
-                os.kill(os.getpid(), signum)
+                try:
+                    previous(signum, frame)
+                except Exception:
+                    pass
+            # A callable previous handler that returns must not swallow
+            # the signal: the drill promised to terminate as signalled,
+            # so restore the default disposition and re-raise regardless
+            # of what the previous handler chose to do.
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
 
     def close(self) -> None:
         """Leave no process, socket, session or mount behind; assert it.
@@ -878,8 +946,15 @@ class Drill:
             return
         self._closed = True
         problems: list[str] = []
-        names = self._lane_names()
+        names: list[str] = []
         try:
+            # Listing the lanes is inside the guarded region: an iterdir
+            # failure here must not skip the unmount sweep or leak the
+            # SIGTERM handler (#2965 restore-drill-fuse-teardown).
+            try:
+                names = self._lane_names()
+            except Exception as exc:
+                problems.append(f"listing drill lanes: {exc}")
             try:
                 self._kill_harnesses()
             except Exception as exc:
@@ -902,6 +977,8 @@ class Drill:
         finally:
             try:
                 problems.extend(self._unmount_tracked())
+            except Exception as exc:
+                problems.append(f"unmounting tracked FUSE mounts: {exc}")
             finally:
                 self._restore_sigterm_handler()
         if self._session_created:
@@ -932,7 +1009,7 @@ class Drill:
                 problems.append(f"stub harness {name} (pid {pid}) still running")
         try:
             remaining = _fuse_mounts_under([self.root])
-        except (slotimage.ImageError, OSError) as exc:
+        except Exception as exc:
             problems.append(f"scanning FUSE mounts under {self.root}: {exc}")
             remaining = []
         problems.extend(
@@ -1266,13 +1343,18 @@ def test_drill_failing_test_leaves_no_fuse_mount(
 
     root = tmp_path / "drill"
     root.mkdir()
+    previous_handler = signal.getsignal(signal.SIGTERM)
     with pytest.raises(failure):
         with Drill(root, slot_representation="image") as drill:
             drill.create_slot("slot01", "slotlane")
             assert "slot01" in drill.image_slots
             assert _fuse_mounts_under([root]), "image slot mount not visible"
+            assert signal.getsignal(signal.SIGTERM) == drill._handle_sigterm
             raise failure("forced failure after mount")
     assert _fuse_mounts_under([root]) == []
+    # Teardown restored whatever handler preceded the drill, even on
+    # the failure path.
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
 
 
 def test_session_mount_sweep_catches_a_deliberate_leak(tmp_path: Path) -> None:
@@ -1296,7 +1378,10 @@ def test_session_mount_sweep_catches_a_deliberate_leak(tmp_path: Path) -> None:
     descriptor: int | None = None
     try:
         leaked = _fuse_mounts_under([root])
-        assert [entry.mount_point for entry in leaked], "leak not mounted"
+        # The fail-naming path, proven exactly: the scan the session
+        # check would fail on names this scratch mount point, not
+        # merely some mount.
+        assert [entry.mount_point for entry in leaked] == [mount_point]
         # Hold a reader open across the sweep: the plain unmount refuses
         # a busy mount, so only the lazy-detach fallback can release it,
         # and the image must then report not mounted.
@@ -1311,6 +1396,255 @@ def test_session_mount_sweep_catches_a_deliberate_leak(tmp_path: Path) -> None:
         if descriptor is not None:
             os.close(descriptor)
         _sweep_fuse_mounts([root])
+
+
+def _bare_drill(root: Path) -> Drill:
+    """A Drill with only its teardown state: no server, lanes, or mounts.
+
+    The close/signal/sweep guards are exercised against this, with the
+    pieces they consult stubbed per test, so a teardown-ordering proof
+    needs no terminal server or mounted image.
+    """
+
+    drill = object.__new__(Drill)
+    drill.root = root
+    drill.registry = root / "registry"
+    drill.server = None
+    drill._server_log = None
+    drill.image_slots = []
+    drill._closed = False
+    drill._session_created = False
+    drill._handling_signal = False
+    drill._sigterm_installed = False
+    drill._previous_sigterm = None
+    drill.home = None
+    drill.session = "bare"
+    return drill
+
+
+def test_drill_close_lane_listing_failure_still_unmounts_and_restores_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2965: a ``_lane_names`` failure in close() must not skip the
+    unmount sweep or leak the SIGTERM handler. The failure is collected
+    and named, the sweep runs, the handler is restored, and the steps
+    after the sweep still run."""
+
+    root = tmp_path / "drill"
+    root.mkdir()
+    drill = _bare_drill(root)
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    drill._install_sigterm_handler()
+    assert signal.getsignal(signal.SIGTERM) == drill._handle_sigterm
+    swept: list[bool] = []
+    session_checked: list[bool] = []
+
+    def recording_unmount() -> list[str]:
+        swept.append(True)
+        return []
+
+    def recording_socket() -> None:
+        session_checked.append(True)
+
+    monkeypatch.setattr(drill, "_unmount_tracked", recording_unmount)
+    monkeypatch.setattr(drill, "_session_socket", recording_socket)
+
+    def raising_lane_names() -> list[str]:
+        raise OSError("iterdir exploded")
+
+    monkeypatch.setattr(drill, "_lane_names", raising_lane_names)
+
+    with pytest.raises(AssertionError, match="iterdir exploded"):
+        drill.close()
+
+    assert swept == [True]
+    assert session_checked == [True]
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
+
+
+def test_drill_close_unmount_failure_still_restores_and_continues(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A sweep failure escaping ``_unmount_tracked`` is collected, not
+    propagated: the handler is restored and the remaining teardown
+    steps (the session check) still run."""
+
+    from wrkslots import supervise
+
+    root = tmp_path / "drill"
+    root.mkdir()
+    drill = _bare_drill(root)
+    previous_handler = signal.getsignal(signal.SIGTERM)
+    drill._install_sigterm_handler()
+    session_checked: list[bool] = []
+
+    def recording_socket() -> None:
+        session_checked.append(True)
+
+    monkeypatch.setattr(drill, "_session_socket", recording_socket)
+
+    def failing_unmount() -> list[str]:
+        raise supervise.SupervisedFailure("mountinfo read timed out")
+
+    monkeypatch.setattr(drill, "_unmount_tracked", failing_unmount)
+
+    with pytest.raises(AssertionError, match="mountinfo read timed out"):
+        drill.close()
+
+    assert session_checked == [True]
+    assert signal.getsignal(signal.SIGTERM) == previous_handler
+
+
+def test_unmount_tracked_sweep_failure_is_collected_not_raised(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``_unmount_tracked`` turns a sweep escape into a named problem
+    (a supervised scan failure is neither ImageError nor OSError), so
+    close()'s remaining steps are never skipped by it."""
+
+    from wrkslots import supervise
+
+    root = tmp_path / "drill"
+    root.mkdir()
+    drill = _bare_drill(root)
+
+    def failing_sweep(_roots: Sequence[Path]) -> list[str]:
+        raise supervise.SupervisedFailure("mountinfo read timed out")
+
+    monkeypatch.setattr(sys.modules[__name__], "_sweep_fuse_mounts", failing_sweep)
+
+    problems = drill._unmount_tracked()
+
+    assert problems == [
+        f"sweeping FUSE mounts under {root}: mountinfo read timed out"
+    ]
+
+
+def test_drill_sigterm_callable_previous_returning_still_terminates_as_signalled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A previous SIGTERM handler that returns must not swallow the
+    signal: after the sweep and the previous handler, the default
+    disposition is restored and the process re-kills itself."""
+
+    drill = _bare_drill(tmp_path)
+    calls: list[str] = []
+
+    def previous(signum: int, _frame: FrameType | None) -> None:
+        calls.append(f"previous:{signum}")
+
+    drill._previous_sigterm = previous
+    drill._sigterm_installed = True
+    monkeypatch.setattr(drill, "_kill_harnesses", lambda: calls.append("kill"))
+
+    def recording_unmount() -> list[str]:
+        calls.append("unmount")
+        return []
+
+    monkeypatch.setattr(drill, "_unmount_tracked", recording_unmount)
+    signal_calls: list[tuple[int, object]] = []
+    monkeypatch.setattr(
+        signal, "signal", lambda sig, handler: signal_calls.append((sig, handler))
+    )
+    kill_calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(os, "kill", lambda pid, sig: kill_calls.append((pid, sig)))
+
+    drill._handle_sigterm(signal.SIGTERM, None)
+
+    assert calls == ["kill", "unmount", f"previous:{signal.SIGTERM}"]
+    assert signal_calls[-1] == (signal.SIGTERM, signal.SIG_DFL)
+    assert kill_calls == [(os.getpid(), signal.SIGTERM)]
+
+
+def test_sweep_timeout_on_one_mount_still_processes_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2965: a ``fusermount -uz`` timeout is caught per mount. The
+    other mount is still released, and the sweep returns the timed-out
+    mount's name instead of escaping unnamed."""
+
+    root = tmp_path / "sweep"
+    root.mkdir()
+    image_a = root / "a.img"
+    image_b = root / "b.img"
+    image_a.write_bytes(b"")
+    image_b.write_bytes(b"")
+    point_a = root / "mnt-a"
+    point_b = root / "mnt-b"
+    table = {
+        point_a: slotimage.MountEntry(point_a, "fuse.ext4", str(image_a)),
+        point_b: slotimage.MountEntry(point_b, "fuse.ext4", str(image_b)),
+    }
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_fuse_mounts_under",
+        lambda _roots: sorted(table.values(), key=lambda e: str(e.mount_point)),
+    )
+
+    def refusing_unmount(_image: Path, _point: Path) -> list[str]:
+        raise slotimage.ImageError("unmount refused")
+
+    monkeypatch.setattr(slotimage, "unmount", refusing_unmount)
+    fusermount_calls: list[Path] = []
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        point = Path(argv[-1])
+        fusermount_calls.append(point)
+        if point == point_a:
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=120)
+        table.pop(point, None)
+        return subprocess.CompletedProcess(args=argv, returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    remaining = _sweep_fuse_mounts([root])
+
+    # The timed-out mount did not stop the sweep: the next mount was
+    # attempted in the same pass (later passes retry the timed-out one).
+    assert fusermount_calls[:2] == [point_a, point_b]
+    assert fusermount_calls.count(point_b) == 1
+    assert remaining == [f"{point_a} (fuse.ext4 from {image_a})"]
+
+
+def test_sweep_scan_failure_returns_the_last_seen_mount_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2965: a mount scan raising ``SupervisedFailure`` mid-sweep does
+    not escape or stop the sweep unnamed: the mounts last seen are
+    returned, so the session check fails naming them."""
+
+    from wrkslots import supervise
+
+    root = tmp_path / "sweep"
+    root.mkdir()
+    image = root / "scratch.img"
+    image.write_bytes(b"")
+    point = root / "mnt"
+    entry = slotimage.MountEntry(point, "fuse.ext4", str(image))
+    scans = 0
+
+    def flaky_scan(_roots: Sequence[Path]) -> list[slotimage.MountEntry]:
+        nonlocal scans
+        scans += 1
+        if scans == 1:
+            return [entry]
+        raise supervise.SupervisedFailure("mountinfo read timed out")
+
+    monkeypatch.setattr(sys.modules[__name__], "_fuse_mounts_under", flaky_scan)
+
+    def refusing_unmount(_image: Path, _point: Path) -> list[str]:
+        raise slotimage.ImageError("unmount refused")
+
+    monkeypatch.setattr(slotimage, "unmount", refusing_unmount)
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda argv, **_kwargs: subprocess.CompletedProcess(args=argv, returncode=0),
+    )
+
+    remaining = _sweep_fuse_mounts([root])
+
+    assert remaining == [f"{point} (fuse.ext4 from {image})"]
 
 
 _SIGTERM_CHILD = """

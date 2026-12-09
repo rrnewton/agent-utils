@@ -1397,6 +1397,18 @@ def _fuse_servers(image_file: Path) -> list[int]:
     return found
 
 
+def fuse_servers(image_file: Path) -> list[int]:
+    """PIDs of fuse2fs processes still serving ``image_file``.
+
+    Non-empty after an unmount means a lazy detach left the server alive
+    for its readers (#2965 restore-drill-fuse-teardown): the image is
+    unmounted, but it must not be copied, changed, or remounted until
+    those readers close and the server exits.
+    """
+
+    return _fuse_servers(image_file)
+
+
 def _wait_for_exit(pids: Sequence[int], timeout: float) -> bool:
     """Wait until every process in ``pids`` has exited; False on timeout.
 
@@ -1520,6 +1532,41 @@ def sole_file_system_doubt(image_file: Path, mount_point: Path) -> str | None:
     return f"the image is not mounted there: {detail}"
 
 
+def _reports_busy(error: ImageError) -> bool:
+    """Whether a ``fusermount`` refusal reports the mount busy (EBUSY).
+
+    fusermount renders EBUSY as "Device or resource busy". A busy mount
+    stays mounted until its readers close, so waiting for it to leave the
+    table on its own only delays the lazy detach (or the refusal); every
+    other failure keeps the grace wait, because a timed-out call's mount
+    may still be leaving.
+    """
+
+    return "busy" in str(error).lower()
+
+
+def _refuse_while_fuse_servers_linger(image_file: Path, action: str) -> None:
+    """Refuse ``action`` while a fuse2fs still serves ``image_file``.
+
+    A lazy detach (#2965 restore-drill-fuse-teardown) leaves the server
+    alive for readers that already hold the file system, with its cached
+    superblock unwritten. Anything that would change, move, or delete the
+    image file, or mount it again, must wait for those readers to close:
+    the server's flush would race the change, and a reader would keep a
+    ghost file system on a deleted image. Detection is the remount
+    guard's own (:func:`_fuse_servers`). The refusal is retryable: once
+    the readers close and the server exits, the same action proceeds.
+    """
+
+    servers = _fuse_servers(image_file)
+    if servers:
+        raise ImageError(
+            f"a fuse2fs process ({', '.join(map(str, servers))}) still serves {image_file} "
+            f"after its unmount (a reader holds the file system after a lazy detach); "
+            f"refusing to {action} until those readers close and the server exits; retry then"
+        )
+
+
 def _fusermount_unmount(mount_point: Path, anchor: Path | None, *, lazy: bool) -> None:
     """One ``fusermount`` attempt against ``mount_point``, on the host.
 
@@ -1552,7 +1599,11 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
     teardown is never refused by a lingering reader. Success is decided by
     the mount leaving the table: after a lazy detach the server may outlive
     the unmount while its readers finish, and :func:`mount` refuses a remount
-    for exactly as long, so no write can race the old server's flush.
+    for exactly as long, so no write can race the old server's flush. The
+    same quiescence binds every caller that would change, move, or delete
+    the image after unmounting it (:func:`grow`, :func:`relocate`,
+    :func:`destroy`, :func:`discard_files`): each refuses while a server
+    still lingers, before it touches the image file.
 
     A copy of the mount in another mount namespace keeps the loop device bound
     after the host unmount. It is released by replacing the empty mount-point
@@ -1601,7 +1652,13 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
         try:
             _fusermount_unmount(mount_point, image_file.parent, lazy=False)
         except ImageError as plain_error:
-            _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
+            # A busy refusal stays mounted until its readers close, so it
+            # gets one immediate read-back instead of the 60 s grace wait
+            # a timed-out call (whose mount may still be leaving) keeps.
+            _wait_until(
+                lambda: not is_mounted(image_file, mount_point),
+                0 if _reports_busy(plain_error) else 60,
+            )
             if is_mounted(image_file, mount_point):
                 # Busy (#2965 restore-drill-fuse-teardown): a reader still
                 # holds the file system, so the plain unmount was refused.
@@ -1610,7 +1667,10 @@ def unmount(image_file: Path, mount_point: Path) -> list[str]:
                 try:
                     _fusermount_unmount(mount_point, image_file.parent, lazy=True)
                 except ImageError as lazy_error:
-                    _wait_until(lambda: not is_mounted(image_file, mount_point), 60)
+                    _wait_until(
+                        lambda: not is_mounted(image_file, mount_point),
+                        0 if _reports_busy(lazy_error) else 60,
+                    )
                     if is_mounted(image_file, mount_point):
                         raise ImageError(
                             f"unmounting {mount_point} failed ({plain_error}); "
@@ -1802,8 +1862,14 @@ def relocate(image: SlotImage, destination: Path) -> SlotImage:
     """Move a mounted slot image from its location to ``destination``.
 
     A mount point cannot be renamed, so this unmounts, renames the now-empty
-    directory, records the new location, and mounts again. The unmount fails
-    while anything still uses the file system, which is the correct refusal.
+    directory, records the new location, and mounts again. A reader still
+    holding the file system no longer refuses the unmount itself (it
+    detaches lazily, #2965 restore-drill-fuse-teardown), so the refusal
+    moved: after the unmount, before the moved record is written or the
+    mount point renamed, this refuses while a fuse2fs still serves the
+    image. The slot is then unmounted where it was, record and mount point
+    untouched, and a retry once the readers close completes the move --
+    never half-relocated with a remount the lingering server would refuse.
 
     While the image's stale copy is being discarded (:data:`DISCARD_STALE_COPIES`,
     or the image is already in :data:`DISCARD_PHASE`), its record enters that
@@ -1831,6 +1897,9 @@ def relocate(image: SlotImage, destination: Path) -> SlotImage:
         image = dataclasses.replace(image, phase=DISCARD_PHASE)
         _write_record(image)
     unmount(image.slot_image, source)
+    _refuse_while_fuse_servers_linger(
+        image.slot_image, "relocate it (record the move, rename its mount point, and remount it)"
+    )
     if discarding:
         # A released loop device is detached asynchronously; give it a moment
         # (unmount waits only outside a coordinator box) before judging.
@@ -1863,7 +1932,11 @@ def destroy(image: SlotImage, *, allow_content: bool = False) -> None:
     """Unmount and delete a slot's images, then remove its mount point.
 
     Refuses while the slot image still holds anything but mkfs residue, unless
-    ``allow_content`` is set by a caller that has already salvaged it.
+    ``allow_content`` is set by a caller that has already salvaged it. It
+    also refuses while a fuse2fs still serves either image after its
+    unmount (a lazy detach's lingering reader, #2965
+    restore-drill-fuse-teardown): deleting the image under that server
+    would leave the reader a ghost file system.
 
     While the image's stale copy is being discarded, its record enters
     :data:`DISCARD_PHASE` after that check and before anything is unmounted,
@@ -1891,6 +1964,12 @@ def destroy(image: SlotImage, *, allow_content: bool = False) -> None:
             _write_record(image)
     unmount(image.state_image, image.state_mount)
     unmount(image.slot_image, image.location)
+    # A lazy detach may leave a server serving readers on an image this
+    # is about to delete (#2965): refuse while it lingers, before the
+    # mount point is removed or any image unlinked, so no reader keeps a
+    # ghost file system on a deleted image.
+    _refuse_while_fuse_servers_linger(image.state_image, "delete its images")
+    _refuse_while_fuse_servers_linger(image.slot_image, "delete its images")
     if image.location.exists() and not image.location.is_symlink():
         if any(image.location.iterdir()):
             raise ImageError(f"slot mount point {image.location} has content on the host side")
@@ -1979,7 +2058,13 @@ def trim(image: SlotImage) -> list[str]:
 
 
 def grow(image: SlotImage, new_ceiling_bytes: int) -> SlotImage:
-    """Raise the slot image's ceiling (a larger sparse size), online if possible."""
+    """Raise the slot image's ceiling (a larger sparse size), online if possible.
+
+    The FUSE path grows offline, so it refuses before truncating the file
+    while a fuse2fs still serves the image after its unmount (a lazy
+    detach's lingering reader, #2965 restore-drill-fuse-teardown): the
+    server's cached superblock must not write back over a resized file.
+    """
 
     current = os.stat(image.slot_image).st_size
     if new_ceiling_bytes <= current:
@@ -2012,14 +2097,18 @@ def grow(image: SlotImage, new_ceiling_bytes: int) -> SlotImage:
 
 
 def _refuse_offline_tools_while_attached(image_file: Path) -> None:
-    """Refuse e2fsck or resize2fs on an image file any loop device may still hold.
+    """Refuse e2fsck or resize2fs on an image file still held open elsewhere.
 
     Those tools check only this namespace's mounts, by path. A copy of a mount
     in another namespace keeps a superblock open on the image; changing the
     file under it, and later letting that superblock write itself back, would
-    corrupt the image.
+    corrupt the image. A fuse2fs left serving readers by a lazy detach
+    (#2965 restore-drill-fuse-teardown) holds the same cached superblock
+    with no loop device and no mount in any table, so it refuses too,
+    before the caller truncates the file.
     """
 
+    _refuse_while_fuse_servers_linger(image_file, "change it offline (e2fsck/resize2fs)")
     found = image_attachments(image_file)
     if found.devices:
         raise ImageError(
@@ -2040,10 +2129,16 @@ def discard_files(image: SlotImage) -> None:
 
     Only for callers that have already copied the slot's content elsewhere (the
     convert-to-worktree path). The mount point itself is left to the caller.
+    Like :func:`destroy`, it refuses while a fuse2fs still serves either
+    image after its unmount (#2965 restore-drill-fuse-teardown): the copy
+    was proven against the mounted file system, and a lingering reader's
+    server must not be left serving a deleted image.
     """
 
     unmount(image.state_image, image.state_mount)
     unmount(image.slot_image, image.location)
+    _refuse_while_fuse_servers_linger(image.state_image, "delete its images")
+    _refuse_while_fuse_servers_linger(image.slot_image, "delete its images")
     for path in (image.slot_image, image.state_image, image.record_path):
         try:
             path.unlink()
