@@ -95,7 +95,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hash};
 use std::ops::Range;
-use std::sync::{LazyLock, Mutex, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 
 use comrak::arena_tree::NodeEdge;
 use comrak::nodes::{AstNode, ListType, NodeList, NodeValue};
@@ -1083,6 +1083,9 @@ struct RenderedBody {
     channel: Option<String>,
     /// The thread-name stamp this body was drawn under ([`crate::pr_names::stamp`]).
     names_stamp: u64,
+    /// The document-prefixes stamp it was drawn under (`#2820`): a body marked
+    /// under other prefixes is never served.
+    prefixes_stamp: u64,
     html: String,
 }
 
@@ -1097,6 +1100,7 @@ impl RenderedBody {
         profiles: Option<&str>,
         channel: Option<&str>,
         names_stamp: u64,
+        prefixes_stamp: u64,
     ) -> bool {
         self.markup == markup
             && self.rule == rule
@@ -1105,6 +1109,7 @@ impl RenderedBody {
             && self.profiles.as_deref() == profiles
             && self.channel.as_deref() == channel
             && self.names_stamp == names_stamp
+            && self.prefixes_stamp == prefixes_stamp
     }
 
     /// What the entry holds, counted generously: its strings, its mentions, and a fixed allowance
@@ -1173,20 +1178,39 @@ impl RenderCache {
         let key = self.key(text, markup, rule, mentions, profiles, channel);
         let names_stamp =
             crate::pr_names::stamp() ^ crate::short_refs::thread_slugs_stamp().rotate_left(32);
+        let prefixes_stamp = document_prefixes().stamp();
         let mut generations = self
             .generations
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(found) = generations.young.get(&key).and_then(|bodies| {
-            bodies
-                .iter()
-                .find(|body| body.is(text, markup, rule, mentions, profiles, channel, names_stamp))
+            bodies.iter().find(|body| {
+                body.is(
+                    text,
+                    markup,
+                    rule,
+                    mentions,
+                    profiles,
+                    channel,
+                    names_stamp,
+                    prefixes_stamp,
+                )
+            })
         }) {
             return Some(found.html.clone());
         }
         let bodies = generations.old.get_mut(&key)?;
         let at = bodies.iter().position(|body| {
-            body.is(text, markup, rule, mentions, profiles, channel, names_stamp)
+            body.is(
+                text,
+                markup,
+                rule,
+                mentions,
+                profiles,
+                channel,
+                names_stamp,
+                prefixes_stamp,
+            )
         })?;
         let body = bodies.swap_remove(at);
         let html = body.html.clone();
@@ -1228,6 +1252,7 @@ impl RenderCache {
             channel: channel.map(str::to_owned),
             names_stamp: crate::pr_names::stamp()
                 ^ crate::short_refs::thread_slugs_stamp().rotate_left(32),
+            prefixes_stamp: document_prefixes().stamp(),
             html: html.to_owned(),
         };
         self.generations
@@ -1249,6 +1274,7 @@ impl Generations {
                 body.profiles.as_deref(),
                 body.channel.as_deref(),
                 body.names_stamp,
+                body.prefixes_stamp,
             )
         }) {
             return;
@@ -1518,7 +1544,9 @@ fn mark_message_links(html: &str) -> String {
         }
         // A recognized document link is marked for the page to open in-app
         // (reply 220); the address is untouched, as for message links.
-        if let Some(doc) = crate::documents::recognize_url(&href, None, &[]) {
+        if let Some(doc) =
+            crate::documents::recognize_url(&href, None, &document_prefixes().paste_url_prefixes)
+        {
             out.push_str(&format!(" data-doc=\"{}\"", doc.key));
         }
         rest = &rest[end + 1..];
@@ -2546,6 +2574,73 @@ pub fn single_newline() -> SingleNewline {
     } else {
         SingleNewline::Soft
     }
+}
+
+/// The configured addresses under which a link in a message is a document for
+/// the in-app reader, by kind (`#2820 vibe-talk-paste-links-not-in-app`). A later
+/// kind with its own prefixes joins this struct and feeds the same install,
+/// never a second list. The real prefixes live in deployment configuration only.
+#[derive(Clone, Debug, Default)]
+pub struct DocumentPrefixes {
+    /// `[documents] paste_url_prefixes`: under these, a paste id names a document.
+    pub paste_url_prefixes: Vec<String>,
+}
+
+impl DocumentPrefixes {
+    /// What a rendered body was drawn under, for the render cache's identity.
+    fn stamp(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.paste_url_prefixes.hash(&mut hasher);
+        std::hash::Hasher::finish(&hasher)
+    }
+}
+
+static DOCUMENT_PREFIXES: LazyLock<RwLock<Arc<DocumentPrefixes>>> = LazyLock::new(RwLock::default);
+
+/// Mark document links in every body rendered after this by `prefixes`, as
+/// `[documents]` configures them. Called once at startup, beside the other
+/// render installs; without it no paste link is ever marked, which was the bug.
+pub fn set_document_prefixes(prefixes: DocumentPrefixes) {
+    *DOCUMENT_PREFIXES
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = Arc::new(prefixes);
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_DOCUMENT_PREFIXES: std::cell::RefCell<Option<Arc<DocumentPrefixes>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// This thread marks documents by a test's own prefixes until the guard drops.
+#[cfg(test)]
+pub(crate) struct DocumentPrefixesGuard(Option<Arc<DocumentPrefixes>>);
+
+#[cfg(test)]
+impl DocumentPrefixesGuard {
+    pub(crate) fn set(prefixes: DocumentPrefixes) -> Self {
+        Self(TEST_DOCUMENT_PREFIXES.with(|cell| cell.replace(Some(Arc::new(prefixes)))))
+    }
+}
+
+#[cfg(test)]
+impl Drop for DocumentPrefixesGuard {
+    fn drop(&mut self) {
+        TEST_DOCUMENT_PREFIXES.with(|cell| *cell.borrow_mut() = self.0.take());
+    }
+}
+
+/// The configured prefixes. See [`set_document_prefixes`].
+#[must_use]
+pub fn document_prefixes() -> Arc<DocumentPrefixes> {
+    #[cfg(test)]
+    if let Some(prefixes) = TEST_DOCUMENT_PREFIXES.with(|cell| cell.borrow().clone()) {
+        return prefixes;
+    }
+    DOCUMENT_PREFIXES
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// The rule one body is drawn with. Today the configured rule for every body; the place for a
@@ -6963,7 +7058,8 @@ mod repair_review_tests {
 /// mark reaches the page on every way of writing a link, and nowhere else.
 #[cfg(test)]
 mod message_link_tests {
-    use super::{headed_body, to_html, Markup};
+    use super::references::{ReferenceLinkRule, ReferenceLinks, ReferenceLinksGuard};
+    use super::{headed_body, to_html, DocumentPrefixes, DocumentPrefixesGuard, Markup};
 
     const LINK: &str = r#"target="_blank" rel="noopener noreferrer nofollow""#;
     const PERMALINK: &str = "https://acme.slack.com/archives/C0123ABCDE/p1700000000000100";
@@ -7135,6 +7231,93 @@ mod message_link_tests {
         assert!(
             html.contains("data-doc=\"github:octo/widgets@main:docs/guide.md\""),
             "{html}"
+        );
+    }
+
+    /// `#2820 vibe-talk-paste-links-not-in-app`: the configured paste prefixes
+    /// reach the message renderer, so a bridge post's paste links open in-app.
+    fn paste_prefixes() -> DocumentPrefixesGuard {
+        DocumentPrefixesGuard::set(DocumentPrefixes {
+            paste_url_prefixes: vec!["https://paste.example/intern/paste/".to_owned()],
+        })
+    }
+
+    #[test]
+    fn a_bridge_posts_paste_links_are_marked_for_the_reader() {
+        let _prefixes = paste_prefixes();
+        let text = "Reports:\n\
+             • [https://paste.example/intern/paste/P123456/](https://paste.example/intern/paste/P123456/)\n\
+             • [https://paste.example/intern/paste/P234567/](https://paste.example/intern/paste/P234567/)\n\
+             • [https://paste.example/intern/paste/P345678/](https://paste.example/intern/paste/P345678/)";
+        let html = to_html(text, Markup::Slack);
+        for id in ["P123456", "P234567", "P345678"] {
+            assert!(
+                html.contains(&format!(
+                    "href=\"https://paste.example/intern/paste/{id}/\" data-doc=\"paste:{id}\""
+                )),
+                "{id} unmarked or its address touched: {html}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_way_of_writing_a_paste_is_marked_and_code_is_not() {
+        let _prefixes = paste_prefixes();
+        let slack = to_html(
+            "see <https://paste.example/intern/paste/P123456/|the report>",
+            Markup::Slack,
+        );
+        assert!(slack.contains("data-doc=\"paste:P123456\""), "{slack}");
+        let bare = to_html(
+            "The report is here: https://paste.example/intern/paste/P123456. Read it.",
+            Markup::Slack,
+        );
+        assert!(
+            bare.contains(
+                "href=\"https://paste.example/intern/paste/P123456\" data-doc=\"paste:P123456\""
+            ),
+            "the sentence dot rode in or the mark missed: {bare}"
+        );
+        // A bare id a reference-link rule rewrites to a paste view.
+        let _links = ReferenceLinksGuard::set(
+            ReferenceLinks::compile(&[ReferenceLinkRule {
+                pattern: r"\bP([0-9]{6,})\b".to_owned(),
+                url: "https://paste.example/intern/paste/P$1/".to_owned(),
+            }])
+            .expect("the paste rule compiles"),
+        );
+        let by_id = to_html("see P123456 for the report", Markup::Slack);
+        assert!(by_id.contains("data-doc=\"paste:P123456\""), "{by_id}");
+        let code = to_html(
+            "`https://paste.example/intern/paste/P123456/`",
+            Markup::Slack,
+        );
+        assert!(!code.contains("data-doc"), "code was marked: {code}");
+    }
+
+    #[test]
+    fn no_prefixes_no_mark_and_the_cache_never_serves_another_prefixes_body() {
+        let text = "see [the report](https://paste.example/intern/paste/P987654/)";
+        let unmarked = {
+            let _none = DocumentPrefixesGuard::set(DocumentPrefixes::default());
+            to_html(text, Markup::Slack)
+        };
+        assert!(
+            !unmarked.contains("data-doc"),
+            "a hard-coded host marked it: {unmarked}"
+        );
+        let marked = {
+            let _prefixes = paste_prefixes();
+            to_html(text, Markup::Slack)
+        };
+        assert!(marked.contains("data-doc=\"paste:P987654\""), "{marked}");
+        let again = {
+            let _none = DocumentPrefixesGuard::set(DocumentPrefixes::default());
+            to_html(text, Markup::Slack)
+        };
+        assert_eq!(
+            again, unmarked,
+            "the cache served a body drawn under other prefixes"
         );
     }
 

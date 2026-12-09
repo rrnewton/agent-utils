@@ -471,6 +471,11 @@ async fn main() -> anyhow::Result<()> {
     );
     // `#1565 vibe-talk-short-ref-links`. The files are read lazily and re-read
     // when one changes; a missing file resolves nothing.
+    // `#2820 vibe-talk-paste-links-not-in-app`: a paste link in a message is
+    // marked for the in-app reader only under the configured prefixes.
+    vibe_talk::render::set_document_prefixes(vibe_talk::render::DocumentPrefixes {
+        paste_url_prefixes: config.documents.paste_url_prefixes.clone(),
+    });
     vibe_talk::short_refs::set_short_refs(
         config.render.short_refs_files.clone(),
         config.render.issue_url_template.clone(),

@@ -1,0 +1,18 @@
+steps:
+  # `#2820 vibe-talk-paste-links-not-in-app` (owner P0): a bridge post's paste
+  # links carry data-doc under the configured prefixes and open in the reader.
+  - group: check
+    job: paste-links-browser
+    desc: a configured paste link in a message is marked, opens the fetched paste in the in-app reader with no request to the paste host, and Back returns in place, against the real server at 393x852 touch and 1280x800 (#2820)
+    labels: [validation-vibe-talk, validation-vibe-talk-page]
+    cmd: cd vibe-talk && python3 tests/paste_links_browser.py
+    jobs_flag: ""
+    deps: [build.release, setup.contract-tools]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      resources: {browser: 1}
+      est_duration_s: 60
+      classification: latency-bound
+      preferred_inner_jobs: 4
+      rss_baseline_bytes: 1073741824
