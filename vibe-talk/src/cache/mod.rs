@@ -1486,6 +1486,11 @@ pub(crate) enum Op {
         /// recorded one.
         credential_fingerprint: Option<String>,
     },
+    /// Clear the provider's recorded credential fingerprint (`#2962`): a refused
+    /// credential keeps none. The account row itself stands.
+    ClearFingerprint {
+        provider_key: String,
+    },
     /// Write the channel's latest drop ([`Shared::drops`]) into the file, where it holds a row.
     /// Times only: nothing an account could have read.
     Dropped {
@@ -2196,6 +2201,22 @@ impl MessageCache {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.shared.epochs.generation()
+    }
+
+    /// A provider's own erase count: it moves on every erase of the provider, so a
+    /// fingerprint match made before one is known stale (`#2962`).
+    #[must_use]
+    pub fn provider_epoch(&self, provider_key: &str) -> u64 {
+        self.shared.epochs.provider_epoch(provider_key)
+    }
+
+    /// Clear `provider_key`'s recorded credential fingerprint, if it has one: the
+    /// next start then has nothing to stale-serve with (`#2962`). A control
+    /// operation, applied in queue order with the account writes around it.
+    pub fn clear_fingerprint(&self, provider_key: &str) -> Option<u64> {
+        self.control(Op::ClearFingerprint {
+            provider_key: provider_key.to_owned(),
+        })
     }
 
     /// Whether an erase of `chan` or its provider is waiting to be applied, or failed: the

@@ -1187,13 +1187,14 @@ impl ChatClient for FakeDiscord {
                 if let Some(failure) = self.lock().identity_failures.pop_front() {
                     return Err(failure);
                 }
+                let identity_id = self
+                    .lock()
+                    .identity_id
+                    .clone()
+                    .unwrap_or_else(|| FAKE_BOT_USER_ID.to_owned());
                 Ok(Attempt::Done(
                     ChatIdentity {
-                        id: self
-                            .lock()
-                            .identity_id
-                            .clone()
-                            .unwrap_or_else(|| FAKE_BOT_USER_ID.to_owned()),
+                        id: identity_id,
                         username: FAKE_BOT_USERNAME.to_owned(),
                         workspace: None,
                     },

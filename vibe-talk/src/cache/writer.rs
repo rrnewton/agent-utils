@@ -1026,6 +1026,17 @@ impl Writer<'_> {
                 });
                 self.report("account", result);
             }
+            Op::ClearFingerprint { provider_key } => {
+                let result = self.transaction(|w| {
+                    w.conn
+                        .execute(
+                            "UPDATE account SET credential_fingerprint = NULL WHERE provider_key = ?1",
+                            params![provider_key],
+                        )
+                        .map(drop)
+                });
+                self.report("clear fingerprint", result);
+            }
             Op::Dropped { chan } => {
                 let result = self.transaction(|w| w.record_drop(&chan));
                 if result.is_err() {

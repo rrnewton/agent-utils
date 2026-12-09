@@ -336,6 +336,17 @@ struct Identities {
     providers: HashMap<String, Standing>,
     /// The providers a verification task of this round is running for.
     running: HashSet<String>,
+    /// The providers whose recorded credential fingerprint matched the running
+    /// credential when this round began (`#2962`): dated answers may serve while
+    /// re-proving runs, until the file generation or the provider's epoch moves.
+    stale: HashMap<String, StaleServe>,
+}
+
+/// A fingerprint match made when a verification round began (`#2962`).
+#[derive(Clone, Copy, Debug)]
+struct StaleServe {
+    generation: u64,
+    epoch: u64,
 }
 
 /// A provider's standing, when it has one; one with none is unverified.
@@ -438,6 +449,10 @@ pub struct ProviderStanding {
     /// `verified`, `unverified`, `suspended` or `account_mismatch`: see [`Verification`]. The
     /// word is the why, next to the provider it names, for a quarantined provider especially.
     pub verification: &'static str,
+    /// Whether dated answers are serving on the recorded credential fingerprint
+    /// while re-proving runs (`#2962`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub serve_stale: bool,
 }
 
 /// How many of the writer's events the summaries task has followed, against the count the cache
@@ -2843,7 +2858,7 @@ impl Sink {
             let routes = sink.state.routes();
             routes.fills.get(channel).is_some_and(|route| {
                 shadow::serve_eligible(&ask, route.shape)
-                    && sink.verification(&route.key) == Verification::Verified
+                    && sink.may_serve(&route.key)
             })
         };
         if !gated(self) {
@@ -3112,7 +3127,7 @@ impl Sink {
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .filter(|route| sink.may_serve(&route.key))
                 .map(|route| (route.key.clone(), route.shape, route.recent_via_flat))
         };
         let (key, shape, recent_via_flat) = route_of(self)?;
@@ -3444,7 +3459,7 @@ impl Sink {
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .filter(|route| sink.may_serve(&route.key))
                 .map(|route| (route.key.clone(), route.shape))
         };
         let (key, shape) = route_of(self)?;
@@ -3541,7 +3556,7 @@ impl Sink {
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .filter(|route| sink.may_serve(&route.key))
                 .map(|route| (route.key.clone(), route.shape))
         };
         let (key, shape) = route_of(self)?;
@@ -3758,7 +3773,7 @@ impl Sink {
             let route = routes
                 .fills
                 .get(channel)
-                .filter(|route| self.verification(&route.key) == Verification::Verified)?;
+                .filter(|route| self.may_serve(&route.key))?;
             (route.key.clone(), route.shape)
         };
         if shape == Shape::SlackThread {
@@ -3787,7 +3802,7 @@ impl Sink {
         let route = routes.fills.get(channel)?;
         (route.key == key
             && route.shape == shape
-            && self.verification(&route.key) == Verification::Verified)
+            && self.may_serve(&route.key))
             .then_some(page)
     }
 
@@ -3800,7 +3815,7 @@ impl Sink {
             let route = routes
                 .fills
                 .get(channel)
-                .filter(|route| self.verification(&route.key) == Verification::Verified)?;
+                .filter(|route| self.may_serve(&route.key))?;
             route.key.clone()
         };
         let cache = self.cache()?;
@@ -3820,7 +3835,7 @@ impl Sink {
         let route = routes
             .fills
             .get(channel)
-            .filter(|route| self.verification(&route.key) == Verification::Verified)?;
+            .filter(|route| self.may_serve(&route.key))?;
         (route.shape == Shape::Slack && matches!(view, TimelineView::Flat | TimelineView::Main))
             .then_some(TimelineView::Main)
     }
@@ -3859,7 +3874,7 @@ impl Sink {
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .filter(|route| sink.may_serve(&route.key))
                 .map(|route| (route.key.clone(), route.shape, route.recent_via_flat))
         };
         let (key, shape, recent_via_flat) = route_of(self)?;
@@ -4024,7 +4039,7 @@ impl Sink {
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .filter(|route| sink.may_serve(&route.key))
                 .map(|route| (route.key.clone(), route.shape))
         };
         let Some((key, shape)) = route_of(self) else {
@@ -4077,7 +4092,7 @@ impl Sink {
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
+                .filter(|route| sink.may_serve(&route.key))
                 .map(|route| route.key.clone())
         };
         let (Some(key), Some(cache)) = (route_of(self), self.cache()) else {
@@ -4223,6 +4238,7 @@ impl Sink {
                 .map(|entry| ProviderStanding {
                     provider: entry.key.clone(),
                     verification: self.verification(&entry.key).as_str(),
+                    serve_stale: self.may_serve_stale(&entry.key),
                 })
                 .collect()
         });
@@ -4332,6 +4348,24 @@ impl Sink {
         }
     }
 
+    /// Whether dated answers of `provider_key` may serve on its recorded credential
+    /// fingerprint while re-proving runs (`#2962
+    /// vibe-talk-restart-reprove-serve-stale`): the fingerprint matched when this
+    /// round began, the file generation and the provider's epoch have not moved
+    /// since, a verification task of this round is running, and the provider is
+    /// neither suspended nor mismatched. Fills and search never take this door.
+    #[must_use]
+    pub fn may_serve_stale(&self, provider_key: &str) -> bool {
+        self.state.may_serve_stale(provider_key)
+    }
+
+    /// Whether `provider_key`'s held rows may be served: verified, or stale-serving
+    /// on its recorded fingerprint (`#2962`). The serve gates' one predicate.
+    fn may_serve(&self, provider_key: &str) -> bool {
+        self.verification(provider_key) == Verification::Verified
+            || self.may_serve_stale(provider_key)
+    }
+
     /// Check every provider's account against the file again, from the start, filling nothing of
     /// any until it has: for whoever has just erased the whole file. A fill notices such an erase
     /// on its own; this does not wait for one to.
@@ -4424,6 +4458,26 @@ impl State {
         self.cache().is_some_and(|held| Arc::ptr_eq(&held, cache))
     }
 
+    /// See [`Sink::may_serve_stale`].
+    fn may_serve_stale(&self, provider_key: &str) -> bool {
+        let Some(cache) = self.cache().filter(|cache| cache.is_open()) else {
+            return false;
+        };
+        let identities = self.identities();
+        if matches!(
+            identities.providers.get(provider_key),
+            Some(Standing::Suspended { .. } | Standing::Mismatched)
+        ) {
+            return false;
+        }
+        let Some(stale) = identities.stale.get(provider_key) else {
+            return false;
+        };
+        identities.running.contains(provider_key)
+            && stale.generation == cache.generation()
+            && stale.epoch == cache.provider_epoch(provider_key)
+    }
+
     /// Whether `provider_key` was verified against `cache` as the file stands now.
     fn standing(&self, provider_key: &str, cache: &MessageCache) -> bool {
         matches!(
@@ -4479,8 +4533,32 @@ impl State {
                 matches!(standing, Standing::Suspended { .. } | Standing::Mismatched)
             });
             identities.running.clear();
+            identities.stale.clear();
             identities.round
         };
+        // The stale serve opens only on a fingerprint match made now, against the
+        // file as it stands (`#2962`): read each provider's recorded account and
+        // recompute from its running credential.
+        if let (Some(cache), Some(router)) = (&cache, &router) {
+            let mut stale = HashMap::new();
+            for entry in router.entries() {
+                if fingerprint_matches(cache, &entry) {
+                    stale.insert(
+                        entry.key.clone(),
+                        StaleServe {
+                            generation: cache.generation(),
+                            epoch: cache.provider_epoch(&entry.key),
+                        },
+                    );
+                }
+            }
+            if !stale.is_empty() {
+                let mut identities = state.identities();
+                if identities.round == round {
+                    identities.stale = stale;
+                }
+            }
+        }
         let (Some(cache), Some(router)) = (cache, router) else {
             return;
         };
@@ -4563,6 +4641,7 @@ impl State {
             identities
                 .providers
                 .insert(provider_key.to_owned(), Standing::Mismatched);
+            identities.stale.remove(provider_key);
             entered
         };
         cache.suspend_provider(provider_key);
@@ -4737,6 +4816,11 @@ impl AccessListener for State {
             (erase, identities.round)
         };
         cache.suspend_provider(provider_key);
+        // A refused credential keeps no fingerprint to stale-serve with at the next
+        // start (`#2962`): clear the record through the writer, as the account is
+        // written, and drop this round's stale serve at once.
+        cache.clear_fingerprint(provider_key);
+        self.identities().stale.remove(provider_key);
         if erase {
             tracing::warn!(
                 provider = provider_key,
@@ -4786,6 +4870,97 @@ enum Stored {
     Off,
     /// It could not say just now.
     Unread,
+}
+
+/// The salt and HMAC a recorded fingerprint carries (`v1:<salt_hex>:<hmac_hex>`),
+/// when it is in that shape (`#2962`).
+fn parse_fingerprint(recorded: &str) -> Option<(Vec<u8>, &str)> {
+    let mut parts = recorded.split(':');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let salt = hex_decode(parts.next()?)?;
+    let hmac = parts.next()?;
+    if parts.next().is_some() || salt.len() != 32 || hmac.len() != 64 {
+        return None;
+    }
+    Some((salt, hmac))
+}
+
+fn hex_decode(text: &str) -> Option<Vec<u8>> {
+    if !text.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Whether `entry`'s running credential fingerprints to the account the file
+/// records for it (`#2962`): the recorded account is read through `account()`
+/// alone, so an erase pending or landed since answers no.
+fn fingerprint_matches(
+    cache: &MessageCache,
+    entry: &crate::providers::ProviderEntry,
+) -> bool {
+    let Read::Served(Some(account)) = cache.account(&entry.key) else {
+        return false;
+    };
+    let Some(recorded) = account.credential_fingerprint.as_deref() else {
+        return false;
+    };
+    let Some((salt, hmac)) = parse_fingerprint(recorded) else {
+        return false;
+    };
+    entry
+        .client
+        .credential_fingerprint(
+            &salt,
+            &entry.key,
+            &account.account_id,
+            account.workspace_id.as_deref(),
+        )
+        .is_some_and(|made| made == hmac)
+}
+
+/// The fingerprint record to write for a just-proven identity (`#2962`): the
+/// recorded one when it still matches (same salt, same material), else a fresh
+/// salt and record. `None` when the client offers no fingerprint.
+fn fingerprint_record(
+    client: &dyn ChatClient,
+    provider_key: &str,
+    identity: &crate::chat::ChatIdentity,
+    recorded: Option<&str>,
+) -> Option<String> {
+    if let Some(recorded) = recorded {
+        if let Some((salt, hmac)) = parse_fingerprint(recorded) {
+            if client
+                .credential_fingerprint(
+                    &salt,
+                    provider_key,
+                    &identity.id,
+                    identity.workspace.as_deref(),
+                )
+                .is_some_and(|made| made == hmac)
+            {
+                return Some(recorded.to_owned());
+            }
+        }
+    }
+    let mut salt = [0u8; 32];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut salt).ok()?;
+    let hmac = client.credential_fingerprint(
+        &salt,
+        provider_key,
+        &identity.id,
+        identity.workspace.as_deref(),
+    )?;
+    Some(format!("v1:{}:{hmac}", hex_encode(&salt)))
 }
 
 /// Ask `client` which account it is until the file agrees, in `round`: the task
@@ -4857,9 +5032,27 @@ async fn check(
             return Checked::Unanswered;
         }
     };
+    eprintln!("CK identity ok {}", identity.id);
     let workspace = identity.workspace.as_deref();
+    // The fingerprint for the identity just proven (`#2962`): recorded with the
+    // account when it moves, so a later start can stale-serve on it. Computed
+    // here, from the client that proved the identity, never at arm time.
+    let record: Option<String>;
     let wrote = match stored_account(cache, provider_key).await {
-        Stored::Read(Some(account)) if account.is(&identity.id, workspace) => false,
+        Stored::Read(Some(account)) if account.is(&identity.id, workspace) => {
+            record = fingerprint_record(
+                client,
+                provider_key,
+                &identity,
+                account.credential_fingerprint.as_deref(),
+            );
+            if record != account.credential_fingerprint {
+                cache.set_account(provider_key, &identity.id, workspace, record.as_deref());
+                true
+            } else {
+                false
+            }
+        }
         Stored::Read(Some(_)) => {
             // Another account's credential, and it works: never an erase, and the recorded
             // account is not written over. The rows may be the recorded account's only copy,
@@ -4868,15 +5061,19 @@ async fn check(
             return Checked::Mismatched;
         }
         Stored::Read(None) => {
-            cache.set_account(provider_key, &identity.id, workspace, None);
+            record = fingerprint_record(client, provider_key, &identity, None);
+            cache.set_account(provider_key, &identity.id, workspace, record.as_deref());
             true
         }
         Stored::Off => return Checked::Off,
         Stored::Unread => return Checked::Unanswered,
     };
+    eprintln!("CK wrote={wrote}");
     if wrote {
         match stored_account(cache, provider_key).await {
-            Stored::Read(Some(account)) if account.is(&identity.id, workspace) => {}
+            Stored::Read(Some(account))
+                if account.is(&identity.id, workspace)
+                    && account.credential_fingerprint == record => {}
             Stored::Off => return Checked::Off,
             Stored::Read(_) | Stored::Unread => return Checked::Unanswered,
         }
@@ -5209,20 +5406,26 @@ mod tests {
         assert_eq!(stale.messages.len(), 3, "the held rows were not served");
         assert!(stale.checked_ms.is_some(), "the stale answer was not dated");
         // Search stays gated until Verified.
-        let query = super::search::Query::parse("held").expect("query");
+        let query = crate::search_query::parse("held");
+        let day_start = |_: crate::search_query::Day| i64::MIN;
+        let pinned_ids = std::collections::HashSet::new();
+        let manual_labels = std::collections::HashMap::new();
         assert_eq!(
             sink.search(
                 &channel,
-                &super::search::SearchAsk {
+                &super::super::search::SearchAsk {
                     query: &query,
                     from_ms: i64::MIN,
                     below_ms: i64::MAX,
                     limit: 5,
                     budget: 100,
+                    day_start_ms: &day_start,
+                    pinned_ids: &pinned_ids,
+                    manual_labels: &manual_labels,
                 }
             )
             .expect_err("search refused"),
-            super::search::SearchRefusal::Unverified
+            super::super::search::SearchRefusal::Unverified
         );
         // Fills stay deletions-only, and a deletion still lands.
         let fill = sink
