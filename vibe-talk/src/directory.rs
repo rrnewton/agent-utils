@@ -89,7 +89,7 @@ pub const DIRECTORY_KEEP: Duration = Duration::from_secs(120);
 /// How old a kept listing page may be and still answer a search dated, while its
 /// refresh runs behind the answer (`#2949 vibe-talk-channel-add-slow-slack-timeout`,
 /// `#2963 vibe-talk-directory-cold-search`).
-pub const DIRECTORY_STALE_MAX: Duration = Duration::from_secs(600);
+pub const DIRECTORY_STALE_MAX: Duration = Duration::from_secs(1800);
 
 /// What a service answered for its channel listing, kept for a while by what was asked.
 ///

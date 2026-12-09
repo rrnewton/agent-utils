@@ -1841,11 +1841,14 @@ impl HttpSlackClient {
 
     /// [`crate::chat::ChatClient::discover_channels`], without the provider label.
     ///
-    /// Filtering by name can leave a Slack page with fewer matches than were asked for, so up to
-    /// [`DISCOVERY_PAGES`] pages are read to fill one answer. The answer never exceeds the
-    /// requested limit: when it fills part-way through a Slack page, the continuation records how
-    /// far into that page it got and the next request resumes there. A page can still be short
-    /// when the page budget runs out first; its continuation resumes correctly.
+    /// Filtering by name can leave a Slack page with fewer matches than were asked for, so kept
+    /// pages are walked to fill one answer, up to [`DISCOVERY_PAGES`]. At most one page is
+    /// fetched from Slack on the person's path (`#2963 vibe-talk-directory-cold-search`): a
+    /// search that would walk further answers partial with what it held, dated when it rests
+    /// on a stale page, and the background refresh finishes the walk behind the answer. The
+    /// answer never exceeds the requested limit: when it fills part-way through a Slack page,
+    /// the continuation records how far into that page it got and the next request resumes
+    /// there.
     pub(super) async fn discover(
         &self,
         request: &DirectoryRequest,
@@ -1879,6 +1882,14 @@ impl HttpSlackClient {
         // unkept behind them. `#2949 vibe-talk-channel-add-slow-slack-timeout`.
         let mut want_refresh = false;
         let mut fetched_fresh = false;
+        // The oldest stale page this answer rests on, for dating it: a kept page
+        // past its fresh keep. `#2963 vibe-talk-directory-cold-search`.
+        let mut stale_age: Option<std::time::Duration> = None;
+        let dated = |stale_age: Option<std::time::Duration>| {
+            stale_age.map(|age| {
+                crate::ops::now_ms().saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX))
+            })
+        };
         for _ in 0..DISCOVERY_PAGES {
             let mut params = vec![
                 ("types", DISCOVERY_TYPES.to_owned()),
@@ -1892,6 +1903,7 @@ impl HttpSlackClient {
                 Some((kept, age)) if age < self.directory_pages.keep() => (kept, false),
                 Some((kept, age)) if age < DIRECTORY_STALE_MAX => {
                     want_refresh = true;
+                    stale_age = Some(stale_age.map_or(age, |oldest| oldest.max(age)));
                     (kept, false)
                 }
                 _ => (self.call("users.conversations", &params).await?, true),
@@ -1952,11 +1964,26 @@ impl HttpSlackClient {
                         entries,
                         next_cursor: resume.map(|cursor| encode_directory(&cursor)).transpose()?,
                         truncated: false,
-            ..Default::default()
-        });
+                        partial: false,
+                        as_of_ms: dated(stale_age),
+                    });
                 }
             }
             match next {
+                // One upstream page is the whole person-path budget (`#2963
+                // vibe-talk-directory-cold-search`): a page just fetched answers
+                // partial with what it held, and the refresh walks the rest behind
+                // the answer. Kept pages cost no upstream time and walk freely.
+                Some(c) if fresh && c != position.c => {
+                    self.want_directory_refresh();
+                    return Ok(DirectoryPage {
+                        entries,
+                        next_cursor: Some(encode_directory(&DirectoryCursor { c, o: 0 })?),
+                        truncated: false,
+                        partial: true,
+                        as_of_ms: dated(stale_age),
+                    });
+                }
                 Some(c) if c != position.c => position = DirectoryCursor { c, o: 0 },
                 Some(_) => return Err(shape("a paging cursor did not advance")),
                 None => {
@@ -1967,8 +1994,9 @@ impl HttpSlackClient {
                         entries,
                         next_cursor: None,
                         truncated: false,
-            ..Default::default()
-        });
+                        partial: false,
+                        as_of_ms: dated(stale_age),
+                    });
                 }
             }
         }
@@ -1979,7 +2007,9 @@ impl HttpSlackClient {
             entries,
             next_cursor: Some(encode_directory(&position)?),
             truncated: false,
-            ..Default::default()
+            // The page budget ran out with listing still behind the answer.
+            partial: true,
+            as_of_ms: dated(stale_age),
         })
     }
 
