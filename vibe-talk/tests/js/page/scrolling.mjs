@@ -11,7 +11,7 @@ import { BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, CSS_CODE, CSS_UNCONDITIONAL, 
   SHORT_MESSAGE, assertMarkupContains, assistantSays, atBottomOf, brokenModule, brokenScript, brokenScriptEach,
   channelSummaryText, countingChannel, enterChannel, enterVoice, cssBlock, cssBlockIn, cssBlockOutside, cssRules, deliver,
   errorResponse, fillTranscript, focused, foldButton, gate, helpEntry, holdChannelReads,
-  inTwoColumns, json, jumpSaysArrived, jumpShown, longMessage, manyThreadColumns, markupHolds,
+  freshness, inTwoColumns, json, jumpSaysArrived, jumpShown, longMessage, manyThreadColumns, markupHolds,
   markupPlace, message, newPage, outgoingRetry, outgoingRows, pagedChannel, parkMidway, passTime,
   pickThread, press, proposal, pullDown, reReadChannel, readerOn, relayed, reopenedChannel, replyButton, replyInStream,
   rowWithId, savedOutgoing, scrollToGap, searchHistory, timelineAnswer, sentWithoutKey, setReadNew, settingsGroup, showDiscord,
@@ -962,6 +962,129 @@ test("`#2264`: a step back of All answered from the server's copy draws its rows
   await page.settle();
   assert.ok(page.el("discord-log").children.length > before, "the copy's step drew no row");
   assert.ok(rowWithId(page, all[all.length - 5].id), "the row just older than the page is not on screen");
+});
+
+test("`#2851 page-route-cache-answer`: a plain channel's pending step back says so, takes no further step on scroll, and is taken again when the walk ends", async () => {
+  // The page route answers step-backs through the timeline's older machinery now, so a
+  // plain channel's step can come back `older_pending` too. Without the pending branch
+  // its twin has, the step re-asked at once and the control said "Loading older" for good.
+  const page = newPage();
+  const all = pagedChannel(page, { steps: 3, size: 4 });
+  const serve = page.channelPage;
+  const server = { walking: true, older: [] };
+  page.channelPage = async (path) => {
+    const before = /[?&]before=([^&]+)/.exec(String(path));
+    if (before) {
+      server.older.push(decodeURIComponent(before[1]));
+      if (server.walking) {
+        return json(200, {
+          channel: CHANNEL, messages: [], has_more: true,
+          next_before: decodeURIComponent(before[1]),
+          refresh_failed: "cache-first", older_pending: true,
+        });
+      }
+    }
+    return serve(path);
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  const area = page.el("scroll-area");
+  const before = page.el("discord-log").children.length;
+  assert.equal(before, 4, "fixture: the first read is one page");
+
+  area.scrollTop = 0;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(server.older.length, 1, `${server.older.length} older reads, not the one step`);
+  assert.equal(page.el("load-older").textContent, "Fetching older messages from Discord…");
+  assert.equal(page.el("discord-log").children.length, before, "a pending step drew rows");
+
+  for (let i = 0; i < 5; i += 1) {
+    area.scrollTop = 0;
+    await area.dispatch("scroll");
+  }
+  await page.settle();
+  assert.equal(server.older.length, 1, "scrolling at the top stepped back again while the walk ran");
+
+  server.walking = false;
+  // A plain channel's walk is its Main view's (`olderEvent` names All's).
+  await deliver(page, page.stream(),
+    `event: older\ndata: ${JSON.stringify({ channel_id: CHANNEL.id, view: "main", before: server.older[0], ok: true })}\n\n`);
+  await page.settle();
+  assert.deepStrictEqual(server.older, [server.older[0], server.older[0]], "the event did not retake the same step");
+  assert.equal(page.el("discord-log").children.length, 8, "the older rows were not drawn");
+  assert.ok(rowWithId(page, all[4].id), "the row just older than the page is missing");
+  assert.equal(page.el("load-older").textContent, "Older messages");
+});
+
+test("`#2851 page-route-cache-answer`: a dated page says how old its rows are, and a dated empty page keeps the rows and the walk", async () => {
+  // The page route answers from the server's copy now, dated like a timeline read. A
+  // warm copy's page must not claim to be current, and a cold copy's dated empty page
+  // must not blank the channel or spend its cursor while the read lands behind it.
+  const page = newPage();
+  const all = pagedChannel(page, { steps: 3, size: 4 });
+  const serve = page.channelPage;
+  let phase = "dated";
+  page.channelPage = async (path) => {
+    const answer = JSON.parse(await (await serve(path)).text());
+    if (/[?&]before=/.test(String(path))) return json(200, answer);
+    if (phase === "dated") {
+      return json(200, {
+        ...answer, refresh_failed: "cache-first",
+        as_of: new Date(page.clock() - 30 * 60000).toISOString(),
+      });
+    }
+    if (phase === "empty") {
+      return json(200, {
+        channel: CHANNEL, messages: [], has_more: true, next_before: all[8].id,
+        refresh_failed: "This server holds nothing of this view yet; it is being read.",
+        as_of: new Date(page.clock()).toISOString(),
+      });
+    }
+    return json(200, answer);
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  assert.equal(page.el("discord-log").children.length, 4, "the dated page drew no rows");
+  assert.equal(freshness(page).getAttribute("data-state"), "failed",
+    `a page dated 30 minutes back claimed to be current (${freshness(page).textContent})`);
+  assert.match(freshness(page).textContent, /^Refresh failed · showing messages from \d{2}:\d{2}$/);
+
+  phase = "empty";
+  await reReadChannel(page);
+  assert.equal(page.el("discord-log").children.length, 4, "a dated empty page blanked the channel");
+  assert.ok(rowWithId(page, all[11].id), "the newest row a dated empty page lacked was taken off screen");
+  assert.equal(page.el("load-older").hidden, false, "a dated empty page spent the walk's cursor");
+
+  phase = "landed";
+  await page.el("load-older").click();
+  await page.settle();
+  assert.equal(page.el("discord-log").children.length, 8, "the walk did not resume from the kept cursor");
+});
+
+test("`#2851 page-route-cache-answer`: a lagging dated page does not take a newer row the reader holds off the screen", async () => {
+  const page = newPage();
+  const all = pagedChannel(page, { steps: 3, size: 4 });
+  const serve = page.channelPage;
+  let lagging = false;
+  page.channelPage = async (path) => {
+    const answer = JSON.parse(await (await serve(path)).text());
+    if (!lagging || /[?&]before=/.test(String(path))) return json(200, answer);
+    // The copy lags one row: its newest page ends a row early, dated.
+    return json(200, {
+      ...answer, messages: answer.messages.slice(0, -1),
+      refresh_failed: "cache-first",
+      as_of: new Date(page.clock() - 1000).toISOString(),
+    });
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  assert.ok(rowWithId(page, all[11].id), "fixture: the newest row is on screen");
+  lagging = true;
+  await reReadChannel(page);
+  assert.ok(rowWithId(page, all[11].id), "a lagging dated page took the newest row off screen");
+  const ids = page.el("discord-log").children.map((li) => li.getAttribute("data-id"));
+  assert.equal(ids[ids.length - 1], all[11].id, "the kept row did not stand at the foot");
 });
 
 test("`#2549 older-step-discarded-by-read`: a mutation read that starts while an older step is on the wire does not discard the step (threaded timeline)", async () => {

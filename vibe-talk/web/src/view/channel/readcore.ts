@@ -712,8 +712,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const readLedger = deps.readLedger;
   const api = deps.api;
   const currentDiscordLoad = deps.currentDiscordLoad;
-  const notePinsRevision = deps.notePinsRevision;
-  const noteBookmark = deps.noteBookmark;
+
   const plainReach = deps.plainReach;
   const foldedOneIds = deps.foldedOneIds;
   const foldedOnes = deps.foldedOnes;
@@ -1874,10 +1873,29 @@ function applyNewestPage(payload: TimelineResponse, saved = false): number {
     return ids.length > 0 ? ids[ids.length - 1] : li.getAttribute("data-id");
   };
   const before = [...list.children].filter(isMessageRow);
+  // `#2851 page-route-cache-answer`, as in the timeline fold (`#611`): a page the
+  // server answered from its own copy adds and updates rows and answers for
+  // nothing it lacks — the copy may have gaps and may lag. Rows newer than the
+  // page's newest are kept beside it (a lagging copy must not take a row the
+  // reader holds off the screen), and a dated empty page keeps the whole list
+  // and the walk's cursor: it is the server saying its read lands behind it,
+  // not that the channel is empty.
+  const dated = refreshFailed(payload);
+  if (dated && messages.length === 0) {
+    renderOlderControl();
+    return list.children.length;
+  }
+  const newest = messages.length ? (messages[messages.length - 1] as Message).id : null;
   const kept =
     payload.has_more === true && oldest
       ? [...list.children].filter((li) => olderPager.snowflakeOlder(newestOf(li), oldest))
       : [];
+  // Held rows newer than a dated page's newest: the copy lags them, so they stand
+  // again at the foot once the page is drawn (`patchRows`' kept rows stand above
+  // the patched part, which is the wrong end for these).
+  const lagging = dated && newest
+    ? [...list.children].filter((li) => isMessageRow(li) && olderPager.snowflakeOlder(newest, newestOf(li)))
+    : [];
   // `#578 search-status-clarity`. Every message row kept is older than the whole page: none of it
   // reaches down into what was loaded, so messages may lie between that no read brought, and the rows
   // kept are scattered below the page (`historyReach`). Once a gap, always one, until a fresh list.
@@ -1888,6 +1906,7 @@ function applyNewestPage(payload: TimelineResponse, saved = false): number {
   const keptSelection = deps.selectionIn ? deps.selectionIn(list) : null;
   patchRows(list, glom(messages), (group) => discordNode(group), kept,
     (drawn, incoming) => drawn === incoming || sameMessage(drawn, incoming), selection().view);
+  if (lagging.length > 0) list.append(...lagging);
   islands.placeGaps();
   if (keptSelection && deps.restoreSelectionIn) deps.restoreSelectionIn(list, keptSelection);
   // The archive BEFORE the derivation that reads it. `kept` rows were already on screen and their
@@ -1947,6 +1966,7 @@ function loadOlder(signal?: CancelSignal): Promise<void> | null {
  */
 
 async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<void> {
+  const steps = columnSteps();
   if (olderPages().moreAbove !== true || !olderPages().cursor || olderPages().inFlight) {
     return;
   }
@@ -1993,6 +2013,31 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
       olderPages().failedAt = olderPages().cursor;
       return;
     }
+    // `#2851 page-route-cache-answer`, as in `loadOlderTimeline` (`#2264`): an empty
+    // step at the same cursor is the server saying no rows can be given yet — its one
+    // walk of the view is fetching them (`older_pending`), and the stream's `older`
+    // event says when it ends (`takeOlderEvent`); or a failed walk backs the view
+    // off, and only the reader's tap tries again. Either way nothing is drawn, the
+    // cursor stays, and the scroll takes no further step meanwhile
+    // (`maybeLoadOlder`). The page route answers step-backs through that same older
+    // machinery now, so its pending page takes this branch too; without it the step
+    // would re-ask at once and the control would say "Loading older" for good.
+    if (payload.next_before === sent && payload.has_more === true &&
+        (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
+        (payload.older_pending === true || refreshFailed(payload))) {
+      olderPages().pendingAt = payload.older_pending === true ? sent : null;
+      olderPages().failedAt = payload.older_pending === true ? null : sent;
+      if (payload.older_pending === true) {
+        deps.clock.setTimeout(() => inColumn(steps.column, () => {
+          if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
+          olderPages().pendingAt = null;
+          guardQuietly(loadOlder)();
+        }), deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
+      }
+      return;
+    }
+    olderPages().pendingAt = null;
+    olderPages().failedAt = null;
     // `#427 server-thread-hues`: the step back's colours, before its rows are built.
     noteServerThreadHuesIn(payload.messages || [], [], String(channel));
     observeOutgoingMessages(payload.messages || []);
@@ -2812,10 +2857,13 @@ function drawChannelPage(payload: TimelineResponse, area: HTMLElement, at: Retur
   // What is drawn: an empty message the reader hides is not news at the foot (`#386 hide-empty-messages`).
   const messages = (payload.messages || []).filter((message) => !hiddenEmpty(message));
   settleAfterRead(messages, { area, ...at });
-  loadState().freshAt = Date.now();
-  setChannelFreshness("fresh");
-  notePinsRevision(payload.pins_revision);
-  noteBookmark(payload);
+  // `#2851 page-route-cache-answer`: the page route answers from the server's copy,
+  // dated (`as_of`, `refresh_failed`), like a timeline read — so a landed page says
+  // how fresh its rows are through the same noting a timeline read takes, never
+  // "fresh" by default: a warm copy is dated by its head check or its oldest held
+  // observation, and a cold or gated copy's dated empty page must not claim to be
+  // current while its read lands behind it.
+  noteFreshRead(payload);
   saveChannelScope();
   renderScrollTools();
   // Every row here is new — `applyNewestPage` replaced the list — so the ones on screen have to
