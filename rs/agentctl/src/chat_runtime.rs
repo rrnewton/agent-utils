@@ -27146,12 +27146,24 @@ pub(crate) mod tests {
     }
 
     fn mention_registry(name: &str, agents: &[&str]) -> PathBuf {
+        // Same readable-record shape as `bang_registry`: the snapshot
+        // the mention resolution reads its candidates from skips
+        // anything else.
         let registry = temporary(name);
         fs::create_dir_all(registry.join("agents")).unwrap();
+        let registry_text = fs::canonicalize(&registry).unwrap().display().to_string();
         let write_agent = |agent: &str, record: Value| {
             let dir = registry.join("agents").join(agent);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join("agent.json"), record.to_string()).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut full = json!({"schema":1,"name":agent,"harness":"claude","cwd":"/tmp",
+                                  "created_at":0,"lifecycle":"running","arguments":[]});
+            for (key, value) in record.as_object().unwrap() {
+                full[key] = value.clone();
+            }
+            let path = dir.join("agent.json");
+            fs::write(&path, full.to_string()).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
         };
         write_agent(
             "coordb",
@@ -27161,14 +27173,16 @@ pub(crate) mod tests {
             write_agent(
                 agent,
                 json!({"name":agent,"token":format!("t-{agent}"),"lifecycle":"running","harness":"claude","model":"opus",
-                        "managed_by":{"agent":"coordb","registry":registry.display().to_string(),"token":"t-coord","proof":"assigned"}}),
+                        "managed_by":{"agent":"coordb","registry":registry_text,"token":"t-coord","proof":"assigned"}}),
             );
         }
+        let designation = registry.join("coordinator.json");
         fs::write(
-            registry.join("coordinator.json"),
+            &designation,
             json!({"schema":"agentctl-coordinator/v1","name":"coordb","token":"t-coord","set_at":0}).to_string(),
         )
         .unwrap();
+        fs::set_permissions(&designation, fs::Permissions::from_mode(0o600)).unwrap();
         registry
     }
 
