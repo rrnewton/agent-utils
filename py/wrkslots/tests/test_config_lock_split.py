@@ -42,18 +42,84 @@ def _held(path: Path) -> bool:
 def test_mutation_dual_locks_legacy_directory_and_config_lock_file(
     tmp_path: Path,
 ) -> None:
+    """#2833: the config pair is held only to read+hash the config.
+
+    The pair (legacy directory flock + config.lock) still dual-locks
+    during that read, so legacy and upgraded processes exclude each
+    other there; the mutation body then queues and runs holding
+    neither, gated by the config SHA rechecked after the queue.
+    """
+
     project, _repository, _remote = make_project(tmp_path)
     assert create(project).returncode == 0
     config = cli._load_config(str(project), "testhost")
     lock_file = config.control / "config.lock"
 
-    with cli._mutation_locks(config, 5.0):
-        assert lock_file.is_file()
-        assert _held(lock_file), "config.lock must be flocked during a mutation"
-        assert _held(project), "the legacy directory flock must also be held"
-    assert not _held(lock_file)
-    assert not _held(project)
+    seen: dict[str, bool] = {}
+    real_load = cli._load_config_with_sha
+
+    def recording_load(root: str, machine: str | None) -> object:
+        seen["config_lock"] = _held(lock_file)
+        seen["legacy_dir"] = _held(project)
+        return real_load(root, machine)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(cli, "_load_config_with_sha", recording_load)
+        with cli._mutation_locks(config, 5.0):
+            assert lock_file.is_file()
+            assert not _held(lock_file), "config.lock released before the body"
+            assert not _held(project), "legacy flock released before the body"
+    assert seen == {"config_lock": True, "legacy_dir": True}
     assert oct(lock_file.stat().st_mode & 0o777) == "0o600"
+
+
+def test_config_change_while_queueing_refuses(tmp_path: Path) -> None:
+    """The SHA gate: a config rewrite during the queue refuses."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    assert create(project).returncode == 0
+    config = cli._load_config(str(project), "testhost")
+    global_subject = config.control / "ACTIVE"
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def hold_global() -> None:
+        with cli._locked(global_subject, exclusive=True, wait_seconds=30.0):
+            entered.set()
+            release.wait(timeout=30)
+
+    holder = threading.Thread(target=hold_global, daemon=True)
+    holder.start()
+    assert entered.wait(timeout=30)
+
+    outcome: list[object] = []
+
+    def mutate() -> None:
+        try:
+            with cli._mutation_locks(config, 30.0):
+                outcome.append("entered")
+        except BaseException as exc:  # noqa: BLE001 - recorded for the verdict
+            outcome.append(exc)
+
+    waiter = threading.Thread(target=mutate, daemon=True)
+    waiter.start()
+    # The waiter reads+hashes the config, then queues behind the
+    # holder; rewrite the config bytes while it queues.
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        if (config.control / "config.lock").exists():
+            break
+        time.sleep(0.02)
+    time.sleep(0.2)
+    with open(config.config_path, "a", encoding="utf-8") as handle:
+        handle.write("# rewritten while queueing\n")
+    release.set()
+    holder.join(timeout=30)
+    waiter.join(timeout=30)
+
+    assert outcome and isinstance(outcome[0], cli.Refusal), outcome
+    assert "changed while this command was queueing" in str(outcome[0])
 
 
 def test_a_legacy_only_holder_still_blocks_an_upgraded_mutation(
