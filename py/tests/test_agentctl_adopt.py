@@ -1493,9 +1493,106 @@ def test_bind_session_transfers_from_an_archived_owner_with_live_evidence(
     ]
     assert any(
         entry.get("relation") == "session-transferred"
-        and cast("dict[str, object]", entry["predecessor"])["name"] == "second"
+        and cast("dict[str, object]", entry["successor"])["name"] == "second"
         for entry in lineage
     )
+
+
+def test_bind_session_transfers_from_a_rust_token_archive_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2981: archive directories are name-token and Rust tokens
+    # contain dashes; the archived scan reads the name from the
+    # document, so a Rust-created archive still transfers.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"]))
+    rust_named = archive.parent / "foreign-1234567890123-4242"
+    archive.rename(rust_named)
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None,
+    )
+    fake.create_tab(workspace_id="w1", label="second", cwd=str(tmp_path))
+    second = fake.presentations[-1].pane_id
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle", None, None,
+    )
+    sessions.adopt(
+        "second", pane_id=second, expected_workspace="subagents",
+        expected_cwd=str(tmp_path), harness="codex",
+    )
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "native-session",
+    )
+    result = sessions.bind_session("second", "native-session")
+    transferred = cast("list[dict[str, object]]", result["transferred_from"])
+    assert transferred[0]["name"] == "foreign"
+    saved = json.loads((rust_named / "agent.json").read_text())
+    assert saved.get("session_value") is None
+    assert saved.get("native_session") is None
+
+
+def test_bind_session_transfers_from_a_nested_archived_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # #2981: a nested archived owner whose launch intent encodes
+    # the session migrates to flat schema 1 during the transfer.
+    sessions, fake, pane = setup_foreign(tmp_path, monkeypatch)
+    adopt(sessions, pane, tmp_path)
+    stopped = sessions.stop("foreign")
+    archive = Path(str(stopped["archive"])) / "agent.json"
+    saved = json.loads(archive.read_text())
+    nested = {
+        "schema": "agentctl-session/v3",
+        "name": "foreign", "token": saved["token"],
+        "created_at": saved["created_at"], "lifecycle": "stopped",
+        "workspace_id": "w1", "tab_id": "t1", "pane_id": pane,
+        "startup_warning": None, "effective_reasoning_effort": None,
+        "error": None, "paused": False, "pane_reported_by_agentctl": False,
+        "foreign_shell_identity": None, "custom_process_identity": None,
+        "runner_identity": None, "extensions": {},
+        "launch": {
+            "schema": "agentctl-launch/v1", "harness": "codex",
+            "cwd": str(tmp_path), "adapter": "herdr",
+            "mode": "interactive", "backend": "herdr", "model": None,
+            "resume": "native-session", "profile": None,
+            "runtime_home": None, "runtime_ownership": "owned",
+            "executable": None, "environment_names": [],
+            "argv": ["codex", "resume", "native-session", "--no-alt-screen"],
+        },
+        "native_session": {
+            "schema": "agentctl-native-session/v1", "agent": "codex",
+            "value": "native-session", "source": "observed",
+        },
+        "goal": {"schema": "agentctl-goal/v1", "objective": None,
+                 "message_id": None, "native_command": None},
+    }
+    archive.write_text(json.dumps(nested))
+    fake.infos[pane] = AgentPaneInfo(
+        pane, "w1", str(tmp_path), None, "unknown", None, None,
+    )
+    fake.create_tab(workspace_id="w1", label="second", cwd=str(tmp_path))
+    second = fake.presentations[-1].pane_id
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle", None, None,
+    )
+    sessions.adopt(
+        "second", pane_id=second, expected_workspace="subagents",
+        expected_cwd=str(tmp_path), harness="codex",
+    )
+    fake.infos[second] = AgentPaneInfo(
+        second, "w1", str(tmp_path), "codex", "idle",
+        "codex", "native-session",
+    )
+    result = sessions.bind_session("second", "native-session")
+    transferred = cast("list[dict[str, object]]", result["transferred_from"])
+    assert transferred[0]["name"] == "foreign"
+    cleared = json.loads(archive.read_text())
+    assert "launch" not in cleared
+    assert cleared.get("native_session") is None
+    assert cleared.get("resume") is None
 
 
 def test_bind_session_refuses_an_archived_transfer_across_cwds(

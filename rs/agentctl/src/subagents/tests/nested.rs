@@ -279,6 +279,78 @@ fn v3_bind_session_persists_one_asserted_native_authority() {
 }
 
 #[test]
+fn bind_session_transfers_from_a_nested_archived_owner() {
+    // #2981: a nested archived owner whose launch intent encodes the
+    // session migrates to flat schema 1 as part of the transfer, so
+    // clearing its session fields cannot fail the nested writer.
+    let fixture = Fixture::new();
+    fixture.start(None);
+    let mut flat = stored(&fixture);
+    flat["resume"] = json!("thread");
+    flat["arguments"] = json!(["resume", "thread", "--no-alt-screen"]);
+    let nested = as_v3(
+        nested_v2_record(&flat),
+        json!({
+            "schema": "agentctl-native-session/v1",
+            "agent": "codex",
+            "value": "thread",
+            "source": "observed",
+        }),
+    );
+    let record = fixture.manager().load("worker").unwrap();
+    fixture.manager().stop("worker").unwrap();
+    fixture
+        .client
+        .dead_panes
+        .lock()
+        .unwrap()
+        .insert(record.pane_id.clone().unwrap());
+    let archived = fixture.manager().archived_records_with_paths();
+    assert_eq!(archived.len(), 1);
+    let (archive_path, _) = &archived[0];
+    agent::atomic_json(archive_path, &nested).unwrap();
+    let bytes = std::fs::read(archive_path).unwrap();
+    match crate::subagents::nested::decode_bytes(&bytes, archive_path) {
+        Some(Ok(_)) => {}
+        Some(Err(error)) => panic!("nested decode failed: {error}"),
+        None => panic!("nested decode not attempted"),
+    }
+    let decoded = fixture.manager().archived_records_with_paths();
+    assert_eq!(decoded.len(), 1, "nested archive decodes");
+    assert_eq!(
+        decoded[0].1.native_session.as_ref().unwrap().value,
+        "thread",
+        "nested archive binds the session"
+    );
+    fixture
+        .client
+        .report_session
+        .store(false, Ordering::Relaxed);
+    let mut second = Fake::pane("second");
+    second.tab_id = "second-tab".to_owned();
+    fixture.client.panes.lock().unwrap().push(second);
+    let mut options = fixture.adopt_options();
+    options.pane_id = "second".to_owned();
+    fixture.manager().adopt("second", options).unwrap();
+    fixture.client.report_session.store(true, Ordering::Relaxed);
+    *fixture.client.session_override.lock().unwrap() =
+        Some((Some("codex".to_owned()), Some("thread".to_owned())));
+    let result = fixture
+        .manager()
+        .bind_session("second", "thread", None)
+        .unwrap();
+    assert_eq!(result["transferred_from"][0]["name"], "worker");
+    let cleared: Value = serde_json::from_slice(&std::fs::read(archive_path).unwrap()).unwrap();
+    assert!(
+        cleared.get("launch").is_none(),
+        "migrated to flat: {cleared}"
+    );
+    assert_eq!(cleared["session_value"], Value::Null);
+    assert_eq!(cleared["resume"], Value::Null);
+    assert!(cleared.get("native_session").is_none() || cleared["native_session"].is_null());
+}
+
+#[test]
 fn bind_session_repairs_a_dead_record_offline() {
     // #928: a killed lane's pane is positively gone, so the live-pane
     // check cannot run; naming its real session must still work, as

@@ -3964,6 +3964,53 @@ def _adoption(harness: Harness, report: Report) -> None:
                            for root in (case.python_root, case.rust_root)),
                    f"unregister mutated a foreign runtime or lost durable state: {stopped!r}")
 
+    # #2981: a successor seat started in the same cwd reports
+    # session-1 live on its new pane, so an explicit bind transfers
+    # the session from the archived foreign record in both editions.
+    # The successor starts sessionless (a start reporting the
+    # archived-owned session refuses at launch recording), then its
+    # pane reports session-1 for the bind's live proof.
+    for root in (case.python_root, case.rust_root):
+        state = _state(root)
+        state["sessionless"] = True
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    _pair(harness, report, case, "primary/adopt/successor", (
+        "start", "successor", "--cwd", "<ROOT>", "--workspace-id", "w1",
+        "--harness", "codex", *common,
+    ))
+    for root in (case.python_root, case.rust_root):
+        state = _state(root)
+        state["sessionless"] = False
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    python, _ = _pair(harness, report, case, "primary/adopt/transfer",
+                      ("bind-session", "successor", "session-1", *common))
+    transferred = _json(python)
+    report.require(
+        "primary/adopt/transfer/from",
+        isinstance(transferred, dict)
+        and isinstance(transferred.get("transferred_from"), list)
+        and transferred["transferred_from"]
+        and transferred["transferred_from"][0].get("name") == "foreign",
+        f"bind did not report the archived transfer: {transferred!r}",
+    )
+    report.require(
+        "primary/adopt/transfer/cleared",
+        all(
+            (lambda saved: saved.get("session_value") is None
+             and saved.get("session_agent") is None
+             and saved.get("native_session") is None)(
+                json.loads(next((root / "registry/archive").glob("*/agent.json")).read_text())
+            )
+            and any(
+                json.loads(line).get("relation") == "session-transferred"
+                for line in (root / "registry/.lineage/foreign/entries.jsonl")
+                .read_text().splitlines() if line.strip()
+            )
+            for root in (case.python_root, case.rust_root)
+        ),
+        "archived owner was not cleared with lineage in both editions",
+    )
+
     retirement_cases: tuple[tuple[str, Mapping[str, object], int], ...] = (
         ("absent-idle", {"empty_shell": True}, 0),
         (

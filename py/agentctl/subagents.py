@@ -4202,6 +4202,16 @@ class ManagedAgents:
         return None
 
     @staticmethod
+    def _canonical_directory(path: str) -> str:
+        """Canonical path when it exists, else the literal string.
+
+        Mirrors the Rust edition's canonicalize-with-literal-fallback:
+        a nonexistent path containing ``..`` stays literal rather
+        than resolving lexically.
+        """
+        return os.path.realpath(path) if os.path.exists(path) else path
+
+    @staticmethod
     def _record_binds_session(
         other: AgentRecord, session_agent: str, session_value: str,
     ) -> bool:
@@ -4258,7 +4268,11 @@ class ManagedAgents:
         owners: list[tuple[Path, AgentRecord]] = []
         for path in sorted(archive.glob("*/agent.json")):
             try:
-                other = AgentRecord.load(path, path.parent.name.rsplit("-", 1)[0])
+                # The archive directory is name-token and tokens may
+                # themselves contain dashes, so the record's own name
+                # comes from its document, never the directory name.
+                document = json.loads(path.read_bytes())
+                other = AgentRecord.load(path, document["name"])
             except Exception:
                 continue
             if (other.name != exclude
@@ -4295,7 +4309,16 @@ class ManagedAgents:
             0o600,
         )
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise AgentDeliveryError(
+                            f"{path} stayed locked for 5 s") from None
+                    time.sleep(0.05)
             with os.fdopen(os.dup(descriptor), "rb") as reader:
                 raw = reader.read()
             entries: list[dict[str, object]] = []
@@ -6983,11 +7006,12 @@ class ManagedAgents:
                 # canonical cwd. Without both proofs the archived
                 # ownership stands (#2124).
                 transferred_from: list[dict[str, object]] = []
+                transfer_lineage: list[tuple[str, dict[str, object]]] = []
                 if archived_owners:
                     same_seat = (
                         reported == [record.pane_id]
                         and all(
-                            os.path.realpath(other.cwd) == os.path.realpath(record.cwd)
+                            self._canonical_directory(other.cwd) == self._canonical_directory(record.cwd)
                             for _, other in archived_owners
                         )
                     )
@@ -7000,6 +7024,16 @@ class ManagedAgents:
                     # after this point leaves the session unowned but
                     # bindable, never doubly owned.
                     for path, other in archived_owners:
+                        if other._nested_storage is not None:
+                            # A nested launch intent encodes the
+                            # session being cleared; migrate to flat
+                            # schema 1 through the canonical writer.
+                            if other._session_source == "asserted":
+                                other.goal_session_id = (
+                                    other.session_value or other.goal_session_id)
+                                other.session_agent = other.session_value = None
+                            other._nested_storage = None
+                            other._session_source = None
                         other.session_value = None
                         other.session_agent = None
                         other.goal_session_id = None
@@ -7010,23 +7044,19 @@ class ManagedAgents:
                             "name": other.name,
                             "token": token_marker(other.token),
                         })
-                        try:
-                            self._append_lineage(other.name, {
-                                "kind": "generation",
-                                "relation": "session-transferred",
-                                "reason": (
-                                    "session transferred to live successor "
-                                    f"{name} by explicit bind"
-                                ),
-                                "token": other.token,
-                                "session": session_id,
-                                "predecessor": {"name": name, "token": record.token},
-                            })
-                        except Exception as exc:
-                            print(
-                                f"agentctl: lineage of {other.name} not recorded: {exc}",
-                                file=sys.stderr,
-                            )
+                        transfer_lineage.append((other.name, {
+                            "kind": "generation",
+                            "relation": "session-transferred",
+                            "reason": (
+                                "session transferred to live successor "
+                                f"{name} by explicit bind"
+                            ),
+                            "token": other.token,
+                            "harness": other.harness,
+                            "session": session_id,
+                            "cwd": other.cwd,
+                            "successor": {"name": name, "token": record.token},
+                        }))
                 # Some Herdr detection sources do not expose session metadata. The
                 # caller explicitly asserts the native session; the independently
                 # verified live name and pane remain the lifecycle authority.
@@ -7053,6 +7083,17 @@ class ManagedAgents:
                 if goal_command is not None:
                     record.goal_command = list(goal_command)
                 self._save(record)
+                # Lineage follows the completed transfer: an entry
+                # appended before the target save would claim a
+                # transfer a failed save never completed.
+                for owner_name, entry in transfer_lineage:
+                    try:
+                        self._append_lineage(owner_name, entry)
+                    except Exception as exc:
+                        print(
+                            f"agentctl: lineage of {owner_name} not recorded: {exc}",
+                            file=sys.stderr,
+                        )
                 result: dict[str, object] = {
                     "name": name, "session_id": session_id, "source": "explicit",
                 }

@@ -17575,7 +17575,7 @@ its drain would also type, so it was not queued",
     ) -> Result<Value> {
         let _lock = self.lock(agent_name)?;
         let _identity_lock = self.identity_lock()?;
-        self.bind_session_locked(agent_name, session_id, goal_command)
+        self.bind_session_locked(agent_name, session_id, goal_command, true)
     }
 
     /// [`Self::bind_session`] for a Claude Code conversation that the chat bridge found through
@@ -17658,7 +17658,7 @@ its drain would also type, so it was not queued",
         if !names_none(&self.load(agent_name)?) {
             return Ok(false);
         }
-        self.bind_session_locked(agent_name, session_id, None)?;
+        self.bind_session_locked(agent_name, session_id, None, false)?;
         Ok(true)
     }
 
@@ -17669,6 +17669,7 @@ its drain would also type, so it was not queued",
         agent_name: &str,
         session_id: &str,
         goal_command: Option<&[String]>,
+        allow_transfer: bool,
     ) -> Result<Value> {
         if session_id.is_empty() || session_id.contains('\0') {
             return Err(fail(
@@ -17762,8 +17763,10 @@ its drain would also type, so it was not queued",
         // archived owner shares this record's canonical cwd. Without
         // both proofs the archived ownership stands (#2124).
         let mut transferred_from: Vec<Value> = Vec::new();
+        let mut transfer_lineage: Vec<(String, serde_json::Map<String, Value>)> = Vec::new();
         if !archived_owners.is_empty() {
-            let same_seat = info.is_some()
+            let same_seat = allow_transfer
+                && info.is_some()
                 && reported.len() == 1
                 && Some(&reported[0]) == record.pane_id.as_ref()
                 && archived_owners
@@ -17779,6 +17782,10 @@ its drain would also type, so it was not queued",
             // this point leaves the session unowned but bindable,
             // never doubly owned.
             for (path, mut owner) in archived_owners {
+                // A nested archived record's launch intent encodes the
+                // session being cleared; migrate it to flat schema 1
+                // through the canonical writer first.
+                owner.migrate_nested_to_flat();
                 owner.session_value = None;
                 owner.session_agent = None;
                 owner.goal_session_id = None;
@@ -17800,17 +17807,17 @@ its drain would also type, so it was not queued",
                         )),
                     ),
                     ("token", json!(owner.token)),
+                    ("harness", json!(owner.harness)),
                     ("session", json!(session_id)),
+                    ("cwd", json!(owner.cwd)),
                     (
-                        "predecessor",
+                        "successor",
                         json!({"name": agent_name, "token": record.token}),
                     ),
                 ] {
                     entry.insert(key.to_owned(), value);
                 }
-                if let Err(error) = crate::lineage::append(self.registry(), &owner.name, entry) {
-                    eprintln!("agentctl: lineage of {} not recorded: {error}", owner.name);
-                }
+                transfer_lineage.push((owner.name.clone(), entry));
             }
         }
         // Session metadata is optional in Herdr. This is an explicit caller
@@ -17822,15 +17829,33 @@ its drain would also type, so it was not queued",
         }
         record.extra.remove(revive::NATIVE_SESSION_UNKNOWN);
         if !transferred_from.is_empty() {
-            record.extra.insert(
-                "session_transferred_from".to_owned(),
-                Value::Array(transferred_from.clone()),
-            );
+            match &mut record.nested {
+                Some(nested) => {
+                    nested.extensions_mut().insert(
+                        "session_transferred_from".to_owned(),
+                        Value::Array(transferred_from.clone()),
+                    );
+                }
+                None => {
+                    record.extra.insert(
+                        "session_transferred_from".to_owned(),
+                        Value::Array(transferred_from.clone()),
+                    );
+                }
+            }
         }
         if let Some(command) = goal_command {
             record.goal_command = Some(command.to_vec());
         }
         self.save(&record)?;
+        // Lineage follows the completed transfer: an entry appended
+        // before the target save would claim a transfer a failed save
+        // never completed.
+        for (owner_name, entry) in transfer_lineage {
+            if let Err(error) = crate::lineage::append(self.registry(), &owner_name, entry) {
+                eprintln!("agentctl: lineage of {owner_name} not recorded: {error}");
+            }
+        }
         let mut result = json!({"name":agent_name,"session_id":session_id,"source":"explicit"});
         if !transferred_from.is_empty() {
             result["transferred_from"] = Value::Array(transferred_from);
