@@ -39,10 +39,12 @@ refuse. No operation takes a general path, a command, or a shell string.
 Sudoers has two entries for the one helper. No argument is `NOPASSWD`,
 for ordinary operations, and refuses force and init. The pinned `force`
 argument is `PASSWD`, with the timestamp timeout at zero, and serves
-force-delete and init only. Every mutation holds a root flock beside the
+force-delete and init only. Every mutation, and every validated
+operation refused only for its mode, holds a root flock beside the
 configuration and appends attempt and outcome, including any force
-reason, to the root audit log there. The client's state-directory audit
-is a report copy, never the authority.
+reason, to the root audit log there. Unknown operations and wrong
+fields have no validated operation to name and refuse unaudited. The
+client's state-directory audit is a report copy, never the authority.
 
 ## Numbers
 
@@ -65,12 +67,25 @@ Configuration can lower these values within compiled limits. Confirm
 both cumulative defaults against real disk use before enablement; they
 are policy values in configuration, not kernel facts.
 
-Quota means the btrfs qgroup referenced limit, after compression. It is
-not apparent bytes or exclusive bytes. `list` calls the measured field
-`qgroup_bytes` and reports null when it cannot be read, never zero.
-Quotas are enabled during `init --apply`, before the first reservation.
-Simple quotas are the printed default; configuration may select full
-qgroups for a fresh image.
+Quota means the btrfs simple-quota qgroup referenced limit the helper
+sets, after compression. It is not apparent bytes or exclusive bytes.
+`list` calls the measured field `qgroup_bytes` and reports null when it
+cannot be read, never zero. Simple quotas are enabled during
+`init --apply`, before the first reservation. Full qgroups are not
+selectable: `quota_mode` must be `simple`.
+
+Treat the bound itself as unproven until the gated root proof below
+passes on the installed kernel and image, in that configured simple
+mode. In particular, do not yet claim that a nested subvolume, a
+snapshot taken with the original, or a reflink from a neighbour stays
+within quota. The served user may be able to make all three inside
+`work/`, and simple-quota accounting was not shown here to charge them
+to the reservation. The proof tries each as the served uid and fails
+enablement if one escapes. A pass claims only those tried cases on
+that kernel and filesystem, not every sharing path; a kernel, btrfs
+tools, or quota-mode change needs the proof again. Admission no
+overcommit above is arithmetic on configured quotas, not proof that
+actual bytes stay within them.
 
 ## Commands
 
@@ -105,7 +120,9 @@ go to the owner with `agentctl send` at 24h and 1h before expiry. A
 threshold at or above the whole grant is skipped, so a 4h grant warns
 at 1h only. If owner delivery fails, a configured coordinator is tried.
 A stamp is written only after delivery succeeds, so a failed delivery is
-retried on the next run.
+retried on the next run. The stamp writer also refuses a threshold
+outside its due window, so an early direct stamp cannot clear the
+missed-warning deferral before a warning was due.
 
 Expired data with no warning delivered before expiry is warned once and
 kept for 24h after that warning. The helper enforces the same deferral
@@ -121,8 +138,11 @@ cleanup and any trim are human concerns; the reaper never trims.
 The root in-use scan reads every process in `/proc`: open files, working
 directory, executable, chroot root, memory maps, and mounts at or under
 the shell or bind mounts of anything inside it. Unreadable evidence
-blocks the helper. It still cannot prove a negative for kernel
-references or a process that starts after the scan. Owner liveness uses
+blocks the helper. It scans again immediately before the final shell
+delete, after nested deletes. It still cannot prove a negative for
+kernel references or a process that starts after that last scan, and a
+process that opens a nested subvolume during nested deletes may be
+found too late for that nested data. Owner liveness uses
 positive running evidence from `agentctl status`. Both are deletion
 blocks, not a census.
 
@@ -156,8 +176,11 @@ unmounted or wrong mount refuses.
 Before a timer is enabled, a human must run the gated root proof on a
 fresh disposable image. `PYTHONPATH=/usr/local/lib/agent-scratch python3 -m agent_scratch.root_proof` prints the
 checklist and does nothing; `--run --disposable` also needs root, a
-terminal with the typed mount path, a small budget, and an empty mount.
-It proves served-uid writes, quota, in-use, nested, deferral, force,
-lock, and audit behaviour through the helper, and leaves sudoers,
-password, init, and boot-mount items as manual checklist lines.
-Directory-backend tests prove decision logic, not kernel enforcement.
+terminal with the typed mount path, a 1GiB to 16GiB budget, and an
+empty mount. If it passes, it has shown on that image served-uid plain
+writes, a nested subvolume, snapshot plus original, and a neighbour
+reflink against quota, plus in-use, deferral, force, lock, and audit
+behaviour through the helper. If any quota case escapes, it fails and
+the timer stays off. Sudoers, password, init, and boot-mount items stay
+manual checklist lines. Directory-backend tests prove decision logic,
+not kernel enforcement, and no root-proof result is recorded here.

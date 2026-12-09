@@ -6,6 +6,7 @@ user guide names the gated root proof a human runs on a fresh image.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import json
 import os
@@ -22,7 +23,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_scratch.backends import DirectoryBackend, HelperBackend
-from agent_scratch.cli import main
+from agent_scratch.cli import install_plan, main
 from agent_scratch import backends as backends_module
 from agent_scratch import root_proof
 from agent_scratch.core import (
@@ -125,7 +126,8 @@ def test_validation_and_config_caps(tmp_path: Path) -> None:
             "state_dir": "/s", "budget_bytes": 512 * MIB, "uid": 1000}
     assert parse_config(base).lane_quota_bytes == 128 * GIB
     for patch in ({"max_lifetime_seconds": 91 * DAY}, {"surprise": 1},
-                  {"quota_mode": "off"}, {"mount": "relative"}):
+                  {"quota_mode": "off"}, {"quota_mode": "full"},
+                  {"mount": "relative"}):
         with pytest.raises(ScratchError):
             parse_config({**base, **patch})
     harness = Harness(tmp_path)
@@ -476,6 +478,26 @@ def test_helper_in_use_and_missed_warning(h: Harness,
     assert helper.force_delete({"name": "bad", "reason": "inspected"})["status"] == "unreadable"
 
 
+def test_helper_in_use_rescan_before_final_delete(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.create()
+    ident = str(h.service.list_rows(NOW)[0]["uuid"])
+    (h.proc / "7").mkdir()
+    calls: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> str:
+        calls.append(list(argv))
+        if list(argv)[2] == "list":  # a process arrives during enumeration
+            (h.proc / "7" / "cwd").symlink_to(h.config.mount / "build-a" / "work")
+        return ""
+
+    helper = _fake_helper(h, monkeypatch, run)
+    with pytest.raises(ScratchError, match="in use"):
+        helper.delete({"name": "build-a", "uuid": ident,
+                       "expired_only": False}, NOW)
+    assert [c[2] for c in calls] == ["list"]  # shell delete never ran
+
+
 def test_helper_modes_fields_lock_and_audit(h: Harness,
                                             monkeypatch: pytest.MonkeyPatch) -> None:
     h.create()
@@ -524,8 +546,15 @@ def test_helper_modes_fields_lock_and_audit(h: Harness,
     assert done == [{"deleted": "build-a"}]
     rows = [json.loads(line) for line in
             (h.config_path.parent / "audit.jsonl").read_text().splitlines()]
-    assert [r["phase"] for r in rows] == ["attempt", "refused", "attempt", "ok"]
-    assert all(r["op"] == "delete" and r["uid"] == 1000 for r in rows)
+    # Five mode refusals audited attempt+refused, wrong fields unaudited,
+    # then the refused and successful deletes.
+    assert [r["phase"] for r in rows] == \
+        ["attempt", "refused"] * 6 + ["attempt", "ok"]
+    assert [(r["op"], r["mode"]) for r in rows[::2]] == [
+        ("force_delete", "ordinary"), ("init", "ordinary"),
+        ("version", "force"), ("create", "force"), ("qgroups", "force"),
+        ("delete", "ordinary"), ("delete", "ordinary")]
+    assert all(r["uid"] == 1000 for r in rows)
     assert lock.stat().st_mode & 0o777 == 0o600
     assert (h.config_path.parent / "audit.jsonl").stat().st_mode & 0o777 == 0o600
 
@@ -569,18 +598,29 @@ def test_renew_stamp_roundtrip_caps_and_recursion(h: Harness) -> None:
     h.create()
     data = json.loads((h.config.mount / "build-a" / "reservation.json").read_text())
     r = reservation_from_json(data, "build-a")
+    due = r.expires_at - DAY  # 24h threshold due, 1h not yet
     calls_to_refuse: list[Callable[[], object]] = [
-            lambda: stamp_warnings(r, [DAY], NOW, "other", "owner"),
-            lambda: stamp_warnings(r, [DAY], NOW, "other", "coordinator",
+            lambda: stamp_warnings(r, [DAY], due, "other", "owner"),
+            lambda: stamp_warnings(r, [DAY], due, "other", "coordinator",
                                    coordinator="coord"),
-            lambda: stamp_warnings(r, [DAY], NOW, "coord", "bogus"),
-            lambda: stamp_warnings(r, [123], NOW, "agent-a", "owner"),
-            lambda: stamp_warnings(r, [], NOW, "agent-a", "owner")]
+            lambda: stamp_warnings(r, [DAY], due, "coord", "bogus"),
+            lambda: stamp_warnings(r, [123], due, "agent-a", "owner"),
+            lambda: stamp_warnings(r, [], due, "agent-a", "owner"),
+            # Due window: early, not-yet-due 1h, and at expiry.
+            lambda: stamp_warnings(r, [DAY], due - 1, "agent-a", "owner"),
+            lambda: stamp_warnings(r, [3600], due, "agent-a", "owner"),
+            lambda: stamp_warnings(r, [DAY], r.expires_at, "agent-a", "owner")]
     for call in calls_to_refuse:
         with pytest.raises(ScratchError):
             call()
-    stamped = stamp_warnings(r, [DAY, DAY, 3600], NOW + DAY, "coord",
-                             "coordinator", coordinator="coord")
+    h.create("short", ttl=4 * 3600)
+    short = reservation_from_json(json.loads(
+        (h.config.mount / "short" / "reservation.json").read_text()), "short")
+    with pytest.raises(ScratchError, match="not due"):
+        stamp_warnings(short, [DAY], short.expires_at - 3600,
+                       "agent-a", "owner")  # threshold above the grant
+    stamped = stamp_warnings(r, [DAY, DAY, 3600], r.expires_at - 3600,
+                             "coord", "coordinator", coordinator="coord")
     assert [w.threshold_seconds for w in stamped.warnings] == [DAY, 3600]
     with pytest.raises(ScratchError, match="renewals"):
         reservation_from_json(
@@ -752,6 +792,17 @@ def test_cli_human_gates_plan_and_root_proof(
     assert 'NOPASSWD: /usr/local/libexec/agent-scratch-helper ""' in out
     assert "PASSWD: /usr/local/libexec/agent-scratch-helper force" in out
     assert "timestamp_timeout=0" in out and "nosuid,nodev" in out
+    plan = install_plan(Path("/var/lib/agent-scratch/scratch.btrfs"),
+                        Path("/mnt/agent-scratch"), 256 * GIB,
+                        Path("/s"), None, 212630)
+    assert [line.strip() for line in plan.splitlines()
+            if "Defaults!" in line or "ALL=(root)" in line] == [
+        "Defaults!/usr/local/libexec/agent-scratch-helper "
+        "!requiretty, timestamp_timeout=0",
+        '#212630 ALL=(root) NOPASSWD: '
+        '/usr/local/libexec/agent-scratch-helper ""',
+        "#212630 ALL=(root) PASSWD: "
+        "/usr/local/libexec/agent-scratch-helper force"]
     assert main(["init", "--mount", "/etc/scratch"]) == 1
     assert main(["init", "--apply"], service=h.service, now=NOW) == 1
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
@@ -761,10 +812,91 @@ def test_cli_human_gates_plan_and_root_proof(
     monkeypatch.setattr(h.backend, "init_image", lambda: {"fs_uuid": "x"})
     monkeypatch.setattr("builtins.input", lambda _p: str(h.config.mount))
     assert main(["init", "--apply"], service=h.service, now=NOW) == 0
-    assert root_proof.main([]) == 0
+    assert not hasattr(root_proof, "main")  # -m only, no entry point
+    assert root_proof._main([]) == 0
     checklist = capsys.readouterr().out
-    assert "nested subvolumes" in checklist and "sudoers" in checklist
+    assert "nested subvolume" in checklist and "sudoers" in checklist
+    assert "snapshot plus original" in checklist
+    assert "reflinking an 80MiB" in checklist and "1GiB to" in checklist
+    assert "full qgroups are not selectable" in checklist
     monkeypatch.setattr(os, "geteuid", lambda: 1000)
-    assert root_proof.main(["--run", "--disposable"]) == 1
+    assert root_proof._main(["--run", "--disposable"]) == 1
     monkeypatch.setattr(os, "geteuid", lambda: 0)
-    assert root_proof.main(["--run"]) == 1
+    assert root_proof._main(["--run"]) == 1
+
+
+def test_root_proof_quota_cases_fake_kernel(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Case shapes only: a fake kernel, not kernel enforcement evidence."""
+    class FakeHelper(RootHelper):
+        def __init__(self) -> None:
+            self.ops: list[tuple[str, object]] = []
+            self.charged = 80 * MIB
+
+        def handle(self, req: dict[str, object], now: int,  # type: ignore[override]
+                   mode: str = "ordinary") -> dict[str, object]:
+            reservation = req.get("reservation")
+            self.ops.append((str(req["op"]), reservation.get("name")
+                             if isinstance(reservation, dict)
+                             else req.get("name")))
+            if req["op"] == "qgroups":
+                return {"qgroup_bytes": {"proof-reflink": self.charged}}
+            return {}
+
+    helper = FakeHelper()
+    writes: list[tuple[Path, int]] = []
+    btrfs: list[tuple[str, ...]] = []
+
+    def write(_config: object, path: Path, mib: int) -> tuple[int, int | None]:
+        writes.append((path, mib))
+        if mib == 128:
+            return 63, errno.ENOSPC
+        if path.name == "more":
+            return (3, errno.EDQUOT) if mib == 20 else (0, errno.ENOSPC)
+        return mib, None
+
+    monkeypatch.setattr(root_proof, "_uid_write", write)
+    monkeypatch.setattr(root_proof, "_uid_btrfs",
+                        lambda _c, *a: btrfs.append(a))
+    root_proof._nested_case(helper, h.config, NOW)
+    root_proof._snapshot_case(helper, h.config, NOW)
+    assert (h.config.mount / "proof-nested/work/nested/random", 128) in writes
+    assert (h.config.mount / "proof-snapshot/work/data", 40) in writes
+    assert (h.config.mount / "proof-carrier/work/proof-snap/work/extra",
+            20) in writes
+    assert (h.config.mount / "proof-snapshot/work/more", 20) in writes
+    assert [a[1] for a in btrfs] == ["create", "snapshot"]
+    state: dict[str, int | None] = {"errno": errno.ENOSPC}
+    monkeypatch.setattr(root_proof, "_uid_child",
+                        lambda _c, _code, *_a: {"errno": state["errno"]})
+    root_proof._reflink_case(helper, h.config, NOW)  # fails past quota
+    state["errno"] = None
+    root_proof._reflink_case(helper, h.config, NOW)  # charged and blocks
+    assert (h.config.mount / "proof-reflink-src/work/blob", 80) in writes
+    helper.charged = MIB
+    with pytest.raises(ScratchError, match="not shown to bound"):
+        root_proof._reflink_case(helper, h.config, NOW)  # uncharged escape
+    monkeypatch.setattr(root_proof, "_uid_write",
+                        lambda _c, _p, mib: (mib, None))
+    with pytest.raises(ScratchError, match="not shown to bound"):
+        root_proof._must_hit_quota(h.config, h.config.mount / "x", 128, "x")
+
+
+def test_root_proof_writes_run_as_served_uid(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[list[str], dict[str, object]]] = []
+
+    def run(argv: list[str], **kwargs: object) \
+            -> subprocess.CompletedProcess[str]:
+        seen.append((argv, kwargs))
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"written_mib": 2, "errno": None}), "")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert root_proof._uid_write(h.config, h.config.mount / "x", 2) == (2, None)
+    argv, kwargs = seen[0]
+    assert kwargs["user"] == h.config.uid == 1000
+    assert argv[1:3] == ["-I", "-c"] and "urandom" in argv[3]
+    root_proof._uid_btrfs(h.config, "subvolume", "create", "/x")
+    assert seen[1][0][1:] == ["subvolume", "create", "/x"]
+    assert seen[1][1]["user"] == 1000

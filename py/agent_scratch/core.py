@@ -234,9 +234,11 @@ def parse_config(value: object) -> Config:
         not isinstance(coordinator, str) or not _OWNER.match(coordinator)
     ):
         raise ScratchError("config coordinator must be an agent name or null")
+    # Full qgroups are not selectable: only the simple mode is offered,
+    # and only as gated by the root proof (see the user guide).
     quota_mode = value.get("quota_mode", "simple")
-    if quota_mode not in ("simple", "full"):
-        raise ScratchError("config quota_mode must be simple or full")
+    if quota_mode != "simple":
+        raise ScratchError("config quota_mode must be simple")
     image, mount = path("image"), path("mount")
     validate_config_paths(image, mount)
     return Config(
@@ -653,13 +655,24 @@ def stamp_warnings(
     ``to`` and ``via`` must agree with the reservation and configuration:
     an owner stamp names the owner, a coordinator stamp names the one
     configured coordinator. Thresholds are the two warning thresholds or
-    the missed-warning stamp, each once.
+    the missed-warning stamp, each once. A threshold stamp is accepted
+    only in its due window, exactly as the reaper computes due: the
+    threshold is below the whole grant, expiry is within it, and the
+    reservation has not expired. An early stamp would otherwise clear
+    the missed-warning deferral without a warning ever being due.
     """
     wanted = tuple(dict.fromkeys(thresholds))
     if not wanted or any(t not in (*WARNING_THRESHOLDS, 0) for t in wanted):
         raise ScratchError("warning thresholds must be 24h, 1h, or expiry")
     if 0 in wanted and now < old.expires_at:
         raise ScratchError("the missed-warning stamp is only for expired data")
+    for threshold in wanted:
+        if threshold and not (threshold < old.ttl_seconds
+                              and now < old.expires_at
+                              and old.expires_at - now <= threshold):
+            raise ScratchError(
+                f"warning threshold {threshold} is not due: it needs a "
+                "grant above it and expiry within it, before expiry")
     if via == "owner" and to != old.owner:
         raise ScratchError("warning via owner must name the reservation owner")
     if via == "coordinator" and (coordinator is None or to != coordinator):

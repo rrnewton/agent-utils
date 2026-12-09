@@ -71,7 +71,6 @@ def btrfs_argv(op: str, *args: str) -> list[str]:
         "rootid": ["btrfs", "inspect-internal", "rootid"],
         "filesystem_show": ["btrfs", "filesystem", "show"],
         "quota_simple": ["btrfs", "quota", "enable", "--simple"],
-        "quota_full": ["btrfs", "quota", "enable"],
     }
     if op not in table:
         raise ScratchError(f"unknown btrfs operation {op}")
@@ -298,6 +297,10 @@ class RootHelper:
         for parts, target in zip(ordered, targets, strict=True):
             self._confined(parts)  # prove it again at the moment of use
             self.run(btrfs_argv("subvolume_delete", str(target)))
+        # Enumeration and nested deletes can take a while, so scan in use
+        # again immediately before the final shell delete. This narrows,
+        # and does not close, the window the user guide names.
+        self._refuse_in_use(shell)
         self.run(btrfs_argv("subvolume_delete", str(shell)))
 
     @_mutating
@@ -426,6 +429,8 @@ class RootHelper:
         both parent chains must be root-owned, with no link.
         """
         cfg = self.config
+        if cfg.quota_mode != "simple":
+            raise ScratchError("init refuses: quota_mode must be simple")
         if cfg.fs_uuid is not None or cfg.image.exists() or cfg.image.is_symlink():
             raise ScratchError("init refuses: image or fs_uuid already exists")
         self._check_chain(cfg.image.parent, allow_missing=True)
@@ -458,9 +463,7 @@ class RootHelper:
                       "loop,compress=zstd:3,noatime,nosuid,nodev",
                       str(cfg.image), str(cfg.mount)])
             mounted = True
-            self.run(btrfs_argv(
-                "quota_simple" if cfg.quota_mode == "simple" else "quota_full",
-                str(cfg.mount)))
+            self.run(btrfs_argv("quota_simple", str(cfg.mount)))
             os.chmod(cfg.mount, 0o755)
             shown = self.run(btrfs_argv("filesystem_show", str(cfg.mount)))
             match = re.search(r"uuid:\s*(\S+)", shown)
@@ -479,6 +482,25 @@ class RootHelper:
             cfg.image.unlink(missing_ok=True)
             raise
 
+    def _audit_row(self, req: Mapping[str, object], now: int, mode: str,
+                   op: str) -> dict[str, object]:
+        """One audit attempt row, bounded to named scalar fields."""
+        row: dict[str, object] = {
+            "event": "helper_request" if op in ("version", "qgroups")
+            else "helper_mutation",
+            "phase": "attempt", "at": now, "op": op,
+            "uid": self.config.uid, "mode": mode}
+        for key in ("name", "uuid", "expired_only"):
+            if key in req and isinstance(req[key], (str, bool)):
+                row[key] = req[key]
+        if isinstance(req.get("reason"), str):
+            row["reason"] = str(req["reason"])[:500]
+        reservation = req.get("reservation")
+        if isinstance(reservation, dict) \
+                and isinstance(reservation.get("name"), str):
+            row["name"] = str(reservation["name"])[:48]
+        return row
+
     def handle(self, req: Mapping[str, object], now: int,
                mode: str = "ordinary") -> dict[str, object]:
         """Dispatch one validated request in its authorisation mode."""
@@ -491,30 +513,29 @@ class RootHelper:
             raise ScratchError(
                 f"helper {op} fields must be exactly "
                 f"{sorted(_REQUEST_FIELDS[op])}, got {sorted(req)}")
-        if mode == "ordinary" and op in _PRIVILEGED:
-            raise ScratchError(
+        if (mode == "ordinary" and op in _PRIVILEGED) \
+                or (mode == "force" and op not in _PRIVILEGED):
+            # A mode refusal is audited like a refused mutation, attempt
+            # and outcome under the lock, not a silent raise. Unknown
+            # operations and wrong fields above still refuse unaudited:
+            # they have no validated operation to name.
+            error = ScratchError(
                 f"helper {op} needs the passworded force mode; the "
-                "no-argument mode refuses it")
-        if mode == "force" and op not in _PRIVILEGED:
-            raise ScratchError("helper force mode serves force_delete and init only")
+                "no-argument mode refuses it" if mode == "ordinary" else
+                "helper force mode serves force_delete and init only")
+            with self._locked():
+                row = self._audit_row(req, now, mode, op)
+                self._audit(row)
+                self._audit({**row, "phase": "refused",
+                             "error": str(error)[:500]})
+            raise error
         if op == "version":
             return {"version": HELPER_VERSION}
         if op == "qgroups":
             self._verify_mount()
             return {"qgroup_bytes": self._qgroups()}
         with self._locked():
-            row: dict[str, object] = {
-                "event": "helper_mutation", "phase": "attempt",
-                "at": now, "op": op, "uid": self.config.uid, "mode": mode}
-            for key in ("name", "uuid", "expired_only"):
-                if key in req and isinstance(req[key], (str, bool)):
-                    row[key] = req[key]
-            if isinstance(req.get("reason"), str):
-                row["reason"] = str(req["reason"])[:500]
-            reservation = req.get("reservation")
-            if isinstance(reservation, dict) \
-                    and isinstance(reservation.get("name"), str):
-                row["name"] = str(reservation["name"])[:48]
+            row = self._audit_row(req, now, mode, op)
             self._audit(row)
             try:
                 if op == "init":
