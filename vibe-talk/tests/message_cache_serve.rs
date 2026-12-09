@@ -98,6 +98,14 @@ async fn older_event_for(
     }
 }
 
+/// [`settled`] on the event, for a test on paused tokio time (`#2286`).
+async fn settled_event(state: &AppState) {
+    state.message_cache.wait_shadow_settled().await;
+    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
+        assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
+    }
+}
+
 async fn settled(state: &AppState) {
     assert!(
         state.message_cache.shadow_settled(WAIT).await,
@@ -5062,9 +5070,11 @@ async fn a_channel_whose_stream_lost_records_is_not_answered_as_complete_until_r
 /// listing of the whole thread from its root, begun after the count was learned, stands for the
 /// thread, so it is not answered as short for ever.
 #[tokio::test]
-#[ignore = "#2286: wall-clock verdict (settled 20 s guard, real retry-after waits); re-enable when event-waited"]
 async fn a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_says() {
     let (state, fake, clock, _dir) = slack_threads_deployment("thread-uncounted", false).await;
+    // `#2286`: the rate-limited reads below wait out thirty-second Retry-Afters
+    // on tokio time, never the host's; the cache clock above is already manual.
+    tokio::time::pause();
     let root = slack_fake::ts(60, 0);
     fake.with(|state| {
         slack_fake::add_reply_message(
@@ -5081,7 +5091,7 @@ async fn a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_sa
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    settled_event(&state).await;
     let thread = |reason: &str| {
         path(
             SLACK_CH,
@@ -5102,7 +5112,7 @@ async fn a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_sa
     });
     clock.advance(MINUTE);
     ok(&state, &thread(""), WRITE_TOKEN).await;
-    settled(&state).await;
+    settled_event(&state).await;
     rate_limit(&fake, "conversations.replies");
     // Past what the serve rule trusts, so the answer is the cache's first, with its read behind.
     clock.advance(30 * MINUTE);

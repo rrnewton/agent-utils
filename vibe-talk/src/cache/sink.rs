@@ -273,6 +273,8 @@ struct ShadowProgress {
     begun: AtomicU64,
     read: AtomicU64,
     counted: AtomicU64,
+    /// Woken whenever an evaluation reads or is counted (`#2286`): waiters wait on the event.
+    changed: tokio::sync::Notify,
     /// How many diagnostic lines the shadow has written this hour. `#497 cache-shadow-missing-row`.
     notes: Mutex<Notes>,
 }
@@ -1836,6 +1838,7 @@ impl ShadowTask {
         } else {
             // No runtime to count it on; a request always has one.
             self.progress.counted.fetch_add(1, Ordering::SeqCst);
+            self.progress.changed.notify_waiters();
         }
     }
 
@@ -1930,6 +1933,7 @@ impl ShadowTask {
             }
         }
         progress.counted.fetch_add(1, Ordering::SeqCst);
+        progress.changed.notify_waiters();
     }
 }
 
@@ -2772,6 +2776,7 @@ impl Sink {
             let applied_after = cache.applied_seq();
             let read = cache.shadow_view(&chan, &query);
             progress.read.fetch_add(1, Ordering::SeqCst);
+            progress.changed.notify_waiters();
             (
                 Some(Evaluated {
                     read,
@@ -2800,6 +2805,7 @@ impl Sink {
                     }
                 });
                 reading.read.fetch_add(1, Ordering::SeqCst);
+                reading.changed.notify_waiters();
                 evaluated
             });
             (None, Some(task))
@@ -4214,16 +4220,35 @@ impl Sink {
         .await
     }
 
+    /// Wait until every shadow evaluation begun so far has been counted, on the
+    /// event itself (`#2286`): no clock is consulted, so a test on paused tokio
+    /// time waits for real work, not for a virtual deadline to pass it by.
+    pub async fn wait_shadow_settled(&self) {
+        loop {
+            let changed = self.state.shadow.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if self.state.shadow.counted.load(Ordering::SeqCst)
+                >= self.state.shadow.begun.load(Ordering::SeqCst)
+            {
+                return;
+            }
+            changed.await;
+        }
+    }
+
     async fn shadow_wait(&self, timeout: Duration, done: impl Fn(&ShadowProgress) -> bool) -> bool {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let changed = self.state.shadow.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
             if done(&self.state.shadow) {
                 return true;
             }
-            if tokio::time::Instant::now() >= deadline {
-                return false;
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return done(&self.state.shadow);
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     }
 
