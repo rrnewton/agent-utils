@@ -1626,6 +1626,11 @@ class _StubEdenSalvage(_StubEdenRemoval):
     def __init__(self, mount: Path, *, status: str = "") -> None:
         super().__init__(mount)
         self.status_text = status
+        # The mount is a Sapling repo: model its store so the
+        # verification clone's isolation proof has a source store.
+        store = mount / ".hg" / "store"
+        store.mkdir(parents=True, exist_ok=True)
+        (store / "00changelog.i").write_bytes(b"source store\n")
 
     def __call__(self, argv: Sequence[str]) -> tuple[int, str, str]:
         if argv[0] == "eden" and "info" in argv:
@@ -1644,6 +1649,14 @@ class _StubEdenSalvage(_StubEdenRemoval):
             )
         if argv[0] == "sl":
             self.calls.append(tuple(argv))
+            if "clone" in argv or "init" in argv:
+                # Model a real clone/init: the scratch gets its
+                # own store, sharing no inode with the source.
+                dest = Path(argv[-1])
+                store = dest / ".hg" / "store"
+                store.mkdir(parents=True, exist_ok=True)
+                (store / "00changelog.i").write_bytes(b"scratch store\n")
+                return (0, "", "")
             if "status" in argv:
                 if "--print0" in argv:
                     return (0, self.status_text.replace("\n", "\x00"), "")
