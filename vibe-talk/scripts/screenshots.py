@@ -943,6 +943,22 @@ STUB_JS = r"""
       const body = new ReadableStream({
         start(controller) {
           __liveController = controller;
+          // The server's own frames ride the same stream (`#2851`): its `older`
+          // events end a step back's walk, and a stub that swallowed them left
+          // every pending step waiting on the page's recheck timer instead.
+          // Live ingestion is off on this server, so nothing else arrives on
+          // it; the frames this script invents below are merged in as before.
+          (async () => {
+            try {
+              const real = await __realFetch(input, init);
+              const reader = real.body.getReader();
+              for (;;) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                controller.enqueue(value);
+              }
+            } catch (e) { /* the stub stream stays open for injected frames */ }
+          })();
         },
       });
       return new Response(body, {
