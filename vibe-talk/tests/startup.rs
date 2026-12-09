@@ -58,32 +58,52 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_vibe-talk")
 }
 
-/// Wait up to `limit` for the child to exit, killing it if it does not.
+/// Wait up to `limit` for the child to exit, killing it if it does not, and
+/// return what it printed on each stream.
+///
+/// Both pipes are drained WHILE waiting, when this helper still holds
+/// them (a caller that already took them, as `spawn_probing` does, gets
+/// empty strings and reads its own channel). Reading only after exit is
+/// a deadlock this host makes ordinary: its pipes hold 8 KiB, and a
+/// refusal with a backtrace (`RUST_LIB_BACKTRACE=1` in the environment)
+/// writes more than that to stderr before it can exit, so the child
+/// sleeps in `anon_pipe_write` and the test kills a process that had
+/// already refused. Seen 2026-12-09 in full parallel runs and with
+/// three startup tests alone; outside the harness, where the runner
+/// reads the pipes, the same children exit in under a tenth of a second.
 fn wait_for_exit(
     child: &mut std::process::Child,
     limit: Duration,
-) -> Option<std::process::ExitStatus> {
+) -> (Option<std::process::ExitStatus>, String, String) {
+    fn drain<R: std::io::Read + Send + 'static>(
+        stream: Option<R>,
+    ) -> std::thread::JoinHandle<String> {
+        std::thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_string(&mut text);
+            }
+            text
+        })
+    }
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     let deadline = std::time::Instant::now() + limit;
-    loop {
+    let status = loop {
         match child.try_wait().expect("polling the child") {
-            Some(status) => return Some(status),
+            Some(status) => break Some(status),
             None if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
-    }
-}
-
-/// Everything the child printed, both streams together.
-fn collect_output(child: std::process::Child) -> String {
-    let out = child.wait_with_output().expect("collecting output");
-    format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
+    };
+    (
+        status,
+        stdout.join().expect("the stdout reader"),
+        stderr.join().expect("the stderr reader"),
     )
 }
 
@@ -104,8 +124,8 @@ fn an_unreachable_channel_stops_the_server_from_starting() {
     // Bounded, because the interesting regression is a probe that passes when it should not — and
     // then this server does exactly what it is built to do and serves forever. Waiting on exit
     // without a deadline would turn that regression into a hung suite instead of a red one.
-    let status = wait_for_exit(&mut child, Duration::from_secs(20));
-    let output = collect_output(child);
+    let (status, stdout, stderr) = wait_for_exit(&mut child, Duration::from_secs(20));
+    let output = format!("{stdout}{stderr}");
     let status = status.unwrap_or_else(|| {
         panic!(
             "the server did not exit at all: it must REFUSE to start when a configured channel \
@@ -222,8 +242,8 @@ fn an_unusable_app_name_stops_the_server_and_a_usable_one_is_announced() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawning the binary");
-    let status = wait_for_exit(&mut child, Duration::from_secs(20));
-    let output = collect_output(child);
+    let (status, stdout, stderr) = wait_for_exit(&mut child, Duration::from_secs(20));
+    let output = format!("{stdout}{stderr}");
     let status = status.unwrap_or_else(|| {
         panic!("the server kept running with a line break in its app name:\n{output}")
     });
@@ -757,11 +777,10 @@ fn the_binary_always_opens_the_message_cache_honours_a_pending_erase_and_refuses
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawning the binary");
-    let status =
-        wait_for_exit(&mut child, Duration::from_secs(30)).expect("the binary refused or came up");
+    let (status, _stdout, stderr) = wait_for_exit(&mut child, Duration::from_secs(30));
+    let status = status.expect("the binary refused or came up");
     assert!(!status.success(), "enabled = false started the server");
-    let output = child.wait_with_output().expect("output");
-    let refused = without_colour(&String::from_utf8_lossy(&output.stderr));
+    let refused = without_colour(&stderr);
     assert!(
         refused.contains("message_cache.enabled is invalid: the message cache is always on"),
         "{refused}"
@@ -1020,7 +1039,7 @@ fn a_probe_rate_limited_past_its_budget_stops_the_server_and_says_why() {
     let api_base = fake_discord(|_| rate_limited(0.2), IDENTITY);
     let config = write_config_against("rate-limited-forever", &api_base);
     let (mut child, rx) = spawn_probing(&config, &[("VIBE_TALK_STARTUP_PROBE_WAIT_SECONDS", "2")]);
-    let status = wait_for_exit(&mut child, Duration::from_secs(60));
+    let (status, _stdout, _stderr) = wait_for_exit(&mut child, Duration::from_secs(60));
     let mut seen = String::new();
     // The reader threads end when the child's streams close.
     while let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) {
@@ -1048,7 +1067,7 @@ fn a_rejected_token_still_stops_the_server_at_once() {
     let config = write_config_against("rejected-token", &api_base);
     let started = std::time::Instant::now();
     let (mut child, rx) = spawn_probing(&config, &[]);
-    let status = wait_for_exit(&mut child, Duration::from_secs(30));
+    let (status, _stdout, _stderr) = wait_for_exit(&mut child, Duration::from_secs(30));
     let elapsed = started.elapsed();
     let mut seen = String::new();
     while let Ok(line) = rx.recv_timeout(Duration::from_secs(5)) {
