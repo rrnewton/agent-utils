@@ -20,7 +20,7 @@ from typing import cast
 
 from agentctl.errors import AgentDeliveryError
 
-#: The default pending bound, matching the Rust edition (profiles::pending_expiry).
+#: The default pending bound (6 h).
 DEFAULT_PENDING_EXPIRY_SECONDS = 6 * 3600.0
 
 
@@ -28,7 +28,7 @@ def pending_expiry_seconds(registry: Path) -> float:
     """The registry's ``pending_expiry_seconds`` setting (#2874), else the 6 h default.
 
     A value outside 1 to 604800 seconds, or an unreadable settings file, keeps
-    the default, as the Rust reader does.
+    the default.
     """
     import math
 

@@ -1363,7 +1363,7 @@ pub struct UndeliveredFiling {
 
 /// The sender-facing reach answer (`yes`, `no`, or `unproven`, #2875) and its evidence
 /// from a failed record, when the drain recorded a verdict: the three-state
-/// `reached_target` when present, else the legacy `reached_pane`.
+/// `reached_target` when present, else the two-state `reached_pane`.
 fn recorded_reach(document: &serde_json::Map<String, Value>) -> Option<(String, String)> {
     let verdict = agent_queue::queue::ReachedTarget::from_document(document)?;
     let evidence = document

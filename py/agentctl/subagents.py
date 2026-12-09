@@ -5269,8 +5269,8 @@ class ManagedAgents:
     def receipt(self, name: str, message_id: str) -> tuple[dict[str, object], int]:
         """Where one sent prompt ended, as one definite state (#2874).
 
-        The Python surface is ``agentctl status NAME --message ID``; the
-        document and exit statuses mirror the Rust ``receipt``. A stopped
+        The surface here is ``agentctl status NAME --message ID``; the
+        document and exit statuses are the shared receipt's. A stopped
         agent's prompts answer from its archive record.
         """
         name = self._resolve_alias(name)

@@ -4175,13 +4175,13 @@ pub(crate) fn delivered_result(message_id: &str) -> QueueResult {
 /// Recheck a failed filing's arrival evidence (#2874/#2875): the harness transcript first,
 /// then the filing's own input stamps and one look at the target's composer now. Returns
 /// the transcript proof when it proves delivery, else the three-state verdict: only
-/// proven-not lets a same-id resend requeue. A legacy filing — one whose reach record
-/// predates the three-state verdict, a legacy `reached_pane: "no"` included — can prove
+/// proven-not lets a same-id resend requeue. A two-state filing — one whose reach record
+/// carries only the two-state field, a `reached_pane: "no"` included — can prove
 /// arrival (a transcript entry, the prompt in the composer, its stamps) but never
 /// non-arrival from absence: its stamps were not recorded to the standard a proven-not
 /// verdict needs, so a computed proven-not stands down to unproven — positive
 /// wrong-pane evidence (a peer newly showing the prompt) is arrival evidence and
-/// still decides — and a legacy proven verdict is never talked down by a later
+/// still decides — and a two-state proven verdict is never talked down by a later
 /// unreadable composer.
 pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
     client: &A,
@@ -6064,10 +6064,10 @@ pub(crate) struct TranscriptBaseline {
 }
 
 impl TranscriptBaseline {
-    /// The baseline `document` recorded, or `None` when it predates the
-    /// record: its recheck keeps the legacy presence semantics (a prompt
+    /// The baseline `document` recorded, or `None` when it carries no
+    /// record: its recheck keeps the presence semantics (a prompt
     /// showing above the composer proves arrival, never non-arrival from
-    /// absence), as the Python edition's does.
+    /// absence).
     fn from_document(document: &Map<String, Value>) -> Option<Self> {
         let raw = document.get("transcript_baseline")?.as_object()?;
         let leg = |key: &str| {
@@ -6087,7 +6087,7 @@ impl TranscriptBaseline {
 }
 
 /// Scrollback tail a transcript proof reads when the visible screen does not
-/// show a new copy (#2875 G4; the Python edition's bound).
+/// show a new copy.
 const SCROLLBACK_PROOF_LINES: usize = 4000;
 
 /// What one look at the target shows: whether its composer holds the prompt,
@@ -6163,7 +6163,7 @@ fn capture_transcript_baseline<A: AgentApi + ?Sized>(
 
 /// Whether the screen proves the pane took the prompt: a copy above the
 /// composer beyond the pre-typing baseline, never staged composer text.
-/// A filing with no recorded baseline keeps the legacy presence semantics.
+/// A filing with no recorded baseline keeps the presence semantics.
 fn screen_proves_taken(state: &ScreenTranscript, baseline: Option<&TranscriptBaseline>) -> bool {
     if state.holds == Some(true) {
         return false;
@@ -6201,8 +6201,8 @@ fn screen_blocks_nonarrival(
 
 /// The definite-state delivery proof consulted before a delivery is filed
 /// failed (#2874/#2875): the screen's transcript region first — a copy
-/// above the composer beyond the pre-typing baseline, in the Python
-/// edition's own words, so both editions record the same proof — then the
+/// above the composer beyond the pre-typing baseline, in the same
+/// words every edition records — then the
 /// harness transcript's own record. Either proves the pane took the prompt.
 /// The screen proof is pane-level evidence, so it never overrides a
 /// probable-misroute verdict: the prompt showing in the pane does not say
@@ -6235,9 +6235,8 @@ fn delivery_proof<A: AgentApi + ?Sized>(
 /// would duplicate it), proven-not (it never reached the target, so sending it again is
 /// safe), or unproven (neither is proved, so only a same-id recheck may decide). The binary
 /// answer this replaces collapsed unproven into "no" and invited duplicate resends. Recorded
-/// additively as `reached_target` with `reached_pane_evidence`; the legacy `reached_pane`
-/// field maps unproven to `yes` so older readers never invite a blind resend (see
-/// [`agent_queue::queue::ReachedTarget::legacy_pane_value`]). Quoted by `agentctl receipt`
+/// additively as `reached_target` with `reached_pane_evidence`; the two-state `reached_pane`
+/// field maps unproven to `yes` so older readers never invite a blind resend. Quoted by `agentctl receipt`
 /// and by the notice to its sender.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Reach {
@@ -6252,8 +6251,8 @@ pub(crate) struct Reach {
     pub(crate) written: Map<String, Value>,
     /// Whether typing began (`paste_started_at` was stamped).
     pub(crate) typing_began: bool,
-    /// Whether the filing this verdict rechecks predates the three-state record
-    /// ([`agent_queue::queue::ReachedTarget::is_legacy`]): recording the verdict then
+    /// Whether the filing this verdict rechecks carries no three-state record:
+    /// recording the verdict then
     /// also records `reached_legacy`, so a later recheck still knows the filing's
     /// stamps cannot prove non-arrival.
     pub(crate) legacy: bool,
@@ -7673,8 +7672,8 @@ pub(crate) fn store_shown(item: &mut Value, identifier: &str) {
 /// prompts behind it are not held. The filing records its reach verdict (#2874/#2875) so
 /// its receipt and sender notice decide the resend from the record, never from a pane
 /// someone is told to read: text that can never be typed is proven-not; an
-/// out-of-attempts filing takes the verdict its earlier attempts' stamps prove
-/// ([`agent_queue::queue::recovered_reach`]), unproven when they prove neither way.
+/// out-of-attempts filing takes the verdict its earlier attempts' stamps prove,
+/// unproven when they prove neither way.
 fn file_undelivered(
     directories: &QueueDirectories,
     path: &Path,

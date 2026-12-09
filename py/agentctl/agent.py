@@ -2529,17 +2529,17 @@ def _remove_claim_lock(inflight: str, filename: str) -> None:
 
 #: Whether a filed prompt reached its target pane, in three states (#2875): ``proven``
 #: (a resend would duplicate it), ``proven_not`` (a resend is safe), or ``unproven``
-#: (only a same-id recheck may decide). The legacy ``reached_pane`` field maps
-#: ``unproven`` to ``"yes"`` so older readers never invite a blind resend; new readers
-#: read ``reached_target`` first. Reading the legacy field back is conservative the
-#: other way: a legacy ``"yes"`` is proven, but a legacy ``"no"`` with no
+#: (only a same-id recheck may decide). The two-state ``reached_pane`` field maps
+#: ``unproven`` to ``"yes"`` so readers of only that field never invite a blind
+#: resend; new readers read ``reached_target`` first. Reading the two-state field
+#: back is conservative the other way: a ``"yes"`` is proven, but a ``"no"`` with no
 #: ``reached_target`` is only unproven, because the binary writers that wrote it
-#: collapsed unproven into ``"no"``. Mirrors the Rust edition's ``ReachedTarget``.
+#: collapsed unproven into ``"no"``.
 REACHED_PROVEN = "proven"
 REACHED_PROVEN_NOT = "proven_not"
 REACHED_UNPROVEN = "unproven"
 
-#: Input stamps a drain records when Herdr confirms an input effect (Rust parity).
+#: Input stamps a drain records when Herdr confirms an input effect.
 _WRITTEN_STAMPS = ("paste_written_at", "key_sent_at", "prompt_written_at")
 
 
@@ -2563,11 +2563,11 @@ def reached_target_of(document: dict[str, object]) -> str | None:
 
 
 def _is_legacy_reach(document: dict[str, object]) -> bool:
-    """Whether a reach record predates the three-state verdict (#2874/#2875).
+    """Whether a reach record carries no three-state verdict (#2874/#2875).
 
     No valid ``reached_target``, or a recheck's verdict recorded over such a
     filing, which carries ``reached_legacy`` so the provenance survives the
-    recording. A legacy record's recheck may prove arrival but never
+    recording. Such a record's recheck may prove arrival but never
     non-arrival from absence.
     """
     if document.get("reached_legacy") is True:
@@ -2613,8 +2613,8 @@ def _baseline_of(
 ) -> tuple[int | None, int | None] | None:
     """The pre-typing transcript counts a filing recorded (#2874/#2875).
 
-    ``None`` when the filing predates the baseline record: its recheck keeps
-    the legacy presence semantics (a prompt showing above the composer proves
+    ``None`` when the filing carries no baseline record: its recheck keeps
+    the presence semantics (a prompt showing above the composer proves
     arrival, never non-arrival from absence). A recorded baseline's legs are
     ``None`` where that leg could not be read before typing.
     """
@@ -2704,7 +2704,7 @@ def _composer_state(
     scrollback (#2875 G4). A copy is *new* only when its count rose over the
     pre-typing ``baseline`` (#2874/#2875): the same prompt text an earlier
     send left above the composer proves nothing for this delivery. A filing
-    with no recorded baseline keeps the legacy presence semantics: showing
+    with no recorded baseline keeps the presence semantics: showing
     at all is new. ``blocks non-arrival`` is set when a copy shows on a leg
     whose baseline could not be read, so neither arrival nor non-arrival
     can be proved from it. ``None`` for the composer when the visible screen
@@ -2810,17 +2810,17 @@ def arrival_recheck(
     Returns ``(proof, verdict, evidence)``: the transcript proof when the
     target shows the prompt taken (visible screen or scrollback tail), else
     the three-state verdict. Only ``proven_not`` lets a same-id resend
-    requeue. A legacy filing — whose reach record predates the three-state
-    verdict, a legacy ``reached_pane: "no"`` included — may prove arrival but
-    never non-arrival from absence: a computed ``proven_not`` stands down to
-    ``unproven`` unless positive wrong-pane evidence (a peer newly showing
-    the prompt) decides it, and a legacy proven verdict is never talked down
-    by a later unreadable composer.
+    requeue. A filing whose reach record carries only the two-state field
+    (a ``reached_pane: "no"`` with no three-state verdict) may prove arrival
+    but never non-arrival from absence: a computed ``proven_not`` stands
+    down to ``unproven`` unless positive wrong-pane evidence (a peer newly
+    showing the prompt) decides it, and a proven verdict on such a record
+    is never talked down by a later unreadable composer.
 
     The screen proof is pane-level evidence, so it never overrides a
     probable-misroute verdict: the prompt showing in the pane does not say
     which program in it took the prompt, and only program-level evidence
-    (the Rust edition's harness transcript) rescues a misroute filing.
+    (the harness transcript) rescues a misroute filing.
     """
     if probable_misroute is None:
         probable_misroute = document.get("probable_misroute") is True
@@ -3018,8 +3018,8 @@ def receipt_document(
 ) -> tuple[dict[str, object], int]:
     """Where ``message_id`` ended in the queue at ``root``, as one definite state (#2874).
 
-    Mirrors the Rust ``agentctl receipt`` document and exit statuses; the Python
-    surface is ``agentctl status NAME --message ID``.
+    Answers the shared receipt document and exit statuses; the
+    surface here is ``agentctl status NAME --message ID``.
     """
     found = _phase_paths(root, message_id)
     acknowledged = False
@@ -3217,7 +3217,7 @@ _PERMANENT_BLOCKED = frozenset({
 
 
 def classify_blocked(detail: str) -> str:
-    """The closed blocked-reason class a drain detail names (#2874, Rust parity)."""
+    """The closed blocked-reason class a drain detail names (#2874)."""
     lower = detail.lower()
     if "composer_unreadable:" in lower or "composer is unreadable" in lower:
         return "composer_unreadable"

@@ -929,17 +929,19 @@ pub fn repend_stranded_inflight(directories: &QueueDirectories) -> Result<Vec<St
     Ok(repended)
 }
 
-/// Whether a filed prompt reached its target pane, in three states (#2875
-/// agentctl-misroute-quarantine-busy-target): `proven` (its text is in the target pane, so a
-/// resend would duplicate it), `proven_not` (it never reached the target, so a resend is
-/// safe), or `unproven` (neither is proved; only a same-id recheck may decide). Persisted
-/// additively as `reached_target`; the older `reached_pane` field maps `unproven` to `yes`
-/// so an older reader, which treats every non-`yes` answer as "send it again", never invites
-/// a blind resend of an unproven prompt. New readers read `reached_target` first. Reading
-/// the legacy field back is conservative the other way: a legacy `yes` is proven, but a
-/// legacy `no` with no `reached_target` is only unproven, because the binary writers that
-/// wrote it collapsed unproven into `no` — treating it as proven-not would invite the
-/// duplicate resend the three-state verdict exists to prevent.
+/// Whether a filed prompt reached its target pane, in three states: `proven`
+/// (its text is in the target pane, so a resend would duplicate it),
+/// `proven_not` (it never reached the target, so a resend is safe), or
+/// `unproven` (neither is proved; only a same-id recheck may decide).
+/// Persisted additively as `reached_target`; the two-state `reached_pane`
+/// field maps `unproven` to `yes` so a reader of only that field, which
+/// treats every non-`yes` answer as "send it again", never invites a blind
+/// resend of an unproven prompt. New readers read `reached_target` first.
+/// Reading the two-state field back is conservative the other way: a `yes`
+/// is proven, but a `no` with no `reached_target` is only unproven, because
+/// the binary writers that wrote it collapsed unproven into `no` — treating
+/// it as proven-not would invite the duplicate resend the three-state
+/// verdict exists to prevent.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReachedTarget {
     /// The prompt's text is proved in the target pane.
@@ -971,7 +973,7 @@ impl ReachedTarget {
         }
     }
 
-    /// The legacy `reached_pane` field value an older reader interprets safely: `unproven`
+    /// The two-state `reached_pane` field value a two-state reader interprets safely: `unproven`
     /// reads as `yes`, because older readers invite a resend on every other answer.
     #[must_use]
     pub const fn legacy_pane_value(self) -> &'static str {
@@ -981,9 +983,9 @@ impl ReachedTarget {
         }
     }
 
-    /// Read a document's verdict: `reached_target` when present, else the legacy
+    /// Read a document's verdict: `reached_target` when present, else the two-state
     /// `reached_pane` (`yes` is proven; `no` and anything else are unproven, because a
-    /// legacy `no` also covered the unproven cases), else `None` for a filing that
+    /// two-state `no` also covered the unproven cases), else `None` for a filing that
     /// records no verdict.
     #[must_use]
     pub fn from_document(document: &Map<String, Value>) -> Option<Self> {
@@ -1000,9 +1002,9 @@ impl ReachedTarget {
         }
     }
 
-    /// Whether a document's reach record predates the three-state verdict: no valid
+    /// Whether a document's reach record carries no three-state verdict: no valid
     /// `reached_target`, or a recheck's verdict recorded over such a filing, which
-    /// carries `reached_legacy` so the provenance survives the recording. A legacy
+    /// carries `reached_legacy` so the provenance survives the recording. Such a
     /// record's recheck may prove arrival but never non-arrival: its stamps were not
     /// recorded to the three-state standard, so absence of evidence on it is not
     /// evidence of absence.
@@ -1018,7 +1020,7 @@ impl ReachedTarget {
     }
 
     /// Record this verdict on a failed item with its evidence, in both the three-state
-    /// field and the legacy field (see [`Self::legacy_pane_value`]).
+    /// field and the two-state field (see the pane-value mapping above).
     pub fn record(self, document: &mut Map<String, Value>, evidence: &str) {
         document.insert("reached_target".to_owned(), json!(self.as_str()));
         document.insert("reached_pane".to_owned(), json!(self.legacy_pane_value()));
@@ -1026,7 +1028,7 @@ impl ReachedTarget {
     }
 }
 
-/// The verdict an item's own stamps prove (#2874 agentctl-send-pending-no-recipient):
+/// The verdict an item's own stamps prove:
 /// a confirmed input stamp (`paste_written_at`, `key_sent_at`, `prompt_written_at`, as a
 /// drain's `note_input_written` records) proves the text reached the pane; a paste that
 /// started with no confirmed write, or an untracked item, proves neither way. Read by

@@ -233,6 +233,7 @@ class InputStamps:
         self._on_stamp = on_stamp
 
     def record(self, field: str) -> None:
+        """Stamp ``field`` with the current time, once, and persist it."""
         if field in self.stamps:
             return
         when = time.time()
