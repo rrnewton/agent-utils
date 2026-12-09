@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-goto-refs-seed-race: goto_refs tests seed the process-global short-ref reader from per-test temp dirs, and a finishing test empties the table for a running one'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
@@ -29,3 +29,13 @@ A deterministic regression test pins the race: a harness resolves, a second harn
 # Notes
 
 Diagnosed in vt-goto-flakes from #2949's integration evidence. The node-environment failures on devbig449 (node v16 lacks `--test-reporter`) are a separate host issue, accepted as such.
+
+[spacecraft-preview] Verified and closed (2026-12-09): the shared seed landed
+in 1f11a6b4a7 with the deterministic regression test in 1c009d0a90. Five full
+parallel debug integration runs on devbig030 (load1 24-46; the first on clean
+main 7aa0ac51d7 as control, four with the route-inventory fix beside this note):
+all 11 goto_refs tests passed in every run, 0 goto failures, and 11/11 alone.
+The runs' other reds were three at-once timing tests (a_narrowed_step_back,
+a_page_step_back, a_forward_miss), red on the clean-main control too and green
+alone in 0.14 s: a debug-parallel 1 s budget and a failed-walk event race, not
+the seed family; filed as a placeholder with the land package for a number.

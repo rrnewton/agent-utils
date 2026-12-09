@@ -509,6 +509,22 @@ async fn pinned_threads_answer_while_the_provider_is_held_and_begin_no_call() {
 }
 
 #[tokio::test]
+async fn mention_people_answer_while_the_provider_is_held_and_begin_no_call() {
+    // `#2870 vibe-talk-mention-people-read`: the cache alone, write scope.
+    let d = deployment("state-sync-mention-people").await;
+    d.fill_timeline().await;
+    let before = d.counting.calls().len();
+    let body = ok_while_held_as(&d, &path(READ_CHANNEL, "/mention-people"), WRITE_TOKEN).await;
+    assert_eq!(body["available"], true, "{body}");
+    assert!(body["people"].is_array(), "{body}");
+    assert_eq!(
+        calls_since(&d, before),
+        Vec::<String>::new(),
+        "the people read began a provider call"
+    );
+}
+
+#[tokio::test]
 async fn short_ref_resolve_answers_while_the_provider_is_held_and_begins_no_call() {
     // `#2927 goto-message`: what a typed reference names, from this server's own
     // short-reference tables. Answered while the next provider call is held, and no
@@ -1776,6 +1792,12 @@ fn classification() -> Vec<Entry> {
         ),
         e("GET", "/api/v1/channels/{channel_id}/search", Class::Held),
         e("GET", "/api/v1/search", Class::Held),
+        // `#2870`: from the copy alone; its case requires no call begun.
+        e(
+            "GET",
+            "/api/v1/channels/{channel_id}/mention-people",
+            Class::Held,
+        ),
         e(
             "GET",
             "/api/v1/channels/{channel_id}/count",
@@ -2225,6 +2247,7 @@ const HELD_TEMPLATES: &[(&str, &str)] = &[
     ("GET", "/api/v1/channels/{channel_id}/messages"),
     ("GET", "/api/v1/channels/{channel_id}/search"),
     ("GET", "/api/v1/search"),
+    ("GET", "/api/v1/channels/{channel_id}/mention-people"),
     ("GET", "/api/v1/channels/{channel_id}/digest"),
     ("GET", "/api/v1/channels/{channel_id}/recap"),
     (

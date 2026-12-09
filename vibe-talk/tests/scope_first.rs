@@ -255,6 +255,13 @@ fn inventory() -> Vec<Route> {
             Read,
             Query("?q=lunch", "?q=lunch&below=soon"),
         ),
+        // `#2870 vibe-talk-mention-people-read`: identities are a composer's alone.
+        route(
+            "GET",
+            "/api/v1/channels/{channel_id}/mention-people",
+            Write,
+            Nothing,
+        ),
         route(
             "GET",
             "/api/v1/search",
