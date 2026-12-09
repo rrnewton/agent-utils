@@ -1758,18 +1758,20 @@ fn salvage_checkout(cfg: &Cfg, checkout: &Value, repository: &Path) -> Result<Va
         .unwrap_or_default()
         .to_string();
     let (authority_sha, url) = remote_authority(&path, &remote)?;
-    fetch_remote(
-        &path,
-        &remote,
-        &landed_ref,
-        &url,
-        cfg.ssh_command(&remote).as_deref(),
-    )?;
-    let (after_sha, _after_url) = remote_authority(&path, &remote)?;
-    if after_sha != authority_sha {
-        return Err(format!(
-            "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
-        ));
+    if crate::finish_write::proof_for_url_digest(&authority_sha)?.is_none() {
+        fetch_remote(
+            &path,
+            &remote,
+            &landed_ref,
+            &url,
+            cfg.ssh_command(&remote).as_deref(),
+        )?;
+        let (after_sha, _after_url) = remote_authority(&path, &remote)?;
+        if after_sha != authority_sha {
+            return Err(format!(
+                "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
+            ));
+        }
     }
     let remote_refs: Vec<String> =
         crate::finish_write::remote_refs_containing(&path, &remote, &head)?;
@@ -3839,6 +3841,44 @@ fn submodule_private_history(
         // only in this slice; a fetched proof store is not built).
         if remote_url.is_empty() {
             remote_unchecked = Some(("origin".to_string(), "no remote is recorded".to_string()));
+        } else if crate::finish_write::remote_proofs_active() && remote_url.contains("://") {
+            // Under a proof the advertisement comes from the proof's
+            // inventory, never the network (#2947); heads only, as
+            // captured.
+            let digest = format!("{:x}", Sha256::digest(remote_url.as_bytes()));
+            match crate::finish_write::proof_for_url_digest(&digest) {
+                Ok(Some(proof)) => {
+                    let mut covering: std::collections::BTreeSet<String> = Default::default();
+                    for oid in proof.refs.values() {
+                        if let Ok((code, peeled, _)) = git_unchecked(
+                            sub_path,
+                            &["cat-file", "--batch-check", &format!("{oid}^{{commit}}")],
+                        ) {
+                            if code == Some(0) {
+                                let commit = peeled.split_whitespace().next().unwrap_or("");
+                                if is_sha(commit) {
+                                    covering.insert(commit.to_string());
+                                }
+                            }
+                        }
+                    }
+                    if !covering.is_empty() {
+                        negatives.extend(covering);
+                        let (new_tips, new_total) = compute(&positives, &negatives)?;
+                        tips = new_tips;
+                        total = new_total;
+                    }
+                }
+                Ok(None) => {
+                    remote_unchecked = Some((
+                        "origin".to_string(),
+                        "no remote proof covers the recorded remote".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    remote_unchecked = Some(("origin".to_string(), error));
+                }
+            }
         } else if remote_local.is_none() && !remote_url.contains("://") {
             remote_unchecked = Some((
                 "origin".to_string(),
@@ -5560,8 +5600,45 @@ pub(crate) fn remove_slot(
     expected_generation: i64,
     ignored_mode: IgnoredMode,
     allow_unresolvable: bool,
+    remote_proof_paths: &[PathBuf],
 ) -> Result<Value> {
     require_fixture()?;
+    let proofs: Vec<crate::finish_write::RemoteProof> = remote_proof_paths
+        .iter()
+        .map(|path| crate::finish_write::load_remote_proof(path))
+        .collect::<Result<Vec<_>>>()?;
+    for proof in &proofs {
+        eprintln!(
+            "remote proof url={} refs={} sha256={} captured_at={}",
+            proof.url,
+            proof.refs.len(),
+            proof.sha256,
+            proof.captured_at
+        );
+    }
+    crate::finish_write::set_remote_proofs(proofs);
+    let result = remove_slot_inner(
+        root,
+        machine_override,
+        slot,
+        coordinator_pid,
+        expected_generation,
+        ignored_mode,
+        allow_unresolvable,
+    );
+    crate::finish_write::clear_remote_proofs();
+    result
+}
+
+fn remove_slot_inner(
+    root: Option<&Path>,
+    machine_override: Option<&str>,
+    slot: &str,
+    coordinator_pid: i64,
+    expected_generation: i64,
+    ignored_mode: IgnoredMode,
+    allow_unresolvable: bool,
+) -> Result<Value> {
     let host_context = [
         "WRKSLOTS_REMOVE_RUNNER_PID",
         "WRKSLOTS_REMOVE_COORDINATOR_START_TICKS",

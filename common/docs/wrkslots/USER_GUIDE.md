@@ -3291,6 +3291,15 @@ configured cache paths, and initialized nested repositories are committed to ver
 before the exact inode is fenced and removed. Any later participant can resume the journal with
 ordinary `recover`.
 
+The same proof path serves `remove` (#2947): `wrkslots remove <slot> --remote-proof FILE`
+(repeatable, one proof per remote URL the slot needs) replaces the removal's own remote
+listings when the removing process has no egress to the remote. Containment and landed
+ancestry are still proven against the checkouts' own objects and the proof's listed tips;
+a remote no proof covers refuses by name; salvage pushes refuse under a proof (local
+bundles still work); stale proofs (over 600 seconds) refuse before any write. Produce
+proofs where egress works with `wrkslots capture-remote-proof`. The option does not
+apply to validation removal (`--validate-complete`), which still fetches.
+
 The journal names the worktree by device, inode and file handle. These name the same directory
 from every mount namespace, so a journal written inside a sandbox can be resumed from the host.
 Journals written before that (device, inode, mount ID) resume on their device and inode, and are

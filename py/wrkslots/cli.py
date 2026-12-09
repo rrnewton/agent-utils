@@ -20814,7 +20814,9 @@ class _RemoteProof:
     sha256: str
 
 
-def _load_remote_proof(value: str, expected_url_sha256: str) -> _RemoteProof:
+def _load_remote_proof(
+    value: str, expected_url_sha256: str | None = None
+) -> _RemoteProof:
     """Load and bind one remote proof file; every defect refuses before any write."""
 
     path = Path(value)
@@ -20839,7 +20841,10 @@ def _load_remote_proof(value: str, expected_url_sha256: str) -> _RemoteProof:
     captured_at = _as_str(document.get("captured_at"), "remote proof.captured_at")
     listing = _as_str(document.get("ls_remote"), "remote proof.ls_remote")
     digest = _as_str(document.get("ls_remote_sha256"), "remote proof.ls_remote_sha256")
-    if hashlib.sha256(url.encode("utf-8")).hexdigest() != expected_url_sha256:
+    if (
+        expected_url_sha256 is not None
+        and hashlib.sha256(url.encode("utf-8")).hexdigest() != expected_url_sha256
+    ):
         raise Refusal(
             "remote proof names a different remote URL than --remote-url-sha256 "
             "binds; capture the proof from the exact URL the recovery names, "
@@ -21929,18 +21934,42 @@ _REMOTE_CONTAINMENT_MEMO: contextvars.ContextVar[
 # set, remote listings are answered from the proof and any network write
 # refuses, so an apply under egress filtering never silently falls back
 # to the network. None outside such a recovery.
-_REMOTE_PROOF_SCOPE: contextvars.ContextVar[_RemoteProof | None] = (
-    contextvars.ContextVar("wrkslots_remote_proof_scope", default=None)
+_REMOTE_PROOF_SCOPE: contextvars.ContextVar[tuple[_RemoteProof, ...]] = (
+    contextvars.ContextVar("wrkslots_remote_proof_scope", default=())
 )
 
 
 @contextlib.contextmanager
-def _remote_proof_scope(proof: _RemoteProof | None) -> Iterator[None]:
-    token = _REMOTE_PROOF_SCOPE.set(proof)
+def _remote_proof_scope(proofs: tuple[_RemoteProof, ...]) -> Iterator[None]:
+    token = _REMOTE_PROOF_SCOPE.set(proofs)
     try:
         yield
     finally:
         _REMOTE_PROOF_SCOPE.reset(token)
+
+
+def _proof_for_url_digest(url_sha256: str) -> _RemoteProof | None:
+    """The in-scope proof bound to ``url_sha256``, freshness rechecked.
+
+    None when no proof is in scope at all; a scope whose proofs cover
+    other URLs raises, naming the uncovered digest's proofs, so a
+    multi-remote removal never silently falls back to the network
+    for the remote its proofs do not cover (#2947).
+    """
+
+    proofs = _REMOTE_PROOF_SCOPE.get()
+    if not proofs:
+        return None
+    for proof in proofs:
+        if hashlib.sha256(proof.url.encode("utf-8")).hexdigest() == url_sha256:
+            _assert_remote_proof_fresh(proof)
+            return proof
+    covered = ", ".join(sorted({proof.url for proof in proofs}))
+    raise Refusal(
+        f"remote proofs in scope cover {covered}, not the remote at "
+        f"URL digest {url_sha256}; capture a proof for that URL or run "
+        "where the tool can reach it"
+    )
 
 # Root of the host-wide proof mirrors (#1692), set while one removal runs:
 # <control>/proof-mirrors. None outside a removal, or when the control
@@ -26990,7 +27019,7 @@ class _GitVcs:
     ) -> None:
         _validate_remote(remote)
         _validate_full_ref(landed_ref, "landed ref")
-        if _REMOTE_PROOF_SCOPE.get() is not None:
+        if _REMOTE_PROOF_SCOPE.get():
             raise Refusal(
                 "fetching needs the network a remote proof cannot provide "
                 "(#1876); the worktree is preserved"
@@ -27637,6 +27666,14 @@ class _GitVcs:
 
     def remote_refs_containing(self, checkout: Path, remote: str, head: str) -> tuple[str, ...]:
         _validate_remote(remote)
+        if _REMOTE_PROOF_SCOPE.get():
+            # Under a proof the local tracking refs may be older than
+            # the proof; answer from the proof's inventory instead
+            # (#2947), through the same local ancestry proof.
+            authority = self.remote_authority(checkout, remote)
+            proof = _proof_for_url_digest(authority.sha256)
+            assert proof is not None
+            return _proof_heads_containing(self, checkout, remote, head, proof)
         inventories = _FETCHED_TRACKING.get()
         if inventories:
             common = Path(os.path.realpath(self.common_directory(checkout)))
@@ -27941,17 +27978,8 @@ class _GitVcs:
             raise Refusal(
                 f"remote {remote!r} URL cannot begin with '-' for isolated transport"
             )
-        proof = _REMOTE_PROOF_SCOPE.get()
+        proof = _proof_for_url_digest(expected_digest)
         if proof is not None:
-            _assert_remote_proof_fresh(proof)
-            if expected_digest != hashlib.sha256(
-                proof.url.encode("utf-8")
-            ).hexdigest():
-                raise Refusal(
-                    f"remote proof covers {proof.url}, not remote {remote!r} "
-                    f"at {target.url}; capture a proof for that URL or run "
-                    "where the tool can reach it"
-                )
             return _proof_heads_containing(self, checkout, remote, head, proof)
         common = self.common_directory(checkout)
         objects = common / "objects"
@@ -28032,7 +28060,7 @@ class _GitVcs:
             raise Refusal(
                 f"remote {remote!r} URL cannot begin with '-' for isolated transport"
             )
-        if _REMOTE_PROOF_SCOPE.get() is not None:
+        if _REMOTE_PROOF_SCOPE.get():
             # A heads listing proves nothing about tags (#1876): under a
             # proof, no tag counts as containing, and the network is
             # never asked.
@@ -29243,6 +29271,28 @@ class _GitVcs:
         _validate_remote(remote)
         if not SHA_RE.fullmatch(commit):
             raise Refusal(f"cannot search the remote for invalid commit {commit!r}")
+        proof = _proof_for_url_digest(authority.sha256)
+        if proof is not None:
+            # The proof lists heads only: branch tips present locally
+            # are compared by ancestry; other ref kinds count as not
+            # containing (fail-closed, #2947).
+            proof_containing: dict[str, str] = {}
+            for ref, tip in sorted(proof.refs.items()):
+                if not ref.startswith("refs/heads/"):
+                    continue
+                if tip == commit:
+                    proof_containing[ref] = tip
+                    continue
+                if not self.commit_present(checkout, tip):
+                    continue
+                result = self._run(
+                    checkout,
+                    ["merge-base", "--is-ancestor", commit, tip],
+                    check=False,
+                )
+                if result.returncode == 0:
+                    proof_containing[ref] = tip
+            return proof_containing
         promisor = self._is_promisor_object_store(checkout)
         foreign_store = _temp_object_store(self.common_directory(checkout))
         with self._isolated_remote(
@@ -29503,7 +29553,7 @@ class _GitVcs:
                 "list the exact destination"
             )
         self.assert_salvage_destination_resolved(checkout, remote, authority)
-        if _REMOTE_PROOF_SCOPE.get() is not None:
+        if _REMOTE_PROOF_SCOPE.get():
             raise Refusal(
                 "a salvage push needs the network a remote proof cannot "
                 "provide (#1876); the worktree is preserved: publish the "
@@ -37002,6 +37052,52 @@ def _assert_checkout_safe(
         raise Refusal(
             f"checkout {checkout.name} remote {checkout.remote} URL changed; "
             "preserve the checkout for inspection"
+        )
+    proof = _proof_for_url_digest(remote_authority.sha256)
+    if proof is not None:
+        # No fetch under a proof (#2947): containment and landed
+        # ancestry are proven against the proof's listed tips with
+        # the checkout's own objects.
+        containing = _proof_heads_containing(
+            vcs, path, checkout.remote, head, proof
+        )
+        remote_refs = containing
+        if accounting:
+            acct_entry = _classify_checkout_commits(
+                checkout, path, head, vcs, base=checkout.start_point
+            )
+            if accounting_sink is not None:
+                accounting_sink.append(acct_entry)
+            return dataclasses.replace(
+                checkout,
+                head=head,
+                containing_remote_refs=remote_refs,
+            )
+        if not remote_refs:
+            raise Refusal(_unpushed_refusal(checkout, path, head, vcs))
+        branch = checkout.landed_ref.removeprefix(
+            f"refs/remotes/{checkout.remote}/"
+        )
+        landed_tip = proof.refs.get(f"refs/heads/{branch}")
+        if landed_tip is None:
+            raise Refusal(
+                f"remote proof does not list landed branch {branch!r} for "
+                f"checkout {checkout.name}; capture a fresh proof or run "
+                "where the tool can reach the remote"
+            )
+        if landed_tip != head and not (
+            vcs.commit_present(path, landed_tip)
+            and vcs.is_ancestor(path, head, landed_tip)
+        ):
+            raise Refusal(
+                f"checkout {checkout.name} HEAD {head} is not an ancestor of "
+                f"proof-listed landed tip {landed_tip} ({checkout.landed_ref}); "
+                "no PR label or status substitutes for ancestry"
+            )
+        return dataclasses.replace(
+            checkout,
+            head=head,
+            containing_remote_refs=remote_refs,
         )
     if refresh_remote:
         vcs.fetch_remote(
@@ -79388,8 +79484,31 @@ def _cmd_remove(
             "--validate-complete, remove --validation-proof-manifest, or "
             "remove-validate-batch); rerun without it for an agent slot"
         )
+    proof_paths = list(getattr(args, "remote_proof", None) or ())
+    proofs: tuple[_RemoteProof, ...] = ()
+    if proof_paths:
+        if private_cleanup is not None or agent_batch is not None:
+            raise Refusal(
+                "--remote-proof applies to a single remove, not to batch or "
+                "private-cleanup removals"
+            )
+        if bool(getattr(args, "validate_complete", False)) or (
+            getattr(args, "validation_proof_manifest", None) is not None
+        ):
+            raise Refusal(
+                "--remote-proof does not apply to validation removal; its "
+                "containment path still fetches. Remove the validate slot "
+                "where the tool can reach its remote"
+            )
+        proofs = tuple(_load_remote_proof(str(path)) for path in proof_paths)
+        for proof in proofs:
+            print(
+                f"remote proof url={proof.url} refs={len(proof.refs)} "
+                f"sha256={proof.sha256} captured_at={proof.captured_at}",
+                file=sys.stderr,
+            )
     mirror_root: Path | None = _PROOF_MIRROR_ROOT.get()
-    if mirror_root is None:
+    if mirror_root is None and not proofs:
         try:
             mirror_root = (
                 _load_config(args.project_root, args.machine).control
@@ -79397,7 +79516,7 @@ def _cmd_remove(
             )
         except Exception:
             mirror_root = None
-    with _remote_containment_scope(
+    with _remote_proof_scope(proofs), _remote_containment_scope(
         mirror_root,
         allow_unresolvable_private_history=bool(
             getattr(args, "archive_unresolvable_private_history", False)
@@ -94324,7 +94443,9 @@ def _cmd_recover_ownerless_agent_worktree(args: argparse.Namespace) -> int:
         coordinator = _read_process_identity(os.getpid())
     # Keeps the configuration locks while queueing (#2000): the ownerless recovery rewrites
     # worktrees judged from the configuration's layout and remotes.
-    with _mutation_locks(config, args.wait_lock), _remote_proof_scope(remote_proof):
+    with _mutation_locks(config, args.wait_lock), _remote_proof_scope(
+        () if remote_proof is None else (remote_proof,)
+    ):
         if processes is not None:
             processes.assert_current(coordinator)
         _refuse_partial_state(config)
@@ -114917,6 +115038,23 @@ usage or audit gate unknown, 3 fail-closed refusal.
         "--agent",
         metavar="AGENT",
         help="the agent recorded on the slot row; required with --retire-absent-row",
+    )
+    remove.add_argument(
+        "--remote-proof",
+        action="append",
+        default=[],
+        metavar="FILE",
+        help=(
+            "a schema-2 wrkslots-remote-proof JSON file {remote_url, captured_at, "
+            "ls_remote, ls_remote_sha256} whose fresh (under 10 minutes) ls-remote "
+            "listing replaces this removal's own remote listings when this process "
+            "has no egress to the remote (repeatable, one per remote URL the slot "
+            "needs); containment and landed ancestry are still proven against the "
+            "checkouts' own objects, salvage pushes refuse under a proof (local "
+            "bundles still work), and a remote no proof covers refuses by name. "
+            "Produce proofs with 'wrkslots capture-remote-proof' where egress "
+            "works. Not with --validate-complete or --validation-proof-manifest"
+        ),
     )
     remove.set_defaults(handler=_cmd_remove)
 

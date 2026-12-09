@@ -77,6 +77,190 @@ thread_local! {
     static FETCHED_TRACKING: std::cell::RefCell<
         BTreeMap<(PathBuf, String), BTreeMap<String, String>>,
     > = const { std::cell::RefCell::new(BTreeMap::new()) };
+    static REMOTE_PROOFS: std::cell::RefCell<Vec<RemoteProof>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A fresh `ls-remote` listing captured by wrkslots itself (#1876),
+/// mirroring the Python `_RemoteProof`: containment is still proven
+/// against the checkout's own objects; a tip the store does not hold
+/// counts as not containing, never as containing.
+#[derive(Clone)]
+pub(crate) struct RemoteProof {
+    pub(crate) url: String,
+    pub(crate) captured_at: String,
+    pub(crate) refs: BTreeMap<String, String>,
+    pub(crate) sha256: String,
+}
+
+pub(crate) fn set_remote_proofs(proofs: Vec<RemoteProof>) {
+    REMOTE_PROOFS.with(|slot| *slot.borrow_mut() = proofs);
+}
+
+pub(crate) fn clear_remote_proofs() {
+    REMOTE_PROOFS.with(|slot| slot.borrow_mut().clear());
+}
+
+pub(crate) fn remote_proofs_active() -> bool {
+    REMOTE_PROOFS.with(|slot| !slot.borrow().is_empty())
+}
+
+fn assert_provable_remote_url(url: &str) -> Result<()> {
+    if url.starts_with("file:")
+        || url.starts_with('/')
+        || url.starts_with("./")
+        || url.starts_with("../")
+        || url.starts_with('~')
+        || (!url.contains("://") && !url.contains('@'))
+    {
+        return Err(format!(
+            "remote proof URL {url:?} is a local or file URL; capture the proof \
+             from the exact network URL the removal names"
+        ));
+    }
+    Ok(())
+}
+
+fn assert_remote_proof_fresh(proof: &RemoteProof) -> Result<()> {
+    let captured =
+        crate::schema::parse_timestamp_instant(&proof.captured_at, "remote proof.captured_at")
+            .map_err(|error| format!("{error}"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|span| span.as_secs() as i64)
+        .unwrap_or_default();
+    let age = (now - captured.timestamp()) as f64;
+    if age < -60.0 || age > 600.0 {
+        return Err(format!(
+            "remote proof captured at {} is {age:.0} seconds old; a proof must \
+             be under 600 seconds old and not from the future; capture a fresh \
+             one with 'wrkslots capture-remote-proof'",
+            proof.captured_at
+        ));
+    }
+    Ok(())
+}
+
+/// Load and bind one remote proof file; every defect refuses before
+/// any write (mirrors the Python `_load_remote_proof` self-bound form).
+pub(crate) fn load_remote_proof(path: &Path) -> Result<RemoteProof> {
+    let raw =
+        std::fs::read(path).map_err(|error| format!("remote proof {}: {error}", path.display()))?;
+    let document: Value = serde_json::from_slice(&raw)
+        .map_err(|error| format!("remote proof {} is not UTF-8 JSON: {error}", path.display()))?;
+    let object = document
+        .as_object()
+        .ok_or_else(|| format!("remote proof {} is not a JSON object", path.display()))?;
+    if object.get("schema").and_then(Value::as_i64) != Some(2)
+        || object.get("kind").and_then(Value::as_str) != Some("wrkslots-remote-proof")
+        || object.get("captured_by").and_then(Value::as_str)
+            != Some("wrkslots capture-remote-proof")
+    {
+        return Err(format!(
+            "remote proof {} is not a schema-2 proof written by \
+             'wrkslots capture-remote-proof'",
+            path.display()
+        ));
+    }
+    let field = |key: &str| -> Result<String> {
+        object
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| format!("remote proof.{key} must be a string"))
+    };
+    let url = field("remote_url")?;
+    assert_provable_remote_url(&url)?;
+    let captured_at = field("captured_at")?;
+    let listing = field("ls_remote")?;
+    let digest = field("ls_remote_sha256")?;
+    use sha2::{Digest, Sha256};
+    if format!("{:x}", Sha256::digest(listing.as_bytes())) != digest {
+        return Err("remote proof ls_remote_sha256 does not match its ls_remote text".to_string());
+    }
+    let mut refs = BTreeMap::new();
+    for line in listing.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() != 2 {
+            return Err("Git returned a malformed remote proof ref inventory".to_string());
+        }
+        let (head, reference) = (fields[0], fields[1]);
+        if !is_sha(head) || refs.contains_key(reference) {
+            return Err("Git returned an ambiguous remote proof ref inventory".to_string());
+        }
+        refs.insert(reference.to_string(), head.to_string());
+    }
+    let proof = RemoteProof {
+        url,
+        captured_at,
+        refs,
+        sha256: digest,
+    };
+    assert_remote_proof_fresh(&proof)?;
+    Ok(proof)
+}
+
+/// The in-scope proof bound to `url_sha256`, freshness rechecked.
+/// None when no proof is in scope; a scope covering other URLs
+/// refuses by name (#2947).
+pub(crate) fn proof_for_url_digest(url_sha256: &str) -> Result<Option<RemoteProof>> {
+    let proofs = REMOTE_PROOFS.with(|slot| slot.borrow().clone());
+    if proofs.is_empty() {
+        return Ok(None);
+    }
+    use sha2::{Digest, Sha256};
+    for proof in &proofs {
+        if format!("{:x}", Sha256::digest(proof.url.as_bytes())) == url_sha256 {
+            assert_remote_proof_fresh(proof)?;
+            return Ok(Some(proof.clone()));
+        }
+    }
+    let mut covered: Vec<&str> = proofs.iter().map(|proof| proof.url.as_str()).collect();
+    covered.sort();
+    covered.dedup();
+    Err(format!(
+        "remote proofs in scope cover {}, not the remote at URL digest \
+         {url_sha256}; capture a proof for that URL or run where the tool \
+         can reach it",
+        covered.join(", ")
+    ))
+}
+
+/// Tracking refs whose proof-listed tip provably contains `head`,
+/// proven with the checkout's own objects (mirrors Python).
+fn commit_present(checkout: &Path, commit: &str) -> Result<bool> {
+    let result = git_run(
+        checkout,
+        &["cat-file", "-e", &format!("{commit}^{{commit}}")],
+        false,
+    )?;
+    Ok(result.code == 0)
+}
+
+pub(crate) fn proof_heads_containing(
+    checkout: &Path,
+    remote: &str,
+    head: &str,
+    proof: &RemoteProof,
+) -> Result<Vec<String>> {
+    let mut containing = Vec::new();
+    for (reference, tip) in &proof.refs {
+        let Some(branch) = reference.strip_prefix("refs/heads/") else {
+            continue;
+        };
+        let tracking = format!("refs/remotes/{remote}/{branch}");
+        if tip == head {
+            containing.push(tracking);
+            continue;
+        }
+        if !commit_present(checkout, tip)? {
+            continue;
+        }
+        if is_ancestor(checkout, head, tip)? {
+            containing.push(tracking);
+        }
+    }
+    Ok(containing)
 }
 
 fn canonical(path: &Path) -> PathBuf {
@@ -1124,6 +1308,14 @@ pub(crate) fn remote_refs_containing(
     remote: &str,
     head: &str,
 ) -> Result<Vec<String>> {
+    if remote_proofs_active() {
+        // Under a proof the local tracking refs may be older than
+        // the proof; answer from the proof's inventory instead
+        // (#2947), through the same local ancestry proof.
+        let (authority_sha, _url) = remote_authority(checkout, remote)?;
+        let proof = proof_for_url_digest(&authority_sha)?.expect("proofs active but none bound");
+        return proof_heads_containing(checkout, remote, head, &proof);
+    }
     let common = canonical(&common_directory(checkout)?);
     let fetched = FETCHED_TRACKING.with(|inventories| {
         inventories
@@ -1168,6 +1360,13 @@ pub(crate) fn fetch_remote(
     let prefix = format!("refs/remotes/{remote}/");
     if !landed_ref.starts_with(&prefix) {
         return Err(format!("landed ref must be under {prefix}: {landed_ref}"));
+    }
+    if remote_proofs_active() {
+        return Err(
+            "fetching needs the network a remote proof cannot provide (#1876); \
+             the worktree is preserved"
+                .to_string(),
+        );
     }
     let listed = git_run_paced_ssh(
         checkout,
@@ -2446,18 +2645,21 @@ pub(crate) fn assert_checkout_safe_judged(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    fetch_remote(
-        &path,
-        &remote,
-        &landed_ref,
-        &url,
-        cfg.ssh_command(&remote).as_deref(),
-    )?;
-    let (after_sha, _after_url) = remote_authority(&path, &remote)?;
-    if after_sha != authority_sha {
-        return Err(format!(
-            "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
-        ));
+    let proof = proof_for_url_digest(&authority_sha)?;
+    if proof.is_none() {
+        fetch_remote(
+            &path,
+            &remote,
+            &landed_ref,
+            &url,
+            cfg.ssh_command(&remote).as_deref(),
+        )?;
+        let (after_sha, _after_url) = remote_authority(&path, &remote)?;
+        if after_sha != authority_sha {
+            return Err(format!(
+                "remote {remote:?} changed after authority was captured; preserve the checkout and restore its recorded remote"
+            ));
+        }
     }
     let remote_refs: Vec<String> = remote_refs_containing(&path, &remote, &head)?;
     if let Some(sink) = accounting {
@@ -2485,8 +2687,26 @@ pub(crate) fn assert_checkout_safe_judged(
     if remote_refs.is_empty() {
         return Err(unpushed_refusal(&path, checkout, &head)?);
     }
-    let resolved_landed =
-        fetched_tracking_tip(&path, &landed_ref).unwrap_or_else(|| landed_ref.clone());
+    let resolved_landed = match &proof {
+        Some(proof) => {
+            // Landed ancestry against the proof-listed tip (#2947).
+            let branch = landed_ref
+                .strip_prefix(&format!("refs/remotes/{remote}/"))
+                .unwrap_or_default();
+            proof
+                .refs
+                .get(&format!("refs/heads/{branch}"))
+                .cloned()
+                .ok_or_else(|| {
+                    format!(
+                        "remote proof does not list landed branch {branch:?} for \
+                         checkout {name}; capture a fresh proof or run where \
+                         the tool can reach the remote"
+                    )
+                })?
+        }
+        None => fetched_tracking_tip(&path, &landed_ref).unwrap_or_else(|| landed_ref.clone()),
+    };
     let verify = git_run(
         &path,
         &[

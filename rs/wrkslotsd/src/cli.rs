@@ -260,6 +260,9 @@ pub(crate) enum Writers {
         /// Allow the age rule to drop rescue/salvage-named commits (this edition keeps every tip it finds, so it is accepted for parity)
         #[arg(long)]
         discard_rescue_ref_history: bool,
+        /// Schema-2 remote proof file whose fresh ls-remote listing replaces this removal's own remote listings (repeatable, one per remote URL)
+        #[arg(long = "remote-proof", value_name = "FILE")]
+        remote_proof: Vec<PathBuf>,
     },
     /// Strictly replay an event log and atomically replace the derived index
     Rebuild {
@@ -2766,6 +2769,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                 discard_ignored,
                 archive_unresolvable_private_history,
                 discard_rescue_ref_history: _,
+                remote_proof,
             } => {
                 let ignored_mode = if archive_ignored {
                     crate::remove_write::IgnoredMode::Archive
@@ -2782,6 +2786,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                     expected_generation,
                     ignored_mode,
                     archive_unresolvable_private_history,
+                    &remote_proof,
                 ) {
                     Ok(value) => {
                         println!(
