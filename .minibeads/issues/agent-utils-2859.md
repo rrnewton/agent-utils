@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-composer-at-autocomplete: typing @ in a message box offers people to mention, and the pick really notifies'
-status: open
+status: closed
 priority: 0
 issue_type: feature
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-06T14:20:00-05:00
-updated_at: 2026-12-06T14:20:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -44,3 +45,5 @@ The channel box, the thread box, the inline reply box, the quick-reply box, and 
 # Notes
 
 Related: #1722 vibe-talk-mention-link-not-clickable made incoming mentions real links and explicitly left popup work to this ask; #2870 vibe-talk-mention-people-read is the follow-up that offers people who have only been mentioned, not yet spoken. On a provider whose bridge defuses mention-shaped words, the delivered mention still posts; whether that bridge notifies for it is that bridge's behaviour and is not promised here. The mention a pick delivers is the same form a quoted reply already carries, so quoting a message that mentions someone keeps notifying them.
+
+Resolution (2026-12-09 close pass): `778023cd4e` — typing @ offers people to mention and a recorded pick becomes a real mention (tests, stills and the undo fix included); people silent in the held window are explicitly #2870 vibe-talk-mention-people-read. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

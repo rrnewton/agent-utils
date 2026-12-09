@@ -1,13 +1,14 @@
 ---
 title: 'held-gates-dated-answer: a warm copy answers dated with its doubt named, never by waiting upstream'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -32,3 +33,5 @@ From the #2843 audit, V3, paths P1-P3, P7-P8. Related: #297 cache-coverage-races
 ## Implementation
 
 Identity/access gates (`GateReason`: Unverified, Mismatched, Suspended, AccessDoubt, ErasePending) answer the dated miss shape at once naming the class, with no rows and no checked/has-threads metadata crossing the gate. Completeness gates answer dated partials with the doubt named through `CopyIncomplete`: suspect stretch (dated at the checked instant), coverage gap or unvouched band row (dated at the proven-to instant), no head, and withheld partial texts; an all-partial page answers dated empty naming the partial text. Unrouted channels, a closed cache, and shape limits keep today's path. A Slack claim that may have left a message out still proves its stretch was listed, so only a coverage hole is a gap doubt. Tests: three gated access tests, suspect/gap/headless dated answers, all-partial dated empty, sink erase-pending gate, withheld-partial doubt; the #2848 unverified upstream-wait test now asserts the dated gated answer.
+
+Resolution (2026-12-09 close pass): `f33700a0f1` — a warm gated copy answers dated with its doubt named, and identity gates withhold rows rather than waiting upstream. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

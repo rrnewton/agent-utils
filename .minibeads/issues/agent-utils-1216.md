@@ -1,11 +1,12 @@
 ---
 title: 'agentctl-effort-option: per-agent effort on start and run-headless, live set-effort, and real latency stamps'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-effort
 created_at: 2026-11-10T15:16:46.000000000+00:00
-updated_at: 2026-11-10T15:16:46.000000000+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -48,3 +49,5 @@ Rust is the primary edition. Check whether the Python edition needs parity under
 # Notes
 
 Owner reply 310, 2026-11-10 10:08 AM ET, via the lead coordinator. The tracker was searched first: #801, #897, #946, #975, #1023 and #1200 cover adjacent ground; no existing issue covers a launch-time or live effort option. Switching any particular live coordinator's level is operated separately by its owner once this lands; this issue builds only the option.
+
+Resolution (2026-12-09 close pass): `dd7e5cb7a7`, `77fb8a195e`, `6a38dee985` — per-agent --effort, live set-effort, the effort-mismatch refusal now in the tree, and latency stamps. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

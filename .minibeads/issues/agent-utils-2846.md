@@ -1,13 +1,14 @@
 ---
 title: 'serve-off-upstream-first: delete the mode — the cache is always open and always answers'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -68,3 +69,5 @@ Coordinator rulings (2026-12-08), design note v8 approved after cold review
    `message_cache_not_enabled` refusal are retired.
 
 From the #2843 audit, V2, paths P1-P5, P7-P8, P13-P14. Related: #384 cache-serve (serving shipped off), #622 cache-first-reads, #1227 poll-storm-stale-thread, #2848 cache-miss-at-once (sequencing). Deployment configs are unverified; the code default is the violation. The security part (read-scope funding) needs its own design review and a cold reviewer before code.
+
+Resolution (2026-12-09 close pass): `6e6e771d6a`, `9619777dc2` — the cache off/serve mode is deleted: the copy is always open and always answers, with full backfill (plus fix-forwards). Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

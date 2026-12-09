@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-client-flow-analysis: a map of what each keystroke, live event and refresh triggers inside the page, and the main-thread blockers ranked'
-status: open
+status: closed
 priority: 0
 issue_type: task
 assignee: mu-clientflow
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-26T03:50:00-05:00
-updated_at: 2026-11-26T03:50:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -38,3 +39,5 @@ Static survey only; no code changes in this step.
 # Notes
 
 Owner-UI fast-track. Owning lane: mu-clientflow. Related: `#2276 vibe-talk-client-debug-mode` (the attribution instrument this map guides), `#2277 vibe-talk-key-scroll-freezes-11-26` (the night's freeze root cause), `#1976 vibe-talk-client-perf` (standing perf lane), `#624 voice-page-modularity` (closed 2026-11-15), `#1523 voice-main-strict-ts` (the open remainder of that refactor).
+
+Resolution (2026-12-09 close pass): `6a40d891d3` — the static per-trigger client flow survey was delivered where acceptance put it and used: this commit implements its section-9 spans, and #2288 vibe-talk-arrival-full-search-reply-arrow-pass cites its blockers B3/B5. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

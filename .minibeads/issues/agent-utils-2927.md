@@ -1,10 +1,11 @@
 ---
 title: 'goto-message: a keystroke opens a modal to jump to a message by its number'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 created_at: 2026-12-08T05:07:39.704742613+00:00
-updated_at: 2026-12-08T05:07:39.704742613+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -54,3 +55,5 @@ Three pieces, reusing what exists:
 # Notes
 
 Related: `#1565 vibe-talk-short-ref-links` (short references as links), `#1796 vibe-talk-bare-short-refs-render`, `#1915 vibe-talk-short-refs-per-channel` (per-channel tables this resolves against), `#1585 linked-message-always-expanded` (the landing state), `#2107 vibe-talk-shortcut-hover-hints` (hint rules for the new button). This issue is the manual counterpart to those: the references agents write stay as they are; the reader gains a way to act on a number whatever shape it arrived in.
+
+Resolution (2026-12-09 close pass): `b7b419d455`, `b900b80353` — Ctrl+Cmd+M / Ctrl+Alt+M opens a modal resolving bare, mangled and link references strictly per channel, with the server resolve route, contract and browser walk. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

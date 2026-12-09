@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-theme-settings-pane: a theme settings pane with separate light and dark configs and an extra-dark default'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-23T06:35:00-05:00
-updated_at: 2026-11-23T06:35:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -29,3 +30,5 @@ Owner request for full theme customization: separate Light and Dark configuratio
 # Notes
 
 Owner UI request (fast-track); filed by the coordinator.
+
+Resolution (2026-12-09 close pass): `45e7a0c25e` — separate light and dark theme configs, Extra dark and Custom colours, synced, with browser tests and preview/premade follow-ups; the open accent-picker question is already #2212 vibe-talk-theme-picker-structure. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

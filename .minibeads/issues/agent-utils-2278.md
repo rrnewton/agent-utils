@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-all-read-replies-budget-refusal: a budget refusal inside an All read drops threads replies with no server-scheduled retry'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 assignee: mu-statesync
 labels:
 - vibe-talk
 created_at: 2026-11-26T04:04:00-05:00
-updated_at: 2026-11-26T04:04:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -31,3 +32,5 @@ Mechanism, from the #2280 survey at `6e12c6c6`: All assembly (`vibe-talk/src/sla
 # Notes
 
 Owning lane: mu-statesync (single owner with `#2280 vibe-talk-state-sync-audit`; this fix is that issue's server-timer retry step). Related: `#2280` (state-sync audit and gating test), `#1227 poll-storm-stale-thread` (page rate must never set upstream rate), `#2277 vibe-talk-key-scroll-freezes-11-26` (client side of the same night). No code until the coordinator approves the #2280 step order.
+
+Resolution (2026-12-09 close pass): `6788dd588c` — replies a budget refusal dropped from an All read are owed and retried on the server's schedule, with permits and a test that they arrive without another page read. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

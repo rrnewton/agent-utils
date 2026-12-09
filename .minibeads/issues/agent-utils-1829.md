@@ -1,12 +1,13 @@
 ---
 title: 'wrkslots-cgroup-liveness-design: rebuild liveness on a nested cgroup hierarchy with bounded command paths'
-status: open
+status: closed
 priority: 1
 issue_type: task
 labels:
 - wrkslots
 created_at: 2026-11-18T03:45:00+00:00
-updated_at: 2026-11-18T03:45:00+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -30,3 +31,5 @@ Design doc: `ai_docs/plans/2026-11-18-wrkslots-cgroup-liveness.md` covering (1) 
 # Notes
 
 Design only; implementation stages in the doc start only on the coordinator's go. Target: doc ready by midday ET on 2026-11-18.
+
+Resolution (2026-12-09 close pass): `9796b766cb` — design-only, and the design landed at ai_docs/plans/2026-11-18-wrkslots-cgroup-liveness.md; implementation was explicitly a separate issue. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

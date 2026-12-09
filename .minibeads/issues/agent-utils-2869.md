@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-sends-not-stuck-offline: sends go out on their own instead of sitting held for a connection that works'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-06T14:09:04-05:00
-updated_at: 2026-12-06T14:09:04-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -50,3 +51,5 @@ Boundary kept: a reopened page still never replays a send on its own. Holds are 
 Number allocated before filing. Step 0 read local sources only; no live page and no live-server request was used, and the fixture evidence uses local fixtures only.
 
 Related: #2730 vibe-talk-navigator-online-not-trusted (the delivered first half; the observed-connectivity owner this builds on), #2614 vibe-talk-send-auto-retry (the proof-gated automatic retry whose unknown rule leg A keeps), #2644 vibe-talk-send-backlog-server-drain (the durable server outbox, not widened here), send-order (one destination in the order written, which is why a stopped head sticks its thread), send-dedupe (idempotency keys and the outcome route), and send-double-check (the two-phase send whose confirmation leg B re-asks for).
+
+Resolution (2026-12-09 close pass): `f3cf118626`, `ddcdad3efb`, `038f3efaad` — sends go out on their own: boot-proof retry, accepted sends re-asked rather than re-posted, and an offline countdown (legs B/C, then leg A server and page). Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

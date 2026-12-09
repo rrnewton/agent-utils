@@ -1,11 +1,12 @@
 ---
 title: 'settings-debug-section: a Debug section in Settings holding the diagnostic switches'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: mu-scroll
 created_at: 2026-11-10T14:57:50.271824093+00:00
-updated_at: 2026-11-10T14:57:50.271824093+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -23,3 +24,7 @@ Move the Scroll trace switch + Send button and the keyboard-debug switch (+ its 
 - Settings shows a Debug section holding Scroll trace and the keyboard debug switch, both off by default and working as before (same device settings).
 - No other settings move; ids and stored values unchanged.
 - Page tests for settings layout stay green; the move lands with the #1209 gate.
+
+# Notes
+
+Resolution (2026-12-09 close pass): `86ad8f8d10` — Settings has a Debug section holding the diagnostic switches, ids and storage unchanged. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

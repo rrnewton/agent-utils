@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-colour-themes: configurable colour presets for the vibe-talk page'
-status: open
+status: closed
 priority: 2
 issue_type: feature
 labels:
@@ -8,7 +8,8 @@ labels:
 - ui
 - settings
 created_at: 2026-11-20T08:37:00-05:00
-updated_at: 2026-11-20T08:37:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -59,3 +60,5 @@ The one exception is the default itself: blue in dark keeps white on `#5b9dd9` (
 # Notes
 
 Coordination: #1960 vibe-talk-discuss-header-toggle-colours adds a CSS variable for the Discuss header highlight and lands first if it lands first; this change proposes the name `--discuss-head-bg` and will rebase onto that lane's name if it chooses a different one. Browser execution is currently unavailable on the lane host (missing system libraries since the 2026-11-19 reprovision), so browser evidence is deferred, not skipped: the test and scene are committed ready, and the coordinator is told when the lane is blocked only on that.
+
+Resolution (2026-12-09 close pass): `32fd94d230` — configurable accent colour presets: five presets, a synced picker, the Discuss variable and a literal inventory; theme work continued in #2155 vibe-talk-theme-settings-pane. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

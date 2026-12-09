@@ -1,10 +1,11 @@
 ---
 title: 'chat-status-disagreement: owner chat must not wait behind a working/done disagreement'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-11-02T03:55:00.000000000+00:00
-updated_at: 2026-11-02T03:55:00.000000000+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -117,3 +118,5 @@ Not done here (reported to the coordinator, read-only in the incident
 registry): the ~36 queued messages and the orphaned old-build processes
 in the incident registry are untouched; no process was killed and nothing
 was typed into the incident coordinator.
+
+Resolution (2026-12-09 close pass): `0e169ed0ba`, `1050e3d5e5` — owner chat no longer waits behind a working/done disagreement; the Resolution was already recorded in this issue. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-hamburger-reader-group-right-hand: speaker before Reader, Hide without the repeated word, Autoplay first, menu rows right-justified'
-status: open
+status: closed
 priority: 1
 issue_type: task
 labels:
 - vibe-talk
 - ui
 created_at: 2026-11-21T10:20:00-05:00
-updated_at: 2026-11-21T10:20:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -41,3 +42,5 @@ Right-hand biases (flip all of these for a future left-handed mode):
 - (existing) In the reader's own row, Read keeps the right edge and Stop stands on its left (`#442 read-strip-order`), so the Pause thumb-place never moves.
 
 The same list is recorded as a comment at the `#action-menu` rule in vibe-talk/web/styles/voice/18-control-bar.css. The prompts tray is not the hamburger menu and keeps its left start; it is not a bias to flip with this menu.
+
+Resolution (2026-12-09 close pass): `671f0c5e5f` — all five clauses: speaker before Reader, Hide without the repeated word, Autoplay first, and the right-hand bias list. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-thread-picker-grid-toggle: thread picker: fixed views as a 2x2 grid on phone, toolbar button toggles, explicit close'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-21T13:55:00-05:00
-updated_at: 2026-11-21T14:05:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -30,3 +31,5 @@ Responsiveness, measured at 6x CPU throttle at 412px before the fix: the popup p
 Owner requests 301 and 302 (2026-11-21 1:49 and 1:51 PM ET), fast-track UI. Perf findings for the broader freeze go to #2066 vibe-talk-page-freeze.
 
 Resolution: landed and deployed; the `.thread-picker-group` sticky heading it added is a named exception in the `#226` containment scan (the picker pane is its own scroller outside `#scroll-area`, like Discuss and Labels), keeping the heading whole at open.
+
+Resolution (2026-12-09 close pass): `15e51aee11` — fixed views as a 2x2 grid on phone, the toolbar button toggles, and an explicit X, with browser checks; this issue's own earlier Resolution already said landed and deployed. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

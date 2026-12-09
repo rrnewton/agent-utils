@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-thread-open-layout-first: a thread opened on a slow connection shows a box for every reply from the first packets, filled in as bodies arrive, not one reply and then the rest at once'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-11-27T10:40:00-05:00
-updated_at: 2026-11-27T14:30:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -79,3 +80,5 @@ Still open: S-t1 (the server's layout read, giving each reply its id and size) w
 - **The gate:** red only on read-pause-reply and search-unmatched, both off-path (12 of 12 solo runs green on main and on S-t1). Both landed under STEP-WAIVERs.
 - **S-t2(b)** was already done by cabd6987. Nothing small is left of S-t2(c); #2391 and #2393 stay separate.
 - **#2438**, the composer focus taking the reader to the foot, is pre-existing; priced boxes make the jump longer on a phone. It is filed separately and waits for the owner's pick.
+
+Resolution (2026-12-09 close pass): `cabd6987`, `ae182bb0`, `2f1318f0`, `d474f915` — a thread opened on a slow connection shows a priced box per reply from the first packets: S-t2(a) deployed, then the S-t1 layout route with a real-router walk; the issue itself records S-t2(b) done and nothing small left of S-t2(c). Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

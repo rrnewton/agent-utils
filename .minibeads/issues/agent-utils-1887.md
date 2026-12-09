@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-thread-picker-overhaul: overhaul how the thread picker popup looks'
-status: open
+status: closed
 priority: 0
 issue_type: feature
 labels:
 - vibe-talk
 - ui
 created_at: 2026-11-18T23:46:38-05:00
-updated_at: 2026-11-18T23:46:38-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -32,3 +33,5 @@ Owner thread 277 replaced the mock-up pick with a direct spec (verbatim in the c
 # Notes
 
 Prior work: `#194 thread-picker-polish` (the picker's age and count facts), `#1550 thread-list-pins` (the popup itself, its pin buttons and server pin store), `#1563` (slug plus full title in each row). Coordination: #1886 changes what the picker lists (transcripts hidden) and #1853 touches the search bar; this lane keeps to the popup's own markup and CSS.
+
+Resolution (2026-12-09 close pass): `b76ff44553` — the thread picker as specified: threads chronological, fixed views big at the bottom; #2071 vibe-talk-thread-picker-grid-toggle and #2919 thread-picker-pinned-paging built on it. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

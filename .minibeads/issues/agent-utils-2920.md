@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-thread-selected-mark: a selected thread in All shows a floating "Thread selected: name ×" mark until it is let go'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-07T16:25:00-05:00
-updated_at: 2026-12-07T17:05:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -51,3 +52,5 @@ Filed 2026-12-07 for coordb (P1 owner-UI follow-up to `#2885`, approved in liais
 Number provenance: bringup-449 briefly took #2920 and was renumbered to `#2928`; coordinator@devbig449 filed a reserved-number stub for this issue on main (`fc1bfd51f`, from the devbig014 reserved-number list, `issue-numbers.txt`). This file, with design v2, supersedes that stub.
 
 Related: `#2885 vibe-talk-dim-follows-read-state`, `#299 all-thread-strip`, `#890 voice-page-linked-highlight`, `#245 done-feedback` (the named Undo chip's ellipsis), `#207 scrollback-jump` (the chips row), `#2424` (the row's room).
+
+Resolution (2026-12-09 close pass): `2a231a7a47` — a selected thread in All shows a floating selected mark until it is let go (plus lane, overhang and keyboard fix-forwards). Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

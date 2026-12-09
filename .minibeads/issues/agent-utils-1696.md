@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-cache-bypass-reads: place and first reads under the cache-first rule'
-status: open
+status: closed
 priority: 2
 issue_type: task
 labels:
 - slack
 - vibe-talk
 created_at: 2026-11-16T02:00:00.000000000+00:00
-updated_at: 2026-11-16T02:00:00.000000000+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -27,3 +28,5 @@ Bring the remaining reads under the cache-first rule: answer from the cache's be
 # Notes
 
 [watermelon-full-preview] Filed by the direct-Slack burn-down enumeration (owner request 105, 2026-11-15): the target model is client <> vibe-talk <> Slack, and this is one remaining path that reaches Slack without vibe-talk's cache or writer in between. Rates and the shared-budget accounting are in #1682 slack-rate-limit-budget.
+
+Resolution (2026-12-09 close pass): `6fd1dba9da`, `c475984e68` — closed as folded into the December cache-first wave, to be verified in #2843 vibe-talk-decoupling-invariant-audit rather than staffed separately: #2848 cache-miss-at-once (dated-empty plus one behind read) and #2849 slackthread-place-cache-first (placement from held rows), with #2846 serve-off-upstream-first and #2847 held-gates-dated-answer; the page route has since landed as #2851 page-route-cache-answer and the restart case as #2962 vibe-talk-restart-reprove-serve-stale, leaving #2852 documents-held-first-paint and the Flat acceptance for the #2843 re-audit to check. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

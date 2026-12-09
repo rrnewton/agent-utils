@@ -1,12 +1,13 @@
 ---
 title: 'agentctl-second-enter: one extra Enter about 1s after every TUI delivery'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 labels:
 - agentctl
 created_at: 2026-11-16T01:07:55.000000000+00:00
-updated_at: 2026-11-16T01:07:55.000000000+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -63,3 +64,5 @@ Live harmlessness checked 2026-11-15 in own tmux scratch panes: bare
 Enter on an empty composer left Claude Code, Codex and Muse screens
 unchanged (no turn started). Commit 1 lands first, fast; commit 2 follows
 on the same branch naming this issue.
+
+Resolution (2026-12-09 close pass): `f13aabf384`, `6477b18d5b`, `c3ff6facb3` — one extra Enter about a second after TUI delivery, with placeholder attribution. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

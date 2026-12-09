@@ -1,12 +1,13 @@
 ---
 title: 'visible-vibe-talk-versions: vibe-talk versions are bumped on purpose and visible everywhere the owner looks'
-status: open
+status: closed
 priority: 0
 issue_type: feature
 labels:
 - vibe-talk
 created_at: 2026-12-06T13:38:00-05:00
-updated_at: 2026-12-06T14:06:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -44,3 +45,5 @@ Today that sentence cannot be said. The crate version has been 0.1.0 since 2026-
 Owner request, 2026-12-06; the number was pre-assigned. The point of the number is the owner's sentence to his team — "make sure it's at least X.Y.Z" — so the version must move exactly when owner-noticeable behaviour does, and must be checkable in the three places a person actually looks: the command line, the health endpoint, and the page in their hand. A version that moves on every commit would be as useless as one that never moves; the MINOR/PATCH rule is what keeps "at least X.Y.Z" a statement about features.
 
 Related: #2857 (release-tag tooling; tags wait for it), #2845, #2846 and #2848 (the decoupling set reserved as 0.3.0 in Upcoming). The page-build hash the Settings screen already shows is a different fact — which page script this tab runs — and stays where it is; the version line names the server build, and the two together answer "what am I running" completely.
+
+Resolution (2026-12-09 close pass): `9ec6918b70`, `71fbafcb1a` — versions are bumped on purpose with a changelog and shown in the CLI, healthz, doctor and Settings; #2846 serve-off-upstream-first later bumped 0.3.0. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

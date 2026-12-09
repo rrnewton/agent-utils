@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-summarizer-health-banner-jump: the summarizer health banner shows and hides with no reader hold, so the rows being read jump'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 assignee: mu-sumbanner
@@ -8,7 +8,8 @@ labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-05T10:16:00-05:00
-updated_at: 2026-12-05T10:16:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -40,3 +41,5 @@ The banner is part of the #2723 vibe-talk-summaries-agent-cert-named branch, so 
 # Notes
 
 Owner-UI fast track, P1 (the liaison, 2026-12-05). Stacked on #2723 vibe-talk-summaries-agent-cert-named at 4e5a0229e; the banner under repair is that branch's. Related: #2722 vibe-talk-summaries-health-live-push (the push that drives the banner), #2830 (the connection banner's missing hold; the fixture model is shared with it), #2648 vibe-talk-pill-covers-text-keyboard-up and #33 error-banner-scroll-shift (the same class; the error panel's hold is the pattern). Staffed 2026-12-05 with mu-sumbanner.
+
+Resolution (2026-12-09 close pass): `6fba1d0649`, `60e5c67ca5` — the reader is held across the summarizer health banner showing, hiding and resizing. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

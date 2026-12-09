@@ -1,13 +1,14 @@
 ---
 title: 'cache-miss-at-once: a read the copy cannot answer returns dated and empty at once, then publishes'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -28,3 +29,5 @@ Answer a cache-miss read at once with an empty, dated page that says the copy ho
 # Notes
 
 From the #2843 audit, V4, paths P2, P7, P8, P10. Related: #611 timeline-read-failures (stand-in), #622 cache-first-reads (held case), #2264 older pending/event shape reused here.
+
+Resolution (2026-12-09 close pass): `6fd1dba9da` — a cold timeline read returns dated and empty at once, one behind read runs, and its rows publish by live event (contract/retry chain followed); the restart re-proving case is #2962 vibe-talk-restart-reprove-serve-stale. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

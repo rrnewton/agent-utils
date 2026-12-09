@@ -1,13 +1,14 @@
 ---
 title: 'discord-all-cache-answer: Discord All and Threads answer from the server copy at once, upstream behind'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -29,3 +30,5 @@ Answer Discord All from the copy the way Slack All is answered: Main's newest ro
 # Notes
 
 From the #2843 audit, V1, paths P1-P5, P8, P13-P14, P16, P18. Deployment host, build and config of the Discord instance are unverified; this violation is present on github/main regardless. Synthetic fixtures only; no live reads for tests.
+
+Resolution (2026-12-09 close pass): `57f2d260b0` — Discord All and Threads answer from the server copy at once, upstream behind; the cold-Main caveat in that commit was #2848 cache-miss-at-once, since landed. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

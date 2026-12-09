@@ -1,11 +1,12 @@
 ---
 title: 'queue-failed-digest: an agent is told about queued prompts that may not have reached it'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: '014: mu-loss'
 created_at: 2026-11-05T17:43:33.966192443+00:00
-updated_at: 2026-11-05T17:43:33.966192443+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -28,3 +29,5 @@ When a queued prompt ends in an agent's `queue/failed/` (outcome `possibly_submi
 # Notes
 
 Requested by the lead on 2026-11-05 at 12:43 PM ET (P1, together with #904), after the coordinator's audit of failed/ found the lost messages (#901, #902 and #896's reply-154 spec were recovered from it). Composer-evidence false failures (a prompt typed but with no visible submission proof) are #896's job: positive evidence marks them delivered. Moved to the lead team's Muse lane mu-loss (014) on 2026-11-05 at 12:44 PM ET, the lead's call.
+
+Resolution (2026-12-09 close pass): `1e7a9e3c30`, `ddb396f192` — an agent is told once about queued prompts that failed or may not have reached it, plus the flood fix. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

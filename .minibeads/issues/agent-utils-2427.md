@@ -1,6 +1,6 @@
 ---
 title: 'vibe-talk-windowed-default-on: windowed rendering on by default with a much smaller held window, because the owner''s page mounts about 80 screens of rows and freezes'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 assignee: cl-flaketriage
@@ -9,7 +9,8 @@ labels:
 - owner-ui
 - performance
 created_at: 2026-11-27T19:50:00-05:00
-updated_at: 2026-11-27T21:10:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -85,3 +86,5 @@ Related:
 - #2422: search cards wiped by a redraw (open).
 - #2066: the page freeze watch whose lines are the evidence.
 - #2426: the broader client loading program, owned by the client performance lane; files are coordinated through the coordinator.
+
+Resolution (2026-12-09 close pass): `3c5da567d0`, `0b5e64b770` — closed as redirected by the owner the same evening: no windowed default, one incremental strategy instead. Residency relief landed first, then #2426 vibe-talk-sparse-loading-program retired windowed rendering and landed islands, and #2862 vibe-talk-windowed-lists-setting closed with the per-device loading setting. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

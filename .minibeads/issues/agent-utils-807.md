@@ -1,13 +1,14 @@
 ---
 title: 'merge-queue-donor-validators: other hosts validate queued candidates and return exact-SHA receipts'
-status: open
+status: closed
 priority: 1
 issue_type: feature
 assignee: cl-mq@devbig030
 labels:
 - merge-queue
 created_at: 2026-11-03T05:59:49.771324777+00:00
-updated_at: 2026-11-03T05:59:49.771324777+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -33,3 +34,7 @@ updated_at: 2026-11-03T05:59:49.771324777+00:00
 - A donor that dies mid-job loses its lease after the timeout and the job runs elsewhere; no job is validated twice concurrently.
 - Per-donor concurrency is configurable and enforced.
 - The first version is usable by the consumer that requested it; help and user guide cover the donor command and its settings.
+
+# Notes
+
+Resolution (2026-12-09 close pass): `660d22d283`, `9e41c7fd93` — other hosts validate queued candidates and return exact-SHA receipts, with the live-tested follow-up #812 merge-queue-donor-identity-and-prune. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

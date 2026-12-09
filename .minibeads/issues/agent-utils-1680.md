@@ -1,10 +1,11 @@
 ---
 title: 'inline-reply-keyboard-clutter: two Sends overlap and chips cover the reply form while typing'
-status: open
+status: closed
 priority: 1
 issue_type: bug
 created_at: 2026-11-15T19:58:00.000000000+00:00
-updated_at: 2026-11-15T19:58:00.000000000+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -94,3 +95,5 @@ No change to vibe-talk/web/voice.js or web/src/app/main.js. Option 4
 Owner UI fast-track (owner request 102). References #1504
 ios-keyboard-send, #575/#610 mobile-keyboard-compose, #1135
 raw-message-page, #429 keyboard-hides-bar.
+
+Resolution (2026-12-09 close pass): `b391ff27cf`, `588c7a4927` — one Send while typing an inline reply and no chips over the reply form, with walks; the second commit fixes a follow-on Undo-chip regression in that regime. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

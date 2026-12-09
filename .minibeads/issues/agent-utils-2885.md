@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-dim-follows-read-state: a row is dimmed exactly when it is read, in every view, a selected thread in All included'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-07T15:15:00-05:00
-updated_at: 2026-12-07T16:30:00-05:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -58,3 +59,5 @@ Confirming the inferred view state needs no live read: when it happened, were th
 Related: `#299 all-thread-strip`, `#2613 vibe-talk-pinned-archived-style`, `#245 done-feedback` (the dashed grey ring of a selected read row, plausibly the "dotted line"), `#196 auto-read-noise`, `#222 unread-replies`, `#1906`, `#890 voice-page-linked-highlight`.
 
 Implemented 2026-12-07 on the lane branch: CSS only, in the `#299` block of `web/styles/voice/20-desktop-regime.css`. The forced full strength of the selected thread's rows is gone. Rows outside the thread get one rule per read state: unread 0.55 in colour, archived or noise 0.3 greyed, pinned archived 0.42 greyed. A row the reader is on is restored over the pinned archived rule too. Tests: the `#299` CSS test in `tests/js/page/threads.mjs` pins the new amounts and refuses a read-look amount on any rule over the selected thread's own rows. `check_selected` in `tests/all_thread_strip_browser.py` now checks each row's read state, and the file has a read-state walk over invented messages (one thread with an archived message in its middle, the owner's read reply under it and an unread newest reply; unread, noise, pinned archived, pinned unread and archived messages outside it). That walk covers the six views listed in Design and checks Fold read against the look on every row. On the old stylesheet it fails only in All with the thread selected, with both of the owner's symptoms: the archived 202 and 203 drawn at 1.00 inside the thread, and the unread 200, 207 and 210 at 0.30 greyed outside it. It passes on the fix.
+
+Resolution (2026-12-09 close pass): `79e362a791` — a row is dimmed exactly when it is read, in every view, a selected thread in All included; the selected mark itself was #2920 vibe-talk-thread-selected-mark. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]

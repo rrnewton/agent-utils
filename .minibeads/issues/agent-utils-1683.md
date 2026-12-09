@@ -1,10 +1,11 @@
 ---
 title: 'pane-lock-held-by-stuck-sender: bound the pane lock and recover an unparseable occupied composer'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 created_at: 2026-11-15T19:50:00.000000000+00:00
-updated_at: 2026-11-15T19:50:00.000000000+00:00
+updated_at: 2026-12-09T16:20:03Z
+closed_at: 2026-12-09T16:20:03Z
 ---
 
 # Description
@@ -134,3 +135,5 @@ Landed first as the commit above. A second commit on this issue adds:
   Attribution stays strict per queue — no registry submits text another
   registry typed; the foreign-draft stale clear already covers that
   text.
+
+Resolution (2026-12-09 close pass): `99806ed8e2`, `089de1ebee` — the pane lock is bounded and an unparseable occupied composer is recovered, as this issue's Notes record. Verified on main 8e458ac34b: the named commit(s) are ancestors of main and are the implementation, or the successor, named here; this issue stayed open after they landed. [spacecraft_v1_preview_int]
