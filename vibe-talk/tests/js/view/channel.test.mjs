@@ -6148,3 +6148,167 @@ test("`#2862 vibe-talk-windowed-lists-setting`: a seam is counted from as far ou
   assert.deepStrictEqual([asked(200, 150), asked(200, 400)], [1, 0], "Lazy's margin was not the one read");
   assert.deepStrictEqual([asked(1600, 1500), asked(1600, 1700)], [1, 0], "Eager's margin was not the one read");
 });
+
+// `#2426` R5b HEIGHT seam behaviour (`islandview.ts` on its own): the blank stands at min(actual,
+// one medium message) (`#2867`); a count landing changes its words only; an exact 0 closes its gap
+// inside the reader's hold; a copy's 0 says no number. Stand-in list, rows and seams with fixed
+// boxes (every row 120 px, so the medium message is 120), as the other view suites stand pages in.
+const ISLAND_T0 = Date.parse("2026-11-01T00:00:00Z");
+const islandMessage = (i) => ({ id: String(1000 + i), timestamp: new Date(ISLAND_T0 + i * 60000).toISOString(), content: `m${i}` });
+
+/** A stand-in element: attributes, children, a box, and the few calls islandview makes. */
+function islandElement(tag) {
+  const attributes = new Map();
+  const node = {
+    tagName: tag.toUpperCase(),
+    className: "",
+    textContent: "",
+    type: "",
+    style: {},
+    children: [],
+    parentNode: null,
+    listeners: [],
+    setAttribute: (name, value) => attributes.set(name, String(value)),
+    getAttribute: (name) => (attributes.has(name) ? attributes.get(name) : null),
+    hasAttribute: (name) => attributes.has(name),
+    addEventListener: (kind, fn) => node.listeners.push([kind, fn]),
+    append: (child) => { child.parentNode = node; node.children.push(child); },
+    insertBefore: (child, before) => {
+      if (child.parentNode) child.parentNode.children.splice(child.parentNode.children.indexOf(child), 1);
+      const at = before ? node.children.indexOf(before) : -1;
+      child.parentNode = node;
+      if (at < 0) node.children.push(child);
+      else node.children.splice(at, 0, child);
+    },
+    remove: () => {
+      if (!node.parentNode) return;
+      node.parentNode.children.splice(node.parentNode.children.indexOf(node), 1);
+      node.parentNode = null;
+    },
+    getBoundingClientRect: () => ({ top: 100, bottom: 220, height: 120 }),
+  };
+  Object.defineProperty(node, "firstElementChild", { get: () => node.children[0] || null });
+  Object.defineProperty(node, "nextElementSibling", {
+    get: () => (node.parentNode ? node.parentNode.children[node.parentNode.children.indexOf(node) + 1] || null : null),
+  });
+  return node;
+}
+
+/** One view's page: 20 rows drawn with `gaps` in Main's cover, the hold and the saves counted. */
+async function makeIslandPage(gaps, measureAnswer) {
+  const { createIslandView } = await moduleForTests("src/view/channel/islandview.ts");
+  const priorDocument = globalThis.document;
+  globalThis.document = { createElement: islandElement };
+  const shown = [...Array.from({ length: 10 }, (_, i) => islandMessage(i)), ...Array.from({ length: 10 }, (_, i) => islandMessage(500 + i))];
+  const list = islandElement("ol");
+  for (const one of shown) {
+    const row = islandElement("li");
+    row.setAttribute("data-id", one.id);
+    list.append(row);
+  }
+  const cover = { floor: null, more: false, gaps };
+  const state = { holds: 0, inHold: false, saves: 0, asked: [] };
+  const seamsNow = () => list.children.filter((node) => node.hasAttribute("data-island-gap"));
+  const view = createIslandView({
+    list: () => list,
+    area: () => ({ clientHeight: 800, getBoundingClientRect: () => ({ top: 0, bottom: 800 }) }),
+    canon: () => ({ views: new Map([["main", cover]]), messages: [] }),
+    viewKey: () => "main",
+    view: () => "main",
+    shown: () => shown,
+    readingRow: () => list.children[0],
+    idsOf: (row) => (row.getAttribute("data-id") ? [row.getAttribute("data-id")] : []),
+    pinned: () => new Set(),
+    searchOpen: () => false,
+    budget: () => ({ newestRows: 150, islandRows: 150 }),
+    holding: (change) => {
+      state.holds += 1;
+      state.inHold = true;
+      try { change(); } finally { state.inHold = false; }
+    },
+    redraw: () => {},
+    readAround: async () => null,
+    measureBetween: async (olderId, newerId, basePx, capPx) => {
+      state.asked.push(`${olderId}|${newerId}|${basePx}|${capPx}`);
+      return measureAnswer;
+    },
+    foldAround: () => [],
+    forget: () => {},
+    trimTop: () => {},
+    save: () => { state.saves += 1; },
+    now: () => 0,
+  });
+  const restore = () => { globalThis.document = priorDocument; };
+  return { view, list, cover, state, seamsNow, restore };
+}
+
+const islandFlush = () => new Promise((resolve) => setTimeout(resolve, 0));
+const islandGapAt = (older, newer, count, heightPx) => ({
+  olderId: String(1000 + older), olderMs: ISLAND_T0 + older * 60000, newerId: String(1000 + newer), newerMs: ISLAND_T0 + newer * 60000, count, heightPx,
+});
+
+test("`#2426` R5b HEIGHT: a seam stands at min(actual height, one medium message), at the chunk when never measured", async () => {
+  for (const [heightPx, want] of [[null, 120], [29910, 120], [84, 84], [121, 120]]) {
+    const page = await makeIslandPage([islandGapAt(9, 500, 490, heightPx)], null);
+    try {
+      page.view.placeGaps();
+      const [seam] = page.seamsNow();
+      assert.ok(seam, "the seam stands");
+      assert.equal(seam.getAttribute("data-gap-blank"), String(want), `heightPx ${heightPx}`);
+      assert.equal(seam.style.height, `${want}px`, `heightPx ${heightPx}`);
+      assert.equal(seam.className, "island-gap");
+      assert.equal(seam.firstElementChild.className, "read-run island-gap-line", "the same control: the box is its look");
+    } finally { page.restore(); }
+  }
+});
+
+test("`#2426` R5b HEIGHT: a count landing after the box is drawn changes its words only, never its height", async () => {
+  const page = await makeIslandPage([islandGapAt(9, 500, null, null)], { count: 42, exact: true, heightPx: null, capped: true });
+  try {
+    page.view.placeGaps();
+    const [seam] = page.seamsNow();
+    assert.equal(seam.firstElementChild.textContent, "Messages not loaded");
+    assert.equal(seam.style.height, "120px", "drawn at the chunk before any count");
+    await islandFlush();
+    assert.deepStrictEqual(page.state.asked, ["1009|1500|120|120"], "asked once, priced at the medium");
+    assert.equal(seam.firstElementChild.textContent, "42 messages not loaded");
+    assert.equal(seam.getAttribute("data-gap-count"), "42");
+    assert.equal(seam.style.height, "120px", "the same height with its count");
+    assert.equal(seam.getAttribute("data-gap-blank"), "120");
+    assert.equal(page.state.holds, 1, "the words changed inside one hold of the reader's row");
+  } finally { page.restore(); }
+});
+
+test("`#2426` R5b (liaison 1373): an exact 0 closes the gap inside the hold; its seam goes and the copy is saved", async () => {
+  const page = await makeIslandPage([islandGapAt(9, 500, null, null)], { count: 0, exact: true, heightPx: 0, capped: false });
+  try {
+    const removed = [];
+    page.view.placeGaps();
+    const [seam] = page.seamsNow();
+    const remove = seam.remove;
+    seam.remove = () => { removed.push(page.state.inHold); remove(); };
+    await islandFlush();
+    assert.equal(page.seamsNow().length, 0, "the seam went");
+    assert.equal(page.list.children.length, 20, "the rows stay");
+    assert.deepStrictEqual(removed, [true], "removed inside the hold of the reader's row");
+    assert.equal(page.cover.gaps, undefined, "the gap is no more: the edges are adjacent");
+    assert.equal(page.state.saves, 1, "the channel's copy is saved without it");
+    page.view.placeGaps();
+    assert.equal(page.seamsNow().length, 0, "it does not come back on the next draw");
+  } finally { page.restore(); }
+});
+
+test("`#2426` R5b (liaison 1373): a copy's 0 that may hold fewer keeps the seam with no number", async () => {
+  const page = await makeIslandPage([islandGapAt(9, 500, null, null)], { count: 0, exact: false, heightPx: 0, capped: false });
+  try {
+    page.view.placeGaps();
+    await islandFlush();
+    const [seam] = page.seamsNow();
+    assert.ok(seam, "the seam stands: the stretch may hold what the copy lacks");
+    assert.equal(seam.firstElementChild.textContent, "Messages not loaded", "never \"0+ messages\"");
+    assert.equal(seam.getAttribute("data-gap-count"), "", "no number said, so the jump counts it open");
+    assert.equal(page.cover.gaps[0].count, 0, "the copy's 0 is kept as the gap's count");
+    assert.equal(seam.getAttribute("data-gap-blank"), "48", "priced at nothing: the tap-target floor");
+    assert.equal(page.state.saves, 0, "nothing closed, nothing saved");
+  } finally { page.restore(); }
+});

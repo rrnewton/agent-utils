@@ -8,7 +8,7 @@ import assert from "node:assert/strict";
 import { moduleForTests } from "../../../web/build.mjs";
 
 const CHANNELS = await moduleForTests("src/core/channels/index.ts");
-const { GAP_BLANK_MIN_PX, GAP_COUNT_FLOOR_PLUS, gapActualAt, gapBlankPx, gapCountFrom, gapCountWords, gapForRun, gapHeightFromLayout, gapLine, gapPlaces, gapsAboveFloor, narrowGap, placeStretch, planBreakOff, planTopTrim, seamsBelow, typicalRowPx, withGap } = CHANNELS;
+const { GAP_BLANK_MIN_PX, GAP_COUNT_FLOOR_PLUS, countClosesGap, gapActualAt, gapBlankPx, gapCountFrom, gapCountShown, gapCountWords, gapForRun, gapHeightFromLayout, gapLine, gapPlaces, gapsAboveFloor, narrowGap, placeStretch, planBreakOff, planTopTrim, seamsBelow, typicalRowPx, withGap } = CHANNELS;
 
 const T0 = Date.parse("2026-11-01T00:00:00Z");
 const held = (n) => Array.from({ length: n }, (_, i) => ({ id: String(1000 + i), ms: T0 + i * 60000 }));
@@ -196,7 +196,21 @@ test("`#2426` R5b: a gap counted from the server's copy says how many, with a + 
   assert.equal(gapLine({ ...gap, count: 299 }), "299 messages not loaded", "a count the page made itself is exact");
   assert.equal(gapLine(gap), "Messages not loaded", "no count: no number, never 0 or NaN");
   assert.equal(gapLine({ ...gap, count: 299, countExact: false }, true), "299+ messages not loaded · tap to load");
-  assert.equal(gapCountWords(0, true), "0 messages not loaded");
+  assert.equal(gapCountWords(0, true), "0 messages not loaded", "the words alone; no seam says it: an exact 0 closes its gap");
+});
+
+test("`#2426` R5b (liaison 1373): an exact 0 closes the gap; a copy's 0 that may hold fewer says no number", () => {
+  const gap = { olderId: "1000", olderMs: T0, newerId: "1300", newerMs: T0 + 300 * 60000, count: null, heightPx: null };
+  assert.equal(countClosesGap({ count: 0, exact: true }), true, "the copy holds the view whole: the edges are adjacent");
+  assert.equal(countClosesGap({ count: 0, exact: false }), false, "the copy may lack what lies between");
+  assert.equal(countClosesGap({ count: 1, exact: true }), false);
+  assert.equal(countClosesGap({ count: 3, exact: false }), false);
+  assert.equal(gapCountShown({ ...gap, count: 0, countExact: false }), null);
+  assert.equal(gapLine({ ...gap, count: 0, countExact: false }), "Messages not loaded", "never \"0+ messages\"");
+  assert.equal(gapLine({ ...gap, count: 0, countExact: false }, true), "Messages not loaded · tap to load");
+  assert.equal(gapCountShown({ ...gap, count: 7, countExact: false }), 7);
+  assert.equal(gapCountShown({ ...gap, count: 7 }), 7, "a count the page made itself is exact");
+  assert.equal(gapCountShown(gap), null);
 });
 
 test("`#2426` R5b: a gap's count is the older edge's place less the newer edge's, less the edge itself", () => {

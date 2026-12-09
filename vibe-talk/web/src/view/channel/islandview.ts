@@ -9,7 +9,7 @@
 
 import type { Message, TimelineResponse } from "../../contract/index.ts";
 import type { ChannelCanon, IslandBudget, ViewGap } from "../../core/channels/index.ts";
-import { gapActualAt, gapBlankPx, gapForRun, gapLine, gapPlaces, narrowGap, pendingReplyPx, planBreakOff, planTopTrim, timeOf, withGap } from "../../core/channels/index.ts";
+import { countClosesGap, gapActualAt, gapBlankPx, gapCountShown, gapForRun, gapLine, gapPlaces, narrowGap, pendingReplyPx, planBreakOff, planTopTrim, timeOf, withGap } from "../../core/channels/index.ts";
 
 /** Seams stand where the reader can reach them before they fill: this far beyond the band, in px. */
 export const GAP_FILL_MARGIN_PX = 600;
@@ -208,8 +208,10 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
       seam.append(line);
       seams.set(key, seam);
     }
-    // What it stands for, for the jump to the newest's count (folding.ts): a number, or "" unknown.
-    const counted = gap.count === null ? "" : String(gap.count);
+    // What it stands for, for the jump to the newest's count (folding.ts): the number it says, or "" unknown.
+    // A copy's inexact 0 says no number (`gapCountShown`), so the jump counts its stretch as still open.
+    const shown = gapCountShown(gap);
+    const counted = shown === null ? "" : String(shown);
     if (seam.getAttribute("data-gap-count") !== counted) seam.setAttribute("data-gap-count", counted);
     // `#2867`: the blank the seam stands in — min(actual height, one medium message), whole pixels,
     // the words centred in it and the whole blank the tap target (the stylesheet). The attribute
@@ -232,7 +234,7 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     if (seam.style.height !== `${blank}px`) seam.style.height = `${blank}px`;
     const line = seam.firstElementChild as HTMLElement;
     // An uncounted seam (a link's island, `#2426` R3) says what it is doing without a count.
-    const loading = gap.count === null ? "Loading messages…" : `Loading — ${gapLine(gap).replace(" not loaded", "")}`;
+    const loading = shown === null ? "Loading messages…" : `Loading — ${gapLine(gap).replace(" not loaded", "")}`;
     const words = filling.has(key) ? loading : gapLine(gap, failed.has(key));
     if (line.textContent !== words) line.textContent = words;
     seam.setAttribute("aria-busy", filling.has(key) ? "true" : "false");
@@ -507,6 +509,17 @@ export function createIslandView(deps: IslandViewDependencies): IslandView {
     const at = gaps.findIndex((one) => keyOf(one) === key && (one.count === null || one.heightPx === null));
     if (at < 0) return;
     const standing = gaps[at] as ViewGap;
+    // An exact 0 proves the edges adjacent (liaison 1373): the gap closes and its seam goes, inside
+    // the reader's hold, and the copy is saved without it. Only an answer setting the count can
+    // close it; a counted gap's later pricing answer never re-opens the question.
+    if (standing.count === null && countClosesGap(answer)) {
+      deps.holding(() => {
+        setGaps(gaps.filter((_, index) => index !== at));
+        placeGaps();
+      });
+      deps.save();
+      return;
+    }
     // Nothing to put back (a capped answer over a counted gap): the seam already draws the chunk.
     if (standing.count !== null && (standing.heightPx !== null || answer.heightPx === null)) return;
     const measured: ViewGap = {

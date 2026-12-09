@@ -7,7 +7,7 @@ steps:
   # own answers; waits are on conditions, never a clock. Phone (touch, dark) and desk (light).
   - group: check
     job: islands-server-browser
-    desc: on a real server holding the channel's history, a scroll-back in Main breaks off into one seam within the budgets, Newest sends no timeline request, and the seam fills through the real around route (answered 200, held) until it closes with no hole, the row being read within 1 px, in current Chromium at 412x915 by touch and 1280x800 (#2426)
+    desc: on a real server holding the channel's history, a scroll-back in Main breaks off into one seam within the budgets drawn as a dashed box one medium message tall, Newest sends no timeline request, the seam fills through the real around route (answered 200, held) until it closes with no hole, a gap the copy proves adjacent (an exact 0) closes with the reader below it within 0.5 px, a copy's 0 that may hold fewer keeps its seam saying no number, and the words fit the box at the largest type size, in current Chromium at 412x915 by touch and 1280x800 (#2426)
     labels: [validation-vibe-talk, validation-vibe-talk-page]
     cmd: cd vibe-talk && python3 tests/islands_server_browser.py
     jobs_flag: ""

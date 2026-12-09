@@ -389,12 +389,31 @@ export function seamsBelow(seams: readonly { top: number; count: number | null }
 }
 
 /**
+ * The number a gap's seam says, or null when it says none: not counted, or a server copy's 0 that may
+ * not hold the view whole (the stretch may hold what the copy lacks, so no number is shown; liaison 1373).
+ * A `0+` would name nothing the reader can act on and read as a count of nothing.
+ */
+export function gapCountShown(gap: ViewGap): number | null {
+  if (gap.count === null) return null;
+  return gap.count === 0 && gap.countExact === false ? null : gap.count;
+}
+
+/**
+ * `#2426` R5b (liaison 1373): a count that proves a gap's two edges adjacent, an exact 0 (the copy holds
+ * the view whole and nothing of it between them): the gap closes, inside the reader's hold.
+ */
+export function countClosesGap(answer: { count: number; exact: boolean }): boolean {
+  return answer.exact && answer.count === 0;
+}
+
+/**
  * The words a gap says: "42 messages not loaded", "1 message not loaded", or "Messages not loaded" uncounted.
  * After its last fill failed, it says the seam is tappable too ("· tap to load"): the reader's tap
  * is then the way to ask again (liaison 1126).
  */
 export function gapLine(gap: ViewGap, failed = false): string {
-  const words = gap.count === null ? "Messages not loaded" : gapCountWords(gap.count, gap.countExact !== false);
+  const shown = gapCountShown(gap);
+  const words = shown === null ? "Messages not loaded" : gapCountWords(shown, gap.countExact !== false);
   return failed ? `${words} · tap to load` : words;
 }
 

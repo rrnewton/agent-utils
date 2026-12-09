@@ -21,9 +21,15 @@ The view is Main: the server's copy keeps Main's order, so an around read there 
   window: exactly one seam stands, saying "N messages not loaded", and the rows held never pass the
   newest window + the island + two pages + 30 (150/150 on a phone, 200/200 on a desk);
   every seam stands in a blank of one medium message's height (`#2867`: min(actual height, the
-  median measured row height), named by the seam and given whole to its button, a centre tap
-  filling with the read row moving at most 0.5 px a frame and 0 px net, and an uncounted seam
-  born at the chunk;
+  median measured row height), named by the seam and drawn as a dashed box (`#2426` R5b HEIGHT:
+  its place exactly the blank, the row gap its own bottom padding, the words centred inside it),
+  a centre tap filling with the read row moving at most 0.5 px a frame and 0 px net, and an
+  uncounted seam born at the chunk;
+  a gap whose edges the copy proves adjacent (an exact 0) closes with the reader below it moving
+  at most 0.5 px on every frame, the count alone closing it (fills held at the page); a copy's 0
+  that may hold fewer (the same link, the layout answers' `total_exact` struck false) keeps its
+  seam saying no number, never "0+ messages"; at the largest type size the words fit inside the
+  box, which keeps its height;
   Newest lands on the newest message with ZERO timeline requests (counted at the page's route);
   scrolling up from the newest to the seam fills it through the real route: every one of the page's
   `around` reads (below=50, above=0) is answered 200 with `around.held` true, and the seam narrows
@@ -72,6 +78,8 @@ FILL = ("a channel message long enough to wrap over a couple of lines on a phone
         "look when several agents report at once. ")
 # Steps back taken past the first break-off, so later break-offs join the one seam.
 STEPS_PAST_BREAK = 3
+# The largest message type size, as Settings bounds it (`MAX_MSG_SCALE` in core/settings/bounds.ts).
+MAX_MSG_SCALE = 150
 MAX_STEPS = 18
 # Generous condition timeouts for a hot host (rule 346): every wait ends on its condition.
 WAIT_S = 90.0
@@ -98,10 +106,16 @@ SEAM_BLANKS_JS = """() => {
     const r = li.getBoundingClientRect();
     const button = li.querySelector('.island-gap-line');
     const b = button ? button.getBoundingClientRect() : null;
+    const style = button ? getComputedStyle(button) : null;
     return { key: li.getAttribute('data-island-gap') || '', words: (li.textContent || '').trim(),
       count: li.getAttribute('data-gap-count') || '', blank: li.getAttribute('data-gap-blank') || '',
       height: r.height, top: r.top, left: r.left, width: r.width,
-      buttonHeight: b ? b.height : null, buttonTop: b ? b.top - r.top : null };
+      buttonHeight: b ? b.height : null, buttonTop: b ? b.top - r.top : null,
+      buttonBottom: b ? b.bottom - r.top : null,
+      borderStyle: style ? style.borderTopStyle : null,
+      borderRadius: style ? parseFloat(style.borderTopLeftRadius) : null,
+      font: style ? parseFloat(style.fontSize) : null,
+      wordsFit: button ? button.scrollHeight <= button.clientHeight + 1 : null };
   });
   return { median, seams };
 }"""
@@ -456,9 +470,11 @@ class Walk:
         return said
 
     def check_blanks(self, label: str, page: Page | None = None) -> float:
-        """`#2867`: every island seam standing draws its blank at one medium message's height (these
-        gaps' actual heights all pass the cap), names that height, and gives the whole blank to its
-        button. Returns the medium height the seams were judged against."""
+        """`#2867` + `#2426` R5b HEIGHT: every island seam standing draws its blank at one medium
+        message's height (these gaps' actual heights all pass the cap), names that height, and
+        draws it as a dashed box with a row's radius: the button fills the blank but for the row
+        gap the box keeps as its own bottom padding (0.5rem), so its top is the seam's top and
+        its foot stands that padding above the seam's foot. Returns the medium height judged."""
         raw = (page or self.page).evaluate(SEAM_BLANKS_JS)
         median = float(raw["median"])
         seams = list(raw["seams"])
@@ -470,10 +486,13 @@ class Walk:
             check(height >= 48, f"{self.tag}: {label}: seam {seam['key']} is under one tap target: {height:.1f} px")
             check(str(seam["blank"]) == str(round(height)) or abs(float(seam["blank"] or 0) - height) <= 1.0,
                   f"{self.tag}: {label}: seam {seam['key']} names blank {seam['blank']!r} but stands {height:.1f} px")
-            check(seam["buttonHeight"] is not None and abs(float(seam["buttonHeight"]) - height) <= 1.0
-                  and abs(float(seam["buttonTop"] or 0)) <= 1.0,
-                  f"{self.tag}: {label}: seam {seam['key']} button is {seam['buttonHeight']} px at offset {seam['buttonTop']}, "
-                  f"not the whole {height:.1f} px blank")
+            check(seam["buttonHeight"] is not None and abs(float(seam["buttonTop"] or 0)) <= 1.0
+                  and abs(float(seam["buttonBottom"] or 0) - (height - 8)) <= 1.5,
+                  f"{self.tag}: {label}: seam {seam['key']} button stands {seam['buttonTop']}..{seam['buttonBottom']} "
+                  f"in its {height:.1f} px blank, not the box over its row gap")
+            check(seam["borderStyle"] == "dashed" and float(seam["borderRadius"] or 0) > 0,
+                  f"{self.tag}: {label}: seam {seam['key']} is not a dashed box with a row's radius: "
+                  f"border {seam['borderStyle']!r}, radius {seam['borderRadius']}")
         return median
 
     def shot(self, stage: str) -> None:
@@ -623,12 +642,13 @@ class Walk:
                      f"row being read moved at most {worst:.2f} px on any frame, every read under the probe ({fills} landings)")
         self.shot("3-filled")
         notes += self.count_legs()
+        notes += self.height_legs()
         return [f"{tag}: {note}" for note in notes]
 
-    def link_to(self, target: str, page: Page | None = None) -> None:
-        """Open a link to message `target` of the channel's Main (a page load, as a link from elsewhere is)."""
+    def link_to(self, target: str, page: Page | None = None, view: str = "main") -> None:
+        """Open a link to message `target` of the channel's `view` (a page load, as a link from elsewhere is)."""
         page = page or self.page
-        page.goto(f"{self.server.base}/?c={CHANNEL}&v=main&m=discord:{CHANNEL}:{target}", wait_until="load")
+        page.goto(f"{self.server.base}/?c={CHANNEL}&v={view}&m=discord:{CHANNEL}:{target}", wait_until="load")
         browser_waits.wait_until(page, f"() => !!document.querySelector('#discord-log > li[data-id=\"{target}\"]')",
                                  f"{self.tag}: the link to {target} did not land its row")
         settle(page)
@@ -718,7 +738,7 @@ class Walk:
         check(worst_tap <= 0.5, f"{tag}: link: the tap fill moved the row being read {worst_tap:.2f} px on a frame")
         check(round(net_tap) == 0, f"{tag}: link: the tap fill left the row being read {net_tap:.2f} px from where it stood (net move is not 0)")
         self.check_blanks("link tap fill")
-        notes.append(f"link blank: seams at one medium message ({link_median:.0f} px), the whole blank its button; "
+        notes.append(f"link blank: seams at one medium message ({link_median:.0f} px) as dashed boxes, the box its button; "
                      f"a centre tap filled seam {seam_key} from {before_count} with the read row moving at most "
                      f"{worst_tap:.2f} px a frame and {net_tap:.2f} px net")
         self.shot("4b-link-tap")
@@ -793,6 +813,211 @@ class Walk:
         self.check_counts("reload")
         notes.append(f"reload: the channel reopened at its newest with {len(after)} seam(s) standing"
                      f"{' (' + ', '.join(str(seam['words']) for seam in after) + ')' if after else ''}")
+        return notes
+
+    def stays_put(self, label: str, moved: float) -> float:
+        """`#2426` R5b HEIGHT (liaison 1435): the row being read, below the box, moves at most 0.5 px
+        on any frame of the change judged; returns the worst frame, for the note."""
+        check(moved <= 0.5, f"{self.tag}: {label}: the row being read moved {moved:.2f} px on a frame")
+        return moved
+
+    def reader_below_box(self, other: Page, label: str) -> tuple[str, float]:
+        """Scroll so the first seam's box stands just above the band and return the row being read
+        below it (its id and top) — where a change of the box's height would move the reader
+        without its hold."""
+        seam_box = other.evaluate(SEAM_BLANKS_JS)["seams"][0]
+        area_top = float(other.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top"))
+        bottom = float(seam_box["top"]) + float(seam_box["height"])
+        other.evaluate(SCROLL_BY_JS, bottom - area_top + 40)
+        frames(other, 3)
+        quiet(other)
+        reading = other.evaluate(READING_JS)
+        box = other.evaluate(SEAM_BLANKS_JS)["seams"]
+        check(reading is not None and bool(box)
+              and float(reading["top"]) >= float(box[0]["top"]) + float(box[0]["height"]) - 0.5,
+              f"{self.tag}: {label}: the reader {reading} is not below the box {box}")
+        return str(reading["id"]), float(reading["top"])
+
+    def height_legs(self) -> list[str]:
+        """`#2426` R5b HEIGHT (liaison 1373): an exact 0 closing, a copy's 0 saying no number, and
+        the largest type size; each in a fresh profile of the corner, so a red at an earlier leg
+        cannot hide their numbers (liaison 1435)."""
+        tag = self.tag
+        notes: list[str] = []
+        assert self.fresh is not None
+        index = {one: at for at, one in enumerate(self.server.ids)}
+
+        # The newest window's oldest row, as a link's cold open in All draws it: the newer edge of
+        # the topmost seam a far link leaves (the gap between its island and the window).
+        context, other = self.fresh("height-probe")
+        try:
+            self.link_to(self.server.ids[TOTAL // 4], other, view="flat")
+            browser_waits.wait_until(other, "() => document.querySelectorAll('#discord-log > li.island-gap').length > 0",
+                                     f"{tag}: height probe: All drew no seam: {self.seams(other)}")
+            settle(other)
+            newer_edges = [str(seam["key"]).partition("|")[2] for seam in self.seams(other)]
+            newest_edge = max(newer_edges, key=lambda one: index.get(one, -1))
+            check(newest_edge in index, f"{tag}: height probe: the newest window's oldest row {newest_edge} is not a seeded message")
+        finally:
+            context.close()
+        adjacent = self.server.ids[index[newest_edge] - 1]
+
+        # 7. An exact 0: a link to the message just older than the newest window lands it alone in
+        # All, with a gap to the newest window that holds nothing. The reader stands below the box;
+        # its count (held until then) proves the edges adjacent, and the gap closes with the reader
+        # moving at most 0.5 px on every frame; every fill after the link's own read is held at the
+        # page until after, so the count alone closes it.
+        context, other = self.fresh("exact-0")
+        try:
+            held_layout: list[Route] = []
+            held_around: list[Route] = []
+            holding = {"layout": True, "around": True, "passed": 0}
+
+            def hold_layout(route: Route) -> None:
+                if holding["layout"]:
+                    held_layout.append(route)
+                else:
+                    route.fallback()
+
+            def hold_around(route: Route) -> None:
+                if is_around(route.request.url) and holding["around"] and holding["passed"] >= 1:
+                    held_around.append(route)
+                    return
+                if is_around(route.request.url):
+                    holding["passed"] += 1
+                route.fallback()
+
+            other.route(LAYOUT, hold_layout)
+            other.route(TIMELINE, hold_around)
+            served_before = len(self.layout_access())
+            self.link_to(adjacent, other, view="flat")
+            pump(other, lambda: len(held_layout) > 0, f"{tag}: exact 0: no layout read was asked")
+            quiet(other)
+            settle(other)
+            keys = [str(seam["key"]) for seam in self.seams(other)]
+            check(keys == [f"{adjacent}|{newest_edge}"], f"{tag}: exact 0: the seams are {keys}")
+            self.check_blanks("exact 0, before its count", other)
+            reading_id, reading_top = self.reader_below_box(other, "exact 0")
+            other.evaluate(ARM_JS, reading_id)
+            holding["layout"] = False
+            for route in held_layout:
+                route.fallback()
+            pump(other, lambda: not other.evaluate(SEAM_GAPS_JS), f"{tag}: exact 0: the seam never closed: {self.seams(other)}")
+            frames(other, 4)
+            moved = self.stays_put("an exact 0 closing the box above the reader",
+                                   worst_move(other.evaluate(DISARM_JS), reading_top))
+            fills_held = len(held_around)
+            holding["around"] = False
+            for route in held_around:
+                route.fallback()
+            settle(other)
+            frames(other, 8)
+            check(not other.evaluate(SEAM_GAPS_JS), f"{tag}: exact 0: the seam came back: {self.seams(other)}")
+            ids = other.evaluate(CENSUS_JS)["ids"]
+            check(adjacent in ids and newest_edge in ids and ids.index(newest_edge) == ids.index(adjacent) + 1,
+                  f"{tag}: exact 0: {adjacent} and {newest_edge} are not drawn one after the other")
+            served = self.layout_access()[served_before:]
+            check(len(served) >= 2 and all("status=200" in line for line in served), f"{tag}: exact 0: the server logged {served[:2]}")
+            if self.shots is not None:
+                other.screenshot(path=str(self.shots / f"{tag}-7-exact-0-closed.png"))
+        finally:
+            context.close()
+        notes.append(f"exact 0: a link to {adjacent} (just older than the newest window's {newest_edge}) left one box between them; "
+                     f"{len(served)} layout reads (200) proved them adjacent and the gap closed, the reader below it moving at most "
+                     f"{moved:.2f} px; {fills_held} fill read(s) held at the page until after, so the count alone closed it")
+
+        # 8. A copy's 0 that may hold fewer: the same link, with the layout answers' `total_exact`
+        # struck false (the copy may lack what lies between, so the count is a floor of 0). The
+        # seam stands saying no number — never "0+ messages" — priced at nothing, so at the
+        # tap-target floor; the shrink to it, above the reader, moves them at most 0.5 px.
+        context, other = self.fresh("inexact-0")
+        try:
+            layout_hits: list[str] = []
+            held_around = []
+            holding = {"around": True, "passed": 0}
+
+            def strike_exact(route: Route) -> None:
+                layout_hits.append(route.request.url)
+                response = route.fetch()
+                body = response.json()
+                body["total_exact"] = False
+                route.fulfill(response=response, json=body)
+
+            def hold_around_in(route: Route) -> None:
+                if is_around(route.request.url) and holding["around"] and holding["passed"] >= 1:
+                    held_around.append(route)
+                    return
+                if is_around(route.request.url):
+                    holding["passed"] += 1
+                route.fallback()
+
+            other.route(LAYOUT, strike_exact)
+            other.route(TIMELINE, hold_around_in)
+            self.link_to(adjacent, other, view="flat")
+            pump(other, lambda: len(layout_hits) > 0, f"{tag}: inexact 0: no layout read was asked")
+            reading_id, reading_top = self.reader_below_box(other, "inexact 0")
+            other.evaluate(ARM_JS, reading_id)
+            pump(other, lambda: bool(other.evaluate(SEAM_BLANKS_JS)["seams"])
+                 and str(other.evaluate(SEAM_BLANKS_JS)["seams"][0]["blank"]) == "48",
+                 f"{tag}: inexact 0: the seam was never priced at nothing: {self.seams(other)}")
+            frames(other, 4)
+            moved = self.stays_put("a copy's 0 shrinking the box above the reader to its floor",
+                                   worst_move(other.evaluate(DISARM_JS), reading_top))
+            seam = other.evaluate(SEAM_BLANKS_JS)["seams"][0]
+            check(str(seam["key"]) == f"{adjacent}|{newest_edge}", f"{tag}: inexact 0: the seam is {seam['key']}")
+            # A fill the scroll started is held at the page with its read unanswered, so the seam
+            # may still say it is loading; either form says no number.
+            check(seam["words"] in ("Messages not loaded", "Loading messages…"),
+                  f"{tag}: inexact 0: the seam says {seam['words']!r}, not no number")
+            check(seam["count"] == "", f"{tag}: inexact 0: the seam names count {seam['count']!r}")
+            check(abs(float(seam["height"]) - 48) <= 1.0, f"{tag}: inexact 0: the seam stands {seam['height']} px, not the tap-target floor")
+            check(seam["borderStyle"] == "dashed", f"{tag}: inexact 0: the seam is not a dashed box: {seam['borderStyle']!r}")
+            check(not any(re.search(r"\b0\+? messages", str(one["words"])) for one in self.seams(other)),
+                  f"{tag}: inexact 0: a seam says 0: {self.seams(other)}")
+            holding["around"] = False
+            for route in held_around:
+                route.fallback()
+            settle(other)
+            frames(other, 8)
+            check(not any(re.search(r"\b0\+? messages|NaN|undefined", str(one["words"])) for one in self.seams(other)),
+                  f"{tag}: inexact 0: after the fills landed a seam says 0, NaN or undefined: {self.seams(other)}")
+            if self.shots is not None:
+                other.screenshot(path=str(self.shots / f"{tag}-8-inexact-0.png"))
+        finally:
+            context.close()
+        notes.append(f"inexact 0: {len(layout_hits)} layout answers with total_exact struck false left the seam standing at the "
+                     f"48 px floor saying no number; the reader below it moved at most {moved:.2f} px as it shrank")
+
+        # 9. The largest type size: the words fit inside the box, which keeps its height.
+        context, other = self.fresh("large-text")
+        try:
+            other.add_init_script(f"try {{ localStorage.setItem('vibe-talk.voice.msg-scale', '{MAX_MSG_SCALE}'); }} catch (e) {{}}")
+            self.link_to(self.server.ids[TOTAL // 5], other)
+            # As in leg 4, a Main link island's seam is counted only once the reader reaches it:
+            # scroll it to the band's middle so its count is asked.
+            browser_waits.wait_until(other, "() => document.querySelectorAll('#discord-log > li.island-gap').length > 0",
+                                     f"{tag}: large text: no seam stood after the link")
+            seam_box = other.evaluate(SEAM_BLANKS_JS)["seams"][0]
+            area_top = float(other.evaluate("() => document.getElementById('scroll-area').getBoundingClientRect().top"))
+            band = float(other.evaluate("() => document.getElementById('scroll-area').clientHeight"))
+            other.evaluate(SCROLL_BY_JS, (float(seam_box["top"]) - area_top) - band / 2)
+            quiet(other)
+            browser_waits.wait_until(other, SEAMS_COUNTED_JS, f"{tag}: large text: the seam was never counted: {self.seams(other)}")
+            quiet(other)
+            settle(other)
+            other.evaluate("() => { const s = document.querySelector('#discord-log > li.island-gap'); if (s) s.scrollIntoView({block: 'center'}); }")
+            frames(other, 6)
+            large_median = self.check_blanks("largest type size", other)
+            seam = other.evaluate(SEAM_BLANKS_JS)["seams"][0]
+            font = float(seam["font"])
+            check(font >= 0.82 * 16 * MAX_MSG_SCALE / 100 - 0.5, f"{tag}: large text: the seam's words are {font} px, not the largest size")
+            check(seam["wordsFit"] is True, f"{tag}: large text: the words {seam['words']!r} overflow the box")
+            if self.shots is not None:
+                other.screenshot(path=str(self.shots / f"{tag}-9-large-text.png"))
+        finally:
+            context.close()
+        notes.append(f"largest type size ({MAX_MSG_SCALE}%): the words {seam['words']!r} at {font:.1f} px fit inside the box, "
+                     f"{large_median:.0f} px tall (one medium message at that size)")
         return notes
 
 
