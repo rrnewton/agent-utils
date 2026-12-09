@@ -758,6 +758,9 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
       if (await islandLanding() !== "miss") return;
       let walked = 0;
       let stalls = 0;
+      // Cursors this walk has already stood at: a step that returns to one
+      // is going in a circle, however it moved on the way.
+      const seenCursors = new Set<string>();
       // Main drawn from All takes its first step from its own read (`walkCursorOwed`, `#220`).
       while (deps.olderPages().moreAbove === true && (deps.olderPages().cursor || deps.walkCursorOwed())) {
         // `#2851`: the budget is rows, not steps — a step the copy answers in
@@ -806,8 +809,13 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
         // while its background fill runs (`#1886`): wait for the fill and
         // step again there, a bounded number of times. The pages a moving
         // step spends are the rows it brought (`#2851`): a partial page
-        // spends only its rows, never a whole page of the budget.
-        if (String(deps.olderPages().cursor) !== String(cursorBefore)) {
+        // spends only its rows, never a whole page of the budget. A step
+        // that moves the cursor back to one this walk already stood at
+        // brought the walk in a circle (its page re-served rows already
+        // held): that is a stall too, or the walk never ends.
+        const cursorAfter = String(deps.olderPages().cursor);
+        if (cursorAfter !== String(cursorBefore) && !seenCursors.has(cursorAfter)) {
+          seenCursors.add(cursorAfter);
           walked += Math.max(0, deps.timelineMessages().length - rowsBefore);
           stalls = 0;
         } else {

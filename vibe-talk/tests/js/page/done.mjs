@@ -695,6 +695,41 @@ test("`#2851`: a seek spends its page budget in rows, so partial pages do not ex
   assert.ok(older.length > 5, `the seek took only ${older.length} steps; partial pages were not exercised`);
 });
 
+test("`#2851`: a seek whose steps circle between two cursors ends instead of walking for ever", async () => {
+  // A step whose page re-serves rows already held moves the cursor without
+  // bringing anything; two such steps in turn move it back. Counting every
+  // cursor move as progress reset the stalls each time and the seek never
+  // ended (the discuss citation walks sat on "Looking further back").
+  const page = newPage(new Map(), SCRIPT, (p) => {
+    p.enableHistory();
+    p.setAddress({ search: `?c=${CHANNEL.id}&m=discord%3A${CHANNEL.id}%3A5001` });
+  });
+  pagedTimeline(page, { steps: 4, size: 4 });
+  const serve = page.timeline;
+  let heldRows = null;
+  let steps = 0;
+  page.timeline = async (path, options) => {
+    const url = new URL(path, "http://fixture.test");
+    const before = url.searchParams.get("before");
+    if (!before) {
+      const answer = JSON.parse(await (await serve(path, options)).text());
+      heldRows = answer.messages || [];
+      return json(200, answer);
+    }
+    steps += 1;
+    return json(200, timelineAnswer({
+      view: url.searchParams.get("view"), messages: heldRows || [],
+      has_more: true, next_before: before === "cycle-a" ? "cycle-b" : "cycle-a",
+      refresh_failed: "cache-first",
+    }));
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  await untilDeepLink(page, () => /Further back|Older than what is loaded/.test(statusText(page)));
+  assert.ok(steps <= 20, `the seek took ${steps} steps circling between two cursors`);
+  assert.equal(rowWithId(page, "5001"), undefined, "the target was never in the circling pages");
+});
+
 // --- the to-do list while things are still arriving ----------------------------------------------
 //
 // The view is a filtered list of what has not been dealt with, and it is READ once per act. But the

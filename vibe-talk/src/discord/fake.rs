@@ -450,7 +450,13 @@ impl FakeDiscord {
             author: author.to_owned(),
             author_id,
             author_is_bot: author.ends_with("-bot"),
-            timestamp: format!("2026-08-18T12:{:02}:00+00:00", seq % 60),
+            // One minute apart from 12:00, rolling into the next hours, so
+            // timestamps rise with the ids as Discord's do. A clock that
+            // wraps (`seq % 60`) makes a step back framed by the cursor
+            // row's time read newer rows as older and never advance.
+            timestamp: crate::clock::iso_from_ms(
+                1_787_054_400_000 + i64::try_from(seq).unwrap_or_default() * 60_000,
+            ),
             // Empty for the same reason the real client leaves it empty: this layer knows nothing
             // about the operator's zone. A fake that pre-filled it would let a test pass with
             // `ops::stamp` deleted. See `crate::model::Message::spoken_time`.
@@ -1644,6 +1650,26 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["m3", "m4"],
             "a limited fetch must return the MOST RECENT messages, still oldest-first"
+        );
+    }
+
+    #[tokio::test]
+    async fn seeded_timestamps_rise_with_the_ids_past_the_hour() {
+        // A step back framed by the cursor row's time (`Below::holds`)
+        // reads a wrapped clock as pages that never advance: past sixty
+        // seeds the old `seq % 60` minutes made newer rows older than the
+        // cursor, and a seek stepped between two cursors for ever.
+        let fake = FakeDiscord::new();
+        let mut stamps = Vec::new();
+        for i in 0..130 {
+            let id = fake.seed(&channel(), "a", &format!("m{i}"));
+            let state = fake.lock();
+            let message = state.messages.iter().find(|m| m.id == id).expect("seeded");
+            stamps.push(crate::clock::instant_ms(&message.timestamp).expect("dated"));
+        }
+        assert!(
+            stamps.windows(2).all(|pair| pair[0] < pair[1]),
+            "seeded timestamps must rise with the ids: {stamps:?}"
         );
     }
 

@@ -2087,7 +2087,12 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     noteServerThreadHuesIn(payload.messages || [], [], String(channel));
     observeOutgoingMessages(payload.messages || []);
     const list = el("discord-log");
-    const arriving = glom(payload.messages || []).map(discordNode);
+    // Only rows not already drawn arrive: a step the copy answers in part
+    // re-serves rows the list holds, and prepending those again would
+    // draw every one of them twice (as `applyTimelinePage`'s older path
+    // already guards).
+    const drawnIds = new Set([...list.children].flatMap(idsOf));
+    const arriving = glom((payload.messages || []).filter((message) => !drawnIds.has(String(message.id)))).map(discordNode);
     // The step is OVER before the anchored mutation, so that every consequence of it — the rows,
     // the summary and the control's final state — is one change of height rather than three. The
     // block below is synchronous, so there is no window in which a second step could start.
