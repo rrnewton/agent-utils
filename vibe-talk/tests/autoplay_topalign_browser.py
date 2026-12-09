@@ -55,11 +55,18 @@ TOKEN = "write-token-browser-autoplay-topalign-check"
 CHANNEL = {"id": "1110000000000000001", "label": "lead team", "writable": True, "alias": None, "added": False}
 EPOCH = datetime(2026, 1, 5, 9, 0, tzinfo=timezone.utc)
 RATE = 24_000
-IDS = ["600", "601", "602", "603"]
+IDS = ["600", "601", "602", "603", "604"]
 LONG = "Opening sentence of the long message. " + "A further sentence of the long message, long enough to matter. " * 40
+# The fifth message is tail content, so the list can scroll the short second
+# message to the head on a tall port: with the compact one-line banner the
+# scroller grew, and a four-message list clamps a few pixels short of the
+# head on desktop (a row nearer the end than a screenful stops where the
+# list does, as the landing itself specifies — the promise this walk pins
+# is the top-aligned rest where the list can scroll there, as a real
+# channel's list can).
 MESSAGES = {IDS[0]: "A short first message.",
             IDS[1]: "A short second message. It has a few sentences. None of them is long. Together they still fit the screen. The row stays short. That is the point.",
-            IDS[2]: LONG, IDS[3]: "A short fourth message."}
+            IDS[2]: LONG, IDS[3]: "A short fourth message.", IDS[4]: "A short fifth message."}
 WARNING = "thread names delayed: N threads unnamed, naming paused on M channels"
 
 
@@ -331,12 +338,12 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
         f"{name}: the long read to stop")
     page.evaluate("() => { const a = document.getElementById('scroll-area'); a.scrollTop = a.scrollHeight; }")
     if viewport is not None and viewport["width"] < 600:
-        page.tap(f'#discord-log > li[data-id="{IDS[3]}"] .body')
+        page.tap(f'#discord-log > li[data-id="{IDS[4]}"] .body')
     else:
-        page.click(f'#discord-log > li[data-id="{IDS[3]}"] .body')
+        page.click(f'#discord-log > li[data-id="{IDS[4]}"] .body')
     browser_waits.wait_until(
-        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[3]}'; }}",
-        f"{name}: the manual read of the short fourth message to start")
+        page, f"() => {{ const s = {REST_JS}; return s && s.id === '{IDS[4]}'; }}",
+        f"{name}: the manual read of the short fifth message to start")
     manual = page.evaluate(f"() => {REST_JS}")
     check(abs(manual["drawnTop"] - (manual["head"] + 8)) > 40,
           f"{name}: a manual start of a short message landed top-aligned as an advance would: {manual}")
