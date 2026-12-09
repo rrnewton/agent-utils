@@ -805,9 +805,9 @@ export interface ElementById {
   "summarize-collapsed": HTMLInputElement;
   "summarizer-health-banner": HTMLDivElement;
   "summarizer-health-detail": HTMLSpanElement;
+  "summarizer-health-dismiss": HTMLButtonElement;
   "summarizer-health-full": HTMLDetailsElement;
   "summarizer-health-full-text": HTMLSpanElement;
-  "summarizer-health-dismiss": HTMLButtonElement;
   "summarizer-health-marker": HTMLButtonElement;
   "summary-note": HTMLParagraphElement;
   "talk": HTMLButtonElement;

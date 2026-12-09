@@ -4546,7 +4546,7 @@ test("`#624 voice-page-modularity`: a column's older-pages record and the channe
   a.cursor = "x";
   assert.equal(b.cursor, null, "a fresh column shared its older pages");
   assert.deepStrictEqual(freshOlderPages(), { moreAbove: false, cursor: null, inFlight: false, step: null, deferred: false,
-    pendingAt: null, failedAt: null });
+    pendingAt: null, failedAt: null, walkEndedAt: null, walkEndedOk: false });
   const seen = [];
   const summary = { replaceChildren: (...kids) => seen.push(kids) };
   const owner = createOlderPages({
