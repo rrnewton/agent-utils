@@ -79868,12 +79868,16 @@ def _prefetch_remote_containment(
 def _reconcile_deleted_bind_validate_row(
     config: Config, args: argparse.Namespace, owner: ProcessIdentity | None = None
 ) -> bool:
-    """Reconcile one deleted-subvolume validate row as absent storage.
+    """Reconcile one absent-storage validate row as absent storage.
 
-    Returns False when the named row is not a deleted-subvolume bind,
-    leaving the ordinary validation removal to judge it. Otherwise the
-    row is planned and recovered exactly as recover-absent-validate-rows
-    does, which unmounts the stale binds wrkslots owns first (#1771).
+    Returns False when the named row's storage is present, leaving
+    the ordinary validation removal to judge it. Absent storage is
+    a deleted-subvolume bind left mounted, or the slot directory
+    itself gone. Otherwise the row is planned and recovered exactly
+    as recover-absent-validate-rows does, which unmounts the stale
+    binds wrkslots owns first (#1771); with --owner-pid the assigned
+    owner may retire its own absent row while live, under the same
+    storage, hold, retained-handle, and census checks.
     """
 
     try:
@@ -79885,9 +79889,21 @@ def _reconcile_deleted_bind_validate_row(
         record is None
         or record.slot_type != "validate"
         or record.generation != args.expected_generation
-        or not _deleted_bind_mount_points(config, record)
     ):
         return False
+    slot_path = _slot_directory(config, record.slot, record.slot_type)
+    if (
+        not _deleted_bind_mount_points(config, record)
+        and not _path_is_absent(slot_path)
+        and slot_path not in _absent_storage_mount_points(config, record)
+    ):
+        return False
+    if owner is not None and record.owner != owner:
+        raise Refusal(
+            f"--owner-pid {owner.pid} is not the assigned owner of slot "
+            f"{record.slot}; only its recorded owner may retire its "
+            "absent row as owner. state: REFUSED -- nothing was retired"
+        )
     coordinator = _capture_remove_processes(args.coordinator_pid, owner)[0]
     item = AbsentValidateRow(
         record.machine, record.slot, record.generation, _record_sha256(record)
@@ -79896,7 +79912,7 @@ def _reconcile_deleted_bind_validate_row(
     # removal path, judged from the configuration's layout and storage policy.
     with _mutation_locks(config, args.wait_lock):
         _refuse_partial_state(config)
-        planned = _plan_absent_validate_rows(config, (item,))
+        planned = _plan_absent_validate_rows(config, (item,), owner=owner)
         if planned:
             journal = _absent_validate_batch_journal(
                 config, item.record_sha256, planned, coordinator
@@ -79908,6 +79924,10 @@ def _reconcile_deleted_bind_validate_row(
                 journal,
                 coordinator,
                 safety_prechecked=True,
+                processes=_RecoveryProcesses(
+                    coordinator, owner or coordinator, None, None, owner
+                ),
+                owner=owner,
             )
     return True
 
@@ -100547,6 +100567,58 @@ def _deleted_bind_mount_points(
     return tuple(sorted(deleted, key=lambda point: len(point.parts), reverse=True))
 
 
+def _absent_storage_mount_points(
+    config: Config, record: ActiveRecord
+) -> tuple[Path, ...]:
+    """Row paths that remain only as empty, unmounted mount points.
+
+    A bind whose subvolume was deleted and whose mount was then
+    unmounted leaves its empty mount-point directory behind; so does
+    an Eden mount whose daemon stopped. The directory alone is not
+    storage, but only a recorded bind (image mounted, its subvolume
+    gone) or an Eden checkout mount proves the emptiness is absence
+    rather than an unmounted live image. Anything doubtful returns
+    no proof for that path and the storage check refuses as before.
+    """
+
+    paths = _absent_validate_row_paths(config, record)
+    try:
+        table = worktreesimage.host_mount_table()
+    except Exception:
+        return ()
+    mounted = {entry.mount_point for entry in table}
+    try:
+        binds = worktreesimage.load_bind_records(config.control)
+    except Exception:
+        binds = {}
+    mount_dir = worktreesimage.image_mount_dir(config.control)
+    image_mounted = mount_dir in mounted
+    eden_mounts = {
+        _stored_path(config, checkout.path, "validation checkout path")
+        for checkout in record.checkouts
+        if checkout.vcs == "eden"
+    }
+    absent: list[Path] = []
+    for path in paths:
+        if path in mounted or path.is_symlink() or not path.is_dir():
+            continue
+        try:
+            if any(path.iterdir()):
+                continue
+        except OSError:
+            continue
+        bind = binds.get(record.slot)
+        bind_gone = (
+            bind is not None
+            and Path(bind.target or path) == path
+            and image_mounted
+            and not (mount_dir / bind.subvolume).exists()
+        )
+        if bind_gone or path in eden_mounts:
+            absent.append(path)
+    return tuple(absent)
+
+
 def _unmount_deleted_bind(path: Path) -> None:
     try:
         worktreesimage.unmount_bind(path)
@@ -100567,7 +100639,8 @@ def _retire_deleted_subvolume_binds(
 
     for record in records:
         mounts = _deleted_bind_mount_points(config, record)
-        if not mounts:
+        absent_mounts = _absent_storage_mount_points(config, record)
+        if not mounts and not absent_mounts:
             continue
         paths = _absent_validate_row_paths(config, record)
         _assert_absent_validate_processes_unrelated(((record, paths),))
@@ -100615,11 +100688,16 @@ def _assert_absent_validate_rows_storage(
         _assert_record_paths(config, record)
         paths = _absent_validate_row_paths(config, record)
         deleted_mounts = _deleted_bind_mount_points(config, record)
+        absent_mounts = _absent_storage_mount_points(config, record)
         for path in paths:
             if path.exists() or path.is_symlink():
                 # A deleted subvolume under a stale bind is absent
                 # storage (#1771): the bind is unmounted on apply by
-                # _retire_deleted_subvolume_binds, never storage.
+                # _retire_deleted_subvolume_binds, never storage. An
+                # empty unmounted mount point with the same proof is
+                # absent storage too; the retire step drops it.
+                if path in absent_mounts:
+                    continue
                 if any(
                     path == mount or mount in path.parents or path in mount.parents
                     for mount in deleted_mounts
@@ -109016,10 +109094,19 @@ def _absent_validate_owner_refusal_classed(
     return refusal, "owner"
 
 
-def _assert_absent_validate_owners_dead(records: Sequence[ActiveRecord]) -> None:
+def _assert_absent_validate_owners_dead(
+    records: Sequence[ActiveRecord], owner: ProcessIdentity | None = None
+) -> None:
     current_host = _host_id()
     current_boot = _boot_id(Path("/proc"))
     for record in records:
+        if owner is not None and record.owner == owner:
+            # The assigned owner itself retires its absent row
+            # (--owner-pid, ancestry-proven at capture): its liveness
+            # is the authority, and every other absent-row check
+            # (storage absence, holds, retained handles, host census
+            # by path reference) still runs unchanged.
+            continue
         classed = _absent_validate_owner_refusal_classed(
             record, current_host=current_host, current_boot=current_boot
         )
@@ -109035,12 +109122,13 @@ def _assert_absent_validate_rows_safe(
     *,
     host_process_census: bool = True,
     registered: list[_StaleRegistration] | None = None,
+    owner: ProcessIdentity | None = None,
 ) -> None:
     if not records:
         return
     _assert_absent_validate_rows_not_held(config, records)
     rows = _assert_absent_validate_rows_storage(config, records, registered=registered)
-    _assert_absent_validate_owners_dead(records)
+    _assert_absent_validate_owners_dead(records, owner)
     bindings = _retained_handles_for_absent_rows(config, rows)
     _assert_retained_handle_processes_dead(bindings)
     if not host_process_census:
@@ -109299,6 +109387,7 @@ def _plan_absent_validate_rows(
     items: Sequence[AbsentValidateRow],
     *,
     prepared: tuple[Sequence[ActiveState], Sequence[ArchiveState]] | None = None,
+    owner: ProcessIdentity | None = None,
 ) -> tuple[tuple[AbsentValidateRow, ActiveRecord, dict[str, object]], ...]:
     if any(item.machine != config.machine for item in items):
         raise Refusal(
@@ -109364,7 +109453,7 @@ def _plan_absent_validate_rows(
         active_records.append(record)
         finished_at = _utc_now()
         planned.append((item, record, _absent_validate_archive_entry(record, item, finished_at)))
-    _assert_absent_validate_rows_safe(config, active_records)
+    _assert_absent_validate_rows_safe(config, active_records, owner=owner)
     return tuple(planned)
 
 
@@ -109498,6 +109587,7 @@ def _recover_absent_validate_rows(
     safety_prechecked: bool = False,
     census_prechecked: bool = False,
     processes: _RecoveryProcesses | None = None,
+    owner: ProcessIdentity | None = None,
     prepared: tuple[Sequence[ActiveState], Sequence[ArchiveState]] | None = None,
 ) -> tuple[AbsentValidateRow, ...]:
     if path != _journal_path(config):
@@ -109599,6 +109689,7 @@ def _recover_absent_validate_rows(
             current_records,
             host_process_census=archived_prefix < len(items)
             and not (safety_prechecked and census_prechecked),
+            owner=owner,
         )
     before_states, before_archives = states, archives
     target_slots = {item.slot for item, _record, _entry in items}

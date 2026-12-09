@@ -53282,6 +53282,177 @@ def test_remove_validate_complete_reconciles_a_deleted_subvolume_bind(
     assert not seal.exists()
 
 
+def test_remove_validate_complete_owner_retires_a_deleted_bind_row_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The live assigned owner retires its absent validate row itself.
+
+    Storage is gone (deleted subvolume under a stale bind) while the
+    owner process still lives in another lineage than the
+    coordinator: remove --owner-pid routes through absent-row
+    recovery with the owner-dead check replaced by the owner proof,
+    every other absent-row check unchanged.
+    """
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="deadbind", agent="validate-a", branch=None, slot_type="validate")
+    assert made.returncode == 0, made.stderr
+    config = wrkslots._load_config(str(project), "testhost")
+    record = wrkslots._find_record(wrkslots._load_active(config), "deadbind")
+    checkout_path = wrkslots._stored_path(config, record.checkouts[0].path, "test checkout")
+    git(repository, "worktree", "remove", "--force", "--", str(checkout_path))
+    checkout_path.mkdir(parents=True, exist_ok=True)
+    slot_path = wrkslots._slot_directory(config, "deadbind", "validate")
+    mirror = tmp_path / "mirror" / "deadbind"
+    foreign = tmp_path / "mirror" / "other"
+    unmounted = _fake_deleted_bind_table(monkeypatch, checkout_path, mirror, foreign)
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    coordinator = _spawn_sleep_process()
+    try:
+        removed = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "deadbind",
+                "--validate-complete",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", str(record.generation),
+            ]
+        )
+        assert removed == 0, capsys.readouterr().err
+        assert set(unmounted) == {checkout_path}
+        assert active_slots(project) == []
+        assert not slot_path.exists()
+    finally:
+        terminate_process(coordinator)
+
+
+def test_remove_validate_complete_owner_retires_a_fully_absent_row_live(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Slot directory gone entirely: the owner retires its row."""
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="gone-live", agent="validate-a", branch=None, slot_type="validate")
+    assert made.returncode == 0, made.stderr
+    config = wrkslots._load_config(str(project), "testhost")
+    record = wrkslots._find_record(wrkslots._load_active(config), "gone-live")
+    make_validate_row_absent(project, repository, record)
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    coordinator = _spawn_sleep_process()
+    try:
+        removed = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "gone-live",
+                "--validate-complete",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", str(record.generation),
+            ]
+        )
+        assert removed == 0, capsys.readouterr().err
+        assert active_slots(project) == []
+    finally:
+        terminate_process(coordinator)
+
+
+def test_remove_validate_complete_owner_retires_an_empty_bind_mount_point(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Bind unmounted, subvolume deleted, empty mount point remains.
+
+    The F.2 end state: storage gone, the slot directory only an
+    empty mount point, its bind recorded, the image mounted without
+    the subvolume. The owner retires the row through absent-row
+    recovery, which drops the mount point.
+    """
+
+    from wrkslots import worktreesimage
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="emptybind", agent="validate-a", branch=None, slot_type="validate")
+    assert made.returncode == 0, made.stderr
+    config = wrkslots._load_config(str(project), "testhost")
+    record = wrkslots._find_record(wrkslots._load_active(config), "emptybind")
+    checkout_path = wrkslots._stored_path(config, record.checkouts[0].path, "test checkout")
+    git(repository, "worktree", "remove", "--force", "--", str(checkout_path))
+    slot_path = wrkslots._slot_directory(config, "emptybind", "validate")
+    assert slot_path.is_dir() and not any(slot_path.iterdir())
+    record_file = worktreesimage.record_path(config.control)
+    record_file.write_text(
+        json.dumps(
+            {
+                "binds": {
+                    "emptybind": {
+                        "subvolume": "emptybind",
+                        "target": str(slot_path),
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    mount_dir = worktreesimage.image_mount_dir(config.control)
+    table = [
+        slotimage.MountEntry(
+            mount_point=mount_dir, fstype="btrfs", source="/dev/loop1",
+            device="0:41", root="/",
+        )
+    ]
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: table)
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    coordinator = _spawn_sleep_process()
+    try:
+        removed = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "emptybind",
+                "--validate-complete",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", str(record.generation),
+            ]
+        )
+        assert removed == 0, capsys.readouterr().err
+        assert active_slots(project) == []
+        assert not slot_path.exists()
+        assert worktreesimage.load_bind_records(config.control) == {}
+    finally:
+        terminate_process(coordinator)
+
+
+def test_remove_validate_complete_absent_row_refuses_non_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An absent row's --owner-pid must name its recorded owner."""
+
+    project, repository, _remote = make_project(tmp_path)
+    made = create(project, slot="gone-other", agent="validate-a", branch=None, slot_type="validate")
+    assert made.returncode == 0, made.stderr
+    config = wrkslots._load_config(str(project), "testhost")
+    record = wrkslots._find_record(wrkslots._load_active(config), "gone-other")
+    make_validate_row_absent(project, repository, record)
+    allow_test_host_for_absent_validate_recovery(project, monkeypatch)
+    coordinator = _spawn_sleep_process()
+    recorded_owner = _spawn_sleep_process()
+    try:
+        replace_owner(
+            project, wrkslots._read_process_identity(recorded_owner.pid)
+        )
+        removed = wrkslots.main(
+            [
+                "--project-root", str(project), "remove", "gone-other",
+                "--validate-complete",
+                "--coordinator-pid", str(coordinator.pid),
+                "--owner-pid", str(os.getpid()),
+                "--expected-generation", str(record.generation),
+            ]
+        )
+        assert removed == 3
+        assert len(active_slots(project)) == 1
+    finally:
+        terminate_process(coordinator)
+        terminate_process(recorded_owner)
+
+
 def test_deleted_bind_detection_accepts_a_zero_device_without_a_deleted_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

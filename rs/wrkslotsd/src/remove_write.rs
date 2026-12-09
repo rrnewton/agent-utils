@@ -5622,19 +5622,9 @@ pub(crate) struct RemoveSlotRequest<'a> {
 
 /// Remove and archive the named slot.
 pub(crate) fn remove_slot(request: RemoveSlotRequest<'_>) -> Result<Value> {
-    let RemoveSlotRequest {
-        root,
-        machine_override,
-        slot,
-        coordinator_pid,
-        owner_pid,
-        expected_generation,
-        ignored_mode,
-        allow_unresolvable,
-        remote_proof_paths,
-    } = request;
     require_fixture()?;
-    let proofs: Vec<crate::finish_write::RemoteProof> = remote_proof_paths
+    let proofs: Vec<crate::finish_write::RemoteProof> = request
+        .remote_proof_paths
         .iter()
         .map(|path| crate::finish_write::load_remote_proof(path))
         .collect::<Result<Vec<_>>>()?;
@@ -5648,7 +5638,13 @@ pub(crate) fn remove_slot(request: RemoveSlotRequest<'_>) -> Result<Value> {
         );
     }
     crate::finish_write::set_remote_proofs(proofs);
-    let result = remove_slot_inner(
+    let result = remove_slot_inner(request);
+    crate::finish_write::clear_remote_proofs();
+    result
+}
+
+fn remove_slot_inner(request: RemoveSlotRequest<'_>) -> Result<Value> {
+    let RemoveSlotRequest {
         root,
         machine_override,
         slot,
@@ -5657,21 +5653,8 @@ pub(crate) fn remove_slot(request: RemoveSlotRequest<'_>) -> Result<Value> {
         expected_generation,
         ignored_mode,
         allow_unresolvable,
-    );
-    crate::finish_write::clear_remote_proofs();
-    result
-}
-
-fn remove_slot_inner(
-    root: Option<&Path>,
-    machine_override: Option<&str>,
-    slot: &str,
-    coordinator_pid: i64,
-    owner_pid: Option<i64>,
-    expected_generation: i64,
-    ignored_mode: IgnoredMode,
-    allow_unresolvable: bool,
-) -> Result<Value> {
+        remote_proof_paths: _,
+    } = request;
     let host_context = [
         "WRKSLOTS_REMOVE_RUNNER_PID",
         "WRKSLOTS_REMOVE_COORDINATOR_START_TICKS",
