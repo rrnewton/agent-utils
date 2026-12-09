@@ -2888,6 +2888,99 @@ fn an_account_is_written_read_back_and_erased_with_its_provider() {
     assert_eq!(fx.cache.account("p"), Read::Served(None));
 }
 
+/// `#2962 vibe-talk-restart-reprove-serve-stale`: the credential fingerprint recorded
+/// beside the account round-trips, is kept when a write carries none, is replaced
+/// when one carries a new one, and is erased with its provider. It never shows in
+/// the account's `Debug` output.
+#[test]
+fn an_accounts_credential_fingerprint_round_trips_and_is_erased_with_it() {
+    let fx = Fixture::new("cache-fingerprint");
+    assert!(fx
+        .cache
+        .set_account("p", "U1", Some("T1"), Some("v1:aabb:ccdd"))
+        .is_some());
+    fx.settle();
+    let written = fx.cache.account("p").served().flatten().expect("written");
+    assert_eq!(written.credential_fingerprint.as_deref(), Some("v1:aabb:ccdd"));
+    assert!(
+        !format!("{written:?}").contains("ccdd"),
+        "the fingerprint showed in Debug output"
+    );
+
+    // A write carrying no fingerprint keeps the recorded one.
+    fx.cache.set_account("p", "U1", Some("T1"), None);
+    fx.settle();
+    assert_eq!(
+        fx.cache
+            .account("p")
+            .served()
+            .flatten()
+            .expect("held")
+            .credential_fingerprint
+            .as_deref(),
+        Some("v1:aabb:ccdd"),
+        "a fingerprint-less write dropped the recorded fingerprint"
+    );
+
+    // A write carrying a new one replaces it, atomically with the account.
+    fx.cache.set_account("p", "U1", Some("T1"), Some("v1:1122:3344"));
+    fx.settle();
+    assert_eq!(
+        fx.cache
+            .account("p")
+            .served()
+            .flatten()
+            .expect("held")
+            .credential_fingerprint
+            .as_deref(),
+        Some("v1:1122:3344")
+    );
+
+    // Erased with its provider: a fresh account written after carries none.
+    fx.cache.erase_provider("p");
+    fx.settle();
+    fx.cache.set_account("p", "U1", Some("T1"), None);
+    fx.settle();
+    assert_eq!(
+        fx.cache
+            .account("p")
+            .served()
+            .flatten()
+            .expect("held")
+            .credential_fingerprint,
+        None,
+        "the fingerprint survived its provider's erase"
+    );
+}
+
+/// `#2962 vibe-talk-restart-reprove-serve-stale`: a file from before the fingerprint
+/// column opens with no fingerprint recorded, and code that knows nothing of the
+/// column still reads the account (the step is additive).
+#[test]
+fn a_file_from_before_the_fingerprint_column_opens_with_none_recorded() {
+    let fx = Fixture::new("cache-fingerprint-migrate");
+    fx.cache.set_account("p", "U1", Some("T1"), None);
+    fx.settle();
+    let path = fx.path();
+    drop(fx.cache);
+    // The old query, naming only the columns schema 6 knew, still reads the account.
+    let connection = rusqlite::Connection::open(&path).expect("open");
+    let old: Option<(String, Option<String>, i64)> = connection
+        .query_row(
+            "SELECT account_id, workspace_id, verified_ms FROM account WHERE provider_key = 'p'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .expect("old query");
+    assert!(old.is_some(), "the pre-2962 query lost the account");
+    drop(connection);
+    let cache = fixtures::open(&fx.dir, &fx.clock, Limits::default());
+    let account = cache.account("p").served().flatten().expect("held");
+    assert_eq!(account.credential_fingerprint, None);
+    assert!(account.is("U1", Some("T1")));
+}
+
 // ---- bounds and maintenance --------------------------------------------------------------------
 
 #[test]
