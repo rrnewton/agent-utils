@@ -72,7 +72,7 @@ from zoneinfo import ZoneInfo
 
 EASTERN = ZoneInfo("America/New_York")
 STATES = ("active", "paused", "frozen", "done")
-DEAD_LIFECYCLES = ("stopped", "archived")
+DEAD_LIFECYCLES = ("stopped", "archived", "launch_failed", "failed")
 # Snapshot fields, in report order.
 SNAPSHOT_FIELDS = (
     "title", "state", "coordinator", "hosts", "lanes", "mirror_of",

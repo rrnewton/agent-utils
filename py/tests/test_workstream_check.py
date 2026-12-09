@@ -360,3 +360,12 @@ def test_single_tracker_mirror_is_quiet(tmp_path: Path) -> None:
                                       _agents(tmp_path, "secondary", [_agent("lane-a")])])
     assert done.returncode == 0, done.stdout + done.stderr
     assert _report(done)["warnings"] == []
+
+
+def test_launch_failed_is_not_live(tmp_path: Path) -> None:
+    tracker = tmp_path / "own"
+    _record(tracker, "a.md")
+    done = _run(tmp_path, [tracker], [_agents(tmp_path, "primary", [
+        _agent("lane-a"), _agent("dead", lifecycle="launch_failed", status="unknown")])])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert _report(done)["orphans"] == []

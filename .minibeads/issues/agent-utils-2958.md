@@ -21,13 +21,14 @@ origin: '#2933 (wrkslots, containment and box area lane)'
 priority_source: coordinator
 state: active
 coordinator: coordinator
-hosts: [primary host]
-lanes: [wrkbox]
+hosts: [primary host, remote leaf host]
+lanes: [wrkbox, lane-2889]
 last_progress: '2026-12-09: #2948 landed; the shared-cache correction is closed and the measurement was redone.'
 next_step: 'Regate #2946.'
 stop_condition: 'Leak dynamics are closed.'
 resume_trigger: ''
 closure: ''
+mirror: single-tracker
 notes: 'Interim workstream record seeded per #2954 workstream-registry; epic with a workstream label until the tracker accepts the workstream type.'
 ```
 

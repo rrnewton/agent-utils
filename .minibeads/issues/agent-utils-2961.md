@@ -21,13 +21,14 @@ origin: '(not traced)'
 priority_source: owner
 state: active
 coordinator: coordinator
-hosts: [primary host]
-lanes: [coordinator]
+hosts: [primary host, secondary host, remote leaf host]
+lanes: [coordinator, orc030, orc176]
 last_progress: '2026-12-09: completeness was answered in the fold receipt; secondary-host phase-1 cleanup is settled with 188 GB of free-space recovery, and sync conflicts were deleted on the owner word.'
 next_step: 'Temporary-file triage phase 2 and log retention, per the owner picks.'
 stop_condition: 'Free-space floors hold for 7 days.'
 resume_trigger: ''
 closure: ''
+mirror: single-tracker
 notes: 'Interim workstream record seeded per #2954 workstream-registry; epic with a workstream label until the tracker accepts the workstream type.'
 ```
 
