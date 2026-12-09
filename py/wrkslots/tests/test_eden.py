@@ -5,7 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import shlex
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import cast
 from pathlib import Path
 
@@ -5033,7 +5033,7 @@ def test_discovery_proof_requires_both_forms(tmp_path: Path) -> None:
 
 def _provision_in_image(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, daemon: _StubEdenDaemon
-) -> tuple[wrkslots_cli.Config, Path, Path]:
+) -> tuple[wrkslots_cli.Config, Path, argparse.Namespace, dict[Path, Path]]:
     config = _in_image_config(tmp_path)
     config.control.mkdir(parents=True, exist_ok=True)
     config.worktrees.mkdir(parents=True, exist_ok=True)
