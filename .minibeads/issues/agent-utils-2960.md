@@ -22,7 +22,7 @@ priority_source: owner
 state: active
 coordinator: coordinator
 hosts: [primary host, remote leaf host]
-lanes: [leaf]
+lanes: [leaf176]
 last_progress: '2026-12-09: the native probe was OK and the catalogue gap is named; a leaf slot and test proof are done.'
 next_step: 'Owner word on the catalogue, then the first real leaf task.'
 stop_condition: 'Owner verdict on the mode.'
