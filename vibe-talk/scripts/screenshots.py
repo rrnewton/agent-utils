@@ -5255,9 +5255,19 @@ def _act_thread_card_binding(driver: Driver, open_thread: bool = True) -> None:
         return
     page.click(f"#side-cards > li[data-id='{threads['newer']}'] .side-card-open")
     # Discuss opens over the opened thread (its helper reloads the page, which would
-    # put the thread away again): press its button and wait for the panel's scope.
+    # put the thread away again): press its button and wait for the panel's scope. The
+    # press is a script click: the opened thread's bodies land behind their priced
+    # boxes (`#2846`), and while they stand the layout legitimately moves under a
+    # stability-waiting click — a reader's tap lands regardless, and the panel wait
+    # below is the condition that matters. Discuss stands unavailable until its
+    # summaries window fills behind the server's answers: that availability is the
+    # condition to press on, however long the fill takes under load.
     if not bool(driver.js("window.__visible('discuss-panel')")):
-        driver.click("discuss-open")
+        page.wait_for_function(
+            "() => !document.getElementById('discuss-open').hasAttribute('aria-disabled')",
+            timeout=120_000,
+        )
+        driver.js("document.getElementById('discuss-open').click()")
     page.wait_for_function("() => window.__visible('discuss-panel')", timeout=15_000)
     page.wait_for_function(
         "() => document.getElementById('discuss-scope').textContent.trim().length > 0",
@@ -13154,6 +13164,16 @@ def run_captures(
     def seed_discuss_cache(deadline_s: float = 60) -> bool:
         base = url.rstrip("/")
         headers = {"Authorization": f"Bearer {token}"}
+        # A window alone is not enough (`#2846`): the cache is always on now, so the
+        # history walk fills a window even on a server with no summarizer, where Discuss
+        # stands unavailable and its scenes cannot run. The boot's word decides.
+        try:
+            config_req = Request(f"{base}/api/v1/client-config", headers=headers)
+            with urlopen(config_req, timeout=10) as response:  # noqa: S310
+                if json.loads(response.read()).get("discuss_available") is not True:
+                    return False
+        except (HTTPError, URLError, ValueError):
+            return False
         # A first write-scope read, which is what the history walk starts from.
         first_read = Request(
             f"{base}/api/v1/channels/{channel}/messages?limit=6", headers=headers
@@ -13190,7 +13210,7 @@ def run_captures(
 
     # A run photographing only Discuss (the standard matrix) insists on a real window: an
     # empty pane there is the failure the matrix exists to catch. A wider walk skips those
-    # states BY NAME instead — its server is deliberately cacheless (the Settings and Help
+    # states BY NAME instead — its server runs no summarizer (the Settings and Help
     # states photograph exactly that), so Discuss has no window to show there.
     # `#2187`/`#2195`: the orphan scenes (93-98) stand on the same seeded glossary window as
     # 91/92, so they skip with them on a cacheless server instead of failing alone.
@@ -13207,7 +13227,7 @@ def run_captures(
                 "message cache (run.sh configures one for Discuss runs); check its log."
             )
         for scene in discuss_scenes:
-            print(f"  skip  {scene.name:<30} no Discuss window on a cacheless server")
+            print(f"  skip  {scene.name:<30} no Discuss window on this server")
         scenes = [s for s in scenes if s not in discuss_scenes]
 
     # `#2242`: the Documents reader scenes open a REAL document, which the server can resolve only
