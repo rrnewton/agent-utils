@@ -1,6 +1,6 @@
 //! Discord REST access.
 //!
-//! [`DiscordRest`] is the four calls the provider needs. [`CurlTransport`] implements them with
+//! [`DiscordRest`] is the seven calls the provider needs. [`CurlTransport`] implements them with
 //! the system `curl`, passing the whole request configuration — URL, method, headers including
 //! `Authorization: Bot <token>`, and the JSON body — as a curl config file on standard input
 //! (`curl -K -`). The token therefore never appears in an argument list (visible to every
@@ -185,6 +185,74 @@ impl DiscordMessage {
     }
 }
 
+/// Discord channel types that are native threads: announcement (10), public (11) and
+/// private (12) threads.
+pub const THREAD_CHANNEL_TYPES: [u64; 3] = [10, 11, 12];
+/// Discord's error code for a channel (or thread) that does not exist.
+pub const UNKNOWN_CHANNEL: u64 = 10_003;
+/// Discord's error code for a message that already has a thread.
+pub const THREAD_ALREADY_EXISTS: u64 = 160_004;
+
+/// One Discord channel or native thread, reduced to what the provider uses. A thread is a
+/// channel of its own in Discord: its messages, reactions and reads are addressed to the
+/// thread's id, and a thread opened from a message carries that message's id.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordChannel {
+    /// Channel or thread id.
+    pub id: Snowflake,
+    /// Discord's channel type ([`THREAD_CHANNEL_TYPES`] for a native thread).
+    pub kind: u64,
+    /// Channel or thread name, when Discord gives one.
+    pub name: Option<String>,
+    /// The guild it belongs to; `None` for a direct-message channel.
+    pub guild_id: Option<Snowflake>,
+    /// For a thread, the channel it belongs to.
+    pub parent_id: Option<Snowflake>,
+    /// The newest message Discord vouches for, or `None` when none was ever sent there.
+    pub last_message_id: Option<Snowflake>,
+    /// Whether a thread is archived (`thread_metadata.archived`).
+    pub archived: bool,
+}
+
+impl DiscordChannel {
+    /// Whether this is a native thread.
+    #[must_use]
+    pub fn is_thread(&self) -> bool {
+        THREAD_CHANNEL_TYPES.contains(&self.kind)
+    }
+}
+
+fn optional_snowflake_field(value: &Value, field: &str) -> Result<Option<Snowflake>, String> {
+    match value.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => snowflake_field(value, field).map(Some),
+    }
+}
+
+/// Parse one Discord channel (or thread) object.
+///
+/// # Errors
+///
+/// Returns a description of the first missing or invalid field.
+pub fn parse_channel(value: &Value) -> Result<DiscordChannel, String> {
+    Ok(DiscordChannel {
+        id: snowflake_field(value, "id")?,
+        kind: value
+            .get("type")
+            .and_then(Value::as_u64)
+            .ok_or("channel has no numeric type")?,
+        name: value.get("name").and_then(Value::as_str).map(str::to_owned),
+        guild_id: optional_snowflake_field(value, "guild_id")?,
+        parent_id: optional_snowflake_field(value, "parent_id")?,
+        last_message_id: optional_snowflake_field(value, "last_message_id")?,
+        archived: value
+            .get("thread_metadata")
+            .and_then(|metadata| metadata.get("archived"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+    })
+}
+
 /// Parse one listed message; one that has valid `id` and `channel_id` but is otherwise invalid
 /// becomes a placeholder of [`UNPARSABLE_MESSAGE_TYPE`] (logged), so a single malformed item can
 /// never wedge the cursor. `None` only when even the id is unusable; later ids still advance
@@ -240,6 +308,10 @@ pub struct RestError {
     pub applied: Applied,
     /// For `rate_limited`: how long Discord asked us to wait before the next call.
     pub retry_after: Option<Duration>,
+    /// Discord's own numeric error code from the body (`code`), when it gave one: for
+    /// example [`UNKNOWN_CHANNEL`] or [`THREAD_ALREADY_EXISTS`]. The HTTP status alone
+    /// cannot tell those from any other 404 or 400.
+    pub discord_code: Option<u64>,
 }
 
 impl RestError {
@@ -259,6 +331,7 @@ impl RestError {
             retryable,
             applied,
             retry_after: None,
+            discord_code: None,
         }
     }
 
@@ -291,6 +364,9 @@ impl RestError {
         };
         let mut error = Self::new(code, format!("HTTP {status}: {body}"), retryable, applied);
         error.status = Some(status);
+        error.discord_code = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|value| value.get("code").and_then(Value::as_u64));
         if status == 429 {
             error.retry_after = Some(retry_after_from_body(body).unwrap_or(Duration::from_secs(1)));
         }
@@ -437,6 +513,37 @@ pub trait DiscordRest: Send {
         channel: Snowflake,
         message: Snowflake,
     ) -> Result<DiscordMessage, RestError>;
+
+    /// Read one channel or native thread (they share Discord's channel route), as the
+    /// authority on its guild, its parent and whether it is a thread at all.
+    ///
+    /// # Errors
+    ///
+    /// Any REST failure, including `not_found` with [`UNKNOWN_CHANNEL`] when no such
+    /// channel or thread exists.
+    fn get_channel(&mut self, channel: Snowflake) -> Result<DiscordChannel, RestError>;
+
+    /// Open a native public thread from `message` in `channel`, named `name`. The thread
+    /// carries the message's own id.
+    ///
+    /// # Errors
+    ///
+    /// Any REST failure: [`THREAD_ALREADY_EXISTS`] when the message already has a thread,
+    /// HTTP 403 when the bot lacks the create-threads permission.
+    fn create_thread_from_message(
+        &mut self,
+        channel: Snowflake,
+        message: Snowflake,
+        name: &str,
+    ) -> Result<DiscordChannel, RestError>;
+
+    /// Every active (unarchived) native thread of `guild`, whatever channel it belongs
+    /// to; the caller keeps only its own channels' threads.
+    ///
+    /// # Errors
+    ///
+    /// Any REST failure.
+    fn list_active_threads(&mut self, guild: Snowflake) -> Result<Vec<DiscordChannel>, RestError>;
 }
 
 /// A bot token. Its `Debug` never shows the value.
@@ -780,6 +887,68 @@ impl DiscordRest for CurlTransport {
         }
         Ok(parsed)
     }
+
+    fn get_channel(&mut self, channel: Snowflake) -> Result<DiscordChannel, RestError> {
+        let value = self.call("GET", &format!("/channels/{channel}"), None)?;
+        let parsed = parse_channel(&value).map_err(|problem| {
+            RestError::new("invalid_response", problem, false, Applied::NotApplied)
+        })?;
+        if parsed.id != channel {
+            return Err(RestError::new(
+                "invalid_response",
+                "Discord returned a different channel",
+                false,
+                Applied::NotApplied,
+            ));
+        }
+        Ok(parsed)
+    }
+
+    fn create_thread_from_message(
+        &mut self,
+        channel: Snowflake,
+        message: Snowflake,
+        name: &str,
+    ) -> Result<DiscordChannel, RestError> {
+        let body = json!({"name": name});
+        let value = self.call(
+            "POST",
+            &format!("/channels/{channel}/messages/{message}/threads"),
+            Some(&body),
+        )?;
+        parse_channel(&value).map_err(|problem| {
+            // The thread may have been created; only its description was unreadable.
+            RestError::new("invalid_response", problem, false, Applied::Unknown)
+        })
+    }
+
+    fn list_active_threads(&mut self, guild: Snowflake) -> Result<Vec<DiscordChannel>, RestError> {
+        let value = self.call("GET", &format!("/guilds/{guild}/threads/active"), None)?;
+        let array = value
+            .get("threads")
+            .and_then(Value::as_array)
+            .ok_or_else(|| {
+                RestError::new(
+                    "invalid_response",
+                    "active thread list has no threads array",
+                    false,
+                    Applied::NotApplied,
+                )
+            })?;
+        // One unparsable thread is skipped, never fatal, as with a listed message: it
+        // cannot wedge every poll of the channels that did parse.
+        Ok(array
+            .iter()
+            .filter_map(|thread| match parse_channel(thread) {
+                Ok(thread) if thread.is_thread() => Some(thread),
+                Ok(_) => None,
+                Err(problem) => {
+                    eprintln!("agentctl-discord: skipping an unparsable active thread: {problem}");
+                    None
+                }
+            })
+            .collect())
+    }
 }
 
 /// The JSON body of a create-message call. Mentions in replies never ping anyone
@@ -864,15 +1033,93 @@ pub struct FakeRest {
     pub timeouts: Vec<u32>,
     /// One-shot failures for `get_message` only, consumed before the shared ones.
     pub fail_get: VecDeque<RestError>,
+    /// Channels and native threads Discord knows, by id. A channel never described here
+    /// reads back as [`UNKNOWN_CHANNEL`], so a test that says nothing about guilds gets
+    /// the reply-chain behaviour alone.
+    pub channel_info: BTreeMap<Snowflake, DiscordChannel>,
+    /// One-shot failures for `create_thread_from_message` only. A
+    /// [`THREAD_ALREADY_EXISTS`] failure first opens the thread, as the race it models
+    /// (someone else created it between the read and the create) would.
+    pub fail_create_thread: VecDeque<RestError>,
+    /// One-shot failures for `create_message` only, consumed before the shared ones.
+    pub fail_create_message: VecDeque<RestError>,
+    /// Every call, in order (`get-channel 102`, `list-messages 9`, ...), so a test can
+    /// count and order the calls one send or poll makes.
+    pub call_log: Vec<String>,
 }
 
 impl FakeRest {
-    /// Add a message to its channel.
+    /// Add a message to its channel, moving that channel's or thread's newest-message
+    /// word with it, as Discord's `last_message_id` moves.
     pub fn push(&mut self, message: DiscordMessage) {
+        if let Some(info) = self.channel_info.get_mut(&message.channel_id) {
+            info.last_message_id = Some(
+                info.last_message_id
+                    .map_or(message.id, |last| last.max(message.id)),
+            );
+        }
         self.channels
             .entry(message.channel_id)
             .or_default()
             .push(message);
+    }
+
+    /// Describe a text channel of `guild` (`None` for a direct-message channel).
+    pub fn add_channel(&mut self, channel: Snowflake, guild: Option<Snowflake>) {
+        self.channel_info.insert(
+            channel,
+            DiscordChannel {
+                id: channel,
+                kind: 0,
+                name: None,
+                guild_id: guild,
+                parent_id: None,
+                last_message_id: self
+                    .channels
+                    .get(&channel)
+                    .and_then(|messages| messages.iter().map(|message| message.id).max()),
+                archived: false,
+            },
+        );
+    }
+
+    /// Open a native public thread `thread` in `parent`, in the parent's guild.
+    pub fn add_thread(&mut self, thread: Snowflake, parent: Snowflake) {
+        let guild_id = self
+            .channel_info
+            .get(&parent)
+            .and_then(|info| info.guild_id);
+        self.channel_info.insert(
+            thread,
+            DiscordChannel {
+                id: thread,
+                kind: 11,
+                name: None,
+                guild_id,
+                parent_id: Some(parent),
+                last_message_id: self
+                    .channels
+                    .get(&thread)
+                    .and_then(|messages| messages.iter().map(|message| message.id).max()),
+                archived: false,
+            },
+        );
+    }
+
+    /// Archive a thread: it leaves the active list, as Discord's does.
+    pub fn archive_thread(&mut self, thread: Snowflake) {
+        if let Some(info) = self.channel_info.get_mut(&thread) {
+            info.archived = true;
+        }
+    }
+
+    /// How many logged calls start with `prefix`.
+    #[must_use]
+    pub fn call_count(&self, prefix: &str) -> usize {
+        self.call_log
+            .iter()
+            .filter(|call| call.starts_with(prefix))
+            .count()
     }
 
     fn failure(&mut self) -> Option<RestError> {
@@ -891,6 +1138,7 @@ impl DiscordRest for FakeRest {
         limit: u8,
     ) -> Result<Vec<DiscordMessage>, RestError> {
         self.list_calls += 1;
+        self.call_log.push(format!("list-messages {channel}"));
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -918,6 +1166,11 @@ impl DiscordRest for FakeRest {
         reply_to: Option<Snowflake>,
         nonce: &str,
     ) -> Result<Snowflake, RestError> {
+        self.call_log.push(format!("create-message {channel}"));
+        if let Some(error) = self.fail_create_message.pop_front() {
+            self.calls += 1;
+            return Err(error);
+        }
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -937,6 +1190,8 @@ impl DiscordRest for FakeRest {
         message: Snowflake,
         emoji: &str,
     ) -> Result<(), RestError> {
+        self.call_log
+            .push(format!("add-reaction {channel}/{message}"));
         if let Some(error) = self.failure() {
             return Err(error);
         }
@@ -962,6 +1217,8 @@ impl DiscordRest for FakeRest {
         channel: Snowflake,
         message: Snowflake,
     ) -> Result<DiscordMessage, RestError> {
+        self.call_log
+            .push(format!("get-message {channel}/{message}"));
         if let Some(error) = self.fail_get.pop_front() {
             self.calls += 1;
             return Err(error);
@@ -973,7 +1230,69 @@ impl DiscordRest for FakeRest {
             .get(&channel)
             .and_then(|messages| messages.iter().find(|listed| listed.id == message))
             .cloned()
-            .ok_or_else(|| RestError::from_status(404, "{\"message\": \"Unknown Message\"}"))
+            .ok_or_else(|| {
+                RestError::from_status(404, "{\"message\": \"Unknown Message\", \"code\": 10008}")
+            })
+    }
+
+    fn get_channel(&mut self, channel: Snowflake) -> Result<DiscordChannel, RestError> {
+        self.call_log.push(format!("get-channel {channel}"));
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
+        self.channel_info.get(&channel).cloned().ok_or_else(|| {
+            RestError::from_status(404, "{\"message\": \"Unknown Channel\", \"code\": 10003}")
+        })
+    }
+
+    fn create_thread_from_message(
+        &mut self,
+        channel: Snowflake,
+        message: Snowflake,
+        name: &str,
+    ) -> Result<DiscordChannel, RestError> {
+        self.call_log
+            .push(format!("create-thread {channel}/{message}"));
+        if let Some(error) = self.fail_create_thread.pop_front() {
+            self.calls += 1;
+            if error.discord_code == Some(THREAD_ALREADY_EXISTS) {
+                self.add_thread(message, channel);
+            }
+            return Err(error);
+        }
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
+        if self
+            .channel_info
+            .get(&message)
+            .is_some_and(DiscordChannel::is_thread)
+        {
+            return Err(RestError::from_status(
+                400,
+                "{\"message\": \"A thread has already been created for this message\", \"code\": 160004}",
+            ));
+        }
+        self.add_thread(message, channel);
+        let info = self
+            .channel_info
+            .get_mut(&message)
+            .expect("thread just opened");
+        info.name = Some(name.to_owned());
+        Ok(info.clone())
+    }
+
+    fn list_active_threads(&mut self, guild: Snowflake) -> Result<Vec<DiscordChannel>, RestError> {
+        self.call_log.push(format!("list-active-threads {guild}"));
+        if let Some(error) = self.failure() {
+            return Err(error);
+        }
+        Ok(self
+            .channel_info
+            .values()
+            .filter(|info| info.is_thread() && !info.archived && info.guild_id == Some(guild))
+            .cloned()
+            .collect())
     }
 }
 
@@ -1002,6 +1321,39 @@ mod tests {
             Some(Snowflake::from_u64(1_300_000_000_000_000_001))
         );
         assert_eq!(message.content, "thanks");
+    }
+
+    #[test]
+    fn parses_a_native_thread_and_discords_own_error_code() {
+        let thread = parse_channel(&json!({
+            "id": "1300000000000000001", "type": 11, "name": "rebase the lane",
+            "guild_id": "1400000000000000900", "parent_id": "1566504459499217097",
+            "last_message_id": "1300000000000000009",
+            "thread_metadata": {"archived": false}
+        }))
+        .expect("parses");
+        assert!(thread.is_thread() && !thread.archived);
+        assert_eq!(thread.parent_id, Snowflake::parse("1566504459499217097"));
+        assert_eq!(
+            thread.last_message_id,
+            Snowflake::parse("1300000000000000009")
+        );
+        let dm =
+            parse_channel(&json!({"id": "7", "type": 1, "last_message_id": null})).expect("parses");
+        assert!(!dm.is_thread() && dm.guild_id.is_none() && dm.last_message_id.is_none());
+        assert!(parse_channel(&json!({"id": "7", "type": 11, "parent_id": "x"})).is_err());
+        // The status alone cannot tell a missing thread or a creation race from any
+        // other 404 or 400; Discord's code can.
+        assert_eq!(
+            RestError::from_status(404, r#"{"message": "Unknown Channel", "code": 10003}"#)
+                .discord_code,
+            Some(UNKNOWN_CHANNEL)
+        );
+        assert_eq!(
+            RestError::from_status(400, r#"{"code": 160004}"#).discord_code,
+            Some(THREAD_ALREADY_EXISTS)
+        );
+        assert_eq!(RestError::from_status(502, "").discord_code, None);
     }
 
     #[test]

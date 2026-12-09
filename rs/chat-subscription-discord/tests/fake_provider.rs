@@ -11,7 +11,9 @@ use chat_subscription::{
 use chat_subscription_discord::ids::Snowflake;
 use chat_subscription_discord::outbound::{handle_request, OutboundConfig};
 use chat_subscription_discord::plugin::{DiscordBackend, CONFIG_SCHEMA};
-use chat_subscription_discord::transport::{DiscordMessage, DiscordRest, FakeRest, RestError};
+use chat_subscription_discord::transport::{
+    DiscordChannel, DiscordMessage, DiscordRest, FakeRest, RestError,
+};
 use serde_json::{json, Value};
 
 const CHANNEL: u64 = 1_566_504_459_499_217_097;
@@ -62,6 +64,20 @@ impl DiscordRest for Shared {
         message: Snowflake,
     ) -> Result<DiscordMessage, RestError> {
         self.with(|fake| fake.get_message(channel, message))
+    }
+    fn get_channel(&mut self, channel: Snowflake) -> Result<DiscordChannel, RestError> {
+        self.with(|fake| fake.get_channel(channel))
+    }
+    fn create_thread_from_message(
+        &mut self,
+        channel: Snowflake,
+        message: Snowflake,
+        name: &str,
+    ) -> Result<DiscordChannel, RestError> {
+        self.with(|fake| fake.create_thread_from_message(channel, message, name))
+    }
+    fn list_active_threads(&mut self, guild: Snowflake) -> Result<Vec<DiscordChannel>, RestError> {
+        self.with(|fake| fake.list_active_threads(guild))
     }
     fn set_timeout(&mut self, seconds: u32) {
         self.with(|fake| fake.set_timeout(seconds));
@@ -535,8 +551,9 @@ fn a_deleted_parent_is_a_settled_root_and_is_read_once() {
     assert_eq!(created(&event).2, format!("{CHANNEL}/threads/501"));
     assert_eq!(
         shared.with(|fake| fake.calls),
-        2,
-        "one list call and one read of the deleted parent; the answer is remembered"
+        3,
+        "one list call, one channel read for its guild, and one read of the deleted parent; \
+         the answer is remembered and no guild means no thread listing"
     );
     subscription.close().expect("close");
 }
@@ -598,6 +615,7 @@ fn run_with(shared: &Shared, request: &Value, config: &OutboundConfig) -> Value 
 #[test]
 fn outbound_posts_replies_in_the_thread_and_reactions() {
     let shared = Shared::default();
+    shared.with(|fake| fake.push(message(102, OWNER, false, "status?", None)));
     let response = run(
         &shared,
         &json!({"version": 1, "id": "11111111-2222-3333-4444-555555555555", "action": "send",
@@ -607,7 +625,15 @@ fn outbound_posts_replies_in_the_thread_and_reactions() {
     );
     assert_eq!(response["ok"], json!(true), "{response}");
     let post = shared.with(|fake| fake.posts[0].clone());
-    assert_eq!(post.reply_to, Some(Snowflake::from_u64(102)));
+    assert_eq!(
+        post.channel,
+        Snowflake::from_u64(102),
+        "inside the native thread the root opened, not a reply chain in the channel"
+    );
+    assert_eq!(
+        post.reply_to, None,
+        "the root does not sit inside its own thread"
+    );
     assert!(post.content.starts_with("ACK newton-fedora/lane-a"));
     assert!(chat_subscription_discord::addressing::mention_ids(&post.content).is_empty());
     assert_eq!(post.nonce.len(), 25);
@@ -820,6 +846,23 @@ fn an_interrupted_rejection_reports_unknown_and_keeps_its_first_emoji() {
         ) -> Result<DiscordMessage, RestError> {
             self.0.get_message(channel, message)
         }
+        fn get_channel(&mut self, channel: Snowflake) -> Result<DiscordChannel, RestError> {
+            self.0.get_channel(channel)
+        }
+        fn create_thread_from_message(
+            &mut self,
+            channel: Snowflake,
+            message: Snowflake,
+            name: &str,
+        ) -> Result<DiscordChannel, RestError> {
+            self.0.create_thread_from_message(channel, message, name)
+        }
+        fn list_active_threads(
+            &mut self,
+            guild: Snowflake,
+        ) -> Result<Vec<DiscordChannel>, RestError> {
+            self.0.list_active_threads(guild)
+        }
     }
     let inner = shared.clone();
     let mut build = move || Ok(Box::new(FailReaction(inner.clone())) as Box<dyn DiscordRest>);
@@ -1028,6 +1071,7 @@ fn the_ack_line_follows_the_bridge_acknowledgement_and_names_host_and_agent() {
 #[test]
 fn a_long_reply_with_an_ordinary_fence_is_posted_in_balanced_parts() {
     let shared = Shared::default();
+    shared.with(|fake| fake.push(message(7, OWNER, false, "patch?", None)));
     let code: String = (0..150).map(|n| format!("let v{n} = {n};\n")).collect();
     let text = format!("Patch:\n```rust\n{code}```\nDone.\n");
     let response = run(
@@ -1048,9 +1092,13 @@ fn a_long_reply_with_an_ordinary_fence_is_posted_in_balanced_parts() {
             post.content
         );
     }
-    // The first part replies to the thread root; later parts reply to the first part, which
-    // the plugin resolves back to the same root.
-    assert_eq!(posts[0].reply_to, Some(Snowflake::from_u64(7)));
+    // The thread is created once and every part posts inside it; later parts reply to
+    // the first part.
+    assert_eq!(shared.with(|fake| fake.call_count("create-thread")), 1);
+    assert!(posts
+        .iter()
+        .all(|post| post.channel == Snowflake::from_u64(7)));
+    assert_eq!(posts[0].reply_to, None);
     assert!(posts[1..]
         .iter()
         .all(|post| post.reply_to == Some(Snowflake::from_u64(1_000_001))));
@@ -1347,5 +1395,747 @@ fn an_allowed_bot_is_heard_outside_a_listen_channel_only_when_it_addresses_us() 
     assert_eq!(text, "status of #4092?");
     assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
     assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    subscription.close().expect("close");
+}
+
+// ---- Native Discord threads (#2858) ----
+
+const GUILD: u64 = 1_400_000_000_000_000_900;
+const OTHER_CHANNEL: u64 = 1_566_504_459_499_217_098;
+
+fn threaded_send(shared: &Shared, id: &str, root: u64, text: &str) -> Value {
+    run(
+        shared,
+        &json!({"version": 1, "id": id, "action": "send",
+                "channel_id": CHANNEL.to_string(),
+                "thread_id": format!("{CHANNEL}/threads/{root}"),
+                "text": text}),
+    )
+}
+
+fn thread_message(id: u64, thread: u64, author: u64, bot: bool, content: &str) -> DiscordMessage {
+    let mut message = DiscordMessage::new(
+        Snowflake::from_u64(id),
+        Snowflake::from_u64(thread),
+        Snowflake::from_u64(author),
+        content,
+        None,
+    );
+    message.author_is_bot = bot;
+    message
+}
+
+/// Describe the configured channel as a guild channel, so its threads are listed.
+fn guild_channel(fake: &mut FakeRest) {
+    fake.add_channel(
+        Snowflake::from_u64(CHANNEL),
+        Some(Snowflake::from_u64(GUILD)),
+    );
+}
+
+#[test]
+fn a_threaded_send_opens_the_native_thread_and_posts_inside_it() {
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(message(102, OWNER, false, "rebase   the\nlane", None)));
+    let response = threaded_send(&shared, "thread-1", 102, "on it");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    assert_eq!(
+        shared.with(|fake| fake.call_log.clone()),
+        [
+            "get-channel 102".to_owned(),
+            format!("get-message {CHANNEL}/102"),
+            format!("create-thread {CHANNEL}/102"),
+            "create-message 102".to_owned(),
+        ],
+        "read the thread, read the root for its name, create it, post inside it"
+    );
+    let posts = shared.with(|fake| fake.posts.clone());
+    assert_eq!(posts.len(), 1);
+    assert_eq!(
+        posts[0].channel,
+        Snowflake::from_u64(102),
+        "a native thread opened from a root carries the root's id; the send lands inside it"
+    );
+    assert_eq!(
+        shared.with(|fake| fake.channel_info[&Snowflake::from_u64(102)].name.clone()),
+        Some("rebase the lane".to_owned()),
+        "named from the root's text"
+    );
+    assert_eq!(
+        response["receipt"]["message_id"],
+        json!("102/messages/1000001"),
+        "the receipt names the thread the post sits in"
+    );
+
+    // A second send reads the thread and posts; nothing is created again.
+    let response = threaded_send(&shared, "thread-2", 102, "still on it");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("create-thread"), 1);
+        assert_eq!(
+            fake.call_log[4..],
+            [
+                "get-channel 102".to_owned(),
+                "create-message 102".to_owned()
+            ]
+        );
+        assert_eq!(fake.posts.len(), 2);
+    });
+}
+
+#[test]
+fn a_thread_creation_race_reuses_the_thread_and_posts_once() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.push(message(102, OWNER, false, "rebase", None));
+        fake.fail_create_thread.push_back(RestError::from_status(
+            400,
+            r#"{"message": "A thread has already been created for this message", "code": 160004}"#,
+        ));
+    });
+    let response = threaded_send(&shared, "race", 102, "on it");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("create-thread"), 1);
+        assert_eq!(
+            fake.call_count("get-channel 102"),
+            2,
+            "read again after the race"
+        );
+        assert_eq!(fake.posts.len(), 1, "exactly one post");
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(102));
+    });
+}
+
+#[test]
+fn a_permission_refusal_posts_in_the_channel_with_the_note_then_recovers() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.push(message(102, OWNER, false, "rebase", None));
+        fake.fail_create_thread.push_back(RestError::from_status(
+            403,
+            r#"{"message": "Missing Permissions", "code": 50013}"#,
+        ));
+    });
+    let response = threaded_send(&shared, "denied", 102, "on it");
+    assert_eq!(
+        response["ok"],
+        json!(true),
+        "no message is lost: {response}"
+    );
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("create-thread"), 1);
+        assert_eq!(fake.posts.len(), 1, "exactly once, in the channel");
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(CHANNEL));
+        assert_eq!(fake.posts[0].reply_to, Some(Snowflake::from_u64(102)));
+        assert_eq!(
+            fake.posts[0].content,
+            format!(
+                "{}\non it",
+                chat_subscription_discord::outbound::THREAD_PERMISSION_NOTE
+            ),
+            "the fallback is announced in the posted text, never silent"
+        );
+    });
+    assert_eq!(
+        chat_subscription_discord::outbound::THREAD_PERMISSION_NOTE,
+        "[agentctl chat bridge] WARNING: _could not open a thread here (missing permission); \
+         posted in the channel_"
+    );
+
+    // The permission granted, the next threaded send opens the thread: no repair by hand.
+    let response = threaded_send(&shared, "granted", 102, "now threaded");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("create-thread"), 2);
+        assert_eq!(fake.posts[1].channel, Snowflake::from_u64(102));
+        assert_eq!(fake.posts[1].content, "now threaded");
+    });
+}
+
+#[test]
+fn a_gone_root_and_a_thread_the_bot_may_not_send_in_still_post_in_the_channel() {
+    // A root deleted before its thread was opened: the reply chain this replaces posted
+    // in the channel, so the threaded send must not start dropping replies.
+    let shared = Shared::default();
+    let response = threaded_send(&shared, "gone", 501, "still here");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("create-thread"), 0);
+        assert_eq!(fake.posts.len(), 1);
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(CHANNEL));
+        assert_eq!(fake.posts[0].reply_to, Some(Snowflake::from_u64(501)));
+        assert!(fake.posts[0]
+            .content
+            .starts_with(chat_subscription_discord::outbound::THREAD_ROOT_GONE_NOTE));
+    });
+
+    // A thread somebody else opened, which the bot may not send in: nothing has landed
+    // when the first part is refused, so the channel fallback duplicates nothing.
+    let shared = Shared::default();
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.push(message(102, OWNER, false, "rebase", None));
+        fake.add_thread(Snowflake::from_u64(102), Snowflake::from_u64(CHANNEL));
+        fake.fail_create_message.push_back(RestError::from_status(
+            403,
+            r#"{"message": "Missing Permissions", "code": 50013}"#,
+        ));
+    });
+    let response = threaded_send(&shared, "cannot-send", 102, "on it");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.posts.len(), 1);
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(CHANNEL));
+        assert!(fake.posts[0]
+            .content
+            .starts_with(chat_subscription_discord::outbound::THREAD_PERMISSION_NOTE));
+    });
+}
+
+#[test]
+fn a_relay_receipt_lands_in_the_thread_byte_identical_and_its_note_follows_alone() {
+    let receipt = "relay receipt\n```agent-teams-receipt\n{\"id\":\"r1\",\"ok\":true}\n```\n";
+    let shared = Shared::default();
+    shared.with(|fake| fake.push(message(105, OTHER, true, "envelope", None)));
+    let response = threaded_send(&shared, "receipt", 105, receipt);
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("create-thread"), 1);
+        assert_eq!(fake.posts.len(), 1);
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(105));
+        assert_eq!(
+            fake.posts[0].content, receipt,
+            "the envelope byte-identical"
+        );
+    });
+
+    // Refused the thread, the envelope still posts untouched and the note follows as
+    // its own post.
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.push(message(105, OTHER, true, "envelope", None));
+        fake.fail_create_thread.push_back(RestError::from_status(
+            403,
+            r#"{"message": "Missing Permissions", "code": 50013}"#,
+        ));
+    });
+    let response = threaded_send(&shared, "receipt-denied", 105, receipt);
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(fake.posts.len(), 2);
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(CHANNEL));
+        assert_eq!(fake.posts[0].reply_to, Some(Snowflake::from_u64(105)));
+        assert_eq!(fake.posts[0].content, receipt, "untouched");
+        assert_eq!(
+            fake.posts[1].content,
+            chat_subscription_discord::outbound::THREAD_PERMISSION_NOTE
+        );
+        assert_eq!(fake.posts[1].reply_to, Some(Snowflake::from_u64(1_000_001)));
+    });
+}
+
+#[test]
+fn the_ack_line_and_its_reaction_post_inside_the_requests_thread() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.push(message(102, OWNER, false, "rebase", None));
+        fake.add_thread(Snowflake::from_u64(102), Snowflake::from_u64(CHANNEL));
+        fake.push(thread_message(
+            300,
+            102,
+            OWNER,
+            false,
+            &format!("<@{OURS}> and then?"),
+        ));
+        // A thread of another channel, to be refused below.
+        fake.add_channel(
+            Snowflake::from_u64(OTHER_CHANNEL),
+            Some(Snowflake::from_u64(GUILD)),
+        );
+        fake.add_thread(Snowflake::from_u64(900), Snowflake::from_u64(OTHER_CHANNEL));
+        fake.push(thread_message(
+            950,
+            900,
+            OWNER,
+            false,
+            &format!("<@{OURS}> x"),
+        ));
+    });
+    let config = ack_config();
+    let response = run_with(
+        &shared,
+        &json!({"version": 1, "id": "ack-thread", "action": "ensure_reaction",
+                "channel_id": CHANNEL.to_string(),
+                "message_id": "102/messages/300", "emoji": "👀"}),
+        &config,
+    );
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(
+            fake.reactions,
+            [(
+                Snowflake::from_u64(102),
+                Snowflake::from_u64(300),
+                "👀".to_owned()
+            )],
+            "the reaction is addressed to the thread, never its parent"
+        );
+        assert_eq!(fake.posts.len(), 1);
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(102));
+        assert_eq!(fake.posts[0].reply_to, Some(Snowflake::from_u64(300)));
+        assert_eq!(
+            fake.posts[0].content, "ACK newton-fedora: received",
+            "host only, as in a reply chain: the bridge may route it to a bound agent"
+        );
+    });
+
+    // A message identifier naming another channel's thread is refused before any write.
+    let response = run_with(
+        &shared,
+        &json!({"version": 1, "id": "foreign", "action": "ensure_reaction",
+                "channel_id": CHANNEL.to_string(),
+                "message_id": "900/messages/950", "emoji": "👀"}),
+        &config,
+    );
+    assert_eq!(
+        response["error"]["code"],
+        json!("thread_not_in_channel"),
+        "{response}"
+    );
+    assert_eq!(shared.with(|fake| fake.reactions.len()), 1);
+}
+
+#[test]
+fn a_native_thread_message_is_the_same_bridge_thread_as_its_reply_chain() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.add_channel(
+            Snowflake::from_u64(OTHER_CHANNEL),
+            Some(Snowflake::from_u64(GUILD)),
+        );
+        fake.push(message(
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> start"),
+            None,
+        ));
+        fake.push(message(
+            202,
+            OWNER,
+            false,
+            &format!("<@{OURS}> chained"),
+            Some(200),
+        ));
+        fake.add_thread(Snowflake::from_u64(200), Snowflake::from_u64(CHANNEL));
+        fake.push(thread_message(
+            203,
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> native"),
+        ));
+        // Relay classification and addressing are the channel's, unchanged in a thread.
+        fake.push(thread_message(
+            204,
+            200,
+            OTHER,
+            true,
+            "relay\n```agent-teams-envelope\n{}\n```\n",
+        ));
+        fake.push(thread_message(205, 200, OWNER, false, "chatter for nobody"));
+        // A thread of a channel the bridge is not configured for is never read.
+        fake.add_thread(Snowflake::from_u64(900), Snowflake::from_u64(OTHER_CHANNEL));
+        fake.push(thread_message(
+            950,
+            900,
+            OWNER,
+            false,
+            &format!("<@{OURS}> elsewhere"),
+        ));
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request(Some(&format!("discord.v1;{CHANNEL}=150"))),
+    )
+    .expect("resume");
+
+    let (event, _) = take(&mut subscription);
+    assert_eq!(created(&event).2, format!("{CHANNEL}/threads/200"));
+    let (event, _) = take(&mut subscription);
+    let (_, text, chained, _) = created(&event);
+    assert_eq!(text, "chained");
+    let (event, _) = take(&mut subscription);
+    let (_, text, native, _) = created(&event);
+    assert_eq!(
+        text, "native",
+        "exactly one event for the native-thread message"
+    );
+    assert_eq!(
+        native, chained,
+        "the two forms yield the same thread identity"
+    );
+    match &event {
+        CommittableEvent::MessageCreated(message) => {
+            assert_eq!(message.channel_id().as_str(), CHANNEL.to_string());
+            assert_eq!(
+                message.message_id().as_str(),
+                "200/messages/203",
+                "named by the thread it sits in, where its reaction must go"
+            );
+            assert!(message.is_thread_reply());
+        }
+        other => panic!("expected message_created, got {other:?}"),
+    }
+    let (event, _) = take(&mut subscription);
+    assert_eq!(
+        created(&event).0,
+        OTHER.to_string(),
+        "a relay envelope in a thread"
+    );
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(
+        event,
+        CommittableEvent::Checkpoint,
+        "unaddressed chatter, as in the channel"
+    );
+    assert_eq!(cursor, format!("discord.v1;200=205,{CHANNEL}=202"));
+    shared.with(|fake| {
+        assert_eq!(fake.call_count("list-active-threads"), 1, "once this poll");
+        assert_eq!(fake.call_count("list-messages 200"), 1);
+        assert_eq!(
+            fake.call_count("list-messages 900"),
+            0,
+            "another channel's thread"
+        );
+    });
+
+    // An unchanged thread costs no message read on the next poll.
+    shared.with(|fake| fake.push(message(210, OWNER, false, &format!("<@{OURS}> next"), None)));
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(created(&event).1, "next");
+    shared.with(|fake| {
+        assert_eq!(
+            fake.call_count("list-active-threads"),
+            2,
+            "listed each poll"
+        );
+        assert_eq!(
+            fake.call_count("list-messages 200"),
+            1,
+            "but not read again"
+        );
+    });
+    subscription.close().expect("close");
+
+    // After a restart, only what moved past the held position arrives.
+    shared.with(|fake| {
+        fake.push(thread_message(
+            220,
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> after restart"),
+        ))
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &request(Some(&cursor))).expect("resume");
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(
+        created(&event).1,
+        "after restart",
+        "nothing held is replayed"
+    );
+    assert_eq!(cursor, format!("discord.v1;200=220,{CHANNEL}=210"));
+    subscription.close().expect("close");
+}
+
+#[test]
+fn an_archived_thread_stops_being_read_and_leaves_the_cursor() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.push(message(
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> start"),
+            None,
+        ));
+        fake.add_thread(Snowflake::from_u64(200), Snowflake::from_u64(CHANNEL));
+        fake.push(thread_message(
+            203,
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> in"),
+        ));
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request(Some(&format!("discord.v1;{CHANNEL}=150"))),
+    )
+    .expect("resume");
+    take(&mut subscription);
+    let (_, cursor) = take(&mut subscription);
+    assert_eq!(cursor, format!("discord.v1;200=203,{CHANNEL}=200"));
+
+    shared.with(|fake| {
+        fake.archive_thread(Snowflake::from_u64(200));
+        fake.push(thread_message(
+            230,
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> unseen"),
+        ));
+        fake.push(message(
+            240,
+            OWNER,
+            false,
+            &format!("<@{OURS}> channel"),
+            None,
+        ));
+    });
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(created(&event).1, "channel");
+    assert_eq!(
+        cursor,
+        format!("discord.v1;{CHANNEL}=240"),
+        "the archived thread's entry goes with it, bounding the durable cursor"
+    );
+    assert_eq!(shared.with(|fake| fake.call_count("list-messages 200")), 1);
+    subscription.close().expect("close");
+}
+
+#[test]
+fn active_threads_are_listed_once_per_guild_and_never_without_one() {
+    // Two configured channels of one guild and one of another: two listings a poll.
+    const SECOND: u64 = 1_566_504_459_499_217_099;
+    const OTHER_GUILD: u64 = 1_400_000_000_000_000_901;
+    let shared = Shared::default();
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.add_channel(
+            Snowflake::from_u64(SECOND),
+            Some(Snowflake::from_u64(GUILD)),
+        );
+        fake.add_channel(
+            Snowflake::from_u64(OTHER_CHANNEL),
+            Some(Snowflake::from_u64(OTHER_GUILD)),
+        );
+        fake.push(message(
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> start"),
+            None,
+        ));
+    });
+    let data = json!({
+        "bot_user_id": OURS.to_string(), "host": "newton-fedora",
+        "token_file": "/nonexistent/.env", "poll_seconds": 2, "heartbeat_seconds": 5
+    });
+    let multi = SubscribeRequest::new(
+        [CHANNEL, SECOND, OTHER_CHANNEL]
+            .iter()
+            .map(|channel| ChannelId::new(channel.to_string()).expect("channel"))
+            .collect(),
+        vec![SenderId::new(OWNER.to_string()).expect("owner")],
+        Some(
+            ProviderCursor::new(format!(
+                "discord.v1;{CHANNEL}=150,{OTHER_CHANNEL}=150,{SECOND}=150"
+            ))
+            .expect("cursor"),
+        ),
+    )
+    .expect("request")
+    .with_backend_configuration(
+        BackendConfiguration::new(CONFIG_SCHEMA, data.as_object().cloned().expect("object"))
+            .expect("configuration"),
+    );
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(&mut backend, &multi).expect("open");
+    let (event, _) = take(&mut subscription);
+    assert_eq!(created(&event).1, "start");
+    shared.with(|fake| {
+        assert_eq!(fake.call_count(&format!("list-active-threads {GUILD}")), 1);
+        assert_eq!(
+            fake.call_count(&format!("list-active-threads {OTHER_GUILD}")),
+            1
+        );
+        assert_eq!(
+            fake.call_count("get-channel"),
+            3,
+            "one channel read each, at the start"
+        );
+    });
+    subscription.close().expect("close");
+
+    // No guild can be learned (a direct-message channel): listing is never attempted
+    // and the reply chain behaves exactly as it did.
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.add_channel(Snowflake::from_u64(CHANNEL), None);
+        fake.push(message(
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> start"),
+            None,
+        ));
+        fake.push(message(
+            202,
+            OWNER,
+            false,
+            &format!("<@{OURS}> chained"),
+            Some(200),
+        ));
+        fake.add_thread(Snowflake::from_u64(200), Snowflake::from_u64(CHANNEL));
+        fake.push(thread_message(
+            203,
+            200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> native"),
+        ));
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request(Some(&format!("discord.v1;{CHANNEL}=150"))),
+    )
+    .expect("resume");
+    take(&mut subscription);
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(created(&event).1, "chained");
+    assert_eq!(created(&event).2, format!("{CHANNEL}/threads/200"));
+    assert_eq!(cursor, format!("discord.v1;{CHANNEL}=202"));
+    assert_eq!(
+        shared.with(|fake| fake.call_count("list-active-threads")),
+        0
+    );
+    subscription.close().expect("close");
+}
+
+#[test]
+fn opening_a_bound_thread_end_to_end_on_the_fake() {
+    let shared = Shared::default();
+    shared.with(guild_channel);
+    // The bridge core, unchanged: one root at channel level, then the binding
+    // acknowledgement as the first threaded send, then the agent's reply.
+    let response = run(
+        &shared,
+        &json!({"version": 1, "id": "root", "action": "send",
+                "channel_id": CHANNEL.to_string(), "thread_id": null,
+                "text": "rebase the lane"}),
+    );
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let root = Snowflake::from_u64(1_000_001);
+    shared.with(|fake| {
+        assert_eq!(fake.posts.len(), 1);
+        assert_eq!(fake.posts[0].channel, Snowflake::from_u64(CHANNEL));
+        // Discord stores the post; the fake records posts apart, so echo it in.
+        fake.push(DiscordMessage::new(
+            root,
+            Snowflake::from_u64(CHANNEL),
+            Snowflake::from_u64(OURS),
+            "rebase the lane",
+            None,
+        ));
+    });
+    let response = threaded_send(&shared, "binding", root.get(), "Bound to lane-a.");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    let response = threaded_send(&shared, "agent-reply", root.get(), "done, rebased");
+    assert_eq!(response["ok"], json!(true), "{response}");
+    shared.with(|fake| {
+        assert_eq!(
+            fake.call_count("create-thread"),
+            1,
+            "the acknowledgement opened it"
+        );
+        assert_eq!(fake.posts[1].channel, root);
+        assert_eq!(fake.posts[2].channel, root, "the agent's reply inside it");
+        fake.push(thread_message(
+            1_000_100,
+            root.get(),
+            OWNER,
+            false,
+            &format!("<@{OURS}> thanks, one more"),
+        ));
+    });
+
+    // The owner's reply inside the native thread reaches the bound thread exactly once.
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request(Some(&format!("discord.v1;{CHANNEL}={}", root.get()))),
+    )
+    .expect("resume");
+    let (event, _) = take(&mut subscription);
+    let (_, text, thread, _) = created(&event);
+    assert_eq!(text, "thanks, one more");
+    assert_eq!(thread, format!("{CHANNEL}/threads/{}", root.get()));
+    shared.with(|fake| {
+        fake.push(message(
+            1_000_200,
+            OWNER,
+            false,
+            &format!("<@{OURS}> elsewhere"),
+            None,
+        ))
+    });
+    let (event, _) = take(&mut subscription);
+    assert_eq!(
+        created(&event).1,
+        "elsewhere",
+        "the thread reply arrived once, not twice"
+    );
+    subscription.close().expect("close");
+}
+
+#[test]
+fn a_listen_channels_native_thread_needs_no_mention_and_fresh_history_is_not_replayed() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.add_channel(
+            Snowflake::from_u64(LISTEN),
+            Some(Snowflake::from_u64(GUILD)),
+        );
+        fake.push(listen_message(200, OWNER, false, "start"));
+        fake.add_thread(Snowflake::from_u64(200), Snowflake::from_u64(LISTEN));
+        fake.push(thread_message(203, 200, OWNER, false, "old thread history"));
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &listen_request(&json!({}))).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| fake.push(listen_message(210, OWNER, false, "new in the channel")));
+    let (event, _) = take(&mut subscription);
+    assert_eq!(
+        created(&event).1,
+        "new in the channel",
+        "a fresh channel's thread history is baselined, never replayed"
+    );
+    assert_eq!(shared.with(|fake| fake.call_count("list-messages 200")), 0);
+    shared.with(|fake| {
+        fake.push(thread_message(
+            220,
+            200,
+            OWNER,
+            false,
+            "in the thread, unmentioned",
+        ))
+    });
+    let (event, _) = take(&mut subscription);
+    let (_, text, thread, _) = created(&event);
+    assert_eq!(text, "in the thread, unmentioned");
+    assert_eq!(thread, format!("{LISTEN}/threads/200"));
     subscription.close().expect("close");
 }

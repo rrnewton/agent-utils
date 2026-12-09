@@ -17,7 +17,7 @@ use chat_subscription_discord::gateway::{self, FatalKind, GatewaySettings, INTEN
 use chat_subscription_discord::ids::Snowflake;
 use chat_subscription_discord::plugin::{DiscordBackend, CONFIG_SCHEMA};
 use chat_subscription_discord::transport::{
-    DiscordMessage, DiscordRest, FakeRest, RestError, Token,
+    DiscordChannel, DiscordMessage, DiscordRest, FakeRest, RestError, Token,
 };
 use serde_json::{json, Value};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -450,6 +450,23 @@ impl DiscordRest for Shared {
         message: Snowflake,
     ) -> Result<DiscordMessage, RestError> {
         self.0.lock().expect("fake").get_message(channel, message)
+    }
+    fn get_channel(&mut self, channel: Snowflake) -> Result<DiscordChannel, RestError> {
+        self.0.lock().expect("fake").get_channel(channel)
+    }
+    fn create_thread_from_message(
+        &mut self,
+        channel: Snowflake,
+        message: Snowflake,
+        name: &str,
+    ) -> Result<DiscordChannel, RestError> {
+        self.0
+            .lock()
+            .expect("fake")
+            .create_thread_from_message(channel, message, name)
+    }
+    fn list_active_threads(&mut self, guild: Snowflake) -> Result<Vec<DiscordChannel>, RestError> {
+        self.0.lock().expect("fake").list_active_threads(guild)
     }
     fn set_timeout(&mut self, seconds: u32) {
         self.0.lock().expect("fake").set_timeout(seconds);

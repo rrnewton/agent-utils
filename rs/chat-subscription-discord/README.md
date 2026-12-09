@@ -6,13 +6,14 @@ the Slack provider does. It adds **no** relay mechanism of its own: envelopes,
 receipts and exactly-once delivery stay in `rs/agent-teams/src/relay.rs`.
 
 * `agentctl-discord-plugin` (`chat-subscription.discord`) polls the configured
-  channels over the Discord REST API and speaks `agentctl-chat-subscription` v1.
-  Sender ids are Discord user ids. The cursor (`discord.v1;<channel>=<message>`)
-  advances only when the bridge commits.
+  channels and their native Discord threads over the Discord REST API and speaks
+  `agentctl-chat-subscription` v1. Sender ids are Discord user ids. The cursor
+  (`discord.v1;<channel>=<message>`, one entry per channel and per active thread
+  read) advances only when the bridge commits.
 * `agentctl-discord-outbound` is the bridge's `outbound_command`. It handles
-  `send`, which replies to the thread root (used for relay receipts) or posts at
-  channel level, `ensure_reaction` (followed by the ACK line, below), and the
-  guarded `ensure_rejection`.
+  `send`, which makes sure the native thread exists and posts inside it (used for
+  relay receipts too) or posts at channel level, `ensure_reaction` (followed by
+  the ACK line, below), and the guarded `ensure_rejection`.
 
 ## Addressing (`src/addressing.rs`)
 
@@ -197,10 +198,12 @@ it, and Discord attributes a reaction only to the bot that added it. With
 `--ack-host=HOST --ack-bot-user-id=ID` (plus `--ack-alias`, `--ack-bridge-agent`
 and, if the bridge's acknowledgement is not 👀, `--ack-emoji`), the outbound
 helper follows that reaction with one reply line naming the host and agent:
-`ACK newton-fedora/lane-a: received`. It re-reads the post and applies the same
-addressing rule to find the agent (`agent=NAME@HOST`, else the bridge agent; a
-reply inside an existing reply chain names the host only, because the bridge
-may route it to an agent bound to that thread). Because it is triggered by the
+`ACK newton-fedora/lane-a: received`. The reaction and the line post in the same
+place the request sits, inside its native thread when it has one. It re-reads the
+post and applies the same addressing rule to find the agent (`agent=NAME@HOST`,
+else the bridge agent; a reply inside an existing reply chain or native thread
+names the host only, because the bridge may route it to an agent bound to that
+thread). Because it is triggered by the
 bridge's own acknowledgement, a post the bridge refuses never gets one. It is
 best effort and carries no mention; relay posts get none. The helper reads the
 request before reacting: if its acknowledgement is already there (the bridge
@@ -218,11 +221,47 @@ quarantines anything it cannot parse, so handing it a peer's chat would raise
 an alarm for every reply. Prose that merely names the channel or a fence is not
 relay traffic.
 
-## Thread roots
+## Native threads and thread roots
 
-A Discord reply chain is one bridge thread, keyed by its root message. The
-plugin remembers recent roots; for a reply whose parent it does not know (after
-a restart, for instance) it reads the parent chain back from Discord, at most 8
+A send into a thread first makes sure the native Discord thread exists — read the
+thread, and only when there is none read the root for its name and create the
+thread from it, reusing it when creation reports it already exists — then posts
+inside it. Opening a bound thread needs no new bridge behaviour: the binding
+acknowledgement is the first threaded send, and it opens the thread. A relay
+receipt is a threaded send, so it lands inside the thread with its envelope text
+untouched.
+
+No message is dropped for a thread-permission failure. When thread creation is
+refused for missing permission (or the thread exists but the bot may not send in
+it, or the root is gone), the send falls back to posting in the channel as a reply
+to the root, and the fallback is announced, never silent: the posted text carries
+`[agentctl chat bridge] WARNING: _could not open a thread here (missing
+permission); posted in the channel_`, and the helper logs a warning saying the
+same. A relay post keeps its envelope untouched and carries the note as its own
+following post. Once the permission is granted, the next threaded send opens the
+thread; nothing needs repair by hand.
+
+Inbound, the plugin also reads the native threads of its configured channels. It
+learns each channel's guild from one channel read when it starts, lists active
+threads once per guild each poll, and reads messages only from a thread whose
+latest message has moved past what it already holds for it (its own cursor entry,
+or its channel's held position for a thread never read), so an unchanged thread
+costs no read and old thread history is not replayed. A thread that is archived
+leaves the active set, stops being read and leaves the cursor, which stays bounded
+by the channels and their active threads. A channel with no guild to learn is
+never listed for threads. Admission, addressing and relay classification are the
+configured channel's, unchanged, in a thread as in the channel; the message
+identifier names the thread it sits in, where its reactions must go. The gateway
+doorbell still rings only for the subscribed channels themselves, so a post inside
+a thread is seen at the next sweep while the gateway is connected, and at the next
+poll otherwise.
+
+A Discord reply chain is the same bridge thread as the native thread of the same
+root, keyed by that root message, so a conversation that began as a reply chain
+and continues in a native thread stays one bound thread. Replies posted as a
+chain before native threads stay in the channel; Discord cannot move them. The
+plugin remembers recent roots; for a reply whose parent it does not know (after a
+restart, for instance) it reads the parent chain back from Discord, at most 8
 messages, so a restart does not split a thread.
 
 ## Robustness
@@ -235,7 +274,9 @@ initial baseline backs off like a poll (heartbeats continue meanwhile); only a
 ## Polling, latency and the rate budget
 
 Each poll is one `GET /channels/{id}/messages?after=<cursor>&limit=100` per
-channel; heartbeats make no call (the fake-provider test counts the calls). At
+channel, one active-thread listing per guild, and one message read per thread
+whose latest message moved; learning a channel's guild is one channel read at the
+start, and heartbeats make no call (the fake-provider tests count the calls). At
 the default `poll_seconds: 5`:
 
 | Quantity | Value |
@@ -268,15 +309,16 @@ remove polling altogether. It is a later increment; nothing here depends on it.
 ## Discord permissions
 
 The bot needs, in each configured channel: View Channel, Read Message History,
-Send Messages, Send Messages in Threads and Add Reactions. Its application must
+Send Messages, Create Public Threads, Send Messages in Threads and Add
+Reactions. Without Create Public Threads a threaded send still lands in the
+channel with its warning note, above. Its application must
 also have the **Message Content** privileged intent enabled in the Discord
 Developer Portal: without it Discord returns empty text for posts that do not
 mention the bot, which includes every relay post from the peer bot.
 
 ## Not yet done
 
-True Discord threads (replies stay Discord reply
-chains rooted at the request, which the bridge's `!@NAME` binding uses as its
-thread), and a live two-host end-to-end check. Inline code spans (single
+A live two-host end-to-end check, and a gateway
+doorbell that rings for a post inside a native thread (the sweep covers it). Inline code spans (single
 backticks) still count as the owner's own words for addressing; fenced blocks
 and quotes do not.

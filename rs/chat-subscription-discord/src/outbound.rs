@@ -9,8 +9,18 @@
 //! {"version":1,"id":"<uuid>","action":"ensure_rejection","channel_id":"<chan>","message_id":"<chan>/messages/<id>","sender_id":"<user>","emoji":"❌"}
 //! ```
 //!
-//! A `send` with a thread posts a Discord reply to the thread's root message (this is how relay
-//! receipts land "in the post's thread"); with `thread_id: null` it posts at channel level.
+//! A `send` with a thread first makes sure the native Discord thread exists (read the thread,
+//! and only when there is none read the root for its name and create the thread from it,
+//! reusing it when creation reports it already exists), then posts inside it — this is how
+//! relay receipts land in the post's thread, envelope untouched, and how the binding
+//! acknowledgement opens a bound thread, with no new bridge core behaviour. When a missing
+//! permission refuses the thread, or the root is gone, the send falls back to the channel as a
+//! reply to the root, carrying the visible [`THREAD_PERMISSION_NOTE`] (a relay post keeps its
+//! envelope whole and carries the note as its own following post) and logging a warning saying
+//! the same: no message is dropped, never silently, and the next threaded send after the
+//! permission is granted opens the thread. With `thread_id: null` a send posts at channel
+//! level. A message identifier may name a native thread of the configured channel; reactions
+//! and the ACK line then go to the thread, the same place the request sits.
 //! Text over Discord's 2,000-character limit is split at line breaks. A fenced block crossing a
 //! break is closed and reopened with its opener ([`markdown::chunk`]), except a relay block (a
 //! line opening an `agent-teams-` fence): such a post is refused as `too_long` rather than
@@ -28,9 +38,9 @@
 //! to the bot that added it, so this is what tells the owner which host took a post and for
 //! whom. The agent comes from re-reading the post with the same addressing rule the plugin used
 //! (`agent=NAME@HOST` names `NAME`; otherwise `--ack-bridge-agent`, default `bridge`). A reply
-//! inside an existing reply chain names the host only, because the bridge may route it to an
-//! agent bound to that thread. The line is best effort (a failure is logged and the reaction
-//! response is unchanged) and its nonce is derived from the message. The helper reads the
+//! inside an existing reply chain or native thread names the host only, because the bridge may
+//! route it to an agent bound to that thread. The line is best effort (a failure is logged
+//! and the reaction response is unchanged) and its nonce is derived from the message. The helper reads the
 //! request before reacting: when its own acknowledgement is already there (the bridge re-ran
 //! the operation), it posts no second line, however long after, and reports
 //! `already_present: true`. The read and the post share [`ACK_BUDGET`] (8 s) with per-call
@@ -86,9 +96,10 @@ use serde_json::{json, Map, Value};
 use crate::addressing::{AddressingPolicy, Post, Target, Verdict};
 use crate::ids::{self, Snowflake};
 use crate::markdown;
+use crate::plugin::is_relay_post;
 use crate::transport::{
-    Applied, CurlTransport, DiscordMessage, DiscordRest, RestError, TokenSource, DEFAULT_API_BASE,
-    MAX_CONTENT_CHARS,
+    Applied, CurlTransport, DiscordChannel, DiscordMessage, DiscordRest, RestError, TokenSource,
+    DEFAULT_API_BASE, MAX_CONTENT_CHARS, THREAD_ALREADY_EXISTS, UNKNOWN_CHANNEL,
 };
 
 /// Largest request accepted on standard input.
@@ -97,6 +108,16 @@ pub const MAX_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_INLINE_WAIT: Duration = Duration::from_secs(5);
 /// Schema of one rejection ledger record.
 pub const REJECTION_SCHEMA: &str = "agentctl-discord-rejection/v1";
+
+/// The visible note a threaded send carries when the native thread could not be opened
+/// (or posted in) for a missing permission, so the post landed in the channel instead.
+/// The bridge-authored tag stands outside the italics, as every bridge warning's does.
+/// This is the one place the wording lives; the log line says the same.
+pub const THREAD_PERMISSION_NOTE: &str = "[agentctl chat bridge] WARNING: _could not open a thread here (missing permission); posted in the channel_";
+/// The same note when the thread's root message is gone, so no thread can be opened
+/// from it: the reply-chain send this replaces posted in the channel too
+/// (`fail_if_not_exists: false`), and a deleted root must not start dropping replies.
+pub const THREAD_ROOT_GONE_NOTE: &str = "[agentctl chat bridge] WARNING: _could not open a thread here (the thread root is gone); posted in the channel_";
 
 /// How visible text is prepared before posting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -344,9 +365,11 @@ fn label(value: &str, flag: &str) -> Result<String, String> {
 }
 
 /// The ACK line for `message`, or `None` when the post is not an owner request addressed to
-/// this host (the acknowledgement reaction went on something else).
+/// this host (the acknowledgement reaction went on something else). `in_thread` says the
+/// request sits inside a native thread, whose bound agent the bridge may route it to
+/// exactly as a reply chain's, so the line names the host only there too.
 #[must_use]
-pub fn ack_text(ack: &AckLine, message: &DiscordMessage) -> Option<String> {
+pub fn ack_text(ack: &AckLine, message: &DiscordMessage, in_thread: bool) -> Option<String> {
     let policy = AddressingPolicy {
         own_bot: ack.bot_user_id,
         host: ack.host.clone(),
@@ -364,7 +387,9 @@ pub fn ack_text(ack: &AckLine, message: &DiscordMessage) -> Option<String> {
     };
     Some(match addressed.target {
         Target::Agent { name } => format!("ACK {}/{name}: received", ack.host),
-        Target::Bridge if message.reply_to.is_some() => format!("ACK {}: received", ack.host),
+        Target::Bridge if in_thread || message.reply_to.is_some() => {
+            format!("ACK {}: received", ack.host)
+        }
         Target::Bridge => format!("ACK {}/{}: received", ack.host, ack.bridge_agent),
     })
 }
@@ -388,6 +413,7 @@ fn prepare_ack_line(
     ack: &AckLine,
     channel: Snowflake,
     message: Snowflake,
+    in_thread: bool,
     deadline: Instant,
 ) -> (bool, Option<String>) {
     let Some(seconds) = seconds_left(deadline) else {
@@ -399,7 +425,12 @@ fn prepare_ack_line(
             let already = found.own_reactions.contains(&ack.emoji);
             // A re-run after the reaction landed posts no second line, even past Discord's
             // nonce window.
-            (already, (!already).then(|| ack_text(ack, &found)).flatten())
+            (
+                already,
+                (!already)
+                    .then(|| ack_text(ack, &found, in_thread))
+                    .flatten(),
+            )
         }
         Err(error) => {
             eprintln!("agentctl-discord-outbound: ACK line skipped, request unreadable: {error}");
@@ -438,6 +469,234 @@ fn with_rate_retry<T>(mut call: impl FnMut() -> Result<T, RestError>) -> Result<
             _ => Err(error),
         },
         other => other,
+    }
+}
+
+/// Whether `info` is the native thread of `channel` a send asked for.
+fn verified_thread(
+    info: &DiscordChannel,
+    channel: Snowflake,
+    thread: Snowflake,
+) -> Result<(), Refusal> {
+    if info.id == thread && info.is_thread() && info.parent_id == Some(channel) {
+        Ok(())
+    } else {
+        Err(Refusal::not_applied(
+            "thread_not_in_channel",
+            "that thread does not belong to the configured channel",
+            false,
+        ))
+    }
+}
+
+/// The physical channel a message identifier names, checked against the configured
+/// `channel`: the channel itself, or a native thread of it. A thread's messages and
+/// reactions are addressed to the thread, never to its parent, so a reaction on a
+/// request inside a thread must go there; anything else is refused before a write.
+fn verified_physical(
+    rest: &mut dyn DiscordRest,
+    channel: Snowflake,
+    physical: Snowflake,
+) -> Result<bool, Refusal> {
+    if physical == channel {
+        return Ok(false);
+    }
+    let info = with_rate_retry(|| rest.get_channel(physical))?;
+    verified_thread(&info, channel, physical)?;
+    Ok(true)
+}
+
+/// A native thread's name from its root's text: whitespace folded, at most Discord's
+/// 100 characters, never empty. The viewer names the threads it opens the same way.
+fn thread_name(root: &DiscordMessage) -> String {
+    let name: String = root
+        .content
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(100)
+        .collect();
+    if name.is_empty() {
+        "Thread".to_owned()
+    } else {
+        name
+    }
+}
+
+/// Where a threaded send lands: inside the native thread, or in the channel with the
+/// visible note saying why.
+enum ThreadDestination {
+    Thread(Snowflake),
+    Channel(&'static str),
+}
+
+/// Make sure the native thread rooted at `root` in `channel` exists: read the thread,
+/// and only when Discord says there is no such channel read the root for its name and
+/// create the thread from it. A creation race that reports the thread already exists
+/// reads it again and reuses it. A missing-permission refusal (HTTP 403), or a root
+/// that is gone, falls back to the channel with its note, logged as a warning saying
+/// the same: no message is dropped for either, and once the permission is granted the
+/// next threaded send opens the thread, because nothing here is remembered.
+fn ensure_thread(
+    rest: &mut dyn DiscordRest,
+    channel: Snowflake,
+    root: Snowflake,
+) -> Result<ThreadDestination, Refusal> {
+    match with_rate_retry(|| rest.get_channel(root)) {
+        Ok(info) => {
+            verified_thread(&info, channel, root)?;
+            return Ok(ThreadDestination::Thread(root));
+        }
+        Err(error) if error.status == Some(404) && error.discord_code == Some(UNKNOWN_CHANNEL) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let root_message = match with_rate_retry(|| rest.get_message(channel, root)) {
+        Ok(found) => found,
+        Err(error) if error.code == "not_found" => {
+            eprintln!("agentctl-discord-outbound: {THREAD_ROOT_GONE_NOTE}");
+            return Ok(ThreadDestination::Channel(THREAD_ROOT_GONE_NOTE));
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let name = thread_name(&root_message);
+    match with_rate_retry(|| rest.create_thread_from_message(channel, root, &name)) {
+        Ok(info) => {
+            verified_thread(&info, channel, root).map_err(|mut refusal| {
+                // Discord answered a creation, so a thread may now exist.
+                refusal.applied = Applied::Unknown;
+                refusal
+            })?;
+            Ok(ThreadDestination::Thread(root))
+        }
+        Err(error) if error.discord_code == Some(THREAD_ALREADY_EXISTS) => {
+            let info = with_rate_retry(|| rest.get_channel(root))?;
+            verified_thread(&info, channel, root)?;
+            Ok(ThreadDestination::Thread(root))
+        }
+        Err(error) if error.status == Some(403) => {
+            eprintln!("agentctl-discord-outbound: {THREAD_PERMISSION_NOTE}: {error}");
+            Ok(ThreadDestination::Channel(THREAD_PERMISSION_NOTE))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The chunks of one send and, for a relay post that fell back to the channel, the note
+/// to post after them. Ordinary text carries the note in the posted text itself, ahead
+/// of it, chunked with it so no chunk outgrows Discord's limit; a relay envelope must
+/// stay whole and byte-identical, so its note is its own following post.
+fn send_chunks(
+    prepared: &str,
+    chunks: Vec<String>,
+    relay: bool,
+    note: Option<&'static str>,
+) -> (Vec<String>, Option<&'static str>) {
+    match note {
+        None => (chunks, None),
+        Some(note) if relay => (chunks, Some(note)),
+        Some(note) => (
+            markdown::chunk(&format!("{note}\n{prepared}"), MAX_CONTENT_CHARS)
+                .expect("text with no relay fence always chunks"),
+            None,
+        ),
+    }
+}
+
+/// Post every chunk to `physical`, the first as a reply to `first_reply` when given and
+/// later parts as replies to the first part. The error says whether any part landed.
+fn post_chunks(
+    rest: &mut dyn DiscordRest,
+    physical: Snowflake,
+    first_reply: Option<Snowflake>,
+    chunks: &[String],
+    request_id: &str,
+) -> Result<Snowflake, (RestError, bool)> {
+    let mut first = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let reply = if index == 0 {
+            first_reply
+        } else {
+            first.or(first_reply)
+        };
+        let chunk_nonce = nonce(request_id, index);
+        match with_rate_retry(|| rest.create_message(physical, chunk, reply, &chunk_nonce)) {
+            Ok(posted) => {
+                first.get_or_insert(posted);
+            }
+            Err(error) => return Err((error, first.is_some())),
+        }
+    }
+    Ok(first.expect("at least one chunk"))
+}
+
+/// One `send`: a threaded send first makes sure the native thread exists and posts
+/// inside it (every part of a long send, a relay receipt with its envelope untouched);
+/// a missing permission, on opening the thread or on posting in one somebody else
+/// opened, and a root that is gone, post in the channel as a reply to the root with
+/// the visible note instead. A send with no thread posts at channel level, as before.
+/// The answer names the physical channel the first part landed in.
+fn send(
+    rest: &mut dyn DiscordRest,
+    channel: Snowflake,
+    root: Option<Snowflake>,
+    prepared: &str,
+    chunks: Vec<String>,
+    relay: bool,
+    request_id: &str,
+) -> Result<(Snowflake, Snowflake), Refusal> {
+    let (physical, first_reply, note) = match root {
+        None => (channel, None, None),
+        Some(root) => match ensure_thread(rest, channel, root)? {
+            // The root is context for the destination, not a reply reference across
+            // channels: it does not sit inside its own thread.
+            ThreadDestination::Thread(thread) => (thread, None, None),
+            ThreadDestination::Channel(note) => (channel, Some(root), Some(note)),
+        },
+    };
+    let attempt = |rest: &mut dyn DiscordRest,
+                   physical: Snowflake,
+                   first_reply: Option<Snowflake>,
+                   note: Option<&'static str>|
+     -> Result<(Snowflake, Snowflake), (RestError, bool)> {
+        let (chunks, following) = send_chunks(prepared, chunks.clone(), relay, note);
+        let posted = post_chunks(rest, physical, first_reply, &chunks, request_id)?;
+        if let Some(note) = following {
+            // The envelope is in; a lost note must not turn the send into a retry of
+            // the envelope, so it is logged, never fatal.
+            let note_nonce = nonce(request_id, chunks.len());
+            if let Err(error) =
+                with_rate_retry(|| rest.create_message(physical, note, Some(posted), &note_nonce))
+            {
+                eprintln!("agentctl-discord-outbound: thread fallback note not posted: {error}");
+            }
+        }
+        Ok((physical, posted))
+    };
+    match attempt(rest, physical, first_reply, note) {
+        Ok(landed) => Ok(landed),
+        Err((error, false))
+            if physical != channel && error.status == Some(403) && root.is_some() =>
+        {
+            // The thread exists but the bot may not send in threads, and nothing has
+            // landed yet, so the channel fallback cannot duplicate a part.
+            eprintln!("agentctl-discord-outbound: {THREAD_PERMISSION_NOTE}: {error}");
+            attempt(rest, channel, root, Some(THREAD_PERMISSION_NOTE)).map_err(|(error, any)| {
+                let mut refusal = Refusal::from(error);
+                if any {
+                    refusal.applied = Applied::Unknown;
+                }
+                refusal
+            })
+        }
+        Err((error, any)) => {
+            let mut refusal = Refusal::from(error);
+            if any {
+                // Part of the reply is already posted.
+                refusal.applied = Applied::Unknown;
+            }
+            Err(refusal)
+        }
     }
 }
 
@@ -591,16 +850,29 @@ fn reaction_receipt(channel: Snowflake, message: Snowflake, emoji: &str, already
     })
 }
 
+/// One rejection's target: the configured channel, the physical channel the message
+/// sits in (that channel or a native thread of it), the message and its sender.
+struct RejectionTarget {
+    channel: Snowflake,
+    physical: Snowflake,
+    message: Snowflake,
+    sender: Snowflake,
+}
+
 /// The guarded rejection reaction (see the module documentation).
 fn ensure_rejection(
     config: &OutboundConfig,
     id: &str,
-    channel: Snowflake,
-    message: Snowflake,
-    sender: Snowflake,
+    target: RejectionTarget,
     emoji: &str,
     transport: &mut dyn FnMut() -> Result<Box<dyn DiscordRest>, String>,
 ) -> Result<Value, Refusal> {
+    let RejectionTarget {
+        channel,
+        physical,
+        message,
+        sender,
+    } = target;
     let Some(ledger) = &config.ledger else {
         return Err(Refusal::not_applied(
             "helper_misconfigured",
@@ -619,14 +891,14 @@ fn ensure_rejection(
     let (mut record, existed) = journal.bind(
         id,
         &RejectionRecord {
-            channel,
+            channel: physical,
             message,
             sender,
             emoji: emoji.to_owned(),
             state: "intent".to_owned(),
         },
     )?;
-    if (record.channel, record.message, record.sender) != (channel, message, sender) {
+    if (record.channel, record.message, record.sender) != (physical, message, sender) {
         return Err(Refusal::not_applied(
             "operation_conflict",
             "this operation id is bound to another channel, message or sender",
@@ -634,7 +906,7 @@ fn ensure_rejection(
         ));
     }
     match record.state.as_str() {
-        "done" => return Ok(reaction_receipt(channel, message, &record.emoji, true)),
+        "done" => return Ok(reaction_receipt(physical, message, &record.emoji, true)),
         "refused" => {
             return Err(Refusal::not_applied(
                 "author_not_human",
@@ -654,7 +926,8 @@ fn ensure_rejection(
     };
     let mut rest = transport()
         .map_err(|problem| inherit(Refusal::not_applied("helper_misconfigured", problem, true)))?;
-    let author = match with_rate_retry(|| rest.get_message(channel, message)) {
+    verified_physical(rest.as_mut(), channel, physical).map_err(inherit)?;
+    let author = match with_rate_retry(|| rest.get_message(physical, message)) {
         Ok(found) => Some(found),
         Err(error) if error.code == "not_found" => None,
         Err(error) => return Err(inherit(Refusal::from(error))),
@@ -672,11 +945,11 @@ fn ensure_rejection(
         )));
     }
     let bound_emoji = record.emoji.clone();
-    with_rate_retry(|| rest.add_reaction(channel, message, &bound_emoji))
+    with_rate_retry(|| rest.add_reaction(physical, message, &bound_emoji))
         .map_err(|error| inherit(Refusal::from(error)))?;
     record.state = "done".to_owned();
     journal.update(id, &record)?;
-    Ok(reaction_receipt(channel, message, &bound_emoji, false))
+    Ok(reaction_receipt(physical, message, &bound_emoji, false))
 }
 
 /// A Discord nonce (at most 25 characters) for chunk `index` of request `id`.
@@ -744,7 +1017,7 @@ pub fn handle_request(
     };
     match action.as_str() {
         Some("send") => {
-            let reply_to = match object.get("thread_id") {
+            let root = match object.get("thread_id") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(thread)) => match ids::parse_thread_resource(thread) {
                     Some((thread_channel, root)) if thread_channel == channel => Some(root),
@@ -789,44 +1062,33 @@ pub fn handle_request(
                     return fail(Refusal::not_applied("helper_misconfigured", problem, true))
                 }
             };
-            let mut first = None;
-            for (index, chunk) in chunks.iter().enumerate() {
-                let reply = if index == 0 {
-                    reply_to
-                } else {
-                    first.or(reply_to)
-                };
-                let chunk_nonce = nonce(request_id, index);
-                match with_rate_retry(|| rest.create_message(channel, chunk, reply, &chunk_nonce)) {
-                    Ok(posted) => {
-                        first.get_or_insert(posted);
-                    }
-                    Err(error) => {
-                        let mut refusal = Refusal::from(error);
-                        if first.is_some() {
-                            // Part of the reply is already posted.
-                            refusal.applied = Applied::Unknown;
-                        }
-                        return fail(refusal);
-                    }
-                }
+            match send(
+                rest.as_mut(),
+                channel,
+                root,
+                &prepared,
+                chunks,
+                is_relay_post(text),
+                request_id,
+            ) {
+                Ok((physical, posted)) => line(&json!({
+                    "version": 1, "id": id, "action": action, "ok": true,
+                    "receipt": {"message_id": ids::message_resource(physical, posted)},
+                })),
+                Err(refusal) => fail(refusal),
             }
-            let posted = first.expect("at least one chunk");
-            line(&json!({
-                "version": 1, "id": id, "action": action, "ok": true,
-                "receipt": {"message_id": ids::message_resource(channel, posted)},
-            }))
         }
         Some("ensure_reaction") => {
-            let message = match field("message_id").and_then(ids::parse_message_resource) {
-                Some((message_channel, message)) if message_channel == channel => message,
-                _ => {
-                    return fail(Refusal::not_applied(
-                        "request_invalid",
-                        "message_id is not <channel>/messages/<id> in this channel",
-                        false,
-                    ))
-                }
+            // A request inside a native thread is named by the thread it sits in;
+            // `verified_physical` checks that thread belongs to this channel.
+            let Some((physical, message)) =
+                field("message_id").and_then(ids::parse_message_resource)
+            else {
+                return fail(Refusal::not_applied(
+                    "request_invalid",
+                    "message_id is not <channel>/messages/<id>",
+                    false,
+                ));
             };
             let Some(emoji) = field("emoji").filter(|emoji| !emoji.is_empty() && emoji.len() <= 64)
             else {
@@ -842,24 +1104,34 @@ pub fn handle_request(
                     return fail(Refusal::not_applied("helper_misconfigured", problem, true))
                 }
             };
+            let in_thread = match verified_physical(rest.as_mut(), channel, physical) {
+                Ok(in_thread) => in_thread,
+                Err(refusal) => return fail(refusal),
+            };
             let ack_deadline = Instant::now() + ACK_BUDGET;
             let (already, ack_line) = match config.ack.as_ref().filter(|ack| ack.emoji == emoji) {
                 Some(ack) => {
-                    let prepared =
-                        prepare_ack_line(rest.as_mut(), ack, channel, message, ack_deadline);
+                    let prepared = prepare_ack_line(
+                        rest.as_mut(),
+                        ack,
+                        physical,
+                        message,
+                        in_thread,
+                        ack_deadline,
+                    );
                     rest.set_timeout(config.timeout_seconds);
                     prepared
                 }
                 None => (false, None),
             };
-            match with_rate_retry(|| rest.add_reaction(channel, message, emoji)) {
+            match with_rate_retry(|| rest.add_reaction(physical, message, emoji)) {
                 Ok(()) => {
                     if let Some(text) = &ack_line {
-                        post_ack_line(rest.as_mut(), channel, message, text, ack_deadline);
+                        post_ack_line(rest.as_mut(), physical, message, text, ack_deadline);
                     }
                     line(&json!({
                     "version": 1, "id": id, "action": action, "ok": true,
-                    "receipt": reaction_receipt(channel, message, emoji, already),
+                    "receipt": reaction_receipt(physical, message, emoji, already),
                     }))
                 }
                 Err(error) => fail(Refusal::from(error)),
@@ -884,15 +1156,14 @@ pub fn handle_request(
                     false,
                 ));
             }
-            let message = match field("message_id").and_then(ids::parse_message_resource) {
-                Some((message_channel, message)) if message_channel == channel => message,
-                _ => {
-                    return fail(Refusal::not_applied(
-                        "request_invalid",
-                        "message_id is not <channel>/messages/<id> in this channel",
-                        false,
-                    ))
-                }
+            let Some((physical, message)) =
+                field("message_id").and_then(ids::parse_message_resource)
+            else {
+                return fail(Refusal::not_applied(
+                    "request_invalid",
+                    "message_id is not <channel>/messages/<id>",
+                    false,
+                ));
             };
             let Some(sender) = field("sender_id").and_then(Snowflake::parse) else {
                 return fail(Refusal::not_applied(
@@ -910,7 +1181,16 @@ pub fn handle_request(
                 ));
             };
             match ensure_rejection(
-                config, request_id, channel, message, sender, emoji, transport,
+                config,
+                request_id,
+                RejectionTarget {
+                    channel,
+                    physical,
+                    message,
+                    sender,
+                },
+                emoji,
+                transport,
             ) {
                 Ok(receipt) => line(&json!({
                     "version": 1, "id": id, "action": action, "ok": true, "receipt": receipt,
@@ -952,7 +1232,7 @@ mod tests {
         let spent = Instant::now();
         let (channel, message) = (Snowflake::from_u64(1), Snowflake::from_u64(2));
         assert_eq!(
-            prepare_ack_line(&mut rest, &ack, channel, message, spent),
+            prepare_ack_line(&mut rest, &ack, channel, message, false, spent),
             (false, None)
         );
         post_ack_line(&mut rest, channel, message, "ACK h/bridge: received", spent);

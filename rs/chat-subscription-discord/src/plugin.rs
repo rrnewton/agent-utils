@@ -32,8 +32,9 @@
 //!
 //! # Polling and the rate budget
 //!
-//! Each poll is one `GET /channels/{id}/messages?after=<cursor>&limit=100` per channel (the
-//! fake-provider tests count this); heartbeats make no call. At the default `poll_seconds: 5`
+//! Each poll is one `GET /channels/{id}/messages?after=<cursor>&limit=100` per channel, one
+//! active-thread listing per guild, and one message read per thread that moved (the
+//! fake-provider tests count these); heartbeats make no call. At the default `poll_seconds: 5`
 //! that is 12 calls a minute per channel, 0.2 a second, against Discord's global limit of 50 a
 //! second per bot; each host's bot has its own budget. A new post is seen within
 //! `poll_seconds` (2.5 s on average) plus one REST round trip, so an owner-to-other-host relay
@@ -44,10 +45,16 @@
 //! baseline (heartbeats continue meanwhile). A Gateway subscription would cut the latency to one
 //! round trip; it is a later increment.
 //!
-//! # Thread roots
+//! # Native threads and thread roots
 //!
-//! A Discord reply chain maps to the bridge thread of its root message. The plugin remembers
-//! the last 4,096 roots it saw; for a reply whose parent it does not know (after a restart, or
+//! Each poll also reads the native threads of the configured channels: each channel's guild is
+//! learned from one channel read at the start, active threads are listed once per guild, and a
+//! thread is read only when its latest message has moved past what is already held for it, so
+//! an unchanged thread costs no read. An archived thread stops being read and leaves the
+//! cursor. Admission, addressing and relay classification are the configured channel's,
+//! unchanged; the message identifier names the thread it sits in. A Discord reply chain maps
+//! to the same bridge thread as the native thread of the same root. The plugin remembers the
+//! last 4,096 roots it saw; for a reply whose parent it does not know (after a restart, or
 //! older than that window) it reads the parent chain back from Discord, at most
 //! [`MAX_ROOT_HOPS`] messages, so a restart does not split a thread.
 //!
@@ -55,9 +62,10 @@
 //! owner command `!@NAME <request>`, which opens a thread bound to that agent and delivers to
 //! its pane or queue with the usual admission and receipt rules. No new delivery path.
 //!
-//! The cursor (`discord.v1;<channel>=<last message>,...`) advances only on the bridge's
-//! acknowledgement, so a crash replays at most the one unacknowledged message; the bridge's own
-//! request ledger and the relay's receiving ledger absorb that replay.
+//! The cursor (`discord.v1;<channel>=<last message>,...`, one entry per configured channel
+//! and per active thread read) advances only on the bridge's acknowledgement, so a crash
+//! replays at most the one unacknowledged message; the bridge's own request ledger and the
+//! relay's receiving ledger absorb that replay.
 //!
 //! Settings arrive in the Start frame's `backend_configuration` (schema `agentctl.discord.v1`):
 //!
@@ -589,6 +597,8 @@ impl ChatSubscriptionBackend for DiscordBackend {
             next_poll: None,
             last_item: Instant::now(),
             dedupe: DedupeSet::new(ROOT_MAP_CAPACITY),
+            guilds: HashMap::new(),
+            fresh_channels: HashSet::new(),
             roots: HashMap::new(),
             root_order: VecDeque::new(),
             cancel: Arc::clone(&self.cancel),
@@ -625,6 +635,15 @@ struct InFlight {
     delivery_id: String,
     cursor: BTreeMap<Snowflake, Snowflake>,
     dedupe_key: Option<String>,
+}
+
+/// One listed message waiting for its batch: the configured channel it belongs to, and
+/// the native thread it sits in, when it sits in one. The message's own `channel_id` is
+/// the physical channel Discord addresses it by (the thread, or the channel itself).
+struct Queued {
+    message: DiscordMessage,
+    channel: Snowflake,
+    thread: Option<Snowflake>,
 }
 
 /// What [`DiscordDriver::classify`] decided for one message.
@@ -694,8 +713,18 @@ struct DiscordDriver {
     relay_senders: HashSet<String>,
     relay_channels: HashSet<String>,
     needs_boundary: bool,
+    /// The held position per physical channel: each configured channel, and each native
+    /// thread read so far. Thread entries leave with their thread when it archives, so
+    /// the durable cursor stays bounded by the channels and their active threads.
     cursor: BTreeMap<Snowflake, Snowflake>,
-    pending: VecDeque<DiscordMessage>,
+    /// Each configured channel's guild, learned from one channel read; `None` is a
+    /// settled answer (a direct-message channel, or one Discord would not describe).
+    /// A channel absent here has not been learned yet, or its read failed retryably.
+    guilds: HashMap<Snowflake, Option<Snowflake>>,
+    /// Channels baselined by this subscription, until their threads have been listed
+    /// once: their threads start at their newest message too, never replayed.
+    fresh_channels: HashSet<Snowflake>,
+    pending: VecDeque<Queued>,
     in_flight: Option<InFlight>,
     sequence: u64,
     poll: Duration,
@@ -783,12 +812,30 @@ impl DiscordDriver {
             if self.cursor.contains_key(&channel) {
                 continue;
             }
+            self.fresh_channels.insert(channel);
             if let Some(newest) = self.rest.list_messages(channel, None, 1)?.last() {
                 self.cursor.insert(channel, newest.id);
                 changed = true;
             }
         }
         Ok(changed)
+    }
+
+    /// Queue one listed message unless the dedupe set or the queue already holds it.
+    fn queue(&mut self, message: DiscordMessage, channel: Snowflake, thread: Option<Snowflake>) {
+        let key = crate::admission::dedupe_key(channel, message.id, &self.policy.host);
+        if !self.dedupe.contains(&key)
+            && !self
+                .pending
+                .iter()
+                .any(|queued| queued.message.id == message.id)
+        {
+            self.pending.push_back(Queued {
+                message,
+                channel,
+                thread,
+            });
+        }
     }
 
     fn poll_channels(&mut self) -> Result<(), RestError> {
@@ -800,14 +847,143 @@ impl DiscordDriver {
                 if message.channel_id != channel || after.is_some_and(|after| message.id <= after) {
                     continue;
                 }
-                let key = crate::admission::dedupe_key(channel, message.id, &self.policy.host);
-                if !self.dedupe.contains(&key)
-                    && !self.pending.iter().any(|queued| queued.id == message.id)
-                {
-                    self.pending.push_back(message);
+                self.queue(message, channel, None);
+            }
+        }
+        self.poll_threads()
+    }
+
+    /// The native threads of the configured channels, after the channels themselves, so
+    /// a root and a reply inside its new thread in one poll arrive root-first.
+    ///
+    /// Each channel's guild is learned from one channel read when the subscription
+    /// starts (a retryable failure leaves it to learn on a later poll); a channel with
+    /// no guild to learn is never listed for threads, and its reply chains are exactly
+    /// as they were. Each poll lists active threads once per guild, keeps only the
+    /// configured channels' threads, and reads messages only from a thread whose
+    /// latest message has moved past what is already held for it — its own cursor
+    /// entry, or, for a thread never read, its channel's held position, so a thread
+    /// opened since the last poll is read from that position and old thread history
+    /// before it is not replayed; a channel this subscription baselined has its
+    /// threads baselined at their newest message on the first listing, as the channel
+    /// was. An unchanged thread costs no read. A thread that is
+    /// archived leaves the active set: it stops being read and its cursor entry goes
+    /// with it, once every guild listed cleanly, so the durable cursor is bounded by
+    /// the channels and their active threads. (A thread unarchived later is read again
+    /// from its channel's position; the bridge's request and relay ledgers absorb any
+    /// replay, as they absorb a crash's.) A non-retryable thread failure is logged and
+    /// that thread or guild skipped for this poll, never fatal to the channels; a
+    /// retryable one backs the poll off like a channel failure, with what was already
+    /// queued still delivered.
+    fn poll_threads(&mut self) -> Result<(), RestError> {
+        for channel in self.channels.clone() {
+            if self.guilds.contains_key(&channel) {
+                continue;
+            }
+            match self.rest.get_channel(channel) {
+                Ok(info) => {
+                    self.guilds.insert(channel, info.guild_id);
+                }
+                Err(error) if error.retryable => {
+                    eprintln!(
+                        "agentctl-discord-plugin: guild of {channel} not learned yet: {error}"
+                    );
+                }
+                Err(error) => {
+                    eprintln!(
+                        "agentctl-discord-plugin: no guild for {channel}, its threads are not read: {error}"
+                    );
+                    self.guilds.insert(channel, None);
                 }
             }
         }
+        let guilds: BTreeSet<Snowflake> = self.guilds.values().copied().flatten().collect();
+        let mut complete = self
+            .channels
+            .iter()
+            .all(|channel| self.guilds.contains_key(channel));
+        let mut active = Vec::new();
+        let mut listed_guilds = HashSet::new();
+        for guild in guilds {
+            match self.rest.list_active_threads(guild) {
+                Ok(threads) => {
+                    listed_guilds.insert(guild);
+                    for thread in threads {
+                        let Some(parent) = thread.parent_id else {
+                            continue;
+                        };
+                        if self.guilds.get(&parent) == Some(&Some(guild)) {
+                            active.push((parent, thread));
+                        }
+                    }
+                }
+                Err(error) if error.retryable => return Err(error),
+                Err(error) => {
+                    eprintln!(
+                        "agentctl-discord-plugin: active threads of guild {guild} not listed: {error}"
+                    );
+                    complete = false;
+                }
+            }
+        }
+        active.sort_by_key(|(parent, thread)| (*parent, thread.id));
+        if complete {
+            let held: HashSet<Snowflake> = self
+                .channels
+                .iter()
+                .copied()
+                .chain(active.iter().map(|(_, thread)| thread.id))
+                .collect();
+            self.cursor.retain(|physical, _| held.contains(physical));
+        }
+        for (parent, thread) in active {
+            let Some(last) = thread.last_message_id else {
+                continue;
+            };
+            if !self.cursor.contains_key(&thread.id) && self.fresh_channels.contains(&parent) {
+                self.cursor.insert(thread.id, last);
+                continue;
+            }
+            let floor = self
+                .cursor
+                .get(&thread.id)
+                .or_else(|| self.cursor.get(&parent))
+                .copied();
+            let Some(floor) = floor else {
+                // No held position anywhere: the thread starts at its newest message,
+                // as a fresh channel's baseline starts at its own.
+                self.cursor.insert(thread.id, last);
+                continue;
+            };
+            if last <= floor {
+                continue;
+            }
+            let mut listed = match self.rest.list_messages(thread.id, Some(floor), PAGE) {
+                Ok(listed) => listed,
+                Err(error) if error.retryable => return Err(error),
+                Err(error) => {
+                    eprintln!(
+                        "agentctl-discord-plugin: thread {} of {parent} not read: {error}",
+                        thread.id
+                    );
+                    continue;
+                }
+            };
+            listed.sort_by_key(|message| message.id);
+            for message in listed {
+                if message.channel_id != thread.id || message.id <= floor {
+                    continue;
+                }
+                self.queue(message, parent, Some(thread.id));
+            }
+        }
+        // A fresh channel stays fresh only until its guild has listed cleanly once.
+        self.fresh_channels
+            .retain(|channel| match self.guilds.get(channel) {
+                Some(Some(guild)) => !listed_guilds.contains(guild),
+                Some(None) => false,
+                None => true,
+            });
         Ok(())
     }
 
@@ -858,9 +1034,12 @@ impl DiscordDriver {
         root
     }
 
-    fn rejection(message: &DiscordMessage, reason: RejectionReason) -> Classified {
+    fn rejection(queued: &Queued, reason: RejectionReason) -> Classified {
+        let message = &queued.message;
         match (
-            ChannelId::new(message.channel_id.to_string()),
+            // The configured channel is the authority; the message identifier names
+            // the thread it physically sits in, where its reaction must go.
+            ChannelId::new(queued.channel.to_string()),
             MessageId::new(ids::message_resource(message.channel_id, message.id)),
             SenderId::new(message.author_id.to_string()),
         ) {
@@ -875,7 +1054,13 @@ impl DiscordDriver {
     }
 
     /// The single event for one listed message, and its dedupe key when it is admitted.
-    fn classify(&mut self, message: &DiscordMessage) -> Classified {
+    /// Admission, addressing and relay classification are the configured channel's,
+    /// unchanged, whether the message sits in the channel or in a native thread of it:
+    /// a message inside a native thread belongs to the same bridge thread as replies
+    /// chained to the same root, because a thread opened from a root carries the
+    /// root's id.
+    fn classify(&mut self, queued: &Queued) -> Classified {
+        let message = &queued.message;
         if !message.is_user_message() {
             // Joins, pins, thread notices, unparsable messages and other system messages are
             // never requests.
@@ -891,14 +1076,14 @@ impl DiscordDriver {
                 && !self.allowed.contains(&message.author_id.to_string()),
             content: &message.content,
         };
-        let listening = self.listen_channels.contains(&message.channel_id);
+        let listening = self.listen_channels.contains(&queued.channel);
         let verdict = if listening {
             self.policy.classify_listening(&post)
         } else {
             self.policy.classify(&post)
         };
         let author = message.author_id.to_string();
-        let channel = message.channel_id.to_string();
+        let channel = queued.channel.to_string();
         let (origin, target, text) = match verdict {
             Verdict::Ignore(_) => return Classified::checkpoint(),
             Verdict::Reject(reason) => {
@@ -913,7 +1098,7 @@ impl DiscordDriver {
                     ids::message_resource(message.channel_id, message.id),
                     typed.as_str()
                 );
-                return Self::rejection(message, typed);
+                return Self::rejection(queued, typed);
             }
             Verdict::Relay { peer_team } => {
                 if !self.relay_senders.contains(&author)
@@ -943,7 +1128,7 @@ impl DiscordDriver {
                         );
                         return Classified::checkpoint();
                     }
-                    return Self::rejection(message, RejectionReason::SenderNotAllowed);
+                    return Self::rejection(queued, RejectionReason::SenderNotAllowed);
                 }
                 let text = match &addressed.target {
                     Target::Bridge => addressed.request.clone(),
@@ -962,22 +1147,28 @@ impl DiscordDriver {
             origin,
             host: self.policy.host.clone(),
             target,
-            channel: message.channel_id,
+            channel: queued.channel,
             message: message.id,
         };
         let key = admission.dedupe_key();
-        let root = self.thread_root(message);
+        let root = match queued.thread {
+            Some(thread) => thread,
+            None => self.thread_root(message),
+        };
         let built = (|| -> Result<InboundMessage, String> {
             let inbound = InboundMessage::new(
                 ChannelId::new(channel).map_err(|e| e.to_string())?,
                 MessageId::new(ids::message_resource(message.channel_id, message.id))
                     .map_err(|e| e.to_string())?,
-                ThreadId::new(ids::thread_resource(message.channel_id, root))
+                ThreadId::new(ids::thread_resource(queued.channel, root))
                     .map_err(|e| e.to_string())?,
                 SenderId::new(author).map_err(|e| e.to_string())?,
                 text,
                 message.timestamp.clone(),
-                message.reply_to.is_some(),
+                // A thread's starter is its root, not a reply; everything else in a
+                // native thread replies in that thread, mentioned reply or not.
+                queued.thread.is_some_and(|thread| thread != message.id)
+                    || message.reply_to.is_some(),
             )
             .map_err(|e| e.to_string())?;
             Ok(inbound.with_provider_payload(admission.to_payload()?))
@@ -1065,10 +1256,10 @@ impl ChatSubscriptionDriver for DiscordDriver {
             if self.cancel.rung.swap(false, Ordering::SeqCst) {
                 self.next_poll = Some(Instant::now());
             }
-            if let Some(message) = self.pending.pop_front() {
+            if let Some(queued) = self.pending.pop_front() {
                 let mut cursor = self.cursor.clone();
-                cursor.insert(message.channel_id, message.id);
-                let classified = self.classify(&message);
+                cursor.insert(queued.message.channel_id, queued.message.id);
+                let classified = self.classify(&queued);
                 return self.batch(cursor, classified).map(Some);
             }
             let now = Instant::now();

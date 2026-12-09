@@ -9,9 +9,10 @@
 //!   Owner posts addressed to this host become ordinary requests (delivered through the
 //!   bridge's existing durable queue); peer-bot posts are relay envelopes for
 //!   `agent-teams relay-in`, never prompts.
-//! * `agentctl-discord-outbound` is the bridge's one-shot `outbound_command`: it posts replies
-//!   (as Discord replies to the request's root message) and acknowledgement reactions
-//!   ([`outbound`]).
+//! * `agentctl-discord-outbound` is the bridge's one-shot `outbound_command`: it opens native
+//!   Discord threads and posts replies inside them, and adds acknowledgement reactions
+//!   ([`outbound`]). The plugin reads those threads back, so a conversation in a native thread
+//!   and one chained as replies to the same root are one bridge thread.
 //!
 //! With `"gateway": true` the plugin also holds one Discord Gateway connection per bot on the
 //! host as a doorbell ([`gateway`]): a new post in a subscribed channel wakes the REST poll at
