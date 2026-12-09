@@ -17,8 +17,10 @@ import os
 import re
 import shlex
 import socket
+import stat
 import subprocess
 import time
+import tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -1144,66 +1146,169 @@ status = "off"
 """
 
 
+#: Largest existing settings file the merge reads. Buck settings are
+#: small hand-written files; anything past the cap is refused whole
+#: rather than read truncated and rewritten shorter.
+_BUCK_SETTINGS_MAX_BYTES = 1 << 20
+
+_BUCK_SECTION_HEADER = re.compile(
+    r"^\s*\[\[?\s*([^\]]+?)\s*\]\]?\s*(?:#.*)?$"
+)
+_BUCK_STATUS_VALUE = re.compile(
+    r"^(\s*status\s*=\s*)(?:\"[^\"]*\"|'[^']*'|[^\s#]+)(\s*(?:#.*)?)(\r?\n)?$"
+)
+
+
+def _buck_resource_control_off(text: str, source: str) -> bool:
+    """Whether one settings text parses with resource control off.
+
+    Invalid TOML refuses: a pre-broken settings file is the owner's
+    to fix, and rewriting it would hide the breakage while buck2
+    still refuses to start.
+    """
+
+    try:
+        parsed = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as exc:
+        raise EdenError(
+            f"{source} is not valid TOML ({exc}); fix or remove it, "
+            "then retry the create"
+        ) from exc
+    section = parsed.get("resource_control")
+    return isinstance(section, dict) and section.get("status") == "off"
+
+
+def _fsync_dir(directory: Path) -> None:
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _read_buck_settings(fd: int, source: str) -> str:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode):
+        raise EdenError(
+            f"{source} is not a regular file; replace it with one, "
+            "then retry the create"
+        )
+    if info.st_size > _BUCK_SETTINGS_MAX_BYTES:
+        raise EdenError(
+            f"{source} is {info.st_size} bytes, past the "
+            f"{_BUCK_SETTINGS_MAX_BYTES}-byte merge limit; trim it "
+            "or set [resource_control] status = \"off\" in it, then "
+            "retry the create"
+        )
+    chunks: list[bytes] = []
+    while chunk := os.read(fd, 64 * 1024):
+        chunks.append(chunk)
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise EdenError(
+            f"{source} is not valid UTF-8 TOML ({exc}); fix or "
+            "remove it, then retry the create"
+        ) from exc
+
+
 def write_slot_buck_settings(mount: Path) -> bool:
     """Write the slot-local buck2 settings into one Eden checkout.
 
     Only a buck2 project root (one holding .buckconfig) gets the
     file; other checkouts are left byte-identical. An existing
     settings file keeps every other section and key: only the
-    [resource_control] status is merged to "off". A symlink at the
-    settings path is never followed (the write is skipped), and
-    every write lands atomically (temp file + rename in the same
-    directory). Returns whether the file was written.
+    [resource_control] status is merged to "off", and the merged
+    text must parse with that status before it replaces anything.
+    A symlink at the settings path is never written through: the
+    create proceeds only when the link target already parses with
+    resource control off, and refuses otherwise, so the slot caps
+    are never silently unenforced. Every write lands atomically
+    (temp file + rename in the same directory). Returns whether
+    enforcement is in place (written now, or already off).
     """
 
     if not (mount / ".buckconfig").is_file():
         return False
     target = mount / ".bucksettings.local.toml"
     if target.is_symlink():
-        return False
+        fd = os.open(target, os.O_RDONLY | os.O_NONBLOCK)
+        try:
+            existing = _read_buck_settings(fd, str(target))
+        finally:
+            os.close(fd)
+        if _buck_resource_control_off(existing, str(target)):
+            return True
+        raise EdenError(
+            f"{target} is a symlink whose target does not set "
+            "[resource_control] status = \"off\"; replace the symlink "
+            "with a regular file or set the status in its target, "
+            "then retry the create"
+        )
     if target.exists():
         fd = os.open(target, os.O_RDONLY | os.O_NOFOLLOW)
         try:
-            existing = os.read(fd, 1 << 20).decode("utf-8", errors="surrogateescape")
+            existing = _read_buck_settings(fd, str(target))
         finally:
             os.close(fd)
-        merged = _merge_buck_resource_control_off(existing)
-        if merged == existing:
+        if _buck_resource_control_off(existing, str(target)):
             return True
-        content = merged
+        content = _merge_buck_resource_control_off(existing)
+        try:
+            verified = _buck_resource_control_off(content, str(target))
+        except EdenError:
+            verified = False
+        if not verified:
+            raise EdenError(
+                f"merging [resource_control] status = \"off\" into "
+                f"{target} did not verify; set it by hand, then "
+                "retry the create"
+            )
     else:
         content = SLOT_BUCK_SETTINGS
     tmp = mount / ".bucksettings.local.toml.wrkslots-tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
     try:
-        os.write(fd, content.encode("utf-8", errors="surrogateescape"))
+        os.write(fd, content.encode("utf-8"))
         os.fsync(fd)
     finally:
         os.close(fd)
     os.replace(tmp, target)
+    _fsync_dir(mount)
     return True
 
 
 def _merge_buck_resource_control_off(existing: str) -> str:
-    """Set [resource_control] status = "off" in one settings text."""
+    """Set [resource_control] status = "off" in one settings text.
+
+    Section headers may carry surrounding space and a trailing
+    comment; a replaced status keeps its trailing comment and only
+    the value token changes.
+    """
 
     lines = existing.splitlines(keepends=True)
     section: int | None = None
     for index, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            if stripped == "[resource_control]":
+        header = _BUCK_SECTION_HEADER.match(line.rstrip("\r\n"))
+        if header is not None:
+            if header.group(1).strip() == "resource_control" and "[[" not in line:
                 section = index
             elif section is not None:
                 break
-        elif section is not None and re.match(r"status\s*=", stripped):
-            lines[index] = 'status = "off"\n'
-            return "".join(lines)
+            continue
+        if section is not None:
+            status = _BUCK_STATUS_VALUE.match(line)
+            if status is not None:
+                ending = status.group(3) or ""
+                lines[index] = f'{status.group(1)}"off"{status.group(2)}{ending}'
+                return "".join(lines)
     if section is None:
         text = existing
         if text and not text.endswith("\n"):
             text += "\n"
         return text + '[resource_control]\nstatus = "off"\n'
+    if not lines[section].endswith("\n"):
+        lines[section] += "\n"
     lines.insert(section + 1, 'status = "off"\n')
     return "".join(lines)
 

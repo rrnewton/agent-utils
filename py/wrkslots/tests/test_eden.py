@@ -1276,11 +1276,75 @@ def test_write_slot_buck_settings_merges_existing_file(tmp_path: Path) -> None:
 def test_write_slot_buck_settings_never_follows_symlink(tmp_path: Path) -> None:
     (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
     elsewhere = tmp_path / "elsewhere.toml"
-    elsewhere.write_text("keep me\n", encoding="utf-8")
+    elsewhere.write_text('[resource_control]\nstatus = "off"\n', encoding="utf-8")
     (tmp_path / ".bucksettings.local.toml").symlink_to(elsewhere)
-    assert eden.write_slot_buck_settings(tmp_path) is False
-    assert elsewhere.read_text(encoding="utf-8") == "keep me\n"
+    # Enforcement already intact through the link: skip, never write.
+    assert eden.write_slot_buck_settings(tmp_path) is True
+    assert elsewhere.read_text(encoding="utf-8") == (
+        '[resource_control]\nstatus = "off"\n'
+    )
     assert (tmp_path / ".bucksettings.local.toml").is_symlink()
+
+
+def test_write_slot_buck_settings_refuses_symlink_without_off(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    elsewhere = tmp_path / "elsewhere.toml"
+    elsewhere.write_text('[resource_control]\nstatus = "on"\n', encoding="utf-8")
+    (tmp_path / ".bucksettings.local.toml").symlink_to(elsewhere)
+    with pytest.raises(eden.EdenError, match="symlink"):
+        eden.write_slot_buck_settings(tmp_path)
+    assert elsewhere.read_text(encoding="utf-8") == (
+        '[resource_control]\nstatus = "on"\n'
+    )
+
+
+def test_write_slot_buck_settings_commented_header(tmp_path: Path) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    target = tmp_path / ".bucksettings.local.toml"
+    target.write_text(
+        '[resource_control] # daemon control\nstatus = "on" # keep in slice\n',
+        encoding="utf-8",
+    )
+    assert eden.write_slot_buck_settings(tmp_path) is True
+    text = target.read_text(encoding="utf-8")
+    assert text.count("[resource_control]") == 1
+    assert 'status = "off" # keep in slice' in text
+    assert "# daemon control" in text
+
+
+def test_write_slot_buck_settings_header_at_eof(tmp_path: Path) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    target = tmp_path / ".bucksettings.local.toml"
+    target.write_text("[resource_control]", encoding="utf-8")
+    assert eden.write_slot_buck_settings(tmp_path) is True
+    assert target.read_text(encoding="utf-8") == (
+        '[resource_control]\nstatus = "off"\n'
+    )
+
+
+def test_write_slot_buck_settings_oversized_refuses_intact(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    target = tmp_path / ".bucksettings.local.toml"
+    original = "# pad\n" * 200_000
+    target.write_text(original, encoding="utf-8")
+    with pytest.raises(eden.EdenError, match="merge limit"):
+        eden.write_slot_buck_settings(tmp_path)
+    assert target.read_text(encoding="utf-8") == original
+
+
+def test_write_slot_buck_settings_invalid_toml_refuses(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    target = tmp_path / ".bucksettings.local.toml"
+    target.write_text("[resource_control\nstatus = ", encoding="utf-8")
+    with pytest.raises(eden.EdenError, match="not valid TOML"):
+        eden.write_slot_buck_settings(tmp_path)
+    assert target.read_text(encoding="utf-8") == "[resource_control\nstatus = "
 
 
 def test_write_slot_buck_settings_skips_non_buck2_checkouts(tmp_path: Path) -> None:
