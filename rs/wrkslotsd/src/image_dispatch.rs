@@ -33,24 +33,69 @@ fn spec_refusal(argv: &[String], env: &dyn Fn(&str) -> Option<String>) -> Option
     crate::privexec::refusal_with(argv, "wrkslotsd image_dispatch::SubprocessRunner", env)
 }
 
-pub(crate) fn in_host_mount_namespace() -> bool {
-    let link = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok();
-    match (link("self"), link("1")) {
-        (Some(own), Some(host)) => own == host,
-        _ => true,
+fn root_mount_id(mountinfo: &str) -> Option<i64> {
+    mountinfo.lines().find_map(|line| {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        (fields.len() >= 5 && fields[4] == "/")
+            .then(|| fields[0].parse::<i64>().ok())
+            .flatten()
+    })
+}
+
+fn namespace_state_from(
+    own_link: Option<std::path::PathBuf>,
+    host_link: Option<std::path::PathBuf>,
+    own_table: Option<&str>,
+    host_table: Option<&str>,
+) -> Option<bool> {
+    if let (Some(own), Some(host)) = (own_link, host_link) {
+        return Some(own == host);
     }
+    // Agent shells cannot readlink /proc/1/ns/mnt (EACCES), so the
+    // links cannot be the only evidence: mountinfo is
+    // world-readable and the root mount's ID differs between
+    // namespaces, so the root IDs decide whenever the links cannot
+    // be read. Unknown stays unknown and every caller fails closed.
+    match (
+        own_table.and_then(root_mount_id),
+        host_table.and_then(root_mount_id),
+    ) {
+        (Some(own), Some(host)) => Some(own == host),
+        _ => None,
+    }
+}
+
+/// Some(true) in the host namespace, Some(false) in a peer one,
+/// None when neither evidence source can decide.
+pub(crate) fn mount_namespace_state() -> Option<bool> {
+    let link = |pid: &str| std::fs::read_link(format!("/proc/{pid}/ns/mnt")).ok();
+    let own_table = std::fs::read_to_string("/proc/self/mountinfo").ok();
+    let host_table = std::fs::read_to_string("/proc/1/mountinfo").ok();
+    namespace_state_from(
+        link("self"),
+        link("1"),
+        own_table.as_deref(),
+        host_table.as_deref(),
+    )
+}
+
+pub(crate) fn in_host_mount_namespace() -> bool {
+    mount_namespace_state() == Some(true)
 }
 
 /// Privileged specs run in the host mount namespace: executed in a
 /// caller's private namespace, a bind's make-private privatises only
 /// the caller's copy and the host copy stays shared. The
 /// user-manager service joins the host namespace (PrivateMounts=no).
+/// An indeterminate namespace wraps too: host execution is provably
+/// correct either way, and the post-bind host readback refuses if
+/// the host table cannot prove the result.
 fn host_namespace_argv(argv: &[String]) -> Vec<String> {
-    wrap_host_namespace(argv, in_host_mount_namespace())
+    wrap_host_namespace(argv, mount_namespace_state())
 }
 
-fn wrap_host_namespace(argv: &[String], in_host: bool) -> Vec<String> {
-    if in_host || !crate::privexec::runs_sudo(argv) {
+fn wrap_host_namespace(argv: &[String], state: Option<bool>) -> Vec<String> {
+    if state == Some(true) || !crate::privexec::runs_sudo(argv) {
         return argv.to_vec();
     }
     let mut wrapped = vec![
@@ -68,6 +113,10 @@ fn wrap_host_namespace(argv: &[String], in_host: bool) -> Vec<String> {
 }
 
 impl PrivilegedRunner for SubprocessRunner {
+    fn live_host_entries(&self) -> Option<Result<Vec<MountEntry>>> {
+        Some(host_mount_entries())
+    }
+
     fn run(&self, spec: &CommandSpec) -> Result<RunOutcome> {
         let argv = host_namespace_argv(&spec.argv);
         let Some((program, args)) = argv.split_first() else {
@@ -214,22 +263,36 @@ pub(crate) fn tool_paths() -> Result<crate::image_ops::ToolPaths> {
     })
 }
 
-pub(crate) fn host_mount_entries() -> Vec<MountEntry> {
+pub(crate) fn host_mount_entries() -> Result<Vec<MountEntry>> {
     mount_entries()
 }
 
-fn mount_entries() -> Vec<MountEntry> {
+/// This namespace's own table, for box detection only: a box's
+/// mounts are private to its namespace, so its markers live here,
+/// never in the host table.
+fn self_mount_entries() -> Vec<MountEntry> {
+    std::fs::read_to_string("/proc/self/mountinfo")
+        .map(|text| parse_mountinfo(&text))
+        .unwrap_or_default()
+}
+
+fn mount_entries() -> Result<Vec<MountEntry>> {
     // Bind truth lives in the host namespace: read pid 1's table
-    // when this process sits in a private namespace.
-    let path = if in_host_mount_namespace() {
+    // unless this process provably sits in the host namespace. An
+    // unreadable host table refuses rather than judging binds from
+    // a peer namespace's table.
+    let path = if mount_namespace_state() == Some(true) {
         "/proc/self/mountinfo"
     } else {
         "/proc/1/mountinfo"
     };
     std::fs::read_to_string(path)
-        .or_else(|_| std::fs::read_to_string("/proc/self/mountinfo"))
         .map(|text| parse_mountinfo(&text))
-        .unwrap_or_default()
+        .map_err(|error| {
+            format!(
+                "cannot read the host mount table ({path}): {error}; refusing to judge binds from this namespace's table"
+            )
+        })
 }
 
 /// Backend and statvfs facts for one image file and mount point,
@@ -588,7 +651,7 @@ fn spec_directory_is_mounted(entries: &[MountEntry]) -> bool {
 
 /// Which wrkslots box this process runs in, from live mount entries.
 pub(crate) fn current_box_kind() -> crate::image_ops::BoxKind {
-    box_kind(&mount_entries())
+    box_kind(&self_mount_entries())
 }
 
 /// Python `box_kind`: which wrkslots box this process runs in.
@@ -731,8 +794,7 @@ pub(crate) fn image_mount_cli(
     let (cfg, selected) = crate::active_state::load_cfg(root, machine)?;
     // Keeps the configuration locks while queueing (#2000): the image operation is provisioned from the configuration's layout and image policy.
     let _locks = crate::hold_write::acquire_mutation_locks(root, machine, &cfg, &selected)?;
-    let entries = mount_entries();
-    let kind = box_kind(&entries);
+    let kind = box_kind(&self_mount_entries());
     let slot_path = |_: &str, slot: &str| worktrees.join(slot);
     let ctx = crate::imagecmd::MountCtx {
         control: &control,
@@ -772,6 +834,7 @@ pub(crate) fn image_unmount_cli(
         crate::remove_write::assert_slot_unused(
             &worktrees.join(slot),
             i64::from(std::process::id()),
+            false,
         )?;
     }
     let slot_path = |_: &str, slot: &str| worktrees.join(slot);
@@ -1122,7 +1185,7 @@ impl WtInputs {
             project_root: config_path(&config, "root"),
             control: config_path(&config, "control"),
             worktrees: config_path(&config, "worktrees"),
-            entries: mount_entries(),
+            entries: mount_entries()?,
             config,
             settings,
         })
@@ -1434,7 +1497,7 @@ pub(crate) fn wt_migrate_cli(
             i64::from(std::process::id()),
             std::slice::from_ref(&path.to_path_buf()),
         )?;
-        crate::remove_write::assert_slot_unused_snapshot(&snapshot, path)
+        crate::remove_write::assert_slot_unused_snapshot(&snapshot, path, false)
     };
     if let Err(error) = census(&slot_path) {
         return Ok(migrate_refusal(&format!(
@@ -1512,7 +1575,7 @@ pub(crate) fn wt_status_cli(
     let skipped = config
         .get("worktrees_image_skipped")
         .and_then(Value::as_str);
-    let entries = mount_entries();
+    let entries = mount_entries()?;
     let ctx = WtCtx {
         root: &project_root,
         control: &control,
@@ -1569,7 +1632,7 @@ pub(crate) fn image_status_cli(
         .and_then(Value::as_str)
         .unwrap_or("worktree")
         .to_string();
-    let entries = mount_entries();
+    let entries = mount_entries()?;
     let runner = SubprocessRunner;
     let report = wt_report(&config, &entries, &runner)?;
     let facts = mount_fact;
@@ -1628,7 +1691,7 @@ mod privexec_tests {
     #[test]
     fn privileged_specs_wrap_for_host_namespace() {
         let sudo = argv(&["sudo", "-n", "mount", "--bind", "a", "b"]);
-        let wrapped = super::wrap_host_namespace(&sudo, false);
+        let wrapped = super::wrap_host_namespace(&sudo, Some(false));
         assert_eq!(
             &wrapped[..8],
             argv(&[
@@ -1644,8 +1707,37 @@ mod privexec_tests {
             .as_slice()
         );
         assert_eq!(&wrapped[8..], sudo.as_slice());
-        assert_eq!(super::wrap_host_namespace(&sudo, true), sudo);
+        assert_eq!(super::wrap_host_namespace(&sudo, Some(true)), sudo);
+        // Indeterminate wraps too: host execution is provably
+        // correct either way.
+        assert_eq!(super::wrap_host_namespace(&sudo, None), wrapped);
         let plain = argv(&["fstrim", "/m"]);
-        assert_eq!(super::wrap_host_namespace(&plain, false), plain);
+        assert_eq!(super::wrap_host_namespace(&plain, Some(false)), plain);
+    }
+
+    /// EACCES on the pid-1 namespace link (agent shells) falls back
+    /// to root mount IDs; unknown evidence stays unknown.
+    #[test]
+    fn namespace_state_survives_eacces() {
+        use std::path::PathBuf;
+        let own_link = Some(PathBuf::from("mnt:[4026531840]"));
+        let peer = "41 30 0:24 / / rw - btrfs /dev/loop0 rw
+";
+        let host = "14957 30 0:24 / / rw - btrfs /dev/loop0 rw
+";
+        assert_eq!(
+            super::namespace_state_from(own_link.clone(), None, Some(peer), Some(host)),
+            Some(false)
+        );
+        assert_eq!(
+            super::namespace_state_from(own_link.clone(), None, Some(host), Some(host)),
+            Some(true)
+        );
+        assert_eq!(
+            super::namespace_state_from(own_link, None, Some(peer), None),
+            None
+        );
+        assert_eq!(super::root_mount_id(peer), Some(41));
+        assert_eq!(super::root_mount_id(""), None);
     }
 }

@@ -40,6 +40,15 @@ pub(crate) struct RunOutcome {
 /// must run exactly `spec.argv` (no shell) and honour its timeout.
 pub(crate) trait PrivilegedRunner {
     fn run(&self, spec: &CommandSpec) -> Result<RunOutcome, String>;
+
+    /// The live host mount table after privileged work, when this
+    /// runner can read one. The production runner reads the host
+    /// namespace's table; its post-bind verification proves the
+    /// bind present and private there. Test fakes return their
+    /// modelled table, or None to skip verification.
+    fn live_host_entries(&self) -> Option<Result<Vec<crate::image_mounts::MountEntry>, String>> {
+        None
+    }
 }
 
 /// Paths the privileged argv is built from, injected so tests never

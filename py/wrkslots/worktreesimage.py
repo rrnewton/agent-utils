@@ -584,13 +584,50 @@ def ensure_image_mounted(
 _SUDO_TIMEOUT_SECONDS = 120.0
 
 
-def _in_host_mount_namespace() -> bool:
-    """Whether this process already sits in the host mount namespace."""
+def _root_mount_id(mountinfo: Path) -> int | None:
+    """The mount ID of the root mount in one mountinfo table."""
+
+    try:
+        text = mountinfo.read_text(encoding="utf-8", errors="surrogateescape")
+    except OSError:
+        return None
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) >= 5 and fields[4] == "/":
+            try:
+                return int(fields[0])
+            except ValueError:
+                return None
+    return None
+
+
+def _mount_namespace_state() -> bool | None:
+    """True in the host namespace, False in a peer one, None unknown.
+
+    The namespace-link comparison is refused (EACCES) in agent
+    shells, so it cannot be the only evidence: mountinfo is
+    world-readable, and the root mount's ID differs between
+    namespaces, so the root IDs decide whenever the links cannot
+    be read. Unknown is fail-closed for every caller: privileged
+    mount work runs in the host namespace regardless, and bind
+    truth reads refuse rather than judge from a peer table.
+    """
 
     try:
         return os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt")
     except OSError:
-        return True
+        pass
+    own = _root_mount_id(Path("/proc/self/mountinfo"))
+    host = _root_mount_id(Path("/proc/1/mountinfo"))
+    if own is None or host is None:
+        return None
+    return own == host
+
+
+def _in_host_mount_namespace() -> bool:
+    """Whether this process provably sits in the host mount namespace."""
+
+    return _mount_namespace_state() is True
 
 
 def host_mount_table() -> list[slotimage.MountEntry]:
@@ -599,16 +636,20 @@ def host_mount_table() -> list[slotimage.MountEntry]:
     Bind truth lives in the host namespace: a bind made private in a
     caller's private namespace stays shared in the host table, so
     every classification, peer-view and unmount decision here reads
-    the host table (#1733 namespace form). Falls back to this
-    process's table when pid 1's is unreadable.
+    the host table (#1733 namespace form). An unreadable host table
+    refuses: judging binds from a peer namespace's table is how a
+    shared bind once read as private.
     """
 
-    if _in_host_mount_namespace():
+    if _mount_namespace_state() is True:
         return slotimage.mount_table()
     try:
         return slotimage.mount_table(Path("/proc/1/mountinfo"))
-    except slotimage.ImageError:
-        return slotimage.mount_table()
+    except slotimage.ImageError as exc:
+        raise WorktreesImageError(
+            "cannot read the host mount table (/proc/1/mountinfo); "
+            "refusing to judge binds from this namespace's table"
+        ) from exc
 
 
 def _run(
@@ -1447,10 +1488,37 @@ def _bind_private(source: Path, target: Path) -> None:
     _run(["mount", "--bind", str(source), str(target)], sudo=True)
     try:
         make_private(target)
+        _verify_bind_private(target)
     except BaseException:
         with contextlib.suppress(WorktreesImageError):
             _run(["umount", str(target)], sudo=True)
         raise
+
+
+def _verify_bind_private(target: Path) -> None:
+    """Prove the fresh bind is present and private in the host table.
+
+    make_private judges peer views from the host table, but with no
+    host mount at the target its view list degenerates to the target
+    alone and the privatise proves nothing. This readback is the
+    proof: the host namespace must show the mount, and no view of
+    it may still carry a shared peer group.
+    """
+
+    entries = host_mount_table()
+    top = _top_entry(target, entries)
+    if top is None:
+        raise WorktreesImageError(
+            f"bind at {target} is not visible in the host mount namespace"
+        )
+    for view in peer_views(target, entries):
+        view_top = _top_entry(view, entries)
+        if view_top is not None and "shared:" in view_top.propagation:
+            raise WorktreesImageError(
+                f"bind at {view} is still shared in the host mount "
+                f"namespace ({view_top.propagation}); refusing to "
+                "leave a shared slot bind"
+            )
 
 
 def _unit_for_pid(proc_root: Path, pid: str) -> str | None:

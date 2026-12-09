@@ -9,6 +9,7 @@ repeated here because the shared test host cannot guarantee loop devices.
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import fcntl
 import os
 import shutil
@@ -24,6 +25,8 @@ import pytest
 from wrkslots import cli, slotimage, worktreesimage
 
 GIB = 1024**3
+
+_REAL_MOUNT_TABLE = slotimage.mount_table
 
 
 def _entry(mount_point: Path, fstype: str) -> slotimage.MountEntry:
@@ -331,23 +334,60 @@ def test_own_bind_is_not_use_but_a_foreign_mount_is(
 
 
 class _FakeMounts:
-    """A worktrees-image host in miniature: commands act on real directories."""
+    """A worktrees-image host in miniature: commands act on real directories.
+
+    Binds are modelled in a fake host mount table too: a bind starts
+    shared, make-private privatises it, umount drops it, so the
+    post-bind host verification reads the same truth the commands
+    made.
+    """
 
     def __init__(self, fail_umount: bool = False) -> None:
         self.calls: list[list[str]] = []
         self.fail_umount = fail_umount
+        self.binds: dict[Path, slotimage.MountEntry] = {}
+        self.extra_entries: list[slotimage.MountEntry] = []
 
-    def run(self, argv: list[str], *, sudo: bool = False) -> object:
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(worktreesimage, "_run", self.run)
+        monkeypatch.setattr(slotimage, "mount_table", self.table)
+
+    def table(
+        self, mountinfo: Path = Path("/proc/self/mountinfo")
+    ) -> list[slotimage.MountEntry]:
+        return [*self.extra_entries, *self.binds.values()]
+
+    def run(
+        self, argv: list[str], *, sudo: bool = False
+    ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
+        if argv[:2] == ["mount", "--bind"]:
+            target = Path(argv[3])
+            self.binds[target] = slotimage.MountEntry(
+                mount_point=target,
+                fstype="btrfs",
+                source="/dev/loop99",
+                device="0:41",
+                root=f"/{Path(argv[2]).name}",
+                propagation="shared:99",
+            )
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["mount", "--make-private"]:
+            target = Path(argv[2])
+            entry = self.binds.get(target)
+            if entry is not None:
+                self.binds[target] = dataclasses.replace(entry, propagation="")
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[:1] == ["mount"]:
-            return None
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[:1] == ["umount"]:
             if self.fail_umount:
                 raise worktreesimage.WorktreesImageError("umount: target is busy")
-            return None
+            self.binds.pop(Path(argv[1]), None)
+            return subprocess.CompletedProcess(argv, 0, "", "")
         if argv[:3] == ["btrfs", "subvolume", "delete"]:
             Path(argv[3]).rmdir()
-            return None
+            return subprocess.CompletedProcess(argv, 0, "", "")
         raise AssertionError(f"unexpected command: {argv}")
 
 
@@ -360,7 +400,7 @@ def test_bind_fence_and_remove_cycle(
     (mount_dir / "s1").mkdir(parents=True)
     slot_path = config.worktrees / "s1"
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
 
     worktreesimage.bind_slot(control, mount_dir, "s1", slot_path)
@@ -402,21 +442,15 @@ def test_validate_mount_fence_without_a_bind_record(
     slot_path = cli._slot_directory(config, "v1", "validate")
     slot_path.mkdir(parents=True)
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
-    monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
-    monkeypatch.setattr(
-        slotimage,
-        "mount_table",
-        lambda: [
-            slotimage.MountEntry(
-                mount_point=slot_path,
-                fstype="btrfs",
-                source="/dev/loop9",
-                device="0:999",
-                root="/v1",
-            )
-        ],
+    fake.install(monkeypatch)
+    fake.binds[slot_path] = slotimage.MountEntry(
+        mount_point=slot_path,
+        fstype="btrfs",
+        source="/dev/loop9",
+        device="0:999",
+        root="/v1",
     )
+    monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     assert worktreesimage.load_binds(control) == {}
 
     fenced = slot_path.parent / (".v1.fenced.1." + "c" * 32)
@@ -473,13 +507,13 @@ def test_validate_mount_fence_refuses_when_the_unmount_fails(
     slot_path = cli._slot_directory(config, "v1", "validate")
     slot_path.mkdir(parents=True)
     failing = _FakeMounts(fail_umount=True)
-    monkeypatch.setattr(worktreesimage, "_run", failing.run)
+    failing.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "_sleep", lambda seconds: None)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     monkeypatch.setattr(
         slotimage,
         "mount_table",
-        lambda: [
+        lambda mountinfo=None: [
             slotimage.MountEntry(
                 mount_point=slot_path,
                 fstype="btrfs",
@@ -510,7 +544,7 @@ def test_remove_refuses_when_the_bind_unmount_fails_and_a_retry_finishes(
         control, {"s1": worktreesimage.BindRecord(subvolume="s1", mount_id=5)}
     )
     failing = _FakeMounts(fail_umount=True)
-    monkeypatch.setattr(worktreesimage, "_run", failing.run)
+    failing.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "_sleep", lambda seconds: None)
     with pytest.raises(OSError):
         cli._remove_slot_directory(config, slot_path)
@@ -518,7 +552,7 @@ def test_remove_refuses_when_the_bind_unmount_fails_and_a_retry_finishes(
     assert slot_path.is_dir() and (mount_dir / "s1").is_dir()
     assert worktreesimage.load_binds(control) == {"s1": "s1"}
 
-    monkeypatch.setattr(worktreesimage, "_run", _FakeMounts().run)
+    _FakeMounts().install(monkeypatch)
     cli._remove_slot_directory(config, slot_path)
     assert not slot_path.exists() and not (mount_dir / "s1").exists()
     assert worktreesimage.load_binds(control) == {}
@@ -547,10 +581,10 @@ def test_bind_creates_private_on_every_peer_view(
     slot_path = config.worktrees / "s1"
     mirror = tmp_path / "mirror" / "s1"
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [_bind_entry(slot_path), _bind_entry(mirror)]
+        slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(slot_path), _bind_entry(mirror)]
     )
 
     worktreesimage.bind_slot(control, mount_dir, "s1", slot_path)
@@ -584,7 +618,7 @@ def test_unmount_bind_takes_deleted_peer_views_and_leaves_live_binds(
         ),
     ]
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: table)
 
     worktreesimage.unmount_bind(target)
@@ -613,11 +647,11 @@ def test_ensure_binds_privatizes_an_existing_shared_bind(
         {"s1": worktreesimage.BindRecord(subvolume="s1", target=str(canonical))},
     )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(
         slotimage,
         "mount_table",
-        lambda: [
+        lambda mountinfo=None: [
             _bind_entry(canonical, "shared:42"),
             _bind_entry(mirror, "shared:42"),
         ],
@@ -659,8 +693,8 @@ def test_ensure_binds_skips_a_journaled_removal(
         encoding="utf-8",
     )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
+    fake.install(monkeypatch)
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: [])
 
     assert worktreesimage.ensure_binds(control, mount_dir, config.worktrees) == []
     assert fake.calls == []
@@ -686,8 +720,8 @@ def test_unmount_busy_names_the_holding_pid_and_unit(
         "0::/system.slice/holder-crash.service\n", encoding="utf-8"
     )
     fake = _FakeMounts(fail_umount=True)
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [_bind_entry(target)])
+    fake.install(monkeypatch)
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(target)])
     waits: list[float] = []
 
     with pytest.raises(
@@ -725,7 +759,7 @@ def test_unmount_busy_clears_on_a_bounded_retry(
 
     busy = _BusyTwice()
     monkeypatch.setattr(worktreesimage, "_run", busy.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [_bind_entry(target)])
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(target)])
     waits: list[float] = []
 
     worktreesimage.unmount_bind(target, sleeper=waits.append)
@@ -772,8 +806,8 @@ def test_unmount_busy_names_holder_pid_comm_namespace_and_unit(
     proc.mkdir()
     _holder_proc(proc, target, start_epoch=500.0, comm="old-svc")
     fake = _FakeMounts(fail_umount=True)
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [_bind_entry(target)])
+    fake.install(monkeypatch)
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(target)])
 
     with pytest.raises(worktreesimage.WorktreesImageError) as raised:
         worktreesimage.unmount_bind(
@@ -813,7 +847,7 @@ def test_unmount_transient_holder_disappearing_on_recheck_retries(
 
     busy = _BusyWhileHeld()
     monkeypatch.setattr(worktreesimage, "_run", busy.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [_bind_entry(target)])
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(target)])
     waits: list[float] = []
 
     def vanish(_seconds: float) -> None:
@@ -841,8 +875,7 @@ def test_reload_never_rebinds_a_fenced_slot_at_its_canonical_path(
     canonical = config.worktrees / "s1"
     fenced = config.worktrees / (".s1.fenced.1." + "b" * 32)
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
+    fake.install(monkeypatch)
 
     worktreesimage.save_bind_records(
         control,
@@ -880,20 +913,17 @@ def test_drop_rebound_canonical_bind(
             mount_point=point, fstype="btrfs", source="/dev/loop2", device="0:1", root=root
         )
 
-    monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [entry(canonical, "/s1"), entry(fenced, "/s1")]
-    )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
+    fake.binds[canonical] = entry(canonical, "/s1")
+    fake.binds[fenced] = entry(fenced, "/s1")
     assert cli._drop_rebound_canonical_bind(config, "s1", canonical, fenced)
     assert not canonical.exists() and fenced.is_dir()
 
     # A canonical path whose mount is not the recorded subvolume is content
     # in the way, and recovery must keep refusing.
     canonical.mkdir(parents=True)
-    monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [entry(canonical, "/other"), entry(fenced, "/s1")]
-    )
+    fake.binds[canonical] = entry(canonical, "/other")
     assert not cli._drop_rebound_canonical_bind(config, "s1", canonical, fenced)
     assert canonical.is_dir()
 
@@ -928,18 +958,12 @@ def test_finish_recognises_an_empty_fenced_bind_root(
         control,
         {"s1": worktreesimage.BindRecord(subvolume="s1", mount_id=5, target=str(fenced))},
     )
-    monkeypatch.setattr(
-        slotimage,
-        "mount_table",
-        lambda: [
-            slotimage.MountEntry(
-                mount_point=fenced, fstype="btrfs", source="/dev/loop2",
-                device="0:99", root="/s1",
-            )
-        ],
-    )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.binds[fenced] = slotimage.MountEntry(
+        mount_point=fenced, fstype="btrfs", source="/dev/loop2",
+        device="0:99", root="/s1", mount_id=5,
+    )
+    fake.install(monkeypatch)
     identity = cli.ProcessIdentity(
         pid=123, start_ticks=456, boot_id="boot", host_id="host", cgroup_path="/"
     )
@@ -1008,6 +1032,10 @@ def test_finish_recognises_an_empty_fenced_bind_root(
     worktreesimage.save_bind_records(
         control,
         {"s1": worktreesimage.BindRecord(subvolume="s1", mount_id=5, target=str(fenced))},
+    )
+    fake.binds[fenced] = slotimage.MountEntry(
+        mount_point=fenced, fstype="btrfs", source="/dev/loop2",
+        device="0:99", root="/s1", mount_id=5,
     )
     vcs = cli._GitVcs()
     assert cli._git_removal_finished_at_bind_root(config, "s1", checkout, fenced, vcs)
@@ -1123,17 +1151,15 @@ def test_create_guard_allows_mounted_and_disabled(tmp_path: Path) -> None:
 def _bind_worker(control: str, mount_dir: str, slots_dir: str, slot: str, rounds: int) -> None:
     """One concurrent writer: fake mounts, real record file and flock."""
 
-    def fake_run(
-        argv: list[str], *, sudo: bool = False, timeout: float | None = None
-    ) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(argv, 0, "", "")
+    fake = _FakeMounts()
 
     def fake_mount_id(
         mount_point: Path, mountinfo: Path = Path("/proc/self/mountinfo")
     ) -> int | None:
         return 4242
 
-    worktreesimage._run = fake_run
+    worktreesimage._run = fake.run
+    slotimage.mount_table = fake.table
     worktreesimage.mount_id_at = fake_mount_id
     control_path, mount_path = Path(control), Path(mount_dir)
     slot_path = Path(slots_dir) / slot
@@ -1212,15 +1238,11 @@ def test_unchanged_records_are_not_rewritten(
     (mount_dir / "s1").mkdir(parents=True)
     slots_dir = tmp_path / "slots"
     target = slots_dir / "s1"
-    monkeypatch.setattr(
-        slotimage,
-        "mount_table",
-        lambda: [
-            slotimage.MountEntry(mount_point=target, fstype="btrfs", source="/dev/loop0")
-        ],
-    )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.extra_entries = [
+        slotimage.MountEntry(mount_point=target, fstype="btrfs", source="/dev/loop0")
+    ]
+    fake.install(monkeypatch)
     assert worktreesimage.ensure_binds(control, mount_dir, slots_dir) == []
     assert fake.calls == []
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
@@ -1248,8 +1270,7 @@ def test_ensure_binds_skips_a_record_whose_subvolume_is_gone(
         },
     )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
+    fake.install(monkeypatch)
     actions = worktreesimage.ensure_binds(control, mount_dir, slots_dir)
     assert actions == ["bound slot ok from the worktrees image"]
     assert not (slots_dir / "gone").exists()
@@ -1283,7 +1304,7 @@ def _doubled_setup(
         },
     )
     table = list(layers)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: list(table))
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: list(table))
 
     def top_id() -> int | None:
         ordered = worktreesimage._ordered_stack(
@@ -1516,7 +1537,7 @@ def test_ensure_binds_never_collapses_on_config_load(
         },
     )
     table = [_bind_entry(canonical), _bind_entry(canonical)]
-    monkeypatch.setattr(slotimage, "mount_table", lambda: list(table))
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: list(table))
     calls: list[list[str]] = []
     monkeypatch.setattr(
         worktreesimage, "_run", lambda argv, sudo=False: calls.append(list(argv))
@@ -1654,7 +1675,9 @@ def test_collapse_binds_reports_earlier_progress_when_a_later_slot_fails(
     ]
     reads = {"count": 0}
 
-    def table_read() -> list[slotimage.MountEntry]:
+    def table_read(
+        mountinfo: Path = Path("/proc/self/mountinfo"),
+    ) -> list[slotimage.MountEntry]:
         reads["count"] += 1
         if reads["count"] > 4:
             raise slotimage.ImageError("mount table vanished")
@@ -1705,7 +1728,7 @@ def test_ensure_binds_skips_the_lock_when_everything_is_mounted(
         },
     )
     monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [_bind_entry(canonical)]
+        slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(canonical)]
     )
 
     def fail_if_locked(*args: object, **kwargs: object) -> object:
@@ -1771,7 +1794,7 @@ def test_ensure_image_mounted_mounts_under_the_records_lock(
                 os.close(descriptor)
 
     monkeypatch.setattr(worktreesimage, "_run", run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: [])
     monkeypatch.setattr(
         worktreesimage, "apply_quota_mode", lambda *args, **kwargs: None
     )
@@ -1820,7 +1843,7 @@ def test_concurrent_ensure_binds_binds_exactly_once(
             table.append(_bind_entry(canonical))
 
     monkeypatch.setattr(worktreesimage, "_run", run)
-    monkeypatch.setattr(slotimage, "mount_table", lambda: list(table))
+    monkeypatch.setattr(slotimage, "mount_table", lambda mountinfo=None: list(table))
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     errors: list[BaseException] = []
 
@@ -2246,20 +2269,23 @@ def test_git_signature_catches_head_and_status_differences(
     assert worktreesimage.git_state_signature(slot) != worktreesimage.git_state_signature(copied)
 
 
-class _FakeBtrfs:
+class _FakeBtrfs(_FakeMounts):
     """Fake privileged commands over real directories (create/mount/delete)."""
-
-    def __init__(self) -> None:
-        self.calls: list[list[str]] = []
 
     def run(
         self, argv: list[str], *, sudo: bool = False
     ) -> subprocess.CompletedProcess[str]:
-        self.calls.append(list(argv))
         if argv[:3] == ["btrfs", "subvolume", "create"]:
+            self.calls.append(list(argv))
             Path(argv[3]).mkdir(parents=True, exist_ok=True)
-        elif argv[:3] == ["btrfs", "subvolume", "delete"]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:3] == ["btrfs", "subvolume", "delete"]:
+            self.calls.append(list(argv))
             shutil.rmtree(argv[3])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:1] in (["mount"], ["umount"]):
+            return super().run(argv, sudo=sudo)
+        self.calls.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
 
@@ -2278,7 +2304,7 @@ def test_remove_refuses_before_deleting_when_content_sits_beneath(
         {"s1": worktreesimage.BindRecord(subvolume="s1", target=str(slot_path))},
     )
     fake = _FakeBtrfs()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 9)
     with pytest.raises(OSError, match="beneath the worktrees-image bind"):
         cli._remove_slot_directory(config, slot_path)
@@ -2303,7 +2329,7 @@ def test_binds_migrate_reclaims_the_original(
 
     root = _image_project(tmp_path)
     fake = _FakeBtrfs()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 9)
     monkeypatch.setattr(worktreesimage, "ensure_image_mounted", lambda *a: None)
     monkeypatch.setattr(worktreesimage, "ensure_binds", lambda *a: [])
@@ -2547,6 +2573,9 @@ class _FakeQuotaHost:
         self.simple = simple
         self.simple_supported = simple_supported
 
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(worktreesimage, "_run", self.run)
+
     def run(
         self, argv: list[str], *, sudo: bool = False
     ) -> subprocess.CompletedProcess[str]:
@@ -2622,7 +2651,7 @@ def test_direct_ensure_binds_reads_and_writes_no_records(
     worktreesimage.save_binds(control, {"s1": "s1"})
     before = (control / worktreesimage.RECORD_NAME).read_bytes()
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     settings = worktreesimage.WorktreesImageSettings(
         relative_path="wt.img", size_bytes=2 * GIB, mount_at="worktrees_dir"
     )
@@ -2642,14 +2671,14 @@ def test_direct_state_and_status_classify_the_slots_directory(
     config.worktrees.mkdir(parents=True)
     (config.worktrees / "s1").mkdir()
     monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [_entry(config.worktrees, "btrfs")]
+        slotimage, "mount_table", lambda mountinfo=None: [_entry(config.worktrees, "btrfs")]
     )
     assert (
         worktreesimage.current_state(config.root, config.worktrees, config.worktrees_image)
         == worktreesimage.MOUNTED
     )
     fake = _FakeQuotaHost(enabled=True, simple=True)
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     report = worktreesimage.status_report(
         config.root, config.worktrees, config.worktrees_image
     )
@@ -2808,9 +2837,9 @@ def test_validate_bind_ensure_and_unmount_use_one_bind(
     slots.mkdir(parents=True)
     fake = _FakeMounts()
     mounted: list[Path] = []
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [slotimage.MountEntry(mount_point=p, fstype="btrfs", source="/dev/loop0") for p in mounted]
+        slotimage, "mount_table", lambda mountinfo=None: [slotimage.MountEntry(mount_point=p, fstype="btrfs", source="/dev/loop0") for p in mounted]
     )
     orig_run = fake.run
 
@@ -2843,7 +2872,7 @@ def test_direct_fence_renames_plainly_and_remove_deletes_the_subvolume(
     slot_path = config.worktrees / "s1"
     slot_path.mkdir(parents=True)
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "is_subvolume", lambda path: path.is_dir())
     monkeypatch.setattr(cli, "_DIRECT_WORKTREES_IMAGE_ROOT", None)
     cli._refresh_worktrees_bind_mounts(config)
@@ -3013,22 +3042,71 @@ class _FakeLayoutHost:
         self.calls: list[list[str]] = []
         self.mount_dir = mount_dir
         self.slots_dir = slots_dir
+        self.binds: dict[Path, slotimage.MountEntry] = {}
+        self.image_mounted = True
+
+    def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(worktreesimage, "_run", self.run)
+        monkeypatch.setattr(slotimage, "mount_table", self.table)
+
+    def table(
+        self, mountinfo: Path = Path("/proc/self/mountinfo")
+    ) -> list[slotimage.MountEntry]:
+        entries = list(self.binds.values())
+        if self.image_mounted:
+            entries.append(
+                slotimage.MountEntry(
+                    mount_point=self.mount_dir,
+                    fstype="btrfs",
+                    source="/dev/loop1",
+                    device="0:41",
+                    root="/",
+                )
+            )
+        return entries
 
     def run(
         self, argv: list[str], *, sudo: bool = False
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         ok = subprocess.CompletedProcess(argv, 0, "", "")
+        if argv[:2] == ["mount", "--bind"]:
+            target = Path(argv[3])
+            self.binds[target] = slotimage.MountEntry(
+                mount_point=target,
+                fstype="btrfs",
+                source="/dev/loop1",
+                device="0:41",
+                root=f"/{Path(argv[2]).name}",
+                propagation="shared:99",
+            )
+            return ok
+        if argv[:2] == ["mount", "--make-private"]:
+            target = Path(argv[2])
+            entry = self.binds.get(target)
+            if entry is not None:
+                self.binds[target] = dataclasses.replace(entry, propagation="")
+            return ok
         if argv[:1] == ["mount"] and "--bind" not in argv:
             point = Path(argv[-1])
+            self.image_mounted = True
             if point == self.slots_dir:
                 for entry in list(self.mount_dir.iterdir()):
                     entry.rename(self.slots_dir / entry.name)
+                self.binds = {
+                    self.slots_dir / path.name: dataclasses.replace(
+                        entry, mount_point=self.slots_dir / path.name
+                    )
+                    for path, entry in self.binds.items()
+                }
             return ok
         if argv[:1] in (["mount"], ["chown"]):
             return ok
         if argv[:1] == ["umount"]:
             point = Path(argv[-1])
+            self.binds.pop(point, None)
+            if point in (self.slots_dir, self.mount_dir):
+                self.image_mounted = False
             if point == self.slots_dir and self.slots_dir.is_dir():
                 for entry in list(self.slots_dir.iterdir()):
                     if entry.name != worktreesimage.VALIDATE_SUBDIR:
@@ -3090,10 +3168,9 @@ def test_migrate_layout_round_trip_with_fake_mounts(
         {"s1": worktreesimage.BindRecord(subvolume="s1", target=str(slot_path))},
     )
     fake = _FakeLayoutHost(mount_dir, config.worktrees)
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 99)
     monkeypatch.setattr(worktreesimage, "is_subvolume", lambda path: path.is_dir())
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
     locked: list[str] = []
     monkeypatch.setattr(
         imagecmd, "_lock_slot_checkouts", lambda cfg, slot, slot_type: locked.append(slot)
@@ -3190,10 +3267,9 @@ def test_migrate_layout_with_archived_validate_rows(
     cli._atomic_write_json(cli._archive_path(config), archive)
     assert cli._load_archive(config).records[0]["slot"] == "v-old"
     fake = _FakeLayoutHost(mount_dir, config.worktrees)
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 99)
     monkeypatch.setattr(worktreesimage, "is_subvolume", lambda path: path.is_dir())
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
     monkeypatch.setattr(
         imagecmd, "_lock_slot_checkouts", lambda cfg, slot, slot_type: None
     )
@@ -3445,11 +3521,11 @@ def _reclaim_setup(
         },
     )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     # Namespace B's view: every recorded bind target is unmounted
-    # (namespace A's reclaimer unmounted it there).
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
+    # (namespace A's reclaimer unmounted it there). The fake table
+    # starts empty and gains each bind as ensure_binds creates it.
     return control, mount_dir, slots_dir, fake
 
 
@@ -3488,7 +3564,7 @@ def test_ensure_binds_does_not_privatise_a_slot_under_reclaim(
 ) -> None:
     control, mount_dir, slots_dir, fake = _reclaim_setup(tmp_path, monkeypatch)
     monkeypatch.setattr(
-        slotimage, "mount_table", lambda: [_bind_entry(slots_dir / "s1", "shared:42")]
+        slotimage, "mount_table", lambda mountinfo=None: [_bind_entry(slots_dir / "s1", "shared:42")]
     )
     before = _record_identity(control)
     with worktreesimage.hold_reclaim_marker(control, "s1", writer="test reclaimer"):
@@ -3547,12 +3623,12 @@ def test_read_only_commands_never_rebind_a_slot_under_reclaim(
         device="0:999",
         root="/",
     )
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [image_mount])
     monkeypatch.setattr(slotimage, "ensure_all_mounted", lambda *a, **k: ([], []))
     monkeypatch.setattr(cli, "_OWNED_REPRESENTATION_MOUNTS", frozenset())
     monkeypatch.setattr(worktreesimage, "quota_mode_at", lambda *a, **k: "none")
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.extra_entries = [image_mount]
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 777)
     project = ["--project-root", str(root), "--machine", "node-a"]
     before = _record_identity(control)
@@ -3753,7 +3829,7 @@ def test_a_failed_unbind_removes_its_marker_and_keeps_the_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     control, mount_dir, slots_dir, _fake = _reclaim_setup(tmp_path, monkeypatch)
-    monkeypatch.setattr(worktreesimage, "_run", _FakeMounts(fail_umount=True).run)
+    _FakeMounts(fail_umount=True).install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "_sleep", lambda seconds: None)
     # The busy-holder scan reads a fixture process tree (empty), never
     # the host's: scanning every process on a loaded host takes minutes.
@@ -3766,7 +3842,7 @@ def test_a_failed_unbind_removes_its_marker_and_keeps_the_record(
     assert set(worktreesimage.load_bind_records(control)) == {"s1"}
     # The reclaim was abandoned, so binds behave as before.
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     assert worktreesimage.ensure_binds(control, mount_dir, slots_dir) == [
         "bound slot s1 from the worktrees image"
     ]
@@ -3820,7 +3896,7 @@ def test_remove_abandoned_for_content_beneath_releases_its_marker(
         {"s1": worktreesimage.BindRecord(subvolume="s1", mount_id=5, target=str(slot_path))},
     )
     fake = _FakeMounts()
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 778)
     with pytest.raises(OSError, match="content sits beneath"):
         cli._remove_slot_directory(config, slot_path)
@@ -4042,10 +4118,9 @@ def test_a_failed_layout_switch_puts_back_only_the_records_it_dropped(
         )
     worktreesimage.save_bind_records(control, records)
     fake = _FakeLayoutHost(mount_dir, config.worktrees)
-    monkeypatch.setattr(worktreesimage, "_run", fake.run)
+    fake.install(monkeypatch)
     monkeypatch.setattr(worktreesimage, "mount_id_at", lambda point: 99)
     monkeypatch.setattr(worktreesimage, "is_subvolume", lambda path: path.is_dir())
-    monkeypatch.setattr(slotimage, "mount_table", lambda: [])
     real_mount_image = worktreesimage.mount_image
     held = contextlib.ExitStack()
     failed: list[Path] = []
@@ -4108,7 +4183,7 @@ def test_run_wraps_privileged_commands_in_host_namespace(monkeypatch) -> None:
 
 
 def test_host_mount_table_reads_host_namespace(monkeypatch) -> None:
-    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
+    monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: False)
     host_entries = [object()]
     seen: list[str] = []
 
@@ -4119,6 +4194,101 @@ def test_host_mount_table_reads_host_namespace(monkeypatch) -> None:
     monkeypatch.setattr(worktreesimage.slotimage, "mount_table", fake_table)
     assert worktreesimage.host_mount_table() is host_entries
     assert seen == ["/proc/1/mountinfo"]
-    monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: True)
+    monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: True)
     worktreesimage.host_mount_table()
     assert seen[-1] == "/proc/self/mountinfo"
+
+
+def test_namespace_state_survives_eacces_on_pid1_link(monkeypatch) -> None:
+    """Agent shells cannot readlink /proc/1/ns/mnt; root IDs decide."""
+
+    def denied(path: str) -> str:
+        if "1" in path.split("/"):
+            raise PermissionError(13, "Permission denied")
+        return "mnt:[4026531840]"
+
+    monkeypatch.setattr(worktreesimage.os, "readlink", denied)
+    roots = {"/proc/self/mountinfo": 14957, "/proc/1/mountinfo": 41}
+    monkeypatch.setattr(
+        worktreesimage, "_root_mount_id", lambda path: roots[str(path)]
+    )
+    assert worktreesimage._mount_namespace_state() is False
+    assert worktreesimage._in_host_mount_namespace() is False
+    roots["/proc/self/mountinfo"] = 41
+    assert worktreesimage._mount_namespace_state() is True
+    roots["/proc/1/mountinfo"] = None
+    assert worktreesimage._mount_namespace_state() is None
+    assert worktreesimage._in_host_mount_namespace() is False
+
+
+def test_host_mount_table_refuses_when_host_unreadable(monkeypatch) -> None:
+    monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: None)
+
+    def unreadable(path=Path("/proc/self/mountinfo")):
+        raise slotimage.ImageError("no table")
+
+    monkeypatch.setattr(worktreesimage.slotimage, "mount_table", unreadable)
+    with pytest.raises(worktreesimage.WorktreesImageError, match="host mount table"):
+        worktreesimage.host_mount_table()
+
+
+def test_run_wraps_privileged_when_namespace_indeterminate(monkeypatch) -> None:
+    seen: list[tuple] = []
+
+    def fake_run(argv, **kwargs):
+        seen.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: None)
+    monkeypatch.setattr(worktreesimage.privexec, "refusal", lambda *a, **k: None)
+    monkeypatch.setattr(worktreesimage.subprocess, "run", fake_run)
+    worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
+    assert seen[0][:8] == (
+        "systemd-run",
+        "--user",
+        "--wait",
+        "--pipe",
+        "--collect",
+        "-p",
+        "PrivateMounts=no",
+        "--",
+    )
+
+
+def test_bind_private_verifies_host_privacy(monkeypatch, tmp_path: Path) -> None:
+    target = tmp_path / "slot"
+    target.mkdir()
+    source = tmp_path / "subvol"
+    source.mkdir()
+    runs: list[tuple] = []
+
+    def fake_run(argv, sudo=False, timeout=None):
+        runs.append(tuple(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(worktreesimage, "_run", fake_run)
+    shared = slotimage.MountEntry(
+        mount_point=target, fstype="btrfs", source="/dev/loop1",
+        device="0:41", root="/slot", propagation="shared:1129",
+    )
+    monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: [shared])
+    with pytest.raises(worktreesimage.WorktreesImageError, match="still shared"):
+        worktreesimage._bind_private(source, target)
+    assert ("umount", str(target)) in runs
+
+    runs.clear()
+    monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: [])
+    with pytest.raises(
+        worktreesimage.WorktreesImageError, match="not visible in the host"
+    ):
+        worktreesimage._bind_private(source, target)
+    assert ("umount", str(target)) in runs
+
+    runs.clear()
+    private = slotimage.MountEntry(
+        mount_point=target, fstype="btrfs", source="/dev/loop1",
+        device="0:41", root="/slot", propagation="",
+    )
+    monkeypatch.setattr(worktreesimage, "host_mount_table", lambda: [private])
+    worktreesimage._bind_private(source, target)
+    assert ("umount", str(target)) not in runs

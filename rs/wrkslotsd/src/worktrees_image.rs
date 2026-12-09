@@ -907,6 +907,55 @@ pub(crate) fn peer_views(target: &Path, entries: &[MountEntry]) -> Vec<PathBuf> 
     views
 }
 
+/// Prove a fresh bind present and private in one host table:
+/// the mount must show at `target`, and no view of it may still
+/// carry a shared peer group. Mirrors Python `_verify_bind_private`.
+pub(crate) fn verify_bind_private(
+    target: &Path,
+    entries: &[MountEntry],
+) -> std::result::Result<(), String> {
+    let Some(_top) = crate::image_mounts::top_entry(target, entries) else {
+        return Err(format!(
+            "bind at {} is not visible in the host mount namespace",
+            target.display()
+        ));
+    };
+    for view in peer_views(target, entries) {
+        if let Some(top) = crate::image_mounts::top_entry(&view, entries) {
+            if top.propagation.contains("shared:") {
+                return Err(format!(
+                    "bind at {} is still shared in the host mount namespace ({}); refusing to leave a shared slot bind",
+                    view.display(),
+                    top.propagation
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Post-bind host verification through the runner: a runner with a
+/// live table proves the bind; on any doubt the bind comes down.
+fn verify_bind_after(
+    runner: &dyn crate::image_ops::PrivilegedRunner,
+    target: &Path,
+    command: &str,
+) -> std::result::Result<(), HandlerOutcome> {
+    let Some(entries) = runner.live_host_entries() else {
+        return Ok(());
+    };
+    let verdict = entries.and_then(|entries| verify_bind_private(target, &entries));
+    if let Err(message) = verdict {
+        let undo = spec(sudo_argv(&[
+            "umount".to_string(),
+            target.to_string_lossy().into_owned(),
+        ]));
+        let _ = runner.run(&undo);
+        return Err(wt_refusal_for(&message, command));
+    }
+    Ok(())
+}
+
 /// `mount --make-private` for `target` and every peer view (#1733).
 /// Private, not slave: nothing outside wrkslots legitimately needs
 /// mounts to propagate into a slot bind.
@@ -2033,6 +2082,9 @@ pub(crate) fn wt_mount(
                     return outcome;
                 }
             }
+            if let Err(outcome) = verify_bind_after(runner, &target, "worktrees-image") {
+                return outcome;
+            }
             let recorded = BindRecord {
                 subvolume: record.subvolume.clone(),
                 mount_id: mount_id(&target),
@@ -2484,6 +2536,24 @@ pub(crate) fn wt_migrate(
         let _ = runner.run(&delete);
         return outcome;
     }
+    if let Err(outcome) = verify_bind_after(runner, slot_path, "migrate") {
+        if slot_path.is_dir()
+            && std::fs::read_dir(slot_path)
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false)
+        {
+            let _ = std::fs::remove_dir(slot_path);
+        }
+        let _ = std::fs::rename(&displaced, slot_path);
+        let delete = spec(sudo_argv(&[
+            "btrfs".to_string(),
+            "subvolume".to_string(),
+            "delete".to_string(),
+            subvolume.to_string_lossy().into_owned(),
+        ]));
+        let _ = runner.run(&delete);
+        return outcome;
+    }
     let recorded = BindRecord {
         subvolume: slot.to_string(),
         mount_id: mount_id(slot_path),
@@ -2813,6 +2883,25 @@ mod tests {
         let unmounted = wt_unmount(&ctx, Some(settings), &fake);
         assert_eq!(unmounted.exit, 0);
         std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn verify_bind_private_refuses_missing_and_shared() {
+        let target = Path::new("/slots/s1");
+        assert!(verify_bind_private(target, &[]).is_err());
+        let entry = |propagation: &str| MountEntry {
+            mount_point: target.to_path_buf(),
+            fstype: "btrfs".to_string(),
+            source: "/dev/loop1".to_string(),
+            device: "0:41".to_string(),
+            root: "/s1".to_string(),
+            propagation: propagation.to_string(),
+            options: String::new(),
+        };
+        let shared = verify_bind_private(target, &[entry("shared:1129")]).unwrap_err();
+        assert!(shared.contains("still shared"), "{shared}");
+        assert!(verify_bind_private(target, &[entry("")]).is_ok());
+        assert!(verify_bind_private(target, &[entry("master:8")]).is_ok());
     }
 
     #[test]
