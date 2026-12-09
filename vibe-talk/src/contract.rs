@@ -657,6 +657,33 @@ pub struct SearchResponse {
     pub untrusted_content_notice: &'static str,
 }
 
+/// One person in a [`MentionPeopleResponse`] (`#2870`).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MentionPerson {
+    /// The account a mention names.
+    pub id: String,
+    /// Its display name at its most recent activity. UNTRUSTED: chosen by the person it names.
+    pub name: String,
+    /// The provider flagged it a bot where it spoke.
+    pub bot: bool,
+    /// When it last spoke or was mentioned, provider milliseconds.
+    pub last_active_ms: i64,
+}
+
+/// `GET /api/v1/channels/{id}/mention-people` (`#2870
+/// vibe-talk-mention-people-read`): everyone who authored a cached message in
+/// the channel, plus everyone a cached mention names, most recently active
+/// first, at most 500, reader-owned accounts out. Cache alone, no provider
+/// call; `available` is false (and the list empty) where the copy may not be
+/// aggregated, so the page keeps its held authors.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MentionPeopleResponse {
+    /// Whether the cache could answer under its gates.
+    pub available: bool,
+    /// The people, most recently active first.
+    pub people: Vec<MentionPerson>,
+}
+
 /// One label in `GET /api/v1/labels` (`#1825 vibe-talk-hashtag-labels`).
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct LabelCount {
@@ -2671,6 +2698,8 @@ fn roots(generator: &mut schemars::SchemaGenerator) -> Vec<schemars::Schema> {
         generator.subschema_for::<ShortRefResponse>(),
         // `#2848 cache-miss-at-once`. Appended, for the same reason.
         generator.subschema_for::<LiveThreadsEvent>(),
+        // `#2870 vibe-talk-mention-people-read`. Appended, for the same reason.
+        generator.subschema_for::<MentionPeopleResponse>(),
     ]
 }
 

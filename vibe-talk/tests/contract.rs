@@ -21,15 +21,16 @@ use vibe_talk::contract::{
     DeleteComposerDraftRequest, DraftMention, DraftScope, LabelCount, LabelGroupRequest,
     LabelGroupsResponse, LabelsResponse, LiveDeleteEvent, LiveDelivery, LiveLabelsEvent,
     LiveMessageEvent, LiveOlderEvent, LiveResetEvent, LiveSummariesHealthEvent, LiveThreadsEvent,
-    MessageCacheHistory, MessageCacheRequest, MessageCacheStatus, MessageLabelChangeResponse,
-    MessageLabelRequest, MessageLabelsResponse, MessagesResponse, NoiseRules, PendingPost,
-    PendingPostResponse, PinChangeResponse, PinnedThreadsResponse, PinsResponse, ProposalSettled,
-    ProviderDescription, ReplayUnavailable, ReplyDismissals, SearchResponse, SearchScope,
-    ShortRefResponse, ThreadLayoutEntry, ThreadLayoutFlags, ThreadLayoutResponse,
-    ThreadPinChangeResponse, ThreadPinsResponse, TimelineAround, TimelineResponse, TokenScope,
-    TranscriptRole, TranscriptThreadInfo, TranscriptsResponse, UpstreamClearAttemptView,
-    UpstreamClearNowOutcome, UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame,
-    VibeTalkV1ServerFrame, VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
+    MentionPeopleResponse, MentionPerson, MessageCacheHistory, MessageCacheRequest,
+    MessageCacheStatus, MessageLabelChangeResponse, MessageLabelRequest, MessageLabelsResponse,
+    MessagesResponse, NoiseRules, PendingPost, PendingPostResponse, PinChangeResponse,
+    PinnedThreadsResponse, PinsResponse, ProposalSettled, ProviderDescription, ReplayUnavailable,
+    ReplyDismissals, SearchResponse, SearchScope, ShortRefResponse, ThreadLayoutEntry,
+    ThreadLayoutFlags, ThreadLayoutResponse, ThreadPinChangeResponse, ThreadPinsResponse,
+    TimelineAround, TimelineResponse, TokenScope, TranscriptRole, TranscriptThreadInfo,
+    TranscriptsResponse, UpstreamClearAttemptView, UpstreamClearNowOutcome,
+    UpstreamClearNowResponse, UpstreamClearState, VibeTalkV1ClientFrame, VibeTalkV1ServerFrame,
+    VoicePostPrefix, VoicePromptSettings, VoiceSend, VoiceSettings,
 };
 use vibe_talk::contract::{ChannelHistoryState, HistoryModeChoice, HistoryModeRequest};
 use vibe_talk::contract::{PromptDelivery, PromptTransport, SessionPrompt};
@@ -1757,6 +1758,16 @@ fn samples() -> Value {
                 transcripts: Vec::new(),
                 untrusted_content_notice: "third-party text",
             }),
+        ],
+        "MentionPeopleResponse": [
+            to(&MentionPeopleResponse {
+                available: true,
+                people: vec![
+                    MentionPerson { id: "222".into(), name: "Bo".into(), bot: true, last_active_ms: 1_790_000_000_000 },
+                    MentionPerson { id: "333".into(), name: "Cy Silent".into(), bot: false, last_active_ms: 1_789_000_000_000 },
+                ],
+            }),
+            to(&MentionPeopleResponse { available: false, people: Vec::new() }),
         ],
         "SearchResponse": [
             to(&SearchResponse {

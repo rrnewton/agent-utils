@@ -5098,6 +5098,14 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           return json(200, { deleted: true });
         }
       }
+      // `#2870`: the cache's mentionable people; unavailable unless a test
+      // gives the page some (`page.mentionPeople`).
+      if (/^\/api\/v1\/channels\/[^/]+\/mention-people$/.test(String(path))) {
+        page.mentionPeopleReads = (page.mentionPeopleReads || 0) + 1;
+        return json(200, page.mentionPeople
+          ? { available: true, people: page.mentionPeople }
+          : { available: false, people: [] });
+      }
       throw new Error(`the page fetched ${path}, which this fixture does not serve`);
     },
   };

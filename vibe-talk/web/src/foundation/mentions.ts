@@ -37,6 +37,8 @@ export interface MentionCensusEntry {
   readonly id: string;
   readonly name: string;
   readonly bot: boolean;
+  /** When they last spoke or were mentioned, where the server's cache says (`#2870`). */
+  readonly lastActiveMs?: number;
 }
 
 /** The `@` token being typed at a caret: where its `@` stands, and the partial name after it. */
@@ -193,7 +195,7 @@ export function mentionCandidatesFrom(
   const byId = new Map<string, MentionCandidate>();
   for (const entry of census) {
     if (!entry.id || !entry.name || excluded.has(entry.id)) continue;
-    byId.set(entry.id, { id: entry.id, name: entry.name, bot: entry.bot, inThread: false, lastSpokeMs: 0, spokeCount: 0 });
+    byId.set(entry.id, { id: entry.id, name: entry.name, bot: entry.bot, inThread: false, lastSpokeMs: entry.lastActiveMs ?? 0, spokeCount: 0 });
   }
   for (const message of messages) {
     if (!message.authorId || !message.author || excluded.has(message.authorId)) continue;

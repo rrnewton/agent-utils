@@ -10724,6 +10724,29 @@ application.track(mountReplyBox({
 // posts to a channel (web/src/view/composer `mountMentionPopup`). Candidates are the authors
 // of the messages held for the box's channel, widened by the census of everyone seen there,
 // less the reader's own accounts; the picks are kept by the box's draft key.
+// `#2870 vibe-talk-mention-people-read`: who the server's cache knows in a channel
+// (authors and silent mentioned people), read once per channel a minute at most and
+// merged under the held messages, so the popup opens instantly and offline from held
+// messages alone where the read is unavailable or an older server has none.
+const mentionPeopleHeld = new Map();
+function mentionPeopleFor(channel) {
+  const key = String(channel);
+  const held = mentionPeopleHeld.get(key);
+  if (!held || Date.now() - held.at >= 60_000) {
+    mentionPeopleHeld.set(key, { at: Date.now(), people: held?.people || [] });
+    apiDecoded("MentionPeopleResponse", `/api/v1/channels/${encodeURIComponent(key)}/mention-people`)
+      .then((answer) => {
+        if (answer?.available) {
+          mentionPeopleHeld.set(key, { at: Date.now(), people: answer.people || [] });
+          for (const [box, popup] of mentionPopups) {
+            if (document.activeElement === box) popup.refresh();
+          }
+        }
+      })
+      .catch(() => { /* Held authors alone, exactly as #2859 delivered. */ });
+  }
+  return mentionPeopleHeld.get(key)?.people || [];
+}
 function mentionCandidatesFor(channel, threadId) {
   if (!channel) return [];
   const canon = channelStore.current();
@@ -10748,7 +10771,13 @@ function mentionCandidatesFor(channel, threadId) {
     }
   }
   const held = [...byId.values()];
-  const census = Object.entries(whoIsWho.seenIn(channel)).map(([id, who]) => ({ id, name: who.name, bot: who.bot }));
+  const census = [
+    ...Object.entries(whoIsWho.seenIn(channel)).map(([id, who]) => ({ id, name: who.name, bot: who.bot })),
+    ...mentionPeopleFor(channel).map((person) => ({
+      id: String(person.id), name: String(person.name), bot: person.bot === true,
+      lastActiveMs: Number(person.last_active_ms) || 0,
+    })),
+  ];
   const excluded = new Set();
   for (const id of [...held.map((message) => String(message.author_id)), ...census.map((entry) => entry.id)]) {
     if (whoIsWho.isOwnerId(id) || whoIsWho.isSelfId(id)) excluded.add(id);

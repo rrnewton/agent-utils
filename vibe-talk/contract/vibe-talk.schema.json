@@ -2376,6 +2376,56 @@
       ],
       "type": "object"
     },
+    "MentionPeopleResponse": {
+      "description": "`GET /api/v1/channels/{id}/mention-people` (`#2870\nvibe-talk-mention-people-read`): everyone who authored a cached message in\nthe channel, plus everyone a cached mention names, most recently active\nfirst, at most 500, reader-owned accounts out. Cache alone, no provider\ncall; `available` is false (and the list empty) where the copy may not be\naggregated, so the page keeps its held authors.",
+      "properties": {
+        "available": {
+          "description": "Whether the cache could answer under its gates.",
+          "type": "boolean"
+        },
+        "people": {
+          "description": "The people, most recently active first.",
+          "items": {
+            "$ref": "#/$defs/MentionPerson"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "available",
+        "people"
+      ],
+      "type": "object"
+    },
+    "MentionPerson": {
+      "description": "One person in a [`MentionPeopleResponse`] (`#2870`).",
+      "properties": {
+        "bot": {
+          "description": "The provider flagged it a bot where it spoke.",
+          "type": "boolean"
+        },
+        "id": {
+          "description": "The account a mention names.",
+          "type": "string"
+        },
+        "last_active_ms": {
+          "description": "When it last spoke or was mentioned, provider milliseconds.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "name": {
+          "description": "Its display name at its most recent activity. UNTRUSTED: chosen by the person it names.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "bot",
+        "last_active_ms"
+      ],
+      "type": "object"
+    },
     "Message": {
       "description": "One chat message as the rest of the server sees it.",
       "properties": {
@@ -6231,6 +6281,9 @@
     },
     {
       "$ref": "#/$defs/LiveThreadsEvent"
+    },
+    {
+      "$ref": "#/$defs/MentionPeopleResponse"
     }
   ],
   "description": "Generated from vibe-talk/src/contract.rs by `make -C vibe-talk contract`. Do not edit.",

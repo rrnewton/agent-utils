@@ -1184,6 +1184,29 @@
       "threads": []
     }
   ],
+  "MentionPeopleResponse": [
+    {
+      "available": true,
+      "people": [
+        {
+          "bot": true,
+          "id": "222",
+          "last_active_ms": 1790000000000,
+          "name": "Bo"
+        },
+        {
+          "bot": false,
+          "id": "333",
+          "last_active_ms": 1789000000000,
+          "name": "Cy Silent"
+        }
+      ]
+    },
+    {
+      "available": false,
+      "people": []
+    }
+  ],
   "Message": [
     {
       "author": "someone",

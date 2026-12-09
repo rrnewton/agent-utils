@@ -323,6 +323,10 @@ fn routes(state: AppState) -> Router {
             get(api::search_channel),
         )
         .route("/api/v1/search", get(api::search_all))
+        .route(
+            "/api/v1/channels/{channel_id}/mention-people",
+            get(api::mention_people),
+        )
         // `#1608 agent-transcripts-timeline`: the Transcripts index and one
         // agent-day's chunks — the only surface transcript threads read on.
         .route("/api/v1/transcripts", get(api::transcripts))

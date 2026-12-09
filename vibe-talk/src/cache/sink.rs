@@ -3017,6 +3017,56 @@ impl Sink {
             .ok_or(SearchRefusal::Blocked)
     }
 
+    /// The mentionable people the cache holds of `channel` (`#2870
+    /// vibe-talk-mention-people-read`), under [`Sink::search`]'s gates, checked
+    /// again after the read: an aggregation of identities never takes the stale
+    /// door. Cache alone; no provider call is made here.
+    ///
+    /// # Errors
+    ///
+    /// The first gate that refused, as [`super::search::SearchRefusal`].
+    pub fn mention_people(
+        &self,
+        channel: &ChannelId,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Result<Vec<super::MentionPerson>, super::search::SearchRefusal> {
+        use super::search::{SearchRefusal, SearchView};
+        let gate = |sink: &Self| -> Result<(Arc<MessageCache>, Route), SearchRefusal> {
+            let cache = sink
+                .cache()
+                .filter(|c| c.is_open())
+                .ok_or(SearchRefusal::NoCache)?;
+            let route = sink
+                .state
+                .routes()
+                .fills
+                .get(channel)
+                .cloned()
+                .ok_or(SearchRefusal::NotRouted)?;
+            match sink.verification(&route.key) {
+                Verification::Verified => Ok((cache, route)),
+                Verification::Suspended => Err(SearchRefusal::Suspended),
+                Verification::Mismatched => Err(SearchRefusal::AccountMismatch),
+                Verification::Unverified => Err(SearchRefusal::Unverified),
+            }
+        };
+        let (cache, route) = gate(self)?;
+        let view = if route.shape == Shape::Bridge {
+            SearchView::Flat
+        } else {
+            SearchView::All
+        };
+        let chan = ChanKey::new(route.key.clone(), channel.as_str());
+        let people = cache
+            .mention_people(&chan, view, LABEL_COUNT_BUDGET, excluded)
+            .served()
+            .ok_or(SearchRefusal::Blocked)?;
+        if gate(self)?.1.key != route.key {
+            return Err(SearchRefusal::NotRouted);
+        }
+        Ok(people)
+    }
+
     /// Why a stale newest page may be missing messages, and the instant it is
     /// complete up to (`#2847 held-gates-dated-answer`): a dropped offer newer
     /// than the listing that vouches for the head (a suspect stretch), a gap
@@ -5362,6 +5412,88 @@ mod tests {
             u64::try_from(published - 1).expect("small"),
             "everything queued was applied, and the dropped offer was not"
         );
+    }
+
+    /// `#2870 vibe-talk-mention-people-read`: silent mentioned people, bots,
+    /// no other channel, no reader-owned account, and no provider call.
+    #[tokio::test]
+    async fn mention_people_lists_the_silent_from_the_cache_alone() {
+        let dir = crate::testing::TempDir::new("sink-mention-people");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let read = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let write = ChannelId(crate::testing::WRITE_CHANNEL.to_owned());
+        let person = |channel: &ChannelId, n: i64, id: &str, name: &str, bot: bool| {
+            let mut message = big_message(channel, n, "words");
+            message.author_id = crate::model::UserId(id.to_owned());
+            message.author = name.to_owned();
+            message.author_is_bot = bot;
+            message
+        };
+        let mut ada = person(&read, 1, "111", "Ada Lovelace", false);
+        ada.mentions = vec![
+            crate::model::MentionName {
+                id: "333".to_owned(),
+                name: "Cy Silent".to_owned(),
+            },
+            crate::model::MentionName {
+                id: "111".to_owned(),
+                name: "Ada Lovelace".to_owned(),
+            },
+        ];
+        let mut dee = person(&write, 2, "444", "Dee Elsewhere", false);
+        dee.mentions = vec![crate::model::MentionName {
+            id: "555".to_owned(),
+            name: "Eve Elsewhere".to_owned(),
+        }];
+        for (channel, messages) in [
+            (
+                &read,
+                vec![
+                    ada,
+                    person(&read, 3, "222", "Bo", true),
+                    person(&read, 4, "999", "Owner", false),
+                ],
+            ),
+            (&write, vec![dee]),
+        ] {
+            let fill = state
+                .message_cache
+                .begin_foreground(crate::auth::Scope::Write, channel)
+                .expect("fill");
+            fill.offer_timeline(
+                &TimelineRequest::default(),
+                TimelineRead::Newest,
+                &TimelinePage {
+                    messages,
+                    has_more: false,
+                    ..TimelinePage::default()
+                },
+            );
+        }
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        let before = fake.fetch_count();
+        let excluded: std::collections::HashSet<String> = ["999".to_owned()].into();
+        let people = state
+            .message_cache
+            .mention_people(&read, &excluded)
+            .expect("people");
+        assert_eq!(fake.fetch_count(), before, "the read spent a provider call");
+        assert_eq!(
+            people
+                .iter()
+                .map(|p| (p.id.as_str(), p.name.as_str(), p.bot))
+                .collect::<Vec<_>>(),
+            [
+                ("222", "Bo", true),
+                ("111", "Ada Lovelace", false),
+                ("333", "Cy Silent", false)
+            ],
+            "silent once, speaker once, bot marked, no other channel, no owner"
+        );
+        assert_eq!(people[2].last_active_ms, T + 1_000);
     }
 
     /// `#2962 vibe-talk-restart-reprove-serve-stale`: a verified start with rows,

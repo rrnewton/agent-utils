@@ -2845,6 +2845,49 @@ pub async fn search_channel(
     ))
 }
 
+/// `GET /api/v1/channels/{channel_id}/mention-people` (`#2870`): the
+/// mentionable people the cache alone knows of one allowlisted channel, for
+/// the composer's popup. WRITE scope: only a composer asks, and identities are
+/// not a read credential's. A gated copy answers unavailable and empty, never
+/// a provider call.
+pub async fn mention_people(
+    State(state): State<AppState>,
+    WriteScope: WriteScope,
+    Path(channel_id): Path<String>,
+) -> Result<Json<crate::contract::MentionPeopleResponse>, ApiError> {
+    let channel = ops::allowed_channel(&state, &channel_id).await?;
+    let mut excluded: std::collections::HashSet<String> = crate::own_read::owner_ids(&state.config)
+        .into_iter()
+        .collect();
+    if let Some(client) = state.providers.client_for(&channel.id) {
+        excluded.extend(client.self_author_id());
+        excluded.extend(client.owner_author_id());
+    }
+    let sink = std::sync::Arc::clone(&state.message_cache);
+    let id = channel.id.clone();
+    let answer = tokio::task::spawn_blocking(move || sink.mention_people(&id, &excluded))
+        .await
+        .unwrap_or(Err(crate::cache::search::SearchRefusal::Blocked));
+    Ok(Json(match answer {
+        Ok(people) => crate::contract::MentionPeopleResponse {
+            available: true,
+            people: people
+                .into_iter()
+                .map(|p| crate::contract::MentionPerson {
+                    id: p.id,
+                    name: p.name,
+                    bot: p.bot,
+                    last_active_ms: p.last_active_ms,
+                })
+                .collect(),
+        },
+        Err(_) => crate::contract::MentionPeopleResponse {
+            available: false,
+            people: Vec::new(),
+        },
+    }))
+}
+
 /// `GET /api/v1/search` — the same, over every channel this server answers for. `#605
 /// server-side-search`: the owner's "All channels".
 pub async fn search_all(

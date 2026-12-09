@@ -1803,6 +1803,47 @@ export interface LiveThreadsEvent {
 }
 
 /**
+ * `GET /api/v1/channels/{id}/mention-people` (`#2870
+ * vibe-talk-mention-people-read`): everyone who authored a cached message in
+ * the channel, plus everyone a cached mention names, most recently active
+ * first, at most 500, reader-owned accounts out. Cache alone, no provider
+ * call; `available` is false (and the list empty) where the copy may not be
+ * aggregated, so the page keeps its held authors.
+ */
+export interface MentionPeopleResponse {
+  /**
+   * Whether the cache could answer under its gates.
+   */
+  available: boolean;
+  /**
+   * The people, most recently active first.
+   */
+  people: MentionPerson[];
+}
+
+/**
+ * One person in a [`MentionPeopleResponse`] (`#2870`).
+ */
+export interface MentionPerson {
+  /**
+   * The provider flagged it a bot where it spoke.
+   */
+  bot: boolean;
+  /**
+   * The account a mention names.
+   */
+  id: string;
+  /**
+   * When it last spoke or was mentioned, provider milliseconds.
+   */
+  last_active_ms: number;
+  /**
+   * Its display name at its most recent activity. UNTRUSTED: chosen by the person it names.
+   */
+  name: string;
+}
+
+/**
  * One chat message as the rest of the server sees it.
  */
 export interface Message {
@@ -4621,6 +4662,7 @@ export interface Contract {
   PinnedThreadsResponse: PinnedThreadsResponse;
   ShortRefResponse: ShortRefResponse;
   LiveThreadsEvent: LiveThreadsEvent;
+  MentionPeopleResponse: MentionPeopleResponse;
 }
 
 /** A contract type a peer may extend with new `type` tags. */

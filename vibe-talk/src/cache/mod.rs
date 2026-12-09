@@ -206,6 +206,22 @@ pub struct LabelTally {
     pub plain: std::collections::BTreeMap<String, usize>,
 }
 
+/// One mentionable person the cache knows (`#2870 vibe-talk-mention-people-read`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MentionPerson {
+    /// The account a mention names.
+    pub id: String,
+    /// Its display name at its most recent activity. UNTRUSTED.
+    pub name: String,
+    /// The provider flagged it a bot where it spoke; a silent person's mark is unknown.
+    pub bot: bool,
+    /// When it last spoke or was mentioned, provider milliseconds.
+    pub last_active_ms: i64,
+}
+
+/// The most people one mention-people answer carries (`#2870`).
+pub const MENTION_PEOPLE_MAX: usize = 500;
+
 /// The system clock.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
@@ -2813,6 +2829,96 @@ impl MessageCache {
                 }
             }
             Ok(counts)
+        })
+    }
+
+    /// Everyone who authored a held message of `chan` in `view`, plus everyone a
+    /// held mention names (`#2870`), most recently active first and bounded to
+    /// [`MENTION_PEOPLE_MAX`]. The scan is bounded by `budget` newest rows, as
+    /// [`Self::label_counts`] is; a blocked thread's replies and partial push
+    /// texts hand out nobody, as search withholds them.
+    #[must_use]
+    pub fn mention_people(
+        &self,
+        chan: &ChanKey,
+        view: search::SearchView,
+        budget: usize,
+        excluded: &std::collections::HashSet<String>,
+    ) -> Read<Vec<MentionPerson>> {
+        let scope_key = view.horizon_scope().key();
+        self.read_scope(chan, &scope_key, |connection| {
+            let snapshot = connection.unchecked_transaction()?;
+            let (rows, _more) = reader::search_rows(
+                &snapshot,
+                chan,
+                view.scope_sql(),
+                (i64::MIN, i64::MAX),
+                budget,
+            )?;
+            snapshot.finish()?;
+            Ok(rows)
+        })
+        .map(|rows| {
+            let mut by_id: std::collections::HashMap<String, MentionPerson> =
+                std::collections::HashMap::new();
+            let mut name_at: std::collections::HashMap<String, i64> =
+                std::collections::HashMap::new();
+            for row in rows {
+                if row.message.content_partial {
+                    continue;
+                }
+                let message = &row.message.message;
+                let thread_clear = message
+                    .thread
+                    .as_ref()
+                    .filter(|t| !t.is_root)
+                    .is_none_or(|t| !self.scope_blocked(chan, &Scope::Thread(t.id.clone()).key()));
+                if !thread_clear {
+                    continue;
+                }
+                let at = row.message.created_ms;
+                let see =
+                    |id: &str,
+                     name: &str,
+                     bot: bool,
+                     by_id: &mut std::collections::HashMap<String, MentionPerson>,
+                     name_at: &mut std::collections::HashMap<String, i64>| {
+                        if id.is_empty() || name.is_empty() || excluded.contains(id) {
+                            return;
+                        }
+                        let person = by_id.entry(id.to_owned()).or_insert_with(|| MentionPerson {
+                            id: id.to_owned(),
+                            name: name.to_owned(),
+                            bot,
+                            last_active_ms: at,
+                        });
+                        person.bot |= bot;
+                        person.last_active_ms = person.last_active_ms.max(at);
+                        if name_at.get(id).is_none_or(|seen| at >= *seen) {
+                            person.name = name.to_owned();
+                            name_at.insert(id.to_owned(), at);
+                        }
+                    };
+                see(
+                    message.author_id.as_str(),
+                    &message.author,
+                    message.author_is_bot,
+                    &mut by_id,
+                    &mut name_at,
+                );
+                for mention in &message.mentions {
+                    see(&mention.id, &mention.name, false, &mut by_id, &mut name_at);
+                }
+            }
+            let mut people: Vec<MentionPerson> = by_id.into_values().collect();
+            people.sort_by(|a, b| {
+                b.last_active_ms
+                    .cmp(&a.last_active_ms)
+                    .then_with(|| a.name.cmp(&b.name))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            people.truncate(MENTION_PEOPLE_MAX);
+            people
         })
     }
 
