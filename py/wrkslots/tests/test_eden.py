@@ -1223,6 +1223,46 @@ def test_successful_eden_create_registers_and_clears_its_journal(
     assert daemon.daemon_writes() == []
 
 
+def test_eden_create_writes_slot_buck_settings_for_buck2_projects(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A buck2 project slot gets local settings pinning the daemon slice.
+
+    buck2's daemon resource control would otherwise spawn the daemon
+    in buck2.slice, outside the slot slice and its caps. The written
+    .bucksettings.local.toml turns resource control off so the daemon
+    inherits the slot cgroup. A checkout without .buckconfig gets
+    no file.
+    """
+
+    root = _eden_project(tmp_path)
+    mount = tmp_path / "eden-mounts" / "agent" / "eden-a"
+    mount.mkdir(parents=True)
+    (mount / ".buckconfig").write_text("[buck2]\n", encoding="utf-8")
+    derived = tmp_path / "scratch" / "buck-out"
+    daemon = _StubEdenDaemon(
+        [{"repo_path": "buck-out", "type": "bind", "target": str(derived)}]
+    )
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", daemon)
+
+    assert wrkslots_cli._cmd_create(_eden_create_args(root)) == 0
+
+    settings = mount / ".bucksettings.local.toml"
+    assert settings.read_text(encoding="utf-8") == eden.SLOT_BUCK_SETTINGS
+    assert '[resource_control]' in settings.read_text(encoding="utf-8")
+    assert 'status = "off"' in settings.read_text(encoding="utf-8")
+
+
+def test_write_slot_buck_settings_skips_non_buck2_checkouts(tmp_path: Path) -> None:
+    assert eden.write_slot_buck_settings(tmp_path) is False
+    assert not (tmp_path / ".bucksettings.local.toml").exists()
+    (tmp_path / ".buckconfig").write_text("", encoding="utf-8")
+    assert eden.write_slot_buck_settings(tmp_path) is True
+    assert (tmp_path / ".bucksettings.local.toml").read_text(
+        encoding="utf-8"
+    ) == eden.SLOT_BUCK_SETTINGS
+
+
 def test_eden_create_counts_the_reserve_with_only_unmanaged_instances(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

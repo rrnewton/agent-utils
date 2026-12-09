@@ -1124,6 +1124,42 @@ def provision_checkout(
     return info, parse_redirections(stdout)
 
 
+#: Local buck2 settings written into every Eden slot of a buck2
+#: project (a checkout root holding .buckconfig). buck2's daemon
+#: resource control otherwise spawns the daemon in its own
+#: buck2.slice scope, outside the slot slice, so the slot's CPU and
+#: memory caps do not hold for the daemon or its actions. With
+#: resource control off the daemon inherits the caller's cgroup --
+#: the slot slice -- and the slot caps govern the whole build.
+#: buck2's per-action suspension is traded away; the slot slice's
+#: MemoryMax/CPUQuota remain the bound. The file is the checkout's
+#: own local settings (never checked in), so it survives daemon
+#: restarts and dies with the slot.
+SLOT_BUCK_SETTINGS = """\
+# Written by wrkslots at slot creation: keep the buck2 daemon and
+# its actions inside this slot's cgroup slice, where the slot's
+# CPU and memory caps hold, instead of buck2's own buck2.slice.
+[resource_control]
+status = "off"
+"""
+
+
+def write_slot_buck_settings(mount: Path) -> bool:
+    """Write the slot-local buck2 settings into one Eden checkout.
+
+    Only a buck2 project root (one holding .buckconfig) gets the
+    file; other checkouts are left byte-identical. Returns whether
+    the file was written.
+    """
+
+    if not (mount / ".buckconfig").is_file():
+        return False
+    (mount / ".bucksettings.local.toml").write_text(
+        SLOT_BUCK_SETTINGS, encoding="utf-8"
+    )
+    return True
+
+
 def remove_sequence(
     runner: Runner,
     config_dir: str,

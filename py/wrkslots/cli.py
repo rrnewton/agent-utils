@@ -53517,6 +53517,10 @@ def _provision_eden_slot(
                     f"redirection {item.repo_path} is not backed by the slot image"
                 )
         _assert_eden_discovery(str(mount))
+        # A buck2 project slot keeps its buck2 daemon inside the slot
+        # slice (see eden.SLOT_BUCK_SETTINGS); a write failure rolls
+        # the create back like any other provision step.
+        eden.write_slot_buck_settings(Path(mount))
     except Exception as exc:
         if isinstance(exc, Refusal):
             message = str(exc)
