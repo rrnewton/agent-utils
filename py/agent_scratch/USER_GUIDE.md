@@ -1,0 +1,1 @@
+../../common/docs/agent-scratch/USER_GUIDE.md

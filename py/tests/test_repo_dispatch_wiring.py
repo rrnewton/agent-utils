@@ -26,6 +26,7 @@ PYTHON_ONLY_TOOLS = (
     "wrkviz",
     "parallel-experiment-runner",
     "run-agent-prompt",
+    "agent-scratch",
     "wrkslots",
     "herdr-chat",
     "local-ci-hub",

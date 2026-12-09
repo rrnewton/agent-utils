@@ -1,6 +1,18 @@
 {
   "schema_version": 1,
   "components": {
+    "agent-scratch": {
+      "source_prefixes": [
+        "common/bin/agent-scratch",
+        "common/docs/agent-scratch/",
+        "py/agent_scratch/",
+        "py/bin/agent-scratch"
+      ],
+      "reverse_dependencies": [],
+      "test_files": [
+        "py/tests/test_agent_scratch.py"
+      ]
+    },
     "agent-teams": {
       "source_prefixes": [
         "common/docs/agent-teams/",

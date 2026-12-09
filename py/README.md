@@ -15,6 +15,7 @@ own version and documentation, and only the console commands that belong to it.
 | `herdr-run` | `herdr_run` | `herdr-run` | Execute policy-admitted shell commands through Herdr panes. |
 | `agentctl` | `agentctl` | `agentctl` (plus compatibility aliases) | Control persistent interactive and headless agents; optional Chat and MCP access. |
 | `wrkslots` | `wrkslots` | `wrkslots` | Create, track, hand off, recover, and conservatively remove coding-agent Git worktree slots. |
+| `agent-scratch` | `agent_scratch` | `agent-scratch` | TTL btrfs scratch reservations with quotas and warned expiry. |
 
 Install a tool from its project directory during development:
 
@@ -28,6 +29,7 @@ python3 -m pip install ./py/run_agent_prompt
 python3 -m pip install ./py/herdr_run
 python3 -m pip install ./py/agentctl
 python3 -m pip install ./py/wrkslots
+python3 -m pip install ./py/agent_scratch
 ```
 
 The root `pyproject.toml` contains shared type-checker configuration only; it is

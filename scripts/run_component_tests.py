@@ -85,6 +85,7 @@ EXPECTED_COMPONENTS = frozenset(
         "merge-queue",
         "planner",
         "repository-infrastructure",
+        "agent-scratch",
         "run-agent-prompt",
         "tick-hub",
         "validation-adapters",

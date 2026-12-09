@@ -240,6 +240,7 @@ echo "not-yet herdr-subagents (#1125 herdr-subagents-differentials): Python-prim
 echo "not-yet herdr-chat: Python-primary (absent Rust edition)"
 echo "not-yet parallel-experiment-runner: Python-primary (absent Rust edition)"
 echo "not-yet run-agent-prompt: Python-primary (absent Rust edition)"
+echo "not-yet agent-scratch: Python-primary (absent Rust edition)"
 echo "not-yet agentctl migrate (subcommand): Python-only; folds into the herdr-subagents port"
 echo "not-yet herdr-run run (server-backed pane flow): needs a running Herdr server, absent in-container; the local check/status contract is exercised above"
 

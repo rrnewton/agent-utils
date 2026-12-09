@@ -84,6 +84,16 @@ steps:
     hint: *python_package_hint
 
   - group: python
+    job: agent-scratch
+    desc: build and smoke-install the agent-scratch Python distribution
+    cmd: python3 scripts/check_python_packages.py --project agent-scratch
+    jobs_flag: ""
+    labels: [validation-packages, validation-python-packages, component-agent-scratch]
+    timeout: 960
+    cpu_timeout: 120
+    hint: *python_package_hint
+
+  - group: python
     job: tick-hub
     desc: build and smoke-install the tick-hub Python distribution
     cmd: python3 scripts/check_python_packages.py --project tick-hub

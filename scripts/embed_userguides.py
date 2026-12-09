@@ -303,6 +303,30 @@ STANDALONE_DOCUMENTS: tuple[StandaloneDocument, ...] = (
         language="python",
         source="common/docs/run-agent-prompt/QUICKSTART.md",
     ),
+    StandaloneDocument(
+        tool="agent-scratch",
+        document="README",
+        language="python",
+        source="common/docs/agent-scratch/README.md",
+        # agentctl is the warning transport this tool must name.
+        exemptions=("sibling package",),
+    ),
+    StandaloneDocument(
+        tool="agent-scratch",
+        document="USER_GUIDE",
+        language="python",
+        source="common/docs/agent-scratch/USER_GUIDE.md",
+        # agentctl is the warning transport this tool must name.
+        exemptions=("sibling package",),
+    ),
+    StandaloneDocument(
+        tool="agent-scratch",
+        document="QUICKSTART",
+        language="python",
+        source="common/docs/agent-scratch/QUICKSTART.md",
+        # agentctl is the warning transport this tool must name.
+        exemptions=("sibling package",),
+    ),
 )
 
 
@@ -421,6 +445,19 @@ def _package_links() -> tuple[PackageLink, ...]:
                 "common/docs/run-agent-prompt/QUICKSTART.md",
             ),
             PackageLink("py/run_agent_prompt/LICENSE", "LICENSE"),
+            PackageLink(
+                "py/agent_scratch/README.md",
+                "common/docs/agent-scratch/README.md",
+            ),
+            PackageLink(
+                "py/agent_scratch/USER_GUIDE.md",
+                "common/docs/agent-scratch/USER_GUIDE.md",
+            ),
+            PackageLink(
+                "py/agent_scratch/QUICKSTART.md",
+                "common/docs/agent-scratch/QUICKSTART.md",
+            ),
+            PackageLink("py/agent_scratch/LICENSE", "LICENSE"),
         )
     )
     return tuple(links)

@@ -18,3 +18,4 @@ agent-usage	rust	absent
 gh-paced	rust	absent	
 dirsize	rust	absent	
 local-ci-hub	python	paused	f04187977b2164062a557d97f4e45bddfaf57cfa
+agent-scratch	python	absent	

@@ -260,6 +260,18 @@
       "rust_entrypoint": "rs/bin/local-ci-hub",
       "python_entrypoint": "py/bin/local-ci-hub",
       "note": "Python primary until the coordinator-approved primary flip (#1365 rust-ci-hub-ledger). Since #2467 the Rust edition has a tracked entrypoint and is reachable only via the explicit LOCAL_CI_HUB_ENGINE=rust opt-in; parity tracking stays paused (the Rust surface is the ledger read core — typed events, one fold, one predicate — plus the run-handle schema type, growing slice by slice under #1365)."
+    },
+    {
+      "name": "agent-scratch",
+      "primary": "python",
+      "mirror": {
+        "edition": "rust",
+        "state": "absent"
+      },
+      "parity_check": null,
+      "rust_entrypoint": null,
+      "python_entrypoint": "py/bin/agent-scratch",
+      "note": "Python-only standalone tool (#2940 scratch-ttl-reservations): TTL btrfs scratch reservations through a checking root helper; no Rust edition."
     }
   ],
   "formats": [
@@ -469,6 +481,24 @@
       "generated_schema": "validation/schemas/local-ci-hub-run-v1.schema.json",
       "duplicate": "collapsed: one Rust type generates the schema; Python validates in tests instead of hand-maintaining a second definition",
       "collapse": "Done in step 2a: schemars type in rs/local-ci-hub generates the schema; scripts/check_local_ci_hub_schemas.py regenerates and diffs in validation. Handle states cover the checkout lifecycle so its writers add no version bump."
+    },
+    {
+      "name": "agent-scratch reservation",
+      "schema_id": "agent-scratch-reservation/v1",
+      "rust_definition": null,
+      "python_definition": "py/agent_scratch/core.py reservation_from_json",
+      "generated_schema": null,
+      "duplicate": "no",
+      "collapse": "none: Python-only tool"
+    },
+    {
+      "name": "agent-scratch configuration",
+      "schema_id": "agent-scratch-config/v1",
+      "rust_definition": null,
+      "python_definition": "py/agent_scratch/core.py parse_config",
+      "generated_schema": null,
+      "duplicate": "no",
+      "collapse": "none: Python-only tool"
     }
   ]
 }

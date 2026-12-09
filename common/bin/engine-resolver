@@ -2,8 +2,8 @@
 # TRACKED, deterministic engine resolver for repository-local tool commands.
 #
 # The paired commands (`dagrun`, `cpuset-alloc`, `tick-hub`, `pr-landing-planner`, `herdr-run`, `herdr-agent`, `herdr-subagents`, and `agentctl`) have tracked Python and Cargo-backed Rust launchers under their respective `*/bin`
-# directories. `parallel-experiment-runner` and `herdr-chat` are
-# intentionally Python-only. `wrkslots`, `wrkviz`, and `herdr-subagents` are
+# directories. `parallel-experiment-runner`, `herdr-chat`, and
+# `agent-scratch` are intentionally Python-only. `wrkslots`, `wrkviz`, and `herdr-subagents` are
 # Python-primary with a Rust edition opt-in through WRKSLOTS_ENGINE,
 # WRKVIZ_ENGINE, and HERDR_SUBAGENTS_ENGINE respectively (see below).
 # `local-ci-hub` is Python-primary with a Rust edition opt-in through

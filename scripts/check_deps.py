@@ -30,6 +30,7 @@ ENTRYPOINT_MODULES = [
     "agentctl.chat",
     "agentctl.foreign",
     "wrkslots",
+    "agent_scratch",
 ]
 
 # Invocations that MUST succeed without importing third-party dependencies.

@@ -157,6 +157,16 @@ PROJECTS: tuple[Project, ...] = (
         required_dependencies=("tomli",),
     ),
     Project(
+        directory="agent_scratch",
+        distribution="agent-scratch",
+        package="agent_scratch",
+        commands=("agent-scratch",),
+        resources=("README.md", "USER_GUIDE.md", "QUICKSTART.md", "py.typed"),
+        required_dependencies=(),
+        # Warnings are delivered with the agentctl command, so the guide names it.
+        sibling_package_exemptions=("agentctl",),
+    ),
+    Project(
         directory="herdr_run",
         distribution="herdr-run",
         package="herdr_run",
@@ -207,7 +217,9 @@ PROJECTS: tuple[Project, ...] = (
         required_dependencies=(),
         # A coordinator box (`wrkslots box`) keeps the agent launcher's registry writable
         # (a directory it names, never an import), so the guide names that launcher.
-        sibling_package_exemptions=("agentctl",),
+        # `~/agent_scratch` is an existing host path spelling in the guide, not the
+        # agent-scratch package.
+        sibling_package_exemptions=("agentctl", "agent_scratch"),
     ),
 )
 
