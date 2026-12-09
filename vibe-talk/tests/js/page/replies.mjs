@@ -253,15 +253,17 @@ test("NOT LOADED YET: the tap walks back through older pages until the message i
 
 test("...a BOUNDED walk, which then says the message is further back than that", async () => {
   // A message deleted upstream is never found. An unbounded walk would read the channel to its
-  // first message looking for it.
+  // first message looking for it. The bound is rows (`#2851`): five pages' worth, however the
+  // pages arrive — these fixture pages bring two rows each, so the walk stops after
+  // REPLY_JUMP_PAGES * DISCORD_PAGE_LIMIT / 2 of them.
   const page = newPage();
   await signIn(page);
-  const all = pagedChannel(page, { steps: 3 * REPLY_JUMP_PAGES, size: 2 });
+  const all = pagedChannel(page, { steps: 150, size: 2 });
   all[all.length - 1].reply_to = "990";
   await showDiscord(page, []);
 
   await tapArrow(page, row(page, page.el("discord-log").children.length - 1));
-  assert.equal(olderReads(page).length, REPLY_JUMP_PAGES, "the walk back was not bounded");
+  assert.equal(olderReads(page).length, (REPLY_JUMP_PAGES * 50) / 2, "the walk back was not bounded");
   assert.equal(statusText(page), `Further back than ${REPLY_JUMP_PAGES} pages — scroll up.`);
   assert.ok(!page.el("discord-log").children.some((li) => li.getAttribute("data-landed") === "true"),
     "a row was lit for a message that was never found");
