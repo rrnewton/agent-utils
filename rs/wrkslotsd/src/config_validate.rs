@@ -31,12 +31,14 @@ const REQUIRED: [&str; 6] = [
     "heartbeat_ttl_seconds",
     "liveness_command",
 ];
-const OPTIONAL: [&str; 35] = [
+const OPTIONAL: [&str; 37] = [
     "machine",
     "liveness_batch_command",
     "max_active_slots",
     "eden_host_cap",
     "eden_mount_root",
+    "eden_in_image_mounts",
+    "eden_mount_protocol",
     "eden_hand_unit_patterns",
     "eden_probe_slice",
     "build_cache_root",
@@ -1653,8 +1655,13 @@ pub(crate) fn validate_validation_exclusion_root(value: &str) -> Result<String> 
     Ok(value.to_owned())
 }
 
-/// The configured Eden mount root (#1730): canonical absolute, outside the project.
-pub(crate) fn validate_eden_mount_root(value: &Value, root: &Path) -> Result<String> {
+/// The configured Eden mount root (#1730): canonical absolute, outside
+/// the project unless in-image mounts place it in the image (#2969).
+pub(crate) fn validate_eden_mount_root(
+    value: &Value,
+    root: &Path,
+    in_image_root: Option<&Path>,
+) -> Result<String> {
     let raw = as_str(value, "configuration.eden_mount_root")?;
     let candidate = PathBuf::from(raw);
     let parts: Vec<&str> = raw.split('/').collect();
@@ -1668,6 +1675,11 @@ pub(crate) fn validate_eden_mount_root(value: &Value, root: &Path) -> Result<Str
         ));
     }
     if candidate == root || candidate.starts_with(root) {
+        if let Some(image_root) = in_image_root {
+            if candidate.starts_with(image_root) {
+                return Ok(raw.to_owned());
+            }
+        }
         return Err(format!(
             "configuration.eden_mount_root must live outside the project checkout ({}), so an Eden mount discovers as itself: {raw:?}",
             root.display()
@@ -1876,9 +1888,47 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
         None | Some(Value::Null) => None,
         Some(value) => Some(json!(as_int(value, "configuration.eden_host_cap", 1)?)),
     };
+    let eden_in_image_mounts = match raw.get("eden_in_image_mounts") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(value)) => Some(json!(value)),
+        Some(_) => {
+            return Err(
+                "configuration.eden_in_image_mounts must be a boolean".to_owned(),
+            )
+        }
+    };
+    if eden_in_image_mounts == Some(json!(true))
+        && !matches!(raw.get("worktrees_image"), Some(Value::Object(_)))
+    {
+        return Err(
+            "configuration.eden_in_image_mounts requires worktrees_image: in-image Eden mounts have no image to live in"
+                .to_owned(),
+        );
+    }
+    let in_image_root = if eden_in_image_mounts == Some(json!(true)) {
+        Some(crate::worktrees_image::image_mount_dir(&control))
+    } else {
+        None
+    };
     let eden_mount_root = match raw.get("eden_mount_root") {
         None | Some(Value::Null) => None,
-        Some(value) => Some(json!(validate_eden_mount_root(value, &root)?)),
+        Some(value) => Some(json!(validate_eden_mount_root(
+            value,
+            &root,
+            in_image_root.as_deref(),
+        )?)),
+    };
+    let eden_mount_protocol = match raw.get("eden_mount_protocol") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let protocol = as_str(value, "configuration.eden_mount_protocol")?;
+            if protocol != "fuse" && protocol != "nfs" {
+                return Err(format!(
+                    "configuration.eden_mount_protocol must be 'fuse' or 'nfs': {protocol:?}"
+                ));
+            }
+            Some(json!(protocol))
+        }
     };
     let eden_hand_unit_patterns = match raw.get("eden_hand_unit_patterns") {
         None | Some(Value::Null) => None,
@@ -2117,6 +2167,18 @@ pub(crate) fn load_config(root: Option<&Path>, machine_override: Option<&str>) -
             .expect("config payload object")
             .insert("eden_mount_root".to_owned(), value);
     }
+    if let Some(value) = eden_in_image_mounts {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("eden_in_image_mounts".to_owned(), value);
+    }
+    if let Some(value) = eden_mount_protocol {
+        payload
+            .as_object_mut()
+            .expect("config payload object")
+            .insert("eden_mount_protocol".to_owned(), value);
+    }
     if let Some(value) = eden_hand_unit_patterns {
         payload
             .as_object_mut()
@@ -2278,13 +2340,13 @@ mod tests {
     fn eden_mount_root_must_be_absolute_and_outside_the_project() {
         let root = PathBuf::from("/tmp/wrkslots-test/project");
         assert_eq!(
-            validate_eden_mount_root(&json!("/tmp/wrkslots-test/eden-mounts"), &root)
+            validate_eden_mount_root(&json!("/tmp/wrkslots-test/eden-mounts"), &root, None)
                 .expect("outside mount root"),
             "/tmp/wrkslots-test/eden-mounts"
         );
-        assert!(validate_eden_mount_root(&json!("eden-mounts"), &root).is_err());
+        assert!(validate_eden_mount_root(&json!("eden-mounts"), &root, None).is_err());
         assert!(
-            validate_eden_mount_root(&json!("/tmp/wrkslots-test/project/mounts"), &root).is_err()
+            validate_eden_mount_root(&json!("/tmp/wrkslots-test/project/mounts"), &root, None).is_err()
         );
     }
 

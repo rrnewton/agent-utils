@@ -926,6 +926,14 @@ pub(crate) fn status_records(
                 "build_cache_root".to_string(),
                 json!(build_cache_root.map(|root| root.to_string_lossy().into_owned())),
             );
+            let buck_out_root = object
+                .get("slot")
+                .and_then(Value::as_str)
+                .and_then(|slot| cfg.slot_buck_out_root(slot));
+            object.insert(
+                "buck_out_root".to_string(),
+                json!(buck_out_root.map(|root| root.to_string_lossy().into_owned())),
+            );
             if !object.contains_key("harness_checkout_reason") {
                 object.insert("harness_checkout_reason".to_string(), Value::Null);
             }

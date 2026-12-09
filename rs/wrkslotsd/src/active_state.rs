@@ -48,6 +48,8 @@ pub(crate) struct Cfg {
     pub(crate) build_cache_root: Option<PathBuf>,
     /// Configured Eden mount root (#1730); None derives the default.
     pub(crate) eden_mount_root: Option<PathBuf>,
+    /// Mount Eden checkouts inside the worktrees image (#2969).
+    pub(crate) eden_in_image_mounts: bool,
     /// In-image Eden backing root `<mount>/.eden-backing` (#2102), when
     /// the worktrees-image configuration names backing repositories.
     pub(crate) eden_backing_root: Option<PathBuf>,
@@ -70,6 +72,12 @@ impl Cfg {
     /// One slot's build cache root, derived from the slot name
     /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
     /// `_slot_build_cache_root`. None when the feature is off.
+    /// One slot's buck-out root on scratch (#2970): beside cargo.
+    pub(crate) fn slot_buck_out_root(&self, slot: &str) -> Option<PathBuf> {
+        self.slot_build_cache_root(slot)
+            .map(|root| root.join("buck-out"))
+    }
+
     pub(crate) fn slot_build_cache_root(&self, slot: &str) -> Option<PathBuf> {
         // "none" is the explicit rollback switch (#2946).
         if self.build_cache_root.as_deref() == Some(Path::new("none")) {
@@ -1110,6 +1118,10 @@ pub(crate) fn eden_mount_root(cfg: &Cfg) -> PathBuf {
     if let Some(root) = &cfg.eden_mount_root {
         return root.clone();
     }
+    if cfg.eden_in_image_mounts {
+        return crate::worktrees_image::image_mount_dir(&cfg.control)
+            .join("eden-mounts");
+    }
     use sha2::{Digest, Sha256};
     let digest = format!(
         "{:x}",
@@ -1645,6 +1657,10 @@ pub(crate) fn load_cfg(
             .get("eden_mount_root")
             .and_then(Value::as_str)
             .map(PathBuf::from),
+        eden_in_image_mounts: config
+            .get("eden_in_image_mounts")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         eden_backing_root,
         eden_backing_paths,
         validation_exclusion_roots: config
@@ -1710,6 +1726,7 @@ mod eden_mount_tests {
             harness_repo: None,
             build_cache_root: None,
             eden_mount_root: mount_root,
+            eden_in_image_mounts: false,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
             validation_exclusion_roots: Vec::new(),

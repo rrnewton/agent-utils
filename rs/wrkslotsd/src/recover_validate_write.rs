@@ -1658,6 +1658,7 @@ mod tests {
             harness_repo: None,
             build_cache_root: None,
             eden_mount_root: None,
+            eden_in_image_mounts: false,
             eden_backing_root: None,
             eden_backing_paths: Vec::new(),
             validation_exclusion_roots: Vec::new(),
