@@ -275,10 +275,11 @@
   color: var(--muted);
 }
 
-@media (max-width: 520px) {
-  #screen-settings #settings-server:has(> #settings-page-update:not([hidden])) .settings-server-version {
-    display: none;
-  }
+/* The yield is not phone-only (`#2846`): with the chip up the version stands down at every
+   width, so the chip stands right after the host it qualifies — the reservation above is
+   for the version's own arrival, and a chip 138px past the host reads as another line's. */
+#screen-settings #settings-server:has(> #settings-page-update:not([hidden])) .settings-server-version {
+  display: none;
 }
 
 /* `#2297 vibe-talk-settings-header-layout`. The buttons: equal columns, one per button, spanning the
