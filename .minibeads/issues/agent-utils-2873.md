@@ -1,13 +1,14 @@
 ---
 title: 'vibe-talk-summarizer-health-walk-stale: the summarizer health browser walk still expects the model name in the banner detail text'
-status: open
+status: closed
 priority: 0
 issue_type: bug
 labels:
 - vibe-talk
 - owner-ui
 created_at: 2026-12-06T17:04:00-05:00
-updated_at: 2026-12-06T17:04:00-05:00
+updated_at: 2026-12-09T16:36:39Z
+closed_at: 2026-12-09T16:36:39Z
 ---
 
 # Description
@@ -29,3 +30,5 @@ The summarizer health browser walk fails on main: it asserts the fallback model 
 # Notes
 
 Found by #2831 vibe-talk-summarizer-health-banner-jump's focused package (2026-12-06): the walk was red on the #2831 tree and red identically on clean main b0b406695 (main control), so it is not a #2831 regression. P0 owner-UI test debt from #2723 vibe-talk-summaries-agent-cert-named.
+
+Resolution (2026-12-09): `60e5c67ca5` read the model from the banner's full text and asserted the short chip, under #2831 vibe-talk-summarizer-health-banner-jump's tag, which is why this issue stayed open. Verified on main 7b1e8e4e82: the walk passes at phone-390 and desk-1280, still fails if the full text stops naming the model, and keeps its screenshots. The design's two remaining halves are now in the walk itself rather than filed as a remainder: a healthy server shows no banner at either size, and opening Details shows the full text as an overlay without moving the first row (within 0.5px). [spacecraft_v1_preview_int]

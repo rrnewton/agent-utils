@@ -70,7 +70,7 @@ def check(condition: bool, why: str) -> None:
 
 
 def walk(chromium: "BrowserType", args: argparse.Namespace, label: str,
-         width: int, height: int, mobile: bool, api: FakeApi) -> str:
+         width: int, height: int, mobile: bool, api: FakeApi, degraded: bool = True) -> str:
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
     server.daemon_threads = True
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -92,6 +92,16 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str,
             page.on("pageerror", lambda error: errors.append(str(error)))
             page.goto(url, wait_until="load")
             browser_waits.sign_in(page, TOKEN, browser_waits.SetupWatch(page))
+            if not degraded:
+                # `#2873 vibe-talk-summarizer-health-walk-stale`: the healthy half the
+                # docstring always claimed. Rows on screen prove client-config was read.
+                page.wait_for_selector("#discord-log > li[data-id]", timeout=30_000)
+                check(bool(page.evaluate(
+                    "() => document.getElementById('summarizer-health-banner').hidden")),
+                    f"{label}: a healthy server showed the health banner")
+                check(not errors, f"{label}: page errors: {errors}")
+                context.close()
+                return f"{label}: no health banner on a healthy server"
             # Wait on the condition (banner state follows client-config), never a budget.
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
@@ -112,13 +122,28 @@ def walk(chromium: "BrowserType", args: argparse.Namespace, label: str,
             )
             check("muse-spark-1.4-internal" in str(full),
                   f"{label}: banner does not name the model in use: {full!r}")
-            check(not errors, f"{label}: page errors: {errors}")
             if args.screenshots:
                 page.screenshot(path=str(args.screenshots / f"{label}-{args.theme}-health-banner.png"))
+            # `#2873`: Details opens the full text as an overlay, so no row below moves.
+            page.wait_for_selector("#discord-log > li[data-id]", timeout=30_000)
+            row_top = "() => document.querySelector('#discord-log > li[data-id]')" \
+                      ".getBoundingClientRect().top"
+            before = float(page.evaluate(row_top))
+            page.click("#summarizer-health-full > summary")
+            page.wait_for_function(
+                "() => { const t = document.getElementById('summarizer-health-full-text');"
+                " return t && t.getClientRects().length > 0; }", timeout=30_000)
+            after = float(page.evaluate(row_top))
+            check(abs(after - before) <= 0.5,
+                  f"{label}: opening Details moved the first row {before} -> {after}")
+            check(not errors, f"{label}: page errors: {errors}")
+            if args.screenshots:
+                page.screenshot(
+                    path=str(args.screenshots / f"{label}-{args.theme}-health-details.png"))
             context.close()
     finally:
         server.shutdown()
-    return f"{label}: health banner names the model in use"
+    return f"{label}: health banner names the model in use, Details overlays"
 
 
 def main() -> int:
@@ -138,6 +163,10 @@ def main() -> int:
         for label, width, height, mobile in SIZES:
             report.append(
                 walk(playwright.chromium, args, label, width, height, mobile, HealthApi())
+            )
+            report.append(
+                walk(playwright.chromium, args, label, width, height, mobile, FakeApi(),
+                     degraded=False)
             )
     for line in report:
         print(line)
