@@ -266,6 +266,12 @@ fn inventory() -> Vec<Route> {
         ),
         route(
             "GET",
+            "/api/v1/channels/{channel_id}/files/{file_id}",
+            Read,
+            Nothing,
+        ),
+        route(
+            "GET",
             "/api/v1/search",
             Read,
             Query("?q=lunch", "?q=lunch&below=soon"),

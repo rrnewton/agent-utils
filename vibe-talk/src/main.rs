@@ -416,6 +416,13 @@ async fn main() -> anyhow::Result<()> {
         Some("threads") => return threads(argv),
         Some("thread") => return thread(argv),
         Some("search-server") => return search(argv).await,
+        Some("file") => {
+            print!(
+                "{}",
+                vibe_talk::search_cli::run_file(argv.collect::<Vec<_>>()).await?
+            );
+            return Ok(());
+        }
         // `#1338 vibe-talk-search-cli` slice 2: one generated subcommand per MCP tool,
         // built from the same manifest as `tools/list`; any other first word is the
         // server's own arguments, exactly as before.
@@ -960,6 +967,7 @@ async fn main() -> anyhow::Result<()> {
         page_freeze_days: Arc::new(vibe_talk::page_freeze::DayCounts::new()),
         pairing: Arc::new(vibe_talk::pairing::Pairing::new()),
         documents,
+        shared_files: Arc::default(),
         glossary_time_budget_ms: vibe_talk::glossary_query::RETRIEVAL_TIME_BUDGET_MS,
         headings: Arc::new(vibe_talk::heading::HeadingTags::new()),
         speech_tickets: Arc::new(vibe_talk::speech_tickets::SpeechTickets::new()),

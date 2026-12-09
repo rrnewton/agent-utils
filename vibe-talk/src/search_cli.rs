@@ -581,6 +581,99 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
     Ok(render(&link_base, &answer))
 }
 
+/// `vibe-talk file --channel ID --file-id ID --output-path DIR` (`#1697`):
+/// one shared file through the server's cached endpoint, never Slack directly.
+/// Server and READ token are found exactly as `search-server` finds them.
+///
+/// # Errors
+///
+/// A bad argument, an unreachable or refusing server (loud, in its words),
+/// or an output path that cannot be written.
+pub async fn run_file(args: impl IntoIterator<Item = String>) -> anyhow::Result<String> {
+    let (mut channel, mut file_id, mut output) = (None, None, None);
+    let mut options = Options::default();
+    let mut args = args.into_iter().peekable();
+    while let Some(arg) = args.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => {
+                (flag.to_owned(), Some(value.to_owned()))
+            }
+            _ => (arg, None),
+        };
+        let value = |args: &mut std::iter::Peekable<_>| -> anyhow::Result<String> {
+            inline
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(|| args.next().context("a flag needs its value"))
+        };
+        match flag.as_str() {
+            "--help" | "-h" => return Ok("vibe-talk file --channel ID --file-id ID --output-path DIR [--config PATH] [--server URL] [--token-file PATH]\n".to_owned()),
+            "--channel" | "--channel-id" => channel = Some(value(&mut args)?),
+            "--file-id" => file_id = Some(value(&mut args)?),
+            "--output-path" => output = Some(PathBuf::from(value(&mut args)?)),
+            "--config" => options.config = Some(PathBuf::from(value(&mut args)?)),
+            "--config-overlay" => options.overlays.push(PathBuf::from(value(&mut args)?)),
+            "--server" => options.server = Some(value(&mut args)?),
+            "--token-file" => options.token_file = Some(PathBuf::from(value(&mut args)?)),
+            other => anyhow::bail!("unrecognized argument {other:?}"),
+        }
+    }
+    let channel = channel.context("--channel is required")?;
+    let file_id = file_id.context("--file-id is required")?;
+    let output = output.context("--output-path is required")?;
+    let config = if options.server.is_none() || options.token_file.is_none() {
+        Some(
+            Config::discover(options.config.clone(), options.overlays.clone())
+                .context("file reads the server's configuration for its read token and address")?,
+        )
+    } else {
+        None
+    };
+    let token = match &options.token_file {
+        Some(path) => std::fs::read_to_string(path)?.trim().to_owned(),
+        None => config
+            .as_ref()
+            .context("no READ token")?
+            .auth
+            .read_token
+            .expose()
+            .to_owned(),
+    };
+    let base = server_base(&options, config.as_ref())?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let response = client
+        .get(format!("{base}/api/v1/channels/{channel}/files/{file_id}"))
+        .bearer_auth(&token)
+        .send()
+        .await
+        .context("could not reach the vibe-talk server")?;
+    let status = response.status();
+    let name = response
+        .headers()
+        .get(reqwest::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split("filename=\"").nth(1))
+        .and_then(|v| v.split('\"').next())
+        .filter(|n| !n.is_empty() && !n.contains(['/', '\\']))
+        .unwrap_or(&file_id)
+        .to_owned();
+    let bytes = response.bytes().await?;
+    if !status.is_success() {
+        anyhow::bail!(
+            "the file read failed ({status}): {}",
+            String::from_utf8_lossy(&bytes)
+        );
+    }
+    std::fs::create_dir_all(&output)?;
+    let path = output.join(format!("{file_id}-{name}"));
+    std::fs::write(&path, &bytes)?;
+    Ok(format!("{}\n", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -475,24 +475,22 @@ pub fn delivery_note(
         if count == 1 { "" } else { "s" },
         file_ids.join(", ")
     ));
-    match download {
-        Some(command) => {
-            note.push_str(&format!(
-                " To view {}, download to a temporary path with:",
-                if count == 1 { "it" } else { "one" }
-            ));
-            for file_id in file_ids {
-                note.push_str(&format!(
-                    "\n{command} slack.file download --file-id={file_id} --channel-id={channel_id} \
-                     --output-path={DOWNLOAD_DIRECTORY}"
-                ));
-            }
-            note.push_str(&format!(
-                "\nEach saves {DOWNLOAD_DIRECTORY}<file id>-<file name> and prints that path."
-            ));
-        }
-        None => note.push_str(" Download them with a Slack client that can read this channel."),
+    // `#1697`: through vibe-talk's cached endpoint, never a Slack client
+    // download per agent. `download` (the stream's client) is no longer named.
+    let _ = download;
+    note.push_str(&format!(
+        " To view {}, download through vibe-talk to a temporary path with:",
+        if count == 1 { "it" } else { "one" }
+    ));
+    for file_id in file_ids {
+        note.push_str(&format!(
+            "\nvibe-talk file --file-id={file_id} --channel-id={channel_id} \
+             --output-path={DOWNLOAD_DIRECTORY}"
+        ));
     }
+    note.push_str(&format!(
+        "\nEach saves {DOWNLOAD_DIRECTORY}<file id>-<file name> and prints that path."
+    ));
     note
 }
 
@@ -561,7 +559,7 @@ mod tests {
         assert!(note.contains("through the periodic rescan"));
         assert!(note.contains("This message has 2 attached files: F0AAAAAAAA1, F0AAAAAAAA2."));
         assert!(note.contains(
-            "\n/opt/slack slack.file download --file-id=F0AAAAAAAA2 --channel-id=C0C91RW5FAR \
+            "\nvibe-talk file --file-id=F0AAAAAAAA2 --channel-id=C0C91RW5FAR \
              --output-path=/tmp/agentctl-slack-files/"
         ));
         assert_eq!(delivery_note(None, "C0C91RW5FAR", &[], false), "");

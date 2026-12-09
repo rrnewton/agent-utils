@@ -856,6 +856,19 @@ pub const THREADS_IN_FLIGHT: usize = 2;
 /// whether this server or the provider says it, rather than silently posting something else.
 pub(crate) const NOT_THREAD_CONTAINER: &str =
     "this channel is not a thread-only channel; post a message and reply in its thread";
+/// One shared file's content, fetched once by the server (`#1697`).
+#[derive(Clone, Debug)]
+pub struct SharedFile {
+    /// The file's name upstream. UNTRUSTED.
+    pub name: String,
+    /// Its media type upstream, where stated.
+    pub mimetype: String,
+    /// The content. Never logged.
+    pub bytes: Vec<u8>,
+}
+
+/// The most one shared file may carry through the server (`#1697`).
+pub const MAX_SHARED_FILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Read and post access to configured chat channels.
 #[async_trait]
@@ -1153,6 +1166,22 @@ pub trait ChatClient: Send + Sync {
         _workspace_id: Option<&str>,
     ) -> Option<String> {
         None
+    }
+
+    /// Fetch one file shared in `channel` (`#1697`), proving first that the
+    /// provider names this channel among its shares. Refused by default.
+    ///
+    /// # Errors
+    ///
+    /// Not shared there, too large, or unfetchable: loud, never empty.
+    async fn fetch_shared_file(
+        &self,
+        _channel: &ChannelId,
+        _file_id: &str,
+    ) -> Result<SharedFile, ChatError> {
+        Err(ChatError::Refused(
+            "this provider serves no shared-file download".to_owned(),
+        ))
     }
 
     /// Ask the provider which account the configured credential belongs to.

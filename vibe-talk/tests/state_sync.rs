@@ -1962,6 +1962,15 @@ fn classification() -> Vec<Entry> {
         ),
         e("GET", "/api/v1/channels/{channel_id}/search", Class::Held),
         e("GET", "/api/v1/search", Class::Held),
+        // `#1697`: a cache miss fetches upstream once; hits are local.
+        e(
+            "GET",
+            "/api/v1/channels/{channel_id}/files/{file_id}",
+            Class::Awaited {
+                bound: "one files.info plus one bounded download on a miss",
+                step: "JUSTIFY",
+            },
+        ),
         // `#2870`: from the copy alone; its case requires no call begun.
         e(
             "GET",

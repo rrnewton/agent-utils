@@ -233,6 +233,8 @@ pub struct AppState {
     /// The linked-document fold index and its bounded fetched cache.
     /// `#628 documents-index-server`; see [`crate::documents`].
     pub documents: Arc<crate::documents::Service>,
+    /// Shared files fetched once, memory-only (`#1697`).
+    pub shared_files: Arc<crate::shared_files::SharedFiles>,
     /// How long the WTF lookup's retrieval may search, in milliseconds:
     /// [`crate::glossary_query::RETRIEVAL_TIME_BUDGET_MS`] in every deployment. A test sets it
     /// so that a wall clock on a loaded host cannot decide which stop it reaches (`#2599

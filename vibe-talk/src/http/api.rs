@@ -2945,6 +2945,81 @@ pub async fn mention_people(
     }))
 }
 
+/// `GET /api/v1/channels/{channel_id}/files/{file_id}` (`#1697
+/// slack-file-download-through-vibe-talk`): one shared file, fetched once by
+/// the server and served to authorised readers. Read scope first, then the
+/// allowlisted channel, then the provider's own proof the file is shared
+/// there; a caller never names a URL and no credential leaves the server.
+pub async fn shared_file(
+    State(state): State<AppState>,
+    ReadScope(_caller): ReadScope,
+    Path((channel_id, file_id)): Path<(String, String)>,
+) -> Result<Response, ApiError> {
+    let channel = ops::allowed_channel(&state, &channel_id).await?;
+    let shape_ok = file_id.len() >= 3
+        && file_id.len() <= 33
+        && file_id.starts_with('F')
+        && file_id
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit());
+    if !shape_ok {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            format!("no file {file_id} in this channel"),
+        ));
+    }
+    let client = state.providers.client_for(&channel.id).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "file_not_found",
+            "no provider owns this channel",
+        )
+    })?;
+    let provider = state.providers.key_for(&channel.id).unwrap_or_default();
+    let file = state
+        .shared_files
+        .file(&provider, client.as_ref(), &channel.id, &file_id)
+        .await
+        .map_err(|error| {
+            let text = error.to_string();
+            let status = if text.contains("over the") && text.contains("download bound") {
+                StatusCode::PAYLOAD_TOO_LARGE
+            } else if text.contains("not shared in channel") || text.contains("not a hosted file") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            ApiError::new(status, "file_unavailable", text)
+        })?;
+    let name: String = file
+        .name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || ".-_".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let mimetype = if file.mimetype.bytes().all(|b| b.is_ascii_graphic()) {
+        file.mimetype.clone()
+    } else {
+        "application/octet-stream".to_owned()
+    };
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, mimetype)
+        .header(
+            header::CONTENT_DISPOSITION,
+            format!("attachment; filename=\"{name}\""),
+        )
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .body(axum::body::Body::from(file.bytes.clone()))
+        .expect("a file response"))
+}
+
 /// `GET /api/v1/search` — the same, over every channel this server answers for. `#605
 /// server-side-search`: the owner's "All channels".
 pub async fn search_all(

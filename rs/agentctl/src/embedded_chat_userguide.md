@@ -3132,7 +3132,7 @@ note names their IDs with the exact command to download each, for example:
 
 ```text
 [agentctl] This message has 1 attached file: F0123456789. To view it, download to a temporary path with:
-/path/to/slack-client slack.file download --file-id=F0123456789 --channel-id=C0123456789 --output-path=/tmp/agentctl-slack-files/
+vibe-talk file --file-id=F0123456789 --channel-id=C0123456789 --output-path=/tmp/agentctl-slack-files/
 Each saves /tmp/agentctl-slack-files/<file id>-<file name> and prints that path.
 ```
 

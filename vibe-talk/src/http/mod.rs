@@ -327,6 +327,10 @@ fn routes(state: AppState) -> Router {
         )
         .route("/api/v1/search", get(api::search_all))
         .route(
+            "/api/v1/channels/{channel_id}/files/{file_id}",
+            get(api::shared_file),
+        )
+        .route(
             "/api/v1/channels/{channel_id}/mention-people",
             get(api::mention_people),
         )

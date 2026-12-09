@@ -31,7 +31,7 @@ pub const TEAM: &str = "T0000TEAM";
 pub const BASE_SECS: i64 = 1_700_000_000;
 
 /// The methods the fake implements, which are the only ones the client may use.
-pub const METHODS: [&str; 9] = [
+pub const METHODS: [&str; 10] = [
     "auth.test",
     "conversations.info",
     "conversations.history",
@@ -41,6 +41,7 @@ pub const METHODS: [&str; 9] = [
     "users.conversations",
     "conversations.mark",
     "conversations.members",
+    "files.info",
 ];
 
 /// Everything the fake knows and records.
@@ -133,6 +134,8 @@ pub struct FakeState {
     /// as a gateway that gave up after Slack took the post would. `#465
     /// replication-c6-op-key-marker`.
     pub lose_post_answers: Vec<usize>,
+    /// File content by id, for a download a test opts into (`#1697`).
+    pub file_bytes: HashMap<String, Vec<u8>>,
 }
 
 /// Take `metadata` off every message of a read answer that did not ask for it with
@@ -598,6 +601,24 @@ fn handle(shared: &Mutex<FakeState>, uri: &Uri, headers: &HeaderMap, body: &[u8]
         )
             .into_response();
     }
+    if method.starts_with("files-pri/") {
+        if headers.get("authorization").and_then(|v| v.to_str().ok())
+            != Some(format!("Bearer {TOKEN}").as_str())
+        {
+            return err("invalid_auth");
+        }
+        let id = method
+            .split('-')
+            .next_back()
+            .unwrap_or_default()
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        return match state.file_bytes.get(id) {
+            Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
+            None => (StatusCode::NOT_FOUND, "no file").into_response(),
+        };
+    }
     assert_eq!(
         headers
             .get("content-type")
@@ -708,6 +729,38 @@ fn handle(shared: &Mutex<FakeState>, uri: &Uri, headers: &HeaderMap, body: &[u8]
             state.last_read.insert(channel.clone(), ts.clone());
             state.marks.push((channel, ts));
             ok(json!({}))
+        }
+        "files.info" => {
+            let want = params.get("file").cloned().unwrap_or_default();
+            let mut found = None;
+            for (conversation, messages) in &state.history {
+                for message in messages.iter().chain(
+                    state
+                        .replies
+                        .iter()
+                        .filter(|((c, _), _)| c == conversation)
+                        .flat_map(|(_, r)| r),
+                ) {
+                    for file in message
+                        .get("files")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                    {
+                        if file["id"] == json!(want) {
+                            found = Some((conversation.clone(), file.clone()));
+                        }
+                    }
+                }
+            }
+            match found {
+                Some((conversation, mut file)) => {
+                    file["channels"] = json!([conversation]);
+                    file["shares"] = json!({"private": {conversation: [{}]}});
+                    ok(json!({"file": file}))
+                }
+                None => err("file_not_found"),
+            }
         }
         "conversations.history" => match state.history.get(&channel) {
             Some(list) => {

@@ -125,6 +125,7 @@ pub mod send_intent;
 pub mod send_refusal;
 pub mod server_search;
 pub mod service_health;
+pub mod shared_files;
 pub mod short_refs;
 pub mod slack;
 pub mod speakable;

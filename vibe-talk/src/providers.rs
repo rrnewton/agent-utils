@@ -1260,6 +1260,17 @@ impl ChatClient for ChatRouter {
             .any(|entry| entry.client.supports_upstream_read_mark())
     }
 
+    async fn fetch_shared_file(
+        &self,
+        channel: &ChannelId,
+        file_id: &str,
+    ) -> Result<crate::chat::SharedFile, ChatError> {
+        self.route(channel)?
+            .client
+            .fetch_shared_file(channel, file_id)
+            .await
+    }
+
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         let index = self.default.unwrap_or(0);
         self.entries[index].client.identity().await

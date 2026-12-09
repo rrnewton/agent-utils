@@ -402,6 +402,7 @@ fn state_pieces_with(
         page_freeze_days: Arc::new(crate::page_freeze::DayCounts::new()),
         pairing: Arc::new(crate::pairing::Pairing::new()),
         documents,
+        shared_files: Arc::default(),
         glossary_time_budget_ms: crate::glossary_query::RETRIEVAL_TIME_BUDGET_MS,
         headings: Arc::new(crate::heading::HeadingTags::new()),
         speech_tickets: Arc::new(crate::speech_tickets::SpeechTickets::new()),

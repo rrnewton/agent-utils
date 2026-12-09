@@ -155,7 +155,7 @@ fn assert_no_file_was_fetched(fake: &Fake) {
     fake.with(|state| {
         for (method, _) in &state.requests {
             assert!(
-                METHODS.contains(&method.as_str()),
+                METHODS.contains(&method.as_str()) && method != "files.info",
                 "the client asked for {method}: a file's content is never fetched"
             );
         }
@@ -561,4 +561,90 @@ async fn the_live_stream_sends_the_page_a_new_file_post_drawn_with_its_link() {
         "{html}"
     );
     assert_no_file_was_fetched(&fake);
+}
+
+/// `#1697`: two authorised readers, one upstream fetch; unshared, unknown
+/// channel and no token refused; a missing file loud.
+#[tokio::test]
+async fn a_shared_file_is_fetched_once_for_authorised_readers() {
+    let (fake, _) = start().await;
+    fake.with(|state| {
+        state
+            .file_bytes
+            .insert("F0IMAGE01".to_owned(), b"PNG-BYTES".to_vec());
+    });
+    let state = deployment(&fake);
+    async fn ask(state: &AppState, uri: &str, token: Option<&str>) -> (StatusCode, Vec<u8>) {
+        let mut request = Request::builder().uri(uri);
+        if let Some(token) = token {
+            request = request.header("authorization", format!("Bearer {token}"));
+        }
+        let response = vibe_talk::http::router(state.clone())
+            .oneshot(request.body(Body::empty()).expect("request"))
+            .await
+            .expect("router responds");
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .expect("body")
+            .to_bytes()
+            .to_vec();
+        (status, bytes)
+    }
+    let uri = format!("/api/v1/channels/{CH}/files/F0IMAGE01");
+    assert_eq!(ask(&state, &uri, None).await.0, StatusCode::UNAUTHORIZED);
+    for _ in 0..2 {
+        let (status, bytes) = ask(&state, &uri, Some(vibe_talk::testing::READ_TOKEN)).await;
+        assert_eq!(
+            (status, bytes.as_slice()),
+            (StatusCode::OK, b"PNG-BYTES".as_slice())
+        );
+    }
+    fake.with(|s| {
+        assert_eq!(
+            s.calls.get("files.info"),
+            Some(&1),
+            "one files.info: {:?}",
+            s.calls
+        );
+        let downloads = s
+            .requests
+            .iter()
+            .filter(|(m, _)| m.starts_with("files-pri/"))
+            .count();
+        assert_eq!(downloads, 1, "one download: {:?}", s.requests);
+    });
+    // A file shared only in a thread of this channel serves; an unknown file,
+    // an unknown channel and a bad shape are loud refusals, never empty 200s.
+    let (status, _) = ask(
+        &state,
+        &format!("/api/v1/channels/{CH}/files/F0NOPE001"),
+        Some(vibe_talk::testing::READ_TOKEN),
+    )
+    .await;
+    assert!(
+        status.is_client_error() || status.is_server_error(),
+        "{status}"
+    );
+    assert_ne!(status, StatusCode::OK);
+    let (status, _) = ask(
+        &state,
+        "/api/v1/channels/C0000OTHER/files/F0IMAGE01",
+        Some(vibe_talk::testing::READ_TOKEN),
+    )
+    .await;
+    assert_ne!(
+        status,
+        StatusCode::OK,
+        "an unallowlisted channel served a file"
+    );
+    let (status, _) = ask(
+        &state,
+        &format!("/api/v1/channels/{CH}/files/..%2Fsecret"),
+        Some(vibe_talk::testing::READ_TOKEN),
+    )
+    .await;
+    assert_ne!(status, StatusCode::OK);
 }

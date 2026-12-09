@@ -1265,6 +1265,7 @@ impl Rows for crate::directory::DirectoryPage {
 
 impl Rows for () {}
 impl Rows for ChatIdentity {}
+impl Rows for crate::chat::SharedFile {}
 impl Rows for RegisteredChannel {}
 impl Rows for crate::chat::UpstreamClearOutcome {}
 impl Rows for crate::chat::UpstreamReadScope {}
@@ -1698,6 +1699,20 @@ impl ChatClient for ProfiledClient {
 
     fn supports_upstream_read_mark(&self) -> bool {
         self.inner.supports_upstream_read_mark()
+    }
+
+    async fn fetch_shared_file(
+        &self,
+        channel: &ChannelId,
+        file_id: &str,
+    ) -> Result<crate::chat::SharedFile, ChatError> {
+        self.timed(
+            "fetch_shared_file",
+            Direction::Other,
+            About::default(),
+            self.inner.fetch_shared_file(channel, file_id),
+        )
+        .await
     }
 
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {

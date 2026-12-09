@@ -1767,6 +1767,153 @@ impl ChatClient for HttpSlackClient {
         ))
     }
 
+    async fn fetch_shared_file(
+        &self,
+        channel: &ChannelId,
+        file_id: &str,
+    ) -> Result<crate::chat::SharedFile, ChatError> {
+        // `#1697`: proof of sharing first, from files.info through the shared
+        // budget; the caller never names a URL. Absent shares fail closed.
+        let conversation = ids::ChannelRef::parse(channel.as_str())
+            .map(|reference| reference.conversation)
+            .unwrap_or_else(|| channel.as_str().to_owned());
+        let answer = self
+            .call("files.info", &[("file", file_id.to_owned())])
+            .await?;
+        let file = answer
+            .get("file")
+            .ok_or_else(|| ChatError::Shape("files.info answered no file".to_owned()))?;
+        if file.get("id").and_then(Value::as_str) != Some(file_id)
+            || matches!(
+                file.get("mode").and_then(Value::as_str),
+                Some("tombstone" | "external")
+            )
+            || file.get("deleted").and_then(Value::as_bool) == Some(true)
+        {
+            return Err(ChatError::Refused(format!(
+                "file {file_id} is not a hosted file this credential may read"
+            )));
+        }
+        let named = |value: Option<&Value>| {
+            value
+                .and_then(Value::as_array)
+                .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(&conversation)))
+        };
+        let shares = file.get("shares");
+        let shared = named(file.get("channels"))
+            || named(file.get("groups"))
+            || named(file.get("ims"))
+            || ["public", "private"].iter().any(|kind| {
+                shares
+                    .and_then(|shares| shares.get(kind))
+                    .and_then(Value::as_object)
+                    .is_some_and(|by_channel| by_channel.contains_key(&conversation))
+            });
+        if !shared {
+            return Err(ChatError::Refused(format!(
+                "file {file_id} is not shared in channel {conversation}"
+            )));
+        }
+        let size = file.get("size").and_then(Value::as_u64).unwrap_or(0);
+        if size > crate::chat::MAX_SHARED_FILE_BYTES as u64 {
+            return Err(ChatError::Refused(format!(
+                "file {file_id} is {size} bytes, over the {} byte download bound",
+                crate::chat::MAX_SHARED_FILE_BYTES
+            )));
+        }
+        let mut url = file
+            .get("url_private_download")
+            .or_else(|| file.get("url_private"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| ChatError::Shape("files.info named no download".to_owned()))?
+            .to_owned();
+        let api = url::Url::parse(&self.api_base).ok();
+        let allowed = |candidate: &str| {
+            url::Url::parse(candidate).is_ok_and(|parsed| {
+                (parsed.scheme() == "https" && parsed.host_str() == Some("files.slack.com"))
+                    || api.as_ref().is_some_and(|api| {
+                        parsed.scheme() == api.scheme()
+                            && parsed.host_str() == api.host_str()
+                            && parsed.port_or_known_default() == api.port_or_known_default()
+                    })
+            })
+        };
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(self.request_timeout.max(std::time::Duration::from_secs(60)))
+            .build()
+            .map_err(|error| ChatError::Transport(error.to_string()))?;
+        let mut response = None;
+        for _ in 0..4 {
+            if !allowed(&url) {
+                return Err(ChatError::Refused(
+                    "the file download address is not Slack's file host or this API's origin"
+                        .to_owned(),
+                ));
+            }
+            let answer = http
+                .get(&url)
+                .bearer_auth(self.token.expose())
+                .send()
+                .await
+                .map_err(|error| {
+                    ChatError::Transport(format!("downloading a shared file: {error}"))
+                })?;
+            if answer.status().is_redirection() {
+                url = answer
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .ok_or_else(|| ChatError::Shape("a redirect with no address".to_owned()))?
+                    .to_owned();
+                continue;
+            }
+            response = Some(answer);
+            break;
+        }
+        let mut response = response.ok_or_else(|| {
+            ChatError::Refused("the file download redirected too often".to_owned())
+        })?;
+        if !response.status().is_success() {
+            return Err(ChatError::Status {
+                status: response.status().as_u16(),
+                body: format!("downloading file {file_id}"),
+            });
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|error| ChatError::Transport(format!("downloading a shared file: {error}")))?
+        {
+            if bytes.len() + chunk.len() > crate::chat::MAX_SHARED_FILE_BYTES {
+                return Err(ChatError::Refused(format!(
+                    "file {file_id} is over the {} byte download bound",
+                    crate::chat::MAX_SHARED_FILE_BYTES
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        if bytes.is_empty() {
+            return Err(ChatError::Shape(format!("file {file_id} downloaded empty")));
+        }
+        Ok(crate::chat::SharedFile {
+            name: file
+                .get("name")
+                .or_else(|| file.get("title"))
+                .and_then(Value::as_str)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(file_id)
+                .to_owned(),
+            mimetype: file
+                .get("mimetype")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream")
+                .to_owned(),
+            bytes,
+        })
+    }
+
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         // `#1847 vibe-talk-slack-communication-audit`: tag the token's own
         // account lookup, so its `auth.test` and `users.info` tally as
