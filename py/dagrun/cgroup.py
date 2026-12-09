@@ -2909,6 +2909,12 @@ class Cgroups:
         except (OSError, StopIteration, ValueError, KeyError):
             return None
 
+    def step_cgroup_path(self, tag: str) -> Path | None:
+        """The step's child cgroup path for orphan custody (#2759), or None."""
+        if not self.enabled or self.root is None:
+            return None
+        return self.root / _sanitize(tag)
+
     def kill(self, tag: str) -> bool:
         """SIGKILL the step's entire cgroup subtree (setsid escapees included).
         Returns True if the kill file was written. Never raises; a write failure
@@ -3006,6 +3012,10 @@ class NoopCgroups:
         marker authorizes nesting but does not claim cgroup containment.
         """
         return cmd, None
+
+    def step_cgroup_path(self, tag: str) -> Path | None:
+        """No step cgroup exists on this host, so custody stays inactive."""
+        return None
 
     def kill(self, tag: str) -> bool:
         """Report that no cgroup subtree was available to kill."""

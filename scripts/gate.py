@@ -3056,6 +3056,25 @@ def _memory_floor() -> ModuleType:
     return module
 
 
+_ORPHAN_CUSTODY_MODULE: ModuleType | None = None
+
+
+def _orphan_custody() -> ModuleType:
+    """The sibling orphan-custody helper (scripts/orphan_custody.py), loaded once."""
+    global _ORPHAN_CUSTODY_MODULE
+    if _ORPHAN_CUSTODY_MODULE is not None:
+        return _ORPHAN_CUSTODY_MODULE
+    import importlib.util
+    path = Path(__file__).with_name("orphan_custody.py")
+    spec = importlib.util.spec_from_file_location("agent_utils_orphan_custody", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    _ORPHAN_CUSTODY_MODULE = module
+    return module
+
+
 def memory_class(args: argparse.Namespace, command: list[str], rerun: bool) -> str:
     """Job class for the floor (#2062): explicit, else light only for a
     `--rerun --selected` single step; --exclusive is always heavy."""
@@ -4824,9 +4843,18 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     identity_at_start = _tree_identity(Path.cwd())
     base_ref = command[command.index("--base") + 1] if "--base" in command[:-1] else None
     base_sha_at_start = _git_rev_parse(base_ref) if base_ref else None
+    custody = None
     try:
         for sig in _ABORT_SIGNALS:
             signal.signal(sig, _raise_aborted)
+        # Hold custody of the command's orphans (#2759): become a child
+        # subreaper just before the command starts, so an orphan it leaves
+        # reparents here instead of to the user service manager. The reaper
+        # peeks with WNOWAIT and reaps only non-leader children, so it never
+        # takes the command's status from the wait below; it stops at the
+        # top of the finally, before this run's own helpers start.
+        custody = _orphan_custody().OrphanCustody()
+        custody.start()
         proc = subprocess.Popen(
             run_command,
             env=_child_environment(GATE_ADMISSION_RUN_ID=run_id, DAGRUN_LOG_DIR=str(log_dir),
@@ -4839,6 +4867,7 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
             # Its own process group, so an abort can stop the whole tree.
             preexec_fn=os.setpgrp,
         )
+        custody.register_leader(proc.pid)
         assert proc.stdout is not None
         rss_sampled_at = 0.0
         for line in proc.stdout:
@@ -4872,6 +4901,8 @@ def run_admitted(args: argparse.Namespace, command: list[str]) -> int:
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if custody is not None:
+            custody.stop()
         finished = time.time()
         identity_at_end = _tree_identity(Path.cwd())
         invalid_reason = midrun_change(identity_at_start, identity_at_end)

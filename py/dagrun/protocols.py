@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
 from dagrun.model import (
@@ -97,6 +98,17 @@ class CgroupManager(Protocol):
 
         Returns ``True`` if the kill file was written, ``False`` if disabled, the step has
         no child cgroup, or the write failed. Best-effort; never raises.
+        """
+        ...
+
+    def step_cgroup_path(self, tag: str) -> Path | None:
+        """Filesystem path of the step's child cgroup, or ``None`` when there is none.
+
+        Orphan custody (#2759) registers this path together with the step
+        leader's pid so its reaper can positively identify adopted orphans
+        by cgroup. ``None`` (disabled, or a manager that cannot name the
+        path) keeps custody inactive for the step: an adoptee that cannot
+        be told from a helper is never reaped.
         """
         ...
 

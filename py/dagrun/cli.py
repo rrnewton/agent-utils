@@ -95,6 +95,7 @@ from dagrun.profile_capture import (
     capture_at_sweet_spot,
     select_sweet_spot,
 )
+from dagrun.orphan_custody import start_custody, stop_custody
 from dagrun.profile_enrich import container_core_budget
 from dagrun.protocols import CgroupManager, MetricsSink, RunResult, RunWindow, StepOutcome
 from dagrun.reservation import Reservation
@@ -2367,16 +2368,23 @@ def _run_single_step(
     ru0 = resource.getrusage(resource.RUSAGE_CHILDREN)
     persisted_metrics = _SweepCpuMetricsSink(metrics, ru0) if metrics is not None else None
     wall_start = time.monotonic()
-    result = run_dag_limited(
-        one,
-        max_steps=1,
-        max_cpus=inner_jobs,
-        cgroups=cgroups,
-        metrics=persisted_metrics,
-        keep_going=False,
-        verbosity=verbosity,
-        profile_timeseries_interval_s=profile_timeseries_interval_s,
-    )
+    # Boxed CLI runs hold orphan custody (#2759); unboxed runs never do,
+    # because without a step cgroup an adoptee cannot be told from a helper.
+    custody = cgroups is not None and cgroups.enabled and start_custody()
+    try:
+        result = run_dag_limited(
+            one,
+            max_steps=1,
+            max_cpus=inner_jobs,
+            cgroups=cgroups,
+            metrics=persisted_metrics,
+            keep_going=False,
+            verbosity=verbosity,
+            profile_timeseries_interval_s=profile_timeseries_interval_s,
+        )
+    finally:
+        if custody:
+            stop_custody()
     wall_measured = time.monotonic() - wall_start
     ru1 = resource.getrusage(resource.RUSAGE_CHILDREN)
     user_s = max(ru1.ru_utime - ru0.ru_utime, 0.0)
@@ -4581,19 +4589,26 @@ def _run(cfg: DagConfig, ns: argparse.Namespace, c: Palette) -> int:
     # --stress implies --keep-going: a failing copy must not cancel, nor prevent the launch of,
     # its siblings — or the per-copy ratio (the whole point) becomes a partial measurement.
     keep_going = bool(ns.keep_going) or stress_active
-    result = run_dag_limited(
-        cfg,
-        max_steps=max_steps,
-        max_cpus=max_cpus,
-        cgroups=cgroups,
-        metrics=metrics,
-        keep_going=keep_going,
-        verbosity=verbosity,
-        order=list(plan.order),
-        run_timeout_s=_effective_run_timeout(ns),
-        profile_timeseries_interval_s=profile_timeseries_interval_s,
-        runtime_skips=runtime_skips or None,
-    )
+    # Boxed CLI runs hold orphan custody (#2759); unboxed runs never do,
+    # because without a step cgroup an adoptee cannot be told from a helper.
+    custody = cgroups is not None and cgroups.enabled and start_custody()
+    try:
+        result = run_dag_limited(
+            cfg,
+            max_steps=max_steps,
+            max_cpus=max_cpus,
+            cgroups=cgroups,
+            metrics=metrics,
+            keep_going=keep_going,
+            verbosity=verbosity,
+            order=list(plan.order),
+            run_timeout_s=_effective_run_timeout(ns),
+            profile_timeseries_interval_s=profile_timeseries_interval_s,
+            runtime_skips=runtime_skips or None,
+        )
+    finally:
+        if custody:
+            stop_custody()
     passed = sum(1 for o in result.outcomes if o.ok)
     failed = sum(1 for o in result.outcomes if not o.ok and not o.aborted and not o.no_result)
     no_result = sum(1 for o in result.outcomes if o.no_result)

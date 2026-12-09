@@ -1,0 +1,120 @@
+# Sends scripts/check_signal_targets.py would refuse, each accepted for a
+# stated reason (#2759 test-orphan-signal-guard). An entry names its file
+# and a pattern matched against the flagged send's source text. An entry
+# that matches no refused send fails the check, so an exemption cannot
+# outlive its reason.
+
+[[allow]]
+file = "py/tests/test_pid_namespace_init.py"
+pattern = "os.kill(1"
+reason = "signals pid 1 inside the test's own pid namespace, where pid 1 is the namespace init under test"
+
+[[allow]]
+file = "scripts/pid_namespace_init.py"
+pattern = "os.kill(-1"
+reason = "namespace-wide signal sent only as that pid namespace's PID 1 (guarded by a getpid() == 1 check), confined by the kernel to the namespace"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "os.kill(os.getppid()"
+reason = "self-test samples that define the refused parent-signal pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "os.kill(parent,"
+reason = "self-test sample that defines the refused parent-through-a-variable pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "os.kill(1,"
+reason = "self-test sample that defines the refused pid-1 pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "os.kill(-1,"
+reason = "self-test sample that defines the refused broadcast pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "os.kill(pid,"
+reason = "self-test samples that define the refused external-pid pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "os.pidfd_open(os.getppid()"
+reason = "self-test sample that defines the refused pidfd_open-of-parent pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "kill $PPID"
+reason = "self-test sample that defines the refused shell parent pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "libc::kill(libc::getppid()"
+reason = "self-test sample that defines the refused Rust parent pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "process.kill(process.ppid"
+reason = "self-test sample that defines the refused JavaScript parent pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "subprocess.run(['kill', str(os.getppid())])"
+reason = "self-test sample that defines the refused kill-through-subprocess pattern"
+
+[[allow]]
+file = "scripts/check_signal_targets.py"
+pattern = "libc::killpg(libc::getppid()"
+reason = "self-test sample that defines the refused Rust killpg parent pattern"
+
+# Pidfile-recorded cleanup sends: each pidfile below is written by the
+# fixture's own child (its own pid) inside the test's private directory, and
+# the send is cleanup or containment of that recorded process. The file is
+# the recording channel because the child, not the test, knows its pid.
+
+[[allow]]
+file = "cross/differential.py"
+pattern = "os.kill(pid, signal.SIGKILL)"
+reason = "_kill_recorded_pid kills only the pid its fixture spawned and recorded in its pidfile"
+
+[[allow]]
+file = "py/tests/test_agentctl_chat_launch.py"
+pattern = "os.kill(gate_pid,"
+reason = "gate pid published by the fixture's own caller child in its private record file; cleanup of that recorded gate"
+
+[[allow]]
+file = "py/tests/test_herdr_chat_transport.py"
+pattern = "os.kill(supervisor_pid,"
+reason = "supervisor pid derived from the recorded adapter child's PPid; SIGSTOP/SIGCONT containment of the fixture's own supervisor"
+
+[[allow]]
+file = "py/tests/test_tickhub_engine.py"
+pattern = "os.kill(pid, 9)"
+reason = "pid recorded by the fixture's own gate descendant in its private pidfile; cleanup after the liveness deadline"
+
+[[allow]]
+file = "py/tests/test_tickhub_probes.py"
+pattern = "os.kill(child_pid,"
+reason = "child pid recorded by the fixture's own descendant in its private pidfile; cleanup of that recorded descendant"
+
+[[allow]]
+file = "py/wrkslots/tests/accept_coordinator_box.sh"
+pattern = "kill \"$(cat"
+reason = "owner pid recorded by the wrkslots owner process this script started, in its private control directory; cleanup kill"
+
+[[allow]]
+file = "py/wrkslots/tests/e2e_coordinator_images.sh"
+pattern = "$(cat"
+reason = "owner pids recorded by the wrkslots owner processes this script started, in its private base directory; cleanup kills"
+
+[[allow]]
+file = "py/wrkslots/tests/e2e_foreign_namespace.sh"
+pattern = "kill \"$(cat"
+reason = "owner pid recorded by the wrkslots owner process this script started, in its private base directory; cleanup kill"
+
+[[allow]]
+file = "py/wrkslots/tests/test_unit_proof_teardown.py"
+pattern = "os.kill(bootstrap,"
+reason = "bootstrap pid published by the fixture's own stopped bootstrap child in its private stop file; SIGCONT cleanup of that recorded child"

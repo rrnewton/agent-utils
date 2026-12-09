@@ -119,6 +119,16 @@ pub trait CgroupManager: Send + Sync {
     }
     /// SIGKILL the step's whole cgroup subtree (`cgroup.kill`); `true` if the write landed.
     fn kill(&self, tag: &str) -> bool;
+    /// Filesystem path of the step's child cgroup, or `None` when there is none.
+    ///
+    /// Orphan custody (#2759) registers this path together with the step
+    /// leader's pid so its reaper can positively identify adopted orphans
+    /// by cgroup. `None` (disabled, or a manager that cannot name the path)
+    /// keeps custody inactive for the step: an adoptee that cannot be told
+    /// from a helper is never reaped.
+    fn step_cgroup_path(&self, _tag: &str) -> Option<PathBuf> {
+        None
+    }
     /// Remove the step's now-empty child cgroup dir (best-effort).
     fn cleanup(&self, tag: &str);
     /// Kernel OOM-kill events owned by the step's cgroup (the selected memory-events view's
@@ -2938,6 +2948,14 @@ impl CgroupManager for Cgroups {
         PreparedDelegation {
             command: command.replacen(&ordinary_procs, &delegated_procs, 1),
             root: Some(child),
+        }
+    }
+
+    fn step_cgroup_path(&self, tag: &str) -> Option<PathBuf> {
+        if self.enabled {
+            self.child(tag)
+        } else {
+            None
         }
     }
 

@@ -319,6 +319,32 @@ steps:
       rss_baseline_bytes: 536870912
 
   - group: hygiene
+    job: signal-targets-self-test
+    desc: prove the signal-target guard can fail
+    cmd: python3 scripts/check_signal_targets.py --self-test
+    jobs_flag: ""
+    labels: [validation-hygiene]
+    timeout: 480
+    cpu_timeout: 60
+    hint:
+      est_duration_s: 1
+      classification: light
+      rss_baseline_bytes: 134217728
+
+  - group: hygiene
+    job: signal-targets
+    desc: refuse a signal sent to a process the sender did not record
+    cmd: python3 scripts/check_signal_targets.py
+    jobs_flag: ""
+    labels: [validation-hygiene]
+    timeout: 480
+    cpu_timeout: 120
+    hint:
+      est_duration_s: 28
+      classification: light
+      rss_baseline_bytes: 536870912
+
+  - group: hygiene
     job: documented-defaults-self-test
     desc: prove the documented-default guard can fail
     cmd: python3 scripts/check_documented_defaults.py --self-test

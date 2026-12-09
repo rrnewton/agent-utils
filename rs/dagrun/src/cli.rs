@@ -3363,6 +3363,9 @@ fn run_isolated_step(
     let (u0, s0) = child_cpu_seconds();
     let window = perf_dir.map(|d| PerfWindow::start(Path::new(d), git));
     let start = Instant::now();
+    // Boxed CLI runs hold orphan custody (#2759); unboxed runs never do.
+    let custody =
+        matches!(cgroups, Some(cg) if cg.enabled()) && crate::orphan_custody::start_custody();
     let mut result = run_dag_boxed_limited_with_timeseries(
         &one,
         1,
@@ -3372,6 +3375,9 @@ fn run_isolated_step(
         cgroups.clone(),
         profile_timeseries_interval,
     );
+    if custody {
+        crate::orphan_custody::stop_custody();
+    }
     let measured = start.elapsed().as_secs_f64();
     let (u1, s1) = child_cpu_seconds();
     let measured_user_s = (u1 - u0).max(0.0);
@@ -4944,6 +4950,10 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
             return 2;
         }
     }
+    // Boxed CLI runs hold orphan custody (#2759); unboxed runs never do,
+    // because without a step cgroup an adoptee cannot be told from a helper.
+    let custody =
+        matches!(&cgroups, Some(cg) if cg.enabled()) && crate::orphan_custody::start_custody();
     let result = run_dag_boxed_deadline_limited_with_resource_caps_and_timeseries(
         cfg,
         max_steps,
@@ -4957,6 +4967,9 @@ fn cmd_run(cfg: &DagConfig, a: &RunArgs, c: &Palette) -> i32 {
         a.profile_timeseries,
         runtime_skips,
     );
+    if custody {
+        crate::orphan_custody::stop_custody();
+    }
     let passed = result.outcomes.iter().filter(|o| o.ok).count();
     let failed = result
         .outcomes

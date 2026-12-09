@@ -96,6 +96,12 @@ from dagrun.sizing import (
     classify_memory_cap_oom,
     independent_failure_signal,
 )
+from dagrun.orphan_custody import (
+    drain_and_unregister_step,
+    register_step_leader,
+    register_step_pending,
+    unregister_step,
+)
 from dagrun.teardown import (
     STEP_NONCE_ENV,
     mint_step_nonce,
@@ -767,6 +773,9 @@ class _NoopCgroupManager:
 
     def kill(self, tag: str) -> bool:
         return False
+
+    def step_cgroup_path(self, tag: str) -> Path | None:
+        return None
 
     def cleanup(self, tag: str) -> None:
         return None
@@ -1894,6 +1903,15 @@ class Runner:
             run_cmd = self.cgroups.prepare_command(
                 step.tag, base_cmd, mem_max=mem_max, cpu_count=cpu_count
             )
+        # Orphan custody (#2759): register the step cgroup as pending before
+        # the leader spawns, so the custody reaper can never mistake a
+        # fast-exiting leader for an adoptee. No-ops unless the CLI started
+        # custody for a boxed run; a manager that cannot name its step
+        # cgroup leaves custody inactive for this step.
+        step_cgroup_path = getattr(self.cgroups, "step_cgroup_path", None)
+        register_step_pending(
+            step.tag, step_cgroup_path(step.tag) if step_cgroup_path is not None else None
+        )
         # Parallel-speedup ENRICHMENT capture (only under real cgroup boxing, as in the original).
         # prepare_command has already created the step's child cgroup, so cpu.pressure is readable;
         # bracket the step with two host-load snapshots so contention can be attributed later.
@@ -1925,6 +1943,7 @@ class Runner:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+            register_step_leader(step.tag, proc.pid)
         except (OSError, ValueError) as exc:
             # A thread that dies here without publishing a terminal outcome leaves the tag in
             # ``running`` forever, so the scheduler busy-waits and the thread traceback is the
@@ -1950,6 +1969,7 @@ class Runner:
                 cpu_timeout_multiplier=self.cfg.cpu_timeout_multiplier,
                 cpu_timeout_platform=self.cfg.cpu_timeout_platform,
             )
+            unregister_step(step.tag)
             self.cgroups.cleanup(step.tag)
             with self.lock:
                 self._retire(step)
@@ -2389,6 +2409,9 @@ class Runner:
         cpu_stats = self.cgroups.cpu_stats(step.tag)
         step_pressure_end = _psi_reading(self.cgroups.cpu_pressure(step.tag)) if boxed else None
         ambient_end: AmbientSnapshot | None = capture_ambient_snapshot(()) if boxed else None
+        # The leader is waited and teardown has killed the subtree; reap the
+        # adoptees that kill left as our zombies before the cgroup goes.
+        drain_and_unregister_step(step.tag)
         self.cgroups.cleanup(step.tag)
 
         elapsed = time.time() - start

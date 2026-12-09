@@ -47,6 +47,9 @@ class _TracingCgroups:
     def kill(self, tag: str) -> bool:
         return False
 
+    def step_cgroup_path(self, tag: str) -> Path | None:
+        return None
+
     def cleanup(self, tag: str) -> None:
         self.cleaned = True
 

@@ -3919,6 +3919,16 @@ fn run_step(ctx: StepCtx) {
         _ => (base_cmd, None, false),
     };
 
+    // Orphan custody (#2759): register the step cgroup as pending before the
+    // leader spawns, so the custody reaper can never mistake a fast-exiting
+    // leader for an adoptee. No-ops unless the CLI started custody for a
+    // boxed run; a manager that cannot name its step cgroup leaves custody
+    // inactive for this step.
+    crate::orphan_custody::register_step_pending(
+        &tag,
+        cgroups.as_ref().and_then(|cg| cg.step_cgroup_path(&tag)),
+    );
+
     // Parallel-speedup ENRICHMENT capture (only under real cgroup boxing, matching the Python
     // build). prepare_command has created the step's child cgroup, so cpu.pressure is readable;
     // bracket the step with two host-load snapshots so contention can be attributed later.
@@ -4018,6 +4028,7 @@ fn run_step(ctx: StepCtx) {
             Err(e) => {
                 // Spawn failure: record a failed outcome so the run does not hang.
                 let elapsed = start.elapsed().as_secs_f64();
+                crate::orphan_custody::unregister_step(&tag);
                 if let Some(cg) = &cgroups {
                     if cg.enabled() {
                         cg.cleanup(&tag);
@@ -4055,6 +4066,7 @@ fn run_step(ctx: StepCtx) {
             }
         };
     let pid = child.id();
+    crate::orphan_custody::register_step_leader(&tag, pid);
     // Bind the invocation before monitor startup; never reauthenticate a recycled PGID.
     let (process_cpu, process_cpu_registration_error) = if !boxed && cpu_budget > 0 {
         match ProcessGroupCpu::new(pid) {
@@ -4613,6 +4625,9 @@ fn run_step(ctx: StepCtx) {
     } else {
         None
     };
+    // The leader is waited and teardown has killed the subtree; reap the
+    // adoptees that kill left as our zombies before the cgroup goes.
+    crate::orphan_custody::drain_and_unregister_step(&tag);
     if let Some(cg) = &cgroups {
         if cg.enabled() {
             cg.cleanup(&tag);

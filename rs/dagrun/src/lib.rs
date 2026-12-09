@@ -28,6 +28,7 @@ pub mod estimates;
 pub mod io;
 pub mod memory_feedback;
 pub mod model;
+pub mod orphan_custody;
 pub mod perflog;
 pub use testrun_core::proccpu;
 #[cfg(test)]

@@ -43,6 +43,8 @@ from types import FrameType
 
 import pytest
 
+from orphan_custody import OrphanCustody
+
 
 _CANCELLATION_SIGNALS = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM)
 #: Each shard's private pytest basetemp: ``<tmp>/agent-utils-pytest-<pid>-<shard>-<random>``,
@@ -709,6 +711,7 @@ def _run_supervised(
 
     pending: list[int] = []
     process: subprocess.Popen[bytes] | None = None
+    custody: OrphanCustody | None = None
     temp_root: Path | None = None
     owner: int | None = None
     keep = False
@@ -744,6 +747,13 @@ def _run_supervised(
             "--",
             *pytest_args,
         ]
+        # Hold custody of the suite's orphans (#2759): this wrapper becomes a
+        # child subreaper before the worker starts, so an orphan test process
+        # reparents here instead of to the user service manager. The custody
+        # reaper peeks with WNOWAIT and reaps only non-leader children, so it
+        # can never take the worker's exit status from the poll loop below.
+        custody = OrphanCustody()
+        custody.start()
         # The worker holds the owner lock too, so a worker that outlives a killed wrapper keeps
         # its basetemp from the sweep.
         process = subprocess.Popen(
@@ -752,6 +762,7 @@ def _run_supervised(
             start_new_session=True,
             pass_fds=(owner,),
         )
+        custody.register_leader(process.pid)
         shutdown_started: float | None = None
         hard_killed = False
         while True:
@@ -782,6 +793,10 @@ def _run_supervised(
             except subprocess.TimeoutExpired:
                 _signal_worker_group(process, signal.SIGKILL)
                 process.wait()
+        if custody is not None:
+            # The worker's status is settled above; drain any adopted orphans
+            # and restore the subreaper flag before temp cleanup.
+            custody.stop()
         if temp_root is not None and keep and owner is not None:
             os.ftruncate(owner, 0)
             os.write(owner, b"kept")

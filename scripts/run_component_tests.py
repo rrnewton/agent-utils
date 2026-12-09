@@ -42,6 +42,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import pytest
 
+from orphan_custody import OrphanCustody
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PY_ROOT = REPO_ROOT / "py"
@@ -666,11 +668,27 @@ def _run_component(
         _previous_term = signal.signal(signal.SIGTERM, _on_term)
     except (ValueError, OSError):
         pass  # Not the main thread: the finally below still applies.
+    # Hold custody of the suite's orphans (#2759): become a child subreaper
+    # before pytest starts so an orphan test process reparents here instead
+    # of to the user service manager. The custody reaper peeks with WNOWAIT
+    # and reaps only non-leader children, so it never takes pytest's exit
+    # status from the wait below. In sharded mode the shard wrapper is the
+    # nearer subreaper; this custody is the backstop behind it.
+    custody = OrphanCustody()
+    custody.start()
+    process: subprocess.Popen[bytes] | None = None
     try:
-        returncode = subprocess.run(
-            command, cwd=PY_ROOT, check=False, env=environment
-        ).returncode
+        process = subprocess.Popen(command, cwd=PY_ROOT, env=environment)
+        custody.register_leader(process.pid)
+        returncode = process.wait()
+    except BaseException:
+        # Mirror subprocess.run: a signal-driven exit still stops the child.
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait()
+        raise
     finally:
+        custody.stop()
         if _previous_term is not None:
             try:
                 signal.signal(signal.SIGTERM, _previous_term)  # type: ignore[arg-type]
