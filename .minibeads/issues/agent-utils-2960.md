@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T01:13:16+00:00
+updated_at: 2026-12-09T02:20:07+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host, remote leaf host]
 lanes: [leaf]
-last_progress: '2026-12-09: a leaf slot and test proof are done, and the native probe was OK on 2026-12-08; the owner word is pending.'
-next_step: 'Owner word on the catalogue request, then the first real leaf task.'
+last_progress: '2026-12-09: the native probe was OK and the catalogue gap is named; a leaf slot and test proof are done.'
+next_step: 'Owner word on the catalogue, then the first real leaf task.'
 stop_condition: 'Owner verdict on the mode.'
 resume_trigger: ''
 closure: ''

@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T01:13:16+00:00
+updated_at: 2026-12-09T02:20:07+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host]
 lanes: [vt-server]
-last_progress: '2026-12-09: #2846 design v8 approved and implementation in flight; the deploy types gate is running for page and server.'
-next_step: 'Leg A gate done; finish the deploy types gate, then the #2846 serving removal and its gate.'
+last_progress: '2026-12-09: deploy close-outs are done, and #2846 design v8 was approved with implementation in flight. #2964: gateway identity enforcement admits no summariser identities; the exact owner action is published (allowlist or a dedicated cert), and no restart is needed.'
+next_step: '#2846 gate race-fix verification and the owner action on #2964.'
 stop_condition: 'The family issues are closed.'
 resume_trigger: ''
 closure: ''

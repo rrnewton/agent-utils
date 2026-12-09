@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T01:13:16+00:00
+updated_at: 2026-12-09T02:20:07+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host, secondary host]
 lanes: [vt-page]
-last_progress: '2026-12-09: #2859 and #2869 leg A landed 2026-12-08; the deploy types gate is running for page and server.'
-next_step: 'Finish the deploy types gate and async gate on the deploy tip, then the #2846 page wave.'
+last_progress: '2026-12-09: 12e205b8b deployed and live, and the mention popup was verified live; #2859 and #2869 leg A landed 2026-12-08.'
+next_step: 'The async gate terminal row, then the #2846 page wave on the server tip.'
 stop_condition: 'Owner reprioritizes.'
 resume_trigger: ''
 closure: ''

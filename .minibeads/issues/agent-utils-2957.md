@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T01:13:16+00:00
+updated_at: 2026-12-09T02:20:07+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host]
 lanes: [daemons]
-last_progress: '2026-12-09: deduplication landed and the chat bridge was restarted 2026-12-08; #2950 is in fix round 3.'
-next_step: '#2950 0.2.0 after fix round 3, the #2874 gate, and the #2953 bind fix.'
+last_progress: '2026-12-09: bridge deduplication is live, and the bridge restarted clean.'
+next_step: '#2950 gate and landing, the #2874 fix round, and the #2953 gate.'
 stop_condition: 'The queue is empty.'
 resume_trigger: ''
 closure: ''

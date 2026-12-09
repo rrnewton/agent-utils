@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T01:13:16+00:00
+updated_at: 2026-12-09T02:20:07+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host]
 lanes: [wrkbox]
-last_progress: '2026-12-09: #2948 landed; the #2946 gate is running and the shared-cache measurement correction is closed, plainly: the earlier measurement needed correction for the shared cache.'
-next_step: 'Finish the #2946 gate.'
+last_progress: '2026-12-09: #2948 landed; the shared-cache correction is closed and the measurement was redone.'
+next_step: 'Regate #2946.'
 stop_condition: 'Leak dynamics are closed.'
 resume_trigger: ''
 closure: ''

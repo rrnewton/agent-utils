@@ -6,7 +6,7 @@ issue_type: epic
 labels:
 - workstream
 created_at: 2026-12-09T01:13:16+00:00
-updated_at: 2026-12-09T01:13:16+00:00
+updated_at: 2026-12-09T02:20:07+00:00
 ---
 
 # Description
@@ -23,8 +23,8 @@ state: active
 coordinator: coordinator
 hosts: [primary host]
 lanes: [misc]
-last_progress: '2026-12-09: dirsize Slice 1 landed, its Slice 2 launcher is in flight, and #2952 and #2943 landed.'
-next_step: 'Finish the dirsize Slice 2 launcher, then the #2954 workstream-registry checker.'
+last_progress: '2026-12-09: #2954 and the workstream seeds landed; dirsize Slice 1 landed earlier, as did #2952 and #2943.'
+next_step: 'The dirsize launcher gate, then the Slice 0 checker.'
 stop_condition: 'Owner picks closing #2940.'
 resume_trigger: ''
 closure: ''
