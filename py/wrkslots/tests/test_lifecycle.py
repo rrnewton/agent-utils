@@ -64710,7 +64710,11 @@ def test_agent_batch_context_routes_checks_after_the_fence_to_the_fenced_scan(
         return verdicts[0]
 
     def fake_ordinary(
-        slot_path: Path, _record: object, *, capture_generation: bool
+        slot_path: Path,
+        _record: object,
+        *,
+        capture_generation: bool,
+        ignore_invoking_ancestry: bool = False,
     ) -> None:
         ordinary.append(slot_path)
 
