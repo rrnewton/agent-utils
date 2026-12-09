@@ -564,7 +564,12 @@ pub(crate) fn mention_bind_ack_note(
 /// its binding, so a reconstruction naming a different agent is explained
 /// and not applied, and its message is not delivered; a reconstruction
 /// naming the bound agent itself confirms the unchanged binding and its
-/// message is delivered as usual.
+/// message is delivered as usual. The refusal diverges deliberately
+/// from a plain `!@other <msg>` in a bound thread (one delivery to the
+/// typed name, no binding change, no notice): the plain name is typed
+/// in full, while the reconstruction's target is inferred, so an
+/// inferred bind to a different agent is refused with this notice
+/// rather than routing the message to a guessed agent.
 pub(crate) fn mention_already_bound_notice(
     name: &str,
     token: &str,
@@ -623,7 +628,15 @@ pub(crate) fn render_mention_collision(
         )),
     }
     if candidates.is_empty() {
-        out.push_str(" Candidates matching that suffix: none.");
+        match mention.reconstructed_name() {
+            // The labelled form counts as its exact reconstruction
+            // only, so name that reconstruction as the unmatched one
+            // rather than framing the refusal around the suffix.
+            Some(name) => out.push_str(&format!(
+                " Candidates matching the reconstructed name {name}: none."
+            )),
+            None => out.push_str(" Candidates matching that suffix: none."),
+        }
     } else {
         out.push_str(&format!(
             " Candidates matching that suffix: {}.",
@@ -1762,6 +1775,14 @@ mod tests {
         let refusal = render_mention_collision(&unknown, &[], &MentionCollision::NoCandidate);
         assert!(
             refusal.contains("Reconstructed name: orbit-nope-lane"),
+            "{refusal}"
+        );
+        assert!(
+            refusal.contains("Candidates matching the reconstructed name orbit-nope-lane: none"),
+            "{refusal}"
+        );
+        assert!(
+            !refusal.contains("Candidates matching that suffix: none"),
             "{refusal}"
         );
         assert!(refusal.contains("not a registered agent"), "{refusal}");

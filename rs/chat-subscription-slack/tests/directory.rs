@@ -664,21 +664,49 @@ fn member_listing_has_one_deadline_for_all_pages() {
 
 #[test]
 fn lookup_refuses_ambiguous_or_invalid_identity_results() {
+    // A completed lookup that returns no unique person is the
+    // definitive `directory_no_unique_person` (#2953), split from
+    // `directory_unreadable` so candidate classification can tell an
+    // answer against the username from an unreadable response.
     for (name, value) in [
         (
             "ambiguous",
             json!({"data": [{"user_id": MEMBER1}, {"user_id": MEMBER2}]}),
         ),
         ("invalid-id", json!({"data": {"user_id": "*"}})),
+        ("missing-id", json!({"data": {"name": "member"}})),
+        ("no-person", json!({"data": []})),
     ] {
         let root = workspace(name);
         fixture(&root, "resolve.json", &value);
         let request = json!({"version": 1, "id": ID, "action": "resolve_sender", "channel_id": CHANNEL, "query": "member"});
         assert_refused(
             &run(&root, &arguments(&root), &request),
-            "directory_unreadable",
+            "directory_no_unique_person",
         );
     }
+}
+
+#[test]
+fn lookup_unreadable_response_stays_directory_unreadable() {
+    // A response that is not one complete JSON document is not a
+    // directory answer about the username: it stays
+    // `directory_unreadable`, never the definitive code (#2953).
+    let root = workspace("lookup-unreadable");
+    fs::write(
+        root.join("resolve.json"),
+        format!(
+            "{}\n{}\n",
+            json!({"data": {"user_id": MEMBER1}}),
+            json!({"data": {"user_id": MEMBER2}})
+        ),
+    )
+    .unwrap();
+    let request = json!({"version": 1, "id": ID, "action": "resolve_sender", "channel_id": CHANNEL, "query": "member"});
+    assert_refused(
+        &run(&root, &arguments(&root), &request),
+        "directory_unreadable",
+    );
 }
 
 #[test]

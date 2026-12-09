@@ -9682,19 +9682,35 @@ impl BridgeState {
                         }
                         continue;
                     }
-                    // A pre-#2953 bridge already handled this message in
-                    // the batch at the current cursor (its stored guard
-                    // holds the legacy unstripped fingerprint): this is
-                    // an upgrade replay, so do not re-run its bind, bang
-                    // answer, or delivery under the new mention rules.
+                    // A mention bind already handled in the batch at the
+                    // current cursor is a replay no-op: its boundary
+                    // guard matches this message under the canonical
+                    // fingerprint admission computes now, or under the
+                    // legacy unstripped fingerprint a pre-#2953 bridge
+                    // stored. The guard match itself is the skip
+                    // condition, not fingerprint presence: a bare bind
+                    // (no message) stores no request and strips nothing,
+                    // so it has no legacy fingerprint, yet re-running
+                    // its resolution against the now-bound thread would
+                    // post an already-bound notice the original ack
+                    // never carried, and a directory answer that changed
+                    // since the commit could flip a collision into a
+                    // binding whose message the replay then clears.
+                    // Do not re-run its bind, bang answer, or delivery.
                     if checkpoint.cursor.as_deref() == Some(batch.cursor().as_str())
-                        && legacy_fingerprint.is_some()
-                        && checkpoint.boundary_messages.iter().any(|guard| {
-                            guard.request_key == key
-                                && Some(&guard.message_fingerprint) == legacy_fingerprint.as_ref()
-                        })
+                        && self.config.outbound_enabled
+                        && self.config.allowed_senders.contains(&source.sender_id)
+                        && bang::parse_mention_bind(message.text()).is_some()
                     {
-                        continue;
+                        let canonical_fingerprint = saved_message_fingerprint(&source)?;
+                        if checkpoint.boundary_messages.iter().any(|guard| {
+                            guard.request_key == key
+                                && (guard.message_fingerprint == canonical_fingerprint
+                                    || legacy_fingerprint.as_deref()
+                                        == Some(guard.message_fingerprint.as_str()))
+                        }) {
+                            continue;
+                        }
                     }
                     // Keep every original message in the replay boundary, including ignored
                     // text, but create no request/ACK identity or reply route for ignored input.
@@ -9832,10 +9848,30 @@ impl BridgeState {
                                     // resolves to the mentioned user),
                                     // Excluded (the directory answered
                                     // definitively: a different user, or a
-                                    // non-retryable `directory_unreadable`
-                                    // lookup failure), or Unresolved
-                                    // (transport down, unsupported, or
-                                    // transient). With no candidates there
+                                    // non-retryable
+                                    // `directory_no_unique_person` — the
+                                    // lookup completed but returned no
+                                    // unique person for the username), or
+                                    // Unresolved (transport down,
+                                    // unsupported, transient, or an
+                                    // unreadable directory response).
+                                    // Only the definitive code excludes:
+                                    // `directory_unreadable` also covers
+                                    // responses the helper could not read
+                                    // at all, which are not answers
+                                    // against the candidate, and older
+                                    // helpers used it for both, so a
+                                    // legacy `directory_unreadable` (like
+                                    // any other code) stays Unresolved
+                                    // and can never exclude. Failure
+                                    // codes travel as free-form lowercase
+                                    // slugs copied verbatim by
+                                    // `decode_wire_response`, so the new
+                                    // code needs no allowlist change and
+                                    // a pinned older helper's
+                                    // `directory_unreadable` maps safely
+                                    // to Unresolved. With no candidates
+                                    // there
                                     // is nothing to verify, so no transport
                                     // is constructed.
                                     let verification = if candidates.is_empty() {
@@ -9864,7 +9900,7 @@ impl BridgeState {
                                                             }
                                                             Err(failure)
                                                                 if failure.code
-                                                                    == "directory_unreadable"
+                                                                    == "directory_no_unique_person"
                                                                     && !failure.retryable =>
                                                             {
                                                                 bang::CandidateOutcome::Excluded
@@ -10028,7 +10064,19 @@ impl BridgeState {
                                     // applied and its message is not
                                     // delivered; naming the bound agent
                                     // confirms the unchanged binding and
-                                    // delivers as usual below.
+                                    // delivers as usual below. This
+                                    // deliberately diverges from a plain
+                                    // `!@other <msg>` in a bound thread,
+                                    // which delivers that one message to
+                                    // the explicitly typed name without
+                                    // changing the binding or posting a
+                                    // notice: a plain name is typed in
+                                    // full by the owner, while a mention
+                                    // reconstruction's target is inferred
+                                    // from a substituted token, so the
+                                    // inferred bind is refused with a
+                                    // notice instead of silently routing
+                                    // the message to a guessed agent.
                                     let already_bound_name =
                                         bound_target.as_ref().map(|(agent, _)| agent.clone());
                                     if let Some((mention, verified, excluded)) =
@@ -19852,12 +19900,18 @@ fn mention_stripped_message(message: &SavedMessage) -> SavedMessage {
 }
 
 /// Whether two saved messages name the same content across the #2953
-/// boundary: identical, or identical once both are mention-stripped. A
-/// pre-#2953 bridge stored a mention bind's text unstripped, so its
+/// boundary: identical, or identical once one side is mention-stripped.
+/// A pre-#2953 bridge stored a mention bind's text unstripped, so its
 /// stored form and the stripped form admission computes now are the same
-/// message, not different content under one request key.
+/// message, not different content under one request key. The comparison
+/// is one-sided because stripping is not idempotent: when the bind's
+/// message itself starts with a mention-bind token, stripping both
+/// sides strips the already-stripped side a second time and the nested
+/// form would read as different content.
 fn saved_messages_mention_equivalent(left: &SavedMessage, right: &SavedMessage) -> bool {
-    left == right || mention_stripped_message(left) == mention_stripped_message(right)
+    left == right
+        || mention_stripped_message(left) == *right
+        || *left == mention_stripped_message(right)
 }
 
 /// Whether the stored boundary guards name the offered messages across
@@ -28000,16 +28054,17 @@ fi"#
     #[test]
     fn bang_mention_bind_definitive_directory_error_excludes() {
         // `orbit-x` does not exist; `nova-x` does, but the directory
-        // answers definitively that `nova` is not a unique workspace
-        // user. That excludes the only candidate, so the bind is refused
-        // as a complete mismatch rather than bound unverified.
+        // answers definitively (`directory_no_unique_person`) that
+        // `nova` is not a unique workspace user. That excludes the
+        // only candidate, so the bind is refused as a complete
+        // mismatch rather than bound unverified.
         let registry = mention_registry("bang-mention-nova-registry", &["nova-x"]);
         let root = temporary("bang-mention-nova");
         let state = BridgeState::initialize(
             &root,
             directory_config_case(
                 &registry,
-                "nova) ok=0; code=directory_unreadable; retryable=false ;; \
+                "nova) ok=0; code=directory_no_unique_person; retryable=false ;; \
                  orbit) sender=U0ORBIT001 ;;",
             ),
         )
@@ -28027,6 +28082,80 @@ fi"#
             "{body}"
         );
         assert!(body.contains("Nothing was bound or delivered"), "{body}");
+        assert!(state.thread_bindings().unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_unreadable_directory_response_is_unresolved() {
+        // A non-retryable `directory_unreadable` is not an answer
+        // against the candidate (the helper could not read the
+        // directory response, and older helpers used the code for
+        // definitive answers too): it classifies Unresolved, never
+        // Excluded. A sole candidate therefore binds unverified, and
+        // a verified-plus-unreadable pair is undecided, not a
+        // mismatch.
+        let registry = mention_registry("bang-mention-unreadable-registry", &["nova-x"]);
+        let root = temporary("bang-mention-unreadable");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "nova) ok=0; code=directory_unreadable; retryable=false ;; \
+                 orbit) sender=U0ORBIT001 ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch("!<@U0ORBIT001>-x hello", "users/owner"))
+            .unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert_eq!(admission.new_bindings[0].agent_name, "nova-x");
+        let ack = admission
+            .bang_posts
+            .iter()
+            .find(|post| post.body.contains("Bound to nova-x"))
+            .expect("bind ack");
+        assert!(
+            ack.body.contains("the username is unconfirmed"),
+            "{}",
+            ack.body
+        );
+        assert!(!ack.body.contains("ruled them all out"), "{}", ack.body);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+
+        let registry = mention_registry(
+            "bang-mention-unreadable-pair-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-mention-unreadable-pair");
+        let state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "orbit) sender=U0ORBIT001 ;; \
+                 other) ok=0; code=directory_unreadable; retryable=false ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let admission = state
+            .admit_batch(&bang_batch(
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+            ))
+            .unwrap();
+        assert!(admission.new_request_keys.is_empty());
+        assert!(admission.new_bindings.is_empty());
+        let body = &admission.bang_posts[0].body;
+        assert!(
+            body.contains("did not answer for other-example-lane"),
+            "{body}"
+        );
+        assert!(!body.contains("ruled them all out"), "{body}");
         assert!(state.thread_bindings().unwrap().is_empty());
         fs::remove_dir_all(root).unwrap();
         fs::remove_dir_all(registry).unwrap();
@@ -28294,7 +28423,9 @@ fi"#
     fn bang_mention_collision_replay_dedupes_and_keeps_the_help_post() {
         // The collision post is namespaced away from the ordinary bang
         // answer, so a help post already queued for this message does
-        // not suppress it, and a replay reuses the collision ID.
+        // not suppress it. A replay at the current cursor is a
+        // no-op: it posts nothing new and the stored collision post
+        // stands.
         let registry = mention_registry(
             "bang-mention-collision-replay-registry",
             &["orbit-example-lane", "other-example-lane"],
@@ -28331,8 +28462,17 @@ fi"#
         let replay = state.admit_batch(&batch).unwrap();
         assert!(replay.new_request_keys.is_empty());
         assert!(replay.new_bindings.is_empty());
-        assert_eq!(replay.bang_posts.len(), 1);
-        assert_eq!(replay.bang_posts[0].operation_id, collision_id);
+        assert!(
+            replay.bang_posts.is_empty(),
+            "replay posts nothing new: {:?}",
+            replay.bang_posts
+        );
+        let stored_collision: BangPost = read_document(
+            &state.bang_post_path(&collision_id),
+            MAX_REQUEST_RECORD_BYTES,
+        )
+        .unwrap();
+        assert!(stored_collision.body.contains("Nothing was bound"));
         let stored_posts = fs::read_dir(&posts_dir).unwrap().count();
         assert_eq!(stored_posts, 2, "help and collision posts coexist once");
         assert!(state.thread_bindings().unwrap().is_empty());
@@ -28411,6 +28551,244 @@ fi"#
             assert_eq!(
                 checkpoint.boundary_messages[0].message_fingerprint,
                 saved_message_fingerprint(&mention_stripped_message(&legacy_message)).unwrap(),
+                "{stored_request}"
+            );
+            fs::remove_dir_all(root).unwrap();
+            fs::remove_dir_all(registry).unwrap();
+        }
+    }
+
+    #[test]
+    fn bang_mention_bind_bare_replay_posts_nothing() {
+        // A bare mention bind stores no request, so only its boundary
+        // guard marks it handled. Replaying the same batch must be a
+        // no-op — in particular it must not post an already-bound
+        // notice now that the thread is bound — exactly as a plain
+        // bare `!@NAME` replay posts nothing.
+        let registry =
+            mention_registry("bang-mention-bare-replay-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-mention-bare-replay");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch("!<@U0ORBIT001>-example-lane", "users/owner");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        assert!(admission.new_request_keys.is_empty());
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(
+            admission.bang_posts[0]
+                .body
+                .contains("Bound to orbit-example-lane"),
+            "{}",
+            admission.bang_posts[0].body
+        );
+        let posts_dir = root.join("bang-posts");
+        let stored_before = fs::read_dir(&posts_dir).unwrap().count();
+        let replay = state.admit_batch(&batch).unwrap();
+        assert!(replay.new_request_keys.is_empty());
+        assert!(replay.new_bindings.is_empty());
+        assert!(
+            replay.bang_posts.is_empty(),
+            "bare replay posts nothing: {:?}",
+            replay.bang_posts
+        );
+        assert_eq!(fs::read_dir(&posts_dir).unwrap().count(), stored_before);
+        let bindings = state.thread_bindings().unwrap();
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].agent_name, "orbit-example-lane");
+        assert_eq!(state.request_keys().unwrap().len(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_bare_legacy_replay_is_a_noop() {
+        // A pre-#2953 bridge answered a bare mention bind with generic
+        // help: no binding, no request, and a boundary guard holding
+        // the unstripped form — which for a bare bind is also the
+        // canonical form, so there is no legacy fingerprint. The
+        // upgrade replay must stay a no-op on the guard match alone:
+        // no binding created, no post beyond the stored help post.
+        let registry = mention_registry("bang-mention-bare-xver-registry", &["orbit-example-lane"]);
+        let root = temporary("bang-mention-bare-xver");
+        let state = BridgeState::initialize(&root, directory_config(&registry))
+            .unwrap()
+            .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch("!<@U0ORBIT001>-example-lane", "users/owner");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert_eq!(admission.new_bindings.len(), 1);
+        // Rewrite the stored state into its pre-#2953 form.
+        state.save_thread_bindings(&[]).unwrap();
+        let posts_dir = root.join("bang-posts");
+        for entry in fs::read_dir(&posts_dir).unwrap() {
+            fs::remove_file(entry.unwrap().path()).unwrap();
+        }
+        let help_id = bang::bang_operation_id("spaces/example", "spaces/example/messages/bang1");
+        write_document(
+            &state.bang_post_path(&help_id),
+            &BangPost {
+                operation_id: help_id.clone(),
+                channel_id: "spaces/example".to_owned(),
+                thread_id: "spaces/example/threads/bang1".to_owned(),
+                body: bang::HELP_TEXT.to_owned(),
+            },
+        )
+        .unwrap();
+        let replay = state
+            .admit_batch(&batch)
+            .expect("bare cross-version replay admits");
+        assert!(replay.new_request_keys.is_empty());
+        assert!(replay.new_bindings.is_empty());
+        assert!(
+            replay.bang_posts.is_empty(),
+            "bare legacy replay posts nothing: {:?}",
+            replay.bang_posts
+        );
+        assert!(state.thread_bindings().unwrap().is_empty());
+        assert_eq!(state.request_keys().unwrap().len(), 0);
+        assert_eq!(fs::read_dir(&posts_dir).unwrap().count(), 1);
+        let stored_help: BangPost =
+            read_document(&state.bang_post_path(&help_id), MAX_REQUEST_RECORD_BYTES).unwrap();
+        assert_eq!(stored_help.body, bang::HELP_TEXT);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_collision_replay_does_not_flip_to_a_bind() {
+        // The directory cannot decide at commit time, so the bind
+        // collides. Between commit and replay the directory starts
+        // answering — but the replay at the current cursor must not
+        // re-resolve: no binding is created (a flipped binding would
+        // persist while its message request is cleared as a replay),
+        // and the stored collision stands. A fresh bind afterwards
+        // proves the new directory answer really would bind.
+        let registry = mention_registry(
+            "bang-mention-flip-registry",
+            &["orbit-example-lane", "other-example-lane"],
+        );
+        let root = temporary("bang-mention-flip");
+        let mut state = BridgeState::initialize(
+            &root,
+            directory_config_case(
+                &registry,
+                "*) ok=0; code=transport_timeout; retryable=true ;;",
+            ),
+        )
+        .unwrap()
+        .with_latency_profile(Some(registry.clone()), false);
+        let batch = bang_batch("!<@U0ORBIT001>-example-lane hello orbit", "users/owner");
+        let admission = state.admit_batch(&batch).unwrap();
+        assert!(admission.new_bindings.is_empty());
+        assert!(admission.new_request_keys.is_empty());
+        assert_eq!(admission.bang_posts.len(), 1);
+        assert!(
+            admission.bang_posts[0]
+                .body
+                .contains("Nothing was bound or delivered"),
+            "{}",
+            admission.bang_posts[0].body
+        );
+        let collision_id = admission.bang_posts[0].operation_id.clone();
+        // The directory now verifies `orbit` and excludes `other`.
+        state.config = directory_config(&registry);
+        let replay = state.admit_batch(&batch).unwrap();
+        assert!(replay.new_request_keys.is_empty());
+        assert!(
+            replay.new_bindings.is_empty(),
+            "replay must not flip the collision into a binding"
+        );
+        assert!(
+            replay.bang_posts.is_empty(),
+            "replay posts nothing new: {:?}",
+            replay.bang_posts
+        );
+        assert!(state.thread_bindings().unwrap().is_empty());
+        assert_eq!(state.request_keys().unwrap().len(), 0);
+        let stored_collision: BangPost = read_document(
+            &state.bang_post_path(&collision_id),
+            MAX_REQUEST_RECORD_BYTES,
+        )
+        .unwrap();
+        assert!(stored_collision.body.contains("Nothing was bound"));
+        // The flipped directory answer binds a fresh attempt.
+        let fresh = state
+            .admit_batch(&bang_batch_at(
+                2,
+                "bang2",
+                "bang2",
+                "!<@U0ORBIT001>-example-lane hello orbit",
+                "users/owner",
+                false,
+            ))
+            .unwrap();
+        assert_eq!(fresh.new_bindings.len(), 1);
+        assert_eq!(fresh.new_bindings[0].agent_name, "orbit-example-lane");
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(registry).unwrap();
+    }
+
+    #[test]
+    fn bang_mention_bind_nested_message_cross_version_replay() {
+        // The bind message itself starts with a mention-bind token.
+        // Stripping is not idempotent for that nested form, so the
+        // cross-version comparison is one-sided: the legacy unstripped
+        // stored message and the once-stripped admission form are the
+        // same content, and the upgrade replay neither wedges on
+        // "different message content" nor duplicates anything.
+        let mention_text = "!<@U0ORBIT001>-example-lane !<@U0ORBIT001>-example-lane hello nested";
+        for stored_request in [true, false] {
+            let registry = mention_registry(
+                &format!("bang-mention-nested-{stored_request}-registry"),
+                &["orbit-example-lane"],
+            );
+            let root = temporary(&format!("bang-mention-nested-{stored_request}"));
+            let state = BridgeState::initialize(&root, directory_config(&registry))
+                .unwrap()
+                .with_latency_profile(Some(registry.clone()), false);
+            let batch = bang_batch(mention_text, "users/owner");
+            let admission = state.admit_batch(&batch).unwrap();
+            let key = admission.new_request_keys[0].clone();
+            let mut record = state.read_request(&key).unwrap();
+            assert_eq!(
+                record.message.text, "!<@U0ORBIT001>-example-lane hello nested",
+                "{stored_request}"
+            );
+            // Rewrite the stored state into its pre-#2953 form.
+            let legacy_message = SavedMessage {
+                text: mention_text.to_owned(),
+                thread_reply: false,
+                ..record.message.clone()
+            };
+            assert!(
+                saved_messages_mention_equivalent(&legacy_message, &record.message),
+                "{stored_request}"
+            );
+            if stored_request {
+                record.message = legacy_message.clone();
+                write_document(&state.request_path(&key), &record).unwrap();
+            } else {
+                fs::remove_file(state.request_path(&key)).unwrap();
+            }
+            let mut checkpoint = state.read_checkpoint().unwrap();
+            checkpoint.boundary_messages[0].message_fingerprint =
+                saved_message_fingerprint(&legacy_message).unwrap();
+            write_document(&state.root.join("checkpoint.json"), &checkpoint).unwrap();
+            state.save_thread_bindings(&[]).unwrap();
+            let replay = state
+                .admit_batch(&batch)
+                .expect("nested cross-version replay admits");
+            assert!(replay.new_request_keys.is_empty(), "{stored_request}");
+            assert!(replay.new_bindings.is_empty(), "{stored_request}");
+            assert!(replay.bang_posts.is_empty(), "{stored_request}");
+            assert!(
+                state.thread_bindings().unwrap().is_empty(),
+                "{stored_request}"
+            );
+            assert_eq!(
+                state.request_keys().unwrap().len(),
+                usize::from(stored_request),
                 "{stored_request}"
             );
             fs::remove_dir_all(root).unwrap();

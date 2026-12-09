@@ -108,3 +108,44 @@ Both editions apply the same parsing rule where both parse binds.
 - The user directory used for resolution is the bridge's existing
   one; no new persisted state beyond what the directory already
   keeps.
+
+# Notes
+
+## Resolution notes
+
+- Replay is a no-op for mention binds at the current cursor. When
+  the stored boundary guard matches the offered message under the
+  canonical fingerprint admission computes now, or under the legacy
+  unstripped fingerprint a pre-fix bridge stored, mention
+  re-resolution is skipped entirely. The guard match itself is the
+  skip condition, so fingerprint-less bare binds (no message, no
+  stored request, nothing stripped) are covered too: a bare replay
+  posts nothing, a bare legacy replay creates no binding, and a
+  directory answer that changes between commit and replay cannot
+  flip a committed collision into a binding on replay.
+- Cross-version message comparison is one-sided (equal, or equal
+  after stripping one side), because stripping is not idempotent
+  when the bind message itself starts with a mention-bind token.
+- Directory classification excludes only on a definitive answer.
+  The Slack helper splits the completed-lookup/no-unique-person
+  outcomes (not exactly one person, or no Slack user ID) into the
+  non-retryable code `directory_no_unique_person`; unreadable
+  directory responses stay `directory_unreadable` and classify as
+  unresolved, never excluded. Failure codes travel as free-form
+  lowercase slugs copied verbatim by the bridge's wire decoder, so
+  the new code needs no allowlist change, and a pinned older
+  helper's `directory_unreadable` maps safely to unresolved: it can
+  bind unverified as a sole remaining candidate or leave the bind
+  undecided, but it cannot exclude a candidate.
+- Bound-thread divergence is intended. A plain `!@other <msg>` in a
+  bound thread delivers that one message to the explicitly typed
+  name, with no binding change and no notice (pre-existing plain
+  behaviour, unchanged). A mention reconstruction in a bound thread
+  is refused with a notice and delivers to neither agent when it
+  names a different agent, because the reconstructed target is
+  inferred from a substituted mention token rather than typed in
+  full; routing to a guessed agent would be silent. Naming the
+  bound agent confirms the unchanged binding and delivers.
+- A labelled no-candidate reply names the exact labelled
+  reconstruction (`label-suffix`) as the unmatched name instead of
+  framing the refusal around the suffix.

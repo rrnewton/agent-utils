@@ -1077,8 +1077,11 @@ pub fn handle_request(
             .map_err(Refusal::from)
             .and_then(|sender_id| {
                 if !ids::valid_user_id(&sender_id) {
+                    // The lookup completed but returned no usable
+                    // Slack user ID: a definitive no-unique-person
+                    // answer, not an unreadable response (#2953).
                     return Err(Refusal::not_applied(
-                        "directory_unreadable",
+                        "directory_no_unique_person",
                         "the sender lookup did not return a Slack user ID; find the ID in the person's Slack profile and pass it explicitly",
                         false,
                     ));

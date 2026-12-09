@@ -1056,6 +1056,17 @@ fn directory_unreadable(detail: &str) -> TransportError {
     TransportError::not_applied("directory_unreadable", detail, false)
 }
 
+/// The directory answered, but the lookup returned no unique person:
+/// not exactly one person, or a person without a Slack user ID. This
+/// is a definitive answer against the queried username, unlike
+/// `directory_unreadable`, which covers responses that could not be
+/// read as a directory answer at all and so say nothing about the
+/// username. Callers classifying candidates (the mention-bind
+/// reconstruction, #2953) may exclude on this code only.
+fn directory_no_unique_person(detail: &str) -> TransportError {
+    TransportError::not_applied("directory_no_unique_person", detail, false)
+}
+
 /// Directory reads accept one complete JSON document, never a prefix of a truncated result.
 fn directory_document(completed: &Completed) -> Result<Value, TransportError> {
     if !completed.status.success() {
@@ -1086,14 +1097,14 @@ fn resolved_sender(document: &Value) -> Result<String, TransportError> {
         Value::Object(_) => data,
         Value::Array(rows) if rows.len() == 1 => &rows[0],
         _ => {
-            return Err(directory_unreadable("the lookup did not return exactly one person; pass a Slack user ID from the person's Slack profile"));
+            return Err(directory_no_unique_person("the lookup did not return exactly one person; pass a Slack user ID from the person's Slack profile"));
         }
     };
     row.get("user_id")
         .and_then(Value::as_str)
         .filter(|id| ids::valid_user_id(id))
         .map(str::to_owned)
-        .ok_or_else(|| directory_unreadable("the lookup did not return a Slack user ID; pass the ID from the person's Slack profile"))
+        .ok_or_else(|| directory_no_unique_person("the lookup did not return a Slack user ID; pass the ID from the person's Slack profile"))
 }
 
 fn exact_human_sender(document: &Value, sender_id: &str) -> bool {
