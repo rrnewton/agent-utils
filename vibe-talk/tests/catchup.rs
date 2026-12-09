@@ -207,7 +207,6 @@ async fn cached_state(
     let dir = testing::TempDir::new("catchup-cache");
     let clock = testing::ManualClock::at(base_ms() + 3_600_000);
     let state = testing::with_message_cache(state, dir.path(), clock).await;
-    state.message_cache.set_serve(true);
     (state, store, summarizer, dir)
 }
 

@@ -425,7 +425,7 @@ test("`#624 voice-page-modularity`: the channel box's listeners are mounted in t
     clearAlias: act("clear alias"), addNoiseRule: act("add noise"), noiseRuleKey: act("noise key"),
     saveSendSetting: act("ask before send"), renderPrompt: act("prompt"), saveInstructions: act("save instructions"),
     saveSystemPrompt: act("save system"), restoreSystemPrompt: act("restore system"), renderPrefix: act("prefix"),
-    savePrefix: act("save prefix"), resetPrefix: act("reset prefix"), cacheSwitched: act("cache switched"),
+    savePrefix: act("save prefix"), resetPrefix: act("reset prefix"), cacheRetry: act("cache retry"),
     askErase: act("ask erase"), answerEraseYes: act("erase yes"), answerEraseNo: act("erase no"),
   });
   assert.deepStrictEqual(log, ["listen discord-channel change", "listen discord-channel change", "listen discord-channel change",
@@ -439,7 +439,7 @@ test("`#624 voice-page-modularity`: the channel box's listeners are mounted in t
     "listen add-noise-rule click", "listen voice-ask-before-send change", "listen voice-instructions input",
     "listen voice-system-prompt input", "listen save-voice-instructions click", "listen save-voice-system-prompt click",
     "listen restore-voice-system-prompt click", "listen voice-post-prefix input", "listen save-voice-post-prefix click",
-    "listen reset-voice-post-prefix click", "listen message-cache-enabled change", "listen message-cache-erase click",
+    "listen reset-voice-post-prefix click", "listen message-cache-retry click", "listen message-cache-erase click",
     "listen message-cache-confirm-yes click", "listen message-cache-confirm-no click", "listen noise-rule-new keydown",
     "listen clear-alias click"], "mounted out of the page's order");
   log.length = 0;

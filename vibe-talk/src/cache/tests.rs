@@ -2400,48 +2400,48 @@ fn a_file_erase_deletes_everything_and_stamps_from_before_it_are_stale() {
 }
 
 #[test]
-fn a_crash_between_the_marker_and_the_unlink_erases_at_the_next_start() {
+fn a_crash_between_the_pending_record_and_the_unlink_erases_at_the_next_start() {
     let fx = Fixture::new("cache-crash");
     fx.list(vec![m(1)], T0, None);
     let marker_file = fx.dir.path().join("store.sqlite3.message-cache.json");
     let path = fx.path();
-    // The owner's "off" writes the marker first...
-    let mut sidecar = marker::Sidecar {
-        off: true,
-        off_at_ms: Some(T0),
-        ..marker::Sidecar::default()
-    };
-    sidecar.register(&path);
-    marker::store(&marker_file, &sidecar).expect("marker");
+    // The erase writes its pending record first...
+    marker::write_pending(&marker_file, &path, T0).expect("pending");
     // ...and the process dies before the unlink.
     let Fixture { cache, dir, .. } = fx;
     drop(cache);
     assert!(path.exists());
-    let config = crate::config::MessageCacheConfig {
-        enabled: true,
-        ..crate::config::MessageCacheConfig::default()
-    };
-    let next_start = marker::reconcile_at_start(Some(&config), &marker_file, path.parent(), T0 + 1)
-        .expect("reconcile");
-    assert_eq!(next_start.action, marker::StartupAction::EraseAll);
-    assert!(next_start.erased_bytes > 0);
+    // The next start honours the record: erase, then clear.
+    let sidecar = marker::load(&marker_file).expect("load");
+    assert!(sidecar.erase_owed());
+    let (erased, skipped) = marker::erase_registered_report(&sidecar, None, None);
+    assert!(erased > 0);
+    assert!(skipped.is_empty(), "{skipped:?}");
     for member in file::family(&path) {
         assert!(!member.exists(), "{} survived", member.display());
     }
+    let cleared = marker::clear_pending(&marker_file, &path).expect("clear");
+    assert!(!cleared.erase_owed());
+    assert_eq!(cleared.paths, vec![path], "the registry survives the clear");
     drop(dir);
 }
 
 #[test]
-fn switching_off_writes_the_marker_before_it_erases() {
-    let fx = Fixture::new("cache-switch");
+fn an_erase_writes_the_pending_record_before_it_erases() {
+    let fx = Fixture::new("cache-erase");
     fx.list(vec![m(1)], T0, None);
     let marker_file = fx.dir.path().join("store.sqlite3.message-cache.json");
-    let report = marker::switch_off(&fx.cache, &marker_file, T0 + 5).expect("off");
+    let written = marker::write_pending(&marker_file, &fx.path(), T0 + 5).expect("pending");
+    assert!(written.erase_pending);
+    assert_eq!(written.paths, vec![fx.path()]);
+    let (erased, skipped) = marker::erase_registered_report(&written, None, Some(&fx.path()));
+    assert_eq!(erased, 0, "the open file is spared for its handle to erase");
+    assert!(skipped.is_empty());
+    let report = fx.cache.erase_file(false).expect("the handle erases");
     assert!(report.bytes > 0);
-    let sidecar = marker::load(&marker_file).expect("load");
-    assert!(sidecar.off);
-    assert_eq!(sidecar.paths, vec![fx.path()]);
     assert!(!fx.path().exists());
+    let cleared = marker::clear_pending(&marker_file, &fx.path()).expect("clear");
+    assert!(!cleared.erase_owed());
 }
 
 #[test]

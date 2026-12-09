@@ -557,7 +557,6 @@
         "available": true,
         "bytes": 1048576,
         "channels": 3,
-        "enabled": true,
         "history": {
           "channels": 3,
           "complete": 1,
@@ -1287,7 +1286,6 @@
       "available": true,
       "bytes": 1048576,
       "channels": 3,
-      "enabled": true,
       "history": {
         "channels": 3,
         "complete": 1,
@@ -1304,11 +1302,29 @@
       "available": false,
       "bytes": 0,
       "channels": 0,
-      "enabled": false,
+      "erase_pending": true,
       "max_days": 14,
       "max_megabytes": 256,
       "messages": 0,
-      "reason": "switched_off"
+      "reason": "locked"
+    },
+    {
+      "available": true,
+      "bytes": 1048576,
+      "channels": 3,
+      "ephemeral": true,
+      "history": {
+        "channels": 3,
+        "complete": 1,
+        "mode": "full",
+        "reached": "2025-03-02T10:00:00Z",
+        "stuck": 1
+      },
+      "max_days": 14,
+      "max_megabytes": 256,
+      "messages": 1200,
+      "oldest_covered": "2026-10-01T00:00:00Z",
+      "reason": "ephemeral_trouble"
     }
   ],
   "MessageLabelChangeResponse": [

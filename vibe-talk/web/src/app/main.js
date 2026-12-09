@@ -10791,7 +10791,7 @@ application.track(mountChannelBoxListeners({
   renderPrefix: () => agentPrefix.render(),
   savePrefix: guardQuietly(() => agentPrefix.save(false)),
   resetPrefix: guardQuietly(() => agentPrefix.save(true)),
-  cacheSwitched: guardQuietly(() => serverCacheBox.switched()),
+  cacheRetry: guardQuietly(() => serverCacheBox.retry()),
   askErase: () => serverCacheBox.ask("erase"),
   answerEraseYes: guardQuietly(() => serverCacheBox.answer(true)),
   answerEraseNo: guardQuietly(() => serverCacheBox.answer(false)),

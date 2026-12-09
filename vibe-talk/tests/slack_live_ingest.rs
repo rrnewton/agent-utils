@@ -1595,6 +1595,12 @@ mod measure {
             match backfill.step(&state, LIMIT, Duration::ZERO).await {
                 BackfillStep::Read => {}
                 BackfillStep::Waiting => clock.advance(10_000),
+                // Busy: a read is still in flight (the served page's
+                // refresh); yield real time for it to finish.
+                BackfillStep::Busy => {
+                    clock.advance(10_000);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
                 other => panic!("unexpected step {other:?}"),
             }
         }
@@ -1759,7 +1765,12 @@ mod measure {
     #[tokio::test]
     async fn a_stream_gap_or_a_silence_asks_for_a_hot_walk_at_once() {
         let fake = Fake::start(history(120, 60), 20).await;
-        let (state, clock, _dir) = cached(&fake, "rewalk-gap", "\n[message_cache]\n").await;
+        let (state, clock, _dir) = cached(
+            &fake,
+            "rewalk-gap",
+            "\n[message_cache]\nbackfill = \"recent\"\n",
+        )
+        .await;
         let mut backfill = Backfill::new();
         while backfill.step(&state, LIMIT, Duration::ZERO).await == BackfillStep::Read {}
         clock.advance(60_000);
@@ -1888,7 +1899,7 @@ mod measure {
         };
         let fill = state
             .message_cache
-            .begin_for(vibe_talk::auth::Scope::Write, &channel());
+            .begin_foreground(vibe_talk::auth::Scope::Write, &channel());
         let page = vibe_talk::chat::ChatClient::fetch_timeline(
             state.providers.as_ref(),
             &channel(),

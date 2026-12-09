@@ -153,6 +153,26 @@ pub(crate) fn open_connection(path: &Path) -> Result<Connection, CacheError> {
     .map_err(|e| CacheError::Sqlite(sqlite_code(&e)))
 }
 
+/// Open the read-write connection onto a shared-cache in-memory database
+/// (`#2846 serve-off-upstream-first`): the anchor connection keeps it alive.
+pub(crate) fn open_connection_uri(uri: &str) -> Result<Connection, CacheError> {
+    Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_WRITE
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|e| CacheError::Sqlite(sqlite_code(&e)))
+}
+
+/// Occupied bytes of the database the writer holds: page_count × page_size.
+/// The memory backing's trim gate measure (`#2846` D1).
+fn occupied_bytes(connection: &Connection) -> rusqlite::Result<u64> {
+    let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    Ok(pages.max(0) as u64 * size.max(0) as u64)
+}
+
 /// The `search_text` rules a file was built with.
 pub(crate) fn search_text_version(connection: &Connection) -> Option<String> {
     connection
@@ -178,7 +198,12 @@ pub(crate) fn run(
 ) {
     let ack = match Hot::prepare(&connection) {
         Ok(hot) => {
-            let checkpointer = match Checkpointer::start(path, Arc::clone(shared)) {
+            // A memory database has no log to checkpoint (`#2846` D1).
+            let checkpointer = match if shared.memory {
+                Err(CacheError::Unavailable("memory backing".to_owned()))
+            } else {
+                Checkpointer::start(path, Arc::clone(shared))
+            } {
                 Ok(checkpointer) => Some(checkpointer),
                 Err(error) => {
                     tracing::warn!(
@@ -1164,10 +1189,39 @@ impl Writer<'_> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         match work(self) {
             Ok(value) => {
-                if let Err(error) = self.conn.execute_batch("COMMIT") {
+                // A shared-cache table lock can refuse the commit's upgrade
+                // while a reader holds its statement (`#2846` D1): the
+                // transaction stands, so the commit is retried briefly
+                // rather than dropping the batch for a lock.
+                let mut committed = false;
+                for attempt in 0..100 {
+                    match self.conn.execute_batch("COMMIT") {
+                        Ok(()) => {
+                            committed = true;
+                            break;
+                        }
+                        Err(error) if attempt < 99 && super::reader::locked_or_busy(&error) => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(error) => {
+                            let _ = self.conn.execute_batch("ROLLBACK");
+                            self.events.clear();
+                            self.detached.clear();
+                            return Err(error);
+                        }
+                    }
+                }
+                if !committed {
+                    let _ = self.conn.execute_batch("ROLLBACK");
                     self.events.clear();
                     self.detached.clear();
-                    return Err(error);
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error {
+                            code: rusqlite::ErrorCode::DatabaseLocked,
+                            extended_code: rusqlite::ffi::SQLITE_LOCKED,
+                        },
+                        None,
+                    ));
                 }
                 self.announce();
                 self.forget_feed();
@@ -2013,6 +2067,12 @@ impl Writer<'_> {
         let mut memberships: Vec<String> = vec![incoming.home.key()];
         if let Some(scope) = listed_in {
             memberships.push(scope.key());
+        }
+        if message.content == "thread reply" {
+            eprintln!(
+                "DEBUG upsert reply home={:?} listed_in={listed_in:?} arrival={arrival:?}",
+                incoming.home
+            );
         }
         memberships.sort();
         memberships.dedup();
@@ -3201,7 +3261,15 @@ impl Writer<'_> {
             return;
         }
         let max = self.shared.limits.max_bytes;
-        if file::bytes_on_disk(self.path) <= max {
+        // The gate measure: occupied bytes on disk for a file, page_count ×
+        // page_size for a memory database (`#2846` D1). Eviction below keeps
+        // its used-bytes target either way.
+        let occupied = if self.shared.memory {
+            occupied_bytes(self.conn).unwrap_or(u64::MAX)
+        } else {
+            file::bytes_on_disk(self.path)
+        };
+        if occupied <= max {
             self.work.rounds = 0;
             return;
         }

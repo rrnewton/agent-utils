@@ -282,8 +282,21 @@ impl Default for Limits {
 }
 
 /// Everything [`MessageCache::open`] needs.
+/// What backs a cache: a file, or a shared-cache in-memory database that
+/// dies with the process (`#2846 serve-off-upstream-first`).
+#[derive(Clone, Debug)]
+pub enum Backing {
+    /// A cache file at this path.
+    File(PathBuf),
+    /// A shared-cache in-memory database, forgotten at restart.
+    Memory,
+}
+
+/// Where a cache is opened, and under what bounds.
 pub struct CacheOptions {
-    /// The cache file.
+    /// What backs the cache (`#2846 serve-off-upstream-first`).
+    pub backing: Backing,
+    /// The cache file (the nominal path of a memory backing).
     pub path: PathBuf,
     /// The durable store's file, which the cache must never be.
     pub store_path: Option<PathBuf>,
@@ -299,8 +312,23 @@ impl CacheOptions {
     /// Options for `path` with the default bounds, the plain-text index and the system clock.
     #[must_use]
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
         Self {
-            path: path.into(),
+            backing: Backing::File(path.clone()),
+            path,
+            store_path: None,
+            limits: Limits::default(),
+            search_text: Arc::new(PlainText),
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Options for an in-memory cache with the default bounds (`#2846`).
+    #[must_use]
+    pub fn memory() -> Self {
+        Self {
+            backing: Backing::Memory,
+            path: PathBuf::from("message-cache-memory"),
             store_path: None,
             limits: Limits::default(),
             search_text: Arc::new(PlainText),
@@ -1260,6 +1288,8 @@ impl ByteBudget {
 
 /// What the handle and the writer share.
 pub(crate) struct Shared {
+    /// Whether the backing is a shared-cache in-memory database (`#2846`).
+    pub(crate) memory: bool,
     pub(crate) epochs: Epochs,
     pub(crate) seq: Sequencer,
     pub(crate) budget: ByteBudget,
@@ -1505,6 +1535,9 @@ struct Inner {
     tx: Mutex<Option<mpsc::Sender<Envelope>>>,
     readers: reader::Readers,
     writer: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// The connection keeping a shared-cache in-memory database alive
+    /// (`#2846` D1): dropped last, after the writer has joined.
+    _anchor: Option<Mutex<rusqlite::Connection>>,
 }
 
 impl Inner {
@@ -1562,6 +1595,7 @@ impl MessageCache {
     /// [`CacheError`], saying which of those failed.
     pub fn open(options: CacheOptions) -> Result<Self, CacheError> {
         schema::capability_check().map_err(CacheError::Unavailable)?;
+        let memory = matches!(options.backing, Backing::Memory);
         let path = options.path;
         let refuse_store =
             || CacheError::Filesystem("the message cache path is the store's own file".to_owned());
@@ -1572,8 +1606,10 @@ impl MessageCache {
         {
             return Err(refuse_store());
         }
-        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            file::ensure_private_dir(dir).map_err(CacheError::Filesystem)?;
+        if !memory {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                file::ensure_private_dir(dir).map_err(CacheError::Filesystem)?;
+            }
         }
         // Again, now that the directory exists and a symbolic link in it can be resolved.
         if options
@@ -1583,8 +1619,16 @@ impl MessageCache {
         {
             return Err(refuse_store());
         }
-        let lock = file::PathLock::acquire(&path).map_err(CacheError::Locked)?;
+        let lock = if memory {
+            None
+        } else {
+            Some(file::PathLock::acquire(&path).map_err(|error| match error {
+                file::LockError::Held(message) => CacheError::Locked(message),
+                file::LockError::Io(message) => CacheError::Filesystem(message),
+            })?)
+        };
         let shared = Arc::new(Shared {
+            memory,
             epochs: Epochs::default(),
             seq: Sequencer::default(),
             budget: ByteBudget::default(),
@@ -1607,7 +1651,11 @@ impl MessageCache {
             #[cfg(test)]
             read_hook: Mutex::new(None),
         });
-        let inner = open_inner(&path, &shared)?;
+        let inner = if memory {
+            open_inner_memory(&shared)?
+        } else {
+            open_inner(&path, &shared)?
+        };
         // Nothing can be offered before the handle exists; the first route snapshot moves this on.
         shared
             .fed_since_ms
@@ -1617,7 +1665,7 @@ impl MessageCache {
             inner: RwLock::new(Some(Arc::new(inner))),
             path,
             erase_lock: Mutex::new(()),
-            _lock: Mutex::new(Some(lock)),
+            _lock: Mutex::new(lock),
         })
     }
 
@@ -2306,7 +2354,19 @@ impl MessageCache {
     /// The bytes the cache occupies on disk, its working files included.
     #[must_use]
     pub fn bytes_on_disk(&self) -> u64 {
+        if self.shared.memory {
+            // Occupied bytes: page_count × page_size (`#2846` D1).
+            return self
+                .current()
+                .map_or(0, |inner| inner.readers.occupied_bytes());
+        }
         file::bytes_on_disk(&self.path)
+    }
+
+    /// Whether this cache is the in-memory backing (`#2846`).
+    #[must_use]
+    pub fn is_ephemeral(&self) -> bool {
+        self.shared.memory
     }
 
     /// Erase the whole file, then open a fresh one if `reopen`.
@@ -2329,6 +2389,11 @@ impl MessageCache {
     /// Only from reopening; the erase itself always completes.
     pub fn erase_file(&self, reopen: bool) -> Result<EraseReport, CacheError> {
         let _serial = lock(&self.erase_lock);
+        let memory_bytes = if self.shared.memory {
+            self.bytes_on_disk()
+        } else {
+            0
+        };
         let taken = {
             let mut guard = self.inner.write().unwrap_or_else(PoisonError::into_inner);
             let taken = guard.take();
@@ -2360,7 +2425,13 @@ impl MessageCache {
         for record in lock(&self.shared.drops).values_mut() {
             record.queued = false;
         }
-        let bytes = file::unlink_family(&self.path);
+        // A memory backing has no family to unlink: dropping the inner
+        // above was the erase, and its bytes are the occupied measure.
+        let bytes = if self.shared.memory {
+            memory_bytes
+        } else {
+            file::unlink_family(&self.path)
+        };
         // Nothing in the old file can be served any more, and a fresh one holds nothing: what
         // was waiting to be erased, or could not be, is moot.
         lock(&self.shared.erasing).clear();
@@ -2369,7 +2440,11 @@ impl MessageCache {
             sweep.seq = 0;
         }
         if reopen {
-            let fresh = open_inner(&self.path, &self.shared)?;
+            let fresh = if self.shared.memory {
+                open_inner_memory(&self.shared)?
+            } else {
+                open_inner(&self.path, &self.shared)?
+            };
             *self.inner.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::new(fresh));
             // Only now can the fresh file be offered anything: until it was installed, every offer
             // came back `Off`, recorded nowhere, and the feed vouches for nothing seen before.
@@ -2407,7 +2482,7 @@ impl MessageCache {
     pub(crate) fn read<T>(
         &self,
         chan: Option<&ChanKey>,
-        work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+        work: impl FnMut(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Read<T> {
         #[cfg(test)]
         self.hook(ReadPoint::Start);
@@ -2452,7 +2527,7 @@ impl MessageCache {
         &self,
         chan: &ChanKey,
         scope_key: &str,
-        work: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<T>,
+        work: impl FnMut(&rusqlite::Connection) -> rusqlite::Result<T>,
     ) -> Read<T> {
         if self.scope_blocked(chan, scope_key) {
             return Read::Blocked;
@@ -3316,6 +3391,52 @@ fn open_inner(path: &Path, shared: &Arc<Shared>) -> Result<Inner, CacheError> {
         .is_some_and(|version| version == search_text::stored_version(shared.search_text.as_ref()));
     shared.search_text_current.store(current, Ordering::SeqCst);
     let readers = reader::Readers::open(path)?;
+    spawn_inner(connection, readers, path, shared, None)
+}
+
+/// Open a fresh shared-cache in-memory database (`#2846` D1): the anchor
+/// connection is opened first and held by the inner for its whole lifetime,
+/// so the database survives the writer thread and dies with the inner.
+fn open_inner_memory(shared: &Arc<Shared>) -> Result<Inner, CacheError> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::SeqCst);
+    let uri = format!(
+        "file:vtmc-{}-{serial}?mode=memory&cache=shared",
+        std::process::id()
+    );
+    let anchor = rusqlite::Connection::open_with_flags(
+        &uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+            | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+            | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX
+            | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+    )
+    .map_err(|e| CacheError::Sqlite(schema::sqlite_code(&e)))?;
+    schema::prepare_memory(&anchor, schema::STEPS).map_err(|refusal| match refusal {
+        schema::Refusal::Sqlite(code) => CacheError::Sqlite(code),
+        schema::Refusal::Foreign(reason) => CacheError::Foreign(reason),
+        schema::Refusal::Rebuild(reason) => CacheError::Sqlite(reason),
+    })?;
+    shared.search_text_current.store(true, Ordering::SeqCst);
+    let connection = writer::open_connection_uri(&uri)?;
+    let readers = reader::Readers::open_uri(&uri)?;
+    spawn_inner(
+        connection,
+        readers,
+        Path::new("message-cache-memory"),
+        shared,
+        Some(anchor),
+    )
+}
+
+/// Start the writer thread over prepared connections and build the inner.
+fn spawn_inner(
+    connection: rusqlite::Connection,
+    readers: reader::Readers,
+    path: &Path,
+    shared: &Arc<Shared>,
+    anchor: Option<rusqlite::Connection>,
+) -> Result<Inner, CacheError> {
     let (tx, rx) = mpsc::channel::<Envelope>();
     let generation = shared.epochs.generation();
     let thread_shared = Arc::clone(shared);
@@ -3344,6 +3465,7 @@ fn open_inner(path: &Path, shared: &Arc<Shared>) -> Result<Inner, CacheError> {
         tx: Mutex::new(Some(tx)),
         readers,
         writer: Mutex::new(Some(handle)),
+        _anchor: anchor.map(Mutex::new),
     })
 }
 

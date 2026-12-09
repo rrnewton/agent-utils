@@ -268,7 +268,6 @@ async fn deployment(tag: &str, verified: bool) -> Deployment {
     } else {
         testing::with_message_cache_unverified(state, dir.path(), clock)
     };
-    state.message_cache.set_serve(true);
     Deployment {
         root_a: root_a.id.clone(),
         _root_b: root_b.id.clone(),

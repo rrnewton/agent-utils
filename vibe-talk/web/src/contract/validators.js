@@ -411,7 +411,7 @@ return errors === 0;
 }
 validate22.evaluated = {"props":{"added":true,"alias":true,"id":true,"label":true,"provider":true,"writable":true,"write_source":true},"dynamicProps":false,"dynamicItems":false};
 
-const schema39 = {"properties":{"available":{"type":"boolean"},"bytes":{"format":"uint64","minimum":0,"type":"integer"},"channels":{"format":"uint64","minimum":0,"type":"integer"},"enabled":{"type":"boolean"},"history":{"anyOf":[{"$ref":"#/$defs/MessageCacheHistory"},{"type":"null"}]},"max_days":{"format":"uint16","maximum":65535,"minimum":0,"type":"integer"},"max_megabytes":{"format":"uint32","minimum":0,"type":"integer"},"messages":{"format":"uint64","minimum":0,"type":"integer"},"oldest_covered":{"type":["string","null"]},"reason":{"type":["string","null"]}},"required":["available","enabled","bytes","messages","channels","max_days","max_megabytes"],"type":"object"};
+const schema39 = {"properties":{"available":{"type":"boolean"},"bytes":{"format":"uint64","minimum":0,"type":"integer"},"channels":{"format":"uint64","minimum":0,"type":"integer"},"ephemeral":{"type":"boolean"},"erase_pending":{"type":"boolean"},"history":{"anyOf":[{"$ref":"#/$defs/MessageCacheHistory"},{"type":"null"}]},"max_days":{"format":"uint16","maximum":65535,"minimum":0,"type":"integer"},"max_megabytes":{"format":"uint32","minimum":0,"type":"integer"},"messages":{"format":"uint64","minimum":0,"type":"integer"},"oldest_covered":{"type":["string","null"]},"reason":{"type":["string","null"]}},"required":["available","bytes","messages","channels","max_days","max_megabytes"],"type":"object"};
 const schema40 = {"properties":{"channels":{"format":"uint64","minimum":0,"type":"integer"},"complete":{"format":"uint64","minimum":0,"type":"integer"},"mode":{"type":"string"},"paused":{"type":["string","null"]},"reached":{"type":["string","null"]},"stuck":{"format":"uint64","minimum":0,"type":"integer"}},"required":["mode","channels","complete"],"type":"object"};
 
 function validate25(data, {instancePath="", parentData, parentDataProperty, rootData=data, dynamicAnchors={}}={}){
@@ -427,7 +427,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if((((((((data.available === undefined) && (missing0 = "available")) || ((data.enabled === undefined) && (missing0 = "enabled"))) || ((data.bytes === undefined) && (missing0 = "bytes"))) || ((data.messages === undefined) && (missing0 = "messages"))) || ((data.channels === undefined) && (missing0 = "channels"))) || ((data.max_days === undefined) && (missing0 = "max_days"))) || ((data.max_megabytes === undefined) && (missing0 = "max_megabytes"))){
+if(((((((data.available === undefined) && (missing0 = "available")) || ((data.bytes === undefined) && (missing0 = "bytes"))) || ((data.messages === undefined) && (missing0 = "messages"))) || ((data.channels === undefined) && (missing0 = "channels"))) || ((data.max_days === undefined) && (missing0 = "max_days"))) || ((data.max_megabytes === undefined) && (missing0 = "max_megabytes"))){
 validate25.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }
@@ -486,10 +486,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.enabled !== undefined){
+if(data.ephemeral !== undefined){
 const _errs7 = errors;
-if(typeof data.enabled !== "boolean"){
-validate25.errors = [{instancePath:instancePath+"/enabled",schemaPath:"#/properties/enabled/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
+if(typeof data.ephemeral !== "boolean"){
+validate25.errors = [{instancePath:instancePath+"/ephemeral",schemaPath:"#/properties/ephemeral/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
 var valid0 = _errs7 === errors;
@@ -498,17 +498,29 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.history !== undefined){
-let data4 = data.history;
+if(data.erase_pending !== undefined){
 const _errs9 = errors;
-const _errs10 = errors;
-let valid1 = false;
+if(typeof data.erase_pending !== "boolean"){
+validate25.errors = [{instancePath:instancePath+"/erase_pending",schemaPath:"#/properties/erase_pending/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
+return false;
+}
+var valid0 = _errs9 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
+if(data.history !== undefined){
+let data5 = data.history;
 const _errs11 = errors;
 const _errs12 = errors;
-if(errors === _errs12){
-if(data4 && typeof data4 == "object" && !Array.isArray(data4)){
+let valid1 = false;
+const _errs13 = errors;
+const _errs14 = errors;
+if(errors === _errs14){
+if(data5 && typeof data5 == "object" && !Array.isArray(data5)){
 let missing1;
-if((((data4.mode === undefined) && (missing1 = "mode")) || ((data4.channels === undefined) && (missing1 = "channels"))) || ((data4.complete === undefined) && (missing1 = "complete"))){
+if((((data5.mode === undefined) && (missing1 = "mode")) || ((data5.channels === undefined) && (missing1 = "channels"))) || ((data5.complete === undefined) && (missing1 = "complete"))){
 const err0 = {instancePath:instancePath+"/history",schemaPath:"#/$defs/MessageCacheHistory/required",keyword:"required",params:{missingProperty: missing1},message:"must have required property '"+missing1+"'"};
 if(vErrors === null){
 vErrors = [err0];
@@ -519,10 +531,10 @@ vErrors.push(err0);
 errors++;
 }
 else {
-if(data4.channels !== undefined){
-let data5 = data4.channels;
-const _errs14 = errors;
-if(!(((typeof data5 == "number") && (!(data5 % 1) && !isNaN(data5))) && (isFinite(data5)))){
+if(data5.channels !== undefined){
+let data6 = data5.channels;
+const _errs16 = errors;
+if(!(((typeof data6 == "number") && (!(data6 % 1) && !isNaN(data6))) && (isFinite(data6)))){
 const err1 = {instancePath:instancePath+"/history/channels",schemaPath:"#/$defs/MessageCacheHistory/properties/channels/type",keyword:"type",params:{type: "integer"},message:"must be integer"};
 if(vErrors === null){
 vErrors = [err1];
@@ -532,9 +544,9 @@ vErrors.push(err1);
 }
 errors++;
 }
-if(errors === _errs14){
-if((typeof data5 == "number") && (isFinite(data5))){
-if(data5 < 0 || isNaN(data5)){
+if(errors === _errs16){
+if((typeof data6 == "number") && (isFinite(data6))){
+if(data6 < 0 || isNaN(data6)){
 const err2 = {instancePath:instancePath+"/history/channels",schemaPath:"#/$defs/MessageCacheHistory/properties/channels/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"};
 if(vErrors === null){
 vErrors = [err2];
@@ -546,16 +558,16 @@ errors++;
 }
 }
 }
-var valid3 = _errs14 === errors;
+var valid3 = _errs16 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.complete !== undefined){
-let data6 = data4.complete;
-const _errs16 = errors;
-if(!(((typeof data6 == "number") && (!(data6 % 1) && !isNaN(data6))) && (isFinite(data6)))){
+if(data5.complete !== undefined){
+let data7 = data5.complete;
+const _errs18 = errors;
+if(!(((typeof data7 == "number") && (!(data7 % 1) && !isNaN(data7))) && (isFinite(data7)))){
 const err3 = {instancePath:instancePath+"/history/complete",schemaPath:"#/$defs/MessageCacheHistory/properties/complete/type",keyword:"type",params:{type: "integer"},message:"must be integer"};
 if(vErrors === null){
 vErrors = [err3];
@@ -565,9 +577,9 @@ vErrors.push(err3);
 }
 errors++;
 }
-if(errors === _errs16){
-if((typeof data6 == "number") && (isFinite(data6))){
-if(data6 < 0 || isNaN(data6)){
+if(errors === _errs18){
+if((typeof data7 == "number") && (isFinite(data7))){
+if(data7 < 0 || isNaN(data7)){
 const err4 = {instancePath:instancePath+"/history/complete",schemaPath:"#/$defs/MessageCacheHistory/properties/complete/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"};
 if(vErrors === null){
 vErrors = [err4];
@@ -579,15 +591,15 @@ errors++;
 }
 }
 }
-var valid3 = _errs16 === errors;
+var valid3 = _errs18 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.mode !== undefined){
-const _errs18 = errors;
-if(typeof data4.mode !== "string"){
+if(data5.mode !== undefined){
+const _errs20 = errors;
+if(typeof data5.mode !== "string"){
 const err5 = {instancePath:instancePath+"/history/mode",schemaPath:"#/$defs/MessageCacheHistory/properties/mode/type",keyword:"type",params:{type: "string"},message:"must be string"};
 if(vErrors === null){
 vErrors = [err5];
@@ -597,16 +609,16 @@ vErrors.push(err5);
 }
 errors++;
 }
-var valid3 = _errs18 === errors;
+var valid3 = _errs20 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.paused !== undefined){
-let data8 = data4.paused;
-const _errs20 = errors;
-if((typeof data8 !== "string") && (data8 !== null)){
+if(data5.paused !== undefined){
+let data9 = data5.paused;
+const _errs22 = errors;
+if((typeof data9 !== "string") && (data9 !== null)){
 const err6 = {instancePath:instancePath+"/history/paused",schemaPath:"#/$defs/MessageCacheHistory/properties/paused/type",keyword:"type",params:{type: schema40.properties.paused.type},message:"must be string,null"};
 if(vErrors === null){
 vErrors = [err6];
@@ -616,16 +628,16 @@ vErrors.push(err6);
 }
 errors++;
 }
-var valid3 = _errs20 === errors;
+var valid3 = _errs22 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.reached !== undefined){
-let data9 = data4.reached;
-const _errs22 = errors;
-if((typeof data9 !== "string") && (data9 !== null)){
+if(data5.reached !== undefined){
+let data10 = data5.reached;
+const _errs24 = errors;
+if((typeof data10 !== "string") && (data10 !== null)){
 const err7 = {instancePath:instancePath+"/history/reached",schemaPath:"#/$defs/MessageCacheHistory/properties/reached/type",keyword:"type",params:{type: schema40.properties.reached.type},message:"must be string,null"};
 if(vErrors === null){
 vErrors = [err7];
@@ -635,16 +647,16 @@ vErrors.push(err7);
 }
 errors++;
 }
-var valid3 = _errs22 === errors;
+var valid3 = _errs24 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.stuck !== undefined){
-let data10 = data4.stuck;
-const _errs24 = errors;
-if(!(((typeof data10 == "number") && (!(data10 % 1) && !isNaN(data10))) && (isFinite(data10)))){
+if(data5.stuck !== undefined){
+let data11 = data5.stuck;
+const _errs26 = errors;
+if(!(((typeof data11 == "number") && (!(data11 % 1) && !isNaN(data11))) && (isFinite(data11)))){
 const err8 = {instancePath:instancePath+"/history/stuck",schemaPath:"#/$defs/MessageCacheHistory/properties/stuck/type",keyword:"type",params:{type: "integer"},message:"must be integer"};
 if(vErrors === null){
 vErrors = [err8];
@@ -654,9 +666,9 @@ vErrors.push(err8);
 }
 errors++;
 }
-if(errors === _errs24){
-if((typeof data10 == "number") && (isFinite(data10))){
-if(data10 < 0 || isNaN(data10)){
+if(errors === _errs26){
+if((typeof data11 == "number") && (isFinite(data11))){
+if(data11 < 0 || isNaN(data11)){
 const err9 = {instancePath:instancePath+"/history/stuck",schemaPath:"#/$defs/MessageCacheHistory/properties/stuck/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"};
 if(vErrors === null){
 vErrors = [err9];
@@ -668,7 +680,7 @@ errors++;
 }
 }
 }
-var valid3 = _errs24 === errors;
+var valid3 = _errs26 === errors;
 }
 else {
 var valid3 = true;
@@ -691,7 +703,7 @@ vErrors.push(err10);
 errors++;
 }
 }
-var _valid0 = _errs11 === errors;
+var _valid0 = _errs13 === errors;
 valid1 = valid1 || _valid0;
 if(_valid0){
 var props0 = {};
@@ -702,8 +714,8 @@ props0.paused = true;
 props0.reached = true;
 props0.stuck = true;
 }
-const _errs26 = errors;
-if(data4 !== null){
+const _errs28 = errors;
+if(data5 !== null){
 const err11 = {instancePath:instancePath+"/history",schemaPath:"#/properties/history/anyOf/1/type",keyword:"type",params:{type: "null"},message:"must be null"};
 if(vErrors === null){
 vErrors = [err11];
@@ -713,7 +725,7 @@ vErrors.push(err11);
 }
 errors++;
 }
-var _valid0 = _errs26 === errors;
+var _valid0 = _errs28 === errors;
 valid1 = valid1 || _valid0;
 if(!valid1){
 const err12 = {instancePath:instancePath+"/history",schemaPath:"#/properties/history/anyOf",keyword:"anyOf",params:{},message:"must match a schema in anyOf"};
@@ -728,61 +740,40 @@ validate25.errors = vErrors;
 return false;
 }
 else {
-errors = _errs10;
+errors = _errs12;
 if(vErrors !== null){
-if(_errs10){
-vErrors.length = _errs10;
+if(_errs12){
+vErrors.length = _errs12;
 }
 else {
 vErrors = null;
 }
 }
 }
-var valid0 = _errs9 === errors;
+var valid0 = _errs11 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.max_days !== undefined){
-let data11 = data.max_days;
-const _errs28 = errors;
-if(!(((typeof data11 == "number") && (!(data11 % 1) && !isNaN(data11))) && (isFinite(data11)))){
-validate25.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
-return false;
-}
-if(errors === _errs28){
-if((typeof data11 == "number") && (isFinite(data11))){
-if(data11 > 65535 || isNaN(data11)){
-validate25.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/maximum",keyword:"maximum",params:{comparison: "<=", limit: 65535},message:"must be <= 65535"}];
-return false;
-}
-else {
-if(data11 < 0 || isNaN(data11)){
-validate25.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
-return false;
-}
-}
-}
-}
-var valid0 = _errs28 === errors;
-}
-else {
-var valid0 = true;
-}
-if(valid0){
-if(data.max_megabytes !== undefined){
-let data12 = data.max_megabytes;
+let data12 = data.max_days;
 const _errs30 = errors;
 if(!(((typeof data12 == "number") && (!(data12 % 1) && !isNaN(data12))) && (isFinite(data12)))){
-validate25.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+validate25.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
 if(errors === _errs30){
 if((typeof data12 == "number") && (isFinite(data12))){
-if(data12 < 0 || isNaN(data12)){
-validate25.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+if(data12 > 65535 || isNaN(data12)){
+validate25.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/maximum",keyword:"maximum",params:{comparison: "<=", limit: 65535},message:"must be <= 65535"}];
 return false;
+}
+else {
+if(data12 < 0 || isNaN(data12)){
+validate25.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
 }
 }
 }
@@ -792,17 +783,17 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.messages !== undefined){
-let data13 = data.messages;
+if(data.max_megabytes !== undefined){
+let data13 = data.max_megabytes;
 const _errs32 = errors;
 if(!(((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13))) && (isFinite(data13)))){
-validate25.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+validate25.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
 if(errors === _errs32){
 if((typeof data13 == "number") && (isFinite(data13))){
 if(data13 < 0 || isNaN(data13)){
-validate25.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+validate25.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
 return false;
 }
 }
@@ -813,12 +804,20 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.oldest_covered !== undefined){
-let data14 = data.oldest_covered;
+if(data.messages !== undefined){
+let data14 = data.messages;
 const _errs34 = errors;
-if((typeof data14 !== "string") && (data14 !== null)){
-validate25.errors = [{instancePath:instancePath+"/oldest_covered",schemaPath:"#/properties/oldest_covered/type",keyword:"type",params:{type: schema39.properties.oldest_covered.type},message:"must be string,null"}];
+if(!(((typeof data14 == "number") && (!(data14 % 1) && !isNaN(data14))) && (isFinite(data14)))){
+validate25.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
+}
+if(errors === _errs34){
+if((typeof data14 == "number") && (isFinite(data14))){
+if(data14 < 0 || isNaN(data14)){
+validate25.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
+}
 }
 var valid0 = _errs34 === errors;
 }
@@ -826,17 +825,31 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.reason !== undefined){
-let data15 = data.reason;
+if(data.oldest_covered !== undefined){
+let data15 = data.oldest_covered;
 const _errs36 = errors;
 if((typeof data15 !== "string") && (data15 !== null)){
-validate25.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema39.properties.reason.type},message:"must be string,null"}];
+validate25.errors = [{instancePath:instancePath+"/oldest_covered",schemaPath:"#/properties/oldest_covered/type",keyword:"type",params:{type: schema39.properties.oldest_covered.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs36 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.reason !== undefined){
+let data16 = data.reason;
+const _errs38 = errors;
+if((typeof data16 !== "string") && (data16 !== null)){
+validate25.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema39.properties.reason.type},message:"must be string,null"}];
+return false;
+}
+var valid0 = _errs38 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }
@@ -857,7 +870,7 @@ return false;
 validate25.errors = vErrors;
 return errors === 0;
 }
-validate25.evaluated = {"props":{"available":true,"bytes":true,"channels":true,"enabled":true,"history":true,"max_days":true,"max_megabytes":true,"messages":true,"oldest_covered":true,"reason":true},"dynamicProps":false,"dynamicItems":false};
+validate25.evaluated = {"props":{"available":true,"bytes":true,"channels":true,"ephemeral":true,"erase_pending":true,"history":true,"max_days":true,"max_megabytes":true,"messages":true,"oldest_covered":true,"reason":true},"dynamicProps":false,"dynamicItems":false};
 
 const schema43 = {"properties":{"broadcast_supported":{"type":"boolean"},"channel_discovery_supported":{"type":"boolean"},"channel_registration_supported":{"type":"boolean"},"coding_agent_ids":{"items":{"type":"string"},"type":"array"},"coding_agents_named_only":{"type":"boolean"},"idempotent_posts_supported":{"type":"boolean"},"key":{"type":"string"},"live_delivery":{"$ref":"#/$defs/LiveDelivery"},"live_poll_seconds":{"format":"uint64","minimum":0,"type":"integer"},"name":{"type":"string"},"owner_author_id":{"type":["string","null"]},"replies_in_thread":{"type":"boolean"},"self_author_id":{"type":["string","null"]},"threading_supported":{"type":"boolean"},"upstream_clear_supported":{"type":"boolean"},"upstream_read_mark_supported":{"type":"boolean"}},"required":["key","name","channel_registration_supported","channel_discovery_supported","upstream_read_mark_supported","threading_supported","live_delivery","live_poll_seconds","self_author_id","owner_author_id"],"type":"object"};
 
@@ -2212,7 +2225,8 @@ var props0 = {};
 props0.available = true;
 props0.bytes = true;
 props0.channels = true;
-props0.enabled = true;
+props0.ephemeral = true;
+props0.erase_pending = true;
 props0.history = true;
 props0.max_days = true;
 props0.max_megabytes = true;
@@ -16396,7 +16410,7 @@ evaluated0.items = undefined;
 if(errors === 0){
 if(data && typeof data == "object" && !Array.isArray(data)){
 let missing0;
-if((((((((data.available === undefined) && (missing0 = "available")) || ((data.enabled === undefined) && (missing0 = "enabled"))) || ((data.bytes === undefined) && (missing0 = "bytes"))) || ((data.messages === undefined) && (missing0 = "messages"))) || ((data.channels === undefined) && (missing0 = "channels"))) || ((data.max_days === undefined) && (missing0 = "max_days"))) || ((data.max_megabytes === undefined) && (missing0 = "max_megabytes"))){
+if(((((((data.available === undefined) && (missing0 = "available")) || ((data.bytes === undefined) && (missing0 = "bytes"))) || ((data.messages === undefined) && (missing0 = "messages"))) || ((data.channels === undefined) && (missing0 = "channels"))) || ((data.max_days === undefined) && (missing0 = "max_days"))) || ((data.max_megabytes === undefined) && (missing0 = "max_megabytes"))){
 validate288.errors = [{instancePath,schemaPath:"#/required",keyword:"required",params:{missingProperty: missing0},message:"must have required property '"+missing0+"'"}];
 return false;
 }
@@ -16455,10 +16469,10 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.enabled !== undefined){
+if(data.ephemeral !== undefined){
 const _errs7 = errors;
-if(typeof data.enabled !== "boolean"){
-validate288.errors = [{instancePath:instancePath+"/enabled",schemaPath:"#/properties/enabled/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
+if(typeof data.ephemeral !== "boolean"){
+validate288.errors = [{instancePath:instancePath+"/ephemeral",schemaPath:"#/properties/ephemeral/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
 return false;
 }
 var valid0 = _errs7 === errors;
@@ -16467,17 +16481,29 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.history !== undefined){
-let data4 = data.history;
+if(data.erase_pending !== undefined){
 const _errs9 = errors;
-const _errs10 = errors;
-let valid1 = false;
+if(typeof data.erase_pending !== "boolean"){
+validate288.errors = [{instancePath:instancePath+"/erase_pending",schemaPath:"#/properties/erase_pending/type",keyword:"type",params:{type: "boolean"},message:"must be boolean"}];
+return false;
+}
+var valid0 = _errs9 === errors;
+}
+else {
+var valid0 = true;
+}
+if(valid0){
+if(data.history !== undefined){
+let data5 = data.history;
 const _errs11 = errors;
 const _errs12 = errors;
-if(errors === _errs12){
-if(data4 && typeof data4 == "object" && !Array.isArray(data4)){
+let valid1 = false;
+const _errs13 = errors;
+const _errs14 = errors;
+if(errors === _errs14){
+if(data5 && typeof data5 == "object" && !Array.isArray(data5)){
 let missing1;
-if((((data4.mode === undefined) && (missing1 = "mode")) || ((data4.channels === undefined) && (missing1 = "channels"))) || ((data4.complete === undefined) && (missing1 = "complete"))){
+if((((data5.mode === undefined) && (missing1 = "mode")) || ((data5.channels === undefined) && (missing1 = "channels"))) || ((data5.complete === undefined) && (missing1 = "complete"))){
 const err0 = {instancePath:instancePath+"/history",schemaPath:"#/$defs/MessageCacheHistory/required",keyword:"required",params:{missingProperty: missing1},message:"must have required property '"+missing1+"'"};
 if(vErrors === null){
 vErrors = [err0];
@@ -16488,10 +16514,10 @@ vErrors.push(err0);
 errors++;
 }
 else {
-if(data4.channels !== undefined){
-let data5 = data4.channels;
-const _errs14 = errors;
-if(!(((typeof data5 == "number") && (!(data5 % 1) && !isNaN(data5))) && (isFinite(data5)))){
+if(data5.channels !== undefined){
+let data6 = data5.channels;
+const _errs16 = errors;
+if(!(((typeof data6 == "number") && (!(data6 % 1) && !isNaN(data6))) && (isFinite(data6)))){
 const err1 = {instancePath:instancePath+"/history/channels",schemaPath:"#/$defs/MessageCacheHistory/properties/channels/type",keyword:"type",params:{type: "integer"},message:"must be integer"};
 if(vErrors === null){
 vErrors = [err1];
@@ -16501,9 +16527,9 @@ vErrors.push(err1);
 }
 errors++;
 }
-if(errors === _errs14){
-if((typeof data5 == "number") && (isFinite(data5))){
-if(data5 < 0 || isNaN(data5)){
+if(errors === _errs16){
+if((typeof data6 == "number") && (isFinite(data6))){
+if(data6 < 0 || isNaN(data6)){
 const err2 = {instancePath:instancePath+"/history/channels",schemaPath:"#/$defs/MessageCacheHistory/properties/channels/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"};
 if(vErrors === null){
 vErrors = [err2];
@@ -16515,16 +16541,16 @@ errors++;
 }
 }
 }
-var valid3 = _errs14 === errors;
+var valid3 = _errs16 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.complete !== undefined){
-let data6 = data4.complete;
-const _errs16 = errors;
-if(!(((typeof data6 == "number") && (!(data6 % 1) && !isNaN(data6))) && (isFinite(data6)))){
+if(data5.complete !== undefined){
+let data7 = data5.complete;
+const _errs18 = errors;
+if(!(((typeof data7 == "number") && (!(data7 % 1) && !isNaN(data7))) && (isFinite(data7)))){
 const err3 = {instancePath:instancePath+"/history/complete",schemaPath:"#/$defs/MessageCacheHistory/properties/complete/type",keyword:"type",params:{type: "integer"},message:"must be integer"};
 if(vErrors === null){
 vErrors = [err3];
@@ -16534,9 +16560,9 @@ vErrors.push(err3);
 }
 errors++;
 }
-if(errors === _errs16){
-if((typeof data6 == "number") && (isFinite(data6))){
-if(data6 < 0 || isNaN(data6)){
+if(errors === _errs18){
+if((typeof data7 == "number") && (isFinite(data7))){
+if(data7 < 0 || isNaN(data7)){
 const err4 = {instancePath:instancePath+"/history/complete",schemaPath:"#/$defs/MessageCacheHistory/properties/complete/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"};
 if(vErrors === null){
 vErrors = [err4];
@@ -16548,15 +16574,15 @@ errors++;
 }
 }
 }
-var valid3 = _errs16 === errors;
+var valid3 = _errs18 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.mode !== undefined){
-const _errs18 = errors;
-if(typeof data4.mode !== "string"){
+if(data5.mode !== undefined){
+const _errs20 = errors;
+if(typeof data5.mode !== "string"){
 const err5 = {instancePath:instancePath+"/history/mode",schemaPath:"#/$defs/MessageCacheHistory/properties/mode/type",keyword:"type",params:{type: "string"},message:"must be string"};
 if(vErrors === null){
 vErrors = [err5];
@@ -16566,16 +16592,16 @@ vErrors.push(err5);
 }
 errors++;
 }
-var valid3 = _errs18 === errors;
+var valid3 = _errs20 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.paused !== undefined){
-let data8 = data4.paused;
-const _errs20 = errors;
-if((typeof data8 !== "string") && (data8 !== null)){
+if(data5.paused !== undefined){
+let data9 = data5.paused;
+const _errs22 = errors;
+if((typeof data9 !== "string") && (data9 !== null)){
 const err6 = {instancePath:instancePath+"/history/paused",schemaPath:"#/$defs/MessageCacheHistory/properties/paused/type",keyword:"type",params:{type: schema40.properties.paused.type},message:"must be string,null"};
 if(vErrors === null){
 vErrors = [err6];
@@ -16585,16 +16611,16 @@ vErrors.push(err6);
 }
 errors++;
 }
-var valid3 = _errs20 === errors;
+var valid3 = _errs22 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.reached !== undefined){
-let data9 = data4.reached;
-const _errs22 = errors;
-if((typeof data9 !== "string") && (data9 !== null)){
+if(data5.reached !== undefined){
+let data10 = data5.reached;
+const _errs24 = errors;
+if((typeof data10 !== "string") && (data10 !== null)){
 const err7 = {instancePath:instancePath+"/history/reached",schemaPath:"#/$defs/MessageCacheHistory/properties/reached/type",keyword:"type",params:{type: schema40.properties.reached.type},message:"must be string,null"};
 if(vErrors === null){
 vErrors = [err7];
@@ -16604,16 +16630,16 @@ vErrors.push(err7);
 }
 errors++;
 }
-var valid3 = _errs22 === errors;
+var valid3 = _errs24 === errors;
 }
 else {
 var valid3 = true;
 }
 if(valid3){
-if(data4.stuck !== undefined){
-let data10 = data4.stuck;
-const _errs24 = errors;
-if(!(((typeof data10 == "number") && (!(data10 % 1) && !isNaN(data10))) && (isFinite(data10)))){
+if(data5.stuck !== undefined){
+let data11 = data5.stuck;
+const _errs26 = errors;
+if(!(((typeof data11 == "number") && (!(data11 % 1) && !isNaN(data11))) && (isFinite(data11)))){
 const err8 = {instancePath:instancePath+"/history/stuck",schemaPath:"#/$defs/MessageCacheHistory/properties/stuck/type",keyword:"type",params:{type: "integer"},message:"must be integer"};
 if(vErrors === null){
 vErrors = [err8];
@@ -16623,9 +16649,9 @@ vErrors.push(err8);
 }
 errors++;
 }
-if(errors === _errs24){
-if((typeof data10 == "number") && (isFinite(data10))){
-if(data10 < 0 || isNaN(data10)){
+if(errors === _errs26){
+if((typeof data11 == "number") && (isFinite(data11))){
+if(data11 < 0 || isNaN(data11)){
 const err9 = {instancePath:instancePath+"/history/stuck",schemaPath:"#/$defs/MessageCacheHistory/properties/stuck/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"};
 if(vErrors === null){
 vErrors = [err9];
@@ -16637,7 +16663,7 @@ errors++;
 }
 }
 }
-var valid3 = _errs24 === errors;
+var valid3 = _errs26 === errors;
 }
 else {
 var valid3 = true;
@@ -16660,7 +16686,7 @@ vErrors.push(err10);
 errors++;
 }
 }
-var _valid0 = _errs11 === errors;
+var _valid0 = _errs13 === errors;
 valid1 = valid1 || _valid0;
 if(_valid0){
 var props0 = {};
@@ -16671,8 +16697,8 @@ props0.paused = true;
 props0.reached = true;
 props0.stuck = true;
 }
-const _errs26 = errors;
-if(data4 !== null){
+const _errs28 = errors;
+if(data5 !== null){
 const err11 = {instancePath:instancePath+"/history",schemaPath:"#/properties/history/anyOf/1/type",keyword:"type",params:{type: "null"},message:"must be null"};
 if(vErrors === null){
 vErrors = [err11];
@@ -16682,7 +16708,7 @@ vErrors.push(err11);
 }
 errors++;
 }
-var _valid0 = _errs26 === errors;
+var _valid0 = _errs28 === errors;
 valid1 = valid1 || _valid0;
 if(!valid1){
 const err12 = {instancePath:instancePath+"/history",schemaPath:"#/properties/history/anyOf",keyword:"anyOf",params:{},message:"must match a schema in anyOf"};
@@ -16697,61 +16723,40 @@ validate288.errors = vErrors;
 return false;
 }
 else {
-errors = _errs10;
+errors = _errs12;
 if(vErrors !== null){
-if(_errs10){
-vErrors.length = _errs10;
+if(_errs12){
+vErrors.length = _errs12;
 }
 else {
 vErrors = null;
 }
 }
 }
-var valid0 = _errs9 === errors;
+var valid0 = _errs11 === errors;
 }
 else {
 var valid0 = true;
 }
 if(valid0){
 if(data.max_days !== undefined){
-let data11 = data.max_days;
-const _errs28 = errors;
-if(!(((typeof data11 == "number") && (!(data11 % 1) && !isNaN(data11))) && (isFinite(data11)))){
-validate288.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
-return false;
-}
-if(errors === _errs28){
-if((typeof data11 == "number") && (isFinite(data11))){
-if(data11 > 65535 || isNaN(data11)){
-validate288.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/maximum",keyword:"maximum",params:{comparison: "<=", limit: 65535},message:"must be <= 65535"}];
-return false;
-}
-else {
-if(data11 < 0 || isNaN(data11)){
-validate288.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
-return false;
-}
-}
-}
-}
-var valid0 = _errs28 === errors;
-}
-else {
-var valid0 = true;
-}
-if(valid0){
-if(data.max_megabytes !== undefined){
-let data12 = data.max_megabytes;
+let data12 = data.max_days;
 const _errs30 = errors;
 if(!(((typeof data12 == "number") && (!(data12 % 1) && !isNaN(data12))) && (isFinite(data12)))){
-validate288.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+validate288.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
 if(errors === _errs30){
 if((typeof data12 == "number") && (isFinite(data12))){
-if(data12 < 0 || isNaN(data12)){
-validate288.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+if(data12 > 65535 || isNaN(data12)){
+validate288.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/maximum",keyword:"maximum",params:{comparison: "<=", limit: 65535},message:"must be <= 65535"}];
 return false;
+}
+else {
+if(data12 < 0 || isNaN(data12)){
+validate288.errors = [{instancePath:instancePath+"/max_days",schemaPath:"#/properties/max_days/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
 }
 }
 }
@@ -16761,17 +16766,17 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.messages !== undefined){
-let data13 = data.messages;
+if(data.max_megabytes !== undefined){
+let data13 = data.max_megabytes;
 const _errs32 = errors;
 if(!(((typeof data13 == "number") && (!(data13 % 1) && !isNaN(data13))) && (isFinite(data13)))){
-validate288.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
+validate288.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
 }
 if(errors === _errs32){
 if((typeof data13 == "number") && (isFinite(data13))){
 if(data13 < 0 || isNaN(data13)){
-validate288.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+validate288.errors = [{instancePath:instancePath+"/max_megabytes",schemaPath:"#/properties/max_megabytes/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
 return false;
 }
 }
@@ -16782,12 +16787,20 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.oldest_covered !== undefined){
-let data14 = data.oldest_covered;
+if(data.messages !== undefined){
+let data14 = data.messages;
 const _errs34 = errors;
-if((typeof data14 !== "string") && (data14 !== null)){
-validate288.errors = [{instancePath:instancePath+"/oldest_covered",schemaPath:"#/properties/oldest_covered/type",keyword:"type",params:{type: schema39.properties.oldest_covered.type},message:"must be string,null"}];
+if(!(((typeof data14 == "number") && (!(data14 % 1) && !isNaN(data14))) && (isFinite(data14)))){
+validate288.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/type",keyword:"type",params:{type: "integer"},message:"must be integer"}];
 return false;
+}
+if(errors === _errs34){
+if((typeof data14 == "number") && (isFinite(data14))){
+if(data14 < 0 || isNaN(data14)){
+validate288.errors = [{instancePath:instancePath+"/messages",schemaPath:"#/properties/messages/minimum",keyword:"minimum",params:{comparison: ">=", limit: 0},message:"must be >= 0"}];
+return false;
+}
+}
 }
 var valid0 = _errs34 === errors;
 }
@@ -16795,17 +16808,31 @@ else {
 var valid0 = true;
 }
 if(valid0){
-if(data.reason !== undefined){
-let data15 = data.reason;
+if(data.oldest_covered !== undefined){
+let data15 = data.oldest_covered;
 const _errs36 = errors;
 if((typeof data15 !== "string") && (data15 !== null)){
-validate288.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema39.properties.reason.type},message:"must be string,null"}];
+validate288.errors = [{instancePath:instancePath+"/oldest_covered",schemaPath:"#/properties/oldest_covered/type",keyword:"type",params:{type: schema39.properties.oldest_covered.type},message:"must be string,null"}];
 return false;
 }
 var valid0 = _errs36 === errors;
 }
 else {
 var valid0 = true;
+}
+if(valid0){
+if(data.reason !== undefined){
+let data16 = data.reason;
+const _errs38 = errors;
+if((typeof data16 !== "string") && (data16 !== null)){
+validate288.errors = [{instancePath:instancePath+"/reason",schemaPath:"#/properties/reason/type",keyword:"type",params:{type: schema39.properties.reason.type},message:"must be string,null"}];
+return false;
+}
+var valid0 = _errs38 === errors;
+}
+else {
+var valid0 = true;
+}
 }
 }
 }
@@ -16826,7 +16853,7 @@ return false;
 validate288.errors = vErrors;
 return errors === 0;
 }
-validate288.evaluated = {"props":{"available":true,"bytes":true,"channels":true,"enabled":true,"history":true,"max_days":true,"max_megabytes":true,"messages":true,"oldest_covered":true,"reason":true},"dynamicProps":false,"dynamicItems":false};
+validate288.evaluated = {"props":{"available":true,"bytes":true,"channels":true,"ephemeral":true,"erase_pending":true,"history":true,"max_days":true,"max_megabytes":true,"messages":true,"oldest_covered":true,"reason":true},"dynamicProps":false,"dynamicItems":false};
 
 exports.MessageCacheRequest = validate289;
 const schema138 = {"properties":{"enabled":{"type":"boolean"}},"required":["enabled"],"type":"object"};

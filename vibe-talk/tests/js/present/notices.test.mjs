@@ -30,10 +30,13 @@ test("`#624 voice-page-modularity`: failures and the server's states in the read
   assert.equal(failureWords(""), "no reason was given");
   assert.match(serviceEndedSentence("3 minutes", true, ""), /^The call dropped 3 minutes in:/);
   assert.match(serviceEndedSentence("", false, "bye."), /ended the call — you did not hang up\. It said: bye\./);
-  const off = { enabled: false, available: false, reason: "switched_off", messages: 0, channels: 0, bytes: 0, max_days: 7, max_megabytes: 64 };
-  assert.match(serverCacheLine(off), /^Off: you turned it off/);
-  assert.equal(serverCacheLine({ ...off, enabled: true, reason: "locked" }), "On, but no file is open, so nothing is being saved: another process holds the file.");
-  assert.equal(serverCacheErases({ ...off, available: true, messages: 2, bytes: 2048 }), "the 2 saved messages (2 KB)");
+  const none = { available: false, reason: "locked", messages: 0, channels: 0, bytes: 0, max_days: 7, max_megabytes: 64 };
+  assert.equal(serverCacheLine(none), "No saved messages here: another copy of this server holds them, so this copy reads everything live.");
+  assert.match(serverCacheLine({ ...none, available: true, ephemeral: true, reason: "ephemeral_trouble", messages: 2, channels: 1, bytes: 2048 }),
+    /^Saving: 2 messages from 1 channel, 2 KB, kept in memory only — forgotten when the server restarts, because its file could not be opened\./);
+  assert.match(serverCacheLine({ ...none, available: true, ephemeral: true, reason: "switch_unwritable", erase_pending: true, messages: 2, channels: 1, bytes: 2048 }),
+    /An erase is still waiting to finish: erase again before restarting this server, or the saved messages will still be there\.$/);
+  assert.equal(serverCacheErases({ ...none, available: true, messages: 2, bytes: 2048 }), "the 2 saved messages (2 KB)");
 });
 
 test("`#624 voice-page-modularity`: a search's reach and a message marked read, in the reader's words, from the module alone", () => {

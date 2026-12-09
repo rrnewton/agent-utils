@@ -505,6 +505,7 @@ async fn the_first_start_re_keys_summaries_and_no_later_start_asks_for_one_again
     );
     let previous = vibe_talk::summarize::policy_version_v1_for(&summaries, summarizer.as_ref());
     let current = vibe_talk::summarize::policy_version_for(&summaries, summarizer.as_ref());
+    eprintln!("DEBUGVER previous={previous} current={current}");
     assert_ne!(previous, current);
     let key = |message: &str, version: &str| SummaryKey {
         channel: vibe_talk::model::ChannelId("1111111111".to_owned()),
@@ -653,10 +654,11 @@ async fn the_first_start_re_keys_summaries_and_no_later_start_asks_for_one_again
         "a restart with only the threshold and deadline changed re-keyed or swept something:\n\
          {second}"
     );
-    // The table is gone, so the cache the first start made is left, unused, and said to be.
+    // The table is gone, which now means the defaults (`#2846 delete-the-mode`):
+    // saving is always on, so the cache the first start made opens again.
     assert!(
-        !second.contains("the message cache is open") && second.contains("present and unused"),
-        "{second}"
+        second.contains("the message cache is open"),
+        "the defaults did not open the cache:\\n{second}"
     );
     let store =
         vibe_talk::store::sqlite::SqliteStore::open(&file, vibe_talk::store::Retention::default())
@@ -688,9 +690,13 @@ fn private_dir(dir: &std::path::Path) {
 }
 
 #[test]
-fn the_binary_opens_the_message_cache_its_table_enables_and_erases_it_when_disabled() {
-    // `#208 persistent-cache`. The library's startup decisions are tested against the library;
-    // this proves the binary makes them, in both directions, before it serves anything.
+fn the_binary_always_opens_the_message_cache_honours_a_pending_erase_and_refuses_enabled_false() {
+    // `#208 persistent-cache`, `#2846 delete-the-mode`. The library's startup decisions are
+    // tested against the library; this proves the binary makes them before it serves
+    // anything: no table means the defaults and the cache opens, a pending erase left in
+    // the sidecar is honoured before serving, and `enabled = false` refuses the start.
+    use std::os::unix::fs::MetadataExt as _;
+
     let dir = std::env::temp_dir().join(format!("vibe-talk-startup-{}-cache", std::process::id()));
     private_dir(&dir);
     let store = dir.join("cache-state.sqlite3");
@@ -700,12 +706,9 @@ fn the_binary_opens_the_message_cache_its_table_enables_and_erases_it_when_disab
     )];
     let config = dir.join("vibe-talk.toml");
     let cache = vibe_talk::cache::file::default_path(&store, &vibe_talk::cache::file::host_name());
+    let sidecar = vibe_talk::cache::marker::sidecar_path(&store);
 
-    std::fs::write(
-        &config,
-        config_text() + "\n[message_cache]\nenabled = true\nmax_days = 14\n",
-    )
-    .expect("write config");
+    std::fs::write(&config, config_text()).expect("write config");
     let on = without_colour(&run_until_listening(&config, &storage));
     assert!(on.contains("the message cache is open"), "{on}");
     assert!(
@@ -713,28 +716,55 @@ fn the_binary_opens_the_message_cache_its_table_enables_and_erases_it_when_disab
         "no cache file at {}:\n{on}",
         cache.display()
     );
-    let sidecar = vibe_talk::cache::marker::sidecar_path(&store);
     assert_eq!(
         vibe_talk::cache::marker::load(&sidecar)
             .expect("the sidecar")
             .paths,
         vec![cache.clone()]
     );
+    let held_inode = std::fs::metadata(&cache).expect("cache metadata").ino();
 
+    // An erase recorded pending (as a crash mid-erase leaves it) is honoured
+    // at the next start: the file is erased and a fresh one opened.
+    vibe_talk::cache::marker::write_pending(&sidecar, &cache, 1_787_054_400_000)
+        .expect("record a pending erase");
+    let honoured = without_colour(&run_until_listening(&config, &storage));
+    assert!(honoured.contains("the message cache is open"), "{honoured}");
+    assert_ne!(
+        std::fs::metadata(&cache).expect("cache metadata").ino(),
+        held_inode,
+        "the pending erase was not honoured before serving:\n{honoured}"
+    );
+    assert!(
+        !vibe_talk::cache::marker::load(&sidecar)
+            .expect("the sidecar")
+            .erase_pending,
+        "the honoured erase is still pending"
+    );
+
+    // `enabled = false` refuses the start by name: saving cannot be turned off.
     std::fs::write(
         &config,
         config_text() + "\n[message_cache]\nenabled = false\n",
     )
     .expect("rewrite config");
-    let off = without_colour(&run_until_listening(&config, &storage));
+    let mut child = Command::new(binary())
+        .arg("--config")
+        .arg(&config)
+        .env("VIBE_TALK_SKIP_STARTUP_PROBE", "1")
+        .env("VIBE_TALK_STORAGE_PATH", &store)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawning the binary");
+    let status =
+        wait_for_exit(&mut child, Duration::from_secs(30)).expect("the binary refused or came up");
+    assert!(!status.success(), "enabled = false started the server");
+    let output = child.wait_with_output().expect("output");
+    let refused = without_colour(&String::from_utf8_lossy(&output.stderr));
     assert!(
-        off.contains("every message cache file this server made has been erased"),
-        "{off}"
-    );
-    assert!(!off.contains("the message cache is open"), "{off}");
-    assert!(
-        !cache.exists(),
-        "a disabled cache survived the start:\n{off}"
+        refused.contains("message_cache.enabled is invalid: the message cache is always on"),
+        "{refused}"
     );
     let _ = std::fs::remove_dir_all(&dir);
 }

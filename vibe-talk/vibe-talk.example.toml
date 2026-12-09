@@ -612,32 +612,23 @@ enabled = true
 
 # [message_cache]
 # A DISPOSABLE COPY OF CHANNEL MESSAGES ON THIS SERVER'S DISK: erasing it loses nothing the
-# provider cannot give again (#208 persistent-cache). This build FILLS it from what write-scope
-# and server-owned reads see. It answers reads from it only with serve = true below (#384
-# cache-serve). A read-token request never writes
-# to it. It is a SEPARATE SQLite file, created 0600, in a directory that must belong to this
-# account and be 0700. It is NOT encrypted. It needs [storage] path, because the owner's off
-# switch is kept beside the store, in <storage path>.message-cache.json.
+# provider cannot give again (#208 persistent-cache). The cache is ALWAYS ON (#2846): reads
+# are answered from the copy at once when it holds them, refreshing from the provider in the
+# background, and every foreground read fills it under the server's own grant. There is no
+# off switch and no serve switch: to throw the copy away, erase it in Settings ("Saved
+# messages on this server") or with DELETE /api/v1/message-cache, and bound it with max_days
+# and max_megabytes below. It is a SEPARATE SQLite file, created 0600, in a directory that
+# must belong to this account and be 0700. It is NOT encrypted. With [storage] path set it
+# lives beside the store; with an explicit path below it lives there; with neither it is
+# kept in memory only and forgotten when the server restarts.
 #
-# The table is ABSENT by default, and absent is not the same as enabled = false:
-#   - absent: no cache is opened. A cache file left from an earlier configuration is warned about
-#     at every start, and erased once the table has been absent for seven days;
-#   - enabled = false: every cache file this server made is erased at startup;
-#   - enabled = true: the cache is opened, unless the owner turned it off in Settings ("Saved
-#     messages on this server"). The owner's off outranks this setting until the owner turns the
-#     cache on again.
+# The table is ABSENT by default, and absent means the defaults below: full backfill, a
+# 256 MB ceiling. `enabled = false` in an old overlay is refused at startup, naming the
+# erase path; `enabled = true` and any `serve` value are warned about once and ignored.
 #
-# TURNING IT ON FOR A HOST:
-#   1. deploy this build first;
-#   2. check the cache's directory with the canary preflight in the README ("The message cache");
-#   3. add this table to that host's overlay, with enabled = true, max_days = 14, and a path
-#      OUTSIDE anything synced or backed up.
-# BEFORE ROLLING BACK to an older build, set enabled = false and deploy, so that this build erases
-# the file. No older build ever erases one, and builds from before summary-keep refuse this table.
-# enabled = false
-# serve = false                     # true: answer a newest page load and a fresh newest window
-#                                   # from the cache at once, refreshing from the provider in the
-#                                   # background (#384 cache-serve). Needs enabled = true
+# BEFORE ROLLING BACK to an older build, erase the cache first (Settings or the DELETE
+# route) if the copy must not survive: no older build erases one on rollback, and builds
+# from before summary-keep refuse this table.
 # path = "/srv/vibe-talk-cache/vibe-talk.message-cache-web1.sqlite3"
 #                                   # Absolute, and never [storage] path itself. The default is
 #                                   # beside the store: <store stem>.message-cache-<host>.sqlite3.
@@ -664,7 +655,7 @@ enabled = true
 # full_cycle_hours = 72             # 24 to 144: how soon after a walk of the whole history began
 #                                   # the next begins. A held row not read again within a week is
 #                                   # erased, so the whole history is walked again, not once
-# timeline_fallback_ms = 10000      # 1000 to 60000. With serve = true: how long a page's
+# timeline_fallback_ms = 10000      # 1000 to 60000. How long a page's
 #                                   # timeline read waits on the provider before what the
 #                                   # cache holds answers it, marked refresh_failed (#611)
 #

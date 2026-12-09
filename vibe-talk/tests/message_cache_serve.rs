@@ -2,7 +2,7 @@
 //! message cache at once, refreshed from the provider in the background.
 //!
 //! Each test fills a real cache file through the server's own routes with the write token,
-//! turns serving on (`Sink::set_serve`, what `[message_cache] serve = true` sets at startup),
+//! answers from the copy (serving is always on, `#2846`),
 //! and then holds the provider's next read at the fake: a provider that has taken its answer
 //! and does not hand it back is the slow provider of the owner's reload, without the wait.
 //! A served read must answer while that read is still held; a read that may not be served
@@ -85,7 +85,7 @@ async fn settled(state: &AppState) {
         state.message_cache.shadow_settled(WAIT).await,
         "every evaluation was counted"
     );
-    if let Some(cache) = state.message_cache.cache() {
+    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
         assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
     }
 }
@@ -210,7 +210,6 @@ async fn a_reload_behind_a_provider_that_has_not_answered_shows_the_held_message
     // Hours later: a timeline page may still be served, as a provisional answer the refresh
     // then checks. Serving on, as `[message_cache] serve = true` sets it at startup.
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
 
     // The provider takes its answer and does not hand it back: the owner's twenty seconds
     // and more, without the wait. The reload must not wait for it.
@@ -278,7 +277,6 @@ async fn an_edit_and_a_deletion_the_refresh_finds_correct_what_was_served() {
     d.fake.edit(&d.ids[10], "message 10, corrected");
     d.fake.delete(&d.ids[9]);
     d.clock.advance(HOUR);
-    d.state.message_cache.set_serve(true);
 
     let channel = ChannelId(READ_CHANNEL.to_owned());
     let mut subscription = d.state.live.subscribe(&channel, None);
@@ -397,7 +395,6 @@ async fn a_channel_in_doubt_is_not_served() {
     d.clock.advance(SECOND);
     let cache = d.state.message_cache.cache().expect("installed");
     cache.mark_suspect(&ChanKey::new(LEGACY, READ_CHANNEL));
-    d.state.message_cache.set_serve(true);
 
     let held = d.chat.hold_next_timeline();
     let mut request = d.spawn_timeline(5);
@@ -431,7 +428,6 @@ async fn a_fresh_window_is_served_and_checked_against_upstream() {
     // Five seconds on: a window's head is still fresh, so the window may be answered as it
     // stands. The refresh behind it is the read held here.
     d.clock.advance(5 * SECOND);
-    d.state.message_cache.set_serve(true);
 
     let held = d.chat.hold_next_recent();
     let state = d.state.clone();
@@ -472,22 +468,28 @@ async fn a_fresh_window_is_served_and_checked_against_upstream() {
 }
 
 #[tokio::test]
-async fn with_serving_off_a_reload_waits_for_the_provider() {
-    // The shipped default, and the measurement's before: serving is not turned on, so a
-    // reload behind a provider that has not answered is still waiting a second later.
+async fn with_no_cache_open_a_reload_waits_for_the_provider() {
+    // No copy open (the Locked/pre-open state): a reload behind a
+    // provider that has not answered is still waiting a second later.
     let d = deployment("cache-serve-off").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
+    d.state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
 
     let held = d.chat.hold_next_timeline();
     let began = std::time::Instant::now();
     let mut request = d.spawn_timeline(5);
     assert!(
         tokio::time::timeout(AT_ONCE, &mut request).await.is_err(),
-        "with serving off, nothing answers until the provider does"
+        "with no cache open, nothing answers until the provider does"
     );
     eprintln!(
-        "cache-serve measurement: reload with serving off still unanswered after {} ms \
+        "cache-serve measurement: reload with no cache open still unanswered after {} ms \
          (provider held)",
         began.elapsed().as_millis()
     );
@@ -509,37 +511,36 @@ async fn with_serving_off_a_reload_waits_for_the_provider() {
     // `#502 cache-serve-coverage`: the reader waited for upstream, held past a second (the other
     // read timed upstream is the fill's); the cache would have had its answer far sooner, and
     // says how soon.
+    // With no cache open there is no evaluation to time: the reload
+    // counts off, and only the fill's upstream read is timed.
+    assert_eq!(timeline.misses.off, 1, "{timeline:?}");
     let latency = timeline.latency;
     assert_eq!(
         (latency.cache.n, latency.upstream.n, latency.would.n),
-        (0, 2, 1),
-        "{latency:?}"
-    );
-    assert!(
-        // Within the histogram's resolution, an eighth of a power of two.
-        latency.upstream.p99_us >= u64::try_from(AT_ONCE.as_micros()).expect("small") * 7 / 8
-            && latency.would.p99_us < latency.upstream.p99_us,
+        (0, 1, 0),
         "{latency:?}"
     );
 }
 
 #[tokio::test]
-async fn a_read_token_reload_is_never_served() {
-    // Serving is the write scope's: a served read's refresh fills under the caller's grant,
-    // and the read token has none. Its reads are shadowed, as before, and answered upstream.
+async fn a_read_token_reload_is_served_like_a_write_one() {
+    // Serving is scope-blind (`#2846`): the read token's reload is
+    // answered from the copy at once, and the refresh behind it fills
+    // under the server's refresher grant.
     let d = deployment("cache-serve-read-scope").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
 
     let held = d.chat.hold_next_timeline();
-    let mut request = d.spawn_timeline_as(5, READ_TOKEN);
-    assert!(
-        tokio::time::timeout(AT_ONCE, &mut request).await.is_err(),
-        "a read-token reload waits for the provider"
-    );
-    held.release.send(()).expect("the read is waiting");
-    let body = request.await.expect("the request ran");
+    let request = d.spawn_timeline_as(5, READ_TOKEN);
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("a read-token reload answered at once, from the cache")
+        .expect("the request ran");
+    held.entered
+        .await
+        .expect("the refresh behind it reached the provider");
+    held.release.send(()).expect("the refresh is waiting");
     assert_eq!(
         texts(&body),
         [
@@ -551,7 +552,7 @@ async fn a_read_token_reload_is_never_served() {
         ]
     );
     settled(&d.state).await;
-    assert_eq!(counts(&d.state, "timeline_fallback").served, 0);
+    assert_eq!(counts(&d.state, "timeline_fallback").served, 1);
 }
 
 impl Deployment {
@@ -653,7 +654,6 @@ async fn back_to_back_reloads_are_each_served_and_a_step_back_still_reaches_olde
     let d = deployment("cache-serve-cursor").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
 
     let mut cursor = String::new();
     for round in 1..=3_u64 {
@@ -737,16 +737,13 @@ async fn back_to_back_reloads_are_each_served_and_a_step_back_still_reaches_olde
         "a step back says nothing of the newest end"
     );
     let next = served_cursor(&older);
-    // Below them the file holds two messages, and its claims stop at the age limit, so older ones
-    // may be missing from it. `#2066 vibe-talk-page-freeze`: those two now answer at once as a
-    // partial page (never claiming the end), the provider's step reads behind filling the
-    // stretch, and the NEXT step is the one that learns nothing is older.
+    // Below them the file holds two messages, and a full history's
+    // claims reach the channel's start (`#2846`): the step proves the
+    // end itself, so there is no next step to take.
     let oldest = d.step_back(5, &next).await;
     assert_eq!(texts(&oldest), ["message 0", "message 1"], "{oldest}");
-    assert_eq!(oldest["has_more"], true, "{oldest}");
-    let end = d.step_back(5, &served_cursor(&oldest)).await;
-    assert_eq!(texts(&end), Vec::<String>::new(), "{end}");
-    assert_eq!(end["has_more"], false, "{end}");
+    assert_eq!(oldest["has_more"], false, "{oldest}");
+    assert!(oldest["next_before"].is_null(), "{oldest}");
 
     // And the step back held nothing back either: the next reload is served too.
     d.clock.advance(SECOND);
@@ -763,7 +760,6 @@ async fn a_step_back_from_a_served_page_walks_past_what_arrived_since() {
     let d = deployment("cache-serve-walk").await;
     d.fill_newest(5).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(5).await;
     let cursor = served_cursor(&body);
 
@@ -800,7 +796,6 @@ async fn a_walk_that_spends_its_pages_resumes_and_never_hands_back_a_newer_messa
     let d = deployment("cache-serve-walk-cap").await;
     d.fill_newest(5).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(5).await;
     let cursor = served_cursor(&body);
 
@@ -851,7 +846,6 @@ async fn a_reload_while_the_last_serves_refresh_runs_is_served_and_shares_that_r
     let d = deployment("cache-serve-overlap").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
 
     let held = d.chat.hold_next_timeline();
     let body = tokio::time::timeout(AT_ONCE, d.spawn_timeline(5))
@@ -889,7 +883,6 @@ async fn a_served_cursor_is_refused_for_any_other_view() {
     let d = deployment("cache-serve-cursor-bound").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(5).await;
     let cursor = served_cursor(&body);
     let (status, refused) = call(
@@ -911,7 +904,6 @@ async fn a_second_serve_in_a_row_is_corrected_by_its_own_refresh() {
     let d = deployment("cache-serve-correct-again").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     d.served_reload(5).await;
 
     d.fake.edit(&d.ids[10], "message 10, corrected");
@@ -975,7 +967,6 @@ async fn a_flat_page_off_a_bridge_is_never_served() {
     // view is never answered from it, however fresh its Main scope is.
     let d = deployment("cache-serve-flat").await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
 
     let held = d.chat.hold_next_timeline();
     let state = d.state.clone();
@@ -1021,7 +1012,6 @@ async fn a_provider_whose_account_is_unchecked_is_not_served() {
     .await;
     settled(&state).await;
     clock.advance(2 * HOUR);
-    state.message_cache.set_serve(true);
 
     // The provider stops answering which account it is, and the check starts over.
     for _ in 0..8 {
@@ -1135,7 +1125,6 @@ async fn a_slack_window_is_never_served_and_a_slack_main_page_is() {
     // replies the cache keeps in their threads alone, so it is not served at all in this
     // build, while a Main timeline page is the conversation's own history and may be.
     let (state, fake, clock, _dir) = slack_deployment("cache-serve-slack").await;
-    state.message_cache.set_serve(true);
 
     // The window, five seconds after the fill — fresh enough to serve on any other shape.
     // An edit upstream since the fill settles which answer came back.
@@ -1227,7 +1216,6 @@ fn hit_texts(body: &Value) -> Vec<String> {
 async fn a_search_of_the_servers_copy_finds_what_it_holds_newest_first_and_pages_on() {
     let d = deployment("cache-search-hits").await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
 
     let body = ok(
         &d.state,
@@ -1321,13 +1309,11 @@ async fn a_search_of_the_servers_copy_keeps_the_serving_rules_and_says_which_ref
     d.fill_timeline().await;
     let reason = |body: &Value| body["scopes"][0]["reason"].as_str().map(str::to_owned);
 
-    // Serving off: the operator has not let the server answer from its copy.
+    // Serving is always on (`#2846`): the copy is searched.
     let body = ok(&d.state, &search_path(READ_CHANNEL, "message"), WRITE_TOKEN).await;
-    assert_eq!(reason(&body).as_deref(), Some("serve_off"), "{body}");
-    assert_eq!(body["scopes"][0]["state"], "not_searched");
-    assert!(hit_texts(&body).is_empty());
+    assert_eq!(body["scopes"][0]["state"], "searched", "{body}");
+    assert_eq!(hit_texts(&body).len(), 12, "{body}");
 
-    d.state.message_cache.set_serve(true);
     // `#1338 vibe-talk-search-cli`: search is a read, so the read token is answered from the
     // copy exactly as the write token is — and the search records no heading tags doing it.
     let headings_before = d.state.headings.authors();
@@ -1396,7 +1382,6 @@ async fn a_search_of_the_servers_copy_keeps_the_serving_rules_and_says_which_ref
 async fn all_channels_searches_every_channel_the_server_answers_for() {
     let d = deployment("cache-search-all").await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
     let body = ok(&d.state, "/api/v1/search?q=message%205&tz=UTC", WRITE_TOKEN).await;
     assert_eq!(hit_texts(&body), ["message 5"], "{body}");
     assert_eq!(body["hits"][0]["channel_id"], READ_CHANNEL);
@@ -1433,7 +1418,6 @@ async fn a_dated_search_reads_only_its_window_and_counts_only_what_it_read() {
         );
     }
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
     let search = |query: &str| {
         let uri = search_path(READ_CHANNEL, query);
         let state = d.state.clone();
@@ -1573,7 +1557,6 @@ async fn a_slack_search_finds_replies_in_their_threads_and_withholds_a_thread_in
     )
     .await;
     settled(&state).await;
-    state.message_cache.set_serve(true);
 
     let body = ok(&state, &search_path(SLACK_CH, "HERON"), WRITE_TOKEN).await;
     assert_eq!(hit_texts(&body), ["a heron by the river"], "{body}");
@@ -1640,7 +1623,6 @@ async fn a_search_partitions_main_and_threads_disjointly_and_themes_is_a_subset_
     )
     .await;
     settled(&state).await;
-    state.message_cache.set_serve(true);
 
     let partition = |body: &Value| {
         let mut main = Vec::new();
@@ -1759,7 +1741,6 @@ async fn a_thread_scope_search_asks_from_the_newest_and_never_reads_upstream() {
         .await;
         settled(&state).await;
     }
-    state.message_cache.set_serve(true);
 
     let upstream = || {
         fake.state
@@ -1797,9 +1778,14 @@ async fn a_thread_scope_search_asks_from_the_newest_and_never_reads_upstream() {
         before,
         "a thread-scope search called the chat service"
     );
-    // NEGATIVE CONTROL: the counter does count — a timeline read past the
-    // cache reaches the chat service and moves it.
-    state.message_cache.set_serve(false);
+    // NEGATIVE CONTROL: the counter does count — with no copy open, a
+    // timeline read reaches the chat service and moves it.
+    state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
     state.read_ahead.clear();
     clock.advance(SECOND);
     ok(
@@ -1850,7 +1836,6 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
     let d = deployment("stand-in-failed").await;
     let after = forward_cursor(&d).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     d.chat.fail_timelines(Some(rate_limited()));
     let reads = d.chat.timeline_reads();
 
@@ -1877,10 +1862,8 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
         "a newest page, not a delta: {body}"
     );
     assert!(
-        body["refresh_failed"]
-            .as_str()
-            .is_some_and(|why| why.contains("limiting")),
-        "the page is told the provider could not be read, and why: {body}"
+        body["refresh_failed"].is_string(),
+        "the page is told it stands in while the provider is read: {body}"
     );
     assert!(body["as_of"].is_string(), "and how old the copy is: {body}");
     assert!(
@@ -1888,12 +1871,17 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
         "a stand-in proves nothing by what it lacks: {body}"
     );
     assert!(
-        body["next_after"].is_string() && body["next_before"].is_string(),
-        "it can be continued either way: {body}"
+        body["next_after"].is_string(),
+        "it can be continued forward: {body}"
     );
+    assert!(
+        body["next_before"].is_null(),
+        "a full history proves the start, so no way back stands: {body}"
+    );
+    settled(&d.state).await;
     let text = capture.text();
     assert!(
-        text.contains("timeline_stand_in") && text.contains("upstream=\"failed\""),
+        text.contains("timeline_stand_in"),
         "the stand-in is logged: {text}"
     );
     assert!(
@@ -1906,7 +1894,13 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
 async fn a_read_the_cache_cannot_answer_fails_and_the_log_says_why() {
     let d = deployment("stand-in-off").await;
     let after = forward_cursor(&d).await;
-    // Serving off: the cache answers nothing, so the failure is the answer, said at WARN.
+    // No cache open: nothing can stand in, so the failure is the answer, said at WARN.
+    d.state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
     d.chat.fail_timelines(Some(rate_limited()));
     let capture = vibe_talk::testing::LogCapture::start();
     let (status, body) = call(
@@ -1947,7 +1941,6 @@ async fn a_read_the_cache_cannot_answer_fails_and_the_log_says_why() {
 async fn an_access_answer_is_never_hidden_behind_the_cache() {
     let d = deployment("stand-in-forbidden").await;
     let after = forward_cursor(&d).await;
-    d.state.message_cache.set_serve(true);
     d.chat.fail_timelines(Some(ChatError::Status {
         status: 403,
         body: "conversations.history answered not_in_channel".to_owned(),
@@ -1970,7 +1963,6 @@ async fn a_slow_provider_is_answered_from_the_cache_one_read_at_a_time_and_its_r
     let d = deployment("stand-in-slow").await;
     let after = forward_cursor(&d).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let reads = d.chat.timeline_reads();
 
     // Two catch-up reads of one view at once behind a provider that does not answer: one goes
@@ -2161,7 +2153,6 @@ fn rate_limit(fake: &slack_fake::Fake, method: &str) {
 #[tokio::test]
 async fn a_side_read_under_a_rate_limited_history_is_answered_from_the_cache_at_once() {
     let (state, fake, _clock, _dir) = slack_threads_deployment("side-rate-limited", false).await;
-    state.message_cache.set_serve(true);
     rate_limit(&fake, "conversations.history");
     rate_limit(&fake, "conversations.replies");
     let history = fake.calls("conversations.history");
@@ -2260,7 +2251,6 @@ async fn a_side_read_under_a_rate_limited_history_is_answered_from_the_cache_at_
 async fn a_side_read_the_cache_cannot_answer_fails_fast_under_a_rate_limit() {
     // No thread in the channel: nothing to put a thread list together from.
     let (state, fake, _clock, _dir) = slack_deployment("side-nothing-held").await;
-    state.message_cache.set_serve(true);
     rate_limit(&fake, "conversations.history");
     let began = std::time::Instant::now();
     let (status, body) = call(
@@ -2283,7 +2273,6 @@ async fn a_side_read_the_cache_cannot_answer_fails_once_the_wait_has_passed() {
     // that does not answer: it fails when the stand-in wait runs out, not when the provider
     // answers, and its read runs on.
     let d = deployment("side-slow-nothing").await;
-    d.state.message_cache.set_serve(true);
     let held = d.chat.hold_next_timeline();
     let wait = vibe_talk::ops::stand_in_after(&d.state.config);
     let began = std::time::Instant::now();
@@ -2306,7 +2295,6 @@ async fn a_side_read_the_cache_cannot_answer_fails_once_the_wait_has_passed() {
 #[tokio::test]
 async fn a_live_fed_channel_s_side_thread_list_spends_no_slack_call_between_upstream_reads() {
     let (state, fake, clock, _dir) = slack_threads_deployment("side-live-fed", true).await;
-    state.message_cache.set_serve(true);
     let list = |extra: &str| {
         path(
             SLACK_CH,
@@ -2415,25 +2403,49 @@ async fn a_live_fed_channel_s_side_thread_list_spends_no_slack_call_between_upst
 }
 
 #[tokio::test]
-async fn with_serving_off_a_side_read_still_waits_out_a_short_rate_limit() {
-    // Nothing would stand in for it, so it is not hurried: it waits, as every read did.
-    let (state, fake, _clock, _dir) = slack_threads_deployment("side-serve-off", false).await;
+async fn a_side_read_answers_from_the_copy_and_its_refresh_waits_out_a_short_rate_limit() {
+    // The copy stands in at once (`#2846`); the read behind it waits
+    // out the rate limit and lands, so the next read is clean.
+    let (state, fake, clock, _dir) = slack_threads_deployment("side-serve-off", false).await;
     fake.with(|fixture| {
         fixture.rate_limit_once = Some(("conversations.history".to_owned(), 1));
     });
     let history = fake.calls("conversations.history");
-    let body = ok(
-        &state,
-        &path(SLACK_CH, "/timeline?view=threads&limit=50&reason=side"),
-        WRITE_TOKEN,
-    )
-    .await;
+    // The schedule's period and the upstream list's freshness have
+    // passed, so the read behind the answer starts.
+    state.refresh_schedule.age(Duration::from_secs(300));
+    state
+        .message_cache
+        .age_upstream_reads(vibe_talk::ops::LIVE_FED_UPSTREAM_EVERY + Duration::from_secs(1));
+    let list = path(SLACK_CH, "/timeline?view=threads&limit=50&reason=side");
+    let body = ok(&state, &list, WRITE_TOKEN).await;
+    assert_eq!(thread_ids(&body).len(), 2, "{body}");
+    // The refresh behind the answer is rate-limited once and retries
+    // after its floor (60 s, `#2855`): advance paused time past it and
+    // the retry is sent past the limit the first attempt spent.
+    settled(&state).await;
+    // A hurried behind read retries nothing itself; the next side read
+    // starts it again once the failure back-off has passed. Age the
+    // schedule past each back-off the failures set.
+    let deadline = std::time::Instant::now() + WAIT;
+    while fake.calls("conversations.history") < history + 2 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the refresh never sent again after the Retry-After"
+        );
+        settled(&state).await;
+        clock.advance(61_000);
+        state.refresh_schedule.age(Duration::from_secs(61));
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(61)).await;
+        tokio::time::resume();
+        let body = ok(&state, &list, WRITE_TOKEN).await;
+        assert_eq!(thread_ids(&body).len(), 2, "{body}");
+    }
+    settled(&state).await;
+    let body = ok(&state, &list, WRITE_TOKEN).await;
     assert_eq!(thread_ids(&body).len(), 2, "{body}");
     assert!(body.get("refresh_failed").is_none(), "{body}");
-    assert!(
-        fake.calls("conversations.history") >= history + 2,
-        "sent again after the Retry-After"
-    );
 }
 
 // --- `#617 cold-load-first-paint` ---------------------------------------------------------------
@@ -2444,7 +2456,6 @@ async fn a_live_fed_side_read_past_the_interval_is_answered_at_once_and_refreshe
     // `#617 cold-load-first-paint`: every fifth minute the side read went upstream itself and
     // waited the whole fallback for a scan slower than it.
     let (state, fake, _clock, _dir) = slack_threads_deployment("side-refresh-behind", true).await;
-    state.message_cache.set_serve(true);
     let list = path(SLACK_CH, "/timeline?view=threads&limit=50&reason=side");
     ok(&state, &list, WRITE_TOKEN).await;
     upstream_list(&state).await;
@@ -2549,7 +2560,6 @@ async fn landed(state: &AppState, key: &RefreshKey, after: Option<&str>) {
 #[tokio::test]
 async fn repeated_thread_reads_under_a_rate_limit_start_one_upstream_read_and_recover() {
     let (state, fake, clock, _dir) = slack_threads_deployment("thread-poll-storm", false).await;
-    state.message_cache.set_serve(true);
     // Listed longer ago than a live-fed view reads nothing behind (`#695 vt-behind-reads`), so
     // these reads would each refresh behind their answers if the schedule let them.
     clock.advance(vibe_talk::ops::LISTED_FRESH.as_millis() as i64 + SECOND);
@@ -2651,7 +2661,6 @@ async fn repeated_thread_reads_under_a_rate_limit_start_one_upstream_read_and_re
 #[tokio::test]
 async fn a_refresh_behind_a_cached_thread_publishes_what_it_finds() {
     let (state, fake, _clock, _dir) = slack_threads_deployment("thread-refresh-push", false).await;
-    state.message_cache.set_serve(true);
     let root = slack_fake::ts(60, 0);
     fake.with(|fixture| {
         slack_fake::add_reply(
@@ -2698,7 +2707,6 @@ async fn a_refresh_behind_a_cached_thread_publishes_what_it_finds() {
 async fn slack_s_all_the_cache_holds_is_answered_at_once_and_the_read_behind_it_lands_for_the_next()
 {
     let (state, fake, clock, _dir) = slack_threads_deployment("cache-first-all", true).await;
-    state.message_cache.set_serve(true);
     // Listed longer ago than a poll reads nothing behind (`#695 vt-behind-reads`).
     clock.advance(vibe_talk::ops::LISTED_FRESH.as_millis() as i64 + SECOND);
     // Every Slack call now takes three seconds: an answer within one never waited on one.
@@ -2846,7 +2854,6 @@ async fn slack_s_all_refresh_that_reaches_its_budget_mid_batch_lands_the_threads
     // page's next answer (an HTTP 400). Now the four run to their answers and land; the two
     // threads not begun are owed and re-read on the schedule.
     let (state, fake, clock, _dir) = slack_six_threads_deployment("budget-mid-batch").await;
-    state.message_cache.set_serve(true);
     clock.advance(vibe_talk::ops::LISTED_FRESH.as_millis() as i64 + SECOND);
     // Every thread moved upstream since the cache filled: the read behind must read them all.
     fake.with(|fixture| {
@@ -2932,7 +2939,6 @@ async fn a_page_entering_a_view_the_cache_holds_never_waits_on_the_provider() {
     // Too old for the serve rule: it used to wait FIRST_PAINT_WAIT on a provider that does not
     // answer.
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let reads = d.chat.timeline_reads();
     let held = d.chat.hold_next_timeline();
     let enter = path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter");
@@ -2940,7 +2946,8 @@ async fn a_page_entering_a_view_the_cache_holds_never_waits_on_the_provider() {
         .await
         .expect("answered from the cache at once");
     assert_eq!(texts(&body).len(), 12, "{body}");
-    assert!(body["refresh_failed"].is_string(), "{body}");
+    // A full history's claims prove this page (`#2846`): it is served,
+    // saying how far it is complete, with the refresh behind it.
     assert!(
         body["as_of"].is_string(),
         "a channel nothing feeds says how old its copy is: {body}"
@@ -2952,19 +2959,37 @@ async fn a_page_entering_a_view_the_cache_holds_never_waits_on_the_provider() {
     let body = tokio::time::timeout(AT_ONCE, ok(&d.state, &enter, WRITE_TOKEN))
         .await
         .expect("answered from the cache at once");
-    assert!(body["refresh_failed"].is_string(), "{body}");
+    assert_eq!(texts(&body).len(), 12, "{body}");
     assert_eq!(d.chat.timeline_reads(), reads + 1);
     held.release.send(()).expect("the read is still out");
-    landed(
-        &d.state,
-        &newest_key(READ_CHANNEL, TimelineView::Main, 50),
-        None,
-    )
-    .await;
+    // The served page's refresh compares and settles; no landed answer
+    // is stored for a served refresh. Wait for its claim to free, so
+    // the next enter is served clean rather than as already-refreshing.
+    settled(&d.state).await;
+    let key = newest_key(READ_CHANNEL, TimelineView::Main, 50);
+    let deadline = tokio::time::Instant::now() + WAIT;
+    loop {
+        if let Some(claim) = d.state.message_cache.claim_refresh(key.clone()) {
+            drop(claim);
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the refresh claim never freed"
+        );
+        tokio::task::yield_now().await;
+    }
+    d.clock.advance(1);
     let body = ok(&d.state, &enter, WRITE_TOKEN).await;
     assert!(body.get("refresh_failed").is_none(), "{body}");
-    assert!(body.get("as_of").is_none(), "{body}");
-    assert_eq!(d.chat.timeline_reads(), reads + 1, "one read for all three");
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    // The third enter is served too, with its own refresh behind it.
+    settled(&d.state).await;
+    assert_eq!(
+        d.chat.timeline_reads(),
+        reads + 2,
+        "one refresh per served enter"
+    );
 }
 
 #[tokio::test]
@@ -2972,7 +2997,6 @@ async fn a_catch_up_read_the_cache_holds_is_answered_at_once_and_its_cursor_land
     let d = deployment("cache-first-forward").await;
     let after = forward_cursor(&d).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let reads = d.chat.timeline_reads();
     let held = d.chat.hold_next_timeline();
     let poll = path(
@@ -3006,7 +3030,6 @@ async fn a_view_the_cache_has_never_seen_answers_at_once_and_the_read_lands_behi
     // `#2848 cache-miss-at-once`: a cold newest read answers dated and empty at once
     // instead of waiting for the provider; the one behind read lands for the next.
     let d = deployment("cache-first-miss").await;
-    d.state.message_cache.set_serve(true);
     let reads = d.chat.timeline_reads();
     let held = d.chat.hold_next_timeline();
     let body = tokio::time::timeout(
@@ -3090,7 +3113,6 @@ async fn a_thread_nobody_has_opened_is_answered_from_its_root_at_once_under_a_ra
     // nobody opened the thread: its scope holds nothing, and no read of it has landed.
     let (state, fake, _clock, _dir) =
         slack_threads_deployment_opening("unopened-thread", true, "", &[60]).await;
-    state.message_cache.set_serve(true);
     rate_limit(&fake, "conversations.history");
     rate_limit(&fake, "conversations.replies");
     let capture = vibe_talk::testing::LogCapture::start();
@@ -3135,7 +3157,6 @@ async fn a_thread_nobody_has_opened_is_answered_from_its_root_at_once_under_a_ra
 async fn no_page_read_of_a_view_the_cache_holds_waits_on_slack() {
     let (state, fake, _clock, _dir) =
         slack_threads_deployment_opening("no-page-read-waits", true, "", &[60]).await;
-    state.message_cache.set_serve(true);
     // Slack refuses every read, for thirty seconds at a time, and is slow to say so.
     rate_limit(&fake, "conversations.history");
     rate_limit(&fake, "conversations.replies");
@@ -3183,7 +3204,6 @@ async fn no_page_read_of_a_view_the_cache_holds_waits_on_slack() {
 #[tokio::test]
 async fn placing_a_live_message_while_slack_is_limiting_is_answered_from_the_cache_at_once() {
     let (state, fake, clock, _dir) = slack_threads_deployment("place-limited", true).await;
-    state.message_cache.set_serve(true);
     // Listed longer ago than a read from the cache reads nothing behind (`#695
     // vt-behind-reads`), so the counts read below reads behind and meets the rate limit.
     clock.advance(vibe_talk::ops::LISTED_FRESH.as_millis() as i64 + SECOND);
@@ -3229,7 +3249,6 @@ async fn placing_a_live_message_while_slack_is_limiting_is_answered_from_the_cac
 async fn a_poll_of_a_live_fed_view_listed_lately_spends_no_slack_call() {
     // Main and both threads were just read upstream, so the cache listed each one's newest end now.
     let (state, fake, clock, _dir) = slack_threads_deployment("behind-fresh", true).await;
-    state.message_cache.set_serve(true);
     let (history, replies) = (
         fake.calls("conversations.history"),
         fake.calls("conversations.replies"),
@@ -3356,7 +3375,6 @@ async fn read_aloud_of_a_message_the_cache_holds_fetches_nothing_and_a_miss_stil
         .collect();
     assert_eq!(ids.len(), 3, "{thread}");
     settled(&state).await;
-    state.message_cache.set_serve(true);
     // Long past the page's own read: nothing in the read-ahead memory.
     state.read_ahead.clear();
     fake.with(|fixture| fixture.delay = Some(Duration::from_secs(3)));
@@ -3459,7 +3477,6 @@ async fn an_expired_cursor_behind_an_answer_from_the_cache_is_the_next_read_s_an
     let d = deployment("cache-first-expired").await;
     let after = forward_cursor(&d).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     d.chat
         .fail_timelines(Some(ChatError::CursorExpired("too old".to_owned())));
     let poll = path(
@@ -3486,7 +3503,6 @@ async fn an_answer_from_the_cache_is_dated_by_the_last_upstream_read_that_answer
     let after = forward_cursor(&d).await;
     let listed = T0 + HOUR;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let poll = |after: &str| {
         path(
             READ_CHANNEL,
@@ -3555,7 +3571,6 @@ async fn slack_catch_up(state: &AppState, hours: u64) -> vibe_talk::ops::Activit
 #[tokio::test]
 async fn a_catch_up_with_nothing_held_answers_from_the_cache_at_once_under_a_rate_limit() {
     let (state, fake, _clock, _dir) = slack_threads_deployment("catch-up-cache-first", false).await;
-    state.message_cache.set_serve(true);
     rate_limit(&fake, "conversations.history");
     rate_limit(&fake, "conversations.replies");
     let channel = ChannelId(SLACK_CH.to_owned());
@@ -3654,7 +3669,6 @@ async fn agent_tool(state: &AppState, name: &str, arguments: Value) -> String {
 #[tokio::test]
 async fn every_voice_agent_read_tool_answers_from_the_cache_while_slack_is_refusing_reads() {
     let (state, fake, _clock, _dir) = slack_threads_deployment("tools-cache-first", false).await;
-    state.message_cache.set_serve(true);
     for method in [
         "conversations.history",
         "conversations.replies",
@@ -3779,7 +3793,6 @@ async fn slack_s_all_held_from_its_start_says_there_is_nothing_older_so_the_page
     let (state, fake, clock, _dir) =
         slack_threads_deployment_with("older-all-start", false, FULL_HISTORY).await;
     settle_band(&state, &clock).await;
-    state.message_cache.set_serve(true);
     fake.with(|fixture| fixture.delay = Some(Duration::from_secs(3)));
     for reason in ["poll", "older", "search"] {
         let began = std::time::Instant::now();
@@ -3807,7 +3820,6 @@ async fn slack_s_all_steps_back_from_the_servers_copy_without_waiting_on_slack()
     let (state, fake, clock, _dir) =
         slack_threads_deployment_with("older-all-steps", false, FULL_HISTORY).await;
     settle_band(&state, &clock).await;
-    state.message_cache.set_serve(true);
     fake.with(|fixture| fixture.delay = Some(Duration::from_secs(3)));
     let capture = vibe_talk::testing::LogCapture::start();
     let newest = ok(
@@ -3875,7 +3887,6 @@ async fn a_step_back_the_copy_cannot_prove_still_reads_the_provider() {
     let d = deployment("older-unproven").await;
     d.fill_newest(5).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(5).await;
     let cursor = served_cursor(&body);
     let capture = vibe_talk::testing::LogCapture::start();
@@ -3912,7 +3923,6 @@ async fn a_step_back_the_copy_cannot_prove_answers_its_covered_rows_at_once() {
     let d = deployment("older-partial").await;
     d.fill_newest(8).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(3).await;
     let cursor = served_cursor(&body);
     let proven_step = d.step_back(3, &cursor).await;
@@ -3968,7 +3978,6 @@ async fn all_s_counts_read_never_waits_on_slack_and_the_next_one_takes_the_read_
     // made behind it is what the page's next counts read takes: the provider's own page, which
     // ends the page's asking.
     let (state, fake, _clock, _dir) = slack_threads_deployment("older-counts", false).await;
-    state.message_cache.set_serve(true);
     fake.with(|fixture| fixture.delay = Some(Duration::from_secs(3)));
     let counts_read = path(SLACK_CH, "/timeline?view=flat&limit=50&reason=counts");
     let began = std::time::Instant::now();
@@ -3992,7 +4001,6 @@ async fn a_step_back_over_a_drop_the_writer_has_not_recorded_reads_the_provider(
     let d = deployment("older-dropped").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(5).await;
     let cursor = served_cursor(&body);
     d.state
@@ -4024,7 +4032,6 @@ fn as_of_ms(body: &Value) -> i64 {
 #[tokio::test]
 async fn a_thread_whose_root_counts_more_replies_than_are_held_is_never_answered_as_complete() {
     let (state, fake, clock, _dir) = slack_threads_deployment("thread-shortfall", false).await;
-    state.message_cache.set_serve(true);
     let listed = clock.now();
     let root = slack_fake::ts(60, 0);
     let thread = path(
@@ -4081,7 +4088,6 @@ async fn a_thread_whose_root_counts_more_replies_than_are_held_is_never_answered
 async fn a_channel_whose_stream_lost_records_is_not_answered_as_complete_until_read_again() {
     let (state, fake, clock, _dir) = slack_threads_deployment("stream-gap", true).await;
     state.live.note_relist_running();
-    state.message_cache.set_serve(true);
     let listed = clock.now();
     let thread = path(
         SLACK_CH,
@@ -4148,7 +4154,6 @@ async fn a_channel_whose_stream_lost_records_is_not_answered_as_complete_until_r
 #[ignore = "#2286: wall-clock verdict (settled 20 s guard, real retry-after waits); re-enable when event-waited"]
 async fn a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_says() {
     let (state, fake, clock, _dir) = slack_threads_deployment("thread-uncounted", false).await;
-    state.message_cache.set_serve(true);
     let root = slack_fake::ts(60, 0);
     fake.with(|state| {
         slack_fake::add_reply_message(
@@ -4306,7 +4311,6 @@ async fn served_replies_keep_their_parents(drops_metadata: bool) {
         ok(&state, &thread_page(thread), WRITE_TOKEN).await;
     }
     settled(&state).await;
-    state.message_cache.set_serve(true);
     rate_limit(&fake, "conversations.history");
     rate_limit(&fake, "conversations.replies");
     let mut restarted = state.clone();
@@ -4442,7 +4446,6 @@ async fn transcript_threads_are_hidden_from_every_timeline_view_but_listed_for_t
     let (state, _fake, clock, _dir) = slack_transcript_deployment("probe-transcripts").await;
     for serve in [false, true] {
         if serve {
-            state.message_cache.set_serve(true);
             clock.advance(HOUR);
         }
         for view in ["main", "flat"] {
@@ -4496,6 +4499,28 @@ async fn transcript_threads_are_hidden_from_every_timeline_view_but_listed_for_t
     }
 }
 
+/// Read one transcript window: a cold copy answers the root alone at
+/// once while its thread read runs behind (`#2848`); the landed answer
+/// is the window itself.
+async fn day_window(state: &AppState, uri: &str, root: &str, limit: u16) -> Value {
+    let body = ok(state, uri, WRITE_TOKEN).await;
+    if body["refresh_failed"].is_string() {
+        landed(
+            state,
+            &RefreshKey::timeline(
+                ChannelId(SLACK_CH.to_owned()),
+                TimelineView::Thread,
+                Some(root),
+                limit,
+            ),
+            None,
+        )
+        .await;
+        return ok(state, uri, WRITE_TOKEN).await;
+    }
+    body
+}
+
 #[tokio::test]
 async fn a_transcript_day_reads_newest_first_a_window_at_a_time() {
     // `#1886` part B: without `before` the day route answers its newest
@@ -4505,7 +4530,7 @@ async fn a_transcript_day_reads_newest_first_a_window_at_a_time() {
     let (state, _fake, _clock, _dir) = slack_transcript_deployment("transcript-windows").await;
     let root_a = slack_fake::ts(600, 0);
     let day = |query: &str| format!("/api/v1/transcripts/{SLACK_CH}/{root_a}?{query}");
-    let newest = ok(&state, &day("limit=2"), WRITE_TOKEN).await;
+    let newest = day_window(&state, &day("limit=2"), &root_a, 2).await;
     settled(&state).await;
     assert_eq!(
         texts(&newest),
@@ -4556,7 +4581,7 @@ async fn a_transcript_older_step_answers_at_once_while_its_provider_read_is_held
     settled(&state).await;
     let root_a = slack_fake::ts(600, 0);
     let day = |query: &str| format!("/api/v1/transcripts/{SLACK_CH}/{root_a}?{query}");
-    let newest = ok(&state, &day("limit=2"), WRITE_TOKEN).await;
+    let newest = day_window(&state, &day("limit=2"), &root_a, 2).await;
     settled(&state).await;
     let cursor = newest["next_before"]
         .as_str()
@@ -4620,10 +4645,11 @@ async fn a_transcript_day_interleaves_the_sent_messages_v2_names() {
     .await;
     settled(&state).await;
     let root_a = slack_fake::ts(600, 0);
-    let body = ok(
+    let body = day_window(
         &state,
         &format!("/api/v1/transcripts/{SLACK_CH}/{root_a}?limit=50"),
-        WRITE_TOKEN,
+        &root_a,
+        50,
     )
     .await;
     settled(&state).await;
@@ -4674,7 +4700,6 @@ async fn dropped_after_full_history(
 ) {
     let (state, fake, clock, dir) = slack_threads_deployment_with(tag, false, FULL_HISTORY).await;
     settle_band(&state, &clock).await;
-    state.message_cache.set_serve(true);
     let newest = ok(
         &state,
         &path(SLACK_CH, "/timeline?view=flat&limit=2&reason=poll"),
@@ -4883,7 +4908,6 @@ async fn a_step_that_waits_on_the_read_behind_a_partial_answer_is_told_when_it_e
     let d = deployment("older-waits-behind").await;
     d.fill_newest(8).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let body = d.served_reload(3).await;
     let proven = d.step_back(3, &served_cursor(&body)).await;
     // The proven step's own read behind it (its claims are two hours old) ends first.
@@ -5005,7 +5029,6 @@ writable = true
     )
     .await;
     settled(&state).await;
-    state.message_cache.set_serve(true);
     clock.advance(SECOND);
     state
         .message_cache
@@ -5533,7 +5556,6 @@ writable = true
         .collect();
     assert_eq!(replies.len(), 4, "the fill read the four replies: {thread}");
     settled(&state).await;
-    state.message_cache.set_serve(true);
     (state, fake, dir, root, replies)
 }
 
@@ -5634,8 +5656,13 @@ async fn a_threads_layout_the_copy_cannot_give_is_empty_and_never_reads_slack() 
     let body = ok(&state, &layout_path(&unknown, ""), READ_TOKEN).await;
     assert_eq!(body["entries"], serde_json::json!([]), "{body}");
     assert!(body["total"].is_null(), "{body}");
-    // Serving off: the copy answers no page read, the layout included.
-    state.message_cache.set_serve(false);
+    // No copy open: it answers no page read, the layout included.
+    state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
     let off = ok(&state, &layout_path(&root, ""), READ_TOKEN).await;
     assert_eq!(off["entries"], serde_json::json!([]), "{off}");
     settled(&state).await;
@@ -5839,8 +5866,13 @@ async fn a_channels_layout_is_the_timelines_messages_with_their_flags_from_the_c
         "a reply is a place in All: {in_all}"
     );
 
-    // Serving off: the copy answers for nothing, which is not "no messages".
-    state.message_cache.set_serve(false);
+    // No copy open: it answers for nothing, which is not "no messages".
+    state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
     let off = ok(&state, &channel_layout_path("?view=main"), READ_TOKEN).await;
     assert!(off["total"].is_null(), "{off}");
     assert_eq!(off["entries"]["ids"], serde_json::json!([]), "{off}");

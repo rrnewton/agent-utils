@@ -265,13 +265,33 @@ pub struct PathLock {
     path: PathBuf,
 }
 
+/// Why a [`PathLock`] could not be taken.
+#[derive(Debug)]
+pub enum LockError {
+    /// Another open holds it.
+    Held(String),
+    /// The lock file could not be opened or locked.
+    Io(String),
+}
+
+impl std::fmt::Display for LockError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LockError::Held(message) | LockError::Io(message) => f.write_str(message),
+        }
+    }
+}
+
 impl PathLock {
     /// Take the lock on `path`, without waiting.
     ///
     /// # Errors
     ///
-    /// When another open of the same path, in this process or another, holds it.
-    pub fn acquire(path: &Path) -> Result<Self, String> {
+    /// [`LockError::Held`] when another open of the same path, in this
+    /// process or another, holds it; [`LockError::Io`] when the lock
+    /// file itself cannot be opened or locked for a filesystem reason —
+    /// a different trouble, with a different degradation (`#2846` D2).
+    pub fn acquire(path: &Path) -> Result<Self, LockError> {
         let lock = lock_path(path);
         let mut options = std::fs::OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
@@ -280,17 +300,21 @@ impl PathLock {
             use std::os::unix::fs::OpenOptionsExt as _;
             options.mode(0o600);
         }
-        let file = options
-            .open(&lock)
-            .map_err(|error| format!("cannot open {}: {}", lock.display(), error.kind()))?;
+        let file = options.open(&lock).map_err(|error| {
+            LockError::Io(format!("cannot open {}: {}", lock.display(), error.kind()))
+        })?;
         #[cfg(unix)]
         rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
-            |_| {
-                format!(
-                    "{} is already open in another process or another cache handle; two servers \
-                     must never share one cache file",
-                    path.display()
-                )
+            |errno| {
+                if errno == rustix::io::Errno::WOULDBLOCK {
+                    LockError::Held(format!(
+                        "{} is already open in another process or another cache handle; two \
+                         servers must never share one cache file",
+                        path.display()
+                    ))
+                } else {
+                    LockError::Io(format!("cannot lock {}: {errno}", lock.display()))
+                }
             },
         )?;
         Ok(Self {
@@ -428,7 +452,7 @@ mod tests {
         let first = PathLock::acquire(&path).expect("first lock");
         assert_eq!(first.path(), path.as_path());
         let second = PathLock::acquire(&path).expect_err("second lock");
-        assert!(second.contains("already open"), "{second}");
+        assert!(matches!(second, LockError::Held(_)), "{second}");
         drop(first);
         PathLock::acquire(&path).expect("free again once the first is dropped");
         std::fs::write(family(&path)[1].clone(), b"wal").expect("wal");

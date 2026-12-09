@@ -154,7 +154,6 @@ async fn cold(tag: &str) -> Cold {
     state.replace_chat(counting.clone());
     let state =
         testing::with_message_cache(state, dir.path(), ManualClock::at(T0 + 60 * MINUTE)).await;
-    state.message_cache.set_serve(true);
     // The owner's own words, as the voice page heard them, for the two tools that need an ask.
     state
         .send_intent

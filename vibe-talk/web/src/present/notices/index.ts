@@ -11,6 +11,7 @@ export {
   serverCacheErases,
   serverCacheHistory,
   serverCacheLine,
+  serverCachePending,
 } from "./cache.ts";
 export { browserSpeechFailure, failureWords, readableCause, refusalSentence, refusalWords, serviceEndedSentence } from "./failures.ts";
 export { upstreamClearClock, upstreamClearCursor, upstreamClearNowSentence, upstreamClearSentence } from "./upstream.ts";

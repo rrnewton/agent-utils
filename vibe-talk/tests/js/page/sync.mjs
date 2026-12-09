@@ -4469,14 +4469,15 @@ for (const placing of ["newest", "delta"]) {
 
 // --- `#208 persistent-cache`: saved messages on this server --------------------------------------
 //
-// The server's own copy of the messages it reads, which the owner may keep, turn off, or erase from
-// Settings. Its status comes from client-config, only from a server whose configuration has the
-// table and only to a write token; both erasing acts ask before anything is sent.
+// The server's own copy of the messages it reads. Saving is always on (`#2846 delete-the-mode`):
+// the owner may erase it or ask the server to try again where something is troubled. Its status
+// comes from client-config, only to a write token; erasing asks before anything is sent.
 
 /** Every id inside the Saved messages group, as web/voice.html must declare them. */
 const MESSAGE_CACHE_IDS = [
-  "message-cache-enabled", "message-cache-state", "message-cache-confirm", "message-cache-confirm-text",
-  "message-cache-confirm-yes", "message-cache-confirm-no", "message-cache-erase", "help-link-message-cache",
+  "message-cache-state", "message-cache-confirm", "message-cache-confirm-text",
+  "message-cache-confirm-yes", "message-cache-confirm-no", "message-cache-erase", "message-cache-retry",
+  "help-link-message-cache",
 ];
 
 /** A signed-in page whose server reports `status` (none for null) to a token of `scope`. */
@@ -4488,7 +4489,7 @@ async function messageCachePage(status = messageCacheStatus(), scope = "write") 
   return page;
 }
 
-/** The requests the page made to the switch route, whatever it answered. */
+/** The requests the page made to the cache route, whatever it answered. */
 const messageCacheRequests = (page) => page.requests.filter((r) => r.includes("/api/v1/message-cache"));
 
 test("`#208 persistent-cache`: the Saved messages group and its help entry show only to a write token, and only with a status", async () => {
@@ -4496,46 +4497,50 @@ test("`#208 persistent-cache`: the Saved messages group and its help entry show 
   assert.equal(none.el("message-cache-group").hidden, true, "a server with no message cache shows the group");
   assert.equal(none.el("help-message-cache").hidden, true, "Help describes a cache this server does not have");
 
-  // A read token is shown nothing, even should a status reach it: it cannot switch the cache.
+  // A read token is shown nothing, even should a status reach it: it cannot act on the cache.
   const read = await messageCachePage(messageCacheStatus(), "read");
-  assert.equal(read.el("message-cache-group").hidden, true, "a read token was shown the switch");
+  assert.equal(read.el("message-cache-group").hidden, true, "a read token was shown the group");
   assert.equal(read.el("help-message-cache").hidden, true);
 
   const write = await messageCachePage();
   assert.equal(write.el("message-cache-group").hidden, false, "the write token was not shown the group");
   assert.equal(write.el("help-message-cache").hidden, false, "the group showed without its help entry");
-  assert.equal(write.el("message-cache-enabled").checked, true);
-  assert.equal(write.el("message-cache-enabled").disabled, false);
   assert.equal(write.el("message-cache-erase").disabled, false);
+  assert.equal(write.el("message-cache-retry").hidden, true, "Try again was offered with nothing troubled");
   assert.equal(write.el("message-cache-confirm").hidden, true, "a question was asked before anything was pressed");
   // Drawing it asks the server nothing: the status came with client-config.
   for (const page of [none, read, write]) assert.deepStrictEqual(messageCacheRequests(page), []);
 });
 
-test("`#208 persistent-cache`: the line under the switch says what the server holds, or why it holds nothing", async () => {
+test("`#208 persistent-cache`: the state line says what the server holds, or why it holds nothing, and Try again shows exactly where something is troubled", async () => {
   const LIMITS = "It keeps at most 14 days and 256 MB.";
-  for (const [status, line, ticked, locked] of [
+  const HELD = "Saving: 1,200 messages from 3 channels, 3.4 MB.";
+  for (const [status, line, retryShown] of [
     [messageCacheStatus(),
-      `On: 1,200 messages from 3 channels, 3.4 MB. Complete in places back to Aug 10, Mon. ${LIMITS}`, true, false],
+      `${HELD} Complete in places back to Aug 10, Mon. ${LIMITS}`, false],
     [messageCacheStatus({ messages: 1, channels: 1, bytes: 2048, oldest_covered: undefined, max_days: 1, max_megabytes: 16 }),
-      "On: 1 message from 1 channel, 2 KB. It keeps at most 1 day and 16 MB.", true, false],
+      "Saving: 1 message from 1 channel, 2 KB. It keeps at most 1 day and 16 MB.", false],
     [messageCacheStatus({ messages: 0, channels: 0, bytes: 32768, oldest_covered: undefined }),
-      `On, and nothing is saved yet. ${LIMITS}`, true, false],
-    [messageCacheStatus({ available: false, enabled: false, reason: "switched_off", messages: 0, channels: 0, bytes: 0 }),
-      "Off: you turned it off, and its file was erased. Turn it on to start again with an empty file.", false, false],
-    [messageCacheStatus({ available: false, enabled: false, reason: "config_disabled", messages: 0, channels: 0, bytes: 0 }),
-      "Off in this server's configuration; only its operator can turn it on.", false, true],
+      `Saving, and nothing is saved yet. ${LIMITS}`, false],
+    // `#2846 delete-the-mode`: trouble degrades to a copy kept in memory only, and says so.
+    [messageCacheStatus({ ephemeral: true, reason: "ephemeral_trouble" }),
+      `${HELD.slice(0, -1)}, kept in memory only — forgotten when the server restarts, because its file could not be opened. Complete in places back to Aug 10, Mon. ${LIMITS}`, true],
+    [messageCacheStatus({ ephemeral: true, reason: "switch_unwritable", erase_pending: true }),
+      `${HELD.slice(0, -1)}, kept in memory only — forgotten when the server restarts, because the record beside its store cannot be written. Complete in places back to Aug 10, Mon. ${LIMITS} An erase is still waiting to finish: erase again before restarting this server, or the saved messages will still be there.`, true],
     [messageCacheStatus({ available: false, reason: "locked", messages: 0, channels: 0, bytes: 0 }),
-      "On, but no file is open, so nothing is being saved: another process holds the file.", true, false],
-    // A code this page does not know reads as "not open", as the contract asks.
+      "No saved messages here: another copy of this server holds them, so this copy reads everything live.", true],
+    [messageCacheStatus({ available: false, reason: "sqlite_unsupported", messages: 0, channels: 0, bytes: 0 }),
+      "No saved messages here: this server's SQLite cannot keep them, so it reads everything live.", true],
+    [messageCacheStatus({ available: false, reason: "not_open", messages: 0, channels: 0, bytes: 0 }),
+      "The saved messages are not open yet.", true],
+    // A code this page does not know reads as no copy open, as the contract asks.
     [messageCacheStatus({ available: false, reason: "a_code_from_later", messages: 0, channels: 0, bytes: 0 }),
-      "On, but no file is open, so nothing is being saved.", true, false],
+      "No saved messages here, so this server reads everything live.", true],
   ]) {
     const page = await messageCachePage(status);
     assert.equal(page.el("message-cache-state").textContent, line);
-    assert.equal(page.el("message-cache-enabled").checked, ticked, line);
-    assert.equal(page.el("message-cache-enabled").disabled, locked, line);
-    // Only an open file can be erased: with none, Erase would erase nothing.
+    assert.equal(page.el("message-cache-retry").hidden, !retryShown, line);
+    // Only an open copy can be erased: with none, Erase would erase nothing.
     assert.equal(page.el("message-cache-erase").disabled, !status.available, line);
   }
   // The help entry's limits are this server's, not the figures in the markup.
@@ -4549,7 +4554,7 @@ test("`#595 cache-full-history`: the line says how many channels the server hold
     max_days: 65535,
     history: { mode: "full", channels: 3, complete: 1, ...history },
   });
-  const held = "On: 1,200 messages from 3 channels, 3.4 MB. Complete in places back to Aug 10, Mon.";
+  const held = "Saving: 1,200 messages from 3 channels, 3.4 MB. Complete in places back to Aug 10, Mon.";
   let page = await messageCachePage(full({ reached: "2025-03-02T10:00:00Z" }));
   assert.match(page.el("message-cache-state").textContent, new RegExp(`^${held.replace(/[.]/g, "\\.")} ` +
     "Complete history of 1 of 3 channels\\. Gathering older messages, back to .+ so far\\. " +
@@ -4583,86 +4588,56 @@ test("`#595 cache-full-history`: the line says how many channels the server hold
   }
 });
 
-test("`#208 persistent-cache`: turning it off sends PUT only once the question is answered yes, and nothing on Keep", async () => {
-  const page = await messageCachePage();
-  await page.el("message-cache-enabled").setChecked(false);
+test("`#2846 delete-the-mode`: Try again sends PUT {enabled:true} at once, and a refused act keeps what the server last said, and says why", async () => {
+  const page = await messageCachePage(messageCacheStatus({ ephemeral: true, reason: "ephemeral_trouble" }));
+  await page.el("message-cache-retry").click();
   await page.settle();
-  assert.deepStrictEqual(page.messageCacheCalls, [], "unticking erased the file without asking");
-  assert.equal(page.el("message-cache-confirm").hidden, false, "nothing asked before the file is erased");
-  assert.equal(page.el("message-cache-confirm-text").textContent,
-    "Turn saving off and erase the 1,200 saved messages (3.4 MB) now?");
-  assert.equal(page.el("message-cache-confirm-yes").textContent, "Turn off and erase");
-  assert.equal(page.el("message-cache-confirm-no").textContent, "Keep saving");
-  assert.equal(page.el("message-cache-enabled").checked, true, "the box says off while the server still saves");
-  assert.equal(focusName(page), "#message-cache-confirm-no", "the answer waits anywhere but at the safe button");
-
-  await page.el("message-cache-confirm-no").click();
-  await page.settle();
-  assert.deepStrictEqual(page.messageCacheCalls, [], "Keep saving sent something");
-  assert.deepStrictEqual(messageCacheRequests(page), []);
+  assert.deepStrictEqual(page.messageCacheCalls, ['PUT {"enabled":true}'], "Try again asked, or sent nothing");
   assert.equal(page.el("message-cache-confirm").hidden, true);
-  assert.equal(page.el("message-cache-enabled").checked, true);
-  assert.equal(focusName(page), "#message-cache-enabled", "Keep did not go back to the switch");
+  assert.equal(page.el("message-cache-retry").hidden, true, "Try again stayed offered after the file opened");
+  assert.equal(page.el("message-cache-state").textContent, "Saving, and nothing is saved yet. It keeps at most 14 days and 256 MB.");
 
-  await page.el("message-cache-enabled").setChecked(false);
-  await page.el("message-cache-confirm-yes").click();
-  await page.settle();
-  assert.deepStrictEqual(page.messageCacheCalls, ['PUT {"enabled":false}']);
-  assert.equal(page.el("message-cache-confirm").hidden, true);
-  assert.equal(page.el("message-cache-enabled").checked, false, "the box was not redrawn from what the server left");
-  assert.equal(page.el("message-cache-erase").disabled, true, "Erase is offered with no file to erase");
-  assert.match(page.el("message-cache-state").textContent, /^Off: you turned it off, and its file was erased\./);
-});
-
-test("`#208 persistent-cache`: turning it on sends at once, and a refused switch keeps what the server last said, and says why", async () => {
-  const page = await messageCachePage(messageCacheStatus({
-    available: false, enabled: false, reason: "switched_off", messages: 0, channels: 0, bytes: 0, oldest_covered: undefined,
-  }));
-  await page.el("message-cache-enabled").setChecked(true);
-  await page.settle();
-  assert.deepStrictEqual(page.messageCacheCalls, ['PUT {"enabled":true}'], "turning it on asked, or sent nothing");
-  assert.equal(page.el("message-cache-confirm").hidden, true);
-  assert.equal(page.el("message-cache-enabled").checked, true);
-  assert.equal(page.el("message-cache-state").textContent, "On, and nothing is saved yet. It keeps at most 14 days and 256 MB.");
-
-  // Off, refused: the marker could not be written, so nothing was erased, and the box stays on.
+  // Erase refused, the record beside the store unwritable: the refusal is said, and what the
+  // server last said stands.
   page.messageCacheFailure = {
-    status: 500, error: "message_cache_switch_unsaved",
-    detail: "the message cache's switch could not be saved beside the store; nothing was erased and nothing changed",
+    status: 500, error: "message_cache_erase_unsaved",
+    detail: "the erase could not be recorded beside the store; erase again before restarting this server",
   };
-  await page.el("message-cache-enabled").setChecked(false);
+  await page.el("message-cache-erase").click();
   await page.el("message-cache-confirm-yes").click();
   await page.settle();
-  assert.equal(page.el("message-cache-enabled").checked, true, "a refused off left the box saying off");
   assert.match(page.el("message-cache-state").textContent,
-    /^The server did not confirm that: the message cache's switch could not be saved beside the store; nothing was erased and nothing changed On, and nothing is saved yet\./);
+    /^The server did not confirm that: the erase could not be recorded beside the store; erase again before restarting this server Saving, and nothing is saved yet\./);
 
-  // On, refused: the operator's configuration wins, and the box goes back to off.
-  const off = await messageCachePage(messageCacheStatus({
-    available: false, enabled: false, reason: "switched_off", messages: 0, channels: 0, bytes: 0,
+  // A locked copy stays locked: Try again re-attempts, and the line still says another copy
+  // holds the saved messages.
+  const locked = await messageCachePage(messageCacheStatus({
+    available: false, reason: "locked", messages: 0, channels: 0, bytes: 0, oldest_covered: undefined,
   }));
-  off.messageCacheFailure = { status: 409, error: "message_cache_not_enabled", detail: "only the operator can turn it on" };
-  await off.el("message-cache-enabled").setChecked(true);
-  await off.settle();
-  assert.equal(off.el("message-cache-enabled").checked, false, "a refused on left the box saying on");
-  assert.match(off.el("message-cache-state").textContent, /^The server did not confirm that: only the operator can turn it on Off:/);
+  await locked.el("message-cache-retry").click();
+  await locked.settle();
+  assert.deepStrictEqual(locked.messageCacheCalls, ['PUT {"enabled":true}']);
+  assert.match(locked.el("message-cache-state").textContent, /^No saved messages here: another copy of this server holds them/);
+  assert.equal(locked.el("message-cache-retry").hidden, false, "Try again vanished while the copy is still locked");
 });
 
-test("`#208 persistent-cache`: Erase asks first, then sends DELETE, and the cache stays on", async () => {
+test("`#208 persistent-cache`: Erase asks first, then sends DELETE, and saving carries on", async () => {
   const page = await messageCachePage();
   await page.el("message-cache-erase").click();
   await page.settle();
   assert.deepStrictEqual(page.messageCacheCalls, [], "Erase erased without asking");
   assert.equal(page.el("message-cache-confirm").hidden, false);
   assert.equal(page.el("message-cache-confirm-text").textContent,
-    "Erase the 1,200 saved messages (3.4 MB) now? Saving carries on in an empty file.");
+    "Erase the 1,200 saved messages (3.4 MB) now? Saving carries on in an empty copy.");
   assert.equal(page.el("message-cache-confirm-yes").textContent, "Erase now");
   assert.equal(page.el("message-cache-confirm-no").textContent, "Keep them");
   assert.equal(page.el("message-cache-erase").hidden, true, "a third button stands beside the question's two");
+  assert.equal(focusName(page), "#message-cache-confirm-no", "the answer waits anywhere but at the safe button");
 
   await page.el("message-cache-confirm-no").click();
   await page.settle();
   assert.deepStrictEqual(page.messageCacheCalls, [], "Keep them sent something");
+  assert.deepStrictEqual(messageCacheRequests(page), []);
   assert.equal(page.el("message-cache-erase").hidden, false, "Erase did not come back once the question was answered");
   assert.equal(focusName(page), "#message-cache-erase", "Keep did not go back to Erase");
 
@@ -4670,12 +4645,11 @@ test("`#208 persistent-cache`: Erase asks first, then sends DELETE, and the cach
   await page.el("message-cache-confirm-yes").click();
   await page.settle();
   assert.deepStrictEqual(page.messageCacheCalls, ["DELETE"]);
-  assert.equal(page.el("message-cache-enabled").checked, true, "erasing turned the cache off");
   assert.equal(page.el("message-cache-state").textContent,
-    "Erased. On, and nothing is saved yet. It keeps at most 14 days and 256 MB.");
+    "Erased. Saving, and nothing is saved yet. It keeps at most 14 days and 256 MB.");
 });
 
-test("`#208 persistent-cache`: the ? opens the help entry about saved messages, and the entry says what M5 really does", async () => {
+test("`#208 persistent-cache`: the ? opens the help entry about saved messages, and the entry says what the always-on cache really does", async () => {
   const page = await messageCachePage();
   await page.el("open-settings").click();
   await page.el("help-link-message-cache").click();
@@ -4687,7 +4661,9 @@ test("`#208 persistent-cache`: the ? opens the help entry about saved messages, 
   assert.match(entry, /kept unencrypted in a file only this account can read/);
   assert.match(entry, /Slack included, the next time the server reads that part of the channel/);
   assert.match(entry, /re-checked for a week is erased anyway/);
-  assert.match(entry, /nothing it shows you is read from it yet/);
+  assert.match(entry, /Saving is always on/);
+  assert.match(entry, /kept in memory only, forgotten when the server restarts/);
+  assert.match(entry, /answers from this copy first and checks upstream behind it/);
   // No refresher re-reads Slack yet (#208's M7), so the help must not promise one.
   assert.doesNotMatch(entry, /next refresh|two hours at most/, "the help promises a refresher this server does not run");
 });
@@ -4706,8 +4682,8 @@ test("`#208 persistent-cache`: every id the group uses is declared in the markup
   assert.equal(PAGE_ELEMENTS.get("message-cache-group").hidden, true, "the group is served showing");
   assert.equal(PAGE_ELEMENTS.get("help-message-cache").hidden, true, "the help entry is served showing");
   assert.equal(PAGE_ELEMENTS.get("message-cache-confirm").hidden, true, "the question is served asked");
-  assert.equal(PAGE_ELEMENTS.get("message-cache-enabled").type, "checkbox");
-  for (const id of ["message-cache-erase", "message-cache-confirm-yes", "message-cache-confirm-no"]) {
+  assert.equal(PAGE_ELEMENTS.get("message-cache-retry").hidden, true, "Try again is served showing");
+  for (const id of ["message-cache-erase", "message-cache-retry", "message-cache-confirm-yes", "message-cache-confirm-no"]) {
     assert.equal(PAGE_ELEMENTS.get(id).tag, "button", `#${id} is not a button`);
   }
   assert.match(HTML, /<p id="message-cache-state" class="hint" aria-live="polite"><\/p>/, "the line is not announced");

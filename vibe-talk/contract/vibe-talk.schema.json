@@ -1257,7 +1257,7 @@
               "type": "null"
             }
           ],
-          "description": "The message cache, as Settings' \"Saved messages on this server\" shows it. `#208\npersistent-cache`.\n\nPresent only when the server's configuration has a `[message_cache]` table, and sent only\nto a write-scope caller, the one scope that can switch it: numbers, dates and codes, never\na path. Absent from an older server; the page then hides the group."
+          "description": "The message cache, as Settings' \"Saved messages on this server\" shows it. `#208\npersistent-cache`.\n\nAlways present to the scope that can switch it (the cache is always on), and sent only\nto a write-scope caller, the one scope that can switch it: numbers, dates and codes, never\na path. Absent from an older server; the page then hides the group."
         },
         "noise_rules": {
           "anyOf": [
@@ -2591,10 +2591,10 @@
       "type": "object"
     },
     "MessageCacheRequest": {
-      "description": "`PUT /api/v1/message-cache`: the owner's switch. `#208 persistent-cache`.\n\nAn unknown field is ignored, as everywhere in the contract: a page may send one a later server\nreads without an older one refusing the switch.",
+      "description": "`PUT /api/v1/message-cache`: the owner's word on the saved messages. `#208 persistent-cache`,\n`#2846 delete-the-mode`.\n\nSaving is always on, so this is no switch: false ERASES the copy and answers the fresh\nstatus; true asks the server to re-attempt what is troubled (open the file, finish a\nwaiting erase) and answers the status it left. An unknown field is ignored, as everywhere\nin the contract: a page may send one a later server reads without an older one refusing.",
       "properties": {
         "enabled": {
-          "description": "False turns the cache off and erases its file. True turns it on again with a fresh, empty\nfile, and only where the server's configuration enables it.",
+          "description": "False erases the saved messages. True re-attempts the troubled side and erases nothing.",
           "type": "boolean"
         }
       },
@@ -2604,10 +2604,10 @@
       "type": "object"
     },
     "MessageCacheStatus": {
-      "description": "The message cache, as Settings shows it: whether it is on, why it is not, and how much it\nholds. `#208 persistent-cache`.\n\nThe body `PUT` and `DELETE /api/v1/message-cache` answer with, and `message_cache` in\nclient-config. Numbers, dates and codes only: no path, no channel, nothing of a message.",
+      "description": "The message cache, as Settings shows it: whether a copy is open, why it is degraded or\nabsent, and how much it holds. Saving is always on (`#2846 delete-the-mode`).\n`#208 persistent-cache`.\n\nThe body `PUT` and `DELETE /api/v1/message-cache` answer with, and `message_cache` in\nclient-config. Numbers, dates and codes only: no path, no channel, nothing of a message.",
       "properties": {
         "available": {
-          "description": "Whether a cache file is open, so what write-token and server reads see is being saved.",
+          "description": "Whether a cache is open, so what write-token and server reads see is being saved.",
           "type": "boolean"
         },
         "bytes": {
@@ -2622,8 +2622,12 @@
           "minimum": 0,
           "type": "integer"
         },
-        "enabled": {
-          "description": "Whether the cache is switched on: the configuration enables it and the owner has not\nturned it off. True while `available` is false means it should be open and is not, and\n`reason` says why.",
+        "ephemeral": {
+          "description": "Whether the open cache is kept in memory only: forgotten when the server\nrestarts. Absent (false) for a file cache and from an older server.",
+          "type": "boolean"
+        },
+        "erase_pending": {
+          "description": "Whether an erase was asked for and not yet fully carried out. Absent\n(false) when none is pending.",
           "type": "boolean"
         },
         "history": {
@@ -2664,7 +2668,7 @@
           ]
         },
         "reason": {
-          "description": "Why no cache is open, as a code, when none is: `config_disabled` (the server's\nconfiguration turns it off, and only the operator can turn it on), `switched_off` (the\nowner turned it off), or what stopped the file opening — `switch_unreadable`,\n`switch_unwritable`, `sqlite_unsupported`, `foreign_file`, `locked`, `filesystem`,\n`sqlite` or `not_open`. A string rather than a closed set, so a code added later does not\nmake an older page refuse client-config; a page reads one it does not know as \"not open\".\nAbsent while a cache is open.",
+          "description": "Why no cache is open, or why an open one is degraded, as a code: `locked`,\n`sqlite_unsupported`, `switch_unreadable`, `switch_unwritable`, `foreign_file`,\n`filesystem`, `sqlite`, `not_open`, or `ephemeral_trouble` (the file side failed\nand an in-memory copy is serving). A string rather than a closed set, so a code\nadded later does not make an older page refuse client-config; a page reads one it\ndoes not know as \"not open\". Absent while a file cache is open.",
           "type": [
             "string",
             "null"
@@ -2673,7 +2677,6 @@
       },
       "required": [
         "available",
-        "enabled",
         "bytes",
         "messages",
         "channels",

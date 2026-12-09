@@ -167,7 +167,6 @@ async fn cached_state_with(
     state.replace_chat(backend);
     let clock = testing::ManualClock::at(base_ms() + 3_600_000);
     let mut state = testing::with_message_cache(state, dir.path(), clock).await;
-    state.message_cache.set_serve(true);
     if with_backend {
         state.catchup_summarizer = Some(summarizer.clone());
         state.catchup_model = Some(Arc::from("fake-model"));
@@ -968,7 +967,6 @@ async fn the_glossary_popup_reads_every_term_with_its_origin() {
     state.replace_chat(backend.clone());
     let clock = testing::ManualClock::at(base_ms() + 3_600_000);
     let mut state = testing::with_message_cache(state, dir.path(), clock).await;
-    state.message_cache.set_serve(true);
     state.catchup_summarizer = Some(summarizer.clone());
     state.catchup_model = Some(Arc::from("fake-model"));
     fill(&state).await;

@@ -1095,66 +1095,131 @@ async fn a_purge_while_the_page_is_fetching_leaves_nothing_behind_when_the_fetch
     );
 }
 
-/// `remote-ops-audit`, read-ahead keeps no copy two overlapping reads disagree about. The first read
-/// is sent before an edit nobody pushed and is slow, the second is sent after the edit and lands
-/// first. When the first lands, its copy from before the edit must not replace the newer one, or
-/// speech preparation (and a summary's window) serves the old words for as long as the memory holds
-/// them. Nothing can tell which of the two read later (see the next test), so neither is kept, and
+/// Read the timeline until the copy answers with its rows: the first read is a dated
+/// miss while the fill behind it lands (`#2848 cache-miss-at-once`), and a later one
+/// takes the landed answer, which is also what read-ahead remembers.
+async fn seeded_timeline(app: &axum::Router, path: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let (status, body) = call(app, "GET", path, None).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if body["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 3)
+            {
+                return body;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the fill behind the first read landed")
+}
+
+/// Wait until no fill of the timeline is running and the writer has applied what
+/// the fills offered: the claim coming free is the condition, with the refresh
+/// schedule aged past its period so a retry waiting to be due runs.
+async fn fills_landed(state: &AppState) {
+    let key = vibe_talk::cache::RefreshKey::timeline(
+        ChannelId(READ_CHANNEL.to_owned()),
+        vibe_talk::threads::TimelineView::Main,
+        None,
+        50,
+    );
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while state.message_cache.claim_refresh(key.clone()).is_none() {
+            state.refresh_schedule.age(Duration::from_secs(61));
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the fills behind the answers landed");
+    if let Some(cache) = state.message_cache.cache() {
+        assert!(
+            cache.quiesce_blocking(Duration::from_secs(20)),
+            "the writer caught up"
+        );
+    }
+}
+
+/// `remote-ops-audit`, read-ahead keeps no copy two overlapping reads disagree about. Both
+/// reads are answered from the copy at once (`#2846 delete-the-mode`); the fill behind the
+/// first snapped the text from before an edit nobody pushed and is slow, and the fill behind
+/// the second reads after it. When the slow fill lands, its copy from before the edit must
+/// not put the old words back over the newer landing, or speech preparation serves them for
+/// as long as the memory holds them. The landed reads supersede the remembered copy, and
 /// preparation fetches the message.
 #[tokio::test(start_paused = true)]
 async fn an_older_read_that_lands_after_a_newer_one_does_not_put_the_old_text_back() {
-    let (app, _state, chat) = harness(Arc::new(TimedSpeech::new(Duration::ZERO)));
+    let (app, state, chat) = harness(Arc::new(TimedSpeech::new(Duration::ZERO)));
     let path = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main");
+    // The copy holds the channel first (`#2846 delete-the-mode`): both reads below
+    // are answered from it at once, dated, and the reads behind them do the
+    // fetching whose landing order is under test.
+    let seeded = seeded_timeline(&app, &path).await;
+    assert_eq!(seeded["messages"][1]["content"], "words of message 102");
+    fills_landed(&state).await;
+    let timelines_before = chat.timelines.load(Ordering::SeqCst);
     *chat.stall_next_timeline.lock().unwrap() = FETCH * 2;
     let older = call(&app, "GET", &path, None);
     let newer = async {
         tokio::time::sleep(FETCH / 5).await;
-        // Edited upstream, and not pushed: only a read sent from now on sees it.
+        // Edited upstream, and not pushed: only a fetch sent from now on sees it.
         chat.edit("102", "the words as edited");
-        let answer = call(&app, "GET", &path, None).await;
-        (answer, tokio::time::Instant::now())
+        call(&app, "GET", &path, None).await
     };
-    let ((older_status, older_body), ((newer_status, newer_body), newer_landed)) =
-        tokio::join!(older, newer);
+    let ((older_status, older_body), (newer_status, newer_body)) = tokio::join!(older, newer);
     assert_eq!(older_status, StatusCode::OK, "{older_body}");
     assert_eq!(newer_status, StatusCode::OK, "{newer_body}");
+    // The older answer is the copy from before the edit. The newer answer may
+    // be that same dated copy or the fresher landed page its retry brought:
+    // either is a truthful answer, and the fills below are what is under test.
     assert_eq!(
         older_body["messages"][1]["content"], "words of message 102",
-        "fixture: the older read was meant to answer with the text from before the edit"
-    );
-    assert_eq!(
-        newer_body["messages"][1]["content"], "the words as edited",
-        "fixture: the newer read was meant to answer with the edit"
+        "fixture: the older answer was meant to be the copy from before the edit"
     );
     assert!(
-        tokio::time::Instant::now() > newer_landed,
-        "fixture: the older read was meant to land last"
+        ["words of message 102", "the words as edited"].contains(
+            &newer_body["messages"][1]["content"]
+                .as_str()
+                .unwrap_or_default()
+        ),
+        "fixture: the newer answer was neither the dated copy nor the landed edit: {newer_body}"
     );
-    assert_eq!(chat.timelines.load(Ordering::SeqCst), 2);
+    fills_landed(&state).await;
+    assert_eq!(
+        chat.timelines.load(Ordering::SeqCst) - timelines_before,
+        2,
+        "the stalled fill and the retry behind it both read upstream"
+    );
 
     let (status, body) = call(&app, "POST", &prepare_path(), Some(json!({"ids": ["102"]}))).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
         play(&app, &body).await,
         "the words as edited",
-        "the older read put the text from before the edit back over the newer copy"
+        "the fill that snapped the text from before the edit put it back over the newer copy"
     );
     assert_eq!(
         chat.windows.load(Ordering::SeqCst),
         1,
-        "preparation did not fetch the message two overlapping reads disagreed about"
+        "preparation did not fetch the message the landed reads superseded"
     );
 }
 
-/// Two overlapping reads of the channel, and the one sent FIRST reads last: the bridge holds it back
-/// (it serves another read first and runs this one again afterwards; a rate limit does the same), so
-/// it reads after an edit nobody pushed, while the read sent second read the old text at once and
-/// landed first. A rule that keeps the copy from the fetch that began later keeps the old words here.
-/// Neither copy is kept, and preparation fetches the edit.
+/// Two overlapping reads of the channel, and the fill sent FIRST reads last: the bridge holds
+/// it back (it serves another read first and runs this one again afterwards; a rate limit does
+/// the same), so it reads after an edit nobody pushed, while both answers were the dated copy
+/// from before it. A rule that keeps the copy from the fetch that began later keeps the old
+/// words here. The landed reads supersede it, and preparation fetches the edit.
 #[tokio::test(start_paused = true)]
 async fn a_read_sent_first_that_reads_last_leaves_no_older_copy_to_speak() {
-    let (app, _state, chat) = harness(Arc::new(TimedSpeech::new(Duration::ZERO)));
+    let (app, state, chat) = harness(Arc::new(TimedSpeech::new(Duration::ZERO)));
     let path = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main");
+    let seeded = seeded_timeline(&app, &path).await;
+    assert_eq!(seeded["messages"][1]["content"], "words of message 102");
+    fills_landed(&state).await;
+    let timelines_before = chat.timelines.load(Ordering::SeqCst);
     *chat.read_late_next_timeline.lock().unwrap() = FETCH * 2;
     let first = call(&app, "GET", &path, None);
     let second = async {
@@ -1162,7 +1227,7 @@ async fn a_read_sent_first_that_reads_last_leaves_no_older_copy_to_speak() {
         call(&app, "GET", &path, None).await
     };
     let edit = async {
-        // After the second read has read, before the first does.
+        // After the second answer, before the first fill reads.
         tokio::time::sleep(FETCH / 2).await;
         chat.edit("102", "the words as edited");
     };
@@ -1170,13 +1235,22 @@ async fn a_read_sent_first_that_reads_last_leaves_no_older_copy_to_speak() {
         tokio::join!(first, second, edit);
     assert_eq!(first_status, StatusCode::OK, "{first_body}");
     assert_eq!(second_status, StatusCode::OK, "{second_body}");
+    // Each answer is the dated copy from before the edit or the fresher
+    // landed page a fill brought while it was being answered; the first fill
+    // reads after the edit (held back, it reads last) and the retry behind
+    // the second answer reads after that.
+    for body in [&first_body, &second_body] {
+        assert!(
+            ["words of message 102", "the words as edited"]
+                .contains(&body["messages"][1]["content"].as_str().unwrap_or_default()),
+            "fixture: an answer was neither the dated copy nor the landed edit: {body}"
+        );
+    }
+    fills_landed(&state).await;
     assert_eq!(
-        first_body["messages"][1]["content"], "the words as edited",
-        "fixture: the read sent first was meant to read after the edit"
-    );
-    assert_eq!(
-        second_body["messages"][1]["content"], "words of message 102",
-        "fixture: the read sent second was meant to read before the edit"
+        chat.timelines.load(Ordering::SeqCst) - timelines_before,
+        2,
+        "the held-back fill and the retry behind it both read upstream"
     );
 
     let (status, body) = call(&app, "POST", &prepare_path(), Some(json!({"ids": ["102"]}))).await;

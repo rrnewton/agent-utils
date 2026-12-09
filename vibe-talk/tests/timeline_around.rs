@@ -83,7 +83,7 @@ async fn settled(state: &AppState) {
         state.message_cache.shadow_settled(WAIT).await,
         "every evaluation was counted"
     );
-    if let Some(cache) = state.message_cache.cache() {
+    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
         assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
     }
 }
@@ -161,7 +161,6 @@ impl Deployment {
         d.read_main(50).await;
         d.clock.advance(11 * MINUTE);
         d.read_main(50).await;
-        d.state.message_cache.set_serve(true);
         d
     }
 
@@ -301,7 +300,6 @@ async fn a_partly_proven_copy_answers_only_what_it_proves() {
     // proves nothing, and its claims stop short of the band.
     let d = deployment("around-partial").await;
     d.read_main(10).await;
-    d.state.message_cache.set_serve(true);
 
     // Both neighbours below are covered up to the target, but nothing proves the copy holds
     // all that is older: served, with more below.
@@ -348,8 +346,13 @@ async fn a_message_the_copy_cannot_answer_for_is_answered_unheld() {
     assert_eq!(absent["has_more"], false, "{absent}");
     assert!(absent["next_before"].is_null(), "{absent}");
 
-    // With serving off the copy is not consulted at all, and still nothing is fetched.
-    d.state.message_cache.set_serve(false);
+    // With no copy open it is not consulted at all, and still nothing is fetched.
+    d.state
+        .message_cache
+        .cache()
+        .expect("a cache")
+        .erase_file(false)
+        .expect("close the copy");
     let off = d.around(&format!("view=main&around={}", d.ids[15])).await;
     assert_eq!(off["around"]["held"], false, "{off}");
     assert!(texts(&off).is_empty(), "{off}");
@@ -517,7 +520,6 @@ writable = true
     }
     clock.advance(11 * MINUTE);
     read("view=main&limit=50".to_owned()).await;
-    state.message_cache.set_serve(true);
     (state, fake, clock, dir)
 }
 

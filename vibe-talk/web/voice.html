@@ -3246,15 +3246,15 @@
                     answers, never from the click, so the box never says the file is kept or gone
                     when the server says otherwise.
 
-                    HIDDEN as served, and it stays hidden unless client-config carries the status. A
-                    server whose configuration has no [message_cache] table sends none, and no server
-                    sends it to a read token, which cannot switch it. Its help entry is hidden with it,
-                    so Help on such a server describes nothing it lacks.
+                    HIDDEN as served, and it stays hidden unless client-config carries the status. No
+                    server sends it to a read token, which cannot act on it. Its help entry is hidden
+                    with it, so Help on such a server describes nothing it lacks.
 
-                    Unticking turns saving off AND erases the file, and Erase empties it and carries
-                    on, so both ask first, in `#message-cache-confirm`, and only its own button sends.
-                    Turning it on sends at once: it erases nothing. Written by the message cache group in
-                    web/src/view/settings; a failed request is said in `#message-cache-state`.
+                    Saving is always on (`#2846 delete-the-mode`): there is no switch. Erase empties
+                    the copy and carries on, so it asks first, in `#message-cache-confirm`, and only
+                    its own button sends. Try again shows only while something is troubled and sends
+                    at once. Written by the message cache group in web/src/view/settings; a failed
+                    request is said in `#message-cache-state`.
                   -->
                   <section class="settings-group" id="message-cache-group" hidden>
                     <div class="group-head">
@@ -3262,10 +3262,6 @@
                       <button class="help-link" id="help-link-message-cache" type="button" data-help="message-cache" aria-label="About saved messages on this server" title="The server's own copy of the channel messages it reads, kept for a limited time.">?</button>
                     </div>
                     <div class="fold-body" id="fold-message-cache-body" hidden="until-found">
-                      <label class="toggle">
-                        <input id="message-cache-enabled" type="checkbox" />
-                        Save the messages this server reads
-                      </label>
                       <p id="message-cache-state" class="hint" aria-live="polite"></p>
                       <div id="message-cache-confirm" role="group" aria-labelledby="message-cache-confirm-text" hidden>
                         <p id="message-cache-confirm-text"></p>
@@ -3275,6 +3271,7 @@
                         </div>
                       </div>
                       <button id="message-cache-erase" class="secondary" type="button">Erase saved messages</button>
+                      <button id="message-cache-retry" class="secondary" type="button" hidden>Try again</button>
                     </div>
                   </section>
 
@@ -4431,14 +4428,17 @@
                 upstream stops being shown as soon as the server learns of it, and is erased from
                 the file within a minute for Google Chat while its live feed runs, and otherwise,
                 Slack included, the next time the server reads that part of the channel; anything
-                the server has not re-checked for a week is erased anyway. Turning this off deletes
-                the file; the disk may keep fragments for a while, and copies a backup already took
-                are not reached. Summaries are kept separately and are not erased by turning this
-                off; while this is on, a summary is deleted when the server notices its message was
+                the server has not re-checked for a week is erased anyway. Saving is always on;
+                Erase saved messages deletes the file's contents at once, and if the file cannot
+                be opened the copy is kept in memory only, forgotten when the server restarts.
+                Either way the disk may keep fragments for a while, and copies a backup already
+                took are not reached. Summaries are kept separately and are not erased by Erase
+                saved messages; a summary is deleted when the server notices its message was
                 edited or deleted.
               </p>
               <p class="hint">
-                For now the server only fills this file: nothing it shows you is read from it yet.
+                The server answers from this copy first and checks upstream behind it, so a
+                channel can open at once even while the service is slow.
               </p>
             </details>
 

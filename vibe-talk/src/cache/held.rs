@@ -142,9 +142,7 @@ pub(crate) fn listed(snapshot: &Snapshot<'_>, replies: &[CachedMessage], from_ms
 impl HeldReplies for Sink {
     async fn whole(&self, channel: &ChannelId, root: &RootSays) -> Option<Vec<Message>> {
         let gated = |sink: &Self| {
-            sink.serve_enabled()
-                .then(|| sink.chan_key(channel))
-                .flatten()
+            sink.chan_key(channel)
                 .filter(|chan| sink.verification(&chan.provider_key) == Verification::Verified)
         };
         let chan = gated(self)?;

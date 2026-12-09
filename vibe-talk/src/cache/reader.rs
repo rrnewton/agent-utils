@@ -23,10 +23,28 @@ pub(crate) struct Readers {
 
 impl Readers {
     pub(crate) fn open(path: &Path) -> Result<Self, CacheError> {
+        Self::open_with(path, OpenFlags::empty())
+    }
+
+    /// The same two connections onto a shared-cache in-memory database
+    /// (`#2846 serve-off-upstream-first`): read-only by `query_only`, as a
+    /// read-only open is refused a memory database it did not create.
+    pub(crate) fn open_uri(uri: &str) -> Result<Self, CacheError> {
+        Self::open_with(
+            Path::new(uri),
+            OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+    }
+
+    fn open_with(path: &Path, extra: OpenFlags) -> Result<Self, CacheError> {
         let open = || -> Result<Connection, CacheError> {
             let connection = Connection::open_with_flags(
                 path,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                (if extra.is_empty() {
+                    OpenFlags::SQLITE_OPEN_READ_ONLY
+                } else {
+                    extra
+                }) | OpenFlags::SQLITE_OPEN_NO_MUTEX,
             )
             .map_err(|e| CacheError::Sqlite(sqlite_code(&e)))?;
             apply_per_open(&connection).map_err(|e| CacheError::Sqlite(sqlite_code(&e)))?;
@@ -46,17 +64,49 @@ impl Readers {
 
     pub(crate) fn with<T>(
         &self,
-        work: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+        mut work: impl FnMut(&Connection) -> rusqlite::Result<T>,
     ) -> rusqlite::Result<T> {
-        for slot in &self.connections {
-            if let Ok(connection) = slot.try_lock() {
-                return work(&connection);
+        // A shared-cache table lock answers SQLITE_LOCKED, which the busy
+        // timeout does not absorb: the statement is run again, briefly,
+        // rather than surfacing the lock (`#2846` D1).
+        for attempt in 0..100 {
+            let result = {
+                let mut ran = None;
+                for slot in &self.connections {
+                    if let Ok(connection) = slot.try_lock() {
+                        ran = Some(work(&connection));
+                        break;
+                    }
+                }
+                match ran {
+                    Some(result) => result,
+                    None => {
+                        let connection = self.connections[0]
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        work(&connection)
+                    }
+                }
+            };
+            match result {
+                Err(error) if attempt < 99 && locked_or_busy(&error) => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                result => return result,
             }
         }
-        let connection = self.connections[0]
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        work(&connection)
+        unreachable!("the retry loop returns on its last attempt")
+    }
+
+    /// Occupied bytes of the database: page_count × page_size. The memory
+    /// backing's `bytes_on_disk` (`#2846` D1).
+    pub(crate) fn occupied_bytes(&self) -> u64 {
+        self.with(|connection| {
+            let pages: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+            let size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+            Ok(pages.max(0) as u64 * size.max(0) as u64)
+        })
+        .unwrap_or(0)
     }
 
     /// Interrupt whatever statement either connection is running.
@@ -77,6 +127,18 @@ impl Readers {
             .map(|slot| work(&slot.lock().unwrap_or_else(PoisonError::into_inner)))
             .collect()
     }
+}
+
+/// Whether SQLite refused the statement for a lock another connection holds.
+pub(crate) fn locked_or_busy(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseLocked | rusqlite::ErrorCode::DatabaseBusy
+            )
+    )
 }
 
 /// The interned id of a channel, if it has one.

@@ -481,16 +481,17 @@ async fn cache_fills_fold_the_index() {
         "the edit replaced the mention: {keys:?}"
     );
 
-    // A read-scope caller has no fill, so it can fold nothing in.
+    // A read-scope caller fills under the refresher grant (`#2846`),
+    // so its fills fold the index in like a write caller's.
     assert!(
         state
             .message_cache
-            .begin_for(
+            .begin_foreground(
                 vibe_talk::auth::Scope::Read,
                 &ChannelId(READ_CHANNEL.to_owned())
             )
-            .is_none(),
-        "a read-scope caller has no fill, so it can fold nothing in"
+            .is_some(),
+        "a read-scope caller fills under the refresher grant"
     );
 }
 

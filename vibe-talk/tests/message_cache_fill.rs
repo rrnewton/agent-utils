@@ -424,7 +424,7 @@ async fn nothing_is_swept_or_filled_when_the_store_did_not_give_back_the_added_c
     assert!(
         state
             .message_cache
-            .begin_for(vibe_talk::auth::Scope::Write, &id(READ_CHANNEL))
+            .begin_foreground(vibe_talk::auth::Scope::Write, &id(READ_CHANNEL))
             .is_none_or(|fill| !fill.writes_rows()),
         "and nothing is filled but deletions"
     );
@@ -438,10 +438,6 @@ use vibe_talk::cache::coverage::{Interval, Source, SETTLE_MS};
 use vibe_talk::cache::Read;
 use vibe_talk::discord::fake::FakeDiscord;
 use vibe_talk::testing::TimelineChat;
-
-const DAY: i64 = 24 * HOUR;
-/// The cache's default age limit, in milliseconds.
-const MAX_AGE: i64 = 90 * DAY;
 
 /// A deployment reading its provider's timelines through [`TimelineChat`], as Discord's own API,
 /// or as a bridge when `bridge`, with `count` messages in the read-only channel a minute apart
@@ -564,9 +560,9 @@ async fn a_write_token_timeline_of_discord_main_fills_rows_and_coverage() {
     assert_eq!(
         coverage(&d.cache, &read_chan(), &CacheScope::Main),
         [Interval {
-            // The page said there is nothing older: from the age limit, as far back as the cache
-            // keeps anything.
-            t0_ms: clock.now() - MAX_AGE,
+            // The page said there is nothing older: a full history
+            // claims from the beginning (`#2846`).
+            t0_ms: 0,
             // The newest two minutes are not settled yet.
             t1_ms: newest - SETTLE_MS,
             listed_ms: clock.now(),
@@ -724,7 +720,7 @@ async fn a_write_token_timeline_of_slack_main_that_reached_the_start_claims_it_b
     assert_eq!(
         coverage(&cache, &slack_chan(), &CacheScope::Main),
         [Interval {
-            t0_ms: clock.now() - MAX_AGE,
+            t0_ms: 0,
             t1_ms: slack_ms(300) - SETTLE_MS,
             listed_ms: clock.now(),
             full_ms: Some(clock.now()),
@@ -1285,7 +1281,6 @@ async fn all_takes_a_thread_the_cache_holds_whole_from_there_and_never_offers_it
     let dir = TempDir::new("cache-fill-slack-held");
     let clock = ManualClock::at(slack_ms(3_600));
     let state = slack_deployment(&fake, &dir, &clock).await;
-    state.message_cache.set_serve(true);
     let cache = state.message_cache.cache().expect("installed");
 
     // Thread 4 read whole: the cache now holds it, under a claim reaching its first reply.
@@ -1379,7 +1374,8 @@ async fn all_takes_a_thread_the_cache_holds_whole_from_there_and_never_offers_it
         "the page claims every copy is newer than it is"
     );
 
-    // A read-scope caller is never answered from the cache: it reads that thread upstream.
+    // A read-scope caller is answered from the cache too (`#2846`):
+    // every thread is held whole by now, so none is read upstream.
     let before = fake.requests("conversations.replies").len();
     let status = call_as(
         &state,
@@ -1392,7 +1388,10 @@ async fn all_takes_a_thread_the_cache_holds_whole_from_there_and_never_offers_it
         .iter()
         .filter_map(|params| params.get("ts").cloned())
         .collect();
-    assert!(asked.contains(held_root), "{asked:?}");
+    assert!(
+        asked.is_empty(),
+        "a held thread was read upstream: {asked:?}"
+    );
 
     // Whether the next Flat read took the reply from the cache: a copy that carries the cache's
     // observation of it, where one this read fetched (upstream, or the provider's own memory of
@@ -2925,9 +2924,13 @@ async fn a_message_deleted_moments_after_it_was_posted_is_never_served_when_an_e
         );
 
         clock.advance(1_000);
+        let before = shadow_of(&d.state, "timeline_fallback").await;
         let fallback = fallback_of(&d.state).await;
         assert_eq!(
-            (fallback.would_serve, fallback.extra_rows),
+            (
+                fallback.would_serve - before.would_serve,
+                fallback.extra_rows - before.extra_rows
+            ),
             (0, 0),
             "{label}: {fallback:?}"
         );
@@ -2960,11 +2963,16 @@ async fn a_message_deleted_moments_after_it_was_posted_is_never_served_from_the_
             "{label}: inside the band an absence proves nothing yet"
         );
         clock.advance(1_000);
+        let before = shadow_of(&d.state, "timeline_fallback").await;
         let fallback = fallback_of(&d.state).await;
         assert_eq!(
-            (fallback.would_serve, fallback.extra_rows),
-            (0, 0),
-            "{label}: {fallback:?}"
+            (
+                fallback.would_serve - before.would_serve,
+                fallback.extra_rows - before.extra_rows,
+                fallback.gaps.unlisted - before.gaps.unlisted
+            ),
+            (0, 0, 1),
+            "{label}: the fallback ask served the band row: {fallback:?}"
         );
         // Ten minutes on, the band settles, and the listing that settles it takes the message out.
         clock.advance(10 * MINUTE);
@@ -2974,9 +2982,13 @@ async fn a_message_deleted_moments_after_it_was_posted_is_never_served_from_the_
             "{label}: the listing that settled its stretch took it out"
         );
         clock.advance(1_000);
+        let before = shadow_of(&d.state, "timeline_fallback").await;
         let fallback = fallback_of(&d.state).await;
         assert_eq!(
-            (fallback.would_serve, fallback.extra_rows),
+            (
+                fallback.would_serve - before.would_serve,
+                fallback.extra_rows - before.extra_rows
+            ),
             (1, 0),
             "{label}: what the settled listing holds is served, and the message is not: {fallback:?}"
         );
@@ -3433,6 +3445,11 @@ async fn an_open_page_or_a_count_never_serves_an_unvouched_row_above_a_settled_h
     let d = deployment(false, 20, &clock).await;
     let main = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50");
     get(&d.state, &main).await;
+    // The first read's fill must have landed (head established) before
+    // the choreography: a later read's shadow evaluation only waits a
+    // bounded barrier for the writer, and under load that wait can end
+    // with the copy still headless.
+    settled(&d.state).await;
     clock.advance(11 * MINUTE);
     let oops = d.fake.seed_at(
         &id(READ_CHANNEL),
@@ -3457,6 +3474,7 @@ async fn an_open_page_or_a_count_never_serves_an_unvouched_row_above_a_settled_h
     clock.advance(MINUTE);
     d.fake.delete(&oops);
     get(&d.state, &main).await;
+    settled(&d.state).await;
     clock.advance(1_000);
     drop(release);
     assert_eq!(slow.await.expect("joined"), StatusCode::OK);
@@ -3496,6 +3514,10 @@ async fn an_open_page_or_a_count_never_serves_an_unvouched_row_above_a_settled_h
         StatusCode::OK
     );
     let count = shadow_of(&d.state, "count").await;
+    // The fills behind the page and count answers land before the
+    // newest page is judged, for the same barrier reason as above.
+    settled(&d.state).await;
+    clock.advance(1);
     assert_eq!(
         call_as(
             &d.state,
@@ -3506,13 +3528,20 @@ async fn an_open_page_or_a_count_never_serves_an_unvouched_row_above_a_settled_h
         StatusCode::OK
     );
     let fallback = shadow_of(&d.state, "timeline_fallback").await;
-    for (consumer, counted) in [("page", page), ("count", count), ("fallback", fallback)] {
+    for (consumer, counted) in [("page", page), ("count", count)] {
         assert_eq!(
             (counted.would_serve, counted.extra_rows),
             (0, 0),
             "{consumer}: {counted:?}"
         );
     }
+    // The newest page serves its vouched rows only: the row above the
+    // head is not among them, so nothing extra is served.
+    assert_eq!(
+        (fallback.would_serve, fallback.extra_rows, fallback.agreed),
+        (1, 0, 1),
+        "fallback: {fallback:?}"
+    );
 }
 
 /// A message deleted moments after it was posted stays in the file inside the band: the latest
@@ -3820,7 +3849,7 @@ async fn a_range_read_step_claims_its_span_only_when_the_provider_proved_it_reac
         }]
     );
 
-    // At read scope, nothing at all.
+    // At read scope, the same fill under the refresher grant (`#2846`).
     let fresh = ManualClock::at(T0 + HOUR);
     let (d, bulk) = bulk_deployment(&testing::config_toml(), 10, &fresh, |chat| {
         BulkReads::new(chat, true, false, false)
@@ -3831,7 +3860,12 @@ async fn a_range_read_step_claims_its_span_only_when_the_provider_proved_it_reac
         call_as(&d.state, &page, testing::READ_TOKEN).await,
         StatusCode::OK
     );
-    assert_eq!(held(&d.cache), 0);
+    assert_eq!(held(&d.cache), 8);
+    assert_eq!(
+        coverage(&d.cache, &read_chan(), &CacheScope::Main).len(),
+        1,
+        "a proved read-scope step claims its span"
+    );
 }
 
 #[tokio::test]
@@ -3933,7 +3967,7 @@ async fn a_count_by_range_reads_is_a_walk_only_when_the_provider_proved_it_reach
         "a proved count is a walk, from the oldest row it read"
     );
 
-    // At read scope, nothing at all.
+    // At read scope, the same walk under the refresher grant (`#2846`).
     let fresh = ManualClock::at(T0 + HOUR);
     let (d, bulk) = bulk_deployment(&testing::config_toml(), 10, &fresh, |chat| {
         BulkReads::new(chat, true, false, false)
@@ -3944,7 +3978,12 @@ async fn a_count_by_range_reads_is_a_walk_only_when_the_provider_proved_it_reach
         call_as(&d.state, &count, testing::READ_TOKEN).await,
         StatusCode::OK
     );
-    assert_eq!(held(&d.cache), 0);
+    assert_eq!(held(&d.cache), 8);
+    assert_eq!(
+        coverage(&d.cache, &read_chan(), &CacheScope::Main).len(),
+        1,
+        "a proved read-scope count walks"
+    );
 }
 
 #[tokio::test]
@@ -3978,16 +4017,16 @@ async fn a_lookup_by_id_writes_what_it_found_and_takes_nothing_it_proved_absent_
     assert!(holds(&d.cache, &read_chan(), &d.ids[5]));
     assert!(!tombstoned(&d.cache, &read_chan(), &d.ids[5]));
 
-    // At read scope, nothing.
+    // At read scope, the same write under the refresher grant (`#2846`).
     assert_eq!(
         call_as(&d.state, &by_id(&d.ids[7]), testing::READ_TOKEN).await,
         StatusCode::OK
     );
-    assert!(!holds(&d.cache, &read_chan(), &d.ids[7]));
+    assert!(holds(&d.cache, &read_chan(), &d.ids[7]));
 }
 
 #[tokio::test]
-async fn a_read_of_several_channels_at_once_is_rows_only_on_a_bridge_and_nothing_at_read_scope() {
+async fn a_read_of_several_channels_at_once_is_rows_only_on_a_bridge_at_either_scope() {
     // A bridge whose own recent reads go through Flat, where a read of one channel alone would be
     // listed as `flat`.
     let configuration = format!(
@@ -4007,14 +4046,10 @@ async fn a_read_of_several_channels_at_once_is_rows_only_on_a_bridge_and_nothing
         vibe_talk::ops::activity(&d.state, caller, vibe_talk::ops::ActivityRequest::default())
             .await
             .expect("activity");
-        if caller == vibe_talk::auth::Scope::Read {
-            assert_eq!(held(&d.cache), 0, "a read-scope catch-up writes nothing");
-            continue;
-        }
         assert_eq!(
             held(&d.cache),
             10,
-            "the rows the read of several channels answered"
+            "the rows the read of several channels answered ({caller:?})"
         );
         for scope in [CacheScope::Flat, CacheScope::Main] {
             assert!(

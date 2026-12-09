@@ -292,11 +292,7 @@ enum Job {
 
 /// The `[message_cache]` table, when it asks for the backfill.
 fn backfill_config(state: &AppState) -> Option<&MessageCacheConfig> {
-    state
-        .config
-        .message_cache
-        .as_ref()
-        .filter(|config| config.backfill != CacheBackfill::Off)
+    Some(&state.config.message_cache).filter(|config| config.backfill != CacheBackfill::Off)
 }
 
 /// The view the full walk reads of a channel: Flat for a bridge, whose Flat list is the
@@ -1728,7 +1724,7 @@ pub fn channel_history(
 /// open, each channel with its label. Reads the file: call it on the blocking pool.
 #[must_use]
 pub fn history(state: &AppState) -> Option<HistoryReport> {
-    let config = state.config.message_cache.as_ref()?;
+    let config = &state.config.message_cache;
     let cache = state
         .message_cache
         .cache()
@@ -1879,8 +1875,7 @@ pub fn channel_state(
     settable: bool,
 ) -> crate::contract::ChannelHistoryState {
     let control = state.live.history();
-    let config = state.config.message_cache.as_ref();
-    let server = config.map_or(CacheBackfill::Off, |config| config.backfill);
+    let server = state.config.message_cache.backfill;
     let cache = state.message_cache.cache().filter(|cache| cache.is_open());
     let wall_ms = jiff::Timestamp::now().as_millisecond();
     let chan = state.message_cache.chan_key(channel);
@@ -1899,7 +1894,8 @@ pub fn channel_state(
     let pace = key.as_deref().and_then(|key| control.pace(key));
     let effective = effective_mode(server, own);
     let queued = control.position(channel).is_some();
-    let storage = config.zip(cache.as_ref()).is_some_and(|(config, cache)| {
+    let config = &state.config.message_cache;
+    let storage = cache.as_ref().is_some_and(|cache| {
         (effective == "full" || queued)
             && cache.bytes_on_disk().saturating_mul(100)
                 >= u64::from(config.max_megabytes) * 1024 * 1024 * FULL_STORAGE_PERCENT

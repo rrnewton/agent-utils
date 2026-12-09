@@ -570,14 +570,6 @@ pub(crate) async fn messages_for(
         .map(|(window, _)| window)
 }
 
-/// Whether `caller` may be answered from the message cache (`#384 cache-serve`): serving is
-/// on, and the caller holds the write scope. A served read's background refresh fills under
-/// the caller's own grant, and a read-scope caller has none — its reads write nothing durable
-/// — so the read token keeps today's upstream path in this milestone, shadowed as ever.
-fn may_serve(state: &AppState, caller: crate::auth::Scope) -> bool {
-    caller == crate::auth::Scope::Write && state.message_cache.serve_enabled()
-}
-
 /// The messages a served snapshot answers with, oldest first and unstamped exactly as the
 /// cache holds them, and the instant the answer is complete to: its head's own time, said the
 /// way a provider's `as_of` is. Stamp and mark the messages as an upstream read's are; keep an
@@ -703,7 +695,7 @@ fn spawn_timeline_refresh(
         }
         let fetch_began = std::time::Instant::now();
         let began = view_read_began(&state);
-        let fill = state.message_cache.begin_for(caller, &channel);
+        let fill = state.message_cache.begin_foreground(caller, &channel);
         // A refused or failed refresh retries in this task, waiting until the schedule
         // says it is due (a condition on the schedule, not the next owner read), as does
         // a page still owed threads' replies (`#2278`): bounded by
@@ -836,7 +828,7 @@ fn spawn_window_refresh(
         }
         let fetch_began = std::time::Instant::now();
         let mark = state.live.recent().mark(&channel);
-        let fill = state.message_cache.begin_for(caller, &channel);
+        let fill = state.message_cache.begin_foreground(caller, &channel);
         let read = match crate::recent_view::read(&state, &channel, limit).await {
             Ok(read) => read,
             Err(_) => {
@@ -895,34 +887,30 @@ async fn read_window(
     // shadow was begun — the same evaluation, decided by the same rule — and a window it
     // serves is answered from the cache at once, with its refresh reading upstream behind it.
     // Anything else falls through with the ask's shadow in hand, exactly as before.
-    let (shadow, served) = if may_serve(state, caller) {
-        match state
-            .message_cache
-            .try_serve(&channel.id, wants.ask(usize::from(limit)), || {
-                crate::recent::live_fed(state, &channel.id)
-            })
-            .await
-        {
-            ServeOutcome::Served(answer) => (None, Some(answer)),
-            ServeOutcome::NotServed(shadow) => (shadow, None),
-        }
-    } else {
-        (
-            state
-                .message_cache
-                .shadow(&channel.id, wants.ask(usize::from(limit)), || {
-                    crate::recent::live_fed(state, &channel.id)
-                }),
-            None,
-        )
+    let (shadow, served) = match state
+        .message_cache
+        .try_serve(&channel.id, wants.ask(usize::from(limit)), || {
+            crate::recent::live_fed(state, &channel.id)
+        })
+        .await
+    {
+        ServeOutcome::Served(answer) => (None, Some(answer)),
+        ServeOutcome::NotServed(shadow) => (shadow, None),
     };
     if let Some(answer) = served {
         let ServedAnswer { view, pending } = *answer;
         let (raw, as_of) = served_messages(&view);
-        if let Some(claim) = state
-            .message_cache
-            .claim_refresh(RefreshKey::window(channel.id.clone(), limit))
-        {
+        // The test credential takes no refresh claim (`#2846
+        // serve-off-upstream-first`): holding it would starve an owner
+        // read of the same window of its background correction.
+        let claim = (caller != crate::auth::Scope::TestRead)
+            .then(|| {
+                state
+                    .message_cache
+                    .claim_refresh(RefreshKey::window(channel.id.clone(), limit))
+            })
+            .flatten();
+        if let Some(claim) = claim {
             spawn_window_refresh(
                 state.clone(),
                 caller,
@@ -956,17 +944,35 @@ async fn read_window(
     // what it holds, never what was asked, so it never claims to be the whole channel.
     // `#2280` S3: a digest takes the same branch for every caller — a held window
     // answered dated and pending, never awaiting the provider read it stands in for.
-    // Only a caller with a fill grant starts that read behind it (caller-grant-only).
-    let digest_cache_first =
-        matches!(wants, Wants::Window(Consumer::Digest)) && state.message_cache.serve_enabled();
-    if tool_read(state, caller) || digest_cache_first {
+    // The read behind it runs under the server's refresher grant
+    // (`#2846 serve-off-upstream-first`); the test credential starts none.
+    let digest_cache_first = matches!(wants, Wants::Window(Consumer::Digest));
+    if tool_read() || digest_cache_first {
         if let Some(copy) = cached_window(state, &channel.id, limit)
             .await
             .filter(|copy| !copy.messages.is_empty())
         {
-            refresh_behind(state, caller, &channel.id);
+            // The evaluation is compared with the read behind this
+            // answer when it lands, as a served answer's is: dropped
+            // here, it would race that read's own fill and count late.
+            let pending = shadow.map(|shadow| shadow.into_pending());
+            let done = refresh_behind(state, caller, &channel.id);
+            if let (Some(pending), Some(mut done)) = (pending, done) {
+                let state = state.clone();
+                let channel_id = channel.id.clone();
+                drop(tokio::spawn(async move {
+                    if done.wait_for(|over| *over).await.is_ok() {
+                        if let Some(held) = state.live.recent().snapshot(&channel_id).held {
+                            if held.limit >= limit {
+                                pending.compare(Upstream::of(&held.messages, !held.whole));
+                                return;
+                            }
+                        }
+                    }
+                    drop(pending);
+                }));
+            }
             crate::cache_first::note(crate::cache_first::Source::CacheFirst);
-            drop(shadow);
             let mut messages = copy.messages;
             stamp(state, &mut messages);
             crate::noise::filter_for(state, &channel.id)
@@ -985,7 +991,7 @@ async fn read_window(
             ));
         }
     }
-    let fill = state.message_cache.begin_for(caller, &channel.id);
+    let fill = state.message_cache.begin_foreground(caller, &channel.id);
     let read = crate::recent_view::read(state, &channel.id, limit).await?;
     // Before the read is offered, so the shadow knows which offers are this read's own.
     let mut held = None;
@@ -1067,9 +1073,7 @@ pub async fn held_message(
     thread: Option<&str>,
 ) -> Result<Option<Message>, OpError> {
     let channel = allowed(state, channel_id).await?;
-    if !may_serve(state, caller) {
-        return Ok(None);
-    }
+    let _ = caller;
     let mut held: Vec<Message> = state
         .message_cache
         .held_messages(&channel.id, thread, &[message_id.to_owned()])
@@ -1343,7 +1347,7 @@ async fn message_in_thread(
             .ok_or(OpError::UnknownMessage)?;
         return Ok((channel, message));
     }
-    let fill = state.message_cache.begin_for(caller, &channel.id);
+    let fill = state.message_cache.begin_foreground(caller, &channel.id);
     let mut message = state
         .chat
         .fetch_thread_message(&channel.id, thread_id, &wanted)
@@ -1430,7 +1434,7 @@ pub async fn lookup_messages(
     }
     let wanted: Vec<MessageId> = ids.iter().map(|id| MessageId(id.clone())).collect();
     // `#208 persistent-cache`: begun before the lookup, under the caller's grant, as every fill is.
-    let fill = state.message_cache.begin_for(caller, &channel.id);
+    let fill = state.message_cache.begin_foreground(caller, &channel.id);
     let answers = state
         .chat
         .fetch_messages(&channel.id, thread, &wanted)
@@ -1638,12 +1642,10 @@ pub async fn timeline(
         // test credential may be served here, on this timeline path only
         // (its route allowlist admits nothing else), and its served page
         // spawns no refresh (the claim below is filtered for it).
-        let serving = may_serve(state, caller)
-            || (caller == crate::auth::Scope::TestRead && state.message_cache.serve_enabled());
         // Not taken at all for the test credential (second cold review):
         // holding it, even filtered from spawning, would starve an owner
         // read of the same page of its background correction.
-        let claim = (serving && caller != crate::auth::Scope::TestRead)
+        let claim = (caller != crate::auth::Scope::TestRead)
             .then(|| {
                 state.message_cache.claim_refresh(RefreshKey::timeline(
                     channel.id.clone(),
@@ -1653,7 +1655,7 @@ pub async fn timeline(
                 ))
             })
             .flatten();
-        if serving {
+        {
             match state
                 .message_cache
                 .try_serve(&channel.id, ask, || {
@@ -1728,10 +1730,6 @@ pub async fn timeline(
                 }
                 ServeOutcome::NotServed(not_served) => shadow = not_served,
             }
-        } else {
-            shadow = state.message_cache.shadow(&channel.id, ask, || {
-                crate::recent::live_fed(state, &channel.id)
-            });
         }
     }
     // `#2060 vibe-talk-realistic-testing` Part B (B2): everything below
@@ -1751,21 +1749,21 @@ pub async fn timeline(
     // A step back from a served page offers each provider page it reads as it reads it.
     let fill = served_below
         .is_none()
-        .then(|| state.message_cache.begin_for(caller, &channel.id))
+        .then(|| state.message_cache.begin_foreground(caller, &channel.id))
         .flatten();
     // When the read began, on this server's clock: the page's version. `#473
     // replication-c7-server-versions`.
     let mut began_ms = crate::store::now_ms();
     // `#603 server-side-search`: All takes the replies of a thread the cache holds whole from
     // there, for a caller that may be answered from the cache at all; see `crate::held_replies`.
-    let held: Option<std::sync::Arc<dyn crate::held_replies::HeldReplies>> =
-        (request.view == crate::threads::TimelineView::Flat && may_serve(state, caller))
-            .then(|| std::sync::Arc::clone(&state.message_cache) as _);
+    let held: Option<std::sync::Arc<dyn crate::held_replies::HeldReplies>> = (request.view
+        == crate::threads::TimelineView::Flat)
+        .then(|| std::sync::Arc::clone(&state.message_cache) as _);
     // `#611 timeline-read-failures`. What the cache would stand in with for this read, should
     // upstream fail it or keep it waiting: the newest page of the view, for a caller that may be
     // answered from the cache at all. Never for a step back, whose rows lie below anything the
     // cache's newest page holds.
-    let stand_in = request.before.is_none() && may_serve(state, caller);
+    let stand_in = request.before.is_none();
     let (mut page, position) = match (served_below.as_ref(), stand_in) {
         (Some(below), _) => {
             if let Some(page) = older_from_cache(state, caller, &channel, request, below).await? {
@@ -1949,10 +1947,7 @@ pub async fn timeline(
 /// sat on its loading line all that while.
 #[must_use]
 pub fn stand_in_after(config: &crate::config::Config) -> std::time::Duration {
-    std::time::Duration::from_millis(config.message_cache.as_ref().map_or(
-        crate::config::DEFAULT_MESSAGE_CACHE_TIMELINE_FALLBACK_MS,
-        |cache| cache.timeline_fallback_ms,
-    ))
+    std::time::Duration::from_millis(config.message_cache.timeline_fallback_ms)
 }
 
 /// How long a page's read on entering a view (`reason=enter`, a newest page) waits on upstream
@@ -2419,7 +2414,7 @@ async fn provider_walk(
                     resumed: None,
                     held: held.clone(),
                     shadow: None,
-                    fill: state.message_cache.begin_for(caller, channel),
+                    fill: state.message_cache.begin_foreground(caller, channel),
                     timeline_read: crate::cache::observe::TimelineRead::Before,
                 }
                 .run()
@@ -2503,7 +2498,7 @@ async fn relist_below(
     let mut reached = None;
     for _ in 0..RELIST_PAGES {
         // Begun before the read, so its stamp is no later than what the read saw.
-        let fill = state.message_cache.begin_for(caller, channel);
+        let fill = state.message_cache.begin_foreground(caller, channel);
         let page = loop {
             match state.chat.fetch_timeline(channel, &read).await {
                 Ok(page) => break page,
@@ -2797,7 +2792,6 @@ async fn live_fed_answer(
     if request.view != crate::threads::TimelineView::Threads
         || ReadReason::current() != ReadReason::Side
         || request.before.is_some()
-        || !may_serve(state, caller)
         || !crate::recent::live_fed(state, channel)
     {
         return None;
@@ -2845,7 +2839,7 @@ fn spawn_thread_list_refresh(
     };
     let reason = crate::read_reason::ReadReason::current();
     // Begun before the read, as every fill is.
-    let fill = state.message_cache.begin_for(caller, channel);
+    let fill = state.message_cache.begin_foreground(caller, channel);
     let (state, channel) = (state.clone(), channel.clone());
     drop(tokio::spawn(reason.scope(crate::read_reason::hurry(
         true,
@@ -2965,7 +2959,7 @@ fn note_upstream_read(
     if request.view != crate::threads::TimelineView::Threads
         || request.before.is_some()
         || page.delta.is_some()
-        || !sink.serve_enabled()
+        || !sink.cache_open()
     {
         return;
     }
@@ -3653,7 +3647,7 @@ fn spawn_behind_refresh_retry(
                 request: request.clone(),
                 resumed,
                 held: (request.view == crate::threads::TimelineView::Flat
-                    && state.message_cache.serve_enabled())
+                    && state.message_cache.cache_open())
                 .then(|| {
                     std::sync::Arc::clone(&state.message_cache)
                         as std::sync::Arc<dyn crate::held_replies::HeldReplies>
@@ -4040,9 +4034,7 @@ async fn older_from_cache(
     request: &crate::threads::TimelineRequest,
     below: &crate::timeline_served::Below,
 ) -> Result<Option<crate::threads::TimelinePage>, OpError> {
-    if !may_serve(state, caller) {
-        return Ok(None);
-    }
+    let _ = caller;
     let Some(oldest) = below.oldest() else {
         return Ok(None);
     };
@@ -4218,7 +4210,7 @@ async fn step_back_from_served(
     loop {
         pages += 1;
         *pages_read += 1;
-        let fill = state.message_cache.begin_for(caller, channel);
+        let fill = state.message_cache.begin_foreground(caller, channel);
         let page = state.chat.fetch_timeline(channel, &read).await?;
         if let Some(fill) = fill {
             fill.offer_timeline(&read, kind, &page);
@@ -4616,8 +4608,8 @@ pub fn activity_scan(state: &AppState, lines: u16) -> u16 {
 /// answered, [`crate::recent::Timing::cold_deadline`] when none can, and is then
 /// [`OpError::NotReadInTime`].
 ///
-/// A read this starts runs under the caller's grant ([`crate::cache::FillGrant::for_caller`]):
-/// none for read scope. A parameter rather than a field of [`ActivityRequest`], which has a
+/// A read this starts runs under the server's refresher grant
+/// (`#2846 serve-off-upstream-first`); the test credential's starts none. A parameter rather than a field of [`ActivityRequest`], which has a
 /// default, so no caller can leave it out.
 ///
 /// # Errors
@@ -4674,8 +4666,10 @@ pub async fn activity(
     // remote-ops-audit W12 `#287 bulk-reads`: a held window a native head proves unchanged is kept
     // rather than read again. Every other read is started first, so the head read never delays it,
     // and the channels of a provider that reads several natively are one read (W13). Every read
-    // runs under the caller's grant.
-    let grant = crate::cache::FillGrant::for_caller(caller);
+    // runs under the server's refresher grant; the test credential's
+    // under none.
+    let grant = (caller != crate::auth::Scope::TestRead)
+        .then(|| crate::cache::FillGrant::server(crate::cache::ServerFill::Refresher));
     let (candidates, now) = crate::recent::head_candidates(state, due, scan);
     let mut waits = crate::recent::refresh_all(state, &now, scan, grant);
     waits.extend(crate::recent::keep_or_refresh(state, &candidates, scan, grant).await);
@@ -4807,9 +4801,8 @@ async fn cached_view(
 /// from the message cache when it holds the answer, never waiting on the chat service: the owner,
 /// 2026-10-28, wants the agent's reads "answered as quickly as possible from our vibe talk server
 /// cache and certainly not require any upstream slack operations."
-fn tool_read(state: &AppState, caller: crate::auth::Scope) -> bool {
+fn tool_read() -> bool {
     crate::read_reason::ReadReason::current() == crate::read_reason::ReadReason::Tool
-        && may_serve(state, caller)
 }
 
 /// Whether the message cache's coverage of `channel`'s Main view says every message created in
@@ -4850,24 +4843,32 @@ async fn cache_covers_rows(state: &AppState, channel: &ChannelId, messages: &[Me
 
 /// Start the read that brings `channel`'s recent window, and the message cache, up to date behind
 /// an answer a tool call took from the cache: single-flight with every other read of it, under the
-/// caller's grant, and not while the provider is rate-limiting it
+/// server's refresher grant, and not while the provider is rate-limiting it
 /// ([`crate::recent::RATE_LIMIT_BACKOFF`]). `#649 voice-agent-tools`.
-fn refresh_behind(state: &AppState, caller: crate::auth::Scope, channel: &ChannelId) {
-    // Caller-grant-only (`#2280` S3 policy): a caller with no fill grant starts no
-    // provider read here, however the answer it just got was served.
-    if crate::cache::FillGrant::for_caller(caller).is_none() {
-        return;
+fn refresh_behind(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelId,
+) -> Option<tokio::sync::watch::Receiver<bool>> {
+    // Server-owned (`#2846 serve-off-upstream-first`): the read behind
+    // the answer runs under the refresher grant, bounded by the
+    // provider's rate-limit back-off below. The test credential starts
+    // no provider read behind its answers.
+    if caller == crate::auth::Scope::TestRead {
+        return None;
     }
     if state.live.recent().backing_off(channel) {
-        return;
+        return None;
     }
     let scan = activity_scan(state, DEFAULT_ACTIVITY_LINES);
-    drop(crate::recent::refresh_retrying(
+    Some(crate::recent::refresh_retrying(
         state,
         channel,
         scan,
-        crate::cache::FillGrant::for_caller(caller),
-    ));
+        Some(crate::cache::FillGrant::server(
+            crate::cache::ServerFill::Refresher,
+        )),
+    ))
 }
 
 /// `ms`, Unix milliseconds, as a message's spoken time is said: local, `09:51`.
@@ -5305,7 +5306,7 @@ pub async fn page(
     // `#649 voice-agent-tools`: a voice agent's newest page, or its page of the last few hours, from
     // the message cache when that holds it. Not a step back (`before`), a bounded span (`until`), or
     // a step that resumes after a message.
-    if tool_read(state, caller)
+    if tool_read()
         && before.is_none()
         && until.is_none()
         && start.is_none_or(|start| start.after.is_none())
@@ -5341,7 +5342,7 @@ pub async fn page(
             crate::recent::live_fed(state, &channel.id)
         })
     });
-    let fill = state.message_cache.begin_for(caller, &channel.id);
+    let fill = state.message_cache.begin_foreground(caller, &channel.id);
     let (mut messages, forward, unproven, beyond) = match start {
         Some(SpanStart { ms: from, after }) => {
             // One step of a range read, oldest first: remote-ops-audit W10 `#287 bulk-reads`. A
@@ -5597,7 +5598,7 @@ async fn cached_page(
             (more, None, next)
         }
     };
-    refresh_behind(state, caller, &channel.id);
+    drop(refresh_behind(state, caller, &channel.id));
     crate::cache_first::note(crate::cache_first::Source::CacheFirst);
     stamp(state, &mut messages);
     crate::noise::filter_for(state, &channel.id)
@@ -5705,7 +5706,7 @@ pub async fn count_within(
     // its coverage proves every message from that instant to the newest it holds, and the count
     // fits under the cap. Exact only up to the cache's newest listing, so it is said with an as-of
     // (`MessageCount::as_of`).
-    if let (true, Some(from)) = (tool_read(state, caller), since) {
+    if let (true, Some(from)) = (tool_read(), since) {
         if let Some(copy) = cached_view(
             state,
             &channel.id,
@@ -5736,7 +5737,7 @@ pub async fn count_within(
                     None => false,
                 };
                 let noise = in_span.iter().filter(|m| filter.is_noise(m)).count();
-                refresh_behind(state, caller, &channel.id);
+                drop(refresh_behind(state, caller, &channel.id));
                 crate::cache_first::note(crate::cache_first::Source::CacheFirst);
                 return Ok(MessageCount {
                     counted: in_span.len() - noise,
@@ -5761,7 +5762,7 @@ pub async fn count_within(
         },
         || crate::recent::live_fed(state, &channel.id),
     );
-    let fill = state.message_cache.begin_for(caller, &channel.id);
+    let fill = state.message_cache.begin_foreground(caller, &channel.id);
     let keep_walk = fill.is_some() || shadow.is_some();
     if let Some(from) = since {
         if state.chat.read_caps(&channel.id).range == crate::chat::Support::Native {
@@ -5983,7 +5984,7 @@ pub async fn resolve(
     let limit = state.effective_limit(limit);
     // `#649 voice-agent-tools`: a voice agent's search is made over the message cache's copy at once,
     // with the recent read behind it.
-    let cached = if tool_read(state, caller) {
+    let cached = if tool_read() {
         cached_window(state, &info.id, limit)
             .await
             .filter(|copy| !copy.messages.is_empty())
@@ -5996,11 +5997,11 @@ pub async fn resolve(
     let fill = if cached.is_some() {
         None
     } else {
-        state.message_cache.begin_for(caller, &info.id)
+        state.message_cache.begin_foreground(caller, &info.id)
     };
     let mut messages = match (cached, fill) {
         (Some(copy), _) => {
-            refresh_behind(state, caller, &info.id);
+            drop(refresh_behind(state, caller, &info.id));
             crate::cache_first::note(crate::cache_first::Source::CacheFirst);
             copy.messages
         }
@@ -8186,13 +8187,12 @@ pub async fn catchup_fetch_filled(
     // The cache alone: each scope's newest held page, then steps back from the file.
     // Neither read calls the provider, and neither begins a refresh behind the answer —
     // what the cache lacks (an unrouted channel, a thread nobody has opened) is an empty
-    // or short window, never a fetch. Cache serving's own gates are `may_serve`'s, as for
-    // every held answer. Flat is composed as the cache holds it: Main's walk, plus the
+    // or short window, never a fetch. The sink's own gates (an open
+    // cache, a verified route) decide what stands. Flat is composed as the cache holds it: Main's walk, plus the
     // held replies of every thread rooted in it (the cache has no Flat scope of its own
     // on most shapes).
-    let (mut held, mut truncated) = if !may_serve(state, caller) {
-        (Vec::new(), false)
-    } else if whole_thread {
+    let _ = caller;
+    let (mut held, mut truncated) = if whole_thread {
         catchup_walk_scope(state, &channel.id, TimelineView::Thread, thread_id, target).await
     } else if view == TimelineView::Main {
         catchup_walk_scope(state, &channel.id, TimelineView::Main, None, target).await
@@ -8414,10 +8414,10 @@ pub async fn recap(
             .created_ms()
             .is_some_and(|ms| ms >= since_ms && ms < until_ms)
     };
-    // `#2280` S3: with serving on, the held copy answers at once (pending while its
+    // `#2280` S3: with a cache open, the held copy answers at once (pending while its
     // window is still owed a fill) and no provider read begins on this request. With
-    // serving off there is no copy to answer from, and the walk below is the read.
-    if state.message_cache.serve_enabled() {
+    // no cache open there is no copy to answer from, and the walk below is the read.
+    if state.message_cache.cache_open() {
         return recap_from_cache(state, caller, channel, since_ms, until_ms).await;
     }
     // The flat timeline walked backwards. A backend with no thread timelines refuses it; such
@@ -9060,9 +9060,9 @@ async fn recap_from_cache(
     ))
 }
 
-/// Schedule the one bounded fill walk for a pending recap window, under the caller's
-/// own fill grant only (`#2280` S3 policy): no grant, no walk — a read-scope caller is
-/// answered from the held copy and starts nothing. Single-flight per window under
+/// Schedule the one bounded fill walk for a pending recap window, under the server's
+/// refresher grant (`#2846 serve-off-upstream-first`): the test credential starts no
+/// walk. Single-flight per window under
 /// [`recap_fill_key`], paced by the refresh schedule like every behind read.
 fn spawn_recap_fill(
     state: &AppState,
@@ -9072,9 +9072,10 @@ fn spawn_recap_fill(
     until_ms: i64,
     threads: Vec<String>,
 ) {
-    let Some(grant) = crate::cache::FillGrant::for_caller(caller) else {
+    if caller == crate::auth::Scope::TestRead {
         return;
-    };
+    }
+    let grant = crate::cache::FillGrant::server(crate::cache::ServerFill::Refresher);
     let key = recap_fill_key(&channel.id, since_ms, until_ms);
     let Some(claim) = state.message_cache.claim_refresh(key.clone()) else {
         return;

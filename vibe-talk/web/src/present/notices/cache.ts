@@ -5,13 +5,12 @@ import type { MessageCacheStatus } from "../../contract/index.ts";
 import { dayLabel } from "../time/index.ts";
 import { cacheSize, nounCount } from "./counts.ts";
 
-/** The server's codes for a cache that should be open and is not, in the reader's words. */
+/** The server's codes for trouble with the file it keeps, in the reader's words. */
 const SERVER_CACHE_TROUBLE: Readonly<Record<string, string>> = {
-  switch_unreadable: "the switch it keeps beside its store could not be read",
-  switch_unwritable: "the switch it keeps beside its store could not be written",
+  switch_unreadable: "the record it keeps beside its store could not be read",
+  switch_unwritable: "the record it keeps beside its store could not be written",
   sqlite_unsupported: "its SQLite lacks something the file needs",
   foreign_file: "a file it did not make is where the file should be",
-  locked: "another process holds the file",
   filesystem: "the file or its directory could not be made, or is not private",
   sqlite: "SQLite could not open the file",
 };
@@ -39,42 +38,64 @@ function serverCacheHistory(status: MessageCacheStatus): string {
 }
 
 /**
- * The one line under the switch: what the server holds, or why it holds nothing.
+ * What a waiting erase adds to the line: one is unfinished, and where the server cannot write
+ * its record the owner must erase again before any restart, or the saved messages will still
+ * be there afterwards.
+ */
+function serverCachePending(status: MessageCacheStatus): string {
+  if (status.erase_pending !== true) return "";
+  return status.reason === "switch_unwritable"
+    ? " An erase is still waiting to finish: erase again before restarting this server, or the saved messages will still be there."
+    : " An erase is still waiting to finish.";
+}
+
+/**
+ * The one state line: what the server holds, or why it holds nothing. Saving is always on
+ * (`#2846 delete-the-mode`): where the file could not be opened the copy is kept in memory
+ * only, and where no copy is open at all the reason says which.
  */
 function serverCacheLine(status: MessageCacheStatus): string {
-  if (status.reason === "config_disabled") {
-    return "Off in this server's configuration; only its operator can turn it on.";
-  }
-  if (!status.enabled) {
-    return status.reason === "switched_off"
-      ? "Off: you turned it off, and its file was erased. Turn it on to start again with an empty file."
-      : "Off.";
-  }
   if (!status.available) {
+    if (status.reason === "locked") {
+      return `No saved messages here: another copy of this server holds them, so this copy reads everything live.${serverCachePending(status)}`;
+    }
+    if (status.reason === "sqlite_unsupported") {
+      return `No saved messages here: this server's SQLite cannot keep them, so it reads everything live.${serverCachePending(status)}`;
+    }
+    if (status.reason === "not_open") {
+      return `The saved messages are not open yet.${serverCachePending(status)}`;
+    }
     const why = SERVER_CACHE_TROUBLE[String(status.reason)];
-    return `On, but no file is open, so nothing is being saved${why ? `: ${why}` : ""}.`;
+    return `No saved messages here, so this server reads everything live${why ? `: ${why}` : ""}.${serverCachePending(status)}`;
   }
   const limits = status.max_days === SERVER_CACHE_NO_AGE_LIMIT
     ? `It keeps every day, up to ${status.max_megabytes} MB.`
     : `It keeps at most ${nounCount(status.max_days, "day")} and ${status.max_megabytes} MB.`;
-  if (status.messages === 0) return `On, and nothing is saved yet. ${limits}`;
+  const kept = status.ephemeral === true
+    ? status.reason === "switch_unwritable"
+      ? "kept in memory only — forgotten when the server restarts, because the record beside its store cannot be written"
+      : "kept in memory only — forgotten when the server restarts, because its file could not be opened"
+    : null;
+  if (status.messages === 0) {
+    return `${kept ? `Saving, ${kept}, and nothing is saved yet.` : "Saving, and nothing is saved yet."} ${limits}${serverCachePending(status)}`;
+  }
   const held =
-    `On: ${nounCount(status.messages, "message")} from ${nounCount(status.channels, "channel")}, ` +
-    `${cacheSize(status.bytes)}.`;
+    `Saving: ${nounCount(status.messages, "message")} from ${nounCount(status.channels, "channel")}, ` +
+    `${cacheSize(status.bytes)}${kept ? `, ${kept}` : ""}.`;
   // Proven whole from there in at least one channel: not a claim that everything since is held.
   const since = status.oldest_covered ? new Date(status.oldest_covered) : null;
   const whole =
     since && !Number.isNaN(since.getTime()) ? ` Complete in places back to ${dayLabel(since)}.` : "";
-  return `${held}${whole}${serverCacheHistory(status)} ${limits}`;
+  return `${held}${whole}${serverCacheHistory(status)} ${limits}${serverCachePending(status)}`;
 }
 
 /**
- * What an erasing act would erase, as its question names it.
+ * What erasing would erase, as its question names it.
  */
 function serverCacheErases(status: MessageCacheStatus): string {
   if (!status.available) return "any file it left";
-  if (status.messages === 0) return "its file";
+  if (status.messages === 0) return status.ephemeral === true ? "its memory copy" : "its file";
   return `the ${nounCount(status.messages, "saved message")} (${cacheSize(status.bytes)})`;
 }
 
-export { SERVER_CACHE_NO_AGE_LIMIT, SERVER_CACHE_TROUBLE, serverCacheErases, serverCacheHistory, serverCacheLine };
+export { SERVER_CACHE_NO_AGE_LIMIT, SERVER_CACHE_TROUBLE, serverCacheErases, serverCacheHistory, serverCacheLine, serverCachePending };

@@ -54,8 +54,8 @@ export interface ChannelBoxListenersDependencies {
   renderPrefix(): unknown;
   savePrefix(): unknown;
   resetPrefix(): unknown;
-  /** The message cache: switched, Erase asked, and its question answered. */
-  cacheSwitched(): unknown;
+  /** The message cache: Try again, Erase asked, and its question answered. */
+  cacheRetry(): unknown;
   askErase(): unknown;
   answerEraseYes(): unknown;
   answerEraseNo(): unknown;
@@ -110,8 +110,9 @@ export function mountChannelBoxListeners(deps: ChannelBoxListenersDependencies):
   listen<Event>(el("voice-post-prefix"), "input", () => deps.renderPrefix());
   listen<Event>(el("save-voice-post-prefix"), "click", () => deps.savePrefix());
   listen<Event>(el("reset-voice-post-prefix"), "click", () => deps.resetPrefix());
-  // `#208 persistent-cache`. Off and Erase only ask; the question's own button is what sends.
-  listen<Event>(el("message-cache-enabled"), "change", () => deps.cacheSwitched());
+  // `#208 persistent-cache`, `#2846 delete-the-mode`. Erase only asks; its question's own button
+  // sends. Try again sends at once.
+  listen<Event>(el("message-cache-retry"), "click", () => deps.cacheRetry());
   listen<Event>(el("message-cache-erase"), "click", () => deps.askErase());
   listen<Event>(el("message-cache-confirm-yes"), "click", () => deps.answerEraseYes());
   listen<Event>(el("message-cache-confirm-no"), "click", () => deps.answerEraseNo());

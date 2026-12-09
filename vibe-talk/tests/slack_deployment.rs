@@ -678,7 +678,6 @@ async fn a_rate_limited_slack_does_not_block_page_reads() {
     let state =
         vibe_talk::testing::with_message_cache(deployment(&fake).await, dir.path(), clock).await;
     // Serve on, as a cache-first deployment runs: the cache answers reads.
-    state.message_cache.set_serve(true);
 
     let (status, first) = call(
         &state,

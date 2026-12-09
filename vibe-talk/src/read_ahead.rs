@@ -581,7 +581,8 @@ pub async fn messages_for_speech(
         ..Found::default()
     };
     found.hits = found.messages.len();
-    if caller == crate::auth::Scope::Write && state.message_cache.serve_enabled() {
+    let _ = caller;
+    {
         let wanted: Vec<String> = ids
             .iter()
             .filter(|id| !found.messages.contains_key(*id))

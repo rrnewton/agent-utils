@@ -1013,7 +1013,7 @@ async fn main() -> anyhow::Result<()> {
     // `#208 persistent-cache`. The `[message_cache]` table and the owner's switch beside the store
     // decide whether a cache file is opened, left, or erased. After the summaries are attached, so
     // a cache opened here is followed from its first erase, and before the sink is armed below.
-    vibe_talk::cache::lifecycle::start(&state.config, &state.message_cache).await;
+    let _ = vibe_talk::cache::lifecycle::Lifecycle::start(&state.config, &state.message_cache);
     // CHANNELS THE OWNER ADDED FROM INSIDE THE APP, brought back into the allowlist before the
     // server answers anything. They were probed when they were added; they are not probed again
     // here, because a channel the bot has since been removed from should fail the request that
@@ -1164,7 +1164,7 @@ async fn main() -> anyhow::Result<()> {
     if state
         .message_cache
         .lifecycle()
-        .is_some_and(|lifecycle| lifecycle.configured())
+        .is_some_and(|lifecycle| lifecycle.has_files())
     {
         let state = state.clone();
         tokio::spawn(async move {
@@ -1192,7 +1192,7 @@ async fn main() -> anyhow::Result<()> {
     if state
         .message_cache
         .lifecycle()
-        .is_some_and(|lifecycle| lifecycle.configured())
+        .is_some_and(|lifecycle| lifecycle.has_files())
     {
         tokio::spawn(vibe_talk::cache::sink::log_every_hour(Arc::clone(
             &state.message_cache,

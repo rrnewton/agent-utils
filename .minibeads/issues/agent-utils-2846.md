@@ -41,4 +41,30 @@ Design first, reviewed before code (this issue is server and auth-adjacent and g
 
 # Notes
 
+## Decisions recorded at implementation
+
+Coordinator rulings (2026-12-08), design note v8 approved after cold review
+(D1–D6, R1–R4, V3-1..4, W1/W2, X1/X2, Y1/Y2, Z1/Z2 closed):
+
+1. `PUT {enabled:false}` performs ERASE and answers the fresh status;
+   `{enabled:true}` re-attempts the troubled side (Try again). No off state.
+2. Status shape: `enabled`/`serve` removed; `ephemeral` and `erase_pending`
+   added, each omitted when false. Breaking at 0.3.0; page and server land
+   in one wave (the page ships in the binary).
+3. An explicit `message_cache.path` without `storage.path` opens the file
+   cache; its sidecar lives beside the cache file, with single-candidate
+   discovery/adoption (held PathLock) carrying a waiting erase across a
+   path change.
+4. Foreground fills run under the server's Refresher grant for all scopes;
+   TestRead is served from the copy but mints no claim and no fill.
+5. Trouble rule: startup trouble degrades to an in-memory (ephemeral) copy
+   with the reason in status; a Locked file stays cacheless instead, so a
+   second instance never keeps a divergent copy. Erase is pending-first
+   and crash-safe; a pending-write failure answers 500
+   `message_cache_erase_unsaved` and the erase must be retried before a
+   restart.
+6. `SearchRefusal::ServeOff` is kept as a variant and never constructed;
+   `config_disabled`/`switched_off` reasons and the
+   `message_cache_not_enabled` refusal are retired.
+
 From the #2843 audit, V2, paths P1-P5, P7-P8, P13-P14. Related: #384 cache-serve (serving shipped off), #622 cache-first-reads, #1227 poll-storm-stale-thread, #2848 cache-miss-at-once (sequencing). Deployment configs are unverified; the code default is the violation. The security part (read-scope funding) needs its own design review and a cold reviewer before code.

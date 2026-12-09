@@ -273,7 +273,6 @@ async fn deployment(tag: &str, fixture: Fixture) -> Deployment {
     state.replace_chat(counting.clone());
     let clock = ManualClock::at(T0 + HOUR);
     let state = testing::with_message_cache(state, dir.path(), clock).await;
-    state.message_cache.set_serve(true);
     let cache = state.message_cache.cache().expect("a cache is installed");
     let key = ChanKey::new(LEGACY, READ_CHANNEL);
     let now = T0 + HOUR;

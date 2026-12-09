@@ -16,17 +16,61 @@ How versions move (semver while below 1.0):
 - Release tags come later, with their own tooling. Until then, this file and
   the crate version are the record.
 
-## Upcoming
+## 0.3.0 — 2026-12-08
 
-### 0.3.0 (unreleased)
+What you get: the server always keeps its own copy of the messages it reads
+and always answers from it, for every token, and full history is gathered by
+default. There is no pass-through mode left to select.
 
-What you get: the history mode goes away and full history is simply what the
-page shows.
+The decoupling set — #2845, #2846 (deleting the mode), #2848 — and full
+history by default.
 
-The decoupling set — #2845, #2846 (deleting the mode), #2848 — and full history
-by default. Nothing here is released yet, and no version number moves until
-this work lands; its bump rides in its own change. When it lands, the entry
-will carry the upgrade note for the removed mode setting.
+**The saved-messages copy is always on** (#2846 delete-the-mode). The
+`[message_cache] enabled` and `serve` settings are removed. Every read the
+copy can answer is answered from it at once, whatever token asks; the check
+against the chat service happens behind the answer, under the server's own
+maintenance grant and its usual schedule and budgets, so read traffic cannot
+make the server fetch more often or fetch beyond the channels a token may
+read. Settings › Saved messages on this server loses its switch: Erase
+saved messages empties the copy and saving carries on in an empty one, and
+Try again appears only while something is troubled. On the wire,
+`PUT /api/v1/message-cache {enabled:false}` now means erase and
+`{enabled:true}` means try again; the status no longer carries `enabled`
+or `serve`, and gains `ephemeral` and `erase_pending`. The page ships in
+the binary, so page and server move together. The old refusals
+`message_cache_not_enabled` and the `config_disabled` / `switched_off`
+status reasons are retired; an erase the server cannot record answers 500
+`message_cache_erase_unsaved`.
+
+**Trouble degrades, it does not switch off.** If the copy's file cannot be
+opened, the server keeps the copy in memory only — Settings says so, and
+the copy is forgotten when the server restarts. The one exception is a
+file another copy of the server already holds: this copy then keeps no
+saved messages and reads everything live, rather than keeping a second,
+diverging copy. An erase that cannot finish at once is recorded and
+finished at the next start or the next Try again, before anything is
+served from the file; the status says an erase is still waiting. If the
+server cannot write the record beside its store, Settings says to erase
+again before restarting, because an unrecorded erase does not survive a
+restart. An explicit `message_cache.path` with no `storage.path` now
+opens the file cache (it was refused); its record lives beside the cache
+file, and changing the path carries a waiting erase with it.
+
+**Upgrading.** Replace the binary and restart; the cache migrates itself.
+An old configuration with `enabled = false` refuses to start, naming the
+setting: delete the line (saving is always on now), or use Erase saved
+messages when you want the copy gone. `serve` and `enabled = true` are
+accepted with one warning each and ignored; no `[message_cache]` table
+means the defaults. A deployment that had saving switched off under the
+old switch serves from its copy again after the upgrade: the old off
+marker is honoured once, as an erase, at the first start, and then
+cleared, so the copy refills from empty. Full history is the default
+walk: at the measured cost of about 43.8 MB per 10,000 messages, the
+256 MB ceiling holds roughly 58,000 messages with the oldest trimmed
+past it, and the walk reads at the usual paced background budgets. To
+keep only recent days instead, set `backfill = "recent"` (or `"off"`
+for no older-history walks; reads, the poller and re-listing still keep
+the copy current) and keep `max_days` at the retention you want.
 
 ## 0.2.0 — 2026-12-08
 

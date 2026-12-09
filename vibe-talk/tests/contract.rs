@@ -396,13 +396,14 @@ fn post_prefix(saved: Option<&str>, changeable: bool) -> VoicePostPrefix {
     }
 }
 
-/// The message cache's status, open and holding something, or switched off. `#208
-/// persistent-cache`.
+/// The message cache's status, open and holding something, or locked shut
+/// with an erase pending. `#208 persistent-cache`, `#2846`.
 fn message_cache_status(open: bool) -> MessageCacheStatus {
     MessageCacheStatus {
         available: open,
-        enabled: open,
-        reason: (!open).then_some("switched_off"),
+        reason: (!open).then_some("locked"),
+        ephemeral: false,
+        erase_pending: !open,
         bytes: if open { 1_048_576 } else { 0 },
         messages: if open { 1_200 } else { 0 },
         channels: if open { 3 } else { 0 },
@@ -1657,6 +1658,12 @@ fn samples() -> Value {
         "MessageCacheStatus": [
             to(&message_cache_status(true)),
             to(&message_cache_status(false)),
+            to(&MessageCacheStatus {
+                ephemeral: true,
+                erase_pending: false,
+                reason: Some("ephemeral_trouble"),
+                ..message_cache_status(true)
+            }),
         ],
         "MessageCacheRequest": [
             to(&MessageCacheRequest { enabled: false }),

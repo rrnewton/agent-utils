@@ -872,8 +872,8 @@ pub fn live_fed(state: &AppState, channel: &ChannelId) -> bool {
 /// The read is a detached task: it ends, and records what it read, whatever happens to the
 /// caller. The receiver turns `true` when it is over.
 ///
-/// `grant` is the authority of whoever asked: a caller's from [`FillGrant::for_caller`], `None`
-/// at read scope, or the server's own. Only the grant of the caller that starts the read is kept;
+/// `grant` is the server authority the read fills under, or `None` for
+/// a read that fills nothing (the test credential's). Only the grant of the caller that starts the read is kept;
 /// one that joins a read already running adds nothing to it.
 pub fn refresh(
     state: &AppState,
@@ -915,7 +915,7 @@ pub fn refresh_retrying(
 /// catch-up that had already answered. The failure starts the channel's
 /// [`RATE_LIMIT_BACKOFF`].
 fn gives_up_early(state: &AppState) -> bool {
-    state.message_cache.serve_enabled()
+    state.message_cache.cache_open()
 }
 
 /// How many times one claimed refresh re-reads after a transient failure, each after

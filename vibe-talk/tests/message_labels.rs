@@ -270,7 +270,6 @@ writable = true
     }
     let _ = reply;
     settled(&state).await;
-    state.message_cache.set_serve(true);
     Deployment {
         state,
         fake,

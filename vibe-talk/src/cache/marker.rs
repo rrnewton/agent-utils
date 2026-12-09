@@ -1,25 +1,19 @@
-//! The off switch and the registry of cache files: a `0600` JSON sidecar beside the store.
+//! The erase record and the registry of cache files: a `0600` JSON sidecar beside the store
+//! (or beside the cache file for an explicit path with no store, `#2846` W1).
 //!
-//! `<store path>.message-cache.json` holds whether the owner turned the cache off and when, every
-//! cache path this store's server has ever opened, and since when the configuration has had no
-//! `[message_cache]` table. It is deliberately NOT in the store: purging the store must not turn
-//! the cache back on, restoring an older copy of the store must not lose the switch, and none of
-//! this needs a store migration.
+//! `<anchor path>.message-cache.json` holds whether an erase is pending and when it was
+//! recorded, and every cache path this deployment's server has ever opened. It is deliberately
+//! NOT in the store: purging the store must not lose a pending erase, and none of this needs a
+//! store migration.
 //!
-//! Turning the cache off writes the marker FIRST and erases second, so a crash between the two
-//! still erases, at the next start ([`reconcile_at_start`]).
+//! An erase writes the pending record FIRST and erases second, so a crash between the two
+//! still erases, at the next start.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::{file, schema, CacheError, EraseReport, MessageCache};
-use crate::config::MessageCacheConfig;
-
-/// How long the configuration may go without a `[message_cache]` table before a cache file left
-/// from an earlier configuration is erased. Not at once: on a slow provider a refill takes days,
-/// and an overlay briefly missing is not a decision to throw it away.
-pub const ABSENT_GRACE_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+use super::{file, schema};
 
 /// The sidecar's contents.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,8 +28,25 @@ pub struct Sidecar {
     #[serde(default)]
     pub paths: Vec<PathBuf>,
     /// Since when the configuration has had no `[message_cache]` table, in local milliseconds.
+    /// Legacy: parsed for compatibility, never written (`#2846`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub absent_since_ms: Option<i64>,
+    /// An erase was asked for and not yet fully carried out (`#2846` D2): the
+    /// registered files are erased before anything is served from them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erase_pending: bool,
+    /// When the pending erase was recorded, in local milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub erase_pending_at_ms: Option<i64>,
+}
+
+impl Sidecar {
+    /// Whether an erase is owed: a pending erase, or the legacy off switch
+    /// read as one.
+    #[must_use]
+    pub fn erase_owed(&self) -> bool {
+        self.erase_pending || self.off
+    }
 }
 
 impl Sidecar {
@@ -58,6 +69,36 @@ pub fn sidecar_path(store_path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// What reading a sidecar found (`#2846` D2): parsed, absent, or damaged. A
+/// damaged sidecar keeps the safe reading — the owner's records cannot be
+/// understood, so what they may have asked to throw away is erased — but the
+/// caller must know it is damaged to preserve it aside before writing over it.
+#[derive(Debug)]
+pub enum Load {
+    /// Parsed (any legacy marker folded in).
+    Loaded(Sidecar),
+    /// No sidecar file stands there.
+    Missing,
+    /// A sidecar file stands there but does not parse.
+    Damaged,
+}
+
+/// Read a sidecar classified. Pure IO unreadability is an error, never a guess.
+///
+/// # Errors
+///
+/// When the file exists but cannot be read.
+pub fn load_classified(path: &Path) -> Result<Load, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(match serde_json::from_str(&text) {
+            Ok(sidecar) => Load::Loaded(sidecar),
+            Err(_) => Load::Damaged,
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Load::Missing),
+        Err(error) => Err(format!("cannot read {}: {}", path.display(), error.kind())),
+    }
+}
+
 /// Read the sidecar. A missing one is the default; one that cannot be parsed is read as OFF,
 /// because the safe reading of a damaged switch is the one that erases.
 ///
@@ -65,14 +106,75 @@ pub fn sidecar_path(store_path: &Path) -> PathBuf {
 ///
 /// When the file exists but cannot be read.
 pub fn load(path: &Path) -> Result<Sidecar, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Ok(serde_json::from_str(&text).unwrap_or(Sidecar {
+    Ok(match load_classified(path)? {
+        Load::Loaded(sidecar) => sidecar,
+        Load::Missing => Sidecar::default(),
+        Load::Damaged => Sidecar {
             off: true,
             ..Sidecar::default()
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Sidecar::default()),
-        Err(error) => Err(format!("cannot read {}: {}", path.display(), error.kind())),
-    }
+        },
+    })
+}
+
+/// Preserve a damaged sidecar aside for forensics: rename it with a
+/// `.damaged-<now_ms>` suffix, and say where it went.
+///
+/// # Errors
+///
+/// When the rename fails.
+pub fn preserve_damaged(path: &Path, now_ms: i64) -> Result<PathBuf, String> {
+    let aside = path.with_file_name(format!(
+        "{}.damaged-{now_ms}",
+        path.file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    ));
+    std::fs::rename(path, &aside)
+        .map_err(|e| format!("cannot preserve {}: {}", path.display(), e.kind()))?;
+    Ok(aside)
+}
+
+/// Record an erase as pending, crash-safely FIRST (`#2846` D2): the current
+/// cache path is registered in the same write, so a pending sidecar always
+/// satisfies the adoption registry criterion for its own path. A damaged
+/// sidecar is preserved aside and replaced.
+///
+/// # Errors
+///
+/// When the sidecar cannot be read, preserved, or written.
+pub fn write_pending(path: &Path, cache_path: &Path, now_ms: i64) -> Result<Sidecar, String> {
+    let mut sidecar = match load_classified(path)? {
+        Load::Loaded(sidecar) => sidecar,
+        Load::Missing => Sidecar::default(),
+        Load::Damaged => {
+            preserve_damaged(path, now_ms)?;
+            Sidecar::default()
+        }
+    };
+    sidecar.register(cache_path);
+    sidecar.off = false;
+    sidecar.off_at_ms = None;
+    sidecar.erase_pending = true;
+    sidecar.erase_pending_at_ms = Some(now_ms);
+    store(path, &sidecar)?;
+    Ok(sidecar)
+}
+
+/// Clear a pending erase after it was carried out, keeping the paths registry
+/// (and registering the current path in the same write).
+///
+/// # Errors
+///
+/// When the sidecar cannot be read or written.
+pub fn clear_pending(path: &Path, cache_path: &Path) -> Result<Sidecar, String> {
+    let mut sidecar = load(path)?;
+    sidecar.register(cache_path);
+    sidecar.off = false;
+    sidecar.off_at_ms = None;
+    sidecar.erase_pending = false;
+    sidecar.erase_pending_at_ms = None;
+    store(path, &sidecar)?;
+    Ok(sidecar)
 }
 
 /// Write the sidecar atomically: a `0600` temporary file, fsync, rename over the old one, fsync
@@ -105,39 +207,6 @@ pub fn store(path: &Path, sidecar: &Sidecar) -> Result<(), String> {
     std::fs::rename(&temporary, path).map_err(|e| fail("replace", e))?;
     file::sync_parent(path);
     Ok(())
-}
-
-/// What the configuration and the sidecar together say to do at startup.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StartupAction {
-    /// Open the cache.
-    Open,
-    /// Erase every cache file this server made, and open none.
-    EraseAll,
-    /// Open none, erase none: the table is absent and the grace period has not run out. Warn.
-    Leave,
-}
-
-/// Decide what startup does. `enabled = false` and the owner's off switch both erase; an absent
-/// table erases only once it has been absent for [`ABSENT_GRACE_MS`].
-#[must_use]
-pub fn startup_action(
-    config: Option<&MessageCacheConfig>,
-    sidecar: &Sidecar,
-    now_ms: i64,
-) -> StartupAction {
-    match config {
-        Some(config) if !config.enabled => StartupAction::EraseAll,
-        Some(_) if sidecar.off => StartupAction::EraseAll,
-        Some(_) => StartupAction::Open,
-        None if sidecar.off => StartupAction::EraseAll,
-        None => match sidecar.absent_since_ms {
-            Some(since) if now_ms.saturating_sub(since) >= ABSENT_GRACE_MS => {
-                StartupAction::EraseAll
-            }
-            _ => StartupAction::Leave,
-        },
-    }
 }
 
 /// Every cache file this server made that may still be on disk: each registered path, and each file
@@ -211,16 +280,37 @@ pub fn present_bytes(sidecar: &Sidecar, store_file: Option<&Path>) -> u64 {
 /// now is a cache file this code made (or the empty file it pre-creates, or nothing, leaving only
 /// working files), and no other process has it open. A registered path is only a record of where
 /// a cache WAS; something else may have been put there since, and is left alone.
-fn erase_one(path: &Path) -> u64 {
+/// What erasing one path found (`#2846` D2): a locked or failed path is
+/// skipped and keeps its erase pending; a foreign or absent one is done.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EraseOne {
+    /// Erased, this many bytes.
+    Erased(u64),
+    /// Nothing of ours stood there.
+    Absent,
+    /// Something else stands there; left alone, and done.
+    Foreign,
+    /// Another process holds it; skipped, its erase still pending.
+    Locked,
+    /// It could not be erased; its erase is still pending.
+    Failed,
+}
+
+/// Erase one cache file under its path lock, held through the unlink: a
+/// starter at the path during the erase sees Locked, never a half-erased
+/// file (`#2846` Z1).
+pub fn erase_one_report(path: &Path) -> EraseOne {
     match schema::read_header(path) {
         Ok(schema::Header::Ours | schema::Header::Empty) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // Working files may remain: erase them under the lock below.
+        }
         Ok(_) => {
             tracing::warn!(
                 path = %path.display(),
                 "a registered message cache path now holds something else; it is left alone"
             );
-            return 0;
+            return EraseOne::Foreign;
         }
         Err(error) => {
             tracing::warn!(
@@ -228,73 +318,67 @@ fn erase_one(path: &Path) -> u64 {
                 kind = ?error.kind(),
                 "a registered message cache path cannot be read; it is left alone"
             );
-            return 0;
+            return EraseOne::Failed;
         }
     }
-    let Ok(lock) = file::PathLock::acquire(path) else {
-        tracing::warn!(
-            path = %path.display(),
-            "a registered message cache is open in another process; it is left alone"
-        );
-        return 0;
+    let lock = match file::PathLock::acquire(path) {
+        Ok(lock) => lock,
+        Err(file::LockError::Held(_)) => {
+            tracing::warn!(
+                path = %path.display(),
+                "a registered message cache is open in another process; it is left alone"
+            );
+            return EraseOne::Locked;
+        }
+        Err(file::LockError::Io(error)) => {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "a registered message cache cannot be locked; it is left alone"
+            );
+            return EraseOne::Failed;
+        }
     };
     let bytes = file::unlink_family(path);
     let _ = std::fs::remove_file(file::lock_path(path));
     drop(lock);
-    bytes
-}
-
-/// What [`reconcile_at_start`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Reconciled {
-    /// What startup should do now.
-    pub action: StartupAction,
-    /// Bytes erased.
-    pub erased_bytes: u64,
-    /// When the action is [`StartupAction::Leave`], the bytes the files left from an earlier
-    /// configuration hold: present, and unused. Zero otherwise.
-    pub present_bytes: u64,
-    /// Whether the sidecar records the owner's "off".
-    pub off: bool,
-}
-
-/// Apply [`startup_action`]: erase when it says so, and keep `absent_since_ms` current.
-///
-/// # Errors
-///
-/// When the sidecar cannot be read or written.
-pub fn reconcile_at_start(
-    config: Option<&MessageCacheConfig>,
-    sidecar_file: &Path,
-    store_file: Option<&Path>,
-    now_ms: i64,
-) -> Result<Reconciled, String> {
-    let mut sidecar = load(sidecar_file)?;
-    let action = startup_action(config, &sidecar, now_ms);
-    let erased_bytes = if action == StartupAction::EraseAll {
-        erase_registered(&sidecar, store_file)
+    if path.exists() {
+        EraseOne::Failed
+    } else if bytes == 0 {
+        EraseOne::Absent
     } else {
-        0
-    };
-    let absent_since = match (config, action) {
-        (None, StartupAction::Leave) => Some(sidecar.absent_since_ms.unwrap_or(now_ms)),
-        _ => None,
-    };
-    if absent_since != sidecar.absent_since_ms {
-        sidecar.absent_since_ms = absent_since;
-        store(sidecar_file, &sidecar)?;
+        EraseOne::Erased(bytes)
     }
-    let present_bytes = if action == StartupAction::Leave {
-        present_bytes(&sidecar, store_file)
-    } else {
-        0
-    };
-    Ok(Reconciled {
-        action,
-        erased_bytes,
-        present_bytes,
-        off: sidecar.off,
-    })
+}
+
+fn erase_one(path: &Path) -> u64 {
+    match erase_one_report(path) {
+        EraseOne::Erased(bytes) => bytes,
+        _ => 0,
+    }
+}
+
+/// [`erase_registered_except`] with its skips named: the paths another
+/// instance holds or that could not be erased, whose pending erase stands.
+#[must_use]
+pub fn erase_registered_report(
+    sidecar: &Sidecar,
+    store_file: Option<&Path>,
+    except: Option<&Path>,
+) -> (u64, Vec<PathBuf>) {
+    let mut bytes = 0;
+    let mut skipped = Vec::new();
+    for path in candidates(sidecar, store_file) {
+        if except.is_some_and(|kept| kept == path.as_path()) {
+            continue;
+        }
+        match erase_one_report(&path) {
+            EraseOne::Erased(erased) => bytes += erased,
+            EraseOne::Locked | EraseOne::Failed => skipped.push(path),
+            EraseOne::Absent | EraseOne::Foreign => {}
+        }
+    }
+    (bytes, skipped)
 }
 
 /// Record `path` as a cache this server opens, BEFORE it is opened: a file the registry does not
@@ -304,104 +388,90 @@ pub fn reconcile_at_start(
 ///
 /// When the sidecar cannot be read or written; the caller then opens nothing.
 pub fn register(sidecar_file: &Path, path: &Path) -> Result<(), String> {
-    let mut sidecar = load(sidecar_file)?;
+    let mut sidecar = match load_classified(sidecar_file)? {
+        Load::Loaded(sidecar) => sidecar,
+        Load::Missing => Sidecar::default(),
+        Load::Damaged => {
+            // Never write over a damaged sidecar: preserve it aside first.
+            // The lifecycle honours the damage before registering, so this is
+            // the belt to its braces; the clock here only names the aside.
+            preserve_damaged(sidecar_file, crate::store::now_ms())?;
+            Sidecar::default()
+        }
+    };
     if sidecar.register(path) {
         store(sidecar_file, &sidecar)?;
     }
     Ok(())
 }
 
-/// The owner's "on": clear the marker, and register the path about to be opened, in one write.
-///
-/// # Errors
-///
-/// When the sidecar cannot be read or written; the caller then opens nothing.
-pub fn switch_on(sidecar_file: &Path, path: &Path) -> Result<(), String> {
-    let mut sidecar = load(sidecar_file)?;
-    sidecar.off = false;
-    sidecar.off_at_ms = None;
-    sidecar.register(path);
-    store(sidecar_file, &sidecar)
-}
-
-/// The owner's "off" with no cache open to erase: write the marker, and hand back the registry so
-/// the caller can erase what it names.
-///
-/// # Errors
-///
-/// When the sidecar cannot be read or written; the caller then erases nothing.
-pub fn mark_off(sidecar_file: &Path, now_ms: i64) -> Result<Sidecar, String> {
-    let mut sidecar = load(sidecar_file)?;
-    sidecar.off = true;
-    sidecar.off_at_ms = Some(now_ms);
-    store(sidecar_file, &sidecar)?;
-    Ok(sidecar)
-}
-
-/// The owner's "off": write the marker first, then erase the file and leave it closed.
-///
-/// # Errors
-///
-/// When the marker cannot be written; nothing is erased then, and the caller says so.
-pub fn switch_off(
-    cache: &MessageCache,
-    sidecar_file: &Path,
-    now_ms: i64,
-) -> Result<EraseReport, CacheError> {
-    let mut sidecar = load(sidecar_file).map_err(CacheError::Filesystem)?;
-    sidecar.off = true;
-    sidecar.off_at_ms = Some(now_ms);
-    sidecar.register(cache.path());
-    store(sidecar_file, &sidecar).map_err(CacheError::Filesystem)?;
-    cache.erase_file(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cache::MessageCache;
 
     #[test]
-    fn absent_is_not_off_and_off_wins_over_the_configuration() {
-        let on = MessageCacheConfig {
-            enabled: true,
-            ..MessageCacheConfig::default()
-        };
-        let off = MessageCacheConfig::default();
-        let clear = Sidecar::default();
-        let marked = Sidecar {
-            off: true,
+    fn an_erase_is_owed_by_a_pending_record_or_the_legacy_off_switch() {
+        assert!(!Sidecar::default().erase_owed());
+        let pending = Sidecar {
+            erase_pending: true,
+            erase_pending_at_ms: Some(5),
             ..Sidecar::default()
         };
-        assert_eq!(startup_action(Some(&on), &clear, 0), StartupAction::Open);
+        assert!(pending.erase_owed());
+        // A sidecar written by an older build: `off` alone, read as an
+        // erase owed (`#2846` D2).
+        let legacy: Sidecar =
+            serde_json::from_str(r#"{"off":true,"off_at_ms":7,"paths":["/x/c.sqlite3"]}"#)
+                .expect("legacy sidecar parses");
+        assert!(legacy.erase_owed());
+        assert_eq!(legacy.paths, [PathBuf::from("/x/c.sqlite3")]);
+    }
+
+    #[test]
+    fn a_pending_erase_is_written_first_registered_and_cleared_keeping_the_registry() {
+        let scratch = crate::testing::TempDir::new("cache-marker-pending");
+        let path = scratch.path().join("store.sqlite3.message-cache.json");
+        let cache_path = scratch.path().join("c.sqlite3");
+        // The legacy off switch standing in the file is folded into the
+        // pending record, never carried beside it.
+        store(
+            &path,
+            &Sidecar {
+                off: true,
+                off_at_ms: Some(1),
+                ..Sidecar::default()
+            },
+        )
+        .expect("store legacy");
+        let written = write_pending(&path, &cache_path, 42).expect("write pending");
+        assert!(written.erase_pending);
+        assert_eq!(written.erase_pending_at_ms, Some(42));
+        assert!(!written.off);
         assert_eq!(
-            startup_action(Some(&on), &marked, 0),
-            StartupAction::EraseAll
+            written.paths,
+            vec![cache_path.clone()],
+            "the pending write registers its path"
         );
+        assert_eq!(load(&path).expect("load"), written);
+        let cleared = clear_pending(&path, &cache_path).expect("clear pending");
+        assert!(!cleared.erase_owed());
         assert_eq!(
-            startup_action(Some(&off), &clear, 0),
-            StartupAction::EraseAll
-        );
-        assert_eq!(startup_action(None, &clear, 0), StartupAction::Leave);
-        assert_eq!(startup_action(None, &marked, 0), StartupAction::EraseAll);
-        let absent = Sidecar {
-            absent_since_ms: Some(1_000),
-            ..Sidecar::default()
-        };
-        assert_eq!(
-            startup_action(None, &absent, 1_000 + ABSENT_GRACE_MS - 1),
-            StartupAction::Leave
-        );
-        assert_eq!(
-            startup_action(None, &absent, 1_000 + ABSENT_GRACE_MS),
-            StartupAction::EraseAll
+            cleared.paths,
+            [cache_path],
+            "the registry survives the clear"
         );
     }
 
     #[test]
-    fn the_sidecar_is_written_atomically_0600_and_a_damaged_one_reads_as_off() {
+    fn the_sidecar_is_written_atomically_0600_and_a_damaged_one_reads_as_erase_owed() {
         let scratch = crate::testing::TempDir::new("cache-marker");
         let path = scratch.path().join("store.sqlite3.message-cache.json");
         assert_eq!(load(&path).expect("missing"), Sidecar::default());
+        assert!(matches!(
+            load_classified(&path).expect("classified"),
+            Load::Missing
+        ));
         let mut sidecar = Sidecar::default();
         assert!(sidecar.register(Path::new("/x/c.sqlite3")));
         assert!(!sidecar.register(Path::new("/x/c.sqlite3")));
@@ -416,7 +486,17 @@ mod tests {
             );
         }
         std::fs::write(&path, b"{not json").expect("damage");
-        assert!(load(&path).expect("load").off);
+        assert!(matches!(
+            load_classified(&path).expect("classified"),
+            Load::Damaged
+        ));
+        assert!(
+            load(&path).expect("load").erase_owed(),
+            "a damaged sidecar keeps the safe reading"
+        );
+        let aside = preserve_damaged(&path, 99).expect("preserve");
+        assert_eq!(std::fs::read(&aside).expect("aside kept"), b"{not json");
+        assert!(!path.exists());
         assert_eq!(
             sidecar_path(Path::new("/d/s.sqlite3")),
             PathBuf::from("/d/s.sqlite3.message-cache.json")
@@ -424,7 +504,7 @@ mod tests {
     }
 
     #[test]
-    fn erasing_registered_paths_leaves_a_foreign_file_and_an_open_cache_alone() {
+    fn erasing_registered_paths_reports_a_locked_skip_and_leaves_a_foreign_file_alone() {
         let scratch = crate::testing::TempDir::new("cache-marker-erase");
         let dir = scratch.path().join("c");
         file::ensure_private_dir(&dir).expect("dir");
@@ -438,8 +518,14 @@ mod tests {
         for path in [&foreign, &open_one, &stale] {
             sidecar.register(path);
         }
-        let erased = erase_registered(&sidecar, Some(&dir.join("s.sqlite3")));
+        let (erased, skipped) =
+            erase_registered_report(&sidecar, Some(&dir.join("s.sqlite3")), None);
         assert!(erased > 0);
+        assert_eq!(
+            skipped,
+            vec![open_one.clone()],
+            "the held file is named as skipped"
+        );
         assert_eq!(std::fs::read(&foreign).expect("kept"), b"their notes");
         assert!(
             open_one.exists(),
@@ -447,7 +533,17 @@ mod tests {
         );
         assert!(!stale.exists());
         assert!(!file::lock_path(&stale).exists());
+        assert_eq!(erase_one_report(&foreign), EraseOne::Foreign);
+        assert_eq!(
+            erase_one_report(&dir.join("nothing.sqlite3")),
+            EraseOne::Absent
+        );
         drop(cache);
+        assert!(matches!(
+            erase_one_report(&open_one),
+            EraseOne::Erased(bytes) if bytes > 0
+        ));
+        assert!(!open_one.exists());
     }
 
     #[test]
@@ -484,25 +580,5 @@ mod tests {
         assert_eq!(erase_registered(&Sidecar::default(), Some(&store)), left);
         assert!(!kept.exists());
         assert!(neighbour.exists(), "another store's cache was erased");
-    }
-
-    #[test]
-    fn an_absent_table_is_remembered_and_erases_only_after_the_grace_period() {
-        let scratch = crate::testing::TempDir::new("cache-absent");
-        let marker = scratch.path().join("m.json");
-        let first = reconcile_at_start(None, &marker, None, 5_000).expect("first");
-        assert_eq!(first.action, StartupAction::Leave);
-        assert_eq!((first.present_bytes, first.off), (0, false));
-        assert_eq!(load(&marker).expect("load").absent_since_ms, Some(5_000));
-        let later = reconcile_at_start(None, &marker, None, 6_000).expect("later");
-        assert_eq!(later.action, StartupAction::Leave);
-        assert_eq!(load(&marker).expect("load").absent_since_ms, Some(5_000));
-        let on = MessageCacheConfig {
-            enabled: true,
-            ..MessageCacheConfig::default()
-        };
-        let back = reconcile_at_start(Some(&on), &marker, None, 7_000).expect("back");
-        assert_eq!(back.action, StartupAction::Open);
-        assert_eq!(load(&marker).expect("load").absent_since_ms, None);
     }
 }

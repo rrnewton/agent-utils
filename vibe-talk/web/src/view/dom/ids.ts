@@ -480,11 +480,11 @@ export interface ElementById {
   "message-cache-confirm-no": HTMLButtonElement;
   "message-cache-confirm-text": HTMLParagraphElement;
   "message-cache-confirm-yes": HTMLButtonElement;
-  "message-cache-enabled": HTMLInputElement;
   "message-cache-erase": HTMLButtonElement;
   "message-cache-group": HTMLElement;
   "message-cache-help-days": HTMLSpanElement;
   "message-cache-help-megabytes": HTMLSpanElement;
+  "message-cache-retry": HTMLButtonElement;
   "message-cache-state": HTMLParagraphElement;
   "message-loading": HTMLSelectElement;
   "message-loading-state": HTMLParagraphElement;

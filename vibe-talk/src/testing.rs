@@ -611,6 +611,7 @@ pub struct TimelineChat {
     delta: Mutex<crate::threads::TimelineDelta>,
     hold: Mutex<Option<HoldGate>>,
     hold_recent: Mutex<Option<HoldGate>>,
+    hold_fetch: Mutex<Option<HoldGate>>,
     fail: Mutex<Option<crate::chat::ChatError>>,
     timeline_reads: std::sync::atomic::AtomicUsize,
 }
@@ -642,6 +643,7 @@ impl TimelineChat {
             delta: Mutex::new(crate::threads::TimelineDelta::default()),
             hold: Mutex::new(None),
             hold_recent: Mutex::new(None),
+            hold_fetch: Mutex::new(None),
             fail: Mutex::new(None),
             timeline_reads: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -671,6 +673,21 @@ impl TimelineChat {
     #[must_use]
     pub fn hold_next_recent(&self) -> HeldRead {
         Self::hold_next(&self.hold_recent)
+    }
+
+    /// Hold the next page or thread-message fetch (`fetch_page`,
+    /// `fetch_thread_message`) the same way.
+    #[must_use]
+    pub fn hold_next_fetch(&self) -> HeldRead {
+        Self::hold_next(&self.hold_fetch)
+    }
+
+    /// Drop every armed hold that no read has taken yet, so it cannot
+    /// hold a later test step's read.
+    pub fn disarm_holds(&self) {
+        let _ = lock(&self.hold).take();
+        let _ = lock(&self.hold_recent).take();
+        let _ = lock(&self.hold_fetch).take();
     }
 
     fn hold_next(slot: &Mutex<Option<HoldGate>>) -> HeldRead {
@@ -744,7 +761,9 @@ impl crate::chat::ChatClient for TimelineChat {
         before: Option<&crate::model::MessageId>,
         after: Option<&crate::model::MessageId>,
     ) -> Result<Vec<crate::model::Message>, crate::chat::ChatError> {
-        self.inner.fetch_page(channel, limit, before, after).await
+        let messages = self.inner.fetch_page(channel, limit, before, after).await?;
+        Self::held(&self.hold_fetch).await;
+        Ok(messages)
     }
 
     async fn fetch_recent_dated(
@@ -919,10 +938,13 @@ impl crate::chat::ChatClient for TimelineChat {
         thread_id: &str,
         message_id: &crate::model::MessageId,
     ) -> Result<crate::model::Message, crate::chat::ChatError> {
-        self.inner
+        let message = self
+            .inner
             .message(message_id)
             .filter(|m| Self::in_thread(m, thread_id))
-            .ok_or_else(|| crate::chat::ChatError::Refused("not in that thread".to_owned()))
+            .ok_or_else(|| crate::chat::ChatError::Refused("not in that thread".to_owned()))?;
+        Self::held(&self.hold_fetch).await;
+        Ok(message)
     }
 
     async fn post_message(
@@ -1859,16 +1881,16 @@ pub fn install_message_cache(
 ) -> Arc<crate::cache::MessageCache> {
     let search_text = Arc::new(crate::render::SearchText::from_config(&state.config));
     let options = || crate::cache::CacheOptions {
+        backing: crate::cache::Backing::File(
+            dir.join("message-cache").join("message-cache.sqlite3"),
+        ),
         // A directory of its own: the cache refuses one that other accounts can enter, which a
         // system temporary directory's children are.
         path: dir.join("message-cache").join("message-cache.sqlite3"),
         store_path: None,
         // The table's bounds, as a server's own start reads them (`#595 cache-full-history`: a
         // full history keeps every day).
-        limits: state.config.message_cache.as_ref().map_or_else(
-            crate::cache::Limits::default,
-            crate::cache::Limits::from_config,
-        ),
+        limits: crate::cache::Limits::from_config(&state.config.message_cache),
         search_text: search_text.clone(),
         clock: clock.clone(),
     };
@@ -1892,6 +1914,11 @@ pub fn install_message_cache(
         .message_cache
         .attach_summaries(crate::cache::orphans::Summaries::of(state));
     state.message_cache.install(Arc::clone(&cache));
+    crate::cache::lifecycle::Lifecycle::adopt(
+        &state.config,
+        &state.message_cache,
+        dir.join("message-cache").join("message-cache.sqlite3"),
+    );
     cache
 }
 

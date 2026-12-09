@@ -8715,10 +8715,13 @@ SCENES: tuple[Scene, ...] = (
                 "!window.__visible('screen-help')",
             ),
             (
-                # The throwaway server has no [message_cache] table, so client-config carries no
-                # status and the group stays as it is served: hidden. `#208 persistent-cache`.
-                "no saved-messages switch on a server with no message cache",
-                "!window.__visible('message-cache-group')",
+                # Saving is always on (`#2846 delete-the-mode`): the throwaway server has no
+                # [message_cache] table, which now means the defaults, so client-config carries
+                # the status and the group shows — with Erase, and no switch to turn off.
+                "the saved-messages group shows, with no switch to turn off",
+                "window.__visible('message-cache-group') "
+                "&& document.getElementById('message-cache-enabled') === null "
+                "&& !!document.getElementById('message-cache-erase')",
             ),
         ),
     ),
@@ -10615,8 +10618,8 @@ SCENES: tuple[Scene, ...] = (
             (
                 # THE layout claim: a folded entry is its heading alone, a full-size target, with the
                 # browser's triangle in front of it. An entry hidden with the feature it explains is
-                # not on the screen at all, so it is no heading to measure: `#208 persistent-cache`
-                # hides the one about saved messages on a server without a message cache, as here.
+                # not on the screen at all, so it is no heading to measure. Saving is always on
+                # (`#2846 delete-the-mode`), so the saved-messages entry is measured here too.
                 "every folded entry is one heading at least 44px tall, with its disclosure triangle",
                 "(() => { const folded = [...document.querySelectorAll('#screen-help details.help-entry')]"
                 ".filter((d) => !d.open && !d.hidden); "
@@ -10630,10 +10633,12 @@ SCENES: tuple[Scene, ...] = (
                 "document.getElementById('fold-help').textContent.trim() === 'Expand all'",
             ),
             (
-                # This throwaway server has no [message_cache] table, so Help has no entry about
-                # one: the page describes nothing the server lacks. `#208 persistent-cache`.
-                "no entry about saved messages on a server with no message cache",
-                "!window.__visible('help-message-cache')",
+                # Saving is always on (`#2846 delete-the-mode`): this throwaway server has no
+                # [message_cache] table, which now means the defaults, so Help carries the
+                # saved-messages entry, folded with the rest.
+                "the saved-messages entry stands folded with the rest",
+                "window.__visible('help-message-cache') "
+                "&& !document.getElementById('help-message-cache').open",
             ),
         ),
     ),

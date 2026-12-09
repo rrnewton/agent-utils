@@ -6,26 +6,20 @@
 import type { MessageCacheStatus } from "../../contract/index.ts";
 import { SERVER_CACHE_NO_AGE_LIMIT, nounCount } from "../notices/index.ts";
 
-/** The switches the group sends: on, off (which erases), and erase (which carries on). */
-type ServerCacheAct = "on" | "off" | "erase";
+/** The acts the group sends: erase (which empties the copy), and retry (which re-attempts what is troubled). */
+type ServerCacheAct = "erase" | "retry";
 
 /** What the line says while a request is out. */
 const SERVER_CACHE_SENDING: { readonly [act in ServerCacheAct]: string } = Object.freeze({
-  on: "Turning it on…",
-  off: "Turning it off and erasing its file…",
-  erase: "Erasing its file…",
+  erase: "Erasing the saved messages…",
+  retry: "Trying again…",
 });
 
-/** The question before each erasing act, and its two buttons. */
-const SERVER_CACHE_ASK: { readonly [act in "off" | "erase"]: { readonly ask: (what: string) => string; readonly yes: string; readonly no: string } } =
+/** The question before erasing, and its two buttons. */
+const SERVER_CACHE_ASK: { readonly [act in "erase"]: { readonly ask: (what: string) => string; readonly yes: string; readonly no: string } } =
   Object.freeze({
-    off: {
-      ask: (what: string) => `Turn saving off and erase ${what} now?`,
-      yes: "Turn off and erase",
-      no: "Keep saving",
-    },
     erase: {
-      ask: (what: string) => `Erase ${what} now? Saving carries on in an empty file.`,
+      ask: (what: string) => `Erase ${what} now? Saving carries on in an empty copy.`,
       yes: "Erase now",
       no: "Keep them",
     },

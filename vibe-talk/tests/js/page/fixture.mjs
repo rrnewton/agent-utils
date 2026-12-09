@@ -1970,7 +1970,6 @@ function voicePostPrefixView(fields = {}) {
 function messageCacheStatus(fields = {}) {
   const status = {
     available: true,
-    enabled: true,
     bytes: 3 * 1024 * 1024 + 400 * 1024,
     messages: 1200,
     channels: 3,
@@ -4267,10 +4266,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         }
         return json(200, page.voicePostPrefix);
       }
-      // `#208 persistent-cache`. The owner's switch for the server's saved messages, as a small model
-      // of `cache::lifecycle`: off erases and stays off; on opens an empty file, and is refused where
-      // the configuration turns the cache off; erase empties an open file and stays on. Each answers
-      // the status it left, as the server does.
+      // `#208 persistent-cache`, `#2846 delete-the-mode`. Saving is always on, as a small model of
+      // `cache::lifecycle`: erase (PUT {enabled:false} or DELETE) empties the copy and clears a
+      // waiting erase; Try again (PUT {enabled:true}) re-attempts the troubled side — a copy kept
+      // in memory only opens its file, a locked copy stays locked — and answers the status it
+      // left, as the server does.
       if (String(path) === "/api/v1/message-cache") {
         const method = (options && options.method) || "GET";
         const body = options && options.body !== undefined ? JSON.parse(options.body) : null;
@@ -4281,19 +4281,16 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         }
         const now = page.messageCache || messageCacheStatus();
         const empty = { bytes: 0, messages: 0, channels: 0, oldest_covered: undefined };
-        if (method === "PUT" && body.enabled === false) {
-          const reason = now.reason === "config_disabled" ? "config_disabled" : "switched_off";
-          page.messageCache = messageCacheStatus({ ...now, ...empty, available: false, enabled: false, reason });
+        if ((method === "PUT" && body.enabled === false) || method === "DELETE") {
+          page.messageCache = messageCacheStatus({ ...now, ...empty, erase_pending: undefined });
         } else if (method === "PUT") {
-          if (now.reason === "config_disabled") {
-            return json(409, {
-              error: "message_cache_not_enabled",
-              detail: "the server's configuration turns the message cache off; only the operator can turn it on",
-            });
+          if (now.reason === "locked" || now.reason === "sqlite_unsupported") {
+            page.messageCache = messageCacheStatus({ ...now, ...empty, erase_pending: undefined });
+          } else if (now.ephemeral) {
+            page.messageCache = messageCacheStatus({ ...now, ...empty, available: true, ephemeral: undefined, erase_pending: undefined, reason: undefined });
+          } else {
+            page.messageCache = messageCacheStatus({ ...now, erase_pending: undefined });
           }
-          page.messageCache = messageCacheStatus({ ...now, ...empty, available: true, enabled: true, reason: undefined });
-        } else if (method === "DELETE" && now.available) {
-          page.messageCache = messageCacheStatus({ ...now, ...empty });
         }
         return json(200, page.messageCache || now);
       }

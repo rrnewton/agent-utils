@@ -7,16 +7,14 @@
 // switch, it is drawn from client-config and redrawn from what each PUT or DELETE answered, never from
 // the click.
 //
-//   * SHOWN ONLY WHERE THE SERVER REPORTS IT. A server whose configuration has no [message_cache]
-//     table sends no status, and no server sends one to a read token, which cannot switch it. The
-//     page hides it from anything but a write token as well, so a status that reached one anyway
-//     shows nothing. The help entry is hidden with the group.
-//   * BOTH ERASING ACTS ASK FIRST. Unticking turns saving off and erases the file; Erase empties it
-//     and carries on. Each puts its question in `#message-cache-confirm`, the box goes on showing
-//     what the server holds until the answer, and only the question's own button sends. Keep sends
-//     nothing at all.
-//   * TURNING IT ON SENDS AT ONCE: it erases nothing. The server refuses it where its own
-//     configuration turns the cache off — the operator's word wins — and the line says why.
+//   * SHOWN ONLY WHERE THE SERVER REPORTS IT. No server sends a status to a read token, which
+//     cannot act on it. The page hides it from anything but a write token as well, so a status
+//     that reached one anyway shows nothing. The help entry is hidden with the group.
+//   * SAVING IS ALWAYS ON (`#2846 delete-the-mode`): there is no switch to turn off. Erase asks
+//     first, in `#message-cache-confirm`, and only its own button sends; Keep sends nothing at
+//     all. Try again sends at once — it asks the server to re-attempt what is troubled (open
+//     the file, finish a waiting erase) and erases nothing itself. Both acts redraw from what
+//     the server answered, never from the click.
 
 import type { Contract, MessageCacheStatus } from "../../contract/index.ts";
 import { serverCacheErases, serverCacheLine } from "../../present/notices/index.ts";
@@ -54,10 +52,10 @@ export interface ServerCache {
   holdsWholeHistory(): boolean;
   /** Take down what client-config said: the status, or null when it carries none. */
   apply(status: MessageCacheStatus | null | undefined): void;
-  /** The switch, as the owner's finger left it: on sends at once, off asks first. */
-  switched(): Promise<void>;
-  /** Ask before an act that erases the file, and wait for the answer at the safe button. */
-  ask(act: "off" | "erase"): void;
+  /** Ask the server to re-attempt what is troubled: sends at once, erases nothing itself. */
+  retry(): Promise<void>;
+  /** Ask before erasing, and wait for the answer at the safe button. */
+  ask(act: "erase"): void;
   /** The answer to the question: its own button sends; Keep sends nothing and goes back where it asked. */
   answer(yes: boolean): Promise<void>;
 }
@@ -66,10 +64,10 @@ export interface ServerCache {
 export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
   /** The status as the server last reported it, or null when it reports none. */
   let serverCache: MessageCacheStatus | null = null;
-  /** What is on its way to the server — "on", "off" or "erase" — or null, so a second press cannot race it. */
+  /** What is on its way to the server — "erase" or "retry" — or null, so a second press cannot race it. */
   let serverCacheSending: ServerCacheAct | null = null;
-  /** The erasing act the owner is being asked about — "off" or "erase" — or null. */
-  let serverCacheAsking: "off" | "erase" | null = null;
+  /** Whether the owner is being asked about erasing. */
+  let serverCacheAsking: "erase" | null = null;
 
   /**
    * Draw the group, the limits in its help entry, and any question, from `serverCache`. `note` leads
@@ -90,18 +88,19 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
     deps.lookup("message-cache-help-days").textContent = serverCacheKeepsWords(status);
     deps.lookup("message-cache-help-megabytes").textContent = `${status.max_megabytes} MB`;
     const busy = serverCacheSending !== null;
-    const box = deps.lookup("message-cache-enabled") as HTMLInputElement;
-    // Ticked while the server says it is on, the question about turning it off included: nothing has
-    // changed until the owner answers.
-    box.checked = status.enabled;
-    box.disabled = busy || status.reason === "config_disabled";
     (deps.lookup("message-cache-erase") as HTMLButtonElement).disabled = busy || !status.available;
+    // Try again is offered exactly where something is troubled: no copy open, a copy kept in
+    // memory only, or an erase still waiting to finish.
+    const troubled = !status.available || status.ephemeral === true || status.erase_pending === true;
+    const retry = deps.lookup("message-cache-retry") as HTMLButtonElement;
+    retry.disabled = busy;
     const line = busy ? SERVER_CACHE_SENDING[serverCacheSending as ServerCacheAct] : serverCacheLine(status);
     deps.lookup("message-cache-state").textContent = note ? `${note} ${line}` : line;
     const asking = busy ? null : serverCacheAsking;
     deps.lookup("message-cache-confirm").hidden = asking === null;
-    // While a question is up its own two buttons are the way on; a third that erases would blur it.
+    // While a question is up its own two buttons are the way on; a third act would blur it.
     deps.lookup("message-cache-erase").hidden = asking !== null;
+    retry.hidden = asking !== null || !troubled;
     if (asking !== null) {
       const words = SERVER_CACHE_ASK[asking];
       deps.lookup("message-cache-confirm-text").textContent = words.ask(serverCacheErases(status));
@@ -110,15 +109,15 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
     }
   }
 
-  function ask(act: "off" | "erase"): void {
+  function ask(act: "erase"): void {
     if (serverCache === null || serverCacheSending !== null) return;
-    if (act === "erase" && !serverCache.available) return;
+    if (!serverCache.available) return;
     serverCacheAsking = act;
     render();
     deps.lookup("message-cache-confirm-no").focus();
   }
 
-  /** Send one switch, then draw what the server says it LEFT; on failure, what it last said, and why. */
+  /** Send one act, then draw what the server says it LEFT; on failure, what it last said, and why. */
   async function send(act: ServerCacheAct): Promise<void> {
     if (serverCacheSending !== null) return;
     serverCacheSending = act;
@@ -128,7 +127,7 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
       status = await deps.decoded(
         "MessageCacheStatus",
         "/api/v1/message-cache",
-        act === "erase" ? { method: "DELETE" } : { method: "PUT", body: { enabled: act === "on" } }
+        act === "erase" ? { method: "DELETE" } : { method: "PUT", body: { enabled: true } }
       );
     } catch (error) {
       serverCacheSending = null;
@@ -144,20 +143,16 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
     open: () => Boolean(serverCache && serverCache.available),
     holdsWholeHistory: () => serverHoldsWholeHistory(serverCache),
     apply(status) {
-      serverCache = status && typeof status.enabled === "boolean" ? status : null;
+      serverCache = status && typeof status.available === "boolean" ? status : null;
       serverCacheAsking = null;
       render();
-      // `#602 history-settings-and-limits`. The channel box's history follows whether a file is open.
+      // `#602 history-settings-and-limits`. The channel box's history follows whether a copy is open.
       deps.renderHistory();
     },
-    async switched() {
+    async retry() {
       if (serverCache === null) return;
-      if ((deps.lookup("message-cache-enabled") as HTMLInputElement).checked) {
-        serverCacheAsking = null;
-        await send("on");
-        return;
-      }
-      ask("off");
+      serverCacheAsking = null;
+      await send("retry");
     },
     ask,
     async answer(yes) {
@@ -165,7 +160,7 @@ export function mountServerCache(deps: ServerCacheDependencies): ServerCache {
       serverCacheAsking = null;
       if (!yes || act === null) {
         render();
-        deps.lookup(act === "erase" ? "message-cache-erase" : "message-cache-enabled").focus();
+        deps.lookup("message-cache-erase").focus();
         return;
       }
       await send(act);

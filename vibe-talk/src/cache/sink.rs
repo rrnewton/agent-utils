@@ -162,7 +162,7 @@
 //! refused.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -243,10 +243,6 @@ struct State {
     identities: Mutex<Identities>,
     /// What the shadow has counted, and how far its evaluations have got.
     shadow: Arc<ShadowProgress>,
-    /// Whether reads may be answered from the cache (`[message_cache] serve`): set by
-    /// [`super::lifecycle::start`] from the configuration, and by a test that installs a cache
-    /// itself. `false` is "fill and measure, answer nothing". `#384 cache-serve`.
-    serve: AtomicBool,
     /// How many bounded pin scans (`#2812`) have run: the observable that a page with no
     /// pins makes no pin read.
     bang_pin_scans: AtomicU64,
@@ -395,14 +391,18 @@ impl Verification {
 /// keys, and words this server chooses: never a channel id, a message id or text.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct CacheReport {
-    /// Whether a cache file is open.
+    /// Whether a cache is open.
     pub available: bool,
-    /// Whether the configuration enables the cache and the owner has not turned it off.
-    pub enabled: bool,
-    /// Why no cache is open, when none is: `config_disabled`, `switched_off`, or a code saying
-    /// what failed.
+    /// Why no cache is open, or why an open one is degraded: a code saying
+    /// what failed (`locked`, `ephemeral_trouble`, `switch_unwritable`, …).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'static str>,
+    /// Whether the open cache is kept in memory only (`#2846`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
+    /// Whether an erase is pending (`#2846` D2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub erase_pending: bool,
     /// Bytes the file occupies, its working files included.
     pub bytes: u64,
     /// Messages the file holds.
@@ -847,7 +847,7 @@ impl Fill {
     /// Offer one change from the live feed, observed when the fill began: the poller's, when the
     /// fill was begun for it, and otherwise an adapter's ([`observe::PushedBy`]).
     pub fn offer_push(self, live: &LiveMessage) {
-        let by = if self.grant.server_fill() == Some(ServerFill::Poller) {
+        let by = if self.grant.server_fill() == ServerFill::Poller {
             observe::PushedBy::Poller
         } else {
             observe::PushedBy::Adapter
@@ -1021,6 +1021,16 @@ impl Shadowed {
             task.answered_by(shadow::Answered::Upstream);
             let enqueued = task.cache.upgrade().map(|cache| cache.enqueued_seq());
             (*task).settle(Some((upstream, enqueued)));
+        }
+    }
+
+    /// Hand this evaluation to the read running behind a cache-first
+    /// answer: compared with that read's answer when it lands, as a
+    /// served answer's is (`#2846`).
+    #[must_use]
+    pub fn into_pending(mut self) -> PendingServe {
+        PendingServe {
+            task: self.task.take(),
         }
     }
 
@@ -2182,18 +2192,12 @@ impl Sink {
         let _ = self.lifecycle.set(lifecycle);
     }
 
-    /// Say whether reads may be answered from the cache (`[message_cache] serve`): set by
-    /// [`super::lifecycle::start`] from the configuration, and by a test that installs a cache
-    /// itself. `#384 cache-serve`.
-    pub fn set_serve(&self, serve: bool) {
-        self.state.serve.store(serve, Ordering::SeqCst);
-    }
-
-    /// Whether reads may be answered from the cache. A cache must also be open behind the sink;
-    /// [`Sink::try_serve`] checks both. `#384 cache-serve`.
+    /// Whether a cache is open behind the sink (a file, or the ephemeral
+    /// copy): what the branches that used to ask whether serving was on
+    /// ask now (`#2846 serve-off-upstream-first`).
     #[must_use]
-    pub fn serve_enabled(&self) -> bool {
-        self.state.serve.load(Ordering::SeqCst)
+    pub fn cache_open(&self) -> bool {
+        self.cache().is_some_and(|cache| cache.is_open())
     }
 
     /// Since when every change `route`'s channel's live feed offered has reached the file, for
@@ -2561,10 +2565,20 @@ impl Sink {
             .unwrap_or_else(|p| p.into_inner()) = Some(index);
     }
 
-    /// [`Sink::begin`] under the grant a request's caller holds: none at read scope.
+    /// [`Sink::begin`] for a foreground read: under the server's
+    /// refresher grant, whatever the caller's scope — the channel is the
+    /// request's own, token-checked by `allowed()` before the read, and
+    /// `begin` re-verifies account and route. The test credential mints
+    /// none: its reads fill nothing (`#2846 serve-off-upstream-first`).
     #[must_use]
-    pub fn begin_for(&self, caller: crate::auth::Scope, channel: &ChannelId) -> Option<Fill> {
-        FillGrant::for_caller(caller).and_then(|grant| self.begin(&grant, channel))
+    pub fn begin_foreground(
+        &self,
+        caller: crate::auth::Scope,
+        channel: &ChannelId,
+    ) -> Option<Fill> {
+        (caller != crate::auth::Scope::TestRead)
+            .then(|| self.begin(&FillGrant::server(ServerFill::Refresher), channel))
+            .flatten()
     }
 
     /// Offer one change the live hub is publishing to `channel`, from `producer`: the poller, or
@@ -2629,12 +2643,8 @@ impl Sink {
         let consumer = ask.consumer();
         let progress = &self.state.shadow;
         let cache = self.cache().filter(|cache| cache.is_open());
-        // No cache and no table: nothing is looked at, nothing counted.
-        if cache.is_none()
-            && !self
-                .lifecycle()
-                .is_some_and(|lifecycle| lifecycle.configured())
-        {
+        // No cache and no lifecycle behind the sink: nothing is counted.
+        if cache.is_none() && !self.lifecycle().is_some() {
             return None;
         }
         let (route, armed) = {
@@ -2670,27 +2680,52 @@ impl Sink {
         let noted = (chan.clone(), query.scope().cloned());
         let target = cache.enqueued_seq();
         let weak = Arc::downgrade(&cache);
-        drop(cache);
         progress.begun.fetch_add(1, Ordering::SeqCst);
-        let reading = Arc::clone(progress);
-        let reads = weak.clone();
         let began = Instant::now();
-        let evaluated = runtime.spawn_blocking(move || {
-            let barrier = barrier(&reads, target, shadow::BARRIER);
-            let evaluated = reads.upgrade().map_or_else(Evaluated::off, |cache| {
-                let dropped_ms = cache.last_drop_ms(&chan);
-                let read = cache.shadow_view(&chan, &query);
-                Evaluated {
+        // Pin the snapshot now, before any read this ask starts can
+        // fill (`#2846`): with the barrier already met — the usual
+        // case — the view read here is as of the ask, and no behind
+        // fill can land in it and count the evaluation late. A writer
+        // still behind the barrier keeps the blocking evaluation,
+        // which waits it out and pins after.
+        let (evaluated_now, evaluated_task) = if cache.barrier_to_blocking(target, Duration::ZERO) {
+            let dropped_ms = cache.last_drop_ms(&chan);
+            let applied_after = cache.applied_seq();
+            let read = cache.shadow_view(&chan, &query);
+            progress.read.fetch_add(1, Ordering::SeqCst);
+            (
+                Some(Evaluated {
                     read,
-                    barrier,
+                    barrier: true,
                     dropped_ms,
-                    applied_after: cache.applied_seq(),
+                    applied_after,
                     read_took: began.elapsed(),
-                }
+                }),
+                None,
+            )
+        } else {
+            let reading = Arc::clone(progress);
+            let reads = weak.clone();
+            let task = runtime.spawn_blocking(move || {
+                let barrier = barrier(&reads, target, shadow::BARRIER);
+                let evaluated = reads.upgrade().map_or_else(Evaluated::off, |cache| {
+                    let dropped_ms = cache.last_drop_ms(&chan);
+                    let applied_after = cache.applied_seq();
+                    let read = cache.shadow_view(&chan, &query);
+                    Evaluated {
+                        read,
+                        barrier,
+                        dropped_ms,
+                        applied_after,
+                        read_took: began.elapsed(),
+                    }
+                });
+                reading.read.fetch_add(1, Ordering::SeqCst);
+                evaluated
             });
-            reading.read.fetch_add(1, Ordering::SeqCst);
-            evaluated
-        });
+            (None, Some(task))
+        };
+        drop(cache);
         Some(Shadowed {
             task: Some(Box::new(ShadowTask {
                 ask,
@@ -2705,8 +2740,8 @@ impl Sink {
                 asked_ms,
                 began,
                 answered: None,
-                reading: Some(evaluated),
-                evaluated: None,
+                reading: evaluated_task,
+                evaluated: evaluated_now,
                 progress: Arc::clone(progress),
                 cache: weak,
             })),
@@ -2718,7 +2753,7 @@ impl Sink {
     /// and only it, never both for one ask: it begins the ask's one evaluation, awaits it for
     /// at most [`SERVE_WAIT`], and decides by the same rule the shadow counts by.
     ///
-    /// [`ServeOutcome::Served`] only when serving is on ([`Sink::serve_enabled`]), the ask is
+    /// [`ServeOutcome::Served`] only when the ask is
     /// one this milestone may answer ([`shadow::serve_eligible`]), the channel's provider's
     /// account has been checked against the file in this process (rows read as one account are
     /// never handed back as another's, verified again after the snapshot read, in case either
@@ -2738,9 +2773,6 @@ impl Sink {
         ask: Ask,
         live_fed: impl FnOnce() -> bool,
     ) -> ServeOutcome {
-        if !self.serve_enabled() {
-            return ServeOutcome::NotServed(self.shadow(channel, ask, live_fed));
-        }
         // The gates that do not need the snapshot, checked again after it is read: what may
         // change under the evaluation may not slip a serve past them.
         let gated = |sink: &Self| {
@@ -2823,9 +2855,6 @@ impl Sink {
                 .cache()
                 .filter(|cache| cache.is_open())
                 .ok_or(SearchRefusal::NoCache)?;
-            if !sink.serve_enabled() {
-                return Err(SearchRefusal::ServeOff);
-            }
             let route = sink
                 .state
                 .routes()
@@ -2885,9 +2914,6 @@ impl Sink {
             .cache()
             .filter(|cache| cache.is_open())
             .ok_or(SearchRefusal::NoCache)?;
-        if !self.serve_enabled() {
-            return Err(SearchRefusal::ServeOff);
-        }
         let route = self
             .state
             .routes()
@@ -2921,7 +2947,7 @@ impl Sink {
     /// upstream would say now; this answers with whatever the cache holds of the scope, however
     /// old, and the caller says so on the page it builds (`refresh_failed`, `as_of`, and no
     /// `settled_below_ms`, so nothing a page holds is taken for deleted by being absent from it).
-    /// Every gate that is not about freshness still holds: serving is on, the channel is routed,
+    /// Every gate that is not about freshness still holds: the channel is routed,
     /// its provider's account has been checked against the file in this process (again after the
     /// read), the scope is not blocked (access in doubt or lost, an erase pending), and a text a
     /// push brought that no read has proven whole is left out.
@@ -2941,9 +2967,6 @@ impl Sink {
     /// answered with the root as Main holds it, alone or ahead of every reply its record counts,
     /// so a thread whose replies Slack will not give out yet still has something to answer with.
     pub async fn stale_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<StaleTimeline> {
-        if !self.serve_enabled() {
-            return None;
-        }
         let Ask::Timeline {
             view, limit: asked, ..
         } = ask
@@ -3098,16 +3121,13 @@ impl Sink {
     }
 
     /// Whether `ask`'s scope may be answered with a dated empty page ([`MissTimeline`]):
-    /// the identity and access gates [`Self::stale_timeline`] keeps all pass — serving on,
+    /// the identity and access gates [`Self::stale_timeline`] keeps all pass —
     /// the channel routed, its account checked (again after the read), the scope readable
     /// and not blocked — and the scope holds nothing a stale answer may hand back. A gate
     /// failure is `None`: the read keeps today's path, where upstream's answer (or its
     /// refusal) decides, so a doubt about identity or access is never masked as an empty
     /// page. `#2848 cache-miss-at-once`.
     pub async fn miss_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<MissTimeline> {
-        if !self.serve_enabled() {
-            return None;
-        }
         let Ask::Timeline {
             view, limit: asked, ..
         } = ask
@@ -3201,7 +3221,7 @@ impl Sink {
         thread: &str,
         limit: usize,
     ) -> Option<(Option<ThreadRecord>, Vec<super::CachedMessage>)> {
-        if !self.serve_enabled() || thread.is_empty() {
+        if thread.is_empty() {
             return None;
         }
         let route_of = |sink: &Self| {
@@ -3256,9 +3276,6 @@ impl Sink {
         limit: usize,
         excluded: Vec<String>,
     ) -> Option<super::LayoutAnswer> {
-        if !self.serve_enabled() {
-            return None;
-        }
         let route_of = |sink: &Self| {
             let routes = sink.state.routes();
             routes
@@ -3476,9 +3493,6 @@ impl Sink {
         limit: usize,
         before: Option<(i64, String)>,
     ) -> Option<super::PinnedThreads> {
-        if !self.serve_enabled() {
-            return None;
-        }
         let (key, shape) = {
             let routes = self.state.routes();
             let route = routes
@@ -3541,9 +3555,7 @@ impl Sink {
     /// vibe-talk-all-view-older-load-stuck`.
     #[must_use]
     pub fn relist_view(&self, channel: &ChannelId, view: TimelineView) -> Option<TimelineView> {
-        if !self.serve_enabled() {
-            return None;
-        }
+        let _open = self.cache().filter(|cache| cache.is_open())?;
         let routes = self.state.routes();
         let route = routes
             .fills
@@ -3578,9 +3590,6 @@ impl Sink {
         (at_ms, id): (i64, &str),
         newer_cap: usize,
     ) -> Option<HeldBelow> {
-        if !self.serve_enabled() {
-            return None;
-        }
         let Ask::Timeline { view, limit, .. } = ask else {
             return None;
         };
@@ -3734,7 +3743,7 @@ impl Sink {
     /// whatever their dates. Discord's All, which no page from the file answers, is the message
     /// alone ([`around_scope`]).
     ///
-    /// Under the gates [`Self::held_below`] keeps that are not about the claims: serving on, the
+    /// Under the gates [`Self::held_below`] keeps that are not about the claims: the
     /// channel routed with its provider's account checked against the file before and after the
     /// read, the scopes read not blocked, and no text a push brought that no read has proven
     /// whole. [`HeldAround::unheld`] when any fails, or when the file does not hold the message in
@@ -3747,7 +3756,7 @@ impl Sink {
         id: &str,
         counts: (usize, usize),
     ) -> HeldAround {
-        if !self.serve_enabled() || matches!(view, TimelineView::Thread | TimelineView::Threads) {
+        if matches!(view, TimelineView::Thread | TimelineView::Threads) {
             return HeldAround::unheld();
         }
         let route_of = |sink: &Self| {
@@ -3789,7 +3798,7 @@ impl Sink {
     /// preparation (`#622 cache-first-reads`): each carrying the observation that set it,
     /// unstamped and unmarked as the cache holds it. In a thread, only its root and its replies.
     ///
-    /// Under the gates [`Self::stale_timeline`] keeps, which are not about freshness: serving on,
+    /// Under the gates [`Self::stale_timeline`] keeps, which are not about freshness:
     /// the channel routed, its provider's account checked against the file in this process (again
     /// after the read), the message's scope not blocked, and no text a push brought that no read
     /// has proven whole. What the cache holds of a message is what the page shows of it: live
@@ -3800,7 +3809,7 @@ impl Sink {
         thread: Option<&str>,
         ids: &[String],
     ) -> HashMap<String, Message> {
-        if !self.serve_enabled() || ids.is_empty() {
+        if ids.is_empty() {
             return HashMap::new();
         }
         let route_of = |sink: &Self| {
@@ -3903,7 +3912,7 @@ impl Sink {
     pub async fn report(&self) -> Option<CacheReport> {
         let lifecycle = self.lifecycle();
         let behind = self.cache();
-        if !lifecycle.is_some_and(|lifecycle| lifecycle.configured()) && behind.is_none() {
+        if lifecycle.is_none() && behind.is_none() {
             return None;
         }
         let open = behind.filter(|cache| cache.is_open());
@@ -3944,8 +3953,14 @@ impl Sink {
         let covered_days = (covered_ms as f64 / 86_400.0).round() / 1_000.0;
         Some(CacheReport {
             available,
-            enabled: lifecycle.map_or(available, |lifecycle| lifecycle.enabled()),
-            reason: lifecycle.and_then(|lifecycle| lifecycle.reason(available)),
+            reason: lifecycle.and_then(|lifecycle| {
+                lifecycle.reason(
+                    available,
+                    self.cache().is_some_and(|cache| cache.is_ephemeral()),
+                )
+            }),
+            ephemeral: self.cache().is_some_and(|cache| cache.is_ephemeral()),
+            erase_pending: lifecycle.is_some_and(|lifecycle| lifecycle.erase_pending()),
             bytes,
             messages: counts.messages,
             channels: counts.channels,
@@ -3981,7 +3996,7 @@ impl Sink {
         };
         tracing::info!(
             available = report.available,
-            enabled = report.enabled,
+            ephemeral = report.ephemeral,
             bytes = report.bytes,
             messages = report.messages,
             channels = report.channels,
@@ -4652,8 +4667,6 @@ mod tests {
     fn a_sink_that_is_off_begins_no_fill_under_any_grant() {
         let sink = Sink::off();
         let channel = ChannelId("1000000000000000001".to_owned());
-        let caller = FillGrant::for_caller(Caller::Write).expect("write scope may fill");
-        assert!(sink.begin(&caller, &channel).is_none());
         for kind in ServerFill::ALL {
             assert!(
                 sink.begin(&FillGrant::server(kind), &channel).is_none(),
@@ -4688,7 +4701,7 @@ mod tests {
         // but deletions.
         assert!(!sink.is_armed());
         assert!(!sink
-            .begin_for(Caller::Write, &read)
+            .begin_foreground(Caller::Write, &read)
             .expect("a fill of deletions alone")
             .writes_rows());
         assert!(cache.barrier_blocking(Duration::from_secs(10)));
@@ -4703,14 +4716,24 @@ mod tests {
         );
         assert!(sink.identities_verified(WAIT).await);
         let fill = sink
-            .begin_for(Caller::Write, &read)
+            .begin_foreground(Caller::Write, &read)
             .expect("an armed sink fills");
         assert!(fill.writes_rows());
         assert_eq!(fill.chan(), &chan);
-        assert_eq!(fill.grant().label(), "caller");
-        assert!(sink.begin_for(Caller::Read, &read).is_none(), "read scope");
+        assert_eq!(fill.grant().label(), "refresher");
+        // A read-scope foreground read fills under the refresher grant
+        // too (`#2846`); the test credential mints none.
         assert!(
-            sink.begin_for(Caller::Write, &ChannelId("999".to_owned()))
+            sink.begin_foreground(Caller::Read, &read).is_some(),
+            "read scope fills"
+        );
+        assert!(
+            sink.begin_foreground(crate::auth::Scope::TestRead, &read)
+                .is_none(),
+            "test scope fills nothing"
+        );
+        assert!(
+            sink.begin_foreground(Caller::Write, &ChannelId("999".to_owned()))
                 .is_none(),
             "a channel the server does not answer for"
         );
@@ -4742,7 +4765,7 @@ mod tests {
         };
 
         let fill = sink
-            .begin_for(Caller::Write, &read)
+            .begin_foreground(Caller::Write, &read)
             .expect("a fill of deletions alone");
         assert!(!fill.writes_rows());
         fill.offer_push(&live(crate::live::LiveKind::Create, &message));
@@ -4757,7 +4780,7 @@ mod tests {
         assert!(sink.identities_verified(WAIT).await);
         sink.reverify();
         let fill = sink
-            .begin_for(Caller::Write, &read)
+            .begin_foreground(Caller::Write, &read)
             .expect("a fill of deletions alone");
         assert!(!fill.writes_rows(), "reverified provider still fills");
         fill.offer_push(&live(crate::live::LiveKind::Create, &message));
@@ -4912,7 +4935,7 @@ mod tests {
             let message = big_message(&channel, n, kind);
             let fill = state
                 .message_cache
-                .begin_for(crate::auth::Scope::Write, &channel)
+                .begin_foreground(crate::auth::Scope::Write, &channel)
                 .expect("a fill begins");
             let began = clock.now();
             // The read takes its time.
@@ -4969,7 +4992,7 @@ mod tests {
         assert!(sink.uninstall().is_some());
         assert!(sink.cache().is_none());
         assert!(sink
-            .begin_for(
+            .begin_foreground(
                 Caller::Write,
                 &ChannelId(crate::testing::WRITE_CHANNEL.to_owned())
             )
@@ -5000,7 +5023,7 @@ mod tests {
             "the first start records the account the provider's own client named"
         );
         let writes = |sink: &Sink| {
-            sink.begin_for(Caller::Write, &read)
+            sink.begin_foreground(Caller::Write, &read)
                 .expect("a fill begins")
                 .writes_rows()
         };

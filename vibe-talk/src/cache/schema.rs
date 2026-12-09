@@ -435,6 +435,39 @@ fn has_schema(connection: &Connection) -> rusqlite::Result<bool> {
 ///
 /// [`Refusal::Foreign`] for a file that is not ours, [`Refusal::Rebuild`] for one of ours this code
 /// cannot use, [`Refusal::Sqlite`] otherwise.
+/// Prepare a fresh in-memory database for the writer (`#2846
+/// serve-off-upstream-first`): a shared-cache memory database has no file header
+/// to classify and no WAL to journal into, so it takes the fresh path with a
+/// memory journal. The schema steps are the file's own.
+///
+/// # Errors
+///
+/// [`Refusal::Sqlite`] when a pragma or the journal mode is refused.
+pub fn prepare_memory(connection: &Connection, steps: &[Step]) -> Result<(), Refusal> {
+    let sqlite = |e: rusqlite::Error| Refusal::Sqlite(sqlite_code(&e));
+    connection
+        .pragma_update(None, "auto_vacuum", "INCREMENTAL")
+        .map_err(sqlite)?;
+    connection
+        .pragma_update(None, "application_id", APPLICATION_ID)
+        .map_err(sqlite)?;
+    let mode: String = connection
+        .query_row("PRAGMA journal_mode = MEMORY", [], |row| row.get(0))
+        .map_err(sqlite)?;
+    if !mode.eq_ignore_ascii_case("memory") {
+        return Err(Refusal::Sqlite(format!("journal mode stayed {mode}")));
+    }
+    connection
+        .pragma_update(None, "synchronous", "OFF")
+        .map_err(sqlite)?;
+    apply_per_open(connection).map_err(sqlite)?;
+    migrate(connection, steps)
+}
+
+/// Prepare the writer's connection for the file `header` classifies:
+/// initialize a fresh file, migrate one of ours, refuse a foreign one.
+/// # Errors
+/// [`Refusal`] saying which of those failed.
 pub fn prepare_writer(
     connection: &Connection,
     header: Header,

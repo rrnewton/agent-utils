@@ -216,13 +216,10 @@ pub struct Config {
     /// Summarisation policy. Every field that changes what a summary says is part of the cache
     /// key; see [`crate::summarize::policy_version`].
     pub summaries: SummariesConfig,
-    /// The `[message_cache]` table, read and checked. `#208 persistent-cache`.
-    ///
-    /// `None` when the table is ABSENT, which is not the same as `enabled = false`: absent means
-    /// "this configuration says nothing about a cache", and a cache file found in that state is
-    /// left alone for a week, where one the configuration turned off is erased at once. See
+    /// The `[message_cache]` table, read and checked, or its defaults when the table is
+    /// absent: the cache is always on (`#2846 serve-off-upstream-first`). See
     /// [`crate::cache::lifecycle`].
-    pub message_cache: Option<MessageCacheConfig>,
+    pub message_cache: MessageCacheConfig,
     /// The `[documents]` table. `#628 documents-index-server`.
     pub documents: DocumentsConfig,
 }
@@ -333,15 +330,9 @@ pub const DEFAULT_MESSAGE_CACHE_TIMELINE_FALLBACK_MS: u64 = 10_000;
 /// A SEPARATE SQLite file from `[storage]`, never tables inside it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MessageCacheConfig {
-    /// Whether the cache may be opened at all. `false` is the shipped default, and on a build
-    /// that opens the cache it means "erase any cache file this server made".
-    pub enabled: bool,
-    /// Whether reads may be answered from the cache: a newest timeline page at once, refreshed
-    /// in the background, and a fresh newest window. `false` is the shipped default: the cache
-    /// fills and is measured, and answers nothing. `#384 cache-serve`.
-    pub serve: bool,
     /// Where the cache file lives. `None` means beside `[storage] path`, named after the store
-    /// and this host.
+    /// and this host; with no `[storage] path` either, the cache is kept in memory only
+    /// (`#2846 serve-off-upstream-first`).
     pub path: Option<PathBuf>,
     /// Oldest message kept, in days from when it was written upstream: 1 to 365, or up to
     /// [`FULL_HISTORY_MAX_DAYS`] under `backfill = "full"`, where it defaults to
@@ -379,12 +370,10 @@ pub struct MessageCacheConfig {
 impl Default for MessageCacheConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
-            serve: false,
             path: None,
             max_days: DEFAULT_MESSAGE_CACHE_MAX_DAYS,
             max_megabytes: DEFAULT_MESSAGE_CACHE_MAX_MEGABYTES,
-            backfill: CacheBackfill::Recent,
+            backfill: CacheBackfill::Full,
             recent_days: DEFAULT_MESSAGE_CACHE_MAX_DAYS,
             rewalk_hot_hours: DEFAULT_MESSAGE_CACHE_REWALK_HOT_HOURS,
             rewalk_hot_minutes: DEFAULT_MESSAGE_CACHE_REWALK_HOT_MINUTES,
@@ -2815,10 +2804,10 @@ impl Config {
         } else {
             tail_state_file
         };
-        let message_cache = file
-            .message_cache
-            .map(|table| message_cache_config(table, storage.path.as_deref()))
-            .transpose()?;
+        let message_cache = message_cache_config(
+            file.message_cache.unwrap_or_default(),
+            storage.path.as_deref(),
+        )?;
         let summaries = summaries_config(
             get(ENV_SUMMARY_MODEL),
             get(ENV_SUMMARY_BACKEND),
@@ -3299,7 +3288,29 @@ fn message_cache_config(
         }
     }
     let defaults = MessageCacheConfig::default();
-    let enabled = file.enabled.unwrap_or(defaults.enabled);
+    // `#2846 serve-off-upstream-first`: the cache is always on and always answers.
+    // `enabled = false` is refused by name; either obsolete field at any other
+    // value is warned about once and ignored.
+    if file.enabled == Some(false) {
+        return Err(ConfigError::Invalid {
+            field: "message_cache.enabled".to_owned(),
+            detail: "the message cache is always on; remove this field. To throw the copy \
+                     away, erase it (DELETE /api/v1/message-cache), and bound it with \
+                     max_days and max_megabytes"
+                .to_owned(),
+        });
+    }
+    if file.enabled == Some(true) {
+        tracing::warn!(
+            "message_cache.enabled is obsolete and ignored: the message cache is always on"
+        );
+    }
+    if file.serve.is_some() {
+        tracing::warn!(
+            "message_cache.serve is obsolete and ignored: reads are always answered from \
+             the message cache when it holds them"
+        );
+    }
     let path = file
         .path
         .map(|p| p.trim().to_owned())
@@ -3323,16 +3334,6 @@ fn message_cache_config(
                     .to_owned(),
             });
         }
-    }
-    if enabled && storage_path.is_none() {
-        // The switch that turns the cache off, and the list of every cache file this server has
-        // opened, are kept beside the store so that purging the store cannot turn the cache back
-        // on. With no store there is nowhere to keep them.
-        return Err(ConfigError::Invalid {
-            field: "message_cache.enabled".to_owned(),
-            detail: "needs storage.path: the cache's off switch is kept beside the store"
-                .to_owned(),
-        });
     }
     let narrow = |value: i64| u16::try_from(value).unwrap_or(u16::MAX);
     let backfill = file.backfill.unwrap_or(defaults.backfill);
@@ -3445,8 +3446,6 @@ fn message_cache_config(
         });
     }
     Ok(MessageCacheConfig {
-        enabled,
-        serve: file.serve.unwrap_or(defaults.serve),
         path,
         max_days,
         max_megabytes,
@@ -7072,10 +7071,13 @@ provider = "slack"
                 "bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             );
         let shipped = Config::from_toml_and_env(&example, &env(&[])).expect("the example parses");
+        assert_eq!(shipped.message_cache.backfill, CacheBackfill::Full);
+        assert_eq!(shipped.message_cache.max_days, NO_AGE_LIMIT_DAYS);
         assert_eq!(
-            shipped.message_cache, None,
-            "the example ships the table commented out, which is the default: absent"
+            shipped.message_cache.recent_days, FULL_HISTORY_RECENT_DAYS,
+            "the example ships the table commented out: absent is the defaults, cache on"
         );
+        assert_eq!(shipped.message_cache.path, None);
 
         // Uncomment the block's settings: from `# [message_cache]` to the first line that is not
         // a comment, every `# [...]` header and every `# key = value`, and no prose.
@@ -7111,8 +7113,6 @@ provider = "slack"
             uncommented,
             [
                 "[message_cache]",
-                "enabled",
-                "serve",
                 "path",
                 "max_days",
                 "max_megabytes",
@@ -7135,17 +7135,18 @@ provider = "slack"
             .expect("the example's [message_cache] block must parse once uncommented");
         assert_eq!(
             cfg.message_cache,
-            Some(MessageCacheConfig {
+            MessageCacheConfig {
                 path: Some(PathBuf::from(
                     "/srv/vibe-talk-cache/vibe-talk.message-cache-web1.sqlite3"
                 )),
+                backfill: CacheBackfill::Recent,
                 channels: vec![CacheChannelLimit {
                     id: ChannelId("123456789012345678".to_owned()),
                     max_days: 1,
                 }],
                 ..MessageCacheConfig::default()
-            }),
-            "every value the example states, except its path and its one channel, is the default"
+            },
+            "every value the example states, except its path, its backfill and its one channel, is the default"
         );
     }
 
@@ -7372,20 +7373,27 @@ provider = "slack"
 
     #[test]
     fn a_message_cache_table_is_read_with_its_defaults_and_absent_is_not_off() {
-        // `#208 persistent-cache`, milestone `cache-store`. Absent and `enabled = false` are two
-        // different answers: the first says nothing about a cache, the second turns it off.
+        // `#2846 serve-off-upstream-first`: absent and an empty table are
+        // the same answer — the defaults, cache on, full backfill.
         let cfg = Config::from_toml_and_env(FULL, &env(&[])).expect("valid config");
-        assert_eq!(cfg.message_cache, None);
         let text = format!("{FULL}\n[message_cache]\n");
-        let cfg = Config::from_toml_and_env(&text, &env(&[])).expect("an empty table is valid");
-        assert_eq!(cfg.message_cache, Some(MessageCacheConfig::default()));
-        let defaults = MessageCacheConfig::default();
-        assert!(!defaults.enabled, "shipped off");
-        assert!(!defaults.serve, "#384 cache-serve: serving shipped off");
-        assert_eq!(defaults.max_days, 90);
+        let empty = Config::from_toml_and_env(&text, &env(&[])).expect("an empty table is valid");
+        assert_eq!(cfg.message_cache, empty.message_cache);
+        let defaults = cfg.message_cache.clone();
+        assert_eq!(defaults.max_days, NO_AGE_LIMIT_DAYS, "full: no age limit");
         assert_eq!(defaults.max_megabytes, 256);
-        assert_eq!(defaults.backfill, CacheBackfill::Recent);
-        assert_eq!(defaults.recent_days, 90, "as far back as max_days");
+        assert_eq!(defaults.backfill, CacheBackfill::Full);
+        assert_eq!(defaults.recent_days, FULL_HISTORY_RECENT_DAYS);
+        // `enabled = false` is refused by name, naming the erase path.
+        let text = format!("{FULL}\n[message_cache]\nenabled = false\n");
+        let err = Config::from_toml_and_env(&text, &env(&[])).expect_err("enabled=false refused");
+        match err {
+            ConfigError::Invalid { field, detail } => {
+                assert_eq!(field, "message_cache.enabled");
+                assert!(detail.contains("erase"), "{detail}");
+            }
+            other => panic!("{other}"),
+        }
         assert_eq!(defaults.rewalk_hot_hours, 24);
         assert_eq!(defaults.rewalk_hot_minutes, 60);
         assert_eq!(defaults.rewalk_recent_hours, 24);
@@ -7402,9 +7410,7 @@ provider = "slack"
              [[message_cache.channel]]\nid = \"111\"\nmax_days = 1\n"
         );
         let cfg = Config::from_toml_and_env(&text, &env(&[])).expect("valid");
-        let cache = cfg.message_cache.expect("present");
-        assert!(cache.enabled);
-        assert!(cache.serve, "#384 cache-serve");
+        let cache = cfg.message_cache;
         assert_eq!(cache.max_days, 14);
         assert_eq!(cache.max_megabytes, 64);
         assert_eq!(cache.backfill, CacheBackfill::Off);
@@ -7432,7 +7438,7 @@ provider = "slack"
             let text =
                 format!("{FULL}\n[storage]\npath = \"/data/s.sqlite3\"\n[message_cache]\n{table}");
             match Config::from_toml_and_env(&text, &env(&[])) {
-                Ok(cfg) => Ok(cfg.message_cache.expect("present")),
+                Ok(cfg) => Ok(cfg.message_cache),
                 Err(ConfigError::Invalid { field, .. }) => Err(field),
                 Err(ConfigError::Parse(_)) => Err("parse".to_owned()),
                 Err(other) => panic!("{table:?}: {other}"),
@@ -7476,7 +7482,10 @@ provider = "slack"
             (7, 6, 30, 12, 20, 48)
         );
         for (table, field) in [
-            ("max_days = 730\n", "message_cache.max_days"),
+            (
+                "backfill = \"recent\"\nmax_days = 730\n",
+                "message_cache.max_days",
+            ),
             (
                 "backfill = \"full\"\nmax_days = 36501\n",
                 "message_cache.max_days",
@@ -7485,7 +7494,10 @@ provider = "slack"
                 "backfill = \"full\"\nmax_days = 0\n",
                 "message_cache.max_days",
             ),
-            ("max_megabytes = 16384\n", "message_cache.max_megabytes"),
+            (
+                "backfill = \"recent\"\nmax_megabytes = 16384\n",
+                "message_cache.max_megabytes",
+            ),
             (
                 "backfill = \"full\"\nmax_megabytes = 16385\n",
                 "message_cache.max_megabytes",
@@ -7525,7 +7537,7 @@ provider = "slack"
         for (table, field) in [
             ("[message_cache]\nmax_days = 0\n", "message_cache.max_days"),
             (
-                "[message_cache]\nmax_days = 366\n",
+                "[message_cache]\nbackfill = \"recent\"\nmax_days = 366\n",
                 "message_cache.max_days",
             ),
             ("[message_cache]\nmax_days = -1\n", "message_cache.max_days"),
@@ -7534,7 +7546,7 @@ provider = "slack"
                 "message_cache.max_megabytes",
             ),
             (
-                "[message_cache]\nmax_megabytes = 4097\n",
+                "[message_cache]\nbackfill = \"recent\"\nmax_megabytes = 4097\n",
                 "message_cache.max_megabytes",
             ),
             (
@@ -7572,16 +7584,17 @@ provider = "slack"
         ] {
             assert_eq!(refused(table), field, "{table:?}");
         }
-        // Turning it on needs somewhere to keep the off switch.
+        // `#2846 delete-the-mode`: saving is always on. `enabled = true` is
+        // obsolete and ignored, store or no store; `enabled = false` is
+        // refused by name, because an operator may mean "never store".
         let text = format!("{FULL}\n[message_cache]\nenabled = true\n");
-        let err = Config::from_toml_and_env(&text, &env(&[])).expect_err("needs a store");
+        Config::from_toml_and_env(&text, &env(&[])).expect("always on needs no store");
+        let text = format!("{FULL}\n[message_cache]\nenabled = false\nmax_days = 7\n");
+        let err = Config::from_toml_and_env(&text, &env(&[])).expect_err("off is refused");
         assert!(
             matches!(&err, ConfigError::Invalid { field, .. } if field == "message_cache.enabled"),
             "{err}"
         );
-        // ...but a table that leaves it off is fine without one.
-        let text = format!("{FULL}\n[message_cache]\nenabled = false\nmax_days = 7\n");
-        Config::from_toml_and_env(&text, &env(&[])).expect("off needs no store");
     }
 
     #[test]

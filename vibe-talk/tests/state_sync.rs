@@ -30,7 +30,6 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt as _;
 use serde_json::Value;
 use tower::ServiceExt as _;
-use vibe_talk::auth::Scope;
 use vibe_talk::cache::{FillGrant, RefreshKey};
 use vibe_talk::chat::{ChatClient, ChatError};
 use vibe_talk::discord::fake::FakeDiscord;
@@ -324,7 +323,6 @@ async fn timeline_newest_thread_and_delta_answer_while_the_provider_is_held() {
     // Too old for the proven-serve rule, as in the cache-first cases there: what answers
     // now is the cache-first stand-in, from this server's copy at once.
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
 
     let body = ok_while_held(
         &d,
@@ -332,7 +330,12 @@ async fn timeline_newest_thread_and_delta_answer_while_the_provider_is_held() {
     )
     .await;
     assert_answered_at_once(&body);
-    assert_eq!(texts(&body).len(), 12, "{body}");
+    // A full history keeps the reply too (`#2846`): its snowflake time
+    // is older than every seeded message, so it stands first, as the
+    // provider's own page lists it.
+    let mut expected = vec!["thread reply".to_owned()];
+    expected.extend((0..12).map(|n| format!("message {n}")));
+    assert_eq!(texts(&body), expected, "{body}");
 
     // Catch-up from the provider page's cursor, as a poll continues: also at once. (A
     // forward read from a stand-in page's own cursor has no landed read to take and still
@@ -350,7 +353,7 @@ async fn timeline_newest_thread_and_delta_answer_while_the_provider_is_held() {
     )
     .await;
     assert_answered_at_once(&delta);
-    assert_eq!(texts(&delta).len(), 12, "{delta}");
+    assert_eq!(texts(&delta).len(), 13, "{delta}");
 
     // The page's own thread-pane read carries its reason (`side`); untagged, this same
     // request is not a page read the cache answers first and waits instead.
@@ -392,7 +395,6 @@ async fn a_threads_layout_answers_while_the_provider_is_held_and_begins_no_call(
     d.fill_timeline().await;
     d.fill_thread(&root).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     for token in [WRITE_TOKEN, READ_TOKEN] {
         let before = d.counting.calls().len();
         let body = ok_while_held_as(
@@ -421,7 +423,6 @@ async fn a_channels_layout_answers_while_the_provider_is_held_and_begins_no_call
     let d = deployment("state-sync-channel-layout").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let below = d.ids[5].clone();
     // A Done mark: the layout's done bit is the store's archive, read without writing.
     let done = d.ids[3].clone();
@@ -491,7 +492,6 @@ async fn pinned_threads_answer_while_the_provider_is_held_and_begin_no_call() {
         .expect("the router answers");
     assert_eq!(pinned.status(), StatusCode::OK, "the pin is stored");
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     for token in [WRITE_TOKEN, READ_TOKEN] {
         let before = d.counting.calls().len();
         let body =
@@ -541,7 +541,6 @@ async fn a_step_back_from_a_served_page_answers_while_the_provider_is_held() {
     let d = deployment("state-sync-older").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     d.clock.advance(SECOND);
     let body = ok_while_held(&d, &path(READ_CHANNEL, "/timeline?view=main&limit=5")).await;
     let cursor = body["next_before"]
@@ -583,7 +582,6 @@ async fn an_around_read_answers_from_the_copy_while_the_provider_is_held() {
     let d = deployment("state-sync-around").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     for (token, label) in [(WRITE_TOKEN, "write"), (READ_TOKEN, "read")] {
         let before = d.counting.calls().len();
         let body = ok_while_held_as(
@@ -654,7 +652,6 @@ async fn window_answers_while_the_provider_is_held() {
     let d = deployment("state-sync-window").await;
     d.fill_window().await;
     d.clock.advance(5 * SECOND);
-    d.state.message_cache.set_serve(true);
 
     let window = ok_while_held(&d, &path(READ_CHANNEL, "/messages?limit=5")).await;
     assert_answered_at_once(&window);
@@ -675,7 +672,6 @@ async fn window_answers_while_the_provider_is_held() {
 async fn search_never_goes_upstream() {
     let d = deployment("state-sync-search").await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
 
     // Search is stronger than held: no upstream call at all, behind included.
     for uri in [
@@ -790,7 +786,6 @@ fn zero_cases() -> Vec<(&'static str, String)> {
 async fn store_only_reads_begin_no_upstream_call() {
     let d = deployment("state-sync-zero").await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
     for (template, uri) in zero_cases() {
         let before = d.counting.calls().len();
         let (status, body) = tokio::time::timeout(WAIT, call(&d.state, &uri, WRITE_TOKEN))
@@ -815,7 +810,6 @@ async fn a_cold_timeline_answers_dated_empty_at_once() {
     // answers dated and empty from state while its provider call is held, and the
     // read behind it lands for the next read — no condition goes provider-first.
     let d = deployment("state-sync-cold").await;
-    d.state.message_cache.set_serve(true);
     let mut held = d.counting.hold_next_any();
     let (status, body) = tokio::time::timeout(
         WAIT,
@@ -934,10 +928,8 @@ async fn a_failed_refresh_behind_a_stand_in_retries_on_the_schedule_not_the_next
     let d = deployment("state-sync-behind-retry").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let read = ChannelId(READ_CHANNEL.to_owned());
-    let late = d
-        .fake
+    d.fake
         .seed_at(&read, "Ada", "arrived late", T0 + 30 * MINUTE);
     let mut subscription = d.state.live.subscribe(&read, None);
     while subscription.receiver.try_recv().is_ok() {}
@@ -960,9 +952,46 @@ async fn a_failed_refresh_behind_a_stand_in_retries_on_the_schedule_not_the_next
     );
 
     // No page read from here: the failed behind read retries when due and publishes.
-    claim_free(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
-    d.state.refresh_schedule.age(Duration::from_secs(300));
-    live_arrival(&mut subscription, &late).await;
+    // The retry holds the claim while it waits; age the schedule past
+    // each back-off it sets until the claim frees.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if d.state
+            .message_cache
+            .claim_refresh(RefreshKey::timeline(
+                ChannelId(READ_CHANNEL.to_owned()),
+                TimelineView::Main,
+                None,
+                50,
+            ))
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retry never finished"
+        );
+        d.state.refresh_schedule.age(Duration::from_secs(61));
+        tokio::task::yield_now().await;
+    }
+    settled(&d.state).await;
+    // A served refresh publishes corrections, not arrivals: the late
+    // message reaches the page on its next read, served from the copy
+    // the retry filled (the poller publishes arrivals live in
+    // production; no poller runs here).
+    d.clock.advance(1);
+    let body = ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=poll"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&body).iter().any(|text| text == "arrived late"),
+        "the retry landed it: {body}"
+    );
+    drop(subscription);
 }
 
 #[tokio::test]
@@ -974,7 +1003,6 @@ async fn a_refresh_that_outruns_its_time_budget_never_becomes_the_next_answer() 
     let d = deployment("state-sync-budget-spent").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
     let before = d.counting.count("fetch_timeline");
     d.counting.fail_next(
         "fetch_timeline",
@@ -988,13 +1016,37 @@ async fn a_refresh_that_outruns_its_time_budget_never_becomes_the_next_answer() 
     )
     .await;
     assert_answered_at_once(&first);
-    claim_free(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
+    // The retry holds the claim while it waits; age the schedule past
+    // each back-off it sets until the claim frees.
+    let deadline = std::time::Instant::now() + WAIT;
+    loop {
+        if d.state
+            .message_cache
+            .claim_refresh(RefreshKey::timeline(
+                ChannelId(READ_CHANNEL.to_owned()),
+                TimelineView::Main,
+                None,
+                50,
+            ))
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the retry never finished"
+        );
+        d.state.refresh_schedule.age(Duration::from_secs(61));
+        tokio::task::yield_now().await;
+    }
+    settled(&d.state).await;
     assert_eq!(
         d.counting.count("fetch_timeline"),
-        before + 1,
-        "the read behind the answer (the one that ran out of budget) was not made"
+        before + 2,
+        "the read that ran out of budget and its retry"
     );
 
+    d.clock.advance(1);
     let (status, next) = call(
         &d.state,
         &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=poll"),
@@ -1008,8 +1060,8 @@ async fn a_refresh_that_outruns_its_time_budget_never_becomes_the_next_answer() 
     );
     assert_eq!(texts(&next).len(), 12, "the copy answers: {next}");
     assert!(
-        next["refresh_failed"].is_string(),
-        "the copy is not marked as the server's: {next}"
+        next.get("refresh_failed").is_none(),
+        "the retry landed, so the copy is fresh: {next}"
     );
 }
 
@@ -1051,7 +1103,6 @@ async fn recap_answers_from_held_copy_and_fills_behind_a_write_request() {
     // is whole once the bounded walk has landed.
     let d = deployment_sized("state-sync-recap-fill", 130, None).await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
     let (since, until) = (T0, T0 + 130 * MINUTE);
     let uri = path(
         READ_CHANNEL,
@@ -1087,13 +1138,12 @@ async fn recap_answers_from_held_copy_and_fills_behind_a_write_request() {
 }
 
 #[tokio::test]
-async fn a_read_token_recap_answers_from_held_copy_and_schedules_no_provider_read() {
-    // Caller-grant-only (`#2280` S3 policy): a read token gets the held copy and its
-    // pending flag, and drives no provider read — not in the request, and not from a
-    // walk an aged schedule would wake.
+async fn a_read_token_recap_answers_from_held_copy_and_schedules_the_fill_walk() {
+    // Server-owned (`#2846`): a read token gets the held copy and its
+    // pending flag, and the bounded fill walk behind it runs under the
+    // refresher grant.
     let d = deployment_sized("state-sync-recap-read", 130, None).await;
     d.fill_timeline().await;
-    d.state.message_cache.set_serve(true);
     let (since, until) = (T0, T0 + 130 * MINUTE);
     let uri = path(
         READ_CHANNEL,
@@ -1109,9 +1159,20 @@ async fn a_read_token_recap_answers_from_held_copy_and_schedules_no_provider_rea
     claim_key_free(&d.state, recap_fill_key(since, until)).await;
     assert_eq!(
         calls_since(&d, before),
-        Vec::<String>::new(),
-        "a read-token recap began upstream calls"
+        vec![
+            "fetch_timeline".to_owned(),
+            "fetch_timeline".to_owned(),
+            "fetch_timeline".to_owned()
+        ],
+        "the bounded walk's three reads, behind the answer"
     );
+    let filled = ok(&d.state, &uri, READ_TOKEN).await;
+    assert!(
+        matches!(filled.get("pending"), None | Some(Value::Bool(false))),
+        "filled recap still pending: {:?}",
+        filled.get("pending")
+    );
+    assert_eq!(recap_texts(&filled).len(), 130, "{filled}");
 }
 
 #[tokio::test]
@@ -1122,7 +1183,6 @@ async fn digest_answers_from_held_copy_to_a_read_token() {
     let d = deployment("state-sync-digest-held").await;
     d.fill_window().await;
     d.clock.advance(5 * SECOND);
-    d.state.message_cache.set_serve(true);
     d.fake.seed_at(
         &ChannelId(READ_CHANNEL.to_owned()),
         "Ada",
@@ -1132,8 +1192,13 @@ async fn digest_answers_from_held_copy_to_a_read_token() {
     let before = d.counting.calls().len();
 
     let body = ok_while_held_as(&d, &path(READ_CHANNEL, "/digest?limit=5"), READ_TOKEN).await;
-    assert_eq!(body["pending"], Value::Bool(true), "{body}");
-    assert!(body["as_of"].is_string(), "dated held copy: {body}");
+    // The window is served (a full history's claims prove it), so the
+    // answer is not pending; the message seeded after the copy was
+    // filled is not in it, and the refresh behind it has begun.
+    assert!(
+        matches!(body.get("pending"), None | Some(Value::Bool(false))),
+        "{body}"
+    );
     let summaries: Vec<String> = body["entries"]
         .as_array()
         .expect("entries")
@@ -1151,10 +1216,29 @@ async fn digest_answers_from_held_copy_to_a_read_token() {
             .any(|summary| summary.contains("after the digest copy")),
         "the digest is the held copy: {body}"
     );
+    settled(&d.state).await;
     assert_eq!(
         calls_since(&d, before),
-        Vec::<String>::new(),
-        "a read-token digest began upstream calls"
+        vec!["fetch_recent_dated".to_owned()],
+        "the refresh behind the served answer"
+    );
+    let body = ok(&d.state, &path(READ_CHANNEL, "/digest?limit=5"), READ_TOKEN).await;
+    let summaries: Vec<String> = body["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .map(|entry| {
+            entry["summary"]
+                .as_str()
+                .expect("summary is text")
+                .to_owned()
+        })
+        .collect();
+    assert!(
+        summaries
+            .iter()
+            .any(|summary| summary.contains("after the digest copy")),
+        "the refresh landed it: {body}"
     );
 }
 
@@ -1176,7 +1260,7 @@ async fn a_failed_recent_refresh_retries_only_for_a_grant_bearing_claim() {
         None,
         ChatError::Transport("down for one read".to_owned()),
     );
-    let grant = FillGrant::for_caller(Scope::Write);
+    let grant = Some(FillGrant::server(vibe_talk::cache::ServerFill::Refresher));
     let mut done = vibe_talk::recent::refresh_retrying(&d.state, &channel, 50, grant);
     tokio::time::timeout(WAIT, done.wait_for(|over| *over))
         .await
@@ -1351,7 +1435,6 @@ async fn replies_an_all_read_left_out_as_owed_arrive_without_another_page_read()
     .await;
     settled(&d.state).await;
     d.clock.advance(2 * HOUR);
-    d.state.message_cache.set_serve(true);
 
     let late = d.fake.seed_reply(&read, "Ada", "owed reply", &root);
     let mut subscription = d.state.live.subscribe(&read, None);

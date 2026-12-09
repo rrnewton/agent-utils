@@ -814,16 +814,17 @@ async fn the_report_carries_the_summary_routes_counters_as_numbers_only() {
 }
 
 #[tokio::test]
-async fn a_server_whose_configuration_has_no_message_cache_reports_none() {
-    // `#208 persistent-cache`. The default: no `[message_cache]` table, so the report says nothing
-    // of a cache, exactly as before there was one.
+async fn a_server_with_no_table_reports_the_default_ephemeral_cache() {
+    // `#2846 serve-off-upstream-first`: no `[message_cache]` table and no
+    // store means the defaults, kept in memory — and the report says so
+    // (A6: diagnostics on ephemeral).
     let (state, _discord) = vibe_talk::testing::state();
-    vibe_talk::cache::lifecycle::start(&state.config, &state.message_cache).await;
+    let _ = vibe_talk::cache::lifecycle::Lifecycle::start(&state.config, &state.message_cache);
     let body = report(state).await;
-    assert!(
-        body.get("message_cache").is_none(),
-        "no section without a table: {body:#}"
-    );
+    let section = body.get("message_cache").expect("a section: {body:#}");
+    assert_eq!(section["available"], true, "{section:#}");
+    assert_eq!(section["ephemeral"], true, "{section:#}");
+    assert!(section.get("reason").is_none(), "{section:#}");
 }
 
 #[tokio::test]
@@ -872,7 +873,9 @@ async fn the_message_cache_section_is_numbers_and_never_an_id_or_a_word() {
     let body = report(state).await;
     let section = &body["message_cache"];
     assert_eq!(section["available"], true, "{body:#}");
-    assert_eq!(section["enabled"], true);
+    assert!(section.get("enabled").is_none(), "{section:#}");
+    assert!(section.get("ephemeral").is_none(), "{section:#}");
+    assert!(section.get("erase_pending").is_none(), "{section:#}");
     assert!(section.get("reason").is_none(), "{section:#}");
     assert_eq!(section["messages"], 6);
     assert_eq!(section["channels"], 1);

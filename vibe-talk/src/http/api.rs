@@ -281,11 +281,9 @@ impl From<crate::cache::lifecycle::SwitchError> for ApiError {
     fn from(value: crate::cache::lifecycle::SwitchError) -> Self {
         use crate::cache::lifecycle::SwitchError;
         let (status, code) = match value {
-            SwitchError::NotConfigured => (StatusCode::CONFLICT, "message_cache_not_configured"),
-            SwitchError::NotEnabled => (StatusCode::CONFLICT, "message_cache_not_enabled"),
-            SwitchError::Unsaved => (
+            SwitchError::EraseUnsaved => (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                "message_cache_switch_unsaved",
+                "message_cache_erase_unsaved",
             ),
         };
         Self::new(status, code, value.to_string())
@@ -1242,7 +1240,9 @@ pub async fn client_config(
     // `#208 persistent-cache`. Only with a `[message_cache]` table, and only to the scope that can
     // switch it.
     let message_cache = match state.message_cache.lifecycle() {
-        Some(lifecycle) if scope >= Scope::Write => lifecycle.status(&state.message_cache).await,
+        Some(lifecycle) if scope >= Scope::Write => {
+            Some(lifecycle.status(&state.message_cache).await)
+        }
         _ => None,
     };
     // `#331 resume-on-websocket`. What a `vibe-talk-v1` bridge last said about taking a recap; an
@@ -3091,11 +3091,45 @@ pub async fn transcript_thread(
         .scope(ops::timeline(&state, caller, &channel_id, &request))
         .await?;
     attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead).await;
-    let is_transcript = class.is_some()
+    let mut is_transcript = class.is_some()
         || page
             .messages
             .iter()
             .any(|m| m.thread.as_ref().is_some_and(|t| t.class.is_some()));
+    if !is_transcript && page.refresh_failed.is_some() {
+        // A cold copy answered dated-empty while its thread read runs
+        // behind (`#2848`): the day's class is not disproven, only not
+        // read yet. Wait for that read to land (bounded by the stand-in
+        // wait) and read once more, rather than 404 a real day on its
+        // first open (`#2846`).
+        let key = crate::cache::RefreshKey::timeline(
+            channel_ref.clone(),
+            crate::threads::TimelineView::Thread,
+            Some(&thread_id),
+            limit,
+        );
+        let wait = ops::stand_in_after(&state.config);
+        let landed = tokio::time::timeout(wait, async {
+            while !state.landed.holds(&key, None) {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .is_ok();
+        if landed {
+            let (_channel, landed_page) = reason
+                .scope(ops::timeline(&state, caller, &channel_id, &request))
+                .await?;
+            page = landed_page;
+            attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead)
+                .await;
+            is_transcript = class.is_some()
+                || page
+                    .messages
+                    .iter()
+                    .any(|m| m.thread.as_ref().is_some_and(|t| t.class.is_some()));
+        }
+    }
     if !is_transcript {
         return Err(ApiError::new(
             axum::http::StatusCode::NOT_FOUND,
@@ -8130,22 +8164,26 @@ pub async fn purge_storage(
 fn message_cache_lifecycle(
     state: &AppState,
 ) -> Result<&std::sync::Arc<crate::cache::lifecycle::Lifecycle>, ApiError> {
-    state
-        .message_cache
-        .lifecycle()
-        .ok_or_else(|| ApiError::from(crate::cache::lifecycle::SwitchError::NotConfigured))
+    state.message_cache.lifecycle().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "message_cache_not_started",
+            "this server has no message cache lifecycle started",
+        )
+    })
 }
 
-/// `PUT /api/v1/message-cache` — the owner's switch for the message cache. `#208
-/// persistent-cache`.
+/// `PUT /api/v1/message-cache` — the owner's cache verbs. `#208
+/// persistent-cache`, `#2846 serve-off-upstream-first`.
 ///
-/// `{"enabled": false}` writes the off marker beside the store FIRST and then erases every cache
-/// file this server made; a marker that cannot be written erases nothing and answers 500
-/// `message_cache_switch_unsaved`. `{"enabled": true}` clears the marker and opens a fresh, empty
-/// file, and is refused 409 `message_cache_not_enabled` while the configuration does not enable
-/// the cache: the operator's configuration wins. Both answer 409 `message_cache_not_configured`
-/// when the configuration has no `[message_cache]` table, and otherwise the
-/// [`crate::contract::MessageCacheStatus`] they left.
+/// The cache is always on; there is no off state to switch to.
+/// `{"enabled": false}` is ERASE: the pending record is written beside the
+/// store FIRST, then every cache file this server made is erased and a
+/// fresh copy opened; a record that cannot be written still erases the
+/// open copy and answers 500 `message_cache_erase_unsaved`, the erase held
+/// in memory until retried. `{"enabled": true}` honours any pending erase
+/// and (re)opens the file cache, a no-op status when it is already open.
+/// Both answer the [`crate::contract::MessageCacheStatus`] they left.
 ///
 /// WRITE scope, and — as with [`set_voice_settings`] — NO TOOL reaches it: the cache is the
 /// owner's to keep or throw away. See [`crate::cache::lifecycle`].
@@ -8164,11 +8202,11 @@ pub async fn set_message_cache(
 }
 
 /// `DELETE /api/v1/message-cache` — erase the message cache and keep it on. `#208
-/// persistent-cache`.
+/// persistent-cache`, `#2846 serve-off-upstream-first`.
 ///
-/// The open file is erased and a fresh, empty one opened in its place. With the cache off nothing
-/// is erased, and the answer is the status as it is. 409 `message_cache_not_configured` without a
-/// `[message_cache]` table. WRITE scope, NO TOOL, as [`set_message_cache`].
+/// The same erase as `PUT {"enabled": false}`: the pending record first,
+/// then the copy erased and a fresh one opened. WRITE scope, NO TOOL, as
+/// [`set_message_cache`].
 pub async fn erase_message_cache(
     State(state): State<AppState>,
     _scope: WriteScope,
@@ -8435,11 +8473,7 @@ pub async fn prioritize_channel_history(
     Path(channel_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let channel = state.channel(&channel_id).ok_or(OpError::UnknownChannel)?;
-    let backfill_on = state
-        .config
-        .message_cache
-        .as_ref()
-        .is_some_and(|config| config.backfill != crate::config::CacheBackfill::Off);
+    let backfill_on = state.config.message_cache.backfill != crate::config::CacheBackfill::Off;
     let open = state
         .message_cache
         .cache()

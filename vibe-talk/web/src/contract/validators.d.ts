@@ -920,7 +920,7 @@ export interface ClientConfigResponse {
    * The message cache, as Settings' "Saved messages on this server" shows it. `#208
    * persistent-cache`.
    *
-   * Present only when the server's configuration has a `[message_cache]` table, and sent only
+   * Always present to the scope that can switch it (the cache is always on), and sent only
    * to a write-scope caller, the one scope that can switch it: numbers, dates and codes, never
    * a path. Absent from an older server; the page then hides the group.
    */
@@ -2109,29 +2109,32 @@ export interface MessageCacheHistory {
 }
 
 /**
- * `PUT /api/v1/message-cache`: the owner's switch. `#208 persistent-cache`.
+ * `PUT /api/v1/message-cache`: the owner's word on the saved messages. `#208 persistent-cache`,
+ * `#2846 delete-the-mode`.
  *
- * An unknown field is ignored, as everywhere in the contract: a page may send one a later server
- * reads without an older one refusing the switch.
+ * Saving is always on, so this is no switch: false ERASES the copy and answers the fresh
+ * status; true asks the server to re-attempt what is troubled (open the file, finish a
+ * waiting erase) and answers the status it left. An unknown field is ignored, as everywhere
+ * in the contract: a page may send one a later server reads without an older one refusing.
  */
 export interface MessageCacheRequest {
   /**
-   * False turns the cache off and erases its file. True turns it on again with a fresh, empty
-   * file, and only where the server's configuration enables it.
+   * False erases the saved messages. True re-attempts the troubled side and erases nothing.
    */
   enabled: boolean;
 }
 
 /**
- * The message cache, as Settings shows it: whether it is on, why it is not, and how much it
- * holds. `#208 persistent-cache`.
+ * The message cache, as Settings shows it: whether a copy is open, why it is degraded or
+ * absent, and how much it holds. Saving is always on (`#2846 delete-the-mode`).
+ * `#208 persistent-cache`.
  *
  * The body `PUT` and `DELETE /api/v1/message-cache` answer with, and `message_cache` in
  * client-config. Numbers, dates and codes only: no path, no channel, nothing of a message.
  */
 export interface MessageCacheStatus {
   /**
-   * Whether a cache file is open, so what write-token and server reads see is being saved.
+   * Whether a cache is open, so what write-token and server reads see is being saved.
    */
   available: boolean;
   /**
@@ -2143,11 +2146,15 @@ export interface MessageCacheStatus {
    */
   channels: number;
   /**
-   * Whether the cache is switched on: the configuration enables it and the owner has not
-   * turned it off. True while `available` is false means it should be open and is not, and
-   * `reason` says why.
+   * Whether the open cache is kept in memory only: forgotten when the server
+   * restarts. Absent (false) for a file cache and from an older server.
    */
-  enabled: boolean;
+  ephemeral?: boolean;
+  /**
+   * Whether an erase was asked for and not yet fully carried out. Absent
+   * (false) when none is pending.
+   */
+  erase_pending?: boolean;
   /**
    * How far back the server gathers each channel's history, and how much of it is whole.
    * Absent while no file is open, and from an older server. `#595 cache-full-history`.
@@ -2172,13 +2179,12 @@ export interface MessageCacheStatus {
    */
   oldest_covered?: string | null;
   /**
-   * Why no cache is open, as a code, when none is: `config_disabled` (the server's
-   * configuration turns it off, and only the operator can turn it on), `switched_off` (the
-   * owner turned it off), or what stopped the file opening — `switch_unreadable`,
-   * `switch_unwritable`, `sqlite_unsupported`, `foreign_file`, `locked`, `filesystem`,
-   * `sqlite` or `not_open`. A string rather than a closed set, so a code added later does not
-   * make an older page refuse client-config; a page reads one it does not know as "not open".
-   * Absent while a cache is open.
+   * Why no cache is open, or why an open one is degraded, as a code: `locked`,
+   * `sqlite_unsupported`, `switch_unreadable`, `switch_unwritable`, `foreign_file`,
+   * `filesystem`, `sqlite`, `not_open`, or `ephemeral_trouble` (the file side failed
+   * and an in-memory copy is serving). A string rather than a closed set, so a code
+   * added later does not make an older page refuse client-config; a page reads one it
+   * does not know as "not open". Absent while a file cache is open.
    */
   reason?: string | null;
 }

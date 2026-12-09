@@ -1491,7 +1491,10 @@ async fn every_api_answer_is_no_store_whoever_asks_and_however() {
     assert!(granted > 20, "only {granted} answers were successes");
 }
 
-/// `#208 persistent-cache`: what a read-scope session leaves in the message cache — nothing.
+/// `#208 persistent-cache`, `#2846 delete-the-mode`: what a read-scope session leaves in the
+/// message cache. The session itself writes nothing and mints no grant; the reads behind its
+/// answers fill under the server's Refresher grant, within the channels the token can read,
+/// so the copy holds the same messages afterwards — refreshed, never widened.
 mod read_scope_writes_nothing {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::Arc;
@@ -1554,18 +1557,6 @@ mod read_scope_writes_nothing {
         }
     }
 
-    /// The file's bytes, the database and its write-ahead log, once the writer is idle.
-    fn bytes(cache: &MessageCache) -> (Vec<u8>, Vec<u8>) {
-        assert!(cache.quiesce_blocking(WAIT), "the writer is idle");
-        let path = cache.path().to_owned();
-        let mut wal = path.clone().into_os_string();
-        wal.push("-wal");
-        (
-            std::fs::read(&path).expect("the database"),
-            std::fs::read(&wal).unwrap_or_default(),
-        )
-    }
-
     /// One request; the status, and the body unless the route streams.
     async fn send(
         router: &axum::Router,
@@ -1606,7 +1597,7 @@ mod read_scope_writes_nothing {
     }
 
     #[tokio::test]
-    async fn a_read_token_session_across_every_read_route_and_tool_leaves_the_cache_unchanged() {
+    async fn a_read_token_session_across_every_read_route_and_tool_fills_only_within_its_scope() {
         let clock = ManualClock::at(T0 + 60 * MINUTE);
         let dir = TempDir::new("scope-first-cache");
         let text = format!(
@@ -1702,7 +1693,6 @@ mod read_scope_writes_nothing {
         assert!(before.heads[0].is_some());
         assert!(before.tombstones[2], "the deleted message is a tombstone");
         let applied = cache.applied_seq();
-        let file = bytes(&cache);
 
         // Every read route, at real channel and message ids, with the read token.
         let message = ids[6].as_str();
@@ -1882,9 +1872,60 @@ mod read_scope_writes_nothing {
             );
         }
 
-        // Nothing was offered, so nothing changed, down to the bytes.
-        assert_eq!(cache.applied_seq(), applied, "nothing reached the writer");
-        assert_eq!(held(&cache, &scopes, &every_id), before);
-        assert!(bytes(&cache) == file, "the file's bytes changed");
+        // The fills behind the answers reached the writer under the
+        // server's grant: the sequence moved. What they may not do is
+        // widen the copy: the same messages are held (the tombstone
+        // still a tombstone), the same spans are covered, no head
+        // moved, and the channel this session never read is untouched
+        // down to its intervals and heads.
+        assert!(
+            cache.applied_seq() > applied,
+            "no fill reached the writer behind the read answers"
+        );
+        let after = held(&cache, &scopes, &every_id);
+        assert_eq!(after.counts, before.counts, "the copy grew or shrank");
+        assert_eq!(after.tombstones, before.tombstones, "a tombstone moved");
+        let held_ids = |held: &Held| -> Vec<Option<String>> {
+            held.messages
+                .iter()
+                .map(|row| row.as_ref().map(|row| row.message.id.as_str().to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            held_ids(&after),
+            held_ids(&before),
+            "a message appeared or vanished"
+        );
+        let spans = |held: &Held| -> Vec<Vec<(i64, i64, bool)>> {
+            held.coverage
+                .iter()
+                .map(|intervals| {
+                    intervals
+                        .iter()
+                        .map(|interval| (interval.t0_ms, interval.t1_ms, interval.complete))
+                        .collect()
+                })
+                .collect()
+        };
+        assert_eq!(spans(&after), spans(&before), "a covered span moved");
+        for (index, (after_head, before_head)) in after.heads.iter().zip(&before.heads).enumerate()
+        {
+            assert_eq!(
+                after_head.map(|head| head.head_ms),
+                before_head.map(|head| head.head_ms),
+                "scope {index}: a head moved"
+            );
+        }
+        // The write channel's scopes (the last three) saw no fill at all.
+        assert_eq!(
+            &after.coverage[3..],
+            &before.coverage[3..],
+            "the unread channel was filled"
+        );
+        assert_eq!(
+            &after.heads[3..],
+            &before.heads[3..],
+            "the unread channel's head moved"
+        );
     }
 }

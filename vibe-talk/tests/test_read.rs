@@ -299,7 +299,6 @@ async fn a_served_page_for_the_test_credential_takes_no_claim_and_spawns_no_refr
         );
     }
     clock.advance(2 * HOUR);
-    state.message_cache.set_serve(true);
 
     let _hold = chat.hold_next_timeline();
     let spent = fake.fetch_count();

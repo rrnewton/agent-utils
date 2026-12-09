@@ -130,31 +130,56 @@ async fn deployment(tag: &str, text: &str) -> Deployment {
 }
 
 impl Deployment {
-    /// A write-token read of the read channel's newest `limit` messages, its upstream read held
-    /// until the evaluation beside it has read the cache, so that it reads what the cache held
-    /// before this read's own write; then that write. Returns what the request answered.
-    async fn held_write(&self, limit: u16) -> Value {
-        let held = self.chat.hold_next_recent();
+    /// One ask, its upstream reads held until the evaluation beside it
+    /// has read the cache, so the snapshot is what the cache held
+    /// before this ask's own fill (every read fills now, `#2846`); then
+    /// the reads are released and the ask's write lands. Returns what
+    /// the request answered, counted once settled.
+    async fn held_read(&self, uri: &str, token: &str) -> Value {
+        let mut gates = [
+            self.chat.hold_next_recent(),
+            self.chat.hold_next_timeline(),
+            self.chat.hold_next_fetch(),
+        ];
         let request = {
             let state = self.state.clone();
-            tokio::spawn(async move {
-                ok(
-                    &state,
-                    &path(READ_CHANNEL, &format!("/messages?limit={limit}")),
-                    WRITE_TOKEN,
-                )
-                .await
-            })
+            let uri = uri.to_owned();
+            let token = token.to_owned();
+            tokio::spawn(async move { ok(&state, &uri, &token).await })
         };
-        held.entered.await.expect("the read reached the provider");
-        assert!(
-            self.state.message_cache.shadow_read(WAIT).await,
-            "the evaluation read the cache"
-        );
-        held.release.send(()).expect("the read is waiting");
-        let body = request.await.expect("the request ran");
+        // Wait for a held read to arrive (or the request to finish
+        // without one), let the evaluation read, then release.
+        let handle = request;
+        loop {
+            if handle.is_finished() {
+                break;
+            }
+            if gates.iter_mut().any(|gate| gate.entered.try_recv().is_ok()) {
+                assert!(
+                    self.state.message_cache.shadow_read(WAIT).await,
+                    "the evaluation read the cache"
+                );
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        for gate in gates {
+            let _ = gate.release.send(());
+        }
+        let body = handle.await.expect("the request ran");
+        self.chat.disarm_holds();
         settled(&self.state).await;
         body
+    }
+
+    /// A write-token read of the read channel's newest `limit` messages, held as
+    /// [`Deployment::held_read`] holds it.
+    async fn held_write(&self, limit: u16) -> Value {
+        self.held_read(
+            &path(READ_CHANNEL, &format!("/messages?limit={limit}")),
+            WRITE_TOKEN,
+        )
+        .await
     }
 
     /// Fill the read channel's `main` with a write-token read of its newest window: every
@@ -175,13 +200,11 @@ impl Deployment {
 
     /// A read-token window of the newest `limit` messages, counted once it is.
     async fn read_window(&self, limit: u16) {
-        ok(
-            &self.state,
+        self.held_read(
             &path(READ_CHANNEL, &format!("/messages?limit={limit}")),
             READ_TOKEN,
         )
         .await;
-        settled(&self.state).await;
     }
 
     fn messages(&self) -> ConsumerCounts {
@@ -216,8 +239,9 @@ async fn a_covered_head_listed_moments_ago_would_serve_and_agrees_with_upstream(
     );
 
     // Each caller of the window is counted under its own name.
-    ok(&d.state, &path(READ_CHANNEL, "/digest?limit=5"), READ_TOKEN).await;
-    settled(&d.state).await;
+    d.clock.advance(1);
+    d.held_read(&path(READ_CHANNEL, "/digest?limit=5"), READ_TOKEN)
+        .await;
     let digest = counts(&d.state, "digest");
     assert_eq!((digest.asked, digest.would_serve), (1, 1), "{digest:?}");
     assert_eq!(d.messages().asked, 2, "not counted twice");
@@ -275,13 +299,8 @@ async fn a_gap_a_suspect_channel_and_a_blocked_one_each_miss() {
     d.read_window(20).await;
     assert_eq!(d.messages().misses.gap, 2, "{:?}", d.messages());
     // A channel never read has no head at all.
-    ok(
-        &d.state,
-        &path(WRITE_CHANNEL, "/messages?limit=5"),
-        READ_TOKEN,
-    )
-    .await;
-    settled(&d.state).await;
+    d.held_read(&path(WRITE_CHANNEL, "/messages?limit=5"), READ_TOKEN)
+        .await;
     assert_eq!(d.messages().misses.gap, 3);
 
     // An offer too big for the queue is dropped, and its channel's head is no longer trusted.
@@ -324,6 +343,7 @@ async fn a_gap_a_suspect_channel_and_a_blocked_one_each_miss() {
     );
     assert_eq!(offered, Offered::Dropped);
     assert!(cache.is_suspect(&chan));
+    d.clock.advance(1);
     d.read_window(5).await;
     assert_eq!(d.messages().misses.suspect, 1, "{:?}", d.messages());
 
@@ -338,6 +358,7 @@ async fn a_gap_a_suspect_channel_and_a_blocked_one_each_miss() {
     d.read_window(5).await;
     assert_eq!(d.messages().misses.blocked, 1, "{:?}", d.messages());
     cache.unblock(&chan, None);
+    d.clock.advance(1);
     d.read_window(5).await;
     let counted = d.messages();
     assert_eq!(counted.would_serve, 1, "{counted:?}");
@@ -353,19 +374,30 @@ async fn a_gap_a_suspect_channel_and_a_blocked_one_each_miss() {
 }
 
 #[tokio::test]
-async fn with_the_cache_off_an_ask_is_counted_off_and_without_a_table_nothing_is_counted() {
-    // The configuration turns the cache off: nothing is open, and every ask is a miss, `off`.
+async fn with_no_cache_open_an_ask_is_counted_off_and_without_a_lifecycle_nothing_is_counted() {
+    // The file is held by another instance: nothing is open, and every
+    // ask is a miss, `off` (`#2846`: Locked stays cacheless).
+    let scratch = testing::TempDir::new("cache-shadow-locked");
+    let dir = scratch.path().join("d");
+    vibe_talk::cache::file::ensure_private_dir(&dir).expect("private dir");
+    let store = dir.join("store.sqlite3");
     let text = format!(
-        "{}\n[message_cache]\nenabled = false\n",
-        testing::config_toml()
+        "{}\n[storage]\npath = \"{}\"\n",
+        testing::config_toml(),
+        store.display()
     );
     let (mut state, fake, _voice) = testing::state_from_toml(&text);
     fake.seed(&ChannelId(READ_CHANNEL.to_owned()), "Ada", "hello");
     state.replace_chat(Arc::new(TimelineChat::new(fake.clone())));
-    vibe_talk::cache::lifecycle::start(&state.config, &state.message_cache).await;
+    let cache_path =
+        vibe_talk::cache::file::default_path(&store, &vibe_talk::cache::file::host_name());
+    let _holder =
+        vibe_talk::cache::MessageCache::open(vibe_talk::cache::CacheOptions::new(&cache_path))
+            .expect("the holder opens");
+    let _ = vibe_talk::cache::lifecycle::Lifecycle::start(&state.config, &state.message_cache);
     state.message_cache.arm();
     state.refresh_routes();
-    assert!(state.message_cache.cache().is_none());
+    assert!(state.message_cache.cache().is_none_or(|c| !c.is_open()));
     ok(&state, &path(READ_CHANNEL, "/messages"), READ_TOKEN).await;
     ok(&state, &path(READ_CHANNEL, "/count"), READ_TOKEN).await;
     ok(
@@ -396,10 +428,9 @@ async fn with_the_cache_off_an_ask_is_counted_off_and_without_a_table_nothing_is
         "{timeline:?}"
     );
 
-    // No table at all, the default: nothing is evaluated and nothing counted.
+    // No lifecycle started at all: nothing is evaluated and nothing counted.
     let (state, fake, _voice) = testing::state_from_toml(&testing::config_toml());
     fake.seed(&ChannelId(READ_CHANNEL.to_owned()), "Ada", "hello");
-    vibe_talk::cache::lifecycle::start(&state.config, &state.message_cache).await;
     state.message_cache.arm();
     state.refresh_routes();
     ok(&state, &path(READ_CHANNEL, "/messages"), READ_TOKEN).await;
@@ -432,7 +463,8 @@ async fn an_upstream_deleted_row_the_cache_still_holds_counts_extra_and_the_writ
     d.clock.advance(5 * SECOND);
     assert_eq!(cache.tombstoned(&chan, &deleted), Read::Served(false));
 
-    // A write-token window: the evaluation reads the cache before this read writes to it.
+    // A write-token window: the copy serves it before upstream is asked,
+    // deleted row and all; the refresh behind it learns better.
     let body = d.held_write(10).await;
     let returned: Vec<&str> = body["messages"]
         .as_array()
@@ -440,7 +472,10 @@ async fn an_upstream_deleted_row_the_cache_still_holds_counts_extra_and_the_writ
         .iter()
         .filter_map(|m| m["id"].as_str())
         .collect();
-    assert!(!returned.contains(&deleted.as_str()), "upstream's answer");
+    assert!(
+        returned.contains(&deleted.as_str()),
+        "the served answer: {body}"
+    );
 
     let counted = d.messages();
     assert_eq!(counted.would_serve, 1, "{counted:?}");
@@ -450,7 +485,7 @@ async fn an_upstream_deleted_row_the_cache_still_holds_counts_extra_and_the_writ
         (1, 0, 0),
         "served, the cache would have brought the deleted message back: {counted:?}"
     );
-    // The same read, written through, settles it.
+    // The refresh behind the serve, written through, settles it.
     assert_eq!(
         cache.tombstoned(&chan, &deleted),
         Read::Served(true),
@@ -556,15 +591,31 @@ async fn a_summary_that_reads_upstream_is_shadowed_for_its_message_and_counted_a
     d.state.read_ahead.clear();
     let target = d.ids[4].clone();
     // Whatever the summariser makes of it: the read is what is shadowed.
-    let _ = vibe_talk::ops::summarize_message(
-        &d.state,
-        vibe_talk::auth::Scope::Read,
-        READ_CHANNEL,
-        target.as_str(),
-        &[],
-        Some(10),
-    )
-    .await;
+    // Held until the evaluation has read, as every counted ask is.
+    let held = d.chat.hold_next_recent();
+    let summarizing = {
+        let state = d.state.clone();
+        let target = target.clone();
+        tokio::spawn(async move {
+            vibe_talk::ops::summarize_message(
+                &state,
+                vibe_talk::auth::Scope::Read,
+                READ_CHANNEL,
+                target.as_str(),
+                &[],
+                Some(10),
+            )
+            .await
+        })
+    };
+    held.entered.await.expect("the read reached the provider");
+    assert!(
+        d.state.message_cache.shadow_read(WAIT).await,
+        "the evaluation read the cache"
+    );
+    held.release.send(()).expect("the read is waiting");
+    let _ = summarizing.await.expect("the summary ran");
+    d.chat.disarm_holds();
     settled(&d.state).await;
     let summary = counts(&d.state, "summary");
     assert_eq!(summary.asked, 1, "{summary:?}");
@@ -592,8 +643,7 @@ async fn a_page_is_never_served_from_a_claim_whose_rows_the_week_took() {
         "the week took the row"
     );
     let iso = vibe_talk::clock::iso_from_ms;
-    ok(
-        &d.state,
+    d.held_read(
         &path(
             READ_CHANNEL,
             &format!("/page?since={}&until={}", iso(T0), iso(T0 + 5 * MINUTE)),
@@ -601,7 +651,6 @@ async fn a_page_is_never_served_from_a_claim_whose_rows_the_week_took() {
         READ_TOKEN,
     )
     .await;
-    settled(&d.state).await;
     let page = counts(&d.state, "page");
     assert_eq!(
         (page.would_serve, page.missing_rows),
@@ -640,6 +689,7 @@ async fn a_short_read_of_the_newest_end_never_makes_an_hour_old_window_fresh() {
         1,
         "{counted:?}"
     );
+    d.clock.advance(1);
     d.read_window(3).await;
     let counted = d.messages();
     assert_eq!(
@@ -684,13 +734,8 @@ async fn a_partly_revalidated_stretch_keeps_only_the_claim_that_was_read_again()
         )
     };
     d.clock.advance(3 * 24 * HOUR);
-    ok(
-        &d.state,
-        &page(T0 + 5 * MINUTE, T0 + 9 * MINUTE),
-        WRITE_TOKEN,
-    )
-    .await;
-    settled(&d.state).await;
+    d.held_read(&page(T0 + 5 * MINUTE, T0 + 9 * MINUTE), WRITE_TOKEN)
+        .await;
     d.clock.advance(5 * 24 * HOUR);
     let cache = d.state.message_cache.cache().expect("installed");
     cache.maintain(vibe_talk::cache::Maintenance::Hourly);
@@ -698,8 +743,8 @@ async fn a_partly_revalidated_stretch_keeps_only_the_claim_that_was_read_again()
     let chan = ChanKey::new(LEGACY, READ_CHANNEL);
     let claims = cache.coverage(&chan, &CacheScope::Main);
     let before = counts(&d.state, "page");
-    ok(&d.state, &page(T0, T0 + 4 * MINUTE), READ_TOKEN).await;
-    settled(&d.state).await;
+    d.held_read(&page(T0, T0 + 4 * MINUTE), READ_TOKEN).await;
+    d.clock.advance(1);
     let after = counts(&d.state, "page");
     assert_eq!(
         (
@@ -709,13 +754,8 @@ async fn a_partly_revalidated_stretch_keeps_only_the_claim_that_was_read_again()
         (0, 0),
         "the week took rows 0 to 4 but a claim still served them: {after:?}; claims {claims:?}"
     );
-    ok(
-        &d.state,
-        &page(T0 + 5 * MINUTE, T0 + 8 * MINUTE),
-        READ_TOKEN,
-    )
-    .await;
-    settled(&d.state).await;
+    d.held_read(&page(T0 + 5 * MINUTE, T0 + 8 * MINUTE), READ_TOKEN)
+        .await;
     let last = counts(&d.state, "page");
     assert_eq!(
         (
@@ -739,13 +779,11 @@ async fn a_short_newest_read_never_makes_an_hour_old_count_fresh() {
     d.held_write(3).await;
     d.clock.advance(5 * SECOND);
     let iso = vibe_talk::clock::iso_from_ms;
-    ok(
-        &d.state,
+    d.held_read(
         &path(READ_CHANNEL, &format!("/count?since={}", iso(T0))),
         READ_TOKEN,
     )
     .await;
-    settled(&d.state).await;
     let count = counts(&d.state, "count");
     assert_eq!(
         (count.would_serve, count.extra_rows),
@@ -785,13 +823,13 @@ async fn a_band_row_the_latest_read_did_not_list_is_never_served_in_a_window_nor
         "a window: {after:?}"
     );
     let iso = vibe_talk::clock::iso_from_ms;
-    let body = ok(
-        &d.state,
-        &path(READ_CHANNEL, &format!("/count?since={}", iso(T0))),
-        READ_TOKEN,
-    )
-    .await;
-    settled(&d.state).await;
+    d.clock.advance(1);
+    let body = d
+        .held_read(
+            &path(READ_CHANNEL, &format!("/count?since={}", iso(T0))),
+            READ_TOKEN,
+        )
+        .await;
     let count = counts(&d.state, "count");
     assert_eq!(
         (count.would_serve, count.extra_rows),
@@ -869,7 +907,7 @@ async fn a_message_written_past_the_end_of_the_answers_claim_is_stale_or_newer_n
         "missing_rows=0",
         "version=-5000ms",
         "claim_end=-4000ms",
-        "arrived=never",
+        "arrived=refresher/listing@+0ms",
     ] {
         assert!(line.contains(field), "{field} in {line}");
     }
@@ -924,7 +962,7 @@ async fn a_message_written_before_the_read_the_answer_rests_on_is_missing_and_wa
         "read_reason=",
         "missing_rows=1",
         "claim=band",
-        "arrived=never",
+        "arrived=refresher/listing@+0ms",
         "file=absent",
         "held_back=0",
     ] {

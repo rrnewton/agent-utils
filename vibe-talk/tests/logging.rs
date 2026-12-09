@@ -1900,7 +1900,7 @@ async fn the_message_cache_switch_logs_numbers_and_never_an_id_or_a_word_it_held
     vibe_talk::cache::file::ensure_private_dir(store.parent().expect("a directory"))
         .expect("a private store directory");
     let text = format!(
-        "{}\n[storage]\npath = \"{}\"\n\n[message_cache]\nenabled = true\nmax_days = 14\n",
+        "{}\n[storage]\npath = \"{}\"\n\n[message_cache]\nmax_days = 14\n",
         vibe_talk::testing::config_toml(),
         store.display()
     );
@@ -1909,7 +1909,11 @@ async fn the_message_cache_switch_logs_numbers_and_never_an_id_or_a_word_it_held
     // 2026-10-01T00:00:00Z, and the cache's clock an hour later.
     let written = 1_790_812_800_000;
     let clock = vibe_talk::testing::ManualClock::at(written + 3_600_000);
-    vibe_talk::cache::lifecycle::start_with(&state.config, &state.message_cache, clock).await;
+    let _ = vibe_talk::cache::lifecycle::Lifecycle::start_with(
+        &state.config,
+        &state.message_cache,
+        clock,
+    );
     state.message_cache.arm();
     state.refresh_routes();
     assert!(
@@ -1985,9 +1989,7 @@ async fn the_message_cache_switch_logs_numbers_and_never_an_id_or_a_word_it_held
     assert!(
         text.contains("the message cache is open")
             && text.contains("erased the message cache")
-            && text.contains("every message cache file this server made with it")
-            && text.contains("turned the message cache off")
-            && text.contains("turned the message cache on"),
+            && text.contains("every message cache file this server made with it"),
         "the switches were not logged, so the absences below prove nothing: {text}"
     );
     for secret in [
@@ -2077,12 +2079,12 @@ async fn the_hourly_message_cache_line_is_numbers_and_never_an_id_or_a_word() {
         "shadow_asked=2",
         "shadow_would_serve=1",
         "shadow_extra_rows=0",
-        // `#502 cache-serve-coverage`: the first window found nothing held, the second would
-        // have been served; and both readers waited for upstream, timed by consumer.
+        // `#502 cache-serve-coverage`: the first window found nothing held, the second was
+        // served; each timed by consumer as it was answered.
         "shadow_miss_gap=1",
         "shadow_miss_suspect=0",
-        "read_timings=\"messages upstream n=2 p50_ms=",
-        "; messages would n=1 p50_ms=",
+        "read_timings=\"messages cache n=1 p50_ms=",
+        "; messages upstream n=1 p50_ms=",
     ] {
         assert!(
             line.contains(field),
