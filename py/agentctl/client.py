@@ -32,6 +32,8 @@ from agentctl.submission import (
     SubmissionReceipt,
     codex_idle_composer,
     composer_view,
+    note_input_started,
+    note_input_written,
     submit_verified,
 )
 
@@ -2935,9 +2937,11 @@ class HerdrClient:
         self, pane_id: str, text: str, *, expect_terminal: str | None = None,
     ) -> None:
         """Submit text plus Enter through Herdr's native prompt primitive."""
+        note_input_started()
         self._input_ok(
             ["agent", "prompt", pane_id, text], f"agent prompt {pane_id}", expect_terminal,
         )
+        note_input_written("prompt")
 
     def agent_identity(self, name: str) -> AgentIdentity:
         """Resolve an exact live Herdr agent name to its pane, tab and terminal."""
@@ -3484,7 +3488,7 @@ class HerdrClient:
         if harness in VERIFIED_HARNESSES and not text.lstrip().startswith("/"):
             return submit_verified(terminal or self, pane_id, harness, text, second_enter=True)
         if terminal is None:
-            self._call_ok(["agent", "prompt", pane_id, text], f"agent prompt {pane_id}")
+            self.agent_prompt(pane_id, text)
         else:
             terminal.native_prompt(pane_id, text)
         return None
@@ -3544,17 +3548,21 @@ class HerdrClient:
         With ``expect_terminal`` the server writes nothing unless the pane still holds
         that terminal; refusal raises ``InputExpectationFailed``.
         """
+        note_input_started()
         self._input_ok(
             ["pane", "send-text", pane_id, text], f"pane send-text {pane_id}", expect_terminal,
         )
+        note_input_written("paste")
 
     def send_keys(
         self, pane_id: str, keys: str, *, expect_terminal: str | None = None,
     ) -> None:
         """Send named key presses (for example ``ctrl+u``) to a pane."""
+        note_input_started()
         self._input_ok(
             ["pane", "send-keys", pane_id, keys], f"pane send-keys {pane_id}", expect_terminal,
         )
+        note_input_written("key")
 
     def close_pane(self, pane_id: str) -> None:
         """Close one exact pane, preserving any other panes added to its tab."""

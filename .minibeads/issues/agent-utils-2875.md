@@ -177,3 +177,19 @@ notices ride on.
   taken into a turn with more than a screen of output still
   proves arrival and reclassifies, as the Rust harness-transcript
   proof does.
+- Differential parity (2026-12-08): the screen transcript-region
+  proof is part of the definite-state proof in both editions,
+  baseline-aware. The Rust post-typing verdict reads the screen
+  transcript region beside the harness transcript file, so a
+  prompt submitted before a transport loss proves taken from the
+  screen in both editions; the pre-typing `transcript_baseline`
+  counts keep an earlier send's identical text from vouching for
+  a cut repeat delivery, and the proven-not verdict requires the
+  settled second look in both editions. Copies count only where
+  typed input lands, and the pane-level screen proof never
+  overrides a probable-misroute or recipient-changed verdict. The differential's
+  transport-lost-after-write expectation is delivered (rc 0):
+  the fixture did submit the prompt, so delivered is the
+  truthful definite state, and its checks pin the delivered
+  outcome and the processed artifacts instead of a failed
+  filing.

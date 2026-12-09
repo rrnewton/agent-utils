@@ -5026,7 +5026,7 @@ const INPUT_MARKERS: [&str; 4] = ["❯", "›", "↳", "»"];
 /// earlier brief by the same sender, alike at both ends, shows less than the fingerprint
 /// and counts nothing, where it used to make the target's prompt unattributable and got it
 /// quarantined as a probable misroute.
-fn input_occurrences(screen: &str, text: &str) -> usize {
+pub(crate) fn input_occurrences(screen: &str, text: &str) -> usize {
     let tail = readback_tail(text);
     if tail.is_empty() {
         return 0;
@@ -6890,6 +6890,11 @@ impl<A: ManagedApi + ?Sized> AgentApi for WorkspaceClient<'_, A> {
         lines: Option<usize>,
     ) -> crate::error::Result<String> {
         self.client.read(pane_id, source, lines)
+    }
+
+    fn read_visible_screen(&self, pane_id: &str) -> crate::error::Result<String> {
+        self.client
+            .read_screen_with_runtime(pane_id, &agent::SystemRuntime::default())
     }
 
     fn panes_with_runtime(

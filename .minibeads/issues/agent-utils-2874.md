@@ -262,6 +262,39 @@ Delivered shape, after cold review of the first implementation:
   bound is the safe direction: a prompt buried under more than
   4000 lines of output reads unproven in Python (same-id recheck),
   never proven-not, and the Rust witness still reclassifies it.
+- Differential parity (2026-12-08): the screen transcript-region
+  proof is part of the definite-state proof in both editions,
+  baseline-aware. Each delivery records its pre-typing transcript
+  counts (`transcript_baseline`: visible and scrollback copies of
+  the typed text above the composer) with the inflight barrier;
+  only a count that rose proves the delivery was taken, staged
+  composer text never counts, and a repeat send of identical text
+  already above the composer is not proved by the old copy. The
+  Rust plain-client verdict now reads the screen transcript
+  region (its composer-view machinery) beside the harness
+  transcript file, with the settled second look the Python
+  verdict uses before a proven-not filing; the Python verdict
+  threads the recorded baseline through its recheck paths.
+  Copies count only where typed input lands (the read-back
+  fingerprint regions), so words printed into tool output never
+  prove a delivery, and the pane-level screen proof never
+  overrides a probable-misroute or recipient-changed verdict:
+  only program-level evidence (the harness transcript) rescues
+  those filings.
+  Python also records the confirmed input stamps
+  (`paste_started_at`, `paste_written_at`, `key_sent_at`,
+  `prompt_written_at`) as the Rust tracking runtime does, so
+  both verdicts weigh the same evidence. A filing with no
+  recorded baseline keeps the legacy presence semantics. The
+  herdr-agent differential's transport-lost-after-write case now
+  expects delivered (rc 0) in both editions: the fixture submits
+  the prompt and then loses the transport, so the new copy above
+  the composer proves it taken and delivered is the truthful
+  definite state. Managed pending artifacts differed only in
+  `recipient_token`: the generation token is minted per start,
+  so its marker can never agree across roots; the writers stamp
+  the same marker shape, and the snapshot now normalises the
+  marker value while still pinning its presence and shape.
 - Python edition parity: three-state reach recording (legacy
   mapping included), transcript proof before misroute filings —
   read from the scrollback tail when the prompt has scrolled past

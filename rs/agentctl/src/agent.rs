@@ -346,6 +346,13 @@ pub trait AgentApi: Send + Sync {
         lines: Option<usize>,
     ) -> crate::error::Result<String>;
 
+    /// Read the visible rows with SGR styling retained, for composer
+    /// inspection (#2874/#2875): the faint placeholder cells a plain read
+    /// cannot tell from typed text are blanked by the composer reader.
+    fn read_visible_screen(&self, pane_id: &str) -> crate::error::Result<String> {
+        self.read(pane_id, "visible", Some(crate::submission::SCREEN_LINES))
+    }
+
     /// Cancellation-aware pane enumeration used by long-running service owners.
     fn panes_with_runtime(&self, _runtime: &dyn AgentRuntime) -> crate::error::Result<Vec<Pane>> {
         self.panes()
@@ -594,6 +601,10 @@ impl AgentApi for HerdrClient {
         lines: Option<usize>,
     ) -> crate::error::Result<String> {
         HerdrClient::read(self, pane_id, source, lines)
+    }
+
+    fn read_visible_screen(&self, pane_id: &str) -> crate::error::Result<String> {
+        self.read_screen_with_cancellation(pane_id, &|| false)
     }
 
     fn panes_with_runtime(&self, runtime: &dyn AgentRuntime) -> crate::error::Result<Vec<Pane>> {
@@ -2983,6 +2994,17 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                 atomic_json(inflight, &Value::Object(document.clone()))?;
                             }
                         }
+                        // The pre-typing transcript evidence for the combined
+                        // prompt, on every member (#2874/#2875).
+                        let batch_baseline = capture_transcript_baseline(client, &info, &combined);
+                        for (index, (_, inflight)) in active.iter().enumerate() {
+                            let document = &mut documents[index];
+                            document.insert(
+                                "transcript_baseline".to_owned(),
+                                batch_baseline.to_value(),
+                            );
+                            atomic_json(inflight, &Value::Object(document.clone()))?;
+                        }
                         let followup_key = crate::harness_tui::followup_tui(info.agent.as_deref())
                             .map(|adapter| adapter.working_submit_key());
                         let withdrawing = WithdrawingRuntime {
@@ -3099,8 +3121,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         let outcome = match outcome {
                             Err(failed) => {
                                 let proof = documents.first().and_then(|first| {
-                                    transcript_delivery_proof(
-                                        client, &info, &combined, first, runtime,
+                                    delivery_proof(
+                                        client,
+                                        &info,
+                                        &combined,
+                                        first,
+                                        runtime,
+                                        failed.probable_misroute || failed.recipient_changed,
                                     )
                                 });
                                 match proof {
@@ -3110,6 +3137,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                                 "transcript_proof".to_owned(),
                                                 json!(proof),
                                             );
+                                            document.remove("possibly_submitted");
                                         }
                                         Ok(Delivered::Confirmed {
                                             verified: true,
@@ -3197,9 +3225,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                 // filed (#2875): one proof for the combined prompt
                                 // delivers every member it carried.
                                 let batch_proof = documents.first().and_then(|first| {
-                                    transcript_delivery_proof(
-                                        client, &info, &combined, first, runtime,
-                                    )
+                                    delivery_proof(client, &info, &combined, first, runtime, true)
                                 });
                                 for (index, (member, inflight)) in active.iter().enumerate() {
                                     let document = &mut documents[index];
@@ -3319,6 +3345,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             Err(Undelivered {
                                 error,
                                 probable_misroute,
+                                recipient_changed: _,
                             }) => {
                                 let detail = error.to_string();
                                 // One answer for the combined prompt, as every member was
@@ -3331,8 +3358,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                                     client,
                                     &info,
                                     &combined,
-                                    &batch_tracking.written.borrow(),
-                                    typing_began,
+                                    &DeliveryEvidence {
+                                        written: &batch_tracking.written.borrow(),
+                                        typing_began,
+                                        baseline: Some(&batch_baseline),
+                                    },
                                     &detail,
                                     probable_misroute,
                                 );
@@ -3461,6 +3491,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     document.insert("typed_as".to_owned(), json!(typed));
                 }
             }
+            // The pre-typing transcript evidence, recorded with the barrier:
+            // only a copy above the composer beyond this baseline proves this
+            // delivery was taken (#2874/#2875).
+            document.insert(
+                "transcript_baseline".to_owned(),
+                capture_transcript_baseline(client, &info, &typed).to_value(),
+            );
             atomic_json(&inflight_path, &Value::Object(document.clone()))?;
 
             // Typing into a working pane relies on the agent to queue the prompt; one it never
@@ -3524,19 +3561,25 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
             // peer pane suggested. A prompt it records as an accepted user
             // turn was delivered; it is never typed again.
             let outcome = match outcome {
-                Err(failed) => {
-                    match transcript_delivery_proof(client, &info, &typed, &document, runtime) {
-                        Some(proof) => {
-                            document.insert("transcript_proof".to_owned(), json!(proof));
-                            Ok(Delivered::Confirmed {
-                                verified: true,
-                                evidence: Some(proof),
-                                queued: true,
-                            })
-                        }
-                        None => Err(failed),
+                Err(failed) => match delivery_proof(
+                    client,
+                    &info,
+                    &typed,
+                    &document,
+                    runtime,
+                    failed.probable_misroute || failed.recipient_changed,
+                ) {
+                    Some(proof) => {
+                        document.insert("transcript_proof".to_owned(), json!(proof));
+                        document.remove("possibly_submitted");
+                        Ok(Delivered::Confirmed {
+                            verified: true,
+                            evidence: Some(proof),
+                            queued: true,
+                        })
                     }
-                }
+                    None => Err(failed),
+                },
                 other => other,
             };
             match outcome {
@@ -3605,12 +3648,12 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                             .unwrap_or(0)
                             >= MAX_LOST_PASTE_PASSES
                     {
-                        // The bound is reached — but the harness transcript
+                        // The bound is reached — but the transcript proof
                         // has the last word before the paste is filed failed
                         // (#1882 agentctl-false-failed-deliveries): a prompt
                         // it records as taken was delivered, never lost.
                         if let Some(proof) =
-                            transcript_delivery_proof(client, &info, &typed, &document, runtime)
+                            delivery_proof(client, &info, &typed, &document, runtime, false)
                         {
                             document.insert("transcript_proof".to_owned(), json!(proof));
                             document.remove("possibly_submitted");
@@ -3635,8 +3678,13 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         document.insert("possibly_submitted".to_owned(), Value::Bool(true));
                         document.insert("delivery_error".to_owned(), json!(detail.clone()));
                         document.insert("delivery_failed_at".to_owned(), json!(unix_seconds()));
-                        lost_paste_reach(client, &info, &typed)
-                            .record(&mut document, &info.pane_id);
+                        lost_paste_reach(
+                            client,
+                            &info,
+                            &typed,
+                            TranscriptBaseline::from_document(&document).as_ref(),
+                        )
+                        .record(&mut document, &info.pane_id);
                         strip_paste_stamps(&mut document);
                         atomic_json(&inflight_path, &Value::Object(document))?;
                         let failed_path = directories
@@ -3739,11 +3787,12 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                     let exhausted = misroutes.len() >= MAX_MISROUTES;
                     document.insert("misroutes".to_owned(), Value::Array(misroutes));
                     if exhausted {
-                        // The transcript has the last word before this misroute filing
-                        // too (#2875): a target that took the prompt was delivered,
-                        // whatever the countermanded copies suggested.
+                        // The transcript proof has the last word before this misroute filing
+                        // too (#2875), as program-level evidence only: a target that took
+                        // the prompt was delivered, whatever the countermanded copies
+                        // suggested.
                         if let Some(proof) =
-                            transcript_delivery_proof(client, &info, &typed, &document, runtime)
+                            delivery_proof(client, &info, &typed, &document, runtime, true)
                         {
                             document.insert("transcript_proof".to_owned(), json!(proof));
                             document.remove("possibly_submitted");
@@ -3847,6 +3896,7 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                 Err(Undelivered {
                     error,
                     probable_misroute,
+                    recipient_changed: _,
                 }) => {
                     let attempts = attempts.saturating_add(1);
                     let detail = error.to_string();
@@ -3865,8 +3915,11 @@ fn drain_with_runtime_binding<A: AgentApi + ?Sized>(
                         client,
                         &info,
                         &typed,
-                        &written,
-                        written.contains_key("paste_started_at"),
+                        &DeliveryEvidence {
+                            written: &written,
+                            typing_began: written.contains_key("paste_started_at"),
+                            baseline: TranscriptBaseline::from_document(&document).as_ref(),
+                        },
                         &detail,
                         probable_misroute,
                     )
@@ -4142,7 +4195,14 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         .map(str::to_owned)
         .or_else(|| message_text(document).ok())
         .unwrap_or_default();
-    if let Some(proof) = transcript_delivery_proof(client, info, &typed, document, runtime) {
+    if let Some(proof) = delivery_proof(
+        client,
+        info,
+        &typed,
+        document,
+        runtime,
+        document.get("probable_misroute") == Some(&Value::Bool(true)),
+    ) {
         return (Some(proof.clone()), Reach::yes(proof));
     }
     let written: Map<String, Value> = document
@@ -4162,8 +4222,11 @@ pub(crate) fn arrival_recheck<A: AgentApi + ?Sized>(
         client,
         info,
         &typed,
-        &written,
-        explicit_typing,
+        &DeliveryEvidence {
+            written: &written,
+            typing_began: explicit_typing,
+            baseline: TranscriptBaseline::from_document(document).as_ref(),
+        },
         detail,
         probable_misroute,
     );
@@ -4261,6 +4324,7 @@ pub(crate) fn requeue_failed_id(
         "paste_label",
         "typed_as",
         "inflight_at",
+        "transcript_baseline",
     ] {
         document.remove(field);
     }
@@ -5892,6 +5956,10 @@ struct Undelivered {
     /// The pane failed its recipient check immediately after input was written, so the
     /// input may have reached another program.
     probable_misroute: bool,
+    /// The pane stopped holding the verified recipient around the
+    /// confirmation, so pane-level screen evidence cannot attribute the
+    /// prompt to the intended program (#2874/#2875).
+    recipient_changed: bool,
 }
 
 impl From<AgentError> for Undelivered {
@@ -5899,6 +5967,7 @@ impl From<AgentError> for Undelivered {
         Self {
             error,
             probable_misroute: false,
+            recipient_changed: false,
         }
     }
 }
@@ -5979,6 +6048,185 @@ fn transcript_delivery_proof<A: AgentApi + ?Sized>(
 ) -> Option<String> {
     let claimed = document.get("inflight_at").and_then(Value::as_f64)?;
     client.transcript_took_with_runtime(info, text, claimed - TRANSCRIPT_PROOF_SLACK, runtime)
+}
+
+/// The pre-typing transcript counts a delivery records with its inflight
+/// barrier (#2874/#2875): copies of the typed text above the composer on the
+/// visible screen and in the scrollback tail, each `None` where that leg
+/// could not be read before typing. Only a count that rose over this
+/// baseline proves the delivery was taken: the same prompt text an earlier
+/// send left above the composer proves nothing for this one, and staged
+/// composer text never counts.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct TranscriptBaseline {
+    visible: Option<usize>,
+    scrollback: Option<usize>,
+}
+
+impl TranscriptBaseline {
+    /// The baseline `document` recorded, or `None` when it predates the
+    /// record: its recheck keeps the legacy presence semantics (a prompt
+    /// showing above the composer proves arrival, never non-arrival from
+    /// absence), as the Python edition's does.
+    fn from_document(document: &Map<String, Value>) -> Option<Self> {
+        let raw = document.get("transcript_baseline")?.as_object()?;
+        let leg = |key: &str| {
+            raw.get(key)
+                .and_then(Value::as_u64)
+                .map(|value| value as usize)
+        };
+        Some(Self {
+            visible: leg("visible"),
+            scrollback: leg("scrollback"),
+        })
+    }
+
+    fn to_value(self) -> Value {
+        json!({"visible": self.visible, "scrollback": self.scrollback})
+    }
+}
+
+/// Scrollback tail a transcript proof reads when the visible screen does not
+/// show a new copy (#2875 G4; the Python edition's bound).
+const SCROLLBACK_PROOF_LINES: usize = 4000;
+
+/// What one look at the target shows: whether its composer holds the prompt,
+/// and the transcript copies above the composer, visible and in scrollback.
+struct ScreenTranscript {
+    holds: Option<bool>,
+    visible: Option<usize>,
+    scrollback: Option<usize>,
+}
+
+/// Transcript copies in the scrollback tail, or `None` when unreadable.
+fn scrollback_count<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    text: &str,
+) -> Option<usize> {
+    let scrollback = match client.read(
+        &info.pane_id,
+        "recent-unwrapped",
+        Some(SCROLLBACK_PROOF_LINES),
+    ) {
+        Ok(text) if !text.is_empty() => text,
+        Ok(_) => client
+            .read(&info.pane_id, "recent", Some(SCROLLBACK_PROOF_LINES))
+            .ok()?,
+        Err(_) => return None,
+    };
+    let view =
+        crate::submission::composer_view(info.agent.as_deref().unwrap_or_default(), &scrollback)?;
+    Some(crate::subagents::input_occurrences(&view.transcript, text))
+}
+
+/// One look at the target's composer and transcript region (#2874/#2875).
+fn screen_transcript<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    text: &str,
+) -> ScreenTranscript {
+    let unreadable = ScreenTranscript {
+        holds: None,
+        visible: None,
+        scrollback: None,
+    };
+    let Ok(screen) = client.read_visible_screen(&info.pane_id) else {
+        return unreadable;
+    };
+    let harness = info.agent.as_deref().unwrap_or_default();
+    let Some(view) = crate::submission::composer_view(harness, &screen) else {
+        return unreadable;
+    };
+    ScreenTranscript {
+        holds: crate::submission::composer_holds_prompt(harness, &screen, text),
+        // Copies count only where typed input lands above the composer
+        // (the read-back fingerprint regions): words a command printed
+        // into tool output are no evidence a paste landed (#2874/#2875).
+        visible: Some(crate::subagents::input_occurrences(&view.transcript, text)),
+        scrollback: scrollback_count(client, info, text),
+    }
+}
+
+/// The transcript evidence before typing, for the inflight record (#2874/#2875).
+fn capture_transcript_baseline<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    text: &str,
+) -> TranscriptBaseline {
+    let state = screen_transcript(client, info, text);
+    TranscriptBaseline {
+        visible: state.visible,
+        scrollback: state.scrollback,
+    }
+}
+
+/// Whether the screen proves the pane took the prompt: a copy above the
+/// composer beyond the pre-typing baseline, never staged composer text.
+/// A filing with no recorded baseline keeps the legacy presence semantics.
+fn screen_proves_taken(state: &ScreenTranscript, baseline: Option<&TranscriptBaseline>) -> bool {
+    if state.holds == Some(true) {
+        return false;
+    }
+    match baseline {
+        None => {
+            state.visible.is_some_and(|count| count > 0)
+                || state.scrollback.is_some_and(|count| count > 0)
+        }
+        Some(baseline) => {
+            state
+                .visible
+                .zip(baseline.visible)
+                .is_some_and(|(after, before)| after > before)
+                || state
+                    .scrollback
+                    .zip(baseline.scrollback)
+                    .is_some_and(|(after, before)| after > before)
+        }
+    }
+}
+
+/// Whether a copy showing blocks a proven-not verdict: it sits on a leg
+/// whose baseline could not be read, so it may be this delivery's copy or
+/// an earlier send's identical text.
+fn screen_blocks_nonarrival(
+    state: &ScreenTranscript,
+    baseline: Option<&TranscriptBaseline>,
+) -> bool {
+    baseline.is_some_and(|baseline| {
+        (baseline.visible.is_none() && state.visible.is_some_and(|count| count > 0))
+            || (baseline.scrollback.is_none() && state.scrollback.is_some_and(|count| count > 0))
+    })
+}
+
+/// The definite-state delivery proof consulted before a delivery is filed
+/// failed (#2874/#2875): the screen's transcript region first — a copy
+/// above the composer beyond the pre-typing baseline, in the Python
+/// edition's own words, so both editions record the same proof — then the
+/// harness transcript's own record. Either proves the pane took the prompt.
+/// The screen proof is pane-level evidence, so it never overrides a
+/// probable-misroute verdict: the prompt showing in the pane does not say
+/// which program in it took the prompt, and only the harness transcript's
+/// program-level record rescues a misroute filing.
+fn delivery_proof<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    text: &str,
+    document: &Map<String, Value>,
+    runtime: &dyn AgentRuntime,
+    screen_proof_blocked: bool,
+) -> Option<String> {
+    if !screen_proof_blocked {
+        let baseline = TranscriptBaseline::from_document(document);
+        let state = screen_transcript(client, info, text);
+        if screen_proves_taken(&state, baseline.as_ref()) {
+            return Some(format!(
+                "pane {} shows the prompt above its composer, taken",
+                info.pane_id
+            ));
+        }
+    }
+    transcript_delivery_proof(client, info, text, document, runtime)
 }
 
 /// Whether a prompt whose delivery is being filed failed reached the target pane, and the
@@ -6089,34 +6337,42 @@ fn fresh_peer_in(detail: &str) -> Option<String> {
     fresh.next().is_none().then_some(first)
 }
 
-/// How many rows of the target a failed delivery reads for its composer.
-const REACH_SCREEN_ROWS: usize = 200;
+/// What one delivery recorded for its reach verdict: the confirmed input
+/// stamps, whether typing began, and the pre-typing transcript baseline.
+struct DeliveryEvidence<'a> {
+    written: &'a Map<String, Value>,
+    typing_began: bool,
+    baseline: Option<&'a TranscriptBaseline>,
+}
 
 /// Decide [`Reach`] for a delivery to `info`'s pane that is about to be filed failed, from what
 /// this delivery recorded (`written`: the stamps of [`AgentRuntime::note_input_written`];
-/// `typing_began`: `paste_started_at`) and one look at the target's composer now. The look uses
-/// a plain read, which the cancellation that may have ended the delivery cannot cut.
+/// `typing_began`: `paste_started_at`; `baseline`: the pre-typing transcript counts) and a
+/// look at the target's composer and transcript region now. The look uses a plain read, which
+/// the cancellation that may have ended the delivery cannot cut.
 ///
 /// * A probable misroute (another pane newly shows the prompt, or the pane changed program
 ///   around a write) did not reach the target's program: proven-not, naming the other pane.
 /// * The target's composer holds the prompt: proven, unsubmitted.
+/// * A copy above the composer beyond the baseline: proven, taken.
 /// * Herdr confirmed the paste (or the native prompt) in the target pane: proven.
 /// * Nothing was typed: proven-not.
-/// * Typing began but Herdr confirmed no write, and the composer was read and does not hold
-///   the prompt: the write was cut before it landed, and no submission key followed it, so
-///   proven-not.
-/// * The same with the composer unreadable: unproven — the text may sit in a composer nobody
-///   could look at, and only a same-id recheck may decide.
+/// * Typing began but Herdr confirmed no write, and a settled second look finds the text
+///   neither staged nor newly taken: the submission was cut before it landed, so proven-not.
+/// * The same with the composer unreadable, or a copy showing on a leg whose baseline could
+///   not be read: unproven — only a same-id recheck may decide.
 fn reached_pane<A: AgentApi + ?Sized>(
     client: &A,
     info: &AgentPaneInfo,
     typed: &str,
-    written: &Map<String, Value>,
-    typing_began: bool,
+    evidence: &DeliveryEvidence<'_>,
     detail: &str,
     probable_misroute: bool,
 ) -> Reach {
     let pane = &info.pane_id;
+    let written = evidence.written;
+    let typing_began = evidence.typing_began;
+    let baseline = evidence.baseline;
     let stamps: Map<String, Value> = written
         .iter()
         .filter(|(field, _)| input_written_field_from(field).is_some())
@@ -6135,23 +6391,20 @@ fn reached_pane<A: AgentApi + ?Sized>(
         reach.reached_other = fresh_peer_in(detail);
         return finish(reach);
     }
-    let harness = info.agent.as_deref().unwrap_or_default();
-    let composer = client
-        .read(pane, "visible", Some(REACH_SCREEN_ROWS))
-        .ok()
-        .and_then(|screen| crate::submission::composer_holds_prompt(harness, &screen, typed));
-    if composer == Some(true) {
+    let state = screen_transcript(client, info, typed);
+    if state.holds == Some(true) {
         return finish(Reach::yes(format!(
             "the prompt sits unsubmitted in the composer of pane {pane}"
         )));
     }
-    let left = match composer {
-        Some(false) => ", and its composer no longer holds it",
-        _ => "",
-    };
+    if screen_proves_taken(&state, baseline) {
+        return finish(Reach::yes(format!(
+            "pane {pane} shows the prompt above its composer, taken"
+        )));
+    }
     if written.contains_key("prompt_written_at") {
         return finish(Reach::yes(format!(
-            "Herdr confirmed the prompt and its submission key in pane {pane}{left}"
+            "Herdr confirmed the prompt and its submission key in pane {pane}"
         )));
     }
     if written.contains_key("paste_written_at") {
@@ -6161,29 +6414,44 @@ fn reached_pane<A: AgentApi + ?Sized>(
             ""
         };
         return finish(Reach::yes(format!(
-            "Herdr confirmed the paste{key} in pane {pane}{left}"
+            "Herdr confirmed the paste{key} in pane {pane}"
         )));
     }
     if written.contains_key("key_sent_at") {
         // A stranded prompt's flush: an earlier pass pasted it, this one pressed a key on it.
         return finish(Reach::yes(format!(
-            "Herdr confirmed a key in pane {pane} on the prompt an earlier pass typed there{left}"
+            "Herdr confirmed a key in pane {pane} on the prompt an earlier pass typed there"
         )));
     }
     if !typing_began {
         return finish(Reach::no(format!("nothing was typed into pane {pane}")));
     }
-    finish(match composer {
-        Some(_) => Reach::no(format!(
-            "the paste into pane {pane} was cut before Herdr confirmed it, no key followed it, \
-             and its composer does not hold the prompt"
-        )),
-        None => Reach::unproven(format!(
-            "the paste into pane {pane} was cut before Herdr confirmed it and no key followed \
-             it, and its composer could not be read, so whether the text reached the pane is \
-             unproven"
-        )),
-    })
+    if state.holds == Some(false) {
+        // A settled second look: the text is neither staged nor newly taken,
+        // so the submission was cut before it landed.
+        std::thread::sleep(Duration::from_millis(50));
+        let again = screen_transcript(client, info, typed);
+        if again.holds == Some(true) {
+            return finish(Reach::yes(format!(
+                "the prompt sits unsubmitted in the composer of pane {pane}"
+            )));
+        }
+        if screen_proves_taken(&again, baseline) {
+            return finish(Reach::yes(format!(
+                "pane {pane} shows the prompt above its composer, taken"
+            )));
+        }
+        if again.holds == Some(false) && !screen_blocks_nonarrival(&again, baseline) {
+            return finish(Reach::no(format!(
+                "the submission to pane {pane} was cut before it landed, and its settled \
+                 composer and transcript region do not hold the prompt"
+            )));
+        }
+    }
+    finish(Reach::unproven(format!(
+        "the submission to pane {pane} ended ambiguously and its composer could not be \
+         read, so whether the text reached the pane is unproven"
+    )))
 }
 
 /// The input kind a stamp field records, or `None`: the inverse of [`input_written_field`].
@@ -6211,22 +6479,30 @@ fn misrouted_reach(pane: &str, detail: &str) -> Reach {
 
 /// [`Reach`] for a paste filed after [`MAX_LOST_PASTE_PASSES`] passes found it never drawn: the
 /// composer holding it now is `yes`; otherwise the pane never took it.
-fn lost_paste_reach<A: AgentApi + ?Sized>(client: &A, info: &AgentPaneInfo, typed: &str) -> Reach {
+fn lost_paste_reach<A: AgentApi + ?Sized>(
+    client: &A,
+    info: &AgentPaneInfo,
+    typed: &str,
+    baseline: Option<&TranscriptBaseline>,
+) -> Reach {
     let pane = &info.pane_id;
-    let harness = info.agent.as_deref().unwrap_or_default();
-    match client
-        .read(pane, "visible", Some(REACH_SCREEN_ROWS))
-        .ok()
-        .and_then(|screen| crate::submission::composer_holds_prompt(harness, &screen, typed))
-    {
-        Some(true) => Reach::yes(format!(
+    let state = screen_transcript(client, info, typed);
+    if state.holds == Some(true) {
+        return Reach::yes(format!(
             "the prompt sits unsubmitted in the composer of pane {pane}"
-        )),
+        ));
+    }
+    if screen_proves_taken(&state, baseline) {
+        return Reach::yes(format!(
+            "pane {pane} shows the prompt above its composer, taken"
+        ));
+    }
+    match state.holds {
         Some(false) => Reach::no(format!(
             "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes, and its \
              composer does not hold it"
         )),
-        None => Reach::unproven(format!(
+        _ => Reach::unproven(format!(
             "pane {pane} never drew the paste in {MAX_LOST_PASTE_PASSES} passes and its \
              composer could not be read, so whether the text reached the pane is unproven"
         )),
@@ -6366,7 +6642,7 @@ pub(crate) fn classify_blocked(detail: &str) -> BlockedReason {
 /// the pane gone (a gone pane's screen is settled by definition), `None` when the screen
 /// could not be read, which settles nothing.
 fn settled_screen_hash<A: AgentApi + ?Sized>(client: &A, pane: &str) -> Option<String> {
-    match client.read(pane, "visible", Some(REACH_SCREEN_ROWS)) {
+    match client.read_visible_screen(pane) {
         Ok(screen) => Some(format!("{:x}", Sha256::digest(screen.as_bytes()))),
         Err(error) => {
             let detail = error.to_string().to_lowercase();
@@ -6498,6 +6774,7 @@ fn deliver_one<A: AgentApi + ?Sized>(
                     info.pane_id
                 )),
                 probable_misroute: true,
+                recipient_changed: false,
             })
         }
         // Cancelled before the first input (a sender whose deadline ran out while it waited
@@ -6511,6 +6788,16 @@ fn deliver_one<A: AgentApi + ?Sized>(
                 "pane {}: delivery was cancelled before anything was typed: {error}",
                 info.pane_id
             )))
+        }
+        Err(error) if error.kind() == AdapterErrorKind::RecipientChanged => {
+            return Err(Undelivered {
+                error: AgentError::delivery(format!(
+                    "pane {} agent-prompt outcome is unknown; prompt may have been submitted: {error}",
+                    info.pane_id
+                )),
+                probable_misroute: false,
+                recipient_changed: true,
+            })
         }
         Err(error) => {
             return Err(AgentError::delivery(format!(
@@ -6554,13 +6841,17 @@ fn deliver_one<A: AgentApi + ?Sized>(
                     info.pane_id
                 )),
                 probable_misroute: true,
+                recipient_changed: false,
             })),
             // The confirmation came from a pane that no longer holds the recipient.
-            AdapterErrorKind::RecipientChanged => Some(Err(AgentError::delivery(format!(
-                "pane {} did not confirm idle/done -> working submission: {error}",
-                info.pane_id
-            ))
-            .into())),
+            AdapterErrorKind::RecipientChanged => Some(Err(Undelivered {
+                error: AgentError::delivery(format!(
+                    "pane {} did not confirm idle/done -> working submission: {error}",
+                    info.pane_id
+                )),
+                probable_misroute: false,
+                recipient_changed: true,
+            })),
             _ => None,
         }
     };

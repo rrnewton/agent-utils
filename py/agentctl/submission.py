@@ -209,6 +209,67 @@ def working_followup(key: str | None) -> Iterator[None]:
         _FOLLOWUP_KEY.reset(token)
 
 
+#: Stamp fields for confirmed input effects (Rust parity, #2874/#2875).
+INPUT_WRITTEN_FIELDS = {
+    "paste": "paste_written_at",
+    "key": "key_sent_at",
+    "prompt": "prompt_written_at",
+}
+
+
+class InputStamps:
+    """The first confirmed input effect of each kind during one typing (#2874/#2875).
+
+    A queue drain installs one while it types, and the client records each
+    effect Herdr confirmed: the paste written, a key sent, or a native
+    prompt. The drain's reach verdict weighs these stamps, and ``on_stamp``
+    records each one durably on the inflight item as it happens, so a crash
+    mid-typing still leaves the evidence (a failed write loses only the
+    evidence, never the prompt).
+    """
+
+    def __init__(self, on_stamp: Callable[[str, float], None] | None = None) -> None:
+        self.stamps: dict[str, float] = {}
+        self._on_stamp = on_stamp
+
+    def record(self, field: str) -> None:
+        if field in self.stamps:
+            return
+        when = time.time()
+        self.stamps[field] = when
+        if self._on_stamp is not None:
+            self._on_stamp(field, when)
+
+
+_INPUT_STAMPS: ContextVar[InputStamps | None] = ContextVar(
+    "agentctl_input_stamps", default=None)
+
+
+@contextmanager
+def recording_input(stamps: InputStamps) -> Iterator[None]:
+    """Record confirmed input effects into ``stamps`` within this block."""
+    token = _INPUT_STAMPS.set(stamps)
+    try:
+        yield
+    finally:
+        _INPUT_STAMPS.reset(token)
+
+
+def note_input_started() -> None:
+    """Record that typing began, before the first input effect (#2874/#2875)."""
+    stamps = _INPUT_STAMPS.get()
+    if stamps is not None:
+        stamps.record("paste_started_at")
+
+
+def note_input_written(kind: str) -> None:
+    """Record one confirmed input effect: ``paste``, ``key``, or ``prompt``."""
+    stamps = _INPUT_STAMPS.get()
+    field = INPUT_WRITTEN_FIELDS.get(kind)
+    if stamps is not None and field is not None:
+        stamps.record(field)
+
+
 class PromptNotStaged(HerdrUnavailable):
     """No prompt text was typed; the durable request remains safe to retry."""
 
@@ -537,6 +598,115 @@ def _staged(view: ComposerView, text: str, placeholders_before: int) -> bool:
 
 def _transcript_count(view: ComposerView, text: str) -> int:
     return _compact(view.transcript).count(_suffix(text, 40))
+
+
+#: Inline Markdown markup a harness may drop when it prints a submitted prompt (Claude
+#: shows `code` without its backticks); read-back compares the prompt and the screen
+#: with it removed from both.
+_RENDERED_MARKUP = frozenset("`*_~\\")
+
+
+def _readback_form(text: str) -> str:
+    """Text as read-back compares it: no whitespace and no droppable inline markup."""
+    return "".join(char for char in _compact(text) if char not in _RENDERED_MARKUP)
+
+
+def _readback_tail(text: str) -> str:
+    """The end of a prompt that read-back looks for in a pane."""
+    return _readback_form(text)[-40:]
+
+
+def _readback_head(text: str) -> str:
+    """The first 40 characters of a prompt as read-back compares it: with its tail, the
+    part that tells one prompt from another. The tail alone does not: every prompt a chat
+    bridge types ends in the same boilerplate."""
+    return _readback_form(text)[:40]
+
+
+def _readback_mid(text: str) -> str:
+    """The middle 40 characters of a prompt as read-back compares it. Head and tail
+    together still cannot tell two long briefs by one sender apart: both open with the
+    same sender header and close with the same boilerplate, so an earlier brief in a
+    pane matched a later one's head and tail and counted as its old copy (#1427
+    agentctl-misroute-false-positive). The middle is the brief's own work, so a screen
+    counts as showing a long prompt only when it shows the middle as well as the ends:
+    a robust fingerprint of head, middle, and tail, never a full-text match against a
+    rendered screen, which wrapping, paste placeholders, and redraws defeat."""
+    form = _readback_form(text)
+    start = max(0, (len(form) - 40) // 2)
+    return form[start:start + 40]
+
+
+def _fingerprint_shows(screen: str, text: str) -> bool:
+    """Whether ``screen`` shows the prompt ``text``: its fingerprint (see
+    ``_readback_mid``) shows, compared as read-back compares it."""
+    form = _readback_form(screen)
+    return (_readback_head(text) in form and _readback_mid(text) in form
+            and _readback_tail(text) in form)
+
+
+def _shows_outside_tool_output(screen: str, text: str) -> bool:
+    """Whether ``screen`` shows the prompt ``text`` anywhere but in tool output rows
+    (``⎿`` or ``└``): words a command printed, such as a coordinator reading another
+    pane, are no evidence that a paste landed in this pane."""
+    kept = [line for line in screen.splitlines()
+            if not line.lstrip().startswith(("⎿", "└"))]
+    return _fingerprint_shows("\n".join(kept), text)
+
+
+# Markers that start the rows where typed input lands in a harness pane: the composer and the
+# user turns above it. Claude Code and Muse draw both after ``❯``; Codex draws a user turn after
+# ``›``, input it holds for a running turn after ``↳``, and its input box after ``»``.
+_INPUT_MARKERS = ("❯", "›", "↳", "»")
+
+
+def _input_occurrences(screen: str, text: str) -> int:
+    """How often ``text`` shows, compared as read-back compares it, only where typed input lands
+    in another agent's pane: in a run of rows that starts with an input-marker row and goes on
+    over the blank and indented rows under it, up to a row at the left edge, a rule, or a tool
+    output row (``⎿`` or ``└``). The same words printed anywhere else, such as in the output of
+    a command that read this target's screen, were not typed into that pane.
+
+    One input region counts only when it holds the text's head, middle, and tail: a peer
+    that received a different prompt ending in the same words, or an earlier brief by
+    the same sender, alike at both ends, shows less than the fingerprint and counts
+    nothing."""
+    tail = _readback_tail(text)
+    if not tail:
+        return 0
+    head = _readback_head(text)
+    mid = _readback_mid(text)
+    regions: list[list[str]] = []
+    open_region = False
+    for line in screen.splitlines():
+        stripped = line.lstrip()
+        if any(stripped == marker or stripped.startswith((marker + " ", marker + "\u00a0"))
+               for marker in _INPUT_MARKERS):
+            regions.append([])
+            open_region = True
+        elif not stripped:
+            continue
+        elif (not open_region or len(stripped) == len(line) or stripped.startswith(("⎿", "└"))
+              or set(stripped) <= {"─", "━", "═"}):
+            open_region = False
+            continue
+        if regions:
+            regions[-1].append(line)
+    total = 0
+    for region in regions:
+        form = _readback_form("\n".join(region))
+        if head in form and mid in form:
+            total += form.count(tail)
+    return total
+
+
+def transcript_input_count(view: ComposerView, text: str) -> int:
+    """Copies of ``text`` where typed input lands above the composer (#2874/#2875).
+
+    The definite-state screen proof counts these, not raw text matches: words
+    a command printed into tool output are no evidence a paste landed.
+    """
+    return _input_occurrences(view.transcript, text)
 
 
 #: Headings, lowercased, under which Codex lists the messages it holds while a turn runs: a
@@ -963,7 +1133,26 @@ def submit_verified(
     except Exception as exc:  # second Enter runs on unverified/stranded outcomes too
         error = exc
     if second_enter:
-        typed = result is not None or (error is not None and not isinstance(error, PromptNotStaged))
+        # The second Enter runs only when typing may have begun (the Rust
+        # edition's gate): a transport failure on the submission key itself
+        # leaves the outcome to the delivery verdict, and no extra key is
+        # pressed on the empty composer it left behind.
+        if result is not None:
+            typed = True
+        elif isinstance(error, PromptNotStaged):
+            typed = any(marker in str(error) for marker in
+                        ("stranded", "late_paste", "still staged", "not observed"))
+        else:
+            typed = any(marker in str(error) for marker in
+                        ("past", "key press", "composer"))
+        if not typed:
+            try:
+                view = composer_view(harness, terminal.read_screen(pane_id))
+            except Exception:
+                view = None
+            typed = view is not None and (
+                _staged(view, text, placeholders_before)
+                or _composer_is_this_text(view, text))
         if typed:
             flushed = _second_enter(terminal, pane_id, harness, text, placeholders_before, sleep=sleep, monotonic=monotonic)
             if flushed is not None:

@@ -341,7 +341,10 @@ def composer_screen():
         rule = "\u2500" * 40
         lines = ["\u2022 earlier output"]
         for text in state.get("submitted", []):
-            lines += ["\u276f " + text, "\u25cf accepted"]
+            # A taken prompt's continuation rows indent under its marker,
+            # as the composer draft below does (#2874/#2875).
+            rows = text.split("\n")
+            lines += ["\u276f " + rows[0]] + ["  " + row for row in rows[1:]] + ["\u25cf accepted"]
         lines.append(rule)
         rows = draft.split("\n") if draft else [""]
         lines.append("\u276f " + rows[0] if draft else "\u276f\xa0")
@@ -350,7 +353,8 @@ def composer_screen():
     else:
         lines = ["\u2022 earlier output"]
         for text in state.get("submitted", []):
-            lines += ["\u203a " + text, "\u2022 accepted"]
+            rows = text.split("\n")
+            lines += ["\u203a " + rows[0]] + ["  " + row for row in rows[1:]] + ["\u2022 accepted"]
         if busy:
             lines.append(state.get("codex_activity", "Working (esc to interrupt)"))
         if draft:
@@ -857,6 +861,12 @@ elif args[:2] == ["pane", "send-keys"] and verified_composer() and state.get("co
     # Enter submits; Tab queues only while the agent is busy.
     if args[3] == "Enter" or (args[3] == "Tab" and state.get("status") == "working"):
         text = state.pop("composer_draft")
+        if state.get("run_mode") == "fail-clear":
+            # The transport is lost as the key lands and the draft is
+            # cleared without ever being submitted (#2874 repeat-text).
+            print("transport lost after write", file=sys.stderr)
+            save()
+            raise SystemExit(1)
         state.setdefault("submitted", []).append(text)
         after_write(text)
 elif args[:2] == ["pane", "send-keys"]:
@@ -1733,8 +1743,23 @@ def _queue_snapshot(root: Path, queue: str) -> dict[str, object]:
                     "delivery_failed_at",
                     "delivery_blocked_at",
                     "failed_at",
+                    "paste_started_at",
+                    "paste_written_at",
+                    "key_sent_at",
+                    "prompt_written_at",
+                    "delivery_claimed_at",
+                    "reclassified_at",
+                    "requeued_at",
+                    "stranded_at",
                 ):
                     value.pop(key, None)
+                # The recipient generation token is minted per start (a
+                # uuid in one edition, a timestamp-pid in the other), so its
+                # marker can never agree across roots; presence and marker
+                # shape are the parity claim (#2874).
+                token = value.get("recipient_token")
+                if isinstance(token, str) and re.fullmatch(r"sha256:[0-9a-f]{12}", token):
+                    value["recipient_token"] = "sha256:<TOKEN>"
                 if isinstance(value.get("id"), str):
                     value["id"] = _MESSAGE_ID.sub("<MESSAGE_ID>", str(value["id"]))
                 if isinstance(value.get("artifact"), str):
@@ -2279,18 +2304,61 @@ def _pending_and_ambiguous(harness: Harness, report: Report) -> None:
         "<ROOT>/queue",
     )
     python, rust = harness.invoke(ambiguous, ambiguous_arguments)
-    report.exact("send/possibly-submitted", python, rust, 76)
+    # The fixture submits the prompt, then loses the transport: the prompt
+    # is newly above the composer beyond the pre-typing baseline, so the
+    # baseline-aware screen transcript-region proof (#2874/#2875) proves
+    # it taken in both editions. Delivered is the truthful definite state;
+    # possibly_submitted would claim an ambiguity the screen resolves.
+    report.exact("send/transport-lost-after-write", python, rust, 0)
     report.require(
-        "send/possibly-submitted-once",
+        "send/transport-lost-after-write-once",
         _submitted(ambiguous.python_root) == ["only once"]
         and _submitted(ambiguous.rust_root) == ["only once"],
         "ambiguous prompt was not attempted exactly once",
     )
     report.require(
-        "send/ambiguous-state",
+        "send/transport-lost-after-write-state",
         _queue_snapshot(ambiguous.python_root, "queue")
-        == _queue_snapshot(ambiguous.rust_root, "queue"),
-        "failed queue artifacts differ",
+        == _queue_snapshot(ambiguous.rust_root, "queue")
+        and any(key.startswith("processed/")
+                for key in _queue_snapshot(ambiguous.python_root, "queue")),
+        "processed queue artifacts differ",
+    )
+
+    # The same prompt text already above the composer from an earlier send
+    # must not prove a second send whose transport is lost before its
+    # submission lands: the pre-typing baseline (#2874/#2875) keeps the
+    # old copy from vouching for the new delivery.
+    repeat = harness.case("repeat-text")
+    repeat_arguments = (
+        "send",
+        "repeat me",
+        "--herdr-bin",
+        "<HERDR>",
+        "--pane",
+        "w1:p1",
+        "--queue",
+        "<ROOT>/queue",
+    )
+    python, rust = harness.invoke(repeat, repeat_arguments)
+    report.exact("send/repeat-text-first", python, rust, 0)
+    for root in (repeat.python_root, repeat.rust_root):
+        state = _state(root)
+        state["run_mode"] = "fail-clear"
+        (root / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    python, rust = harness.invoke(repeat, repeat_arguments)
+    report.exact("send/repeat-text-not-proven", python, rust, 76)
+    report.require(
+        "send/repeat-text-once",
+        _submitted(repeat.python_root) == ["repeat me"]
+        and _submitted(repeat.rust_root) == ["repeat me"],
+        "repeat prompt was submitted more than once",
+    )
+    report.require(
+        "send/repeat-text-state",
+        _queue_snapshot(repeat.python_root, "queue")
+        == _queue_snapshot(repeat.rust_root, "queue"),
+        "repeat-text queue artifacts differ",
     )
 
 

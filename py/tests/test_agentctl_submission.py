@@ -1025,7 +1025,11 @@ class FakeHerdrProcess:
             self.agent.send_keys(pane, args[3])
             return _completed(command)
         if args[:2] == ("pane", "read"):
-            assert "--format" in args and "ansi" in args
+            source = args[args.index("--source") + 1]
+            if source == "visible":
+                assert "--format" in args and "ansi" in args
+            # Scrollback reads serve the same rendered screen: the verdict
+            # counts transcript copies in it either way (#2874/#2875).
             return _completed(command, stdout=self.agent.read_screen(pane))
         if args[:2] == ("agent", "wait"):
             if self.agent.busy:

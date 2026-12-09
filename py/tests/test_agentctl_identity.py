@@ -1375,8 +1375,22 @@ def _harness_prints_late(
         return "\n".join(shown(text) for text in fake.transcripts.get(pane_id, [])
                          if printed_at.get(text, -math.inf) <= clock.now)
 
+    real_screen = fake.read_screen
+
+    def read_screen(pane_id: str) -> str:
+        # The visible screen prints on the same schedule as the scrollback:
+        # an unprinted prompt shows in neither (#2874/#2875 screen proof).
+        saved = fake.transcripts.get(pane_id, [])
+        fake.transcripts[pane_id] = [text for text in saved
+                                     if printed_at.get(text, -math.inf) <= clock.now]
+        try:
+            return real_screen(pane_id)
+        finally:
+            fake.transcripts[pane_id] = saved
+
     monkeypatch.setattr(fake, "agent_prompt", agent_prompt)
     monkeypatch.setattr(fake, "read_scrollback", read_scrollback)
+    monkeypatch.setattr(fake, "read_screen", read_screen)
     return manager, fake
 
 
@@ -1682,7 +1696,19 @@ def test_unreadable_peer_downgrades_a_weak_sighting_to_unproven_not_a_misroute(
         written.append(True)
         fake.transcripts[pane] = []
 
+    real_screen = fake.read_screen
+
+    def tool_output_screen(pane_id: str) -> str:
+        # The visible screen tells the scrollback's story: the words show
+        # only as tool output, never as a user turn the target took, so the
+        # screen transcript-region proof counts nothing (#2874/#2875).
+        if pane_id == pane and written:
+            return (f"● Bash(herdr pane read w1:p2)\n  ⎿  {text}\n"
+                    "────────────────\n❯\n────────────────\nfooter\n")
+        return real_screen(pane_id)
+
     monkeypatch.setattr(fake, "read_scrollback", unreadable_peer)
+    monkeypatch.setattr(fake, "read_screen", tool_output_screen)
     fake.before_effect = note_effect
     with pytest.raises(AgentPossiblySubmitted, match="delivery is unproven"):
         manager.send("worker", text)
@@ -1819,6 +1845,9 @@ def test_recheck_requeues_only_on_proven_non_arrival_and_reclassifies_on_proof()
         def read(self, pane_id: str, *, source: str, lines: int) -> str:
             return self.screen
 
+        def read_screen(self, pane_id: str) -> str:
+            return self.screen
+
     stub = Stub()
     base: dict[str, object] = {
         "text": "the filed prompt", "possibly_submitted": True, "typing_began": True,
@@ -1929,6 +1958,9 @@ def test_legacy_reached_pane_no_reads_unproven_and_its_recheck_never_proves_non_
         def read(self, pane_id: str, *, source: str, lines: int) -> str:
             return self.screen
 
+        def read_screen(self, pane_id: str) -> str:
+            return self.screen
+
     stub = Stub()
     legacy = {
         "text": "the legacy filed prompt", "possibly_submitted": True,
@@ -1954,6 +1986,51 @@ def test_legacy_reached_pane_no_reads_unproven_and_its_recheck_never_proves_non_
     assert (legacy_root / "processed" / "legacy-no.json").is_file()
 
 
+def test_repeat_text_above_the_composer_does_not_prove_a_cut_delivery() -> None:
+    # #2874/#2875 differential parity: the screen transcript-region proof is
+    # baseline-aware. The same prompt text an earlier send left above the
+    # composer does not prove a second delivery whose submission was cut;
+    # only a copy beyond the pre-typing baseline proves it taken, and staged
+    # composer text never counts.
+    from agentctl import agent as delivery
+    from agentctl.client import AgentPaneInfo
+
+    info = AgentPaneInfo(
+        pane_id="w1:p1", workspace_id="w1", tab_id="w1:t1", cwd="/work",
+        agent="claude", status="idle", terminal_id="term-1", session_agent="claude", session_value="s1",
+    )
+    once = "❯ the filed prompt\n────────────────\n❯\n────────────────\nfooter\n"
+    twice = "❯ the filed prompt\n❯ the filed prompt\n────────────────\n❯\n────────────────\nfooter\n"
+    staged = "❯ the filed prompt\n────────────────\n❯ the filed prompt\n────────────────\nfooter\n"
+
+    class Stub:
+        screen = once
+
+        def read(self, pane_id: str, *, source: str, lines: int) -> str:
+            return self.screen
+
+        def read_screen(self, pane_id: str) -> str:
+            return self.screen
+
+    stub = Stub()
+    baseline = delivery._capture_transcript_baseline(cast(HerdrClient, stub), info, "the filed prompt")
+    assert baseline == {"visible": 1, "scrollback": 1}
+    base: dict[str, object] = {
+        "text": "the filed prompt", "possibly_submitted": True, "typing_began": True,
+        "delivery_error": "cut", "reached_target": "unproven",
+        "transcript_baseline": baseline,
+    }
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is None and verdict == delivery.REACHED_PROVEN_NOT
+    stub.screen = twice
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is not None and verdict == delivery.REACHED_PROVEN
+    # Staged in the composer: reached the pane, but never delivery proof.
+    stub.screen = staged
+    proof, verdict, _evidence = delivery.arrival_recheck(cast(HerdrClient, stub), info, dict(base))
+    assert proof is None and verdict == delivery.REACHED_PROVEN
+
+
 def test_recheck_proves_arrival_from_scrollback_past_the_visible_screen(tmp_path: Path) -> None:
     # #2875 G4: the prompt was taken into a turn with more than 200 lines of
     # output, so its echo scrolled past the visible rows. The recheck reads
@@ -1974,6 +2051,9 @@ def test_recheck_proves_arrival_from_scrollback_past_the_visible_screen(tmp_path
         + "\n────────────────\n❯\n────────────────\nfooter\n")
 
     class Stub:
+        def read_screen(self, pane_id: str) -> str:
+            return visible
+
         def read(self, pane_id: str, *, source: str, lines: int) -> str:
             if source == "visible":
                 assert lines == 200

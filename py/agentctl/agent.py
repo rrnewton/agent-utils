@@ -30,6 +30,7 @@ from agentctl.errors import (
     HerdrUnavailable,
     MisrouteRecovered,
     ProbableMisroute,
+    RecipientChanged,
 )
 from agentctl.prompt_time import retime as _retime_prompt
 from agentctl.submission import PromptNotStaged, SubmissionReceipt, withdrawing_unaccepted, working_followup
@@ -96,10 +97,16 @@ class QueueResult:
 class _PossiblySubmitted(AgentDeliveryError):
     """The atomic pane injection happened, but its working transition was not observed."""
 
-    def __init__(self, message: str, *, misroute: bool = False) -> None:
+    def __init__(
+        self, message: str, *, misroute: bool = False, recipient_changed: bool = False,
+    ) -> None:
         super().__init__(message)
         #: The pane failed its recipient check right after input was written.
         self.misroute = misroute
+        #: The pane stopped holding the verified recipient around the
+        #: confirmation, so pane-level screen evidence cannot attribute the
+        #: prompt to the intended program (#2874/#2875).
+        self.recipient_changed = recipient_changed
 
 
 class _Misrouted(AgentDeliveryError):
@@ -144,6 +151,26 @@ _UPDATE_ENVELOPE: dict[str, object] = {
     "inflight_at": _LONGEST_JSON_FLOAT,
     "delivery_failed_at": _LONGEST_JSON_FLOAT,
     "confirmed_at": _LONGEST_JSON_FLOAT,
+    # The definite-state verdict fields (#2874/#2875): the pre-typing
+    # baseline counts (bounded by the screen and scrollback windows), the
+    # confirmed input stamps, and the reach record (evidence quotes at
+    # most 300 characters of detail beside its fixed wording).
+    "transcript_baseline": {"visible": 100000, "scrollback": 100000},
+    "paste_started_at": _LONGEST_JSON_FLOAT,
+    "paste_written_at": _LONGEST_JSON_FLOAT,
+    "key_sent_at": _LONGEST_JSON_FLOAT,
+    "prompt_written_at": _LONGEST_JSON_FLOAT,
+    "transcript_proof": "x" * 400,
+    "reached_target": "proven_not",
+    "reached_pane": "yes",
+    "reached_pane_evidence": "x" * 400,
+    "reached_other": "x" * 255,
+    "reached_legacy": True,
+    "typing_began": True,
+    "delivery_pane": "x" * 255,
+    "blocked_reason": "recipient_refused",
+    "blocked_passes": 100000,
+    "blocked_screen": "f" * 64,
 }
 # Adding these fields to a nonempty, identically formatted object grows it by
 # at most this many bytes (exclude the envelope's braces and final newline).
@@ -2581,31 +2608,62 @@ def _fresh_peer_in(detail: str) -> str | None:
 _SCROLLBACK_PROOF_LINES = 4000
 
 
-def _composer_state(
-    client: HerdrClient, info: AgentPaneInfo, typed: str,
-) -> tuple[bool | None, bool]:
-    """``(composer holds the prompt, transcript region shows it)`` for one target.
+def _baseline_of(
+    document: dict[str, object],
+) -> tuple[int | None, int | None] | None:
+    """The pre-typing transcript counts a filing recorded (#2874/#2875).
 
-    The composer is read from the visible screen, where it sits. The
-    transcript region is read there first and, when the prompt is not in it,
-    in the scrollback tail: a taken prompt whose turn produced more than a
-    screen of output has scrolled out of the visible rows but not out of
-    scrollback (#2875 G4). ``None`` for the composer when the visible screen
-    cannot be read or no composer is recognisable: unreadable proves nothing
-    either way, and no scrollback read is attempted then.
+    ``None`` when the filing predates the baseline record: its recheck keeps
+    the legacy presence semantics (a prompt showing above the composer proves
+    arrival, never non-arrival from absence). A recorded baseline's legs are
+    ``None`` where that leg could not be read before typing.
     """
-    from agentctl.submission import _composer_is_this_text, _transcript_count, composer_view
+    raw = document.get("transcript_baseline")
+    if not isinstance(raw, dict):
+        return None
+
+    def leg(key: str) -> int | None:
+        value = raw.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+    return (leg("visible"), leg("scrollback"))
+
+
+def _read_visible_screen(client: HerdrClient, pane_id: str) -> str:
+    """The visible rows with styling retained, for composer inspection."""
+    read_screen = getattr(client, "read_screen", None)
+    if callable(read_screen):
+        return str(read_screen(pane_id))
+    return client.read(pane_id, source="visible", lines=200)
+
+
+def _visible_state(
+    client: HerdrClient, info: AgentPaneInfo, typed: str,
+) -> tuple[bool | None, int | None]:
+    """``(composer holds the prompt, visible transcript copies)`` for one target.
+
+    Copies count only where typed input lands above the composer (the
+    read-back fingerprint regions): words a command printed into tool
+    output are no evidence a paste landed (#2874/#2875).
+    """
+    from agentctl.submission import _composer_is_this_text, composer_view, transcript_input_count
 
     try:
-        screen = client.read(info.pane_id, source="visible", lines=200)
+        screen = _read_visible_screen(client, info.pane_id)
     except (HerdrUnavailable, AgentDeliveryError, OSError):
-        return None, False
+        return None, None
     view = composer_view(info.agent or "", screen)
     if view is None:
-        return None, False
-    holds = _composer_is_this_text(view, typed)
-    if _transcript_count(view, typed) > 0:
-        return holds, True
+        return None, None
+    return _composer_is_this_text(view, typed), transcript_input_count(view, typed)
+
+
+def _scrollback_count(
+    client: HerdrClient, info: AgentPaneInfo, typed: str,
+) -> int | None:
+    """Transcript copies in the scrollback tail, or ``None`` when unreadable (#2875 G4)."""
+    from agentctl.submission import composer_view, transcript_input_count
+
     try:
         scrollback = client.read(
             info.pane_id, source="recent-unwrapped", lines=_SCROLLBACK_PROOF_LINES)
@@ -2613,11 +2671,64 @@ def _composer_state(
             scrollback = client.read(
                 info.pane_id, source="recent", lines=_SCROLLBACK_PROOF_LINES)
     except (HerdrUnavailable, AgentDeliveryError, OSError):
-        return holds, False
-    scroll_view = composer_view(info.agent or "", scrollback)
-    if scroll_view is not None and _transcript_count(scroll_view, typed) > 0:
-        return holds, True
-    return holds, False
+        return None
+    view = composer_view(info.agent or "", scrollback)
+    return None if view is None else transcript_input_count(view, typed)
+
+
+def _capture_transcript_baseline(
+    client: HerdrClient, info: AgentPaneInfo, typed: str,
+) -> dict[str, object]:
+    """The transcript evidence before typing (#2874/#2875).
+
+    Recorded durably with the inflight barrier, so a later verdict can tell a
+    copy this delivery added above the composer from an identical prompt an
+    earlier send already left there: only a count that rose proves this
+    delivery was taken, and staged composer text never counts.
+    """
+    _holds, visible = _visible_state(client, info, typed)
+    scrollback = _scrollback_count(client, info, typed) if visible is not None else None
+    return {"visible": visible, "scrollback": scrollback}
+
+
+def _composer_state(
+    client: HerdrClient, info: AgentPaneInfo, typed: str,
+    baseline: tuple[int | None, int | None] | None = None,
+) -> tuple[bool | None, bool, bool]:
+    """``(holds, newly in transcript, blocks non-arrival)`` for one target.
+
+    The composer is read from the visible screen, where it sits. The
+    transcript region is read there first and, when no new copy shows there,
+    in the scrollback tail: a taken prompt whose turn produced more than a
+    screen of output has scrolled out of the visible rows but not out of
+    scrollback (#2875 G4). A copy is *new* only when its count rose over the
+    pre-typing ``baseline`` (#2874/#2875): the same prompt text an earlier
+    send left above the composer proves nothing for this delivery. A filing
+    with no recorded baseline keeps the legacy presence semantics: showing
+    at all is new. ``blocks non-arrival`` is set when a copy shows on a leg
+    whose baseline could not be read, so neither arrival nor non-arrival
+    can be proved from it. ``None`` for the composer when the visible screen
+    cannot be read or no composer is recognisable.
+    """
+    holds, visible = _visible_state(client, info, typed)
+    if visible is None:
+        return None, False, False
+    if baseline is None:
+        if visible > 0:
+            return holds, True, False
+        scrollback = _scrollback_count(client, info, typed)
+        present = scrollback is not None and scrollback > 0
+        return holds, present, False
+    base_visible, base_scrollback = baseline
+    if base_visible is not None and visible > base_visible:
+        return holds, True, False
+    scrollback = _scrollback_count(client, info, typed)
+    if base_scrollback is not None and scrollback is not None and scrollback > base_scrollback:
+        return holds, True, False
+    blocks = (base_visible is None and visible > 0) or (
+        base_scrollback is None and scrollback is not None and scrollback > 0
+    )
+    return holds, False, blocks
 
 
 def _reached_pane(
@@ -2640,7 +2751,8 @@ def _reached_pane(
             _fresh_peer_in(detail),
         )
     written = [field for field in _WRITTEN_STAMPS if field in document]
-    holds, in_transcript = _composer_state(client, info, typed)
+    baseline = _baseline_of(document)
+    holds, in_transcript, _blocks = _composer_state(client, info, typed, baseline)
     if holds:
         return REACHED_PROVEN, f"the prompt sits unsubmitted in the composer of pane {pane}", None
     if in_transcript:
@@ -2663,15 +2775,18 @@ def _reached_pane(
     if not typing_began:
         return REACHED_PROVEN_NOT, f"nothing was typed into pane {pane}", None
     if holds is False:
-        # A settled second look: the text is neither staged nor taken, so the
-        # submission was cut before it landed.
+        # A settled second look: the text is neither staged nor newly taken,
+        # so the submission was cut before it landed. A copy showing on a leg
+        # whose baseline could not be read blocks that verdict: it may be
+        # this delivery's, or an earlier send's identical text.
         time.sleep(0.05)
-        holds_again, transcript_again = _composer_state(client, info, typed)
+        holds_again, transcript_again, blocks_again = _composer_state(
+            client, info, typed, baseline)
         if holds_again:
             return REACHED_PROVEN, f"the prompt sits unsubmitted in the composer of pane {pane}", None
         if transcript_again:
             return REACHED_PROVEN, f"pane {pane} shows the prompt above its composer, taken", None
-        if holds_again is False:
+        if holds_again is False and not blocks_again:
             return (
                 REACHED_PROVEN_NOT,
                 f"the submission to pane {pane} was cut before it landed, and its settled "
@@ -2688,6 +2803,7 @@ def _reached_pane(
 
 def arrival_recheck(
     client: HerdrClient, info: AgentPaneInfo, document: dict[str, object],
+    *, probable_misroute: bool | None = None, screen_proof_allowed: bool = True,
 ) -> tuple[str | None, str, str]:
     """Recheck a failed filing's arrival evidence (#2874/#2875).
 
@@ -2700,10 +2816,18 @@ def arrival_recheck(
     ``unproven`` unless positive wrong-pane evidence (a peer newly showing
     the prompt) decides it, and a legacy proven verdict is never talked down
     by a later unreadable composer.
+
+    The screen proof is pane-level evidence, so it never overrides a
+    probable-misroute verdict: the prompt showing in the pane does not say
+    which program in it took the prompt, and only program-level evidence
+    (the Rust edition's harness transcript) rescues a misroute filing.
     """
+    if probable_misroute is None:
+        probable_misroute = document.get("probable_misroute") is True
     typed = str(document.get("typed_as") or document.get("text") or "")
-    holds, in_transcript = _composer_state(client, info, typed)
-    if in_transcript and not holds:
+    holds, in_transcript, _blocks = _composer_state(
+        client, info, typed, _baseline_of(document))
+    if in_transcript and not holds and not probable_misroute and screen_proof_allowed:
         return (
             f"pane {info.pane_id} shows the prompt above its composer, taken",
             REACHED_PROVEN,
@@ -2712,7 +2836,7 @@ def arrival_recheck(
     detail = str(document.get("delivery_error") or "")
     verdict, evidence, other = _reached_pane(
         client, info, typed, document, detail,
-        probable_misroute=document.get("probable_misroute") is True,
+        probable_misroute=probable_misroute,
     )
     # Arrival is not delivery: a prompt staged in the composer, or one a written
     # stamp confirms, reached the pane but was not necessarily taken. Only the
@@ -3011,6 +3135,7 @@ def requeue_failed_id(
         "misroutes", "typing_began", "paste_written_at", "key_sent_at", "prompt_written_at",
         "blocked_reason", "blocked_passes", "blocked_screen", "delivery_blocked_at",
         "stranded_at", "stranded_passes", "paste_label", "typed_as", "inflight_at",
+        "transcript_baseline",
     ):
         document.pop(field, None)
     document["delivery_attempts"] = 0
@@ -3127,7 +3252,7 @@ def classify_blocked(detail: str) -> str:
 def _settled_screen_hash(client: HerdrClient, pane: str) -> str | None:
     """A hash of the target's visible screen, ``"pane-missing"``, or ``None`` (#2874)."""
     try:
-        screen = client.read(pane, source="visible", lines=200)
+        screen = _read_visible_screen(client, pane)
     except (HerdrUnavailable, AgentDeliveryError, OSError) as exc:
         detail = str(exc).lower()
         if any(marker in detail for marker in (
@@ -3451,6 +3576,11 @@ def _deliver_one(
         raise _PossiblySubmitted(
             f"pane {info.pane_id}: PROBABLE MISROUTE, quarantined: {exc}", misroute=True,
         ) from exc
+    except RecipientChanged as exc:
+        raise _PossiblySubmitted(
+            f"pane {info.pane_id} agent-prompt outcome is unknown; prompt may have been submitted: {exc}",
+            recipient_changed=True,
+        ) from exc
     except Exception as exc:
         # The terminal server may have accepted the atomic text+Enter before the client lost its
         # response. Once agent.prompt is entered, failure is ambiguous and must never be retried.
@@ -3469,6 +3599,14 @@ def _deliver_one(
     except ProbableMisroute as exc:
         raise _PossiblySubmitted(
             f"pane {info.pane_id}: PROBABLE MISROUTE, quarantined: {exc}", misroute=True,
+        ) from exc
+    except RecipientChanged as exc:
+        # The confirmation came from a pane that no longer holds the
+        # recipient: pane-level screen evidence cannot attribute the prompt
+        # to the intended program (#2874/#2875).
+        raise _PossiblySubmitted(
+            f"pane {info.pane_id} did not confirm idle/done -> working submission: {exc}",
+            recipient_changed=True,
         ) from exc
     except (HerdrUnavailable, AgentDeliveryError) as exc:
         raise _PossiblySubmitted(
@@ -3685,6 +3823,11 @@ def _drain(
                 # pending, and again right before typing, after the durable writes, so the delay
                 # it states is the delay at typing.
                 _typed_text(document)
+                # The pre-typing transcript evidence, recorded with the barrier
+                # below: only a copy above the composer beyond this baseline
+                # proves this delivery was taken (#2874/#2875).
+                document["transcript_baseline"] = _capture_transcript_baseline(
+                    client, info, _typed_text(document))
                 # ``inflight`` is a durable at-most-once barrier. Once this rename commits, a
                 # crash is treated as possibly submitted. Readiness was already proven above;
                 # this transition occurs immediately before pane.run.
@@ -3717,11 +3860,29 @@ def _drain(
                     # The outcome is captured and committed under the lock.
                     fcntl.flock(descriptor, fcntl.LOCK_UN)
                     delivery_error: BaseException | None = None
+                    # Confirmed input effects are stamped as they happen
+                    # (#2874/#2875): durably on the inflight item, so a crash
+                    # mid-typing leaves the evidence, and in memory for the
+                    # verdict below. A failed stamp write loses only the
+                    # evidence, never the prompt.
+                    from agentctl.submission import InputStamps, recording_input
+
+                    def _on_stamp(field: str, when: float) -> None:
+                        stamped = dict(document)
+                        stamped.update(input_stamps.stamps)
+                        try:
+                            _atomic_json(
+                                inflight_path, stamped,
+                                max_artifact_bytes=max_artifact_bytes)
+                        except Exception:
+                            pass
+
+                    input_stamps = InputStamps(_on_stamp)
                     try:
                         # Typing into a working pane relies on the agent to queue the prompt; one
                         # it never accepts is taken back out of the composer so it stays pending.
                         with (withdrawing_unaccepted() if (accept_working or info.agent == "codex") and info.status == "working"
-                              else nullcontext()):
+                              else nullcontext()), recording_input(input_stamps):
                             _deliver_one(
                                 client, info, _typed_text(document),
                                 working_timeout=working_timeout,
@@ -3775,8 +3936,11 @@ def _drain(
                         document["misroutes"] = misroutes
                         if len(misroutes) >= MAX_MISROUTES:
                             # The transcript region has the last word before this
-                            # misroute filing (#2875).
-                            proof, _verdict, _evidence = arrival_recheck(client, info, document)
+                            # misroute filing (#2875), as program-level evidence
+                            # only: the pane-level screen proof cannot say which
+                            # program took the prompt.
+                            proof, _verdict, _evidence = arrival_recheck(
+                                client, info, document, probable_misroute=True)
                             if proof:
                                 document["transcript_proof"] = proof
                                 document.pop("possibly_submitted", None)
@@ -3833,12 +3997,24 @@ def _drain(
                         continue
                     elif isinstance(delivery_error, _PossiblySubmitted):
                         submitted_error = delivery_error
+                        # The confirmed input stamps join the record the
+                        # verdict weighs and the filing keeps (#2874/#2875).
+                        for field in _WRITTEN_STAMPS:
+                            if field in input_stamps.stamps:
+                                document[field] = input_stamps.stamps[field]
                         # The transcript region has the last word before the
-                        # filing, a probable misroute included (#2875).
-                        proof, verdict, evidence = arrival_recheck(client, info, document)
+                        # filing (#2875); a probable misroute is decided by
+                        # program-level evidence alone.
+                        proof, verdict, evidence = arrival_recheck(
+                            client, info, document, probable_misroute=submitted_error.misroute,
+                            screen_proof_allowed=not submitted_error.recipient_changed)
                         if proof:
                             document["transcript_proof"] = proof
                             document.pop("possibly_submitted", None)
+                            for field in ("paste_tracking", "inflight_from",
+                                          "paste_started_at", "delivery_claimed_at",
+                                          *_WRITTEN_STAMPS):
+                                document.pop(field, None)
                             document["delivery_state"] = "queued"
                             document["confirmed_at"] = time.time()
                             document["delivery_pane"] = info.pane_id
@@ -4119,6 +4295,7 @@ def _failed_existing_error(
 ) -> AgentPossiblySubmitted:
     """The error answering a same-id resend of a filing that stays filed (#2874)."""
     detail = str(document.get("delivery_error") or "unknown delivery failure")
+    verdict: str | None
     if recheck is not None:
         verdict, evidence = recheck
     else:

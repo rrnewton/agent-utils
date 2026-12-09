@@ -133,7 +133,9 @@ class FakeAgentHerdr:
         if source == "visible":
             assert pane_id == "w1:p1" and lines == 200
             return ""  # This legacy fake has no rendered composer.
-        assert pane_id == "w1:p1" and source in ("recent-unwrapped", "recent") and lines == 17
+        # 17 is the read command's tail; 4000 is the transcript proof's
+        # scrollback tail (#2874/#2875).
+        assert pane_id == "w1:p1" and source in ("recent-unwrapped", "recent") and lines in (17, 4000)
         return self.read_text
 
 
@@ -358,7 +360,10 @@ def test_oversized_post_submission_update_retains_inflight_barrier(
     text = "x" * 1000
     enqueue(str(tmp_path), text, message_id="bounded")
     document = json.loads((tmp_path / "inbox/bounded.json").read_text())
-    document.update({"possibly_submitted": True, "delivery_state": "inflight", "inflight_at": 123.0})
+    document.update({"possibly_submitted": True, "delivery_state": "inflight", "inflight_at": 123.0,
+                     # The barrier records the pre-typing baseline (#2874/#2875);
+                     # the legacy fake renders no composer, so both legs are null.
+                     "transcript_baseline": {"visible": None, "scrollback": None}})
     inflight_bytes = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
     fake = FakeAgentHerdr()
 

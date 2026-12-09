@@ -157,8 +157,11 @@ fn reach(composer: Option<&str>, written: &[&str], typing_began: bool, misroute:
         &fake,
         &info,
         "the prompt being delivered here",
-        &stamps,
-        typing_began,
+        &DeliveryEvidence {
+            written: &stamps,
+            typing_began,
+            baseline: None,
+        },
         "cannot invoke Herdr: control command was cancelled",
         misroute,
     )
@@ -176,9 +179,86 @@ fn a_paste_herdr_confirmed_reached_the_pane() {
     let answer = reach(None, &["paste_written_at", "key_sent_at"], true, false);
     assert!(answer.reached(), "{answer:?}");
     assert!(answer.evidence.contains("paste and a key"), "{answer:?}");
-    assert!(answer.evidence.contains("no longer holds it"), "{answer:?}");
     let native = reach(None, &["prompt_written_at"], true, false);
     assert!(native.reached(), "{native:?}");
+}
+
+#[test]
+fn a_repeat_of_text_already_above_the_composer_is_not_proved_taken() {
+    // #2874/#2875 differential parity: the screen transcript-region proof is
+    // baseline-aware. The same prompt text an earlier send left above the
+    // composer does not prove a second delivery whose submission was cut;
+    // only a copy beyond the pre-typing baseline proves it taken, and staged
+    // composer text never counts.
+    let screen = crate::submission::fake::FakeScreen::new("claude", false);
+    screen
+        .state()
+        .transcript
+        .push("❯ the prompt being delivered here".to_owned());
+    let fake = FakeAgent::with_screen(screen).on_pane("w1:p-2874-repeat");
+    let mut info = fake.pane_info("w1:p-2874-repeat").unwrap();
+    info.agent = Some("claude".to_owned());
+    let baseline = TranscriptBaseline {
+        visible: Some(1),
+        scrollback: None,
+    };
+    let document = json!({
+        "text": "the prompt being delivered here",
+        "possibly_submitted": true,
+        "typing_began": true,
+        "inflight_at": 1.0,
+        "transcript_baseline": {"visible": 1, "scrollback": null},
+    });
+    let document = document.as_object().unwrap();
+    assert_eq!(
+        delivery_proof(
+            &fake,
+            &info,
+            "the prompt being delivered here",
+            document,
+            &FakeRuntime::default(),
+            false,
+        ),
+        None,
+        "the earlier copy vouched for this delivery"
+    );
+    let answer = reached_pane(
+        &fake,
+        &info,
+        "the prompt being delivered here",
+        &DeliveryEvidence {
+            written: &Map::new(),
+            typing_began: true,
+            baseline: Some(&baseline),
+        },
+        "transport lost after write",
+        false,
+    );
+    assert_eq!(
+        answer.verdict,
+        agent_queue::queue::ReachedTarget::ProvenNot,
+        "{answer:?}"
+    );
+    // A second copy above the composer is this delivery, taken.
+    fake.screen
+        .as_ref()
+        .unwrap()
+        .state()
+        .transcript
+        .push("❯ the prompt being delivered here".to_owned());
+    let proof = delivery_proof(
+        &fake,
+        &info,
+        "the prompt being delivered here",
+        document,
+        &FakeRuntime::default(),
+        false,
+    )
+    .expect("the new copy proves the delivery taken");
+    assert!(
+        proof.contains("shows the prompt above its composer, taken"),
+        "{proof}"
+    );
 }
 
 #[test]
@@ -188,7 +268,7 @@ fn a_paste_cut_before_herdr_confirmed_it_never_reached_the_pane() {
     let answer = reach(None, &[], true, false);
     assert!(!answer.reached(), "{answer:?}");
     assert!(
-        answer.evidence.contains("cut before Herdr confirmed"),
+        answer.evidence.contains("cut before it landed"),
         "{answer:?}"
     );
     let untyped = reach(None, &[], false, false);
@@ -452,8 +532,11 @@ fn an_unreadable_composer_leaves_reach_unproven_not_no() {
         &fake,
         &info,
         "the prompt being delivered here",
-        &Map::new(),
-        true,
+        &DeliveryEvidence {
+            written: &Map::new(),
+            typing_began: true,
+            baseline: None,
+        },
         "cannot invoke Herdr: control command was cancelled",
         false,
     );

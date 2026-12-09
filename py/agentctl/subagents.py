@@ -80,8 +80,9 @@ from agentctl.profiles import (
     wrkslots_for_registry,
 )
 from agentctl.submission import (
-    HELD_PROMPT_EVIDENCE, PromptNotStaged, SubmissionReceipt, _compact, followup_requested,
-    submit_verified, withdraw_requested,
+    HELD_PROMPT_EVIDENCE, PromptNotStaged, SubmissionReceipt, _compact, _fingerprint_shows,
+    _input_occurrences, _readback_form, _readback_head, _readback_mid, _readback_tail,
+    _shows_outside_tool_output, followup_requested, submit_verified, withdraw_requested,
 )
 
 _T = TypeVar("_T")
@@ -1690,7 +1691,6 @@ _ATTRIBUTABLE = 12
 #: Inline Markdown markup a harness may drop when it prints a submitted prompt (Claude
 #: shows `code` without its backticks); read-back compares the prompt and the scrollback
 #: with it removed from both.
-_RENDERED_MARKUP = frozenset("`*_~\\")
 #: Lines of scrollback each read-back reads; a read this long may have lost old lines.
 SCROLLBACK_LINES = 400
 #: Opt-in for countermanding a misroute; by default a misroute is only quarantined.
@@ -1704,100 +1704,6 @@ _PRINTED_EVIDENCE = ("prompt text appeared above the composer",
 #: What a program that received someone else's prompt is told after being interrupted.
 MISROUTE_NOTE = "Ignore the previous message: it was sent to the wrong agent by agentctl."
 _NOTE_HARNESSES = ("claude", "codex", "muse")
-
-
-def _readback_form(text: str) -> str:
-    """Text as read-back compares it: no whitespace and no droppable inline markup."""
-    return "".join(char for char in _compact(text) if char not in _RENDERED_MARKUP)
-
-
-def _readback_tail(text: str) -> str:
-    """The end of a prompt that read-back looks for in a pane."""
-    return _readback_form(text)[-40:]
-
-
-def _readback_head(text: str) -> str:
-    """The first 40 characters of a prompt as read-back compares it: with its tail, the
-    part that tells one prompt from another. The tail alone does not: every prompt a chat
-    bridge types ends in the same boilerplate."""
-    return _readback_form(text)[:40]
-
-
-def _readback_mid(text: str) -> str:
-    """The middle 40 characters of a prompt as read-back compares it. Head and tail
-    together still cannot tell two long briefs by one sender apart: both open with the
-    same sender header and close with the same boilerplate, so an earlier brief in a
-    pane matched a later one's head and tail and counted as its old copy (#1427
-    agentctl-misroute-false-positive). The middle is the brief's own work, so a screen
-    counts as showing a long prompt only when it shows the middle as well as the ends:
-    a robust fingerprint of head, middle, and tail, never a full-text match against a
-    rendered screen, which wrapping, paste placeholders, and redraws defeat."""
-    form = _readback_form(text)
-    start = max(0, (len(form) - 40) // 2)
-    return form[start:start + 40]
-
-
-def _fingerprint_shows(screen: str, text: str) -> bool:
-    """Whether ``screen`` shows the prompt ``text``: its fingerprint (see
-    ``_readback_mid``) shows, compared as read-back compares it."""
-    form = _readback_form(screen)
-    return (_readback_head(text) in form and _readback_mid(text) in form
-            and _readback_tail(text) in form)
-
-
-def _shows_outside_tool_output(screen: str, text: str) -> bool:
-    """Whether ``screen`` shows the prompt ``text`` anywhere but in tool output rows
-    (``⎿`` or ``└``): words a command printed, such as a coordinator reading another
-    pane, are no evidence that a paste landed in this pane."""
-    kept = [line for line in screen.splitlines()
-            if not line.lstrip().startswith(("⎿", "└"))]
-    return _fingerprint_shows("\n".join(kept), text)
-
-
-# Markers that start the rows where typed input lands in a harness pane: the composer and the
-# user turns above it. Claude Code and Muse draw both after ``❯``; Codex draws a user turn after
-# ``›``, input it holds for a running turn after ``↳``, and its input box after ``»``.
-_INPUT_MARKERS = ("❯", "›", "↳", "»")
-
-
-def _input_occurrences(screen: str, text: str) -> int:
-    """How often ``text`` shows, compared as read-back compares it, only where typed input lands
-    in another agent's pane: in a run of rows that starts with an input-marker row and goes on
-    over the blank and indented rows under it, up to a row at the left edge, a rule, or a tool
-    output row (``⎿`` or ``└``). The same words printed anywhere else, such as in the output of
-    a command that read this target's screen, were not typed into that pane.
-
-    One input region counts only when it holds the text's head, middle, and tail: a peer
-    that received a different prompt ending in the same words, or an earlier brief by
-    the same sender, alike at both ends, shows less than the fingerprint and counts
-    nothing."""
-    tail = _readback_tail(text)
-    if not tail:
-        return 0
-    head = _readback_head(text)
-    mid = _readback_mid(text)
-    regions: list[list[str]] = []
-    open_region = False
-    for line in screen.splitlines():
-        stripped = line.lstrip()
-        if any(stripped == marker or stripped.startswith((marker + " ", marker + "\u00a0"))
-               for marker in _INPUT_MARKERS):
-            regions.append([])
-            open_region = True
-        elif not stripped:
-            continue
-        elif (not open_region or len(stripped) == len(line) or stripped.startswith(("⎿", "└"))
-              or set(stripped) <= {"─", "━", "═"}):
-            open_region = False
-            continue
-        if regions:
-            regions[-1].append(line)
-    total = 0
-    for region in regions:
-        form = _readback_form("\n".join(region))
-        if head in form and mid in form:
-            total += form.count(tail)
-    return total
 
 
 class RecipientUnanchored(RecipientChanged):
@@ -2812,6 +2718,9 @@ class _WorkspaceClient:
 
     def read(self, pane_id: str, *, source: str, lines: int) -> str:
         return self.client.read(pane_id, source=source, lines=lines)
+
+    def read_screen(self, pane_id: str) -> str:
+        return self.client.read_screen(pane_id)
 
 
 def _proc_pids() -> list[int]:
