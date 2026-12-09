@@ -3005,8 +3005,41 @@ async fn read_or_stand_in(
         // read publishes the older threads and their way back by live event.
         let being_read = request.view == crate::threads::TimelineView::Threads
             && crate::read_reason::ReadReason::current() == crate::read_reason::ReadReason::Threads;
+        // Placement support (`#2849 slackthread-place-cache-first`): a
+        // Place read answers from held rows only when the copy supports
+        // the placement — a held thread record whose root row is among
+        // the held rows, so the thread renders with its root. A record
+        // stub from a lone reply, or a record whose root was deleted,
+        // does not support it. Computed here, passed into the pure
+        // predicate.
+        let placement_root = match (
+            crate::read_reason::ReadReason::current(),
+            request.thread_id.as_deref(),
+        ) {
+            (
+                crate::read_reason::ReadReason::Place | crate::read_reason::ReadReason::ReplyPlace,
+                Some(thread),
+            ) => state
+                .message_cache
+                .thread_record(channel, thread)
+                .await
+                .and_then(|record| record.root_id),
+            _ => None,
+        };
+        let placing = matches!(
+            crate::read_reason::ReadReason::current(),
+            crate::read_reason::ReadReason::Place | crate::read_reason::ReadReason::ReplyPlace
+        );
         if let Some(mut held) = held_for(state, channel, request).await.filter(|held| {
-            crate::cache_first::answers(request, held.next_before.as_deref(), being_read)
+            crate::cache_first::answers(
+                request,
+                held.next_before.as_deref(),
+                being_read,
+                !placing
+                    || placement_root
+                        .as_ref()
+                        .is_some_and(|root| held.messages.iter().any(|m| &m.id == root)),
+            )
         }) {
             if being_read && held.next_before.is_none() && held.notice.is_none() {
                 held.notice = Some(THREADS_BEING_READ.to_owned());
@@ -3434,11 +3467,18 @@ fn spawn_behind_cache_first(
     // [`fails_fast`]): they keep their reason and their hurry, as the cache answers
     // them (`#614 timeline-read-failures`).
     let standing = crate::read_reason::ReadReason::current();
+    // A placement behind read keeps its Place reason and hurries only
+    // while the provider limits (`#2849 slackthread-place-cache-first`):
+    // hurry is the give-up-at-first-limit pacing, evaluated at spawn.
+    let placing = matches!(
+        standing,
+        crate::read_reason::ReadReason::Place | crate::read_reason::ReadReason::ReplyPlace
+    );
     let hurried = matches!(
         standing,
         crate::read_reason::ReadReason::Side | crate::read_reason::ReadReason::Counts
-    );
-    let reason = if hurried {
+    ) || (placing && placing_under_limits(state, channel));
+    let reason = if hurried || placing {
         standing
     } else {
         crate::read_reason::ReadReason::Refresh

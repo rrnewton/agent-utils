@@ -2346,6 +2346,684 @@ writable = true
     (state, fake, clock, dir)
 }
 
+/// A Slack channel narrowed to one thread (`#2849 slackthread-place-cache-first`):
+/// the root and `replies` replies, filled by one enter read.
+async fn slack_narrowed_deployment(
+    tag: &str,
+    replies: i64,
+) -> (
+    AppState,
+    slack_fake::Fake,
+    Arc<ManualClock>,
+    TempDir,
+    String,
+    String,
+) {
+    let mut fixture = slack_fake::FakeState::default();
+    let root_ts = slack_fake::ts(60, 0);
+    let mut root = slack_fake::profiled(&root_ts, "UADA00001", "Ada", "topic");
+    let replies: Vec<(String, String)> = (0..replies)
+        .map(|j| (slack_fake::ts(120 + j * 60, 0), format!("reply {j}")))
+        .collect();
+    slack_fake::thread(&mut fixture, SLACK_CH, &mut root, &replies);
+    fixture.history.insert(SLACK_CH.to_owned(), vec![root]);
+    let fake = slack_fake::Fake::start(fixture, 10).await;
+    let dir = TempDir::new(tag);
+    let clock = ManualClock::at(slack_ms(3_600));
+    let channel = format!("{SLACK_CH}~{root_ts}");
+    let text = format!(
+        r#"
+[auth]
+read_token = "{READ_TOKEN}"
+write_token = "{WRITE_TOKEN}"
+
+[[providers]]
+key = "{SLACK}"
+kind = "slack"
+api_base = "{base}"
+token = "{token}"
+
+[[channels]]
+id = "{channel}"
+label = "team"
+writable = true
+"#,
+        base = fake.base,
+        token = slack_fake::TOKEN,
+    );
+    let (mut state, _discord, _store) = testing::state_with_store_from_toml(&text);
+    let router = ChatRouter::from_config(&state.config).expect("providers build");
+    state.replace_providers(Arc::new(router));
+    let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
+    ok(
+        &state,
+        &path(&channel, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&state).await;
+    (state, fake, clock, dir, channel, root_ts)
+}
+
+/// `#2849 slackthread-place-cache-first`: a narrowed channel's warm copy
+/// answers dated at once while the provider's thread read is held; the
+/// read behind it lands the new reply.
+#[tokio::test]
+async fn a_narrowed_slack_thread_answers_dated_at_once() {
+    let (state, fake, clock, _dir, channel, root_ts) =
+        slack_narrowed_deployment("narrowed-stale", 3).await;
+    fake.with(|fixture| {
+        fixture
+            .replies
+            .get_mut(&(SLACK_CH.to_owned(), root_ts.clone()))
+            .expect("the thread")
+            .push(serde_json::json!({"type": "message", "ts": slack_fake::ts(400, 0), "thread_ts": root_ts,
+                "user": "UREPLIER1", "text": "reply 3", "user_profile": {"display_name": "Replier"}}));
+    });
+    clock.advance(15 * MINUTE);
+    let hold = slack_fake::Hold::new(&root_ts);
+    let arrived = Arc::clone(&hold.arrived);
+    let release = Arc::clone(&hold.release);
+    fake.with(|fixture| fixture.hold_replies = Some(hold));
+
+    let reader = state.clone();
+    let uri = path(&channel, "/timeline?view=main&limit=50&reason=enter");
+    let request = tokio::spawn(async move { ok(&reader, &uri, WRITE_TOKEN).await });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the narrowed thread answered at once, upstream held")
+        .expect("the request ran");
+    assert_eq!(
+        texts(&body),
+        ["topic", "reply 0", "reply 1", "reply 2"],
+        "{body}"
+    );
+    assert!(body["refresh_failed"].is_string(), "dated: {body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    tokio::time::timeout(AT_ONCE, arrived.notified())
+        .await
+        .expect("the read behind the answer reached the provider");
+    release.notify_one();
+
+    // The behind read landed: the next read carries the new reply.
+    let mut landed = false;
+    for _ in 0..50 {
+        let body = ok(
+            &state,
+            &path(&channel, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        )
+        .await;
+        if texts(&body).contains(&"reply 3".to_owned()) {
+            landed = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(landed, "the behind read landed reply 3");
+}
+
+/// `#2849 slackthread-place-cache-first` + `#2847`: a suspect narrowed
+/// stretch answers dated partial with the doubt named.
+#[tokio::test]
+async fn a_suspect_narrowed_thread_names_its_doubt() {
+    let (state, fake, clock, _dir, channel, root_ts) =
+        slack_narrowed_deployment("narrowed-suspect", 2).await;
+    clock.advance(SECOND);
+    let cache = state.message_cache.cache().expect("installed");
+    cache.mark_suspect(&ChanKey::new(SLACK, &channel));
+    let hold = slack_fake::Hold::new(&root_ts);
+    let release = Arc::clone(&hold.release);
+    fake.with(|fixture| fixture.hold_replies = Some(hold));
+
+    let reader = state.clone();
+    let uri = path(&channel, "/timeline?view=main&limit=50&reason=enter");
+    let request = tokio::spawn(async move { ok(&reader, &uri, WRITE_TOKEN).await });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the suspect narrowed thread answered at once")
+        .expect("the request ran");
+    assert_eq!(texts(&body), ["topic", "reply 0", "reply 1"], "{body}");
+    let why = body["refresh_failed"].as_str().expect("the doubt is named");
+    assert!(why.contains("could not be kept"), "{body}");
+    release.notify_one();
+}
+
+/// `#2849 slackthread-place-cache-first`: the narrowed layout declines
+/// without a held record (empty layout, total null) and prices with one.
+#[tokio::test]
+async fn a_narrowed_layout_declines_without_a_record_and_prices_with_one() {
+    let (state, _fake, _clock, _dir, channel, root_ts) =
+        slack_narrowed_deployment("narrowed-layout", 3).await;
+    let chan_id = ChannelId(channel.clone());
+    let (record, rows) = state
+        .message_cache
+        .thread_layout_rows(&chan_id, &root_ts, 50)
+        .await
+        .expect("the layout answers");
+    let answer =
+        vibe_talk::thread_layout::answer(chan_id.clone(), &root_ts, record.as_ref(), rows, 50);
+    assert_eq!(answer.entries.len(), 3, "{answer:?}");
+    assert_eq!(answer.total, Some(3), "{answer:?}");
+
+    // Rows held, record dropped: the layout declines to empty. A fresh
+    // deployment whose copy holds only offered rows (no listing, so no
+    // record) declines the same way.
+    let (state, _fake, _clock, _dir, channel, root_ts) =
+        slack_narrowed_deployment("narrowed-layout-decline", 0).await;
+    let cache = state.message_cache.cache().expect("installed");
+    let chan = ChanKey::new(SLACK, &channel);
+    let row = |ts: &str, text: &str| {
+        vibe_talk::cache::Incoming::new(
+            vibe_talk::model::Message {
+                edited_timestamp: None,
+                mentions: Vec::new(),
+                upstream_url: None,
+                upstream_app_url: None,
+                op_key: None,
+                observed_ms: None,
+                thread: None,
+                id: vibe_talk::slack::message_id_from_ts(ts).expect("an encodable ts"),
+                channel_id: ChannelId(channel.clone()),
+                author: "Ada".to_owned(),
+                author_id: vibe_talk::model::UserId("UADA00001".to_owned()),
+                author_is_bot: false,
+                timestamp: vibe_talk::clock::iso_from_ms(slack_ms(120)),
+                spoken_time: String::new(),
+                reply_to: None,
+                content: text.to_owned(),
+                spoken_content: String::new(),
+                content_html: String::new(),
+                noise: false,
+                labels: Vec::new(),
+                plain_labels: Vec::new(),
+                manual_labels: Vec::new(),
+                reactions: None,
+                heading: None,
+                sent_refs: Vec::new(),
+                sent_vestigial: false,
+            },
+            vibe_talk::cache::Scope::Main,
+        )
+    };
+    cache.offer(
+        chan.clone(),
+        cache.stamp(&chan),
+        vibe_talk::cache::Observation::Rows {
+            rows: vec![
+                row(&root_ts, "topic"),
+                row(&slack_fake::ts(120, 0), "reply 0"),
+            ],
+            scope: None,
+            observed_ms: slack_ms(3_600),
+        },
+    );
+    settled(&state).await;
+    assert!(
+        state
+            .message_cache
+            .thread_record(&ChannelId(channel.clone()), &root_ts)
+            .await
+            .is_none(),
+        "offered rows alone write no record"
+    );
+    let (record, rows) = state
+        .message_cache
+        .thread_layout_rows(&ChannelId(channel.clone()), &root_ts, 50)
+        .await
+        .expect("the layout answers");
+    let answer =
+        vibe_talk::thread_layout::answer(ChannelId(channel), &root_ts, record.as_ref(), rows, 50);
+    assert!(answer.entries.is_empty(), "{answer:?}");
+    assert_eq!(answer.total, None, "{answer:?}");
+}
+
+/// `#2849 slackthread-place-cache-first`: a narrowed channel's step back
+/// answers held rows at once while the provider is held.
+#[tokio::test]
+async fn a_narrowed_step_back_answers_held_rows_at_once() {
+    let (state, fake, _clock, _dir, channel, root_ts) =
+        slack_narrowed_deployment("narrowed-older", 5).await;
+    // The step-back cursor is the one the newest page handed back.
+    let newest = ok(
+        &state,
+        &path(&channel, "/timeline?view=main&limit=3&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    let cursor = newest["next_before"]
+        .as_str()
+        .expect("a way back")
+        .to_owned();
+    let hold = slack_fake::Hold::new(&root_ts);
+    let release = Arc::clone(&hold.release);
+    fake.with(|fixture| fixture.hold_replies = Some(hold));
+    let reader = state.clone();
+    let uri = path(
+        &channel,
+        &format!("/timeline?view=main&limit=50&before={cursor}"),
+    );
+    let request = tokio::spawn(async move { ok(&reader, &uri, WRITE_TOKEN).await });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the step back answered at once, upstream held")
+        .expect("the request ran");
+    assert_eq!(texts(&body), ["topic", "reply 0", "reply 1"], "{body}");
+    release.notify_one();
+}
+
+/// Offer one reply row into a Discord thread's held rows, as a feed
+/// write would (`#2849` place tests).
+fn offer_thread_reply(
+    d: &Deployment,
+    thread: &str,
+    root: &MessageId,
+    at_ms: i64,
+    text: &str,
+    with_thread_info: bool,
+) -> MessageId {
+    use vibe_talk::cache::{Incoming, Observation, Scope as CacheScope};
+    let cache = d.state.message_cache.cache().expect("installed");
+    let chan = ChanKey::new(LEGACY, READ_CHANNEL);
+    let id = MessageId::at_time_ms(at_ms);
+    let row = vibe_talk::model::Message {
+        edited_timestamp: None,
+        mentions: Vec::new(),
+        upstream_url: None,
+        upstream_app_url: None,
+        op_key: None,
+        observed_ms: None,
+        thread: with_thread_info.then_some(vibe_talk::threads::MessageThread {
+            class: None,
+            id: thread.to_owned(),
+            root_message_id: Some(root.clone()),
+            is_root: false,
+            broadcast: false,
+            reply_count: None,
+            reply_count_exact: false,
+            hue: None,
+            display_name: None,
+            summary: None,
+            unread_count: None,
+            unread_exact: false,
+            last_reply_at: None,
+            last_reply_author: None,
+            last_reply_author_id: None,
+            last_reply_excerpt: None,
+            participants: Vec::new(),
+            participants_more: 0,
+            pinned: None,
+            root_done: None,
+            replies_done: None,
+            binding: None,
+        }),
+        id: id.clone(),
+        channel_id: ChannelId(READ_CHANNEL.to_owned()),
+        author: "Ada".to_owned(),
+        author_id: vibe_talk::model::UserId("7".to_owned()),
+        author_is_bot: false,
+        timestamp: vibe_talk::clock::iso_from_ms(at_ms),
+        spoken_time: String::new(),
+        reply_to: None,
+        content: text.to_owned(),
+        spoken_content: String::new(),
+        content_html: String::new(),
+        noise: false,
+        labels: Vec::new(),
+        plain_labels: Vec::new(),
+        manual_labels: Vec::new(),
+        reactions: None,
+        heading: None,
+        sent_refs: Vec::new(),
+        sent_vestigial: false,
+    };
+    cache.offer(
+        chan.clone(),
+        cache.stamp(&chan),
+        Observation::Rows {
+            rows: vec![Incoming::new(row, CacheScope::Thread(thread.to_owned()))],
+            scope: None,
+            observed_ms: T0 + HOUR,
+        },
+    );
+    id
+}
+
+/// `#2849 slackthread-place-cache-first`: a supported place read answers
+/// placed from held facts at once; a contradicting behind read deletes
+/// the placement by event, and the true thread's place read places it.
+#[tokio::test]
+async fn a_supported_place_read_answers_at_once_and_is_corrected_by_event() {
+    let d = deployment("cache-place-supported").await;
+    let read = ChannelId(READ_CHANNEL.to_owned());
+    let root_a = d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "thread a root",
+        "place-a",
+        true,
+        None,
+        Some(T0 + 20 * MINUTE),
+    );
+    d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "a reply",
+        "place-a",
+        false,
+        Some(&root_a),
+        Some(T0 + 21 * MINUTE),
+    );
+    // A newer reply upstream, so the behind listing's settled claim
+    // reaches past the misplaced row and proves its absence.
+    d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "a newer reply",
+        "place-a",
+        false,
+        Some(&root_a),
+        Some(T0 + 23 * MINUTE),
+    );
+    // Thread A is opened: its record and rows are held.
+    ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            "/timeline?view=thread&thread_id=place-a&limit=50",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&d.state).await;
+    // A live reply arrives in A by feed write; upstream's A does not
+    // list it (it belongs to B).
+    let misplaced = offer_thread_reply(
+        &d,
+        "place-a",
+        &root_a,
+        T0 + 22 * MINUTE,
+        "misplaced reply",
+        true,
+    );
+    settled(&d.state).await;
+    // Past the refresh schedule's period, so the place read's behind
+    // read really starts (the setup thread read spent the last slot).
+    d.clock.advance(12 * HOUR);
+
+    let mut subscription = d.state.live.subscribe(&read, None);
+    while subscription.receiver.try_recv().is_ok() {}
+
+    let held = d.chat.hold_next_timeline();
+    let state = d.state.clone();
+    let request = tokio::spawn(async move {
+        ok(
+            &state,
+            &path(
+                READ_CHANNEL,
+                "/timeline?view=thread&thread_id=place-a&limit=50&reason=reply-place",
+            ),
+            WRITE_TOKEN,
+        )
+        .await
+    });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the place read answered at once, upstream held")
+        .expect("the request ran");
+    assert!(
+        texts(&body).contains(&"misplaced reply".to_owned()),
+        "placed from held facts: {body}"
+    );
+    assert!(body["refresh_failed"].is_string(), "dated: {body}");
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+
+    // Step (a): the behind listing of A omits the reply; its tombstone
+    // publishes a Delete correction, and A no longer shows it.
+    let collect = async {
+        loop {
+            let live = subscription.receiver.recv().await.expect("a live event");
+            if live.kind == LiveKind::Delete && live.message.id == misplaced {
+                return live.event_id.clone();
+            }
+        }
+    };
+    let event_id = tokio::time::timeout(Duration::from_secs(10), collect)
+        .await
+        .expect("the Delete correction arrived");
+    assert!(event_id.contains("~c"), "a correction's own id: {event_id}");
+    let body = ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            "/timeline?view=thread&thread_id=place-a&limit=50&reason=enter",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        !texts(&body).contains(&"misplaced reply".to_owned()),
+        "absent from A after the event: {body}"
+    );
+
+    // Step (b): thread B lists the reply upstream; its place read
+    // renders it placed in B.
+    let root_b = d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "thread b root",
+        "place-b",
+        true,
+        None,
+        Some(T0 + 23 * MINUTE),
+    );
+    d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "misplaced reply",
+        "place-b",
+        false,
+        Some(&root_b),
+        Some(T0 + 22 * MINUTE),
+    );
+    ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            "/timeline?view=thread&thread_id=place-b&limit=50",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&d.state).await;
+    let body = ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            "/timeline?view=thread&thread_id=place-b&limit=50&reason=reply-place",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(
+        texts(&body).contains(&"misplaced reply".to_owned()),
+        "placed in B: {body}"
+    );
+}
+
+/// `#2849`: a warm-unsupported place read (rows held, no record) keeps
+/// today's upstream path; a cold one answers the dated miss at once.
+#[tokio::test]
+async fn an_unsupported_place_read_keeps_its_shape() {
+    let d = deployment("cache-place-unsupported").await;
+    let read = ChannelId(READ_CHANNEL.to_owned());
+    // Warm-unsupported: the thread was opened (record + rows held), then
+    // its root was deleted upstream; the Main listing tombstones the
+    // root row (the record survives it), so the copy no longer supports
+    // placing into the thread — it cannot render it with its root.
+    let root = d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "doomed root",
+        "place-ghost",
+        true,
+        None,
+        Some(T0 + 20 * MINUTE),
+    );
+    d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "ghost reply",
+        "place-ghost",
+        false,
+        Some(&root),
+        Some(T0 + 21 * MINUTE),
+    );
+    ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            "/timeline?view=thread&thread_id=place-ghost&limit=50",
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&d.state).await;
+    assert!(
+        d.state
+            .message_cache
+            .thread_record(&read, "place-ghost")
+            .await
+            .is_some(),
+        "record held while the root lives"
+    );
+    d.fake.delete(&root);
+    d.clock.advance(HOUR);
+    ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&d.state).await;
+    assert!(
+        d.state
+            .message_cache
+            .thread_record(&read, "place-ghost")
+            .await
+            .is_some(),
+        "the record survives its root; support fails on the missing root row"
+    );
+
+    let held = d.chat.hold_next_timeline();
+    let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
+    let state = d.state.clone();
+    tokio::spawn(async move {
+        let _ = answer_tx.send(
+            ok(
+                &state,
+                &path(
+                    READ_CHANNEL,
+                    "/timeline?view=thread&thread_id=place-ghost&limit=50&reason=reply-place",
+                ),
+                WRITE_TOKEN,
+            )
+            .await,
+        );
+    });
+    held.entered
+        .await
+        .expect("the unsupported place read went upstream");
+    assert!(
+        answer_rx.try_recv().is_err(),
+        "warm-unsupported waits upstream, as today"
+    );
+    held.release.send(()).expect("the read is still out");
+    let body = tokio::time::timeout(AT_ONCE, answer_rx)
+        .await
+        .expect("the upstream answer came")
+        .expect("the request ran");
+    assert!(
+        texts(&body).contains(&"ghost reply".to_owned()),
+        "the provider's own answer places it: {body}"
+    );
+
+    // Cold: a thread nothing holds answers the dated miss at once.
+    let held = d.chat.hold_next_timeline();
+    let state = d.state.clone();
+    let request = tokio::spawn(async move {
+        ok(
+            &state,
+            &path(
+                READ_CHANNEL,
+                "/timeline?view=thread&thread_id=place-never&limit=50&reason=reply-place",
+            ),
+            WRITE_TOKEN,
+        )
+        .await
+    });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the cold place read answered at once")
+        .expect("the request ran");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert!(
+        body["refresh_failed"].is_string(),
+        "dated miss words: {body}"
+    );
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+}
+
+/// `#2849` + `#2847`: a gated place read answers the gated dated shape
+/// at once, placing nothing.
+#[tokio::test]
+async fn a_gated_place_read_answers_gated_at_once() {
+    let dir = TempDir::new("cache-place-gated");
+    let (mut state, fake, _voice) = testing::state_from_toml(&testing::config_toml());
+    let read = ChannelId(READ_CHANNEL.to_owned());
+    for n in 0..12 {
+        fake.seed_at(&read, "Ada", &format!("message {n}"), T0 + n * MINUTE);
+    }
+    let chat = Arc::new(TimelineChat::new(fake));
+    state.replace_chat(chat.clone());
+    let clock = ManualClock::at(T0 + HOUR);
+    let state = testing::with_message_cache_unverified(state, dir.path(), clock.clone());
+
+    let held = chat.hold_next_timeline();
+    let reader = state.clone();
+    let request = tokio::spawn(async move {
+        ok(
+            &reader,
+            &path(
+                READ_CHANNEL,
+                "/timeline?view=thread&thread_id=place-gated&limit=50&reason=reply-place",
+            ),
+            WRITE_TOKEN,
+        )
+        .await
+    });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the gated place read answered at once")
+        .expect("the request ran");
+    assert!(
+        texts(&body).is_empty(),
+        "nothing placed across the gate: {body}"
+    );
+    let why = body["refresh_failed"].as_str().expect("the gate is named");
+    assert!(why.contains("still being checked"), "{body}");
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+}
+
 /// The thread ids a thread list answer carries, oldest activity first.
 fn thread_ids(body: &Value) -> Vec<String> {
     body["threads"]

@@ -3126,9 +3126,9 @@ impl Sink {
             let list = self.stale_thread_list(&key, channel, *limit, shape).await?;
             return (route_of(self).is_some_and(|(again, ..)| again == key)).then_some(list);
         }
-        if shape == Shape::SlackThread {
-            return None;
-        }
+        // A channel narrowed to one thread answers from its Main scope,
+        // which holds exactly that thread's rows (`#2849
+        // slackthread-place-cache-first`): the query below resolves Main.
         let slack_flat = shape == Shape::Slack && *view == TimelineView::Flat;
         let discord_flat = shape == Shape::DiscordNative && *view == TimelineView::Flat;
         let flat_synthesis = slack_flat || discord_flat;
@@ -3448,21 +3448,30 @@ impl Sink {
                 .map(|route| (route.key.clone(), route.shape))
         };
         let (key, shape) = route_of(self)?;
-        if shape == Shape::SlackThread {
-            return None;
-        }
         let cache = self.cache()?;
         let chan = ChanKey::new(key.clone(), channel.as_str());
-        let scope = Scope::Thread(thread.to_owned());
+        // A channel narrowed to one thread holds that thread's rows in
+        // its Main scope (`#2849 slackthread-place-cache-first`); without
+        // a held record its layout declines to the empty layout rather
+        // than pricing replies against a root the copy cannot vouch for.
+        let narrowed = shape == Shape::SlackThread;
+        let scope = if narrowed {
+            Scope::Main
+        } else {
+            Scope::Thread(thread.to_owned())
+        };
         let thread = thread.to_owned();
         let read = tokio::task::spawn_blocking(move || {
-            let Read::Served(rows) = cache.newest(&chan, &scope, limit.saturating_add(2)) else {
-                return None;
-            };
             let record = match cache.thread(&chan, &thread) {
                 Read::Served(record) => record,
                 Read::Off | Read::Failed(_) => None,
                 Read::Moved | Read::Blocked => return None,
+            };
+            if narrowed && record.is_none() {
+                return Some((None, Vec::new()));
+            }
+            let Read::Served(rows) = cache.newest(&chan, &scope, limit.saturating_add(2)) else {
+                return None;
             };
             Some((record, rows))
         })
@@ -3472,6 +3481,42 @@ impl Sink {
         route_of(self)
             .is_some_and(|(again, _)| again == key)
             .then_some(read)
+    }
+
+    /// The held record of one thread, when the copy holds one under a
+    /// verified route (`#2849 slackthread-place-cache-first`): placement
+    /// support for a Place read is decided on it. `None` for an unrouted
+    /// or unchecked channel, a blocked scope, or no held record.
+    pub async fn thread_record(&self, channel: &ChannelId, thread: &str) -> Option<ThreadRecord> {
+        if thread.is_empty() || !self.cache_open() {
+            return None;
+        }
+        let (key, _) = {
+            let routes = self.state.routes();
+            let route = routes
+                .fills
+                .get(channel)
+                .filter(|route| self.verification(&route.key) == Verification::Verified)?;
+            (route.key.clone(), route.shape)
+        };
+        let cache = self.cache()?;
+        let chan = ChanKey::new(key.clone(), channel.as_str());
+        let thread = thread.to_owned();
+        let record = tokio::task::spawn_blocking(move || match cache.thread(&chan, &thread) {
+            Read::Served(record) => record,
+            Read::Off | Read::Failed(_) | Read::Moved | Read::Blocked => None,
+        })
+        .await
+        .ok()
+        .flatten()?;
+        let routes = self.state.routes();
+        routes
+            .fills
+            .get(channel)
+            .is_some_and(|route| {
+                route.key == key && self.verification(&route.key) == Verification::Verified
+            })
+            .then_some(record)
     }
 
     /// One channel view's layout chunk from the file (`#2426` R5a, [`crate::channel_layout`]).
@@ -3818,7 +3863,7 @@ impl Sink {
                 .map(|route| (route.key.clone(), route.shape, route.recent_via_flat))
         };
         let (key, shape, recent_via_flat) = route_of(self)?;
-        if *view == TimelineView::Threads || shape == Shape::SlackThread {
+        if *view == TimelineView::Threads {
             return None;
         }
         let slack_flat = shape == Shape::Slack && *view == TimelineView::Flat;

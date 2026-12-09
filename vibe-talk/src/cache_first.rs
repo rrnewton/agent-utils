@@ -422,13 +422,14 @@ pub const LANDED_KEPT: Duration = Duration::from_secs(15);
 /// the page's own reads of a view's newest end, or of what changed since a cursor, including the
 /// newest page a step back reads for its cursor (`older`, `search`) and All's counts read
 /// (`counts`, `#650 cache-first-older-reads`: the page counts a counts read done only when it is
-/// not the server's copy, so it asks once more soon after one, and takes what landed behind it).
-/// Not a step back itself (`before`), which `crate::ops` answers from the file when it can; not
-/// the reads that ask the provider what this server does not know, where to place a live message
-/// (`place`, `reply-place`); not the server's own reads (naming, a tool, the live poller), which
-/// keep their own rules — except a Discuss catch-up (`discuss`), answered from this server's
-/// copy by design. "Older threads…" (`threads`) only when the cache's answer knows the way
-/// back ([`answers`]).
+/// not the server's copy, so it asks once more soon after one, and takes what landed behind it),
+/// and the reads placing a live message (`place`, `reply-place`, `#2849
+/// slackthread-place-cache-first`: answered from held rows when the copy supports the placement —
+/// [`answers`] decides support — with the provider read behind the answer correcting it by live
+/// event). Not a step back itself (`before`), which `crate::ops` answers from the file when it
+/// can; not the server's own reads (naming, a tool, the live poller), which keep their own rules
+/// — except a Discuss catch-up (`discuss`), answered from this server's copy by design. "Older
+/// threads…" (`threads`) only when the cache's answer knows the way back ([`answers`]).
 #[must_use]
 pub fn eligible(request: &TimelineRequest) -> bool {
     use ReadReason as R;
@@ -450,6 +451,8 @@ pub fn eligible(request: &TimelineRequest) -> bool {
                 | R::Search
                 | R::Counts
                 | R::Discuss
+                | R::Place
+                | R::ReplyPlace
         )
 }
 
@@ -460,7 +463,19 @@ pub fn eligible(request: &TimelineRequest) -> bool {
 /// older threads and their way back by live event, so the page folds them with no further
 /// request and the missing cursor is what the event supplies.
 #[must_use]
-pub fn answers(request: &TimelineRequest, next_before: Option<&str>, being_read: bool) -> bool {
+pub fn answers(
+    request: &TimelineRequest,
+    next_before: Option<&str>,
+    being_read: bool,
+    placement_supported: bool,
+) -> bool {
+    if matches!(
+        ReadReason::current(),
+        ReadReason::Place | ReadReason::ReplyPlace
+    ) && !placement_supported
+    {
+        return false;
+    }
     !(request.view == TimelineView::Threads
         && ReadReason::current() == ReadReason::Threads
         && next_before.is_none()

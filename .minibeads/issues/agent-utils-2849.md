@@ -27,3 +27,7 @@ For SlackThread, answer from the copy's Main scope (which holds the thread's row
 # Notes
 
 From the #2843 audit, V5, paths P7, P11-P12. Lower severity than the Discord All issue; same fix shape, may land together or after.
+
+## Implementation
+
+Arm 1: the three SlackThread early-Nones (stale_timeline, thread_layout_rows, held_below) are removed; the narrowed channel answers dated from its Main scope (the query already resolved Main), layout declining to the empty layout without a held record. Arm 2: Place/ReplyPlace are cache-first eligible; placement support is caller-computed (held record whose root row is among the held rows — a reply-derived stub or a record whose root was deleted does not support) and passed into the pure answers() predicate; the behind read keeps its Place reason with hurry = placing_under_limits at spawn. Warm-unsupported falls through to the upstream path, cold/gated answers the dated miss/gate shape. Tests: narrowed stale/suspect/layout-decline/step-back, supported place with two-step Delete-then-place correction, warm-unsupported upstream shape, cold miss, gated place.
