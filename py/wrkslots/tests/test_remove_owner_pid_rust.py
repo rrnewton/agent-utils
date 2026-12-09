@@ -32,7 +32,7 @@ pytestmark = pytest.mark.ordinary_environment(
 )
 
 
-def _spawn_sleep() -> subprocess.Popen:
+def _spawn_sleep() -> subprocess.Popen[str]:
     return subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(3600)"],
         text=True,

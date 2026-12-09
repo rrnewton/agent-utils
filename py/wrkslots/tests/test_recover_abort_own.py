@@ -143,8 +143,8 @@ def test_abort_own_owner_pid_refused_on_other_recover_routes(
         != 0
     )
     assert (
-        "--owner-pid applies only with --abort-create"
-        in capsys.readouterr().err
+        "--owner-pid applies with --abort-create --slot SLOT and no "
+        "--coordinator-pid" in capsys.readouterr().err
     )
     assert journal.is_file()
     assert checkout(project).exists()

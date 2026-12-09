@@ -19,8 +19,13 @@ import shlex
 import socket
 import stat
 import subprocess
+import sys
 import time
-import tomllib
+
+if sys.version_info >= (3, 11):
+    import tomllib
+else:  # Python 3.10: the tomli package provides the same API
+    import tomli as tomllib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path

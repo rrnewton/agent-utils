@@ -358,7 +358,11 @@ class _FakeMounts:
         return [*self.extra_entries, *self.binds.values()]
 
     def run(
-        self, argv: list[str], *, sudo: bool = False
+        self,
+        argv: list[str],
+        *,
+        sudo: bool = False,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         if argv[:2] == ["mount", "--bind"]:
@@ -1154,7 +1158,7 @@ def _bind_worker(control: str, mount_dir: str, slots_dir: str, slot: str, rounds
     fake = _FakeMounts()
 
     def fake_mount_id(
-        mount_point: Path, mountinfo: Path = Path("/proc/self/mountinfo")
+        mount_point: Path, mountinfo: Path | None = None
     ) -> int | None:
         return 4242
 
@@ -2273,7 +2277,11 @@ class _FakeBtrfs(_FakeMounts):
     """Fake privileged commands over real directories (create/mount/delete)."""
 
     def run(
-        self, argv: list[str], *, sudo: bool = False
+        self,
+        argv: list[str],
+        *,
+        sudo: bool = False,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         if argv[:3] == ["btrfs", "subvolume", "create"]:
             self.calls.append(list(argv))
@@ -2577,7 +2585,11 @@ class _FakeQuotaHost:
         monkeypatch.setattr(worktreesimage, "_run", self.run)
 
     def run(
-        self, argv: list[str], *, sudo: bool = False
+        self,
+        argv: list[str],
+        *,
+        sudo: bool = False,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         if argv[:3] == ["btrfs", "qgroup", "show"]:
@@ -3066,7 +3078,11 @@ class _FakeLayoutHost:
         return entries
 
     def run(
-        self, argv: list[str], *, sudo: bool = False
+        self,
+        argv: list[str],
+        *,
+        sudo: bool = False,
+        timeout: float | None = None,
     ) -> subprocess.CompletedProcess[str]:
         self.calls.append(list(argv))
         ok = subprocess.CompletedProcess(argv, 0, "", "")
@@ -3091,8 +3107,8 @@ class _FakeLayoutHost:
             point = Path(argv[-1])
             self.image_mounted = True
             if point == self.slots_dir:
-                for entry in list(self.mount_dir.iterdir()):
-                    entry.rename(self.slots_dir / entry.name)
+                for child in list(self.mount_dir.iterdir()):
+                    child.rename(self.slots_dir / child.name)
                 self.binds = {
                     self.slots_dir / path.name: dataclasses.replace(
                         entry, mount_point=self.slots_dir / path.name
@@ -3108,9 +3124,9 @@ class _FakeLayoutHost:
             if point in (self.slots_dir, self.mount_dir):
                 self.image_mounted = False
             if point == self.slots_dir and self.slots_dir.is_dir():
-                for entry in list(self.slots_dir.iterdir()):
-                    if entry.name != worktreesimage.VALIDATE_SUBDIR:
-                        entry.rename(self.mount_dir / entry.name)
+                for child in list(self.slots_dir.iterdir()):
+                    if child.name != worktreesimage.VALIDATE_SUBDIR:
+                        child.rename(self.mount_dir / child.name)
             return ok
         if argv[:3] == ["btrfs", "qgroup", "show"]:
             return subprocess.CompletedProcess(argv, 0, "0/5 0 0\n", "")
@@ -4150,16 +4166,22 @@ def test_a_failed_layout_switch_puts_back_only_the_records_it_dropped(
     assert set(after) == {"s1", "s9"}
     assert after["s1"].subvolume == "s1"
 
-def test_run_wraps_privileged_commands_in_host_namespace(monkeypatch) -> None:
-    seen: list[tuple] = []
+def test_run_wraps_privileged_commands_in_host_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, ...]] = []
 
-    def fake_run(argv, **kwargs):
+    def fake_run(
+        argv: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
         seen.append(tuple(argv))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(worktreesimage, "_in_host_mount_namespace", lambda: False)
-    monkeypatch.setattr(worktreesimage.privexec, "refusal", lambda *a, **k: None)
-    monkeypatch.setattr(worktreesimage.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    )
+    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
     worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
     assert seen[0][:8] == (
         "systemd-run",
@@ -4182,16 +4204,20 @@ def test_run_wraps_privileged_commands_in_host_namespace(monkeypatch) -> None:
     assert seen[0] == ("true",)
 
 
-def test_host_mount_table_reads_host_namespace(monkeypatch) -> None:
+def test_host_mount_table_reads_host_namespace(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: False)
-    host_entries = [object()]
+    host_entries: list[slotimage.MountEntry] = []
     seen: list[str] = []
 
-    def fake_table(path=Path("/proc/self/mountinfo")):
+    def fake_table(
+        path: Path = Path("/proc/self/mountinfo"),
+    ) -> list[slotimage.MountEntry]:
         seen.append(str(path))
         return host_entries
 
-    monkeypatch.setattr(worktreesimage.slotimage, "mount_table", fake_table)
+    monkeypatch.setattr(slotimage, "mount_table", fake_table)
     assert worktreesimage.host_mount_table() is host_entries
     assert seen == ["/proc/1/mountinfo"]
     monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: True)
@@ -4199,7 +4225,9 @@ def test_host_mount_table_reads_host_namespace(monkeypatch) -> None:
     assert seen[-1] == "/proc/self/mountinfo"
 
 
-def test_namespace_state_survives_eacces_on_pid1_link(monkeypatch) -> None:
+def test_namespace_state_survives_eacces_on_pid1_link(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Agent shells cannot readlink /proc/1/ns/mnt; root IDs decide."""
 
     def denied(path: str) -> str:
@@ -4207,8 +4235,11 @@ def test_namespace_state_survives_eacces_on_pid1_link(monkeypatch) -> None:
             raise PermissionError(13, "Permission denied")
         return "mnt:[4026531840]"
 
-    monkeypatch.setattr(worktreesimage.os, "readlink", denied)
-    roots = {"/proc/self/mountinfo": 14957, "/proc/1/mountinfo": 41}
+    monkeypatch.setattr("wrkslots.worktreesimage.os.readlink", denied)
+    roots: dict[str, int | None] = {
+        "/proc/self/mountinfo": 14957,
+        "/proc/1/mountinfo": 41,
+    }
     monkeypatch.setattr(
         worktreesimage, "_root_mount_id", lambda path: roots[str(path)]
     )
@@ -4221,27 +4252,37 @@ def test_namespace_state_survives_eacces_on_pid1_link(monkeypatch) -> None:
     assert worktreesimage._in_host_mount_namespace() is False
 
 
-def test_host_mount_table_refuses_when_host_unreadable(monkeypatch) -> None:
+def test_host_mount_table_refuses_when_host_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: None)
 
-    def unreadable(path=Path("/proc/self/mountinfo")):
+    def unreadable(
+        path: Path = Path("/proc/self/mountinfo"),
+    ) -> list[slotimage.MountEntry]:
         raise slotimage.ImageError("no table")
 
-    monkeypatch.setattr(worktreesimage.slotimage, "mount_table", unreadable)
+    monkeypatch.setattr(slotimage, "mount_table", unreadable)
     with pytest.raises(worktreesimage.WorktreesImageError, match="host mount table"):
         worktreesimage.host_mount_table()
 
 
-def test_run_wraps_privileged_when_namespace_indeterminate(monkeypatch) -> None:
-    seen: list[tuple] = []
+def test_run_wraps_privileged_when_namespace_indeterminate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[tuple[str, ...]] = []
 
-    def fake_run(argv, **kwargs):
+    def fake_run(
+        argv: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
         seen.append(tuple(argv))
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(worktreesimage, "_mount_namespace_state", lambda: None)
-    monkeypatch.setattr(worktreesimage.privexec, "refusal", lambda *a, **k: None)
-    monkeypatch.setattr(worktreesimage.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        "wrkslots.worktreesimage.privexec.refusal", lambda *a, **k: None
+    )
+    monkeypatch.setattr("wrkslots.worktreesimage.subprocess.run", fake_run)
     worktreesimage._run(["mount", "--bind", "a", "b"], sudo=True, timeout=5)
     assert seen[0][:8] == (
         "systemd-run",
@@ -4255,14 +4296,21 @@ def test_run_wraps_privileged_when_namespace_indeterminate(monkeypatch) -> None:
     )
 
 
-def test_bind_private_verifies_host_privacy(monkeypatch, tmp_path: Path) -> None:
+def test_bind_private_verifies_host_privacy(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     target = tmp_path / "slot"
     target.mkdir()
     source = tmp_path / "subvol"
     source.mkdir()
-    runs: list[tuple] = []
+    runs: list[tuple[str, ...]] = []
 
-    def fake_run(argv, sudo=False, timeout=None):
+    def fake_run(
+        argv: list[str],
+        *,
+        sudo: bool = False,
+        timeout: float | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         runs.append(tuple(argv))
         return subprocess.CompletedProcess(argv, 0, "", "")
 

@@ -30146,7 +30146,7 @@ def test_host_context_runner_refuses_live_nonancestor_validate_owner(
         os.close(proof_fd)
 
 
-def _spawn_sleep_process() -> subprocess.Popen:
+def _spawn_sleep_process() -> subprocess.Popen[str]:
     return subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(3600)"],
         text=True,
@@ -30259,6 +30259,7 @@ def test_remove_by_owner_from_inside_its_slot(
     foreign = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(3600)"],
         cwd=slot_checkout,
+        text=True,
     )
     coordinator = _spawn_sleep_process()
     monkeypatch.chdir(slot_checkout)
@@ -64613,7 +64614,11 @@ def test_agent_batch_context_serves_only_checks_at_the_unfenced_slot_path(
     fresh_paths: list[Path] = []
 
     def fake_fresh_use(
-        slot_path: Path, _record: object, *, capture_generation: bool,
+        slot_path: Path,
+        _record: object,
+        *,
+        capture_generation: bool,
+        ignore_invoking_ancestry: bool = False,
     ) -> None:
         fresh_paths.append(slot_path)
 
@@ -64699,6 +64704,7 @@ def test_agent_batch_context_routes_checks_after_the_fence_to_the_fenced_scan(
         capture_generation: bool,
         cancel: threading.Event | None = None,
         whole_device: bool = False,
+        ignore_invoking_ancestry: bool = False,
     ) -> object:
         scans.append((fenced_path, canonical_path))
         return verdicts[0]

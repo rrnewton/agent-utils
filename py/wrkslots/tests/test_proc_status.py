@@ -335,10 +335,18 @@ def scripted_lsof(
     calls: list[list[str]] = []
 
     def run(
-        args: list[str], *, text: bool, capture_output: bool, check: bool
+        args: list[str],
+        *,
+        text: bool,
+        capture_output: bool,
+        check: bool,
+        cwd: str | None = None,
     ) -> subprocess.CompletedProcess[str]:
         assert args == ["/usr/bin/lsof", "-nP", "-Fpcfn", "+D", str(slot)]
         assert text is True and capture_output is True and check is False
+        # The census runs lsof outside every slot so its own cwd is
+        # never counted as a slot use.
+        assert cwd == "/"
         calls.append(args)
         if events is not None:
             events.append("lsof")

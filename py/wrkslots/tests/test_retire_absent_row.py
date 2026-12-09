@@ -113,7 +113,7 @@ def test_stranger_cannot_retire_absent_row(tmp_path: Path) -> None:
         assert "ancestry" in done.stderr
         assert _slots(project) == ["slot01"]
     finally:
-        t.terminate_process(stranger)  # type: ignore[arg-type]
+        t.terminate_process(stranger)
 
 
 def test_owner_pid_retires_absent_row_for_foreign_coordinator(
@@ -134,7 +134,7 @@ def test_owner_pid_retires_absent_row_for_foreign_coordinator(
         assert done.returncode == 0, done.stderr
         assert _slots(project) == []
     finally:
-        t.terminate_process(coordinator)  # type: ignore[arg-type]
+        t.terminate_process(coordinator)
 
 
 def test_non_owner_pid_cannot_retire_absent_row(tmp_path: Path) -> None:
@@ -158,8 +158,8 @@ def test_non_owner_pid_cannot_retire_absent_row(tmp_path: Path) -> None:
         assert "not the assigned owner" in done.stderr
         assert _slots(project) == ["slot01"]
     finally:
-        t.terminate_process(coordinator)  # type: ignore[arg-type]
-        t.terminate_process(recorded_owner)  # type: ignore[arg-type]
+        t.terminate_process(coordinator)
+        t.terminate_process(recorded_owner)
 
 
 def test_bind_backed_validate_row_refuses_retire_absent_row(
