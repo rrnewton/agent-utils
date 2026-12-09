@@ -63028,7 +63028,7 @@ def test_remove_agent_batch_stops_without_naming_recover_when_a_journal_cannot_b
     }
     assert str(by_slot["slot02"]["reason"]).startswith(
         "a removal journal for this slot exists, and whether an interrupted removal "
-        "left it could not be checked under the registry lock: configuration lock is "
+        "left it could not be checked under the registry lock: state lock is "
         "busy for "
     )
     stopped = (

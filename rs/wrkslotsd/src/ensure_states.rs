@@ -247,7 +247,7 @@ fn held_lock_release(path: &Path) {
     });
 }
 
-fn thread_holds(path: &Path) -> bool {
+pub(crate) fn thread_holds(path: &Path) -> bool {
     HELD_LOCKS.with(|held| held.borrow().contains_key(path))
 }
 

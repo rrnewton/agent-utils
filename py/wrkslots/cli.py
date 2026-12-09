@@ -9167,7 +9167,24 @@ def _mutation_locks_unmarked(
         # configuration (#1367 piece 2b, following #1276; #2833 makes
         # this the only shape): the reload is bind-free and hashes the
         # same bytes it parses, and the pair is released before the
-        # ACTIVE queue below. The returned SHA gates the body.
+        # ACTIVE queue below. The returned SHA gates the body. A
+        # caller already holding the registry lock (clean-caches
+        # re-entering for its report) cannot take the pair without
+        # inverting the global lock order; it reads without the pair
+        # and the hash coherence check still refuses a torn or
+        # changed configuration.
+        if _holds_lock(config.control / "ACTIVE"):
+            current, sha256 = _load_config_with_sha(str(config.root), config.machine)
+            normalized = dataclasses.replace(
+                current, worktrees_image_state=config.worktrees_image_state
+            )
+            if normalized != config:
+                raise Refusal(
+                    "configuration changed while this command was starting; rerun so it "
+                    "uses one coherent policy",
+                    refusal_class="moment",
+                )
+            return sha256
         with _locked_config(
             config.config_path,
             _remaining_lock_wait(effective_deadline),

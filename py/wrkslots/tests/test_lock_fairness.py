@@ -432,7 +432,7 @@ def test_t3_keeper_family_queues_without_config_and_ledger_stays_clean(
 
     def prevalidated() -> None:
         try:
-            result = cli._run_prevalidated_mutation(
+            result: tuple[str, list[object]] = cli._run_prevalidated_mutation(
                 config,
                 30,
                 "probe",
@@ -773,7 +773,7 @@ def test_t7_reentrant_child_passes_and_non_descendant_waits(
     writer_thread = threading.Thread(target=writer, daemon=True)
     child: subprocess.Popen[str] | None = None
     stranger: subprocess.Popen[str] | None = None
-    sleeper: subprocess.Popen[str] | None = None
+    sleeper: subprocess.Popen[bytes] | None = None
     try:
         with cli._locked(subject, exclusive=False, wait_seconds=30):
             writer_thread.start()
@@ -788,6 +788,7 @@ def test_t7_reentrant_child_passes_and_non_descendant_waits(
             assert not writer_acquired.is_set()
             # (iv) A token naming a pid that is not the parent queues.
             sleeper = subprocess.Popen(["sleep", "120"])
+            assert sleeper is not None
             lock_path = control / "ACTIVE.global.lock"
             observed = lock_path.stat()
             forged = dict(source_environment())

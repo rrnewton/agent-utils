@@ -197,7 +197,17 @@ fn acquire_mutation_locks_inner(
     // proves the checked configuration is still current.
     let deadline = std::time::Instant::now() + wait;
     let config_sha256 = {
-        let _config = acquire_config_lock_with_deadline(cfg, deadline)?;
+        // A caller already holding the registry lock cannot take the
+        // config pair without inverting the global lock order; it
+        // reloads without the pair and the hash coherence check
+        // still refuses a torn or changed configuration.
+        let _config = if crate::ensure_states::thread_holds(
+            &cfg.control.join("ACTIVE.global.lock"),
+        ) {
+            None
+        } else {
+            Some(acquire_config_lock_with_deadline(cfg, deadline)?)
+        };
         let (reloaded, reloaded_selected) = load_cfg(root, machine_override)?;
         if !cfg_matches(&reloaded, &reloaded_selected, cfg, selected) {
             return Err(
