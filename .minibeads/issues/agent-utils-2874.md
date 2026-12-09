@@ -257,6 +257,11 @@ Delivered shape, after cold review of the first implementation:
   the first pass with this build instead of being skipped.
 - `still_queued` is computed from actual queue state for explicit
   ids at every emitter, the enqueue-cancel ending included.
+- The Python transcript proof reads a 4000-line scrollback tail
+  where the Rust edition reads the harness transcript file. The
+  bound is the safe direction: a prompt buried under more than
+  4000 lines of output reads unproven in Python (same-id recheck),
+  never proven-not, and the Rust witness still reclassifies it.
 - Python edition parity: three-state reach recording (legacy
   mapping included), transcript proof before misroute filings —
   read from the scrollback tail when the prompt has scrolled past
