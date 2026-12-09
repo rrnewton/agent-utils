@@ -881,7 +881,7 @@ test("`#2859 vibe-talk-composer-at-autocomplete`: a picked mention goes real on 
       calls.push(options.body);
       return { parts: [{ id: `p${calls.length}`, content: options.body.text, channel_id: "c", author_id: "me" }] };
     },
-    token: () => "tok", identity: () => "me", online: () => true,
+    token: () => "tok", identity: () => "me", online: () => true, serverBoot: () => "boot-test",
     channelWritable: () => true, originView: () => "main", persist: () => store.save(),
     renderOutgoing: () => {}, renderRows: () => {},
     placeReplyTarget: async () => "thread",
