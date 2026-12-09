@@ -729,6 +729,10 @@ def test_record_field_source_is_the_record_kinds() -> None:
     }
     assert Sessions._record_field(flat, "role") == "worker"
     assert Sessions._record_field(nested, "role") == "worker"
+    flat_ext_only: dict[str, object] = {
+        "schema": 1, "extensions": {"role": "liaison"},
+    }
+    assert Sessions._record_field(flat_ext_only, "role") is None
     assert Sessions._record_tokens(flat) == {"t-old"}
     assert Sessions._record_tokens(nested) == {"t-nested", "t-ext-old"}
 
@@ -826,7 +830,8 @@ def test_designation_corners_designate_nobody(
     """#2950 round 3: a designation naming a reserved registry name
     (`agents`) with a real agent's token, one with an empty token
     (even when a record's former tokens carry an empty string), and
-    one with a non-finite `set_at` (`1e999`) each designate nobody,
+    one with a non-finite `set_at` (`1e999`, and an integer beyond
+    the f64 range) each designate nobody,
     as the Rust edition's designation read answers them; the bridge
     liaison alone holds the lead class in each case."""
     import json as _json
@@ -855,6 +860,13 @@ def test_designation_corners_designate_nobody(
     (registry / "coordinator.json").write_text(
         '{"schema": "agentctl-coordinator/v1", "name": "lead", '
         f'"token": {_json.dumps(lead_token)}, "set_at": 1e999}}')
+    _os.chmod(registry / "coordinator.json", 0o600)
+    assert _listed_names(sessions) == nobody
+
+    (registry / "coordinator.json").write_text(
+        '{"schema": "agentctl-coordinator/v1", "name": "lead", '
+        f'"token": {_json.dumps(lead_token)}, '
+        f'"set_at": 1{"0" * 400}}}')
     _os.chmod(registry / "coordinator.json", 0o600)
     assert _listed_names(sessions) == nobody
 

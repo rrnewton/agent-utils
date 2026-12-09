@@ -5738,11 +5738,17 @@ class ManagedAgents:
             return None
         name, token = designation.get("name"), designation.get("token")
         set_at = designation.get("set_at")
+        try:
+            set_at_finite = isinstance(set_at, (int, float)) \
+                and not isinstance(set_at, bool) \
+                and math.isfinite(float(set_at))
+        except OverflowError:
+            # An integer beyond the f64 range: the Rust edition's
+            # designation parse rejects it as out of range.
+            set_at_finite = False
         if not isinstance(name, str) or not registry_layout.is_agent_name(name) \
                 or not isinstance(token, str) \
-                or not isinstance(set_at, (int, float)) \
-                or isinstance(set_at, bool) \
-                or (isinstance(set_at, float) and not math.isfinite(set_at)):
+                or not set_at_finite:
             return None
         set_by = designation.get("set_by")
         if set_by is not None and (

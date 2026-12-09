@@ -857,6 +857,11 @@ def _ordering(harness: Harness, report: Report) -> None:
         f'"token": {json.dumps(record(root, "lead")["token"])}, '
         '"set_at": 1e999}'))
     check_order("nonfinite-set-at-designation", nobody_order, returncode=1)
+    write_designation_text(lambda root: (
+        '{"schema": "agentctl-coordinator/v1", "name": "lead", '
+        f'"token": {json.dumps(record(root, "lead")["token"])}, '
+        f'"set_at": 1{"0" * 400}}}'))
+    check_order("overflow-set-at-designation", nobody_order, returncode=1)
     write_designation_text(lambda root: json.dumps({
         "schema": "agentctl-coordinator/v1", "name": "lead",
         "token": record(root, "lead")["token"], "set_at": 0,
