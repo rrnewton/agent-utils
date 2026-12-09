@@ -418,6 +418,7 @@ impl ChatClient for Recorder {
             entries: Vec::new(),
             next_cursor: Some("next".to_owned()),
             truncated: true,
+            ..Default::default()
         })
     }
     fn supports_upstream_read_mark(&self) -> bool {

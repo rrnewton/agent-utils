@@ -1083,6 +1083,7 @@ impl ChatClient for FakeDiscord {
                 .collect(),
             next_cursor: (end < matching.len()).then(|| format!("offset:{end}")),
             truncated: state.directory_truncated,
+            ..Default::default()
         })
     }
 

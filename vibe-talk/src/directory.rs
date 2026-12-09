@@ -57,6 +57,15 @@ pub struct DirectoryPage {
     pub next_cursor: Option<String>,
     /// Whether the bridge stopped listing before it reached the end of what the account can see.
     pub truncated: bool,
+    /// Whether more of this listing is still being walked behind this answer: the answer
+    /// rests on part of the listing, and following `next_cursor` reaches the rest.
+    /// `#2963 vibe-talk-directory-cold-search`.
+    pub partial: bool,
+    /// When the oldest listing page this answer rests on was read, in milliseconds since
+    /// the epoch, when any of it was answered from a kept page past its fresh keep: the
+    /// answer is dated, as a cache-first answer is. `None` when every page was read for
+    /// this answer. `#2963 vibe-talk-directory-cold-search`.
+    pub as_of_ms: Option<i64>,
 }
 
 /// The name a search looks for: trimmed, and without a leading `#`, which is how a channel is
@@ -77,6 +86,11 @@ pub const MAX_KEPT: usize = 256;
 /// kept answer from it, without asking the service again. `#371 channel-search-hash`.
 pub const DIRECTORY_KEEP: Duration = Duration::from_secs(120);
 
+/// How old a kept listing page may be and still answer a search dated, while its
+/// refresh runs behind the answer (`#2949 vibe-talk-channel-add-slow-slack-timeout`,
+/// `#2963 vibe-talk-directory-cold-search`).
+pub const DIRECTORY_STALE_MAX: Duration = Duration::from_secs(600);
+
 /// What a service answered for its channel listing, kept for a while by what was asked.
 ///
 /// A service's listing changes when its account joins or leaves a channel, which is rare, and
@@ -89,6 +103,9 @@ pub const DIRECTORY_KEEP: Duration = Duration::from_secs(120);
 #[derive(Debug)]
 pub struct Kept<K, V> {
     keep: Duration,
+    /// How long an answer stays kept for a caller that judges staleness itself
+    /// ([`Kept::get_kept`]): retention runs to here, freshness only to `keep`.
+    stale_horizon: Duration,
     answers: Mutex<HashMap<K, (Instant, V)>>,
 }
 
@@ -96,17 +113,29 @@ impl<K, V> Default for Kept<K, V> {
     fn default() -> Self {
         Self {
             keep: DIRECTORY_KEEP,
+            stale_horizon: DIRECTORY_KEEP,
             answers: Mutex::new(HashMap::new()),
         }
     }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
-    /// Keep answers for `keep`; `Duration::ZERO` keeps nothing.
+    /// Keep answers for `keep`; `Duration::ZERO` keeps nothing. Retention runs to
+    /// `keep` too: past it, no answer is kept at all.
     #[must_use]
     pub fn new(keep: Duration) -> Self {
+        Self::with_stale_horizon(keep, keep)
+    }
+
+    /// Keep answers fresh for `keep`, and retained until `stale_horizon` for a caller
+    /// that answers from a stale page while refreshing it behind the answer (`#2963
+    /// vibe-talk-directory-cold-search`): keeping a fresh answer must not evict a
+    /// stale one still inside its horizon.
+    #[must_use]
+    pub fn with_stale_horizon(keep: Duration, stale_horizon: Duration) -> Self {
         Self {
             keep,
+            stale_horizon: stale_horizon.max(keep),
             answers: Mutex::new(HashMap::new()),
         }
     }
@@ -137,14 +166,20 @@ impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
         self.keep
     }
 
-    /// Keep `value` as the answer for `key`, dropping any that have gone stale.
+    /// How long answers stay kept for a caller judging staleness itself.
+    #[must_use]
+    pub fn stale_horizon(&self) -> Duration {
+        self.stale_horizon
+    }
+
+    /// Keep `value` as the answer for `key`, dropping any past the stale horizon.
     pub fn put(&self, key: K, value: V) {
         if self.keep.is_zero() {
             return;
         }
         if let Ok(mut answers) = self.answers.lock() {
-            let keep = self.keep;
-            answers.retain(|_, (at, _)| at.elapsed() < keep);
+            let horizon = self.stale_horizon;
+            answers.retain(|_, (at, _)| at.elapsed() < horizon);
             while answers.len() >= MAX_KEPT {
                 let Some(oldest) = answers
                     .iter()
@@ -258,7 +293,8 @@ pub fn parse_directory_page(
         entries,
         next_cursor,
         truncated,
-    })
+            ..Default::default()
+        })
 }
 
 #[cfg(test)]

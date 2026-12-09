@@ -71,7 +71,7 @@ const DISCOVERY_PAGE_LIMIT: u16 = 200;
 /// kept pages at once rather than waiting on Slack to re-list, and the refresh
 /// replaces them. Bounded, so a listing nobody refreshes is never served ancient.
 /// `#2949 vibe-talk-channel-add-slow-slack-timeout`.
-const DIRECTORY_STALE_MAX: std::time::Duration = std::time::Duration::from_secs(600);
+use crate::directory::DIRECTORY_STALE_MAX;
 /// Pages one background listing refresh may fetch while warming the kept pages.
 const DIRECTORY_REFRESH_PAGES: usize = 25;
 /// How many directory entries name themselves at once (a group DM's members, a
@@ -1952,7 +1952,8 @@ impl HttpSlackClient {
                         entries,
                         next_cursor: resume.map(|cursor| encode_directory(&cursor)).transpose()?,
                         truncated: false,
-                    });
+            ..Default::default()
+        });
                 }
             }
             match next {
@@ -1966,7 +1967,8 @@ impl HttpSlackClient {
                         entries,
                         next_cursor: None,
                         truncated: false,
-                    });
+            ..Default::default()
+        });
                 }
             }
         }
@@ -1977,6 +1979,7 @@ impl HttpSlackClient {
             entries,
             next_cursor: Some(encode_directory(&position)?),
             truncated: false,
+            ..Default::default()
         })
     }
 

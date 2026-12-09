@@ -341,7 +341,10 @@ impl HttpSlackClient {
             live_threads: Mutex::new(HashMap::new()),
             post_limit: config.post_limit(),
             shim_profile: None,
-            directory_pages: crate::directory::Kept::default(),
+            directory_pages: crate::directory::Kept::with_stale_horizon(
+                crate::directory::DIRECTORY_KEEP,
+                crate::directory::DIRECTORY_STALE_MAX,
+            ),
             directory_refresh_wanted: std::sync::atomic::AtomicBool::new(false),
             directory_refreshing: std::sync::atomic::AtomicBool::new(false),
             directory_generation: std::sync::atomic::AtomicU64::new(0),
@@ -405,7 +408,10 @@ impl HttpSlackClient {
     /// `#371 channel-search-hash`.
     #[must_use]
     pub fn with_directory_keep(mut self, keep: Duration) -> Self {
-        self.directory_pages = crate::directory::Kept::new(keep);
+        self.directory_pages = crate::directory::Kept::with_stale_horizon(
+            keep,
+            crate::directory::DIRECTORY_STALE_MAX,
+        );
         self
     }
 

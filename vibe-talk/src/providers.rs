@@ -462,6 +462,8 @@ impl ChatRouter {
                 .as_deref()
                 .map(|inner| encode_cursor(index, Some(inner))),
             truncated: page.truncated,
+            partial: page.partial,
+            as_of_ms: page.as_of_ms,
         })
     }
 
