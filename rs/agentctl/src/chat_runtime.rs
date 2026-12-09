@@ -19969,8 +19969,8 @@ fn saved_messages_mention_equivalent(left: &SavedMessage, right: &SavedMessage) 
 
 /// Whether the stored boundary guards name the offered messages across
 /// the #2953 boundary: same keys in order, and each stored fingerprint
-/// is either the offered fingerprint or the legacy unstripped
-/// fingerprint a pre-#2953 bridge stored for that key.
+/// is either the offered fingerprint or the unstripped fingerprint a
+/// bridge without mention stripping stored for that key.
 fn boundary_guards_mention_equivalent(
     stored: &[BoundaryMessageGuard],
     offered: &[BoundaryMessageGuard],

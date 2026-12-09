@@ -8248,6 +8248,11 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
         }
         take_provider_notices(notices, stop, &mut direct_keys, overflowed)?;
         take_reply_wakes(state, reply_wakes, &mut direct_keys, overflowed);
+        // The sweep flushes pending bang posts before anything else:
+        // a crash after a batch's commit but before its first flush,
+        // with no redelivery coming, must not strand the stored
+        // answers until the next provider batch (#2953).
+        end_dead_bindings(state, manager);
         let recover = direct_keys.is_empty() && overflowed.swap(false, Ordering::SeqCst);
         let retry = watch.due() && {
             headless_scan(
@@ -15444,6 +15449,116 @@ arrive after it; chat provider worker panicked"
             "ended"
         );
         fs::remove_dir_all(fixture.fixture).expect("cleanup");
+    }
+
+    #[test]
+    fn headless_loop_flushes_pending_bang_posts_without_a_batch() {
+        // #2953: a crash after a batch's commit but before its first
+        // flush, with no redelivery coming, must not strand the
+        // stored answers in headless mode either: the headless owner
+        // loop's sweep flushes pending bang posts on its own
+        // iterations, with no provider batch and no active binding.
+        let fixture = crate::subagents::tests::Fixture::new();
+        let log = fixture.root.join("headless-bang-sends.log");
+        let helper = fixture.root.join("headless-bang-helper");
+        fs::copy(
+            fs::canonicalize("/bin/sh").expect("canonical shell"),
+            &helper,
+        )
+        .expect("copy recording helper");
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o700)).expect("private helper");
+        let fail_flag = fixture.root.join("headless-bang-helper-down");
+        let script = format!(
+            "IFS= read -r request || exit 2\n\
+             id=${{request#*\\\"id\\\":\\\"}}\n\
+             id=${{id%%\\\"*}}\n\
+             if [ -f '{}' ]; then\n\
+               printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":false,\"error\":{{\"code\":\"transport_timeout\",\"detail\":\"fixture helper down\",\"outcome\":\"not_applied\",\"retryable\":true}}}}\\n' \"$id\"\n\
+               exit 0\n\
+             fi\n\
+             printf '%s\\n' \"$request\" >> '{}' || exit 3\n\
+             printf '{{\"version\":1,\"id\":\"%s\",\"action\":\"send\",\"ok\":true,\"receipt\":{{\"message_id\":\"spaces/example/messages/post\"}}}}\\n' \"$id\"",
+            fail_flag.display(),
+            log.display()
+        );
+        fixture
+            .manager()
+            .start_headless(
+                "worker",
+                &fixture.root,
+                crate::subagents::HeadlessStart {
+                    harness: "claude".to_owned(),
+                    arguments: vec!["--permission-mode=bypassPermissions".to_owned()],
+                    ..crate::subagents::HeadlessStart::default()
+                },
+            )
+            .expect("register a headless agent");
+        let root = fixture.root.join("chat");
+        fs::create_dir(&root).expect("create state root");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).expect("private state");
+        let state = BridgeState::initialize(
+            &root,
+            BridgeConfiguration {
+                slack_workspace_url: None,
+                issue_url_template: None,
+                unknown: Default::default(),
+                subscription_plugin: "fixture".to_owned(),
+                subscription_environment: Vec::new(),
+                channel_ids: vec!["spaces/example".to_owned()],
+                allowed_senders: vec!["users/owner".to_owned()],
+                max_grant_seconds: crate::chat_runtime::DEFAULT_MAX_GRANT_SECONDS,
+                agent_name: "worker".to_owned(),
+                agent_label: "worker".to_owned(),
+                outbound_enabled: true,
+                ack_reaction: ReactionSetting::Disabled,
+                receipt_reaction: ReactionSetting::Inherit,
+                delivery_latency_reaction: Some(false),
+                delivery_latency_test_override: false,
+                reject_reaction: ReactionSetting::Inherit,
+                backend_configuration: None,
+                outbound_command: Some(chat_runtime::OutboundCommandConfiguration {
+                    unknown: Default::default(),
+                    executable: helper,
+                    arguments: vec!["-c".to_owned(), script],
+                    environment: Vec::new(),
+                    timeout_millis: 2_000,
+                    shutdown_grace_millis: 50,
+                }),
+                reply_alias_range: None,
+                slack_format: Some(SlackFormat::Markdown),
+                slack_format_by_channel: std::collections::BTreeMap::new(),
+                long_markdown_route: false,
+                relay_channels: Vec::new(),
+                labels: None,
+                reply_windows: None,
+                command_only_replies: false,
+            },
+        )
+        .expect("initialize headless state")
+        .with_command_only_replies(true)
+        .with_receipt_when_started(true)
+        .with_headless_target(true);
+        let admission = state
+            .admit_batch(&bang_flush_batch(1, "seq1", &["!help"]))
+            .expect("commit help");
+        let expected = bang_expected_posts(&admission);
+        assert_eq!(
+            bang_stored_posts(&root),
+            expected,
+            "post files pending before the loop"
+        );
+        assert!(bang_recorded_sends(&log).is_empty());
+        let log_done = log.clone();
+        let root_done = root.clone();
+        run_headless_loop(&fixture, &state, DrainOptions::default(), move |_, _| {
+            !bang_recorded_sends(&log_done).is_empty() && bang_stored_posts(&root_done).is_empty()
+        });
+        assert_eq!(
+            bang_recorded_sends(&log),
+            bang_expected_sends(&expected),
+            "the headless sweep sends the stored body once"
+        );
+        assert!(bang_stored_posts(&root).is_empty());
     }
 
     #[test]
