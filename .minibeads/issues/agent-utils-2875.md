@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-06T12:00:00-08:00
-updated_at: 2026-12-08T16:49:00-08:00
+updated_at: 2026-12-08T19:30:00-08:00
 ---
 
 # Description
@@ -144,3 +144,16 @@ composer-only staging acceptance test above is that test); Gap 2 of #1596 readba
 clients) stays that issue's.
 See #2874 agentctl-send-pending-no-recipient for the recipient-recording and sender-notice machinery this issue's
 notices ride on.
+
+## Resolution Notes (fix round, 2026-12-08)
+
+- The transcript proof runs inside every post-typing verdict,
+  probable-misroute filings included, before any filing is made.
+- Peer evidence degrades only downward: a pane-not-found peer
+  counts absent; an unreadable peer may downgrade a weak sighting
+  to unproven, never create a misroute, and never override receipt
+  or typed-in-target proof (typed proof is judged first).
+- Misroute filings record `reached_other` (the pane that newly
+  showed the prompt) additively beside the three-state
+  `reached_target` verdict of #2874
+  agentctl-send-pending-no-recipient.

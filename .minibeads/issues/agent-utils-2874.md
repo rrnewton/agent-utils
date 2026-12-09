@@ -6,7 +6,7 @@ issue_type: bug
 labels:
 - agentctl
 created_at: 2026-12-06T12:00:00-08:00
-updated_at: 2026-12-08T16:49:00-08:00
+updated_at: 2026-12-08T19:30:00-08:00
 ---
 
 # Description
@@ -209,3 +209,41 @@ read, and no agent, host, or person is named here. The diagnosis also covers
 #2875 agentctl-misroute-quarantine-busy-target (the verdict side); the two share the
 definite-state contract and the sender-notice machinery and may land as one change
 or two, both gated in full.
+
+## Resolution Notes (fix round, 2026-12-08)
+
+Delivered shape, after cold review of the first implementation:
+
+- Reach is three-state (`reached_target: proven | proven_not |
+  unproven`), persisted additively; the legacy `reached_pane`
+  field maps unproven to `yes` so older readers never invite a
+  duplicate resend. Unproven resend guidance is the same-id
+  recheck below, never a bare resend.
+- A send naming an existing explicit id answers that id's definite
+  state and types nothing new. For a failed possibly-submitted or
+  unproven filing, a same-id resend rechecks arrival evidence and
+  requeues the same id only on proven non-arrival; later transcript
+  proof reclassifies the filing delivered and notifies the sender
+  once.
+- Enqueue stamps `recipient_agent`, `recipient_token` (a
+  `sha256:<12hex>` marker; the raw token is never persisted or
+  printed), and `sender_agent` on the queue item. Pending receipts
+  name the deadline and the marker; receipts answer from archive
+  records after a stop; stranded-archive set-asides notify senders.
+- Blocked heads: a closed blocked-reason enum is recorded on the
+  item; permanent classes file `failed` (reached-no) after
+  `BLOCKED_PASS_BOUND = 3` consecutive settled passes so followers
+  proceed; busy classes never file for busyness.
+- Notice ledgers are kept while their filing record exists (no
+  lookback expiry); pre-existing filings batch-notify per sender on
+  the first pass with this build instead of being skipped.
+- `still_queued` is computed from actual queue state for explicit
+  ids at every emitter, the enqueue-cancel ending included.
+- Python edition parity: three-state reach recording,
+  transcript-region proof before misroute filings, deadline-free
+  typing, the pending-expiry bound, blocked filing, same-id
+  answers, and recipient stamps are mirrored. The Python receipt
+  surface is `status --message ID` with the Rust document and exit
+  statuses; the Rust edition answers both `receipt` and
+  `status --message`. (This replaces the draft's Rust-only receipt
+  statement above.)
