@@ -777,7 +777,7 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "older wrkslots ignores it instead of refusing."
     ),
     "eden_in_image_mounts": (
-        "Mount Eden checkouts inside the worktrees image (#2969 eden-in-image-mounts): "
+        "Mount Eden checkouts inside the worktrees image (#2975 eden-in-image-mounts): "
         "the mount root derives under the image mount directory, and every create proves "
         "Sapling discovery from the host namespace (both sl forms) before recording the "
         "slot, rolling back clean on refusal. Requires worktrees_image. Absent or false "
@@ -785,7 +785,7 @@ CONFIG_KEY_DOCS: dict[str, str] = {
         "wrkslots ignores it instead of refusing."
     ),
     "eden_mount_protocol": (
-        "Eden mount protocol for new Eden slots (#2971 eden-nfs-protocol): 'nfs' writes "
+        "Eden mount protocol for new Eden slots (#2974 eden-nfs-protocol): 'nfs' writes "
         "[clone] default-mount-protocol = \"NFS\" into the slot's own Eden config dir "
         "before cloning and verifies the mounted filesystem is NFS; absent or 'fuse' "
         "keeps FUSE. The default Eden instance is never touched. List the key in "
@@ -1743,12 +1743,12 @@ class Config:
     #: None (key absent) derives a per-host default under the user's
     #: local directory; slot records and storage stay in place.
     eden_mount_root: Path | None = None
-    #: Mount Eden checkouts inside the worktrees image (#2969): the
+    #: Mount Eden checkouts inside the worktrees image (#2975): the
     #: mount root derives under the image mount directory and every
     #: create proves Sapling discovery from the host namespace
     #: before it records the slot. Requires worktrees_image.
     eden_in_image_mounts: bool = False
-    #: Eden mount protocol for new slots (#2971): "fuse" or "nfs".
+    #: Eden mount protocol for new slots (#2974): "fuse" or "nfs".
     eden_mount_protocol: str = "fuse"
     #: Hand-made per-slot daemon unit patterns (#2758): unit names with
     #: a ``{slot}`` placeholder, for daemons started outside wrkslots.
@@ -5596,7 +5596,7 @@ def _validate_eden_mount_root(
     """The configured Eden mount root: absolute and canonical.
 
     Outside the project (#1730), or inside the worktrees image mount
-    tree when in-image mounts are opted in (#2969) — the create-time
+    tree when in-image mounts are opted in (#2975) — the create-time
     discovery proof, not the path alone, keeps those mounts honest.
     """
 
@@ -5696,7 +5696,7 @@ def _eden_mount_root(config: Config) -> Path:
     """Where Eden checkouts mount on this host (#1730).
 
     The configured root stands. With in-image mounts opted in
-    (#2969) the root derives under the image mount directory.
+    (#2975) the root derives under the image mount directory.
     Otherwise a per-host default under the user's local directory,
     keyed by machine and project so two projects on one host never
     share a mount namespace.
@@ -6245,7 +6245,7 @@ def _slot_build_cache_root(config: "Config", slot: str) -> Path | None:
 
 
 def _slot_buck_out_root(config: "Config", slot: str) -> Path | None:
-    """One slot's buck-out root on scratch (#2970): beside cargo."""
+    """One slot's buck-out root on scratch (#2973): beside cargo."""
 
     root = _slot_build_cache_root(config, slot)
     return None if root is None else root / "buck-out"
@@ -51789,7 +51789,7 @@ def _eden_discovery_doctor_findings(
                 if not mount.is_dir():
                     continue
                 if _eden_mount_in_image(config, mount):
-                    # G3 (#2969): an in-image mismatch is an ERROR,
+                    # G3 (#2975): an in-image mismatch is an ERROR,
                     # judged by the host-namespace proof, not the
                     # caller's namespace view.
                     proven, detail = eden.discovery_proof(
@@ -52826,7 +52826,7 @@ def _cmd_eden_restart_slot_daemons(args: argparse.Namespace) -> int:
             if not config_dir.is_dir():
                 continue
             if _eden_mount_in_image(config, mount):
-                # G3 (#2969): a discovery mismatch is treated like a
+                # G3 (#2975): a discovery mismatch is treated like a
                 # dead daemon — named, refused, never used.
                 proven, detail = eden.discovery_proof(
                     str(mount), _eden_host_runner(config)
@@ -52972,7 +52972,7 @@ def _assert_eden_discovery(mount: str, runner: eden.Runner | None = None) -> Non
 
 
 def _eden_mount_in_image(config: Config, mount: Path) -> bool:
-    """Whether ``mount`` is an in-image Eden mount (#2969)."""
+    """Whether ``mount`` is an in-image Eden mount (#2975)."""
 
     return config.eden_in_image_mounts and eden.is_inside(
         os.path.realpath(mount),
@@ -52981,7 +52981,7 @@ def _eden_mount_in_image(config: Config, mount: Path) -> bool:
 
 
 def _eden_host_runner(config: Config) -> eden.Runner:
-    """Runner executing in the host mount namespace (#2969 G1).
+    """Runner executing in the host mount namespace (#2975 G1).
 
     The transient user-manager service form (#2758): the proof must
     answer as the host sees the mount, never through a caller's
@@ -53007,7 +53007,7 @@ def _eden_host_runner(config: Config) -> eden.Runner:
 
 
 def _assert_eden_mount_protocol(config: Config, mount: Path) -> None:
-    """Prove the mounted filesystem matches the configured protocol (#2971)."""
+    """Prove the mounted filesystem matches the configured protocol (#2974)."""
 
     if config.eden_mount_protocol == "fuse":
         return
@@ -53028,7 +53028,7 @@ def _assert_eden_mount_protocol(config: Config, mount: Path) -> None:
 
 
 def _assert_eden_in_image_discovery(config: Config, mount: Path) -> tuple[str, ...]:
-    """Prove an in-image mount discovers as itself (#2969 G1+G2).
+    """Prove an in-image mount discovers as itself (#2975 G1+G2).
 
     The ancestor scan runs first and is returned for the create
     record; the proof then runs both sl forms from the host
@@ -53708,7 +53708,7 @@ def _eden_remove_slot_storage(
         except OSError as exc:
             problems.append(f"cannot remove eden mount {mount}: {exc}")
     if mount is not None and not problems and _eden_mount_in_image(config, mount):
-        # G1 rollback verification (#2969): a refused in-image create
+        # G1 rollback verification (#2975): a refused in-image create
         # leaves exactly nothing — no host mount, no mount directory,
         # no slot storage.
         try:
@@ -53844,11 +53844,11 @@ def _provision_eden_slot(
                 continue
             # The daemon derives targets under host scratch. Retarget
             # onto storage this slot owns: buck-out lands on the slot's
-            # scratch buck-out root (#2970), everything else in the
+            # scratch buck-out root (#2973), everything else in the
             # slot. In-image creates bind-mount the target over the
             # derived path (host-verified private); a bind that cannot
             # verify falls back to the symlink form, recorded either
-            # way (#2969 C3).
+            # way (#2975 C3).
             derived = Path(item.target)
             try:
                 if derived.is_symlink():
@@ -69828,7 +69828,7 @@ def _status_record(
     if eden_mounts:
         def _status_discovery_problem(mount: str) -> str | None:
             # In-image mounts are judged by the host-namespace proof
-            # (#2969 G3), outside mounts by the caller-namespace check.
+            # (#2975 G3), outside mounts by the caller-namespace check.
             if _eden_mount_in_image(config, Path(mount)):
                 proven, detail = eden.discovery_proof(
                     mount, _eden_host_runner(config)

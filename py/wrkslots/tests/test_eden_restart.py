@@ -1252,7 +1252,7 @@ def test_runner_timeout_shapes_receive_the_cap() -> None:
 def test_in_image_discovery_mismatch_refuses_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """G3 (#2969): a mismatch is named and the daemon is never started."""
+    """G3 (#2975): a mismatch is named and the daemon is never started."""
 
     root = tmp_path / "project"
     (root / "worktrees").mkdir(parents=True)

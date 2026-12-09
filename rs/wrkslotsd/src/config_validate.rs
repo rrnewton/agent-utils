@@ -1656,7 +1656,7 @@ pub(crate) fn validate_validation_exclusion_root(value: &str) -> Result<String> 
 }
 
 /// The configured Eden mount root (#1730): canonical absolute, outside
-/// the project unless in-image mounts place it in the image (#2969).
+/// the project unless in-image mounts place it in the image (#2975).
 pub(crate) fn validate_eden_mount_root(
     value: &Value,
     root: &Path,

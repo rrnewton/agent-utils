@@ -415,14 +415,14 @@ def is_inside(path: str, root: str) -> bool:
 
 #: Repository markers an ancestor carries when Sapling or Git
 #: discovery from below it could resolve to that ancestor instead of
-#: the Eden mount itself (#2969 G2).
+#: the Eden mount itself (#2975 G2).
 _DISCOVERY_MARKERS = (".hg", ".eden", ".git")
 
 
 def discovery_ancestors(
     mount: str, known_mounts: Sequence[str] = ()
 ) -> tuple[str, ...]:
-    """Ancestors of ``mount`` discovery could escape to (#2969 G2).
+    """Ancestors of ``mount`` discovery could escape to (#2975 G2).
 
     Every proper ancestor holding a repository marker (``.hg``,
     ``.eden`` or ``.git``, directory or file), plus every known Eden
@@ -446,7 +446,7 @@ def discovery_ancestors(
 def discovery_proof(
     mount: str, runner: Runner
 ) -> tuple[bool, str]:
-    """Prove ``mount`` discovers as itself in both sl forms (#2969 G1).
+    """Prove ``mount`` discovers as itself in both sl forms (#2975 G1).
 
     Runs ``sl -R <mount> root`` and the discovery form
     ``sl --cwd <mount> root`` through ``runner`` (the host-namespace

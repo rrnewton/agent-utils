@@ -48,7 +48,7 @@ pub(crate) struct Cfg {
     pub(crate) build_cache_root: Option<PathBuf>,
     /// Configured Eden mount root (#1730); None derives the default.
     pub(crate) eden_mount_root: Option<PathBuf>,
-    /// Mount Eden checkouts inside the worktrees image (#2969).
+    /// Mount Eden checkouts inside the worktrees image (#2975).
     pub(crate) eden_in_image_mounts: bool,
     /// In-image Eden backing root `<mount>/.eden-backing` (#2102), when
     /// the worktrees-image configuration names backing repositories.
@@ -72,7 +72,7 @@ impl Cfg {
     /// One slot's build cache root, derived from the slot name
     /// (#2946): `<base>/<project-slug>/<slot>/`, mirroring Python
     /// `_slot_build_cache_root`. None when the feature is off.
-    /// One slot's buck-out root on scratch (#2970): beside cargo.
+    /// One slot's buck-out root on scratch (#2973): beside cargo.
     pub(crate) fn slot_buck_out_root(&self, slot: &str) -> Option<PathBuf> {
         self.slot_build_cache_root(slot)
             .map(|root| root.join("buck-out"))

@@ -4870,7 +4870,7 @@ def test_eden_resume_salvage_needed_names_recover(
     assert not any("bundle" in argv for argv in daemon.calls)
 
 
-# ------------------------------------------- in-image mounts (#2969)
+# ------------------------------------------- in-image mounts (#2975)
 
 
 def _in_image_config(tmp_path: Path, **overrides: object) -> wrkslots_cli.Config:
