@@ -2356,9 +2356,6 @@ fn publish_older_ends(
     }
 }
 
-/// The provider's own step for `walk` ([`OlderWalk::Served`] or [`OlderWalk::Provider`]):
-/// waiting out this server's own budget refusing a read up to `retries` times.
-#[allow(clippy::too_many_arguments)]
 /// One page step read with the page route's own fetch (`#2851
 /// page-route-cache-answer`): the over-fetch answers "is there more",
 /// the rows fill the copy as a `Before` page read, and the page is
@@ -2406,6 +2403,9 @@ async fn page_walk(
     Ok((page, None))
 }
 
+/// The provider's own step for `walk` ([`OlderWalk::Served`] or [`OlderWalk::Provider`]):
+/// waiting out this server's own budget refusing a read up to `retries` times.
+#[allow(clippy::too_many_arguments)]
 async fn provider_walk(
     state: &AppState,
     caller: crate::auth::Scope,
