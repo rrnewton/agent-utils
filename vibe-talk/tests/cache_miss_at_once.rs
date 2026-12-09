@@ -650,10 +650,13 @@ async fn a_counts_miss_keeps_its_fail_fast_error() {
 }
 
 #[tokio::test]
-async fn an_unverified_account_keeps_the_upstream_path() {
+async fn an_unverified_account_answers_dated_and_empty_at_once() {
+    // `#2847 held-gates-dated-answer` supersedes the upstream wait: with
+    // the account unchecked the read answers dated and empty at once,
+    // naming the pending check, and the read behind it lands for the next.
     let d = deployment("miss-unverified", false).await;
     let held = d.chat.hold_next_timeline();
-    let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
+    let (answer_tx, answer_rx) = tokio::sync::oneshot::channel();
     let state = d.state.clone();
     tokio::spawn(async move {
         let _ = answer_tx.send(
@@ -664,17 +667,29 @@ async fn an_unverified_account_keeps_the_upstream_path() {
             .await,
         );
     });
-    held.entered.await.expect("the upstream read started");
-    assert!(
-        answer_rx.try_recv().is_err(),
-        "with the account unchecked the read waited for upstream, as today"
-    );
-    held.release.send(()).expect("the upstream read is waiting");
     let (status, body) = tokio::time::timeout(WAIT, answer_rx)
         .await
-        .expect("the upstream answer came")
+        .expect("the gated answer came")
         .expect("the request ran");
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "no rows cross the gate: {body}");
+    let why = body["refresh_failed"].as_str().expect("the gate is named");
+    assert!(why.contains("still being checked"), "{body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    held.entered
+        .await
+        .expect("the read behind the answer started");
+    let kept = d.state.landed.kept_notified();
+    tokio::pin!(kept);
+    held.release.send(()).expect("the upstream read is waiting");
+    tokio::time::timeout(WAIT, &mut kept)
+        .await
+        .expect("the behind read's page was kept for the next read");
+    let body = ok(
+        &d.state,
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=enter",
+    )
+    .await;
     assert!(texts(&body).contains(&"a two".to_owned()), "{body}");
 }
 

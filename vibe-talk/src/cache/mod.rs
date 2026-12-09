@@ -2172,6 +2172,19 @@ impl MessageCache {
         self.shared.epochs.generation()
     }
 
+    /// Whether an erase of `chan` or its provider is waiting to be applied, or failed: the
+    /// distinction a dated empty answer names (`#2847 held-gates-dated-answer`).
+    pub fn erasing(&self, chan: &ChanKey) -> bool {
+        if lock(&self.shared.erase_failed).covers(chan) {
+            return true;
+        }
+        let applied = self.shared.seq.applied();
+        let mut pending = lock(&self.shared.erasing);
+        pending.retain(|_, seq| *seq > applied);
+        pending.contains_key(&Erasing::Channel(chan.clone()))
+            || pending.contains_key(&Erasing::Provider(chan.provider_key.clone()))
+    }
+
     /// Whether an erase of `provider_key` is waiting to be applied, or failed.
     fn provider_erasing(&self, provider_key: &str) -> bool {
         let key = Erasing::Provider(provider_key.to_owned());

@@ -1388,9 +1388,68 @@ pub struct StaleTimeline {
     pub incomplete: Option<CopyIncomplete>,
 }
 
-/// What a read the copy cannot answer yet is answered with ([`Sink::miss_timeline`]):
-/// the facts a dated empty page needs. `#2848 cache-miss-at-once`.
+/// Why a dated empty answer withholds rows a copy holds (`#2847
+/// held-gates-dated-answer`): the identity and access gates that keep
+/// rows back, named on the page instead of waited out upstream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GateReason {
+    /// The provider's account has not been checked against the file yet.
+    Unverified,
+    /// The credential works but is another account's than the file's rows.
+    Mismatched,
+    /// The provider refused the credential.
+    Suspended,
+    /// Access to the scope is in doubt or lost.
+    AccessDoubt,
+    /// An erase of the scope, its channel or its provider is pending.
+    ErasePending,
+}
+
+impl GateReason {
+    /// What the dated empty page says in `refresh_failed`, in the reader's words.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Unverified => {
+                "Saved messages are still being checked against this server's account; \
+                 they will show once the check finishes."
+            }
+            Self::Mismatched => {
+                "The saved messages here were read with a different account than this \
+                 server's, so they are not shown."
+            }
+            Self::Suspended => {
+                "This server's access to the chat service is refused right now, so \
+                 saved messages are not shown."
+            }
+            Self::AccessDoubt => {
+                "Access to this channel is in doubt, so its saved messages are not \
+                 shown until a read succeeds."
+            }
+            Self::ErasePending => {
+                "The saved messages are being erased; this view will fill again as \
+                 they are read."
+            }
+        }
+    }
+}
+
+/// What a read the copy cannot answer yet is answered with ([`Sink::miss_timeline`]):
+/// a dated empty page, either because the copy holds nothing to hand back
+/// ([`MissTimeline`]) or because an identity or access gate withholds what
+/// it holds ([`GateReason`]). `#2848 cache-miss-at-once`, `#2847
+/// held-gates-dated-answer`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MissAnswer {
+    /// The copy holds nothing handable; the page is dated by what was checked.
+    Miss(MissTimeline),
+    /// Rows are withheld by a gate; the page names it and carries no
+    /// metadata of the doubted scope.
+    Gated(GateReason),
+}
+
+/// The facts a dated empty page needs. `#2848 cache-miss-at-once`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MissTimeline {
     /// Whether the file holds any thread of the channel.
     pub has_threads: bool,
@@ -1400,6 +1459,11 @@ pub struct MissTimeline {
     /// Threads view only: the list is proven empty (no thread records, Main listed), so
     /// the answer says there is nothing older rather than more coming.
     pub threads_empty_proven: bool,
+    /// Why rows the copy holds are not on this page, when it holds some it may
+    /// not hand back (every row a text no read has proven whole): the caller
+    /// dates the page by it and says it, rather than the generic gathering
+    /// words. `#2847 held-gates-dated-answer`.
+    pub incomplete: Option<CopyIncomplete>,
 }
 
 /// How much of one thread the file holds ([`Sink::held_replies`]). `#708 vt-live-push`.
@@ -2939,6 +3003,76 @@ impl Sink {
             .ok_or(SearchRefusal::Blocked)
     }
 
+    /// Why a stale newest page may be missing messages, and the instant it is
+    /// complete up to (`#2847 held-gates-dated-answer`): a dropped offer newer
+    /// than the listing that vouches for the head (a suspect stretch), a gap
+    /// in the coverage from the window's bottom to the head's settled top, a
+    /// row above the head no listing vouched for, a text withheld as partial,
+    /// or no head at all. The flat synthesis makes the same gap test for All;
+    /// a Main or thread page names its doubt the same way rather than waiting
+    /// upstream. `None` when the window is proven whole.
+    fn stale_doubt(
+        view: &shadow::View,
+        dropped: Option<i64>,
+        partial_withheld: bool,
+    ) -> Option<CopyIncomplete> {
+        let Some(head) = view.head else {
+            return Some(CopyIncomplete {
+                why: "This view has not been read from the chat service yet; showing what arrived live."
+                    .to_owned(),
+                as_of_ms: None,
+            });
+        };
+        let checked = view.head_checked_ms.unwrap_or(head.head_listed_ms);
+        if dropped.is_some_and(|dropped| checked <= dropped) {
+            return Some(CopyIncomplete {
+                why: "A change upstream could not be kept, so some messages here may be missing or out of date."
+                    .to_owned(),
+                as_of_ms: Some(checked),
+            });
+        }
+        let bottom = view.rows.first().map_or(0, |row| row.created_ms);
+        let top = head.settled_top();
+        let lower = bottom.max(top);
+        let band_unvouched = view.rows.iter().any(|row| {
+            row.created_ms > head.head_ms
+                || (row.created_ms >= top && row.vouched_ms.is_none_or(|v| v < checked))
+        });
+        let from_unproven =
+            lower <= head.head_ms && view.head_checked_from_ms.is_none_or(|from| from > lower);
+        // The instant the window is proven up to: coverage contiguous from
+        // its bottom, dated by the listing that proved it. A claim that may
+        // have left a message out (Slack's) still proves its stretch was
+        // listed; only a hole in the coverage is a gap doubt.
+        let mut cursor = bottom;
+        let mut proven_wall = None;
+        for interval in &view.coverage {
+            if interval.t1_ms <= cursor {
+                continue;
+            }
+            if interval.t0_ms > cursor {
+                break;
+            }
+            cursor = cursor.max(interval.t1_ms);
+            proven_wall = Some(interval.listed_ms);
+        }
+        if cursor < top || band_unvouched || from_unproven {
+            return Some(CopyIncomplete {
+                why: "Some messages in this stretch have not been read from the chat service yet."
+                    .to_owned(),
+                as_of_ms: proven_wall.or(Some(bottom)),
+            });
+        }
+        if partial_withheld {
+            return Some(CopyIncomplete {
+                why: "Some messages here arrived without their full text and are not shown yet."
+                    .to_owned(),
+                as_of_ms: Some(checked),
+            });
+        }
+        None
+    }
+
     /// What the cache holds of the newest page `ask` names, for a read whose upstream read failed or
     /// is too slow to wait for: `None` when it holds nothing it may hand back. `#611
     /// timeline-read-failures`.
@@ -3082,13 +3216,23 @@ impl Sink {
                 synthesis = synthesise_flat(&cache, &chan, &mut view.rows, None, gap);
                 synthesis.as_ref()?;
             }
+            let partial_withheld = view.rows.iter().any(|row| row.content_partial);
             view.rows.retain(|row| !row.content_partial);
-            Some((view, reaches_start, synthesis))
+            let doubt = if flat_synthesis {
+                None
+            } else {
+                Self::stale_doubt(
+                    &view,
+                    view.dropped_ms.max(cache.last_drop_ms(&chan)),
+                    partial_withheld,
+                )
+            };
+            Some((view, reaches_start, synthesis, doubt))
         })
         .await
         .ok()
         .flatten()?;
-        let (view, reaches_start, synthesis) = view;
+        let (view, reaches_start, synthesis, doubt) = view;
         // Checked again after the read, as a serve is: an account or a route that changed under it
         // must not let rows read as one account out as another's.
         if view.rows.is_empty() || route_of(self).is_none_or(|(again, ..)| again != key) {
@@ -3096,7 +3240,7 @@ impl Sink {
         }
         let (notice, incomplete) = match synthesis {
             Some(synthesis) => (bounded_all_notice(synthesis.long), synthesis.incomplete),
-            None => (None, None),
+            None => (None, doubt),
         };
         Some(StaleTimeline {
             reaches_start,
@@ -3120,14 +3264,16 @@ impl Sink {
         })
     }
 
-    /// Whether `ask`'s scope may be answered with a dated empty page ([`MissTimeline`]):
-    /// the identity and access gates [`Self::stale_timeline`] keeps all pass —
-    /// the channel routed, its account checked (again after the read), the scope readable
-    /// and not blocked — and the scope holds nothing a stale answer may hand back. A gate
-    /// failure is `None`: the read keeps today's path, where upstream's answer (or its
-    /// refusal) decides, so a doubt about identity or access is never masked as an empty
-    /// page. `#2848 cache-miss-at-once`.
-    pub async fn miss_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<MissTimeline> {
+    /// Whether `ask`'s scope may be answered with a dated empty page
+    /// ([`MissAnswer`]): the scope holds nothing a stale answer may hand
+    /// back ([`MissTimeline`]), or an identity or access gate withholds
+    /// what it holds ([`GateReason`]). Either way the answer is at once:
+    /// a doubt about identity or access is named on the page, never
+    /// waited out upstream, and never masked as a merely empty page.
+    /// `None` keeps today's path: the channel unrouted, no cache open,
+    /// or a shape whose pages the cache does not answer at all.
+    /// `#2848 cache-miss-at-once`, `#2847 held-gates-dated-answer`.
+    pub async fn miss_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<MissAnswer> {
         let Ask::Timeline {
             view, limit: asked, ..
         } = ask
@@ -3135,32 +3281,79 @@ impl Sink {
             return None;
         };
         let asked = *asked;
-        let route_of = |sink: &Self| {
-            let routes = sink.state.routes();
+        let route = {
+            let routes = self.state.routes();
             routes
                 .fills
                 .get(channel)
-                .filter(|route| sink.verification(&route.key) == Verification::Verified)
                 .map(|route| (route.key.clone(), route.shape, route.recent_via_flat))
-        };
-        let (key, shape, recent_via_flat) = route_of(self)?;
+        }?;
+        let (key, shape, recent_via_flat) = route;
+        // A thread list the cache does not put together (a bridge's) keeps
+        // today's path: its list is read upstream, gate or no gate.
+        if *view == TimelineView::Threads && !matches!(shape, Shape::Slack | Shape::DiscordNative) {
+            return None;
+        }
         let cache = self.cache()?;
+        // No copy open (Locked, closed, failed): there is nothing a gate
+        // withholds, so today's path decides (`Read::Off`).
+        if !cache.is_open() {
+            return None;
+        }
         let chan = ChanKey::new(key.clone(), channel.as_str());
+        let gate_of = |verification: Verification| match verification {
+            Verification::Verified => None,
+            Verification::Unverified => Some(GateReason::Unverified),
+            Verification::Mismatched => Some(GateReason::Mismatched),
+            Verification::Suspended => Some(GateReason::Suspended),
+        };
+        if gate_of(self.verification(&key)).is_some() {
+            // Checked again before answering, as a serve is: an account
+            // checked while this was being decided keeps today's path and
+            // is served from the copy by the read's next step.
+            return gate_of(self.verification(&key)).map(MissAnswer::Gated);
+        }
+        let lifecycle_erasing = self
+            .lifecycle
+            .get()
+            .is_some_and(|lifecycle| lifecycle.erase_pending());
+        let blocked_reason = move |cache: &MessageCache, chan: &ChanKey| {
+            if cache.erasing(chan) || lifecycle_erasing {
+                GateReason::ErasePending
+            } else {
+                GateReason::AccessDoubt
+            }
+        };
         let miss = if *view == TimelineView::Threads {
             let chan = chan.clone();
+            let erasing = {
+                let cache = cache.clone();
+                let chan = chan.clone();
+                move || blocked_reason(&cache, &chan)
+            };
             tokio::task::spawn_blocking(move || {
-                let list = cache.thread_list(&chan, asked).served()?;
+                let list = match cache.thread_list(&chan, asked) {
+                    Read::Served(list) => list,
+                    Read::Blocked => return Some(MissAnswer::Gated(erasing())),
+                    Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
+                    Read::Off | Read::Failed(_) => return None,
+                };
                 // A miss only where the stale list itself would be empty: every record
                 // it could list is one whose root is a partial text.
                 if list.threads.iter().any(|(_, root)| !root.content_partial) {
                     return None;
                 }
                 let (total, _) = cache.thread_totals(&chan).served()?;
-                Some(MissTimeline {
+                Some(MissAnswer::Miss(MissTimeline {
                     has_threads: total > 0,
                     checked_ms: list.main_checked_ms,
                     threads_empty_proven: total == 0 && list.main_checked_ms.is_some(),
-                })
+                    incomplete: (total > 0).then(|| CopyIncomplete {
+                        why: "Some threads here arrived without their full text and are not shown yet."
+                            .to_owned(),
+                        as_of_ms: list.main_checked_ms,
+                    }),
+                }))
             })
             .await
             .ok()
@@ -3179,9 +3372,17 @@ impl Sink {
                 },
                 _ => return None,
             };
+            let erasing = {
+                let cache = cache.clone();
+                let chan = chan.clone();
+                move || blocked_reason(&cache, &chan)
+            };
             tokio::task::spawn_blocking(move || {
-                let Read::Served(view) = cache.shadow_view(&chan, &query) else {
-                    return None;
+                let view = match cache.shadow_view(&chan, &query) {
+                    Read::Served(view) => view,
+                    Read::Blocked => return Some(MissAnswer::Gated(erasing())),
+                    Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
+                    Read::Off | Read::Failed(_) => return None,
                 };
                 // A miss only where a stale answer would hand back nothing: no rows, or
                 // every row a text no read has proven whole. Rows held whole that a stale
@@ -3189,20 +3390,34 @@ impl Sink {
                 if view.rows.iter().any(|row| !row.content_partial) {
                     return None;
                 }
-                Some(MissTimeline {
+                let checked_ms = view
+                    .head_checked_ms
+                    .or(view.head.map(|head| head.head_listed_ms));
+                Some(MissAnswer::Miss(MissTimeline {
                     has_threads: view.has_threads,
-                    checked_ms: view
-                        .head_checked_ms
-                        .or(view.head.map(|head| head.head_listed_ms)),
+                    checked_ms,
                     threads_empty_proven: false,
-                })
+                    incomplete: (!view.rows.is_empty()).then(|| CopyIncomplete {
+                        why: "Some messages here arrived without their full text and are not shown yet."
+                            .to_owned(),
+                        as_of_ms: checked_ms,
+                    }),
+                }))
             })
             .await
             .ok()
             .flatten()?
         };
-        route_of(self)
-            .is_some_and(|(again, ..)| again == key)
+        // Checked again after the read, as a serve is: an account that
+        // stopped matching under it withholds the page by name instead.
+        if let Some(reason) = gate_of(self.verification(&key)) {
+            return Some(MissAnswer::Gated(reason));
+        }
+        let routes = self.state.routes();
+        routes
+            .fills
+            .get(channel)
+            .is_some_and(|route| route.key == key)
             .then_some(miss)
     }
 
@@ -4877,6 +5092,102 @@ mod tests {
             u64::try_from(published - 1).expect("small"),
             "everything queued was applied, and the dropped offer was not"
         );
+    }
+
+    /// `#2847 held-gates-dated-answer`: while an erase of the channel is
+    /// queued, a miss answers gated naming the erase — no rows, no
+    /// metadata — and once the erase lands the miss answers as today.
+    #[tokio::test]
+    async fn a_pending_erase_gates_the_miss_answer() {
+        let dir = crate::testing::TempDir::new("sink-erase-gate");
+        let (state, _fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let chan = ChanKey::new(crate::config::LEGACY_DISCORD_PROVIDER_KEY, channel.as_str());
+        let ask = Ask::Timeline {
+            view: TimelineView::Main,
+            thread: None,
+            limit: 50,
+        };
+
+        // The writer stands still, so the erase stays queued: the scope is
+        // blocked and the erase is pending.
+        let resume = cache.pause_writer();
+        cache.erase_channels(std::slice::from_ref(&chan));
+        assert!(cache.erasing(&chan), "the erase is pending");
+        assert_eq!(
+            state.message_cache.miss_timeline(&channel, &ask).await,
+            Some(MissAnswer::Gated(GateReason::ErasePending)),
+            "a pending erase gates the miss"
+        );
+
+        drop(resume);
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        assert!(!cache.erasing(&chan), "the erase landed");
+        assert!(
+            matches!(
+                state.message_cache.miss_timeline(&channel, &ask).await,
+                Some(MissAnswer::Miss(_))
+            ),
+            "after the erase the miss answers as today"
+        );
+    }
+
+    /// `#2847 held-gates-dated-answer`: a text withheld as partial names
+    /// its doubt on an otherwise proven page; the same page whole names
+    /// none.
+    #[test]
+    fn a_withheld_partial_text_names_its_doubt() {
+        use super::super::coverage::{Head, Interval, Source, SETTLE_MS};
+        use super::super::fixtures::message;
+        use super::super::shadow::View;
+
+        const LISTED: i64 = T + 60 * 60 * 1_000;
+        let head_ms = T + 11 * 60_000;
+        let head = Head {
+            head_ms,
+            unsettled_from_ms: head_ms - SETTLE_MS,
+            head_listed_ms: LISTED,
+        };
+        let view = View {
+            head: Some(head),
+            head_checked_ms: Some(LISTED),
+            head_checked_from_ms: Some(T - 60 * 60 * 1_000),
+            coverage: vec![Interval {
+                t0_ms: T - 60 * 60 * 1_000,
+                t1_ms: head.unsettled_from_ms,
+                listed_ms: LISTED,
+                full_ms: Some(LISTED),
+                complete: true,
+                source: Source::Read,
+            }],
+            rows: (0..12)
+                .map(|n| super::super::CachedMessage {
+                    message: message(
+                        &format!("m{n}"),
+                        "ada",
+                        &format!("body {n}"),
+                        T + n * 60_000,
+                    ),
+                    created_ms: T + n * 60_000,
+                    observed_ms: LISTED,
+                    content_partial: false,
+                    vouched_ms: Some(LISTED),
+                })
+                .collect(),
+            ..View::default()
+        };
+        assert_eq!(
+            Sink::stale_doubt(&view, None, false),
+            None,
+            "a proven page names no doubt"
+        );
+        let doubt = Sink::stale_doubt(&view, None, true).expect("the withheld text is named");
+        assert!(doubt.why.contains("without their full text"), "{doubt:?}");
+        assert_eq!(doubt.as_of_ms, Some(LISTED), "{doubt:?}");
     }
 
     /// What one kind of read offers: `message` as the only thing it saw.

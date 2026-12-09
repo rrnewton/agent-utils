@@ -3072,27 +3072,55 @@ async fn read_or_stand_in(
                 miss_has_more: false,
             }));
         }
-        // `#2848 cache-miss-at-once`: the copy holds nothing to hand back, but its
-        // identity and access gates pass. Answer dated and empty at once, with the one
-        // behind read started (or its retry armed) exactly as a cache-first answer
-        // starts it; what it brings is published by live event and kept for the next
-        // read. Counts keeps its fail-fast error below: an empty page would lie about
-        // unread counts, and nobody waits on a counts read.
+        // `#2848 cache-miss-at-once`, `#2847 held-gates-dated-answer`: the copy
+        // holds nothing to hand back, or an identity or access gate withholds
+        // what it holds. Either way the answer is dated and empty at once —
+        // the gate named, never waited out upstream — with the one behind
+        // read started (or its retry armed) exactly as a cache-first answer
+        // starts it; what it brings is published by live event and kept for
+        // the next read. Counts keeps its fail-fast error below: an empty
+        // page would lie about unread counts, and nobody waits on a counts
+        // read.
         if !fails_fast() {
             let ask = Ask::Timeline {
                 view: request.view,
                 thread: request.thread_id.clone(),
                 limit: usize::from(request.limit.max(1)),
             };
-            if let Some(miss) = state.message_cache.miss_timeline(channel, &ask).await {
+            if let Some(answer) = state.message_cache.miss_timeline(channel, &ask).await {
+                let (miss, why, incomplete) = match answer {
+                    // With an incompleteness to name, its words carry the
+                    // page (through `incompleteness`); without one, the
+                    // gathering words do.
+                    crate::cache::sink::MissAnswer::Miss(miss) => {
+                        let why = miss.incomplete.is_none().then_some(CACHE_MISS);
+                        let incomplete = miss.incomplete.clone();
+                        (miss, why, incomplete)
+                    }
+                    crate::cache::sink::MissAnswer::Gated(reason) => (
+                        crate::cache::sink::MissTimeline {
+                            has_threads: false,
+                            checked_ms: None,
+                            threads_empty_proven: false,
+                            incomplete: None,
+                        },
+                        Some(reason.words()),
+                        None,
+                    ),
+                };
                 match state.landed.take(&key, request.after.as_deref()) {
                     Some(crate::cache_first::LandedAnswer::Page(landed)) => {
                         return Ok(Answered::Landed(landed));
                     }
-                    Some(crate::cache_first::LandedAnswer::Refused(error)) => {
+                    // A refusal already surfaced by the read that marked
+                    // the doubt: a gated answer names the gate instead of
+                    // repeating it (`#2847 held-gates-dated-answer`).
+                    Some(crate::cache_first::LandedAnswer::Refused(error))
+                        if why.is_none() || why == Some(CACHE_MISS) =>
+                    {
                         return Err(error);
                     }
-                    None => {}
+                    Some(crate::cache_first::LandedAnswer::Refused(_)) | None => {}
                 }
                 let view_key =
                     RefreshKey::view(channel.clone(), request.view, request.thread_id.as_deref());
@@ -3136,9 +3164,9 @@ async fn read_or_stand_in(
                         next_before: None,
                         notice: list.then(|| THREADS_BEING_READ.to_owned()),
                         reaches_start: false,
-                        incomplete: None,
+                        incomplete,
                     },
-                    why: Some(CACHE_MISS),
+                    why,
                     dated: true,
                     miss: true,
                     miss_has_more: !miss.threads_empty_proven,
@@ -3249,7 +3277,39 @@ async fn read_or_stand_in(
                         miss_has_more: false,
                     }))
                 }
-                None => Err(error),
+                // `#2847 held-gates-dated-answer`: a gate that closed while
+                // the read ran (an erase queued, access marked in doubt)
+                // answers dated and empty by name, not with the failure.
+                None => {
+                    let ask = Ask::Timeline {
+                        view: request.view,
+                        thread: request.thread_id.clone(),
+                        limit: usize::from(request.limit.max(1)),
+                    };
+                    match state.message_cache.miss_timeline(channel, &ask).await {
+                        Some(crate::cache::sink::MissAnswer::Gated(reason)) => {
+                            log_stand_in(request, "failed", Some(&error));
+                            crate::cache_first::note(crate::cache_first::Source::StandIn);
+                            Ok(Answered::StandIn(StoodIn {
+                                held: crate::cache::sink::StaleTimeline {
+                                    messages: Vec::new(),
+                                    has_threads: false,
+                                    checked_ms: None,
+                                    threads: Vec::new(),
+                                    next_before: None,
+                                    notice: None,
+                                    reaches_start: false,
+                                    incomplete: None,
+                                },
+                                why: Some(reason.words()),
+                                dated: true,
+                                miss: true,
+                                miss_has_more: true,
+                            }))
+                        }
+                        _ => Err(error),
+                    }
+                }
             }
         }
     }

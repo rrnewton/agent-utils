@@ -28,3 +28,7 @@ Split the gates by what they protect. Identity/access gates (account mismatch/su
 # Notes
 
 From the #2843 audit, V3, paths P1-P3, P7-P8. Related: #297 cache-coverage-races (the gates' origin), #1070 cache-account-mismatch-guard (identity gate stays absolute for rows).
+
+## Implementation
+
+Identity/access gates (`GateReason`: Unverified, Mismatched, Suspended, AccessDoubt, ErasePending) answer the dated miss shape at once naming the class, with no rows and no checked/has-threads metadata crossing the gate. Completeness gates answer dated partials with the doubt named through `CopyIncomplete`: suspect stretch (dated at the checked instant), coverage gap or unvouched band row (dated at the proven-to instant), no head, and withheld partial texts; an all-partial page answers dated empty naming the partial text. Unrouted channels, a closed cache, and shape limits keep today's path. A Slack claim that may have left a message out still proves its stretch was listed, so only a coverage hole is a gap doubt. Tests: three gated access tests, suspect/gap/headless dated answers, all-partial dated empty, sink erase-pending gate, withheld-partial doubt; the #2848 unverified upstream-wait test now asserts the dated gated answer.

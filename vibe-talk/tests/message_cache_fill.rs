@@ -4787,3 +4787,52 @@ async fn a_pushed_snippet_is_never_served_as_the_whole_message() {
         );
     }
 }
+
+/// `#2847 held-gates-dated-answer`: a page whose every held text is a
+/// pushed snippet answers dated and empty at once, naming the partial
+/// text — it does not wait upstream for the whole texts.
+#[tokio::test]
+async fn an_all_partial_page_answers_dated_and_empty_at_once() {
+    let clock = ManualClock::at(T0 + HOUR);
+    let d = deployment(true, 5, &clock).await;
+    get(&d.state, &flat_page()).await;
+    clock.advance(MINUTE);
+    for (n, target) in d.ids.iter().enumerate() {
+        let status = ingest(
+            &d.state,
+            pushed(
+                &format!("e{n}"),
+                "create",
+                &said(&d.fake, target, &format!("message {n} with…")),
+            ),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED);
+    }
+    for target in &d.ids {
+        assert!(
+            cached(&d.cache, &read_chan(), target).content_partial,
+            "every held text is a snippet"
+        );
+    }
+
+    let HeldRead { entered, release } = d.chat.hold_next_timeline();
+    let reader = d.state.clone();
+    let read =
+        tokio::spawn(async move { get(&reader, &format!("{}&reason=enter", flat_page())).await });
+    let body = tokio::time::timeout(Duration::from_secs(5), read)
+        .await
+        .expect("the all-partial page answered at once, upstream held")
+        .expect("the read ran");
+    assert!(
+        body["messages"].as_array().expect("messages").is_empty(),
+        "no snippet is shown as a whole message: {body}"
+    );
+    let why = body["refresh_failed"].as_str().expect("the doubt is named");
+    assert!(why.contains("without their full text"), "{body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    drop(release);
+}

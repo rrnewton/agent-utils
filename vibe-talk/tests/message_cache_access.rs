@@ -1870,3 +1870,182 @@ async fn a_left_out_edit_is_still_distrusted_after_a_restart() {
         "{counted:?}"
     );
 }
+
+// ---- #2847 held-gates-dated-answer: gated reads answer dated and empty at once -----------
+
+#[tokio::test]
+async fn a_warm_copy_answers_dated_and_empty_while_verification_is_pending() {
+    let dir = TempDir::new("cache-access-gated-unverified");
+    let clock = ManualClock::at(T0 + HOUR);
+    let d = filled(&dir, &clock).await;
+    d.close();
+
+    // The next start: the provider's identity answer is held, so its account
+    // is unchecked while its copy is warm.
+    let d = upstream(10, "UA1", "UB1");
+    d.first.hold_identity();
+    let state = testing::with_message_cache_unverified(d.state.clone(), dir.path(), clock.clone());
+    let d = Deployment { state, ..d };
+    until("the first provider asked and still unverified", || {
+        d.first.identity_calls() >= 1
+            && d.state.message_cache.verification(FIRST) == Verification::Unverified
+            && d.state.message_cache.verification(SECOND) == Verification::Verified
+    })
+    .await;
+    let reads_before = d.first.inner.timeline_reads();
+    let (status, body) = call(
+        &d.state,
+        "GET",
+        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["messages"].as_array().map(Vec::len),
+        Some(0),
+        "rows of an unchecked account were handed back: {body}"
+    );
+    assert_eq!(
+        body["refresh_failed"].as_str(),
+        Some(
+            "Saved messages are still being checked against this server's account; \
+             they will show once the check finishes."
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        d.first.inner.timeline_reads(),
+        reads_before,
+        "an upstream timeline read ran before the dated answer"
+    );
+    assert_eq!(d.cache().counts().served().expect("counts").messages, 20);
+
+    d.first.release_identity();
+    assert!(d.state.message_cache.identities_verified(WAIT).await);
+    let (status, body) = call(
+        &d.state,
+        "GET",
+        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["messages"].as_array().map(Vec::len),
+        Some(10),
+        "the checked copy serves again: {body}"
+    );
+}
+
+#[tokio::test]
+async fn a_mismatched_account_answers_dated_and_empty_and_erases_nothing() {
+    let dir = TempDir::new("cache-access-gated-mismatch");
+    let clock = ManualClock::at(T0 + HOUR);
+    let d = filled(&dir, &clock).await;
+    d.close();
+
+    let d = upstream(10, "UA2", "UB1");
+    let state = testing::with_message_cache_unverified(d.state.clone(), dir.path(), clock.clone());
+    let d = Deployment { state, ..d };
+    until("the first provider quarantined", || {
+        d.state.message_cache.verification(FIRST) == Verification::Mismatched
+    })
+    .await;
+    let (status, body) = call(
+        &d.state,
+        "GET",
+        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_eq!(
+        body["refresh_failed"].as_str(),
+        Some(
+            "The saved messages here were read with a different account than this \
+             server's, so they are not shown."
+        ),
+        "{body}"
+    );
+    assert!(
+        body.get("observed_ms").is_none_or(Value::is_null),
+        "the doubted copy's timing leaked: {body}"
+    );
+    assert_eq!(
+        d.cache().counts().served().expect("counts").messages,
+        20,
+        "a mismatch erased rows"
+    );
+}
+
+#[tokio::test]
+async fn a_channel_in_doubt_answers_dated_and_empty_until_a_read_succeeds() {
+    let dir = TempDir::new("cache-access-gated-doubt");
+    let clock = ManualClock::at(T0 + HOUR);
+    let d = filled(&dir, &clock).await;
+    let cache = d.cache();
+    tokio::time::pause();
+
+    d.first.fail_channel_reads(&missing_access());
+    assert_ne!(read_main(&d.state, READ_CHANNEL).await, StatusCode::OK);
+    assert!(
+        blocked(&cache, &first_chan(), &CacheScope::Main),
+        "blocked at once"
+    );
+    // From here the copy is withheld by name at once: no upstream wait, no rows.
+    let reads_before = d.first.inner.timeline_reads();
+    let (status, body) = call(
+        &d.state,
+        "GET",
+        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["messages"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_eq!(
+        body["refresh_failed"].as_str(),
+        Some(
+            "Access to this channel is in doubt, so its saved messages are not \
+             shown until a read succeeds."
+        ),
+        "{body}"
+    );
+    assert_eq!(
+        d.first.inner.timeline_reads(),
+        reads_before,
+        "the gated answer waited on an upstream read"
+    );
+
+    // Access comes back: the gated answer's behind read now succeeds, the
+    // doubt lifts, and the copy serves.
+    d.first.heal();
+    tokio::time::advance(Duration::from_secs(601)).await;
+    settle_tasks().await;
+    assert!(!blocked(&cache, &first_chan(), &CacheScope::Main));
+    // Poll as the page does: the behind read that succeeds lifts the doubt,
+    // and a poll after it serves the copy.
+    let mut served = None;
+    for _ in 0..100 {
+        let (status, body) = call(
+            &d.state,
+            "GET",
+            &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        )
+        .await;
+        if status == StatusCode::OK
+            && body["messages"]
+                .as_array()
+                .is_some_and(|rows| rows.len() == 10)
+        {
+            served = Some(body);
+            break;
+        }
+        tokio::time::advance(Duration::from_secs(10)).await;
+        settle_tasks().await;
+    }
+    assert!(served.is_some(), "the healed channel serves its copy again");
+}

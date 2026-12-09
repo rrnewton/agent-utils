@@ -421,6 +421,221 @@ async fn a_channel_in_doubt_is_not_served() {
     assert!(timeline.misses.suspect >= 1, "{timeline:?}");
 }
 
+/// `#2847 held-gates-dated-answer`: an enter read over a suspect stretch
+/// answers at once from the copy, dated at the last proven instant, with
+/// the doubt named — it does not wait upstream for the re-list that clears
+/// it. The read behind the answer lands and the doubt clears.
+#[tokio::test]
+async fn a_suspect_stretch_answers_dated_with_its_doubt_named() {
+    let d = deployment("cache-serve-suspect-doubt").await;
+    d.fill_timeline().await;
+    d.clock.advance(SECOND);
+    let cache = d.state.message_cache.cache().expect("installed");
+    cache.mark_suspect(&ChanKey::new(LEGACY, READ_CHANNEL));
+
+    let held = d.chat.hold_next_timeline();
+    let state = d.state.clone();
+    let request = tokio::spawn(async move {
+        ok(
+            &state,
+            &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        )
+        .await
+    });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the suspect stretch answered at once, upstream held")
+        .expect("the request ran");
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    let why = body["refresh_failed"].as_str().expect("the doubt is named");
+    assert!(why.contains("could not be kept"), "{body}");
+    assert_eq!(
+        as_of_ms(&body),
+        T0 + HOUR,
+        "dated at the proven instant: {body}"
+    );
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+    landed(
+        &d.state,
+        &newest_key(READ_CHANNEL, TimelineView::Main, 50),
+        None,
+    )
+    .await;
+    let body = ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    assert!(
+        body.get("refresh_failed").is_none(),
+        "the landed re-list cleared the doubt: {body}"
+    );
+}
+
+/// `#2847 held-gates-dated-answer`: a row above the head no listing vouched
+/// for (a lookup brought it; its neighbours are still upstream only)
+/// answers dated at the proven instant with the gap named, not waited out
+/// upstream.
+#[tokio::test]
+async fn a_coverage_gap_answers_dated_at_the_proven_instant() {
+    let d = deployment("cache-serve-gap-doubt").await;
+    d.fill_timeline().await;
+    // Three newer messages land upstream; the middle one's row alone
+    // reaches the copy (as a push or a lookup's row would), above the
+    // head no listing has vouched for.
+    let read = ChannelId(READ_CHANNEL.to_owned());
+    for n in 12..15 {
+        d.fake
+            .seed_at(&read, "Ada", &format!("message {n}"), T0 + n * MINUTE);
+    }
+    {
+        use vibe_talk::cache::{Incoming, Observation, Scope as CacheScope};
+        use vibe_talk::model::{Message, UserId};
+        let cache = d.state.message_cache.cache().expect("installed");
+        let chan = ChanKey::new(LEGACY, READ_CHANNEL);
+        let row = Message {
+            edited_timestamp: None,
+            mentions: Vec::new(),
+            upstream_url: None,
+            upstream_app_url: None,
+            op_key: None,
+            observed_ms: None,
+            thread: None,
+            id: MessageId::at_time_ms(T0 + 13 * MINUTE),
+            channel_id: read.clone(),
+            author: "Ada".to_owned(),
+            author_id: UserId("7".to_owned()),
+            author_is_bot: false,
+            timestamp: vibe_talk::clock::iso_from_ms(T0 + 13 * MINUTE),
+            spoken_time: String::new(),
+            reply_to: None,
+            content: "message 13".to_owned(),
+            spoken_content: String::new(),
+            content_html: String::new(),
+            noise: false,
+            labels: Vec::new(),
+            plain_labels: Vec::new(),
+            manual_labels: Vec::new(),
+            reactions: None,
+            heading: None,
+            sent_refs: Vec::new(),
+            sent_vestigial: false,
+        };
+        cache.offer(
+            chan.clone(),
+            cache.stamp(&chan),
+            Observation::Rows {
+                rows: vec![Incoming::new(row, CacheScope::Main)],
+                scope: None,
+                observed_ms: T0 + HOUR,
+            },
+        );
+    }
+    settled(&d.state).await;
+
+    let held = d.chat.hold_next_timeline();
+    let state = d.state.clone();
+    let request = tokio::spawn(async move {
+        ok(
+            &state,
+            &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
+            WRITE_TOKEN,
+        )
+        .await
+    });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the gapped stretch answered at once, upstream held")
+        .expect("the request ran");
+    let shown = texts(&body);
+    assert_eq!(shown.len(), 13, "{body}");
+    assert!(shown.contains(&"message 13".to_owned()), "{body}");
+    assert!(!shown.contains(&"message 12".to_owned()), "{body}");
+    let why = body["refresh_failed"].as_str().expect("the doubt is named");
+    assert!(
+        why.contains("have not been read from the chat service yet"),
+        "{body}"
+    );
+    assert_eq!(
+        as_of_ms(&body),
+        T0 + HOUR,
+        "dated at the proven-to instant: {body}"
+    );
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+}
+
+/// `#2847 held-gates-dated-answer`: a thread nobody has opened, whose one
+/// held reply a lookup brought (no listing of its newest end, no head),
+/// answers dated with that named, not waited out upstream.
+#[tokio::test]
+async fn a_headless_view_answers_dated_with_its_doubt_named() {
+    let d = deployment("cache-serve-headless-doubt").await;
+    let read = ChannelId(READ_CHANNEL.to_owned());
+    let root = d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "a root nobody opened",
+        "headless-thread",
+        true,
+        None,
+        Some(T0 + 20 * MINUTE),
+    );
+    let reply = d.fake.seed_thread_at(
+        &read,
+        "Ada",
+        "a reply only a lookup saw",
+        "headless-thread",
+        false,
+        Some(&root),
+        Some(T0 + 21 * MINUTE),
+    );
+    ok(
+        &d.state,
+        &path(READ_CHANNEL, &format!("/messages/{}", reply.as_str())),
+        WRITE_TOKEN,
+    )
+    .await;
+    settled(&d.state).await;
+
+    let held = d.chat.hold_next_timeline();
+    let state = d.state.clone();
+    let request = tokio::spawn(async move {
+        ok(
+            &state,
+            &path(
+                READ_CHANNEL,
+                "/timeline?view=thread&thread_id=headless-thread&limit=50&reason=enter",
+            ),
+            WRITE_TOKEN,
+        )
+        .await
+    });
+    let body = tokio::time::timeout(AT_ONCE, request)
+        .await
+        .expect("the headless view answered at once, upstream held")
+        .expect("the request ran");
+    assert_eq!(texts(&body), ["a reply only a lookup saw"], "{body}");
+    let why = body["refresh_failed"].as_str().expect("the doubt is named");
+    assert!(
+        why.contains("has not been read from the chat service yet"),
+        "{body}"
+    );
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    held.entered
+        .await
+        .expect("the read behind the answer reached the provider");
+    held.release.send(()).expect("the read is still out");
+}
+
 #[tokio::test]
 async fn a_fresh_window_is_served_and_checked_against_upstream() {
     let d = deployment("cache-serve-window").await;
