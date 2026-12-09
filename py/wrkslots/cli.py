@@ -31103,16 +31103,47 @@ def _capture_remove_handoff_writer(
     )
 
 
+def _capture_remove_owner(owner_pid: int | None) -> ProcessIdentity | None:
+    """Capture a remove/recover --owner-pid: the assigned owner in ancestry.
+
+    Mirrors create's self-binding rule: the owner process itself (or a
+    descendant invoking for it) proves authority by ancestry; the slot
+    binding to the recorded owner is checked where the record is read.
+    """
+
+    if owner_pid is None:
+        return None
+    return _capture_caller_process(owner_pid, "owner")
+
+
 def _capture_remove_processes(
     coordinator_pid: int,
+    owner: ProcessIdentity | None = None,
 ) -> tuple[ProcessIdentity, ProcessIdentity, ProcessIdentity | None, int | None]:
-    """Capture the durable actor and the process running removal."""
+    """Capture the durable actor and the process running removal.
+
+    With ``owner`` (a --owner-pid already proven in the invoking
+    ancestry), the owner is the runner and the coordinator is recorded
+    by identity, generation-rechecked under the locks, without an
+    ancestry requirement -- create's self-binding rule applied to
+    removal, so an assigned owner whose coordinator runs in another
+    lineage can still remove its own slot through the verb.
+    """
     runner_raw = os.environ.get("WRKSLOTS_REMOVE_RUNNER_PID")
     start_raw = os.environ.get("WRKSLOTS_REMOVE_COORDINATOR_START_TICKS")
     proof_fd_raw = os.environ.get("WRKSLOTS_REMOVE_PROOF_FD")
     if runner_raw is None and start_raw is None and proof_fd_raw is None:
+        if owner is not None:
+            coordinator = _read_process_identity(coordinator_pid)
+            return coordinator, owner, None, None
         coordinator = _capture_caller_process(coordinator_pid, "coordinator")
         return coordinator, coordinator, None, None
+    if owner is not None:
+        raise Refusal(
+            "--owner-pid does not combine with host-context removal "
+            "evidence; the host-context handoff already authenticates "
+            "its coordinator"
+        )
     if runner_raw is None or start_raw is None or proof_fd_raw is None:
         raise Refusal(
             "host-context removal requires runner PID, coordinator generation, and proof FD"
@@ -31173,23 +31204,32 @@ class _RecoveryProcesses:
     runner: ProcessIdentity
     writer: ProcessIdentity | None
     proof_fd: int | None
+    owner: ProcessIdentity | None = None
 
     @classmethod
-    def capture(cls, coordinator_pid: int) -> _RecoveryProcesses:
-        return cls(*_capture_remove_processes(coordinator_pid))
+    def capture(
+        cls, coordinator_pid: int, owner: ProcessIdentity | None = None
+    ) -> _RecoveryProcesses:
+        return cls(*_capture_remove_processes(coordinator_pid, owner), owner)
 
     def assert_current(self, coordinator: ProcessIdentity) -> None:
         if coordinator != self.coordinator:
             raise Refusal("recovery coordinator differs from captured process authority")
         if (
             (self.writer is None) != (self.proof_fd is None)
-            or (self.writer is None and self.runner != self.coordinator)
+            or (
+                self.writer is None
+                and self.runner != self.coordinator
+                and self.runner != self.owner
+            )
             or (
                 self.proof_fd is not None
                 and (type(self.proof_fd) is not int or self.proof_fd < 0)
             )
         ):
             raise Refusal("recovery process authority has inconsistent handoff evidence")
+        if self.owner is not None:
+            _assert_caller_process(self.owner, "owner")
         _assert_remove_processes(
             self.coordinator, self.runner, self.writer, self.proof_fd
         )
@@ -77862,10 +77902,14 @@ def _revalidate_prepared_private_finish(
     live_validate_owner = bool(
         finish.validate_complete
         and owner_state == "live"
-        and current.owner == coordinator
+        and (
+            current.owner == coordinator or current.owner == finish.remove_owner
+        )
     )
     if live_validate_owner:
-        if handoff_writer is None:
+        if finish.remove_owner is not None and current.owner == finish.remove_owner:
+            _assert_caller_process(finish.remove_owner, "validate owner")
+        elif handoff_writer is None:
             _assert_caller_process(coordinator, "validate owner")
     else:
         _assert_owner_liveness(
@@ -78595,14 +78639,21 @@ def _removal_admission(
     handoff_writer: ProcessIdentity | None,
     agent_batch: _AgentRemoveBatchContext | None,
     unlocked_refusal: Refusal | None,
+    owner: ProcessIdentity | None = None,
 ) -> _RemovalAdmission:
     _assert_not_held(config, record)
+    if owner is not None and record.owner != owner:
+        raise Refusal(
+            f"--owner-pid {owner.pid} is not the assigned owner of slot "
+            f"{record.slot}; only its recorded owner may invoke removal "
+            "as owner. state: REFUSED -- no checkout was salvaged or removed"
+        )
     age, expired = _heartbeat_diagnosis(record)
     owner_state, detail = _process_state(record.owner)
     live_validate_owner = bool(
         validate_complete
         and owner_state == "live"
-        and record.owner == coordinator
+        and (record.owner == coordinator or record.owner == owner)
     )
     owner_consent: _OwnerConsent | None = None
     owner_release: _OwnerRelease | None = None
@@ -78649,7 +78700,9 @@ def _removal_admission(
     attested_never_started: _AttestedStop | None = None
     dead_liveness_detail: str | None = None
     if live_validate_owner:
-        if handoff_writer is None:
+        if owner is not None and record.owner == owner:
+            _assert_caller_process(owner, "validate owner")
+        elif handoff_writer is None:
             _assert_caller_process(coordinator, "validate owner")
     elif owner_consent is not None or owner_release is not None:
         # The registered liveness authority answers "is the owner still
@@ -79184,6 +79237,7 @@ def _prepare_retirement_removal(
     live_use_recheck: _LiveUseRecheckBudget,
     salvage_archive_root: Path | None,
     wait_deadline: float | None = None,
+    owner: ProcessIdentity | None = None,
 ) -> _PreparedRemoval | None:
     """Validate and plan one retire-pending candidate with no lock held (#1287).
 
@@ -79361,6 +79415,7 @@ def _prepare_retirement_removal(
             config,
             record,
             coordinator=coordinator,
+            owner=owner,
             retirement_candidate=retirement_candidate,
             attest_agent=None,
             never_started_agent=None,
@@ -79807,7 +79862,7 @@ def _prefetch_remote_containment(
 
 
 def _reconcile_deleted_bind_validate_row(
-    config: Config, args: argparse.Namespace
+    config: Config, args: argparse.Namespace, owner: ProcessIdentity | None = None
 ) -> bool:
     """Reconcile one deleted-subvolume validate row as absent storage.
 
@@ -79829,7 +79884,7 @@ def _reconcile_deleted_bind_validate_row(
         or not _deleted_bind_mount_points(config, record)
     ):
         return False
-    coordinator = _capture_remove_processes(args.coordinator_pid)[0]
+    coordinator = _capture_remove_processes(args.coordinator_pid, owner)[0]
     item = AbsentValidateRow(
         record.machine, record.slot, record.generation, _record_sha256(record)
     )
@@ -80122,11 +80177,12 @@ def _cmd_remove_in_scope(
             "--validation-proof-manifest and --completed-record must be supplied "
             "together for registered validation removal"
         )
+    remove_owner = _capture_remove_owner(getattr(args, "owner_pid", None))
     if (
         private_cleanup is None
         and proof_manifest is None
         and bool(args.validate_complete)
-        and _reconcile_deleted_bind_validate_row(config, args)
+        and _reconcile_deleted_bind_validate_row(config, args, remove_owner)
     ):
         if emit:
             print(
@@ -80175,7 +80231,7 @@ def _cmd_remove_in_scope(
     if proof_manifest is not None:
         raise StateError("validation proof manifest was supplied twice")
     coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
-        args.coordinator_pid
+        args.coordinator_pid, remove_owner
     )
     single_item = (
         agent_batch is None
@@ -80268,6 +80324,7 @@ def _cmd_remove_in_scope(
                 live_use_recheck=live_use_recheck,
                 salvage_archive_root=salvage_archive_root,
                 wait_deadline=getattr(args, "_wait_deadline", None),
+                owner=remove_owner,
             )
     wait_deadline = getattr(args, "_wait_deadline", None)
     # Without a prepared removal this keeps the configuration locks while
@@ -80456,6 +80513,7 @@ def _cmd_remove_in_scope(
                 salvage=prepared_removal.salvage,
                 validate_complete=False,
                 allow_live_validate_owner=admission.live_validate_owner,
+                remove_owner=remove_owner,
                 private_cleanup=None,
                 validation_removal_proof=None,
                 live_use_recheck=live_use_recheck,
@@ -80621,6 +80679,7 @@ def _cmd_remove_in_scope(
                 config,
                 record,
                 coordinator=coordinator,
+                owner=remove_owner,
                 retirement_candidate=retirement_candidate,
                 attest_agent=attest_agent,
                 never_started_agent=never_started_agent,
@@ -80850,6 +80909,7 @@ def _cmd_remove_in_scope(
                 salvage=salvage,
                 validate_complete=bool(args.validate_complete),
                 allow_live_validate_owner=admission.live_validate_owner,
+                remove_owner=remove_owner,
                 private_cleanup=private_cleanup,
                 validation_removal_proof=validation_removal_proof,
                 live_use_recheck=live_use_recheck,
@@ -81245,6 +81305,7 @@ def _seal_validate_batch_targets(
     *,
     single_validate_complete: bool = False,
     unit_proof: bool = False,
+    owner: ProcessIdentity | None = None,
 ) -> None:
     """Preflight and seal each eligible target while the mutation locks are held.
 
@@ -81345,13 +81406,21 @@ def _seal_validate_batch_targets(
                     _assert_unit_proof_placement(config, record, _GitVcs())
                 _assert_not_held(config, record)
                 owner_state, owner_detail = _process_state(record.owner)
+                if owner is not None and record.owner != owner:
+                    raise Refusal(
+                        f"--owner-pid {owner.pid} is not the assigned owner "
+                        f"of slot {record.slot}; only its recorded owner may "
+                        "invoke removal as owner"
+                    )
                 live_validate_owner = bool(
                     single_validate_complete
                     and owner_state == "live"
-                    and record.owner == coordinator
+                    and (record.owner == coordinator or record.owner == owner)
                 )
                 if live_validate_owner:
-                    if handoff_writer is None:
+                    if owner is not None and record.owner == owner:
+                        _assert_caller_process(owner, "validate owner")
+                    elif handoff_writer is None:
                         _assert_caller_process(coordinator, "validate owner")
                 else:
                     if run_liveness is None:
@@ -81972,8 +82041,15 @@ def _remove_validate_batch_in_scope(
         if canonical_records
         else {}
     )
+    if getattr(args, "owner_pid", None) is not None and not single_validate_complete:
+        raise Refusal(
+            "--owner-pid applies only to remove --validate-complete of "
+            "one slot; batch validation removal runs under its "
+            "coordinator"
+        )
+    remove_owner = _capture_remove_owner(getattr(args, "owner_pid", None))
     coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
-        args.coordinator_pid
+        args.coordinator_pid, remove_owner
     )
     # One overall lock-wait budget for every pre-fence lock take of
     # this removal (#2146), shared with each item's remove below;
@@ -82013,6 +82089,7 @@ def _remove_validate_batch_in_scope(
             owned_seal,
             single_validate_complete=single_validate_complete,
             unit_proof=unit_proof,
+            owner=remove_owner,
         )
         # Lock acquisition and the exact seal/preflight establish which paths
         # the census must cover, but are not census work.  Starting this budget
@@ -88027,10 +88104,27 @@ def _recover_finish_resume(
     )
     age, expired = _heartbeat_diagnosis(current)
     owner_state, detail = _process_state(current.owner)
+    if (
+        processes is not None
+        and processes.owner is not None
+        and current.owner != processes.owner
+    ):
+        raise Refusal(
+            f"--owner-pid {processes.owner.pid} is not the assigned owner "
+            f"of slot {current.slot}; only its recorded owner may resume "
+            "its removal as owner"
+        )
     live_validate_owner = bool(
         validate_complete
         and owner_state == "live"
-        and current.owner == coordinator
+        and (
+            current.owner == coordinator
+            or (
+                processes is not None
+                and processes.owner is not None
+                and current.owner == processes.owner
+            )
+        )
     )
     owner_consent: _OwnerConsent | None = None
     owner_release: _OwnerRelease | None = None
@@ -88329,6 +88423,7 @@ def _recover_finish_resume(
                     unit_proof_report=recovery_report if recovery_unit_proof else {},
                 )
         recovery_finish = _FinishContext(
+            remove_owner=None if processes is None else processes.owner,
             mode=mode,
             actor=actor,
             salvage=salvage,
@@ -106965,6 +107060,10 @@ class _FinishContext:
     salvage: tuple[Mapping[str, object], ...] = ()
     validate_complete: bool = False
     allow_live_validate_owner: bool = False
+    # The --owner-pid identity of an owner-invoked removal, in-memory
+    # only (never journaled): revalidation binds the live validate
+    # owner to it exactly as it binds the coordinator today.
+    remove_owner: ProcessIdentity | None = None
     private_cleanup: _PrivateCleanupContext | None = None
     validation_removal_proof: _ValidationRemovalProof | None = None
     live_use_recheck: _LiveUseRecheckBudget | None = None
@@ -111057,14 +111156,49 @@ def _cmd_recover(
     seal_override: dict[str, object] | None = None
     config = _load_config(args.project_root, args.machine)
     if getattr(args, "owner_pid", None) is not None and not (
-        getattr(args, "abort_create", False)
-        and getattr(args, "coordinator_pid", None) is None
-        and getattr(args, "slot", None) is not None
+        (
+            getattr(args, "abort_create", False)
+            and getattr(args, "coordinator_pid", None) is None
+            and getattr(args, "slot", None) is not None
+        )
+        or (
+            getattr(args, "coordinator_pid", None) is not None
+            and getattr(args, "slot", None) is not None
+            and not getattr(args, "abort_create", False)
+            and not getattr(args, "abort_import", False)
+        )
     ):
         raise Refusal(
-            "--owner-pid applies only with --abort-create --slot SLOT and "
-            "no --coordinator-pid; it unlocks no other recover mode"
+            "--owner-pid applies with --abort-create --slot SLOT and no "
+            "--coordinator-pid, or with --coordinator-pid PID --slot SLOT "
+            "to resume that slot's finish journal as its assigned owner; "
+            "it unlocks no other recover mode"
         )
+    if (
+        getattr(args, "owner_pid", None) is not None
+        and getattr(args, "coordinator_pid", None) is not None
+    ):
+        # Owner resume is scoped to one slot's finish journal: peek its
+        # kind before any capture, so the owner runner proof cannot
+        # authorise another journal kind. The resume itself re-binds
+        # the recorded owner.
+        _owner_slot = getattr(args, "slot", None)
+        assert _owner_slot is not None
+        try:
+            _owner_path, _owner_raw = _load_journal(
+                config, selected_path=_finish_journal_path(config, _owner_slot)
+            )
+        except (Refusal, StateError) as exc:
+            raise Refusal(
+                "--owner-pid on recover applies only to resuming a "
+                f"finish journal; slot {_owner_slot} has none recorded"
+            ) from exc
+        if _owner_raw.get("kind") != "finish":
+            raise Refusal(
+                "--owner-pid on recover applies only to resuming a "
+                f"finish journal; slot {_owner_slot} records "
+                f"{_owner_raw.get('kind')!r}"
+            )
     if (
         getattr(args, "abort_create", False)
         and getattr(args, "coordinator_pid", None) is None
@@ -111076,15 +111210,18 @@ def _cmd_recover(
             "recover requires --coordinator-pid PID "
             "(omittable only with --abort-create --slot SLOT)"
         )
+    recover_owner = _capture_remove_owner(getattr(args, "owner_pid", None))
     coordinator, runner, handoff_writer, proof_fd = _capture_remove_processes(
-        args.coordinator_pid
+        args.coordinator_pid, recover_owner
     )
     live_use_recheck = (
         ownerless_batch_cleanup.live_use_recheck
         if ownerless_batch_cleanup is not None
         else _LiveUseRecheckBudget()
     )
-    processes = _RecoveryProcesses(coordinator, runner, handoff_writer, proof_fd)
+    processes = _RecoveryProcesses(
+        coordinator, runner, handoff_writer, proof_fd, recover_owner
+    )
     if (
         ownerless_batch_cleanup is None
         and getattr(args, "slot", None) is None
@@ -114851,6 +114988,19 @@ usage or audit gate unknown, 3 fail-closed refusal.
         help="live current coordinator PID recorded with the operation",
     )
     remove.add_argument(
+        "--owner-pid",
+        type=int,
+        metavar="PID",
+        help=(
+            "the slot's assigned owner PID, when the owner itself invokes the "
+            "removal: the owner must be in the invoking process ancestry and "
+            "be the recorded owner, and the coordinator is then recorded by "
+            "identity without an ancestry requirement (mirrors create's "
+            "self-binding rule). Without it, the coordinator must be in the "
+            "invoking ancestry as before"
+        ),
+    )
+    remove.add_argument(
         "--expected-generation",
         type=int,
         required=True,
@@ -115977,7 +116127,7 @@ usage or audit gate unknown, 3 fail-closed refusal.
         formatter_class=_HelpFormatter,
     )
     recover.add_argument("--coordinator-pid", type=int, metavar="PID", help="live current coordinator PID recorded with recovery; may be omitted only with --abort-create --slot SLOT (the caller then proves itself against the recorded create journal's owner)")
-    recover.add_argument("--owner-pid", type=int, metavar="PID", help="with --abort-create --slot SLOT and no --coordinator-pid only: explicit owner proof; must match the recorded create journal's owner process exactly (pid plus start ticks) and the caller must be that process or its descendant. Refused on every other recover route; unlocks no other recover mode")
+    recover.add_argument("--owner-pid", type=int, metavar="PID", help="explicit owner proof, in two forms: with --abort-create --slot SLOT and no --coordinator-pid, it must match the recorded create journal's owner process exactly (pid plus start ticks) and the caller must be that process or its descendant; with --coordinator-pid PID --slot SLOT, it resumes that slot's finish journal as its assigned owner (owner in the invoking ancestry and equal to the recorded owner; the coordinator is recorded by identity, mirroring create's self-binding rule). Refused on every other recover route")
     recover.add_argument(
         "--slot",
         metavar="SLOT",

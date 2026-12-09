@@ -5391,6 +5391,7 @@ fn prepare_remove(
     coordinator_pid: i64,
     ignored_mode: IgnoredMode,
     allow_unresolvable: bool,
+    owner: Option<&Identity>,
 ) -> Result<PreparedRemove> {
     validate_global(root, cfg)?;
     let active = active_document(root, cfg, selected)?;
@@ -5450,6 +5451,14 @@ fn prepare_remove(
     } else {
         Some(identity_of(&owner_value))
     };
+    if let Some(owner) = owner {
+        if owner_identity.as_ref() != Some(owner) {
+            return Err(format!(
+                "--owner-pid {} is not the assigned owner of slot {slot}; only its recorded owner may invoke removal as owner. state: REFUSED -- no checkout was salvaged or removed",
+                owner.pid
+            ));
+        }
+    }
     let (owner_state, owner_detail) = process_state(owner_identity.as_ref());
     let _ = owner_detail;
     let release = release_in_effect(cfg, &record, &events)?;
@@ -5604,6 +5613,7 @@ pub(crate) struct RemoveSlotRequest<'a> {
     pub(crate) machine_override: Option<&'a str>,
     pub(crate) slot: &'a str,
     pub(crate) coordinator_pid: i64,
+    pub(crate) owner_pid: Option<i64>,
     pub(crate) expected_generation: i64,
     pub(crate) ignored_mode: IgnoredMode,
     pub(crate) allow_unresolvable: bool,
@@ -5617,6 +5627,7 @@ pub(crate) fn remove_slot(request: RemoveSlotRequest<'_>) -> Result<Value> {
         machine_override,
         slot,
         coordinator_pid,
+        owner_pid,
         expected_generation,
         ignored_mode,
         allow_unresolvable,
@@ -5642,6 +5653,7 @@ pub(crate) fn remove_slot(request: RemoveSlotRequest<'_>) -> Result<Value> {
         machine_override,
         slot,
         coordinator_pid,
+        owner_pid,
         expected_generation,
         ignored_mode,
         allow_unresolvable,
@@ -5655,6 +5667,7 @@ fn remove_slot_inner(
     machine_override: Option<&str>,
     slot: &str,
     coordinator_pid: i64,
+    owner_pid: Option<i64>,
     expected_generation: i64,
     ignored_mode: IgnoredMode,
     allow_unresolvable: bool,
@@ -5667,6 +5680,12 @@ fn remove_slot_inner(
     .iter()
     .filter(|name| std::env::var_os(name).is_some())
     .count();
+    if owner_pid.is_some() && host_context != 0 {
+        return Err(
+            "--owner-pid does not combine with host-context removal evidence; the host-context handoff already authenticates its coordinator"
+                .to_string(),
+        );
+    }
     if host_context == 3 {
         return Err("host-context removal stays with the Python edition for now".to_string());
     }
@@ -5682,8 +5701,23 @@ fn remove_slot_inner(
     validate_name(&selected, "machine")?;
     validate_name(slot, "slot")?;
     crate::hold_write::report_dead_findings(root, slot)?;
+    // --owner-pid mirrors create's self-binding rule: the assigned
+    // owner in the invoking ancestry is the runner, and the
+    // coordinator is recorded by identity (generation-rechecked
+    // below) without an ancestry requirement. The binding to the
+    // recorded owner is checked in prepare_remove.
+    let owner: Option<Identity> = match owner_pid {
+        Some(pid) => {
+            let owner = read_process_identity(pid)?;
+            assert_caller(&owner, "owner")?;
+            Some(owner)
+        }
+        None => None,
+    };
     let coordinator = read_process_identity(coordinator_pid)?;
-    assert_caller(&coordinator, "coordinator")?;
+    if owner.is_none() {
+        assert_caller(&coordinator, "coordinator")?;
+    }
     // Validate and plan with no lock held (#1287); the locked section
     // below only re-checks this slot's record and commits it.
     let prepared = prepare_remove(
@@ -5696,6 +5730,7 @@ fn remove_slot_inner(
         coordinator_pid,
         ignored_mode,
         allow_unresolvable,
+        owner.as_ref(),
     )?;
     // --wait-lock also covers a live finish journal (#1755): wait for
     // it here, holding no registry lock, bounded by the same budget,
@@ -5785,7 +5820,10 @@ fn remove_slot_inner(
             "coordinator PID {coordinator_pid} generation changed before the locked removal boundary"
         ));
     }
-    assert_caller(&coordinator, "coordinator")?;
+    match &owner {
+        Some(owner) => assert_caller(owner, "owner")?,
+        None => assert_caller(&coordinator, "coordinator")?,
+    }
     // Locked commit (#1287): the slot's record was re-checked above.
     // Foreign event-log growth alone never refuses (#1857): another
     // slot's event does not change this slot's re-read record, and the

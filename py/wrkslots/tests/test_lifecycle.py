@@ -30146,6 +30146,139 @@ def test_host_context_runner_refuses_live_nonancestor_validate_owner(
         os.close(proof_fd)
 
 
+def _spawn_sleep_process() -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(3600)"],
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+def test_remove_validate_complete_by_assigned_owner_outside_coordinator_lineage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The assigned owner removes its validate slot through the verb.
+
+    Owner and coordinator are separate processes: neither shell holds
+    both in ancestry. With --owner-pid naming the recorded owner in
+    the invoking ancestry, remove accepts (create's self-binding
+    rule) and records the coordinator by identity.
+    """
+
+    project, _repository, _remote = make_project(tmp_path)
+    coordinator = _spawn_sleep_process()
+    try:
+        made = create(project, slot_type="validate", branch=None)
+        assert made.returncode == 0, made.stderr
+        owner = wrkslots._read_process_identity(os.getpid())
+        replace_owner(project, owner)
+        stub_validate_batch_censuses(monkeypatch)
+
+        removed = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "remove",
+                "slot01",
+                "--validate-complete",
+                "--coordinator-pid",
+                str(coordinator.pid),
+                "--owner-pid",
+                str(owner.pid),
+                "--expected-generation",
+                "1",
+            ]
+        )
+
+        assert removed == 0
+        assert not checkout(project, slot_type="validate").exists()
+        assert active_slots(project) == []
+    finally:
+        terminate_process(coordinator)
+
+
+def test_remove_validate_complete_refuses_non_owner_pid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--owner-pid naming anyone but the recorded owner refuses."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    coordinator = _spawn_sleep_process()
+    recorded_owner = _spawn_sleep_process()
+    try:
+        made = create(project, slot_type="validate", branch=None)
+        assert made.returncode == 0, made.stderr
+        replace_owner(
+            project, wrkslots._read_process_identity(recorded_owner.pid)
+        )
+        stub_validate_batch_censuses(monkeypatch)
+        me = wrkslots._read_process_identity(os.getpid())
+
+        removed = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "remove",
+                "slot01",
+                "--validate-complete",
+                "--coordinator-pid",
+                str(coordinator.pid),
+                "--owner-pid",
+                str(me.pid),
+                "--expected-generation",
+                "1",
+            ]
+        )
+
+        assert removed == 3
+        assert checkout(project, slot_type="validate").exists()
+        assert len(active_slots(project)) == 1
+    finally:
+        terminate_process(coordinator)
+        terminate_process(recorded_owner)
+
+
+def test_remove_validate_complete_owner_pid_outside_ancestry_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The recorded owner named from outside its lineage refuses."""
+
+    project, _repository, _remote = make_project(tmp_path)
+    coordinator = _spawn_sleep_process()
+    recorded_owner = _spawn_sleep_process()
+    try:
+        made = create(project, slot_type="validate", branch=None)
+        assert made.returncode == 0, made.stderr
+        replace_owner(
+            project, wrkslots._read_process_identity(recorded_owner.pid)
+        )
+        stub_validate_batch_censuses(monkeypatch)
+
+        removed = wrkslots.main(
+            [
+                "--project-root",
+                str(project),
+                "remove",
+                "slot01",
+                "--validate-complete",
+                "--coordinator-pid",
+                str(coordinator.pid),
+                "--owner-pid",
+                str(recorded_owner.pid),
+                "--expected-generation",
+                "1",
+            ]
+        )
+
+        assert removed == 3
+        assert checkout(project, slot_type="validate").exists()
+        assert len(active_slots(project)) == 1
+    finally:
+        terminate_process(coordinator)
+        terminate_process(recorded_owner)
+
+
 @pytest.mark.parametrize("liveness", ["alive", "unverifiable"])
 def test_remove_refuses_registered_liveness_without_deleting(
     tmp_path: Path, liveness: str

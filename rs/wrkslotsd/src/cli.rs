@@ -239,6 +239,9 @@ pub(crate) enum Writers {
         /// Live coordinator PID authorizing the removal
         #[arg(long, value_name = "PID")]
         coordinator_pid: i64,
+        /// The slot's assigned owner PID, when the owner itself invokes the removal: the owner must be in the invoking process ancestry and be the recorded owner, and the coordinator is then recorded by identity without an ancestry requirement (mirrors create's self-binding rule)
+        #[arg(long, value_name = "PID")]
+        owner_pid: Option<i64>,
         /// Current slot generation; refuses stale callers
         #[arg(long, value_name = "N")]
         expected_generation: i64,
@@ -1321,6 +1324,9 @@ pub(crate) enum Lifecycle {
         /// Live current coordinator PID recorded with recovery
         #[arg(long, value_name = "PID")]
         coordinator_pid: Option<i64>,
+        /// With --coordinator-pid and --slot: resume that slot's finish journal as its assigned owner (owner in the invoking ancestry and equal to the recorded owner; the coordinator is recorded by identity, mirroring create's self-binding rule)
+        #[arg(long, value_name = "PID")]
+        owner_pid: Option<i64>,
         /// Select one exact interrupted create or finish
         #[arg(long, value_name = "SLOT")]
         slot: Option<String>,
@@ -2762,6 +2768,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
             Writers::Remove {
                 slot,
                 coordinator_pid,
+                owner_pid,
                 expected_generation,
                 root,
                 machine,
@@ -2783,6 +2790,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                     machine_override: machine.as_deref(),
                     slot: &slot,
                     coordinator_pid,
+                    owner_pid,
                     expected_generation,
                     ignored_mode,
                     allow_unresolvable: archive_unresolvable_private_history,
@@ -4169,6 +4177,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
             },
             Lifecycle::Recover {
                 coordinator_pid,
+                owner_pid,
                 slot,
                 coordinator_authorized,
                 discard_partial,
@@ -4189,6 +4198,7 @@ pub(crate) fn dispatch(command: Command) -> u8 {
                     root.as_deref(),
                     machine.as_deref(),
                     coordinator_pid,
+                    owner_pid,
                     slot.as_deref(),
                     coordinator_authorized,
                     discard_partial,

@@ -236,6 +236,7 @@ pub(crate) fn recover_main(
     root: Option<&Path>,
     machine_override: Option<&str>,
     coordinator_pid: Option<i64>,
+    owner_pid: Option<i64>,
     slot: Option<&str>,
     coordinator_authorized: bool,
     discard_partial: bool,
@@ -253,6 +254,24 @@ pub(crate) fn recover_main(
     require_fixture()?;
     let pid = coordinator_pid.ok_or("--coordinator-pid is required")?;
     read_process_identity(pid)?;
+    // --owner-pid mirrors the Python edition: it scopes recovery to
+    // one slot's finish journal, resumed as its assigned owner. The
+    // finish resume itself stays with the Python edition below; the
+    // owner capture and applicability refusals match.
+    let owner: Option<crate::status_state::Identity> = match owner_pid {
+        Some(owner_pid) => {
+            if slot.is_none() {
+                return Err(
+                    "--owner-pid on recover applies only with --coordinator-pid PID --slot SLOT to resume that slot's finish journal as its assigned owner; it unlocks no other recover mode"
+                        .to_string(),
+                );
+            }
+            let owner = read_process_identity(owner_pid)?;
+            crate::heartbeat_write::assert_caller(&owner, "owner")?;
+            Some(owner)
+        }
+        None => None,
+    };
     let legacy_requested = legacy_validate_checkout.is_some();
     if legacy_requested
         && (ownerless_validate_checkout.is_some()
@@ -452,6 +471,12 @@ pub(crate) fn recover_main(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
+    if owner.is_some() && kind != "finish" {
+        return Err(format!(
+            "--owner-pid on recover applies only to resuming a finish journal; slot {} records {kind:?}",
+            slot.unwrap_or_default()
+        ));
+    }
     if discard_stale_image_copy && kind != "finish" {
         return Err(format!(
             "--discard-stale-image-copy applies only to an interrupted removal of an image-backed agent slot; the recorded journal is {kind:?}"
