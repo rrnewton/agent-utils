@@ -769,7 +769,12 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
         // partial pages before the walk behind them landed the target's page.
         if (walked >= REPLY_JUMP_PAGES * DISCORD_PAGE_LIMIT) break;
         const cursorBefore = deps.olderPages().cursor;
-        const rowsBefore = deps.timelineMessages().length;
+        // Rows a step brought are the message ids it drew that were not
+        // drawn before it: the timeline projection counts them on the
+        // timeline route, but a plain channel's step prepends its rows
+        // without extending that projection, and counting the projection
+        // alone left such a walk's budget unspent however far it read.
+        const drawnBefore = new Set([...deps.el("discord-log").children].flatMap((row) => idsOf(row)));
         const context = deps.channelContextKey();
         deps.setStatus(`Looking further back: page ${Math.min(REPLY_JUMP_PAGES, Math.floor(walked / DISCORD_PAGE_LIMIT) + 1)} of ${REPLY_JUMP_PAGES}…`);
         try {
@@ -816,7 +821,9 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
         const cursorAfter = String(deps.olderPages().cursor);
         if (cursorAfter !== String(cursorBefore) && !seenCursors.has(cursorAfter)) {
           seenCursors.add(cursorAfter);
-          walked += Math.max(0, deps.timelineMessages().length - rowsBefore);
+          walked += [...deps.el("discord-log").children]
+            .flatMap((row) => idsOf(row))
+            .filter((id) => !drawnBefore.has(id)).length;
           stalls = 0;
         } else {
           stalls += 1;
