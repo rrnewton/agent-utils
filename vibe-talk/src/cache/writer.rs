@@ -1000,6 +1000,7 @@ impl Writer<'_> {
                 provider_key,
                 account_id,
                 workspace_id,
+                credential_fingerprint,
             } => {
                 // As rows are: no account is written for a provider the snapshot does not
                 // configure. An account row already held for such a provider is kept, with
@@ -1012,13 +1013,14 @@ impl Writer<'_> {
                 let result = self.transaction(|w| {
                     w.conn
                         .execute(
-                            "INSERT INTO account (provider_key, account_id, workspace_id, verified_ms)
-                             VALUES (?1, ?2, ?3, ?4)
+                            "INSERT INTO account (provider_key, account_id, workspace_id, verified_ms, credential_fingerprint)
+                             VALUES (?1, ?2, ?3, ?4, ?5)
                              ON CONFLICT (provider_key) DO UPDATE SET
                                 account_id = excluded.account_id,
                                 workspace_id = excluded.workspace_id,
-                                verified_ms = excluded.verified_ms",
-                            params![provider_key, account_id, workspace_id, now],
+                                verified_ms = excluded.verified_ms,
+                                credential_fingerprint = COALESCE(excluded.credential_fingerprint, credential_fingerprint)",
+                            params![provider_key, account_id, workspace_id, now, credential_fingerprint],
                         )
                         .map(drop)
                 });

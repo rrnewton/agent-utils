@@ -794,7 +794,7 @@ pub enum WriterEvent {
 
 /// The account a provider's rows were read as, as the file records it: what a later start compares
 /// the provider's answer to, so that rows read as one account are never served as another's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Account {
     /// The provider's own id for the account.
     pub account_id: String,
@@ -802,6 +802,26 @@ pub struct Account {
     pub workspace_id: Option<String>,
     /// Local time the row was written, by the cache's clock.
     pub verified_ms: i64,
+    /// A salted HMAC fingerprint of everything the provider's identity answer depends
+    /// on, recorded when the account was verified (`#2962`): a later start recomputes
+    /// it from the running credential, and a match proves same-account without the
+    /// network. `None` when none is recorded. Never the credential itself, and never
+    /// shown in `Debug` output.
+    pub credential_fingerprint: Option<String>,
+}
+
+impl std::fmt::Debug for Account {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Account")
+            .field("account_id", &self.account_id)
+            .field("workspace_id", &self.workspace_id)
+            .field("verified_ms", &self.verified_ms)
+            .field(
+                "credential_fingerprint",
+                &self.credential_fingerprint.as_ref().map(|_| "<recorded>"),
+            )
+            .finish()
+    }
 }
 
 impl Account {
@@ -1461,6 +1481,10 @@ pub(crate) enum Op {
         provider_key: String,
         account_id: String,
         workspace_id: Option<String>,
+        /// The credential fingerprint recorded with the account (`#2962`): `Some`
+        /// records (or replaces) it atomically with the account; `None` keeps the
+        /// recorded one.
+        credential_fingerprint: Option<String>,
     },
     /// Write the channel's latest drop ([`Shared::drops`]) into the file, where it holds a row.
     /// Times only: nothing an account could have read.
@@ -2136,11 +2160,13 @@ impl MessageCache {
         provider_key: &str,
         account_id: &str,
         workspace_id: Option<&str>,
+        credential_fingerprint: Option<&str>,
     ) -> Option<u64> {
         self.control(Op::SetAccount {
             provider_key: provider_key.to_owned(),
             account_id: account_id.to_owned(),
             workspace_id: workspace_id.map(str::to_owned),
+            credential_fingerprint: credential_fingerprint.map(str::to_owned),
         })
     }
 

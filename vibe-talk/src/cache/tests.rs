@@ -2567,7 +2567,7 @@ fn a_snapshot_missing_a_provider_with_an_account_record_keeps_its_rows() {
     // rows out of the file while the file holds an account record for it. They stay, unserved,
     // until a later snapshot names the key again.
     let fx = Fixture::new("cache-retain-keeps-known-provider");
-    fx.cache.set_account("p", "U1", None);
+    fx.cache.set_account("p", "U1", None, None);
     fx.list(vec![m(1), m(2)], T0, None);
     fx.settle();
     assert_eq!(fx.cache.counts().served().expect("counts").messages, 2);
@@ -2823,7 +2823,7 @@ fn an_account_is_written_read_back_and_erased_with_its_provider() {
     assert_eq!(fx.cache.account("p"), Read::Served(None), "none yet");
 
     fx.clock.set(T0 + 5);
-    assert!(fx.cache.set_account("p", "U1", Some("T1")).is_some());
+    assert!(fx.cache.set_account("p", "U1", Some("T1"), None).is_some());
     fx.settle();
     let written = fx.cache.account("p").served().flatten().expect("written");
     assert_eq!(
@@ -2832,6 +2832,7 @@ fn an_account_is_written_read_back_and_erased_with_its_provider() {
             account_id: "U1".to_owned(),
             workspace_id: Some("T1".to_owned()),
             verified_ms: T0 + 5,
+            credential_fingerprint: None,
         }
     );
     assert!(written.is("U1", Some("T1")));
@@ -2839,7 +2840,7 @@ fn an_account_is_written_read_back_and_erased_with_its_provider() {
     assert!(!written.is("U2", Some("T1")));
 
     // Written again, it is updated in place: one row per provider.
-    fx.cache.set_account("p", "U2", None);
+    fx.cache.set_account("p", "U2", None, None);
     fx.settle();
     assert!(fx
         .cache
@@ -2852,7 +2853,7 @@ fn an_account_is_written_read_back_and_erased_with_its_provider() {
 
     // A provider the route snapshot does not configure gets no account row.
     let unrouted = fx.cache.stats().ops_unrouted;
-    fx.cache.set_account("q", "U9", None);
+    fx.cache.set_account("q", "U9", None, None);
     fx.settle();
     assert_eq!(fx.cache.account("q"), Read::Served(None));
     assert_eq!(fx.cache.stats().ops_unrouted, unrouted + 1);
@@ -2867,10 +2868,10 @@ fn an_account_is_written_read_back_and_erased_with_its_provider() {
     assert_eq!(fx.cache.account("p"), Read::Served(None), "erased with it");
 
     // An erase then a write, in that order, leave the new account: one queue, applied in order.
-    fx.cache.set_account("p", "U1", Some("T1"));
+    fx.cache.set_account("p", "U1", Some("T1"), None);
     let resume = fx.cache.pause_writer();
     fx.cache.erase_provider("p");
-    fx.cache.set_account("p", "U3", Some("T1"));
+    fx.cache.set_account("p", "U3", Some("T1"), None);
     drop(resume);
     fx.settle();
     assert!(fx
@@ -2965,6 +2966,7 @@ fn a_file_from_before_the_fingerprint_column_opens_with_none_recorded() {
     drop(fx.cache);
     // The old query, naming only the columns schema 6 knew, still reads the account.
     let connection = rusqlite::Connection::open(&path).expect("open");
+    use rusqlite::OptionalExtension as _;
     let old: Option<(String, Option<String>, i64)> = connection
         .query_row(
             "SELECT account_id, workspace_id, verified_ms FROM account WHERE provider_key = 'p'",

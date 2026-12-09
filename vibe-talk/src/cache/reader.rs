@@ -1505,13 +1505,14 @@ pub(crate) fn account(
 ) -> rusqlite::Result<Option<Account>> {
     connection
         .query_row(
-            "SELECT account_id, workspace_id, verified_ms FROM account WHERE provider_key = ?1",
+            "SELECT account_id, workspace_id, verified_ms, credential_fingerprint FROM account WHERE provider_key = ?1",
             [provider_key],
             |row| {
                 Ok(Account {
                     account_id: row.get(0)?,
                     workspace_id: row.get(1)?,
                     verified_ms: row.get(2)?,
+                    credential_fingerprint: row.get(3)?,
                 })
             },
         )

@@ -273,6 +273,20 @@ const V6: &str = "
 ALTER TABLE backfill ADD COLUMN last_progress_ms INTEGER NOT NULL DEFAULT 0;
 ";
 
+/// Cache schema 7: the account's credential fingerprint (`#2962
+/// vibe-talk-restart-reprove-serve-stale`).
+///
+/// - `account.credential_fingerprint`: a salted HMAC of everything the provider's identity
+///   answer depends on, recorded when the account was verified, so a later start can prove
+///   same-account without the network and serve dated answers while re-proving. `NULL` when
+///   none is recorded: a file from before this step, or a provider offering none.
+///
+/// Its compat is 3: code of schema 6 ignores the column, and its account writes name their
+/// columns and leave it standing (an additive nullable column).
+const V7: &str = "
+ALTER TABLE account ADD COLUMN credential_fingerprint TEXT;
+";
+
 /// Every step this code knows, in order. Step `n` (from 1) brings a file to `user_version = n`.
 pub const STEPS: &[Step] = &[
     Step { sql: V1, compat: 1 },
@@ -281,6 +295,7 @@ pub const STEPS: &[Step] = &[
     Step { sql: V4, compat: 3 },
     Step { sql: V5, compat: 3 },
     Step { sql: V6, compat: 3 },
+    Step { sql: V7, compat: 3 },
 ];
 
 /// Why a file cannot be used.

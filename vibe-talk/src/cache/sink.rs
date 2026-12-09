@@ -4868,7 +4868,7 @@ async fn check(
             return Checked::Mismatched;
         }
         Stored::Read(None) => {
-            cache.set_account(provider_key, &identity.id, workspace);
+            cache.set_account(provider_key, &identity.id, workspace, None);
             true
         }
         Stored::Off => return Checked::Off,
