@@ -5157,6 +5157,290 @@ mod tests {
         );
     }
 
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: a verified start with rows,
+    /// then a restart whose identity asks keep failing: the fingerprint recorded at
+    /// the first verification lets the new sink serve dated answers while
+    /// re-proving runs, search stays refused, fills stay deletions-only, and the
+    /// report names the stale serve. Once identity answers, verification lands and
+    /// the stale serve ends.
+    #[tokio::test]
+    async fn a_restart_with_the_same_credential_serves_dated_while_reproving() {
+        let dir = crate::testing::TempDir::new("sink-stale-serve");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        for n in 1..=3 {
+            state.live.publish(&channel, big_message(&channel, n, "held"));
+        }
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        let recorded = cache
+            .account(key)
+            .served()
+            .flatten()
+            .expect("recorded")
+            .credential_fingerprint
+            .expect("the first verification recorded a fingerprint");
+
+        // Restart: a fresh sink on the same file, identity unanswered (transport).
+        for _ in 0..8 {
+            fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        }
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        assert_eq!(sink.verification(key), Verification::Unverified);
+        assert!(
+            sink.may_serve_stale(key),
+            "the matching fingerprint did not open the stale serve"
+        );
+        let ask = Ask::Timeline {
+            view: TimelineView::Main,
+            thread: None,
+            limit: 50,
+        };
+        let stale = sink
+            .stale_timeline(&channel, &ask)
+            .await
+            .expect("dated rows during re-proving");
+        assert_eq!(stale.messages.len(), 3, "the held rows were not served");
+        assert!(stale.checked_ms.is_some(), "the stale answer was not dated");
+        // Search stays gated until Verified.
+        let query = super::search::Query::parse("held").expect("query");
+        assert_eq!(
+            sink.search(
+                &channel,
+                &super::search::SearchAsk {
+                    query: &query,
+                    from_ms: i64::MIN,
+                    below_ms: i64::MAX,
+                    limit: 5,
+                    budget: 100,
+                }
+            )
+            .expect_err("search refused"),
+            super::search::SearchRefusal::Unverified
+        );
+        // Fills stay deletions-only, and a deletion still lands.
+        let fill = sink
+            .begin_foreground(Caller::Write, &channel)
+            .expect("a fill of deletions alone");
+        assert!(!fill.writes_rows(), "the stale serve widened fills");
+        fill.offer_push(&LiveMessage {
+            event_id: "del".to_owned(),
+            kind: crate::live::LiveKind::Delete,
+            historical: false,
+            message: big_message(&channel, 2, "held"),
+            self_posted: false,
+            client_key: None,
+        });
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        let stale = sink.stale_timeline(&channel, &ask).await.expect("still serving");
+        assert_eq!(stale.messages.len(), 2, "the deletion did not land behind the answer");
+        // Diagnostics name the stale serve, and nothing else changes.
+        let report = sink.report().await.expect("report");
+        assert!(report.providers[0].serve_stale, "diagnostics hid the stale serve");
+        assert_eq!(report.providers[0].verification, "unverified");
+
+        // Identity answers: verification lands, the stale serve ends, and the
+        // fingerprint on file is the one recorded before (same material, same salt).
+        assert!(sink.identities_verified(WAIT).await);
+        assert_eq!(sink.verification(key), Verification::Verified);
+        assert!(!sink.may_serve_stale(key));
+        assert!(!sink.report().await.expect("report").providers[0].serve_stale);
+        assert_eq!(
+            cache
+                .account(key)
+                .served()
+                .flatten()
+                .expect("recorded")
+                .credential_fingerprint
+                .as_deref(),
+            Some(recorded.as_str()),
+            "the recorded fingerprint moved under the same credential"
+        );
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: a rotated credential (same
+    /// account, new material) opens no stale serve; after it verifies, the record
+    /// carries the new fingerprint.
+    #[tokio::test]
+    async fn a_rotated_credential_serves_nothing_until_it_verifies() {
+        let dir = crate::testing::TempDir::new("sink-stale-rotated");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        state.live.publish(&channel, big_message(&channel, 1, "held"));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        let before = cache
+            .account(key)
+            .served()
+            .flatten()
+            .expect("recorded")
+            .credential_fingerprint
+            .expect("recorded");
+
+        fake.set_credential_material("rotated-token");
+        for _ in 0..8 {
+            fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        }
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        assert!(
+            !sink.may_serve_stale(key),
+            "a rotated credential opened the stale serve"
+        );
+        let ask = Ask::Timeline {
+            view: TimelineView::Main,
+            thread: None,
+            limit: 50,
+        };
+        assert!(sink.stale_timeline(&channel, &ask).await.is_none());
+
+        assert!(sink.identities_verified(WAIT).await);
+        let after = cache
+            .account(key)
+            .served()
+            .flatten()
+            .expect("recorded")
+            .credential_fingerprint
+            .expect("re-recorded");
+        assert_ne!(after, before, "the rotation was not re-recorded");
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: another account's credential
+    /// serves nothing stale, and its identity answer quarantines at once.
+    #[tokio::test]
+    async fn another_accounts_credential_quarantines_without_a_stale_serve() {
+        let dir = crate::testing::TempDir::new("sink-stale-mismatch");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let channel = ChannelId(crate::testing::READ_CHANNEL.to_owned());
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        state.live.publish(&channel, big_message(&channel, 1, "held"));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+
+        fake.set_identity_id("3000000000000000002");
+        fake.set_credential_material("another-accounts-token");
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        assert!(!sink.may_serve_stale(key));
+        // The identity answer lands: quarantine, nothing served, nothing erased.
+        let deadline = tokio::time::Instant::now() + WAIT;
+        while sink.verification(key) != Verification::Mismatched {
+            assert!(tokio::time::Instant::now() < deadline, "never quarantined");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let ask = Ask::Timeline {
+            view: TimelineView::Main,
+            thread: None,
+            limit: 50,
+        };
+        assert!(sink.stale_timeline(&channel, &ask).await.is_none());
+        assert_eq!(
+            cache.counts().served().expect("counts").messages,
+            1,
+            "the mismatch erased rows"
+        );
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: a refused credential clears
+    /// the recorded fingerprint, so the next start has no stale serve to open.
+    #[tokio::test]
+    async fn a_refused_credential_clears_the_recorded_fingerprint() {
+        let dir = crate::testing::TempDir::new("sink-stale-refused");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        assert!(
+            cache
+                .account(key)
+                .served()
+                .flatten()
+                .expect("recorded")
+                .credential_fingerprint
+                .is_some()
+        );
+
+        fake.revoke_token();
+        state.message_cache.state.credential_refused(key, false);
+        assert_eq!(
+            state.message_cache.verification(key),
+            Verification::Suspended
+        );
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+        assert_eq!(
+            cache
+                .account(key)
+                .served()
+                .flatten()
+                .expect("recorded")
+                .credential_fingerprint,
+            None,
+            "the refused credential kept its fingerprint"
+        );
+
+        // The next start: nothing to stale-serve with.
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        assert!(!sink.may_serve_stale(key));
+    }
+
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: a fingerprint recorded for
+    /// another account (a transplanted row) opens no stale serve here.
+    #[tokio::test]
+    async fn a_transplanted_fingerprint_opens_no_stale_serve() {
+        let dir = crate::testing::TempDir::new("sink-stale-transplant");
+        let (state, fake) = crate::testing::state();
+        let clock = crate::testing::ManualClock::at(T + 60 * 60 * 1_000);
+        let state = crate::testing::with_message_cache(state, dir.path(), clock).await;
+        let cache = state.message_cache.cache().expect("installed");
+        let key = crate::config::LEGACY_DISCORD_PROVIDER_KEY;
+        // A fingerprint made for another account under the same material.
+        let salt = [9u8; 32];
+        let foreign = crate::chat::credential_fingerprint_hmac(
+            &salt,
+            key,
+            "3000000000000000999",
+            None,
+            &[b"fake-discord-token", crate::config::DEFAULT_DISCORD_API_BASE.as_bytes()],
+        );
+        let foreign = format!(
+            "v1:{}:{foreign}",
+            salt.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        cache.set_account(key, crate::discord::fake::FAKE_BOT_USER_ID, None, Some(&foreign));
+        assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
+
+        for _ in 0..8 {
+            fake.fail_identity_once(ChatError::Transport("down".to_owned()));
+        }
+        let sink = Sink::off();
+        sink.install(Arc::clone(&cache));
+        sink.set_routes(&state.all_channels(), &state.providers, &state.config);
+        sink.arm();
+        assert!(
+            !sink.may_serve_stale(key),
+            "a transplanted fingerprint opened the stale serve"
+        );
+    }
+
     /// `#2847 held-gates-dated-answer`: while an erase of the channel is
     /// queued, a miss answers gated naming the erase — no rows, no
     /// metadata — and once the erase lands the miss answers as today.
