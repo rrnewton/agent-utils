@@ -1075,6 +1075,12 @@ pub trait ChatClient: Send + Sync {
     /// vibe-talk-channel-add-slow-slack-timeout`.
     async fn refresh_channel_directory(&self) {}
 
+    /// Walk the channel listing once now, behind nobody's wait, so the first search
+    /// answers from kept pages: at startup, at background priority. Nothing by
+    /// default: a provider that keeps no listing has nothing to warm. `#2963
+    /// vibe-talk-directory-cold-search`.
+    async fn warm_channel_directory(&self) {}
+
     /// Whether this provider can move its own read cursor forward.
     ///
     /// False by default so existing providers and test doubles do not acquire a write capability

@@ -1646,6 +1646,15 @@ impl ChatClient for HttpSlackClient {
         }
     }
 
+    /// Warm the listing at startup (`#2963 vibe-talk-directory-cold-search`): want
+    /// the refresh the first search would want, and run it now at its background
+    /// priority, so the first search walks kept pages.
+    async fn warm_channel_directory(&self) {
+        use std::sync::atomic::Ordering;
+        self.directory_refresh_wanted.store(true, Ordering::SeqCst);
+        self.refresh_channel_directory().await;
+    }
+
     /// While it registers channels, every conversation added in the app is one it registered, and
     /// `registered_channels_writable` is its policy for them. `#374 registered-writable-follows-policy`.
     fn added_channels_writable(&self) -> Option<bool> {

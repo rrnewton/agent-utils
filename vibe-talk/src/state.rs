@@ -516,6 +516,12 @@ impl AppState {
         let hidden = self.restore_hidden_channels().await;
         if added.is_ok() && hidden.is_ok() {
             self.message_cache.arm();
+            // Warm each provider's channel listing behind nobody's wait, so the
+            // first directory search answers from kept pages (`#2963
+            // vibe-talk-directory-cold-search`). Background priority inside the
+            // client keeps it out of the restart re-proving window's way.
+            let chat = Arc::clone(&self.chat);
+            tokio::spawn(async move { chat.warm_channel_directory().await });
         }
         (added, hidden)
     }

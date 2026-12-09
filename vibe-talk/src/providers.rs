@@ -1164,6 +1164,12 @@ impl ChatClient for ChatRouter {
         }
     }
 
+    async fn warm_channel_directory(&self) {
+        for entry in &self.entries {
+            entry.client.warm_channel_directory().await;
+        }
+    }
+
     /// One provider's own policy; among several there is no one policy, and each channel is
     /// asked of its own provider (`state::added_channel_info`).
     fn added_channels_writable(&self) -> Option<bool> {
@@ -1518,6 +1524,9 @@ mod tests {
         }
         async fn refresh_channel_directory(&self) {
             self.inner.refresh_channel_directory().await
+        }
+        async fn warm_channel_directory(&self) {
+            self.inner.warm_channel_directory().await
         }
         async fn identity(&self) -> Result<ChatIdentity, ChatError> {
             self.inner.identity().await

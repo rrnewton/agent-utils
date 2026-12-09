@@ -1640,6 +1640,10 @@ impl ChatClient for ProfiledClient {
         self.inner.forget_channel_directory();
     }
 
+    async fn warm_channel_directory(&self) {
+        self.inner.warm_channel_directory().await;
+    }
+
     async fn refresh_channel_directory(&self) {
         let _ = self
             .timed(
