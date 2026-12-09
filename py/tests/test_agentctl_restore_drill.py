@@ -1330,9 +1330,24 @@ def test_restore_drill_missing_slot_bind_refuses_only_that_lane(
 # -- FUSE teardown proofs (#2965 restore-drill-fuse-teardown) -----------------
 
 
+def _force_fuse_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the FUSE image backend for a FUSE teardown proof.
+
+    The proofs below assert a FUSE mount is visible and then gone; on
+    a host where the kernel backend is usable (passwordless sudo) the
+    auto backend mounts ext4 instead and the premise silently
+    vanishes, so the backend is forced and the proof skips only
+    where FUSE itself is unavailable.
+    """
+
+    if not slotimage.fuse_available():
+        pytest.skip("no fuse2fs or /dev/fuse on this host")
+    monkeypatch.setenv("WRKSLOTS_IMAGE_BACKEND", "fuse")
+
+
 @pytest.mark.parametrize("failure", [AssertionError, TimeoutError])
 def test_drill_failing_test_leaves_no_fuse_mount(
-    tmp_path: Path, failure: type[BaseException],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: type[BaseException],
 ) -> None:
     """A drill test that fails after mounting leaves no FUSE mount behind.
 
@@ -1341,6 +1356,7 @@ def test_drill_failing_test_leaves_no_fuse_mount(
     unmount unconditionally rather than only on the orderly path.
     """
 
+    _force_fuse_backend(monkeypatch)
     root = tmp_path / "drill"
     root.mkdir()
     previous_handler = signal.getsignal(signal.SIGTERM)
@@ -1664,7 +1680,9 @@ with Drill(root, slot_representation="image") as drill:
 """
 
 
-def test_drill_sigterm_mid_run_leaves_no_fuse_mount(tmp_path: Path) -> None:
+def test_drill_sigterm_mid_run_leaves_no_fuse_mount(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """SIGTERM to a drill test process unmounts its image slots (#2965).
 
     The child drill signals readiness through a file once its slot image
@@ -1674,6 +1692,7 @@ def test_drill_sigterm_mid_run_leaves_no_fuse_mount(tmp_path: Path) -> None:
     """
 
     _require_prerequisites()
+    _force_fuse_backend(monkeypatch)
     root = tmp_path / "sigterm-drill"
     root.mkdir()
     _register_drill_root(root)

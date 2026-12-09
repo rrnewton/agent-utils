@@ -648,7 +648,15 @@ class _FakeFuseUnmount:
     tests judge the fallback logic and the mount-state read-back alone.
     """
 
-    def __init__(self, tmp_path: Path, *, plain_ok: bool, lazy_ok: bool) -> None:
+    def __init__(
+        self,
+        tmp_path: Path,
+        *,
+        plain_ok: bool,
+        lazy_ok: bool,
+        eperm: bool = False,
+        eperm_manager_ok: bool = True,
+    ) -> None:
         self.image = tmp_path / "slot.img"
         self.image.write_bytes(b"")
         self.mount_point = tmp_path / "mnt"
@@ -658,6 +666,10 @@ class _FakeFuseUnmount:
         ]
         self.plain_ok = plain_ok
         self.lazy_ok = lazy_ok
+        # A direct fusermount refused EPERM (no_new_privs stripped its
+        # setuid privilege); the user-manager retry may still succeed.
+        self.eperm = eperm
+        self.eperm_manager_ok = eperm_manager_ok
         self.calls: list[list[str]] = []
         self.servers: list[int] = []
         # Seconds a server needs to exit; None means it never does. The
@@ -681,6 +693,17 @@ class _FakeFuseUnmount:
     def install(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(slotimage, "verification_table", lambda: list(self.table))
         monkeypatch.setattr(slotimage, "_run_on_host", self._run_on_host)
+        monkeypatch.setattr(slotimage, "_run", self._run)
+        monkeypatch.setattr(
+            slotimage,
+            "_user_manager_argv",
+            lambda argv: ["systemd-run", "--user", "--", *argv],
+        )
+        real_which = shutil.which
+        monkeypatch.setattr(
+            "shutil.which",
+            lambda name: "/usr/bin/systemd-run" if name == "systemd-run" else real_which(name),
+        )
         monkeypatch.setattr(slotimage, "_fuse_servers", lambda _image: list(self.servers))
         monkeypatch.setattr(slotimage, "_wait_for_exit", self._wait_for_exit)
         monkeypatch.setattr(slotimage, "_via_user_manager", lambda _anchor=None: False)
@@ -688,6 +711,10 @@ class _FakeFuseUnmount:
 
         def recording_wait_until(condition: Callable[[], bool], timeout: float) -> bool:
             self.wait_timeouts.append(timeout)
+            if self.eperm and timeout == 60:
+                # The fake mount never leaves on its own in EPERM mode,
+                # so the grace wait's outcome is known at once.
+                return condition()
             return real_wait_until(condition, timeout)
 
         monkeypatch.setattr(slotimage, "_wait_until", recording_wait_until)
@@ -708,11 +735,27 @@ class _FakeFuseUnmount:
 
         monkeypatch.setattr(slotimage, "subprocess", _StubSubprocess)
 
+    def _run(self, argv: list[str], *, timeout: float = 120.0, **_kwargs: object) -> str:
+        """The user-manager retry route: ``argv`` carries the systemd-run prefix."""
+        del timeout
+        self.calls.append(list(argv))
+        if not self.eperm_manager_ok:
+            raise slotimage.ImageError(
+                "systemd-run exited 1: fusermount: failed to unmount: Operation not permitted"
+            )
+        self.table.clear()
+        return ""
+
     def _run_on_host(
         self, argv: list[str], *, anchor: Path | None = None, timeout: float = 120.0
     ) -> str:
         del anchor, timeout
         self.calls.append(list(argv))
+        if self.eperm:
+            raise slotimage.ImageError(
+                "fusermount exited 1: fusermount: failed to unmount "
+                f"{self.mount_point}: Operation not permitted"
+            )
         if "-uz" in argv:
             if not self.lazy_ok:
                 raise slotimage.ImageError(
@@ -731,9 +774,21 @@ class _FakeFuseUnmount:
 
 
 def _fake_fuse_unmount(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, plain_ok: bool, lazy_ok: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    plain_ok: bool,
+    lazy_ok: bool,
+    eperm: bool = False,
+    eperm_manager_ok: bool = True,
 ) -> _FakeFuseUnmount:
-    fake = _FakeFuseUnmount(tmp_path, plain_ok=plain_ok, lazy_ok=lazy_ok)
+    fake = _FakeFuseUnmount(
+        tmp_path,
+        plain_ok=plain_ok,
+        lazy_ok=lazy_ok,
+        eperm=eperm,
+        eperm_manager_ok=eperm_manager_ok,
+    )
     fake.install(monkeypatch)
     return fake
 
@@ -757,6 +812,54 @@ def test_fuse_unmount_falls_back_to_lazy_detach_when_busy(
     # wait each). The later 60 s read-back returns at once: its
     # condition already holds.
     assert fake.wait_timeouts[0] == 0
+
+
+def test_fuse_unmount_eperm_retries_through_the_user_manager(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """#2965: a no_new_privs caller gets EPERM from setuid fusermount.
+
+    The direct attempt is refused "Operation not permitted" even for
+    the caller's own mount; the same attempt through the user manager
+    (whose children carry no seal) unmounts, and the table read-back
+    decides success as usual.
+    """
+
+    fake = _fake_fuse_unmount(
+        tmp_path, monkeypatch, plain_ok=True, lazy_ok=True, eperm=True
+    )
+
+    assert slotimage.unmount(fake.image, fake.mount_point) == []
+
+    assert fake.calls[0][1] == "-u"
+    assert fake.calls[1][:3] == ["systemd-run", "--user", "--"]
+    assert fake.calls[1][4] == "-u"
+    assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "absent"
+
+
+def test_fuse_unmount_eperm_manager_failure_still_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When the user-manager retry is refused too, the unmount refuses.
+
+    Both attempts report EPERM, so the lazy fallback is reached and
+    refused the same way; nothing pretends the mount is gone.
+    """
+
+    fake = _fake_fuse_unmount(
+        tmp_path,
+        monkeypatch,
+        plain_ok=True,
+        lazy_ok=True,
+        eperm=True,
+        eperm_manager_ok=False,
+    )
+
+    with pytest.raises(slotimage.ImageError) as caught:
+        slotimage.unmount(fake.image, fake.mount_point)
+
+    assert "Operation not permitted" in str(caught.value)
+    assert slotimage.mount_state(fake.image, fake.mount_point)[0] == "fuse"
 
 
 def test_fuse_unmount_plain_success_never_detaches_lazily(
@@ -1158,19 +1261,30 @@ def test_fuse_unmount_with_an_open_reader_detaches_lazily(tmp_path: Path) -> Non
     if not slotimage.fuse_available():
         pytest.skip("no fuse2fs or /dev/fuse on this host")
     # fusermount is setuid; under this suite's no-new-privs guard (#2685)
-    # an unrouted fusermount runs unprivileged and the kernel refuses the
-    # unmount outright. A coordinator box routes the unmount through the
-    # user manager, where it works; without that routing this host cannot
-    # unmount a FUSE mount from the test process at all (the lifecycle
-    # test above is limited the same way). A slot's box cannot mount a
-    # slot image at all -- its mounts are private to it -- so it skips
-    # for that reason too, routed or not.
+    # a direct fusermount runs unprivileged and the kernel refuses the
+    # unmount outright, but unmount retries an EPERM refusal through the
+    # user manager, whose children carry no seal (#2965) — so a sealed
+    # process unmounts fine wherever the manager route exists. Skip only
+    # when neither route can work: a slot's box (its mounts are private
+    # to it, so it cannot mount a slot image at all), or a sealed
+    # process with no reachable user manager.
     status = Path("/proc/self/status").read_text(encoding="utf-8")
     kind = slotimage.box_kind()
-    if kind == "slot" or ("NoNewPrivs:\t1" in status and kind != "coordinator"):
+    manager_reachable = (
+        shutil.which("systemd-run") is not None
+        and subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            check=False,
+        ).returncode
+        == 0
+    )
+    if kind == "slot" or (
+        "NoNewPrivs:\t1" in status and kind != "coordinator" and not manager_reachable
+    ):
         pytest.skip(
-            "no-new-privs set or inside a slot box, with no coordinator-box "
-            "routing: setuid fusermount cannot unmount here"
+            "inside a slot box, or no-new-privs set with no reachable "
+            "user manager: fusermount cannot unmount here"
         )
     image = tmp_path / "scratch.img"
     mount_point = tmp_path / "mnt"
@@ -1192,11 +1306,12 @@ def test_fuse_unmount_with_an_open_reader_detaches_lazily(tmp_path: Path) -> Non
         if descriptor is not None:
             os.close(descriptor)
         if slotimage.is_mounted(image, mount_point):
-            subprocess.run(
-                [shutil.which("fusermount") or "fusermount", "-uz", str(mount_point)],
-                capture_output=True,
-                check=False,
-            )
+            # Through slotimage.unmount, not a direct fusermount: the
+            # direct call is the one no_new_privs refuses.
+            try:
+                slotimage.unmount(image, mount_point)
+            except slotimage.ImageError:
+                pass
     assert slotimage._wait_for_exit(slotimage._fuse_servers(image), 30)
     assert slotimage.mount_state(image, mount_point)[0] == "absent"
 

@@ -1574,13 +1574,27 @@ def _fusermount_unmount(mount_point: Path, anchor: Path | None, *, lazy: bool) -
     A lazy attempt (``-uz``, #2965 restore-drill-fuse-teardown) detaches the
     mount from the namespace at once; the file system stays alive for its
     existing readers and the server exits when the last one closes.
+
+    A caller sealed with ``no_new_privs`` (the test sudo guard) strips
+    ``fusermount``'s setuid privilege, so the direct call is refused
+    EPERM even for a mount its own user made. The mount was made by a
+    user service in the host namespace (:func:`_fuse_mount`); an EPERM
+    refusal retries the same attempt through the user manager, whose
+    children carry no such seal.
     """
 
-    _run_on_host(
-        [shutil.which("fusermount") or "fusermount", "-uz" if lazy else "-u", str(mount_point)],
-        anchor=anchor,
-        timeout=600,
-    )
+    argv = [shutil.which("fusermount") or "fusermount", "-uz" if lazy else "-u", str(mount_point)]
+    try:
+        _run_on_host(argv, anchor=anchor, timeout=600)
+    except ImageError as exc:
+        if (
+            "operation not permitted" not in str(exc).lower()
+            or _via_user_manager(anchor)
+            or shutil.which("systemd-run") is None
+        ):
+            raise
+        _run(_user_manager_argv(argv), timeout=600)
+        _forget_host_table()
 
 
 def unmount(image_file: Path, mount_point: Path) -> list[str]:
