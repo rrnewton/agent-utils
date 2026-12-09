@@ -2171,6 +2171,76 @@ mod tests {
         .expect("client")
     }
 
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: the fingerprint moves with
+    /// every input the identity answer depends on, binds the account it was made
+    /// for, and never shows the credential.
+    #[test]
+    fn the_credential_fingerprint_moves_with_every_identity_input() {
+        let base = client();
+        let salt = [7u8; 32];
+        let made = base
+            .credential_fingerprint(&salt, "slack", "U1", Some("T1"))
+            .expect("a fingerprint");
+        assert_eq!(
+            made,
+            client()
+                .credential_fingerprint(&salt, "slack", "U1", Some("T1"))
+                .expect("a fingerprint"),
+            "the same material fingerprinted differently"
+        );
+        assert!(!made.contains("[REDACTED]"), "the credential showed");
+        assert_ne!(
+            made,
+            base.credential_fingerprint(&[8u8; 32], "slack", "U1", Some("T1"))
+                .expect("a fingerprint"),
+            "a different salt fingerprinted the same"
+        );
+        assert_ne!(
+            made,
+            base.credential_fingerprint(&salt, "slack", "U2", Some("T1"))
+                .expect("a fingerprint"),
+            "another account fingerprinted the same"
+        );
+        assert_ne!(
+            made,
+            base.credential_fingerprint(&salt, "other", "U1", Some("T1"))
+                .expect("a fingerprint"),
+            "another provider key fingerprinted the same"
+        );
+        let flipped = |change: &dyn Fn(&mut SlackConfig)| {
+            let mut config = SlackConfig {
+                provider_name: "Slack".to_owned(),
+                api_base: "https://slack.example/api".to_owned(),
+                token: Secret::new("[REDACTED]"),
+                owner_user_id: None,
+                request_timeout_seconds: 5,
+                channel_registration: false,
+                registered_channels_writable: false,
+                channel_discovery: false,
+                upstream_clear: false,
+                max_post_chars: None,
+                max_post_bytes: None,
+                workspace_url: None,
+            };
+            change(&mut config);
+            HttpSlackClient::new(&config)
+                .expect("client")
+                .credential_fingerprint(&salt, "slack", "U1", Some("T1"))
+                .expect("a fingerprint")
+        };
+        assert_ne!(made, flipped(&|c| c.token = Secret::new("[REDACTED]")), "token flip");
+        assert_ne!(
+            made,
+            flipped(&|c| c.api_base = "https://other.example/api".to_owned()),
+            "api_base flip"
+        );
+        assert_ne!(
+            made,
+            flipped(&|c| c.workspace_url = Some("https://acme.slack.com".to_owned())),
+            "workspace_url flip"
+        );
+    }
+
     fn client_at(api_base: &str) -> HttpSlackClient {
         HttpSlackClient::new(&SlackConfig {
             provider_name: "Slack".to_owned(),

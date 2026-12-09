@@ -2093,6 +2093,40 @@ mod tests {
         assert_eq!(body["enforce_nonce"], true);
     }
 
+    /// `#2962 vibe-talk-restart-reprove-serve-stale`: the fingerprint moves with
+    /// the token and the API base, binds the account, and never shows the token.
+    #[test]
+    fn the_credential_fingerprint_moves_with_every_identity_input() {
+        let salt = [7u8; 32];
+        let made = HttpDiscordClient::new(&client_config("https://discord.example/api", false))
+            .expect("client")
+            .credential_fingerprint(&salt, "discord", "42", None)
+            .expect("a fingerprint");
+        assert!(!made.contains("abc"), "the token showed");
+        let flipped = |change: &dyn Fn(&mut DiscordConfig)| {
+            let mut config = client_config("https://discord.example/api", false);
+            change(&mut config);
+            HttpDiscordClient::new(&config)
+                .expect("client")
+                .credential_fingerprint(&salt, "discord", "42", None)
+                .expect("a fingerprint")
+        };
+        assert_ne!(made, flipped(&|c| c.bot_token = Secret::new("def")), "token flip");
+        assert_ne!(
+            made,
+            flipped(&|c| c.api_base = "https://other.example/api".to_owned()),
+            "api_base flip"
+        );
+        assert_ne!(
+            made,
+            HttpDiscordClient::new(&client_config("https://discord.example/api", false))
+                .expect("client")
+                .credential_fingerprint(&salt, "discord", "43", None)
+                .expect("a fingerprint"),
+            "another account fingerprinted the same"
+        );
+    }
+
     fn client_config(api_base: &str, channel_registration: bool) -> DiscordConfig {
         DiscordConfig {
             thread_api: crate::threads::ThreadApi::Native,
