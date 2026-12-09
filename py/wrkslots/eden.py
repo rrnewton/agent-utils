@@ -565,10 +565,13 @@ def salvage_commands(
     Each entry is ``(argv, output_file)``: when ``output_file`` is not
     None the caller writes the command's stdout to that file (``sl
     diff`` has no ``-o`` option); the other commands write their own
-    files. The working-copy patch holds tracked changes; each draft
-    gets its own export patch; the bundle holds exactly the salvaged
-    drafts against their maximal public ancestors (``--base null``
-    when they have none), never the shared store's whole draft set.
+    files. The working-copy patch holds tracked changes; each
+    salvaged (unaccounted) draft gets its own export patch; the
+    bundle carries the ancestors of the salvaged drafts down to
+    their maximal public ancestors, exclusive -- the salvaged
+    drafts plus any intermediate ancestors between them and those
+    bases (``--base null`` when they have none) -- never the
+    shared store's whole draft set.
     """
 
     commands: list[tuple[tuple[str, ...], str | None]] = [

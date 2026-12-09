@@ -37250,6 +37250,81 @@ def _eden_scoped_draft_nodes(
     return captured.nodes
 
 
+def _eden_salvage_draft_nodes(
+    config: Config,
+    checkout: Checkout,
+    *,
+    slot: str,
+    generation: int | None,
+    runner: eden.Runner,
+) -> tuple[str, ...]:
+    """Own-draft census for dead-owner Eden salvage (#2824).
+
+    Salvage preserves work a dead owner can no longer judge, so its
+    census is wider than finish accounting's ledger scoping: the
+    ledger capture (the current stack unioned in) plus every store
+    draft no slot's ledger accounts for. A stack built and abandoned
+    between captures, with the working copy back at its base, is in
+    neither the ledger nor the current stack; finish accounting
+    refuses it as unjudged, but a dead-owner removal has no judge
+    left, so salvage archives it instead of letting `eden remove`
+    destroy it. A draft a sibling slot's ledger records stays that
+    slot's, and a disowned draft stays disowned: neither is this
+    checkout's work to bundle. A recorded capture failure does not
+    refuse here either: the unfiltered candidate census covers the
+    drafts the failed capture may have missed, hidden ones included,
+    and archiving them closes the gap preservation-wise. The result
+    feeds `classify_drafts` as its own set, whose landed/open
+    reading still keeps bookmarked and landed drafts out of the
+    salvage set.
+    """
+
+    runner = _accounting_runner(runner)
+    path = _eden_draft_ledger_path(config, checkout)
+    existing = _load_eden_draft_ledger(
+        path, slot=slot, checkout=checkout, generation=generation
+    )
+    if existing is None:
+        raise Refusal(
+            f"checkout {checkout.name} has no per-checkout draft ledger, so its "
+            "Sapling drafts cannot be separated from other checkouts sharing "
+            "its backing store. state: REFUSED -- no draft was attributed to "
+            "this slot. remedy: put the checkout on its own draft tip "
+            "(sl goto <draft tip>), run "
+            f"'wrkslots capture-drafts {slot}', then rerun remove"
+        )
+    try:
+        captured = _capture_eden_draft_ledger(
+            config, checkout, slot=slot, generation=generation,
+            runner=runner, create=False,
+        )
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    if captured is None:  # the ledger was just proven to exist
+        raise StateError(f"Eden draft ledger disappeared: {path}")
+    mount = str(_stored_path(config, checkout.path, "checkout path"))
+    sibling_nodes, sibling_slots = _sibling_draft_nodes(
+        config, slot, checkout.repository
+    )
+    try:
+        candidates = eden.unjudged_candidates(
+            runner, mount,
+            own_nodes=captured.nodes,
+            disowned=tuple(node for node, _by, _at in captured.disowned),
+            sibling_nodes=sibling_nodes,
+            sibling_slots=sibling_slots,
+        )
+    except eden.EdenError as exc:
+        raise Refusal(str(exc)) from exc
+    own = set(captured.nodes)
+    own.update(
+        node
+        for node, _author, _when, _subject, recorded_by in candidates
+        if recorded_by is None
+    )
+    return tuple(sorted(own))
+
+
 def _sibling_draft_nodes(
     config: Config, slot: str, repository: str | None = None
 ) -> tuple[tuple[str, ...], dict[str, str]]:
@@ -37557,10 +37632,11 @@ def _enumerate_eden_manifest(
 
     Daemon and revision proof from ``eden info`` cross-checked with
     the working-copy parent; entries from ``sl status --print0
-    --copies`` plus ignored entries; own drafts from the per-checkout
-    ledger scoping and ``classify_drafts``, whose unaccounted set is
-    the salvage set. Unjudged drafts refuse here (through the ledger
-    scoping), before anything is copied.
+    --copies`` plus ignored entries; own drafts from the salvage
+    census (the ledger capture plus store drafts no slot's ledger
+    accounts for) and ``classify_drafts``, whose unaccounted set is
+    the salvage set. A stack built and abandoned between ledger
+    captures is salvaged, not missed, before anything is copied.
     """
 
     if runner is None:
@@ -37734,13 +37810,9 @@ def _enumerate_eden_manifest(
         None if config.identity is None
         else f"{config.identity.name} <{config.identity.email}>"
     )
-    own_nodes = _eden_scoped_draft_nodes(
+    own_nodes = _eden_salvage_draft_nodes(
         config, checkout, slot=record.slot, generation=record.generation,
-        runner=runner, author=own_author, created_at=record.created_at,
-        candidates_since=(
-            record.handoff.recorded_at if record.handoff is not None
-            else record.created_at
-        ),
+        runner=runner,
     )
     try:
         accounting = eden.classify_drafts(
@@ -117405,8 +117477,9 @@ usage or audit gate unknown, 3 fail-closed refusal.
             "salvage. Eden (Sapling) checkouts are salvaged only on the coordinator-authorized "
             "dead-owner path: --coordinator-authorized with the exact owner generation proven "
             "dead, the heartbeat TTL expired, and registered liveness dead or an attested stop; "
-            "their files, per-commit patches, working-copy patch and draft bundle against the "
-            "drafts' maximal public ancestors are archived with a receipt under "
+            "their files, a per-commit patch and a draft bundle for their unaccounted drafts "
+            "only (open and landed drafts get no bundle or patch) against those drafts' maximal "
+            "public ancestors, and a working-copy patch are archived with a receipt under "
             "<archive-root>/wrkslots-salvage/<machine>/<slot>/<generation>/ and read back before "
             "eden remove. A live owner (owner-consented included), a validate slot and finish "
             "get no Eden salvage: a dirty or unaccounted Eden checkout refuses there and "

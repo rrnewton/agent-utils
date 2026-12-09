@@ -3690,8 +3690,10 @@ dead or an attested-stop / never-started substitution). On that
 path, remove first salvages Sapling work lock-free — working-copy
 files copied byte for byte (symlinks by target, removed and
 missing files recorded with their parent version's hash), a
-draft bundle against the drafts' maximal public ancestors with
-per-commit patches, and a working-copy patch — then read-back
+draft bundle of the unaccounted drafts only (open/bookmarked
+and already-landed drafts get no bundle or patch) against those
+drafts' maximal public ancestors with a per-commit patch for
+each unaccounted draft, and a working-copy patch — then read-back
 verifies the archive (every file re-hashed, the bundle
 unbundled into a scratch repository seeded with its public
 bases and checked for the exact node set, patches imported

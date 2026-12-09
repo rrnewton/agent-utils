@@ -314,6 +314,118 @@ def test_unaccounted_draft_bundle_unbundles_exact_nodes(
                    "-T", "{p1node}") == fixture.base
 
 
+def test_abandoned_stack_between_captures_salvaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A draft stack built and abandoned between ledger captures,
+    # with the working copy back at its recorded base and a clean
+    # tree, is in neither the ledger nor the current stack. The
+    # salvage census must still archive it (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "a.txt").write_text("abandoned\n")
+    abandoned = fixture.commit("abandoned stack")
+    fixture.sl("goto", fixture.base)
+    assert fixture.sl("status") == ""
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    assert wrkslots_cli._load_active(fixture.config).slots == ()
+    _path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [abandoned]
+    bundle = _obj(receipt, "bundle")
+    assert cast("list[str]", bundle["nodes"]) == [abandoned]
+    assert cast("list[str]", bundle["bases"]) == [fixture.base]
+    assert receipt["result"] == "verified"
+
+
+def test_foreign_parent_ancestry_bundled_and_patch_verified(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # The salvaged draft's parent is a foreign (disowned) draft:
+    # it is not a salvaged draft row, but the bundle must carry it
+    # as an intermediate ancestor and the child's patch must still
+    # import exactly at that parent (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    (fixture.mount / "p.txt").write_text("parent\n")
+    fixture.sl("add", "p.txt")
+    parent = fixture.commit("foreign parent")
+    (fixture.mount / "c.txt").write_text("child\n")
+    fixture.sl("add", "c.txt")
+    child = fixture.commit("own child")
+    fixture.sl("goto", fixture.base)
+    ledger = wrkslots_cli._load_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        slot="eden-a", checkout=fixture.record.checkouts[0], generation=1,
+    )
+    assert ledger is not None
+    wrkslots_cli._write_eden_draft_ledger(
+        wrkslots_cli._eden_draft_ledger_path(
+            fixture.config, fixture.record.checkouts[0]
+        ),
+        dataclasses.replace(
+            ledger,
+            nodes=(child,),
+            disowned=(*ledger.disowned, (parent, "test", "2026-11-15T00:00:00Z")),
+        ),
+    )
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    _path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [child]
+    bundle_nodes = cast("list[str]", _obj(receipt, "bundle")["nodes"])
+    assert set(bundle_nodes) == {parent, child}
+    patch_results = {
+        _text(item, "node"): _text(item, "result")
+        for item in _rows(_obj(receipt, "verification"), "patches")
+    }
+    assert patch_results[child] == "import-verified"
+    assert receipt["result"] == "verified"
+
+
+def test_root_draft_without_public_ancestor_salvaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
+) -> None:
+    # A root draft has no public ancestor: its bundle is made
+    # with --base null and its patch imports at the null parent
+    # (#2824 cold review).
+    fixture = _Fixture(tmp_path)
+    monkeypatch.setattr(wrkslots_cli, "_eden_runner", fixture.runner)
+    fixture.make_base_public()
+    fixture.sl("goto", "null")
+    (fixture.mount / "root.txt").write_text("root\n")
+    fixture.sl("add", "root.txt")
+    root = fixture.commit("root draft")
+    assert fixture.sl("log", "-r", root, "-T", "{p1node}") == "0" * 40
+
+    args = fixture.remove_args("--coordinator-authorized")
+    assert args.handler(args) == 0  # type: ignore[attr-defined]
+
+    receipt_path, receipt = _receipt(fixture)
+    assert [_text(item, "node") for item in _rows(receipt, "drafts")] == [root]
+    bundle = _obj(receipt, "bundle")
+    assert cast("list[str]", bundle["bases"]) == []
+    assert cast("list[str]", bundle["nodes"]) == [root]
+    assert receipt["result"] == "verified"
+    scratch = tmp_path / "root-scratch"
+    _run_sl(fixture.env, "init", str(scratch))
+    _run_sl(
+        fixture.env, "-R", str(scratch), "unbundle",
+        str(receipt_path.parent / _text(bundle, "path")),
+    )
+    assert _run_sl(
+        fixture.env, "-R", str(scratch), "log", "-r", root, "-T", "{node}"
+    ) == root
+
+
 def test_hidden_and_merge_drafts_salvaged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pinned_process_evidence: None
 ) -> None:
@@ -682,6 +794,8 @@ def test_guide_and_remove_help_describe_gated_salvage() -> None:
     retirement = retirement[: retirement.index("Authentication is Sapling")]
     assert "--coordinator-authorized" in retirement
     assert "live owner" in retirement
+    assert "unaccounted drafts only" in retirement
+    assert "no bundle or patch" in retirement
     parser = wrkslots_cli._build_parser()
     subparsers = next(
         action for action in parser._actions
