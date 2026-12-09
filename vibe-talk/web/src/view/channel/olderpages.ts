@@ -21,6 +21,15 @@ export interface OlderPagesRecord {
   pendingAt?: string | null;
   failedAt?: string | null;
   /**
+   * `#2851 page-route-cache-answer`: the cursor whose walk the stream's `older`
+   * event ended BEFORE the step's pending answer landed (a walk the copy serves
+   * ends in the same instant it answers, and the event races the answer on
+   * another connection). `walkEndedOk` says whether it brought rows. Consumed
+   * by the pending branch when the answer lands; ignored once the cursor moves.
+   */
+  walkEndedAt?: string | null;
+  walkEndedOk?: boolean;
+  /**
    * `#2426 vibe-talk-sparse-loading-program` R2: the oldest message held after the islands let every
    * row older than it go (a far-back reader's top trim). With no cursor, the next step back is an
    * `around` read below it, whose answer brings the served cursor the walk goes on from.
@@ -64,7 +73,7 @@ export interface OlderPages {
  * @returns {OlderPagesRecord}
  */
 export function freshOlderPages(): OlderPagesRecord {
-  return { moreAbove: false, cursor: null, inFlight: false, step: null, deferred: false, pendingAt: null, failedAt: null };
+  return { moreAbove: false, cursor: null, inFlight: false, step: null, deferred: false, pendingAt: null, failedAt: null, walkEndedAt: null, walkEndedOk: false };
 }
 
 /** The older pages over `deps`. */

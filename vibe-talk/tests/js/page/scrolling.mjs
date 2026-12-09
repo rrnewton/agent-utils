@@ -1017,6 +1017,49 @@ test("`#2851 page-route-cache-answer`: a plain channel's pending step back says 
   assert.equal(page.el("load-older").textContent, "Older messages");
 });
 
+test("`#2851 page-route-cache-answer`: a walk event that beats the pending answer is remembered, not dropped", async () => {
+  // A walk the copy serves ends in the same instant it answers the step pending, and
+  // its `older` event races that answer on another connection. Delivered first, the
+  // event used to be dropped (no pending step stood yet), and the step then waited
+  // out the recheck timer over rows already fetched.
+  const page = newPage();
+  const all = pagedChannel(page, { steps: 3, size: 4 });
+  const serve = page.channelPage;
+  const server = { walking: true, older: [] };
+  let landStep = () => {};
+  page.channelPage = async (path) => {
+    const before = /[?&]before=([^&]+)/.exec(String(path));
+    if (!before) return serve(path);
+    server.older.push(decodeURIComponent(before[1]));
+    if (!server.walking) return serve(path);
+    await new Promise((resolve) => { landStep = resolve; });
+    return json(200, {
+      channel: CHANNEL, messages: [], has_more: true,
+      next_before: decodeURIComponent(before[1]),
+      refresh_failed: "cache-first", older_pending: true,
+    });
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  page.el("load-older").click();
+  await page.settle();
+  assert.equal(server.older.length, 1, "the step did not go out");
+
+  // The walk ends and its event lands while the step's answer is still on the wire.
+  server.walking = false;
+  await deliver(page, page.stream(),
+    `event: older\ndata: ${JSON.stringify({ channel_id: CHANNEL.id, view: "main", before: server.older[0], ok: true })}\n\n`);
+  landStep();
+  await page.settle();
+  // The retake is armed for the next clock turn, once this step has settled.
+  await passTime(page, 1);
+  assert.deepStrictEqual(server.older, [server.older[0], server.older[0]],
+    "the early event did not retake the step when the pending answer landed");
+  assert.equal(page.el("discord-log").children.length, 8, "the older rows were not drawn");
+  assert.ok(rowWithId(page, all[4].id), "the row just older than the page is missing");
+  assert.equal(page.el("load-older").textContent, "Older messages");
+});
+
 test("`#2851 page-route-cache-answer`: a dated page says how old its rows are, and a dated empty page keeps the rows and the walk", async () => {
   // The page route answers from the server's copy now, dated like a timeline read. A
   // warm copy's page must not claim to be current, and a cold copy's dated empty page

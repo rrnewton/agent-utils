@@ -76,6 +76,9 @@ export interface TimelineOlderPages {
   /** `#2264`: see `OlderPagesRecord` (web/src/view/channel/olderpages.ts). */
   pendingAt?: string | null;
   failedAt?: string | null;
+  /** `#2851`: see `OlderPagesRecord`. */
+  walkEndedAt?: string | null;
+  walkEndedOk?: boolean;
   /** `#2426` R2: see `OlderPagesRecord`. */
   aroundSeed?: string | null;
 }
@@ -1794,6 +1797,24 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     if (sent !== null && payload.next_before === sent && payload.has_more === true &&
         (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
         (payload.older_pending === true || refreshFailed(payload))) {
+      // `#2851`: the walk may already have ended, its event remembered in
+      // `walkEndedAt` for arriving before this answer. Consume it now: rows
+      // brought means the step is taken again at once (after this step settles,
+      // on the next clock turn); a failed walk is the failed state, not pending.
+      if (payload.older_pending === true && olderPages().walkEndedAt === sent) {
+        const brought = olderPages().walkEndedOk === true;
+        olderPages().walkEndedAt = null;
+        olderPages().walkEndedOk = false;
+        olderPages().pendingAt = null;
+        olderPages().failedAt = brought ? null : sent;
+        if (brought) {
+          deps.clock.setTimeout(() => inColumn(steps.column, () => {
+            if (olderPages().cursor !== sent || olderPages().pendingAt !== null) return;
+            guardQuietly(loadOlder)();
+          }), 0);
+        }
+        return;
+      }
       olderPages().pendingAt = payload.older_pending === true ? sent : null;
       olderPages().failedAt = payload.older_pending === true ? null : sent;
       if (payload.older_pending === true) {
@@ -1807,6 +1828,10 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     }
     olderPages().pendingAt = null;
     olderPages().failedAt = null;
+    if (olderPages().walkEndedAt === sent) {
+      olderPages().walkEndedAt = null;
+      olderPages().walkEndedOk = false;
+    }
     preservingScroll(() => {
       applyTimelinePage(payload, true);
       // `#262 search-load-older`. The search's pass over the rows that just arrived, inside the same
@@ -2025,6 +2050,22 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     if (payload.next_before === sent && payload.has_more === true &&
         (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
         (payload.older_pending === true || refreshFailed(payload))) {
+      // `#2851`: the walk's event may have beaten this answer here too (see
+      // `loadOlderTimeline`): consume it the same way.
+      if (payload.older_pending === true && olderPages().walkEndedAt === sent) {
+        const brought = olderPages().walkEndedOk === true;
+        olderPages().walkEndedAt = null;
+        olderPages().walkEndedOk = false;
+        olderPages().pendingAt = null;
+        olderPages().failedAt = brought ? null : sent;
+        if (brought) {
+          deps.clock.setTimeout(() => inColumn(steps.column, () => {
+            if (olderPages().cursor !== sent || olderPages().pendingAt !== null) return;
+            guardQuietly(loadOlder)();
+          }), 0);
+        }
+        return;
+      }
       olderPages().pendingAt = payload.older_pending === true ? sent : null;
       olderPages().failedAt = payload.older_pending === true ? null : sent;
       if (payload.older_pending === true) {
@@ -2038,6 +2079,10 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     }
     olderPages().pendingAt = null;
     olderPages().failedAt = null;
+    if (olderPages().walkEndedAt === sent) {
+      olderPages().walkEndedAt = null;
+      olderPages().walkEndedOk = false;
+    }
     // `#427 server-thread-hues`: the step back's colours, before its rows are built.
     noteServerThreadHuesIn(payload.messages || [], [], String(channel));
     observeOutgoingMessages(payload.messages || []);
@@ -2432,9 +2477,20 @@ function olderStepHeld(): boolean {
 function takeOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void {
   const take = () => {
     const older = olderPages();
-    if (typeof event.before !== "string" || older.pendingAt !== event.before || older.cursor !== event.before) return;
+    if (typeof event.before !== "string" || older.cursor !== event.before) return;
     if (String(selectedChannelId()) !== String(event.channel_id) || selection().view !== event.view) return;
     if (selection().view === "thread" && String(selection().threadId) !== String(event.thread_id)) return;
+    // `#2851`: a walk the copy serves ends in the same instant it answers the step
+    // pending, and its event races that answer on another connection. An event
+    // that beats the answer is remembered for the pending branch to consume when
+    // the answer lands, rather than dropped for arriving first.
+    if (older.pendingAt !== event.before) {
+      if (older.inFlight) {
+        older.walkEndedAt = event.before;
+        older.walkEndedOk = event.ok === true;
+      }
+      return;
+    }
     older.pendingAt = null;
     if (event.ok === true) {
       guardQuietly(loadOlder)();
