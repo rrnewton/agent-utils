@@ -360,6 +360,7 @@
         "scripts/sweep_test_mounts.py",
         "scripts/validate.py",
         "scripts/with-private-tmp",
+        "scripts/workstream_check.py",
         "setup",
         "validation.dag.yaml",
         "validation/",
@@ -389,7 +390,8 @@
         "py/tests/test_pid_namespace_init.py",
         "py/tests/test_private_tmp.py",
         "py/tests/test_rebase_delta_guard.py",
-        "py/tests/test_rust_only.py"
+        "py/tests/test_rust_only.py",
+        "py/tests/test_workstream_check.py"
       ]
     },
     "run-agent-prompt": {
