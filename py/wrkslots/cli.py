@@ -21836,9 +21836,13 @@ def _common_is_foreign(config: Config, record: ActiveRecord, common: Path) -> bo
         for item in record.checkouts
     }
     parent = repository_root.parent
+    project_root = Path(os.path.realpath(config.root))
     while parent != parent.parent:
         if parent in own_checkouts or parent == own_slot:
             return False
+        if parent == project_root:
+            parent = parent.parent
+            continue
         if (parent / ".git").exists() or (parent / ".wrkslots.yml").is_file():
             return True
         parent = parent.parent
@@ -27471,7 +27475,9 @@ class _GitVcs:
             fetched = inventories.get((common, remote))
             if fetched is not None:
                 store = _temp_object_store(common)
-                alternates = () if store is None else (store,)
+                alternates = (
+                    (common / "objects",) if store is None else (common / "objects", store)
+                )
                 with self._isolated_repository(
                     common / "objects", own_objects=True, alternates=alternates
                 ) as (isolated, object_env):

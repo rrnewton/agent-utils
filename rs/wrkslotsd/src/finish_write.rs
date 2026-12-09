@@ -107,10 +107,15 @@ fn common_is_foreign(cfg: &Cfg, record: &Value, common: &Path) -> bool {
         })
         .unwrap_or_default();
     let repository_root = resolved.parent().unwrap_or(&resolved);
+    let project_root = canonical(&cfg.root);
     let mut parent = repository_root.parent();
     while let Some(candidate) = parent {
         if own_checkouts.contains(&candidate.to_path_buf()) || candidate == own_slot {
             return false;
+        }
+        if candidate == project_root {
+            parent = candidate.parent();
+            continue;
         }
         if candidate.join(".git").exists() || candidate.join(".wrkslots.yml").is_file() {
             return true;
