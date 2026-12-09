@@ -17,12 +17,16 @@ from pathlib import Path
 from agent_scratch.core import (
     HELPER_PATH,
     HELPER_VERSION,
+    SUDO_PATH,
     Config,
     Entry,
     Reservation,
     ScratchError,
     check_admission,
+    loads_json,
+    missed_warning_deferral,
     parse_mountinfo,
+    proc_in_use,
     read_entries,
     renew_reservation,
     reservation_from_json,
@@ -59,6 +63,7 @@ class DirectoryBackend:
         self.qgroups: dict[str, int] = {}
         self.fail_at: str | None = None
         self.fail_rollback = False
+        self.in_use: Callable[[Path], list[str]] = proc_in_use
 
     def entries(self) -> tuple[Entry, ...]:
         """Return every top-level entry."""
@@ -104,7 +109,8 @@ class DirectoryBackend:
               to: str, via: str) -> Reservation:
         """Stamp delivered warnings after re-validation."""
         updated = stamp_warnings(
-            valid_entry(self.config.mount, name, ident), thresholds, now, to, via)
+            valid_entry(self.config.mount, name, ident), thresholds, now, to, via,
+            coordinator=self.config.coordinator)
         write_metadata(self.config.mount / name, updated)
         return updated
 
@@ -113,6 +119,11 @@ class DirectoryBackend:
         r = valid_entry(self.config.mount, name, ident)
         if expired_only and now < r.expires_at:
             raise ScratchError(f"reservation {name} has not expired; refusing delete")
+        if expired_only and (reason := missed_warning_deferral(r, now)):
+            raise ScratchError(f"reservation {name}: {reason}")
+        if evidence := self.in_use(self.config.mount / name):
+            raise ScratchError(
+                f"reservation {name} is in use ({'; '.join(evidence)})")
         self.calls.append(f"delete {name}")
         shutil.rmtree(self.config.mount / name)
         self.qgroups.pop(name, None)
@@ -123,6 +134,13 @@ class DirectoryBackend:
         shell = self.config.mount / name
         if shell.is_symlink() or not shell.is_dir():
             raise ScratchError(f"force-release target {name} is not a directory")
+        entry = next((e for e in self.entries() if e.name == name), None)
+        if entry is None or entry.status in ("valid", "foreign"):
+            raise ScratchError(f"force-release refuses {name}: "
+                               f"{entry.status if entry else 'missing'}")
+        if evidence := self.in_use(shell):
+            raise ScratchError(
+                f"reservation {name} is in use ({'; '.join(evidence)})")
         self.calls.append(f"force_delete {name} {reason}")
         shutil.rmtree(shell)
         self.qgroups.pop(name, None)
@@ -132,7 +150,8 @@ class DirectoryBackend:
         raise ScratchError("the directory backend cannot provision an image")
 
 
-Runner = Callable[[dict[str, object]], dict[str, object]]
+# A request and whether it takes the passworded pinned-argv path.
+Runner = Callable[[dict[str, object], bool], dict[str, object]]
 
 
 class HelperVersionError(ScratchError):
@@ -143,7 +162,10 @@ class HelperBackend:
     """Mutations through one installed root helper, JSON on stdin, fixed argv.
 
     No operation takes a general path or command from the caller; paths come
-    from the root-owned configuration both sides read.
+    from the root-owned configuration both sides read. Ordinary operations
+    use the no-argument NOPASSWD sudoers entry and ``sudo -n``. Force and
+    init use the pinned ``force`` argument under PASSWD, without ``-n``, so
+    sudo prompts on the terminal; no JSON field claims a human.
     """
 
     def __init__(self, config: Config, runner: Runner | None = None) -> None:
@@ -151,35 +173,43 @@ class HelperBackend:
         self._runner = runner or self._sudo
         self._checked = False
 
-    def _sudo(self, request: dict[str, object]) -> dict[str, object]:
+    def _sudo(self, request: dict[str, object],
+              privileged: bool = False) -> dict[str, object]:
         if not HELPER_PATH.is_file() or not os.access(HELPER_PATH, os.X_OK):
             raise ScratchError(
                 f"root helper {HELPER_PATH} is not installed; run "
                 "agent-scratch init --print-install and have a human install it")
+        # The request is JSON on stdin; a password prompt still reaches
+        # the terminal because sudo opens it directly.
+        argv = [str(SUDO_PATH), str(HELPER_PATH), "force"] if privileged \
+            else [str(SUDO_PATH), "-n", str(HELPER_PATH)]
         result = subprocess.run(
-            ["sudo", "-n", str(HELPER_PATH)], input=json.dumps(request),
+            argv, input=json.dumps(request),
             capture_output=True, text=True, timeout=180, check=False)
         if result.returncode != 0:
             raise ScratchError(
                 f"helper {request.get('op')} refused: "
                 f"{(result.stderr or result.stdout).strip()}")
         try:
-            value = json.loads(result.stdout)
+            value = loads_json(result.stdout)
         except ValueError as exc:
             raise ScratchError("helper returned non-JSON") from exc
         if not isinstance(value, dict):
             raise ScratchError("helper returned a non-object")
         return value
 
-    def _call(self, request: dict[str, object]) -> dict[str, object]:
+    def _call(self, request: dict[str, object], *,
+              privileged: bool = False) -> dict[str, object]:
         if not self._checked and request.get("op") != "version":
-            version = self._runner({"op": "version"})
+            # The handshake always takes the ordinary path; the force
+            # mode serves force_delete and init only.
+            version = self._runner({"op": "version"}, False)
             if version.get("version") != HELPER_VERSION:
                 raise HelperVersionError(
                     f"helper version {version.get('version')!r} != {HELPER_VERSION}; "
                     "have a human reinstall the root-owned copy")
             self._checked = True
-        return self._runner(request)
+        return self._runner(request, privileged)
 
     def entries(self) -> tuple[Entry, ...]:
         """Return every top-level entry."""
@@ -209,29 +239,29 @@ class HelperBackend:
 
     def renew(self, name: str, ident: str, now: int, ttl: int,
               reason: str | None) -> Reservation:
-        """Renew one reservation after re-validation."""
+        """Renew one reservation; the helper clock decides, no client now."""
         return self._reservation(self._call({
-            "op": "renew", "name": name, "uuid": ident, "now": now,
+            "op": "renew", "name": name, "uuid": ident,
             "ttl_seconds": ttl, "reason": reason}), name)
 
     def stamp(self, name: str, ident: str, thresholds: Sequence[int], now: int,
               to: str, via: str) -> Reservation:
-        """Stamp delivered warnings after re-validation."""
+        """Stamp delivered warnings; the helper clock decides."""
         return self._reservation(self._call({
-            "op": "stamp_warning", "name": name, "uuid": ident, "now": now,
+            "op": "stamp_warning", "name": name, "uuid": ident,
             "thresholds": list(thresholds), "to": to, "via": via}), name)
 
     def delete(self, name: str, ident: str, now: int, *, expired_only: bool) -> None:
-        """Delete one reservation after re-validation."""
-        self._call({"op": "delete", "name": name, "uuid": ident, "now": now,
+        """Delete one reservation; the helper clock decides."""
+        self._call({"op": "delete", "name": name, "uuid": ident,
                     "expired_only": expired_only})
 
     def force_delete(self, name: str, reason: str) -> None:
-        """Force-delete one problem entry."""
-        self._call({"op": "force_delete", "name": name, "reason": reason,
-                    "human": True})
+        """Force-delete one problem entry, on the passworded path."""
+        self._call({"op": "force_delete", "name": name, "reason": reason},
+                   privileged=True)
 
     def init_image(self) -> dict[str, object]:
-        """Provision the image, or refuse."""
-        return self._call({"op": "init"})
+        """Provision the image, on the passworded path."""
+        return self._call({"op": "init"}, privileged=True)
 

@@ -1,14 +1,19 @@
 """agent-scratch tests: directory backend, injected clock, no root or btrfs.
 
 Kernel enforcement (read-only shell, quota bound) is not claimed here; the
-user guide names the gated root tests a human runs on a fresh image.
+user guide names the gated root proof a human runs on a fresh image.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
+import subprocess
 import sys
-from collections.abc import Sequence
+import threading
+import time
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
@@ -18,19 +23,37 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from agent_scratch.backends import DirectoryBackend, HelperBackend
 from agent_scratch.cli import main
+from agent_scratch import backends as backends_module
+from agent_scratch import root_proof
 from agent_scratch.core import (
     DAY,
     GIB,
+    HELPER_VERSION,
+    MAX_RENEWALS,
     Config,
+    Renewal,
     ScratchError,
     Service,
+    check_directory_chain,
+    check_file_ancestry,
+    load_config,
+    loads_json,
     parse_config,
-    parse_quota,
     parse_mountinfo,
+    parse_quota,
     parse_ttl,
     proc_in_use,
+    renew_reservation,
+    reservation_from_json,
+    stamp_warnings,
 )
-from agent_scratch.helper import RootHelper, btrfs_argv, parse_qgroups
+from agent_scratch.helper import (
+    RootHelper,
+    btrfs_argv,
+    helper_mode,
+    parse_qgroups,
+    parse_subvolume_list,
+)
 
 NOW = 1_700_000_000
 MIB = 1024**2
@@ -47,8 +70,15 @@ class Harness:
             "max_lifetime_seconds": 90 * DAY,
         }
         values.update(overrides)
+        self.tmp = tmp
         self.config = Config(**values)  # type: ignore[arg-type]
+        self.config_path = tmp / "etc" / "config.json"
+        self.config_path.parent.mkdir()
+        self.proc = tmp / "proc"
+        (self.proc / "self").mkdir(parents=True)
+        (self.proc / "self" / "mountinfo").write_text("")
         self.backend = DirectoryBackend(self.config)
+        self.backend.in_use = lambda _p: []
         self.sent: list[tuple[str, str]] = []
         self.fail_agents: set[str] = set()
         self.busy: set[str] = set()
@@ -70,6 +100,11 @@ class Harness:
         return self.service.create(name, "build cache", owner, lane,
                                    "Disposable cache.", ttl, quota, now)
 
+    def helper(self, run: Callable[[Sequence[str]], str] = lambda _a: "",
+               proc: Path | None = None) -> RootHelper:
+        return RootHelper(self.config, self.config_path, run=run,
+                          proc=proc or self.proc)
+
 
 @pytest.fixture
 def h(tmp_path: Path) -> Harness:
@@ -84,7 +119,9 @@ def test_validation_and_config_caps(tmp_path: Path) -> None:
     for bad in ("16", "32MiB", "129GiB"):
         with pytest.raises(ScratchError):
             parse_quota(bad)
-    base = {"schema": "agent-scratch-config/v1", "image": "/i", "mount": "/m",
+    base = {"schema": "agent-scratch-config/v1",
+            "image": "/var/lib/agent-scratch/scratch.btrfs",
+            "mount": "/mnt/agent-scratch",
             "state_dir": "/s", "budget_bytes": 512 * MIB, "uid": 1000}
     assert parse_config(base).lane_quota_bytes == 128 * GIB
     for patch in ({"max_lifetime_seconds": 91 * DAY}, {"surprise": 1},
@@ -264,7 +301,7 @@ def test_helper_argv_parsing_and_refusals(h: Harness) -> None:
     assert parse_mountinfo("1 2 0:1 / /m rw - btrfs /dev/loop0 rw\n",
                            Path("/m")) == "btrfs"
     assert parse_qgroups("0/257 123 0\n0/258 9 0\n") == {"257": 123, "258": 9}
-    helper = RootHelper(h.config, run=lambda argv: "")
+    helper = h.helper()
     with pytest.raises(ScratchError, match="unknown helper"):
         helper.handle({"op": "shell", "cmd": "id"}, NOW)
     with pytest.raises(ScratchError, match="fs_uuid"):
@@ -281,13 +318,14 @@ def test_helper_delete_uses_helper_clock(h: Harness,
                                          monkeypatch: pytest.MonkeyPatch) -> None:
     h.create()
     ident = str(h.service.list_rows(NOW)[0]["uuid"])
+    h.backend.stamp("build-a", ident, [DAY], NOW + 2 * DAY, "agent-a", "owner")
     calls: list[list[str]] = []
 
     def run(argv: Sequence[str]) -> str:
         calls.append(list(argv))
         return ""
 
-    helper = RootHelper(h.config, run=run)
+    helper = h.helper(run=run)
     monkeypatch.setattr(helper, "_verify_mount", lambda: None)
     monkeypatch.setattr(helper, "_subvolume", lambda name: h.config.mount / name)
     with pytest.raises(ScratchError, match="not expired"):
@@ -298,14 +336,15 @@ def test_helper_delete_uses_helper_clock(h: Harness,
                        "expired_only": False}, NOW)
     assert helper.delete({"name": "build-a", "uuid": ident,
                           "expired_only": True}, NOW + 3 * DAY) == {"deleted": "build-a"}
-    assert calls == [["btrfs", "subvolume", "delete",
+    assert calls == [["btrfs", "subvolume", "list", str(h.config.mount)],
+                     ["btrfs", "subvolume", "delete",
                       str(h.config.mount / "build-a")]]
 
 
 def test_helper_client_version_and_proc_evidence(h: Harness, tmp_path: Path) -> None:
     requests: list[dict[str, object]] = []
 
-    def runner(req: dict[str, object]) -> dict[str, object]:
+    def runner(req: dict[str, object], _priv: bool) -> dict[str, object]:
         requests.append(req)
         return {"version": "old"} if req["op"] == "version" else {}
 
@@ -352,3 +391,380 @@ def test_force_release_tty_confirmation(h: Harness, monkeypatch: pytest.MonkeyPa
     assert main(["release", "bad", "--force", "--yes", "--reason", "human"],
                 service=h.service, now=NOW) == 0
     assert not (h.config.mount / "bad").exists()
+
+
+def _mount_row(root: str, point: str, device: str = "0:44") -> str:
+    return f"36 25 {device} {root} {point} rw,nosuid,nodev - btrfs /dev/loop0 rw\n"
+
+
+def test_proc_in_use_every_source(h: Harness) -> None:
+    h.create()
+    shell = h.config.mount / "build-a"
+    proc = h.proc
+    (proc / "self" / "mountinfo").write_text(_mount_row("/", str(h.config.mount)))
+    for pid, kind in ((10, "fd"), (11, "cwd"), (12, "exe"), (13, "root")):
+        (proc / str(pid) / "fd").mkdir(parents=True)
+        link = proc / str(pid) / "fd" / "3" if kind == "fd" else proc / str(pid) / kind
+        link.symlink_to(shell / "work")
+    (proc / "14").mkdir()
+    (proc / "14" / "maps").write_text(
+        f"1000-2000 r-xp 00000000 0:44 1 {shell}/work/lib.so\n")
+    (proc / "15").mkdir()
+    (proc / "15" / "mountinfo").write_text(_mount_row("/", f"{shell}/work/mnt"))
+    (proc / "16").mkdir()  # a bind seen without the scratch mount itself
+    (proc / "16" / "mountinfo").write_text(_mount_row("/build-a/work", "/work"))
+    (proc / "17").mkdir()  # sibling and another filesystem do not count
+    (proc / "17" / "mountinfo").write_text(
+        _mount_row("/build-a2/work", "/other") + _mount_row("/build-a", "/x", "0:99"))
+    (proc / "18").mkdir()
+    (proc / "18" / "maps").write_text("1000-2000 r-xp 0 0:1 1 /elsewhere/lib.so\n")
+    evidence = proc_in_use(shell, proc, strict=True)
+    joined = "\n".join(evidence)
+    for wanted in ("pid 10 fd 3", "pid 11 cwd", "pid 12 exe", "pid 13 root",
+                   "pid 14 maps", "pid 15 mountinfo mount",
+                   "pid 16 mountinfo bind /build-a/work"):
+        assert wanted in joined, joined
+    assert "pid 17" not in joined and "pid 18" not in joined
+    (proc / "19").mkdir()
+    (proc / "19" / "maps").write_text("x")
+    (proc / "19" / "maps").chmod(0)
+    assert "unreadable" in "\n".join(proc_in_use(shell, proc, strict=True))
+    assert "pid 19" not in "\n".join(proc_in_use(shell, proc))
+
+
+def _fake_helper(h: Harness, monkeypatch: pytest.MonkeyPatch,
+                 run: Callable[[Sequence[str]], str] = lambda _a: "") -> RootHelper:
+    helper = h.helper(run=run)
+    monkeypatch.setattr(helper, "_verify_mount", lambda: None)
+    monkeypatch.setattr(helper, "_subvolume", lambda name: h.config.mount / name)
+    return helper
+
+
+def test_helper_in_use_and_missed_warning(h: Harness,
+                                          monkeypatch: pytest.MonkeyPatch) -> None:
+    h.create()
+    ident = str(h.service.list_rows(NOW)[0]["uuid"])
+    calls: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> str:
+        calls.append(list(argv))
+        return ""
+
+    helper = _fake_helper(h, monkeypatch, run)
+    (h.proc / "7").mkdir()
+    (h.proc / "7" / "cwd").symlink_to(h.config.mount / "build-a" / "work")
+    with pytest.raises(ScratchError, match="in use"):  # ordinary too
+        helper.delete({"name": "build-a", "uuid": ident,
+                       "expired_only": False}, NOW + 3 * DAY)
+    (h.proc / "7" / "cwd").unlink()
+    with pytest.raises(ScratchError, match="without a delivered warning"):
+        helper.delete({"name": "build-a", "uuid": ident, "expired_only": True},
+                      NOW + 3 * DAY)
+    helper.stamp({"name": "build-a", "uuid": ident, "thresholds": [0],
+                  "to": "agent-a", "via": "owner"}, NOW + 3 * DAY)
+    with pytest.raises(ScratchError, match="deferral"):
+        helper.delete({"name": "build-a", "uuid": ident, "expired_only": True},
+                      NOW + 3 * DAY + DAY // 2)
+    assert not calls  # nothing was deleted on any refusal
+    assert helper.delete({"name": "build-a", "uuid": ident,
+                          "expired_only": True}, NOW + 4 * DAY) == {"deleted": "build-a"}
+    (h.config.mount / "bad").mkdir()
+    (h.proc / "7" / "cwd").symlink_to(h.config.mount / "bad")
+    with pytest.raises(ScratchError, match="in use"):
+        helper.force_delete({"name": "bad", "reason": "inspected"})
+    (h.proc / "7" / "cwd").unlink()
+    assert helper.force_delete({"name": "bad", "reason": "inspected"})["status"] == "unreadable"
+
+
+def test_helper_modes_fields_lock_and_audit(h: Harness,
+                                            monkeypatch: pytest.MonkeyPatch) -> None:
+    h.create()
+    ident = str(h.service.list_rows(NOW)[0]["uuid"])
+    helper = _fake_helper(h, monkeypatch)
+    assert helper_mode([]) == "ordinary" and helper_mode(["force"]) == "force"
+    for argv in (["x"], ["force", "x"], ["--force"]):
+        with pytest.raises(ScratchError):
+            helper_mode(argv)
+    cases: list[tuple[dict[str, object], str]] = [
+        ({"op": "force_delete", "name": "bad", "reason": "r"}, "ordinary"),
+        ({"op": "init"}, "ordinary"), ({"op": "version"}, "force"),
+        ({"op": "create", "reservation": {}}, "force"),
+        ({"op": "qgroups"}, "force")]
+    for req, mode in cases:
+        with pytest.raises(ScratchError, match="force mode|passworded"):
+            helper.handle(req, NOW, mode)
+    bad_requests: list[dict[str, object]] = [
+{"op": "delete", "name": "build-a", "uuid": ident,
+                 "expired_only": False, "now": NOW},
+                {"op": "force_delete", "name": "bad", "reason": "r",
+                 "human": True},
+                {"op": "renew", "name": "build-a", "uuid": ident,
+                 "ttl_seconds": DAY},
+                {"op": "version", "extra": 1}]
+    for req in bad_requests:
+        with pytest.raises(ScratchError, match="fields must be exactly"):
+            helper.handle(req, NOW, "force" if req["op"] == "force_delete" else "ordinary")
+    with pytest.raises(ScratchError, match="not expired"):
+        helper.handle({"op": "delete", "name": "build-a", "uuid": ident,
+                       "expired_only": True}, NOW)
+    # The root flock blocks a second mutating operation until released.
+    lock = h.config_path.parent / "mutation.lock"
+    fd = os.open(lock, os.O_RDWR)
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    done: list[dict[str, object]] = []
+    thread = threading.Thread(target=lambda: done.append(helper.handle(
+        {"op": "delete", "name": "build-a", "uuid": ident,
+         "expired_only": False}, NOW)))
+    thread.start()
+    time.sleep(0.2)
+    assert thread.is_alive() and not done
+    fcntl.flock(fd, fcntl.LOCK_UN)
+    os.close(fd)
+    thread.join(5)
+    assert done == [{"deleted": "build-a"}]
+    rows = [json.loads(line) for line in
+            (h.config_path.parent / "audit.jsonl").read_text().splitlines()]
+    assert [r["phase"] for r in rows] == ["attempt", "refused", "attempt", "ok"]
+    assert all(r["op"] == "delete" and r["uid"] == 1000 for r in rows)
+    assert lock.stat().st_mode & 0o777 == 0o600
+    assert (h.config_path.parent / "audit.jsonl").stat().st_mode & 0o777 == 0o600
+
+
+def test_sudo_split_and_request_shape(h: Harness,
+                                      monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple[dict[str, object], bool]] = []
+
+    def runner(req: dict[str, object], privileged: bool) -> dict[str, object]:
+        seen.append((req, privileged))
+        return {"version": HELPER_VERSION} if req["op"] == "version" else {}
+
+    backend = HelperBackend(h.config, runner)
+    backend.delete("build-a", "u", NOW, expired_only=False)
+    backend.force_delete("bad", "inspected")
+    backend.init_image()
+    assert [(r["op"], p) for r, p in seen] == [
+        ("version", False), ("delete", False),
+        ("force_delete", True), ("init", True)]
+    assert all("now" not in r and "human" not in r for r, _ in seen)
+    installed = h.tmp / "agent-scratch-helper"
+    installed.write_text("#!/bin/sh\n")
+    installed.chmod(0o755)
+    monkeypatch.setattr(backends_module, "HELPER_PATH", installed)
+    argv_seen: list[list[str]] = []
+
+    def fake_run(argv: Sequence[str], **_kwargs: object) \
+            -> subprocess.CompletedProcess[str]:
+        argv_seen.append(list(argv))
+        return subprocess.CompletedProcess(list(argv), 0, "{}", "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    client = HelperBackend(h.config)
+    client._sudo({"op": "version"})
+    client._sudo({"op": "init"}, True)
+    assert argv_seen == [["/usr/bin/sudo", "-n", str(installed)],
+                         ["/usr/bin/sudo", str(installed), "force"]]
+
+
+def test_renew_stamp_roundtrip_caps_and_recursion(h: Harness) -> None:
+    h.create()
+    data = json.loads((h.config.mount / "build-a" / "reservation.json").read_text())
+    r = reservation_from_json(data, "build-a")
+    calls_to_refuse: list[Callable[[], object]] = [
+            lambda: stamp_warnings(r, [DAY], NOW, "other", "owner"),
+            lambda: stamp_warnings(r, [DAY], NOW, "other", "coordinator",
+                                   coordinator="coord"),
+            lambda: stamp_warnings(r, [DAY], NOW, "coord", "bogus"),
+            lambda: stamp_warnings(r, [123], NOW, "agent-a", "owner"),
+            lambda: stamp_warnings(r, [], NOW, "agent-a", "owner")]
+    for call in calls_to_refuse:
+        with pytest.raises(ScratchError):
+            call()
+    stamped = stamp_warnings(r, [DAY, DAY, 3600], NOW + DAY, "coord",
+                             "coordinator", coordinator="coord")
+    assert [w.threshold_seconds for w in stamped.warnings] == [DAY, 3600]
+    with pytest.raises(ScratchError, match="renewals"):
+        reservation_from_json(
+            {**data, "renewals": [{}] * (MAX_RENEWALS + 1)}, "build-a")
+    capped = replace(r, renewals=tuple(
+        Renewal(NOW, NOW, NOW + DAY, DAY) for _ in range(MAX_RENEWALS)))
+    with pytest.raises(ScratchError, match="renewals already"):
+        renew_reservation(h.config, capped, NOW, DAY, None)
+    chain: list[Renewal] = []
+    previous = r.expires_at
+    for i in range(200):
+        at = NOW + i * 3600
+        chain.append(Renewal(at, previous, at + DAY, DAY, "x" * 500))
+        previous = at + DAY
+    heavy = replace(r, renewals=tuple(chain),
+                    expires_at=chain[-1].expires_at, ttl_seconds=DAY)
+    with pytest.raises(ScratchError, match="64KiB"):
+        renew_reservation(h.config, heavy, chain[-1].at + 3600, DAY, "more")
+    with pytest.raises(ScratchError, match="does not match"):
+        reservation_from_json({**data, "expires_at": NOW + DAY}, "build-a")
+    with pytest.raises(ScratchError, match="nested too deeply"):
+        loads_json("[" * 30000 + "]" * 30000)
+    deep = h.config.mount / "deep"
+    deep.mkdir()
+    (deep / "reservation.json").write_text("[" * 30000 + "]" * 30000)
+    assert next(x for x in h.backend.entries() if x.name == "deep").status == "unreadable"
+
+
+def test_config_locations_chain_and_links(h: Harness) -> None:
+    base: dict[str, object] = {
+        "schema": "agent-scratch-config/v1",
+        "image": "/var/lib/agent-scratch/scratch.btrfs",
+        "mount": "/mnt/agent-scratch", "state_dir": "/s",
+        "budget_bytes": 512 * MIB, "uid": 1000}
+    assert parse_config(base).mount == Path("/mnt/agent-scratch")
+    for patch in ({"mount": "/etc/scratch"}, {"mount": "/mnt/a/b"},
+                  {"mount": "/mnt/Bad"}, {"image": "/etc/passwd"},
+                  {"image": "/home/u/scratch.btrfs"},
+                  {"image": "/tmp/scratch.btrfs"},
+                  {"image": "/var/tmp/scratch.btrfs"},
+                  {"image": "/usr/local/scratch.btrfs"},
+                  {"image": "/mnt/agent-scratch/scratch.btrfs"},
+                  {"image": "/var/lib/../etc/scratch.btrfs"}):
+        with pytest.raises(ScratchError):
+            parse_config({**base, **patch})
+    real = h.tmp / "real.json"
+    real.write_text(json.dumps(base))
+    link = h.tmp / "link.json"
+    link.symlink_to(real)
+    with pytest.raises(ScratchError):
+        load_config(link)
+    with pytest.raises(ScratchError):  # tmp parents are not root-owned
+        load_config(real, require_root=True)
+    deep = h.tmp / "deep.json"
+    deep.write_text("[" * 30000 + "]" * 30000)
+    with pytest.raises(ScratchError, match="nested|configuration"):
+        load_config(deep)
+    check_directory_chain(Path("/etc"), owner=0)
+    with pytest.raises(ScratchError):
+        check_directory_chain(h.tmp, owner=0)
+    if Path("/usr/bin/sudo").is_file():
+        check_file_ancestry(Path("/usr/bin/sudo"), owner=0)
+    with pytest.raises(ScratchError):
+        check_file_ancestry(real, owner=0)
+
+
+def _listed(*paths: str) -> str:
+    return "".join(f"ID {256 + i} gen 1 top level 5 path {p}\n"
+                   for i, p in enumerate(paths))
+
+
+def test_nested_confined_deepest_first(h: Harness,
+                                       monkeypatch: pytest.MonkeyPatch) -> None:
+    h.create()
+    shell = h.config.mount / "build-a"
+    (shell / "work" / "nested" / "inner").mkdir(parents=True)
+    (shell / "work" / "other").mkdir()
+    lines = _listed("build-a", "other/x", "build-a/work/other",
+                    "build-a/work/nested", "build-a/work/nested/inner")
+    calls: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> str:
+        calls.append(list(argv))
+        return lines if list(argv)[2] == "list" else ""
+
+    helper = _fake_helper(h, monkeypatch, run)
+    monkeypatch.setattr(helper, "_is_subvolume_root",
+                        lambda p: p.is_dir() and not p.is_symlink())
+    ident = str(h.service.list_rows(NOW)[0]["uuid"])
+    helper.delete({"name": "build-a", "uuid": ident, "expired_only": False}, NOW)
+    deleted = [c[-1] for c in calls if c[2] == "delete"]
+    assert deleted == [str(shell / "work/nested/inner"),
+                       str(shell / "work/nested"), str(shell / "work/other"),
+                       str(shell)]
+    assert parse_subvolume_list(_listed("a/work/with space")) == ("a/work/with space",)
+    with pytest.raises(ScratchError, match="unparsable"):
+        parse_subvolume_list("garbage\n")
+    h.create("second", lane="other")
+    second = str(next(r["uuid"] for r in h.service.list_rows(NOW)
+                      if r["name"] == "second"))
+    for bad in (_listed("second/work/../evil"), _listed("second/work//x")):
+        calls.clear()
+
+        def run_bad(argv: Sequence[str], bad: str = bad) -> str:
+            return bad if list(argv)[2] == "list" else ""
+
+        helper2 = _fake_helper(h, monkeypatch, run_bad)
+        monkeypatch.setattr(helper2, "_is_subvolume_root", lambda p: p.is_dir())
+        with pytest.raises(ScratchError, match="not confined"):
+            helper2.delete({"name": "second",
+                            "uuid": second,
+                            "expired_only": False}, NOW)
+    outside = h.tmp / "outside"
+    (outside / "nested").mkdir(parents=True)
+    (h.config.mount / "second" / "work" / "link").symlink_to(outside)
+    helper3 = _fake_helper(
+        h, monkeypatch,
+        lambda a: _listed("second/work/link/nested") if list(a)[2] == "list" else "")
+    monkeypatch.setattr(helper3, "_is_subvolume_root", lambda p: p.is_dir())
+    with pytest.raises(ScratchError, match="crosses a link"):
+        helper3.delete({"name": "second",
+                        "uuid": second,
+                        "expired_only": False}, NOW)
+
+
+def test_init_fake_mount_options_rewrite_and_budget(
+        h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    h.config_path.write_text("{}")
+    calls: list[list[str]] = []
+
+    def run(argv: Sequence[str]) -> str:
+        calls.append(list(argv))
+        return "uuid: abc-123\n" if list(argv)[1] == "filesystem" else ""
+
+    helper = h.helper(run=run)
+    monkeypatch.setattr(helper, "_check_chain", lambda *a, **k: None)
+    assert helper.handle({"op": "init"}, NOW, "force")["fs_uuid"] == "abc-123"
+    mount = next(c for c in calls if c[0] == "mount")
+    assert "nosuid" in mount[2] and "nodev" in mount[2]
+    written = json.loads(h.config_path.read_text())
+    assert written["fs_uuid"] == "abc-123" and written["mount"] == str(h.config.mount)
+    rows = [json.loads(x) for x in
+            (h.config_path.parent / "audit.jsonl").read_text().splitlines()]
+    assert [r["phase"] for r in rows] == ["attempt", "ok"]
+    # A symlink configuration target refuses before provisioning.
+    h2 = h.helper(run=run)
+    monkeypatch.setattr(h2, "_check_chain", lambda *a, **k: None)
+    h2.config = replace(h.config, fs_uuid=None, image=h.tmp / "new.btrfs")
+    target = h.tmp / "target.json"
+    target.write_text("{}")
+    h.config_path.unlink()
+    h.config_path.symlink_to(target)
+    with pytest.raises(ScratchError, match="plain file"):
+        h2.init()
+    # Admission is capped by statvfs, not the configured spelling.
+    h.create()
+    data = json.loads((h.config.mount / "build-a" / "reservation.json").read_text())
+    helper3 = _fake_helper(h, monkeypatch)
+    monkeypatch.setattr(helper3, "_filesystem_bytes", lambda: 32 * MIB)
+    with pytest.raises(ScratchError, match="budget"):
+        helper3.create({**data, "name": "new"}, NOW)
+
+
+def test_cli_human_gates_plan_and_root_proof(
+        h: Harness, monkeypatch: pytest.MonkeyPatch,
+        capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["init", "--print-install"]) == 0
+    out = capsys.readouterr().out
+    assert 'NOPASSWD: /usr/local/libexec/agent-scratch-helper ""' in out
+    assert "PASSWD: /usr/local/libexec/agent-scratch-helper force" in out
+    assert "timestamp_timeout=0" in out and "nosuid,nodev" in out
+    assert main(["init", "--mount", "/etc/scratch"]) == 1
+    assert main(["init", "--apply"], service=h.service, now=NOW) == 1
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _p: "wrong")
+    assert main(["init", "--apply"], service=h.service, now=NOW) == 1
+    monkeypatch.setattr(h.backend, "init_image", lambda: {"fs_uuid": "x"})
+    monkeypatch.setattr("builtins.input", lambda _p: str(h.config.mount))
+    assert main(["init", "--apply"], service=h.service, now=NOW) == 0
+    assert root_proof.main([]) == 0
+    checklist = capsys.readouterr().out
+    assert "nested subvolumes" in checklist and "sudoers" in checklist
+    monkeypatch.setattr(os, "geteuid", lambda: 1000)
+    assert root_proof.main(["--run", "--disposable"]) == 1
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    assert root_proof.main(["--run"]) == 1

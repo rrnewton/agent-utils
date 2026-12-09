@@ -25,6 +25,7 @@ from agent_scratch.core import (
     load_config,
     parse_quota,
     parse_ttl,
+    validate_config_paths,
 )
 
 
@@ -63,16 +64,20 @@ def build_parser() -> argparse.ArgumentParser:
         "init", help="print the human install plan, or provision with --apply",
         description="Default prints the root-helper, sudoers, configuration, "
         "and timer text a human installs; it installs nothing. --apply asks "
-        "the installed helper to provision the fresh image named by the "
-        "root-owned configuration, and refuses without that helper.")
+        "the installed helper, on its passworded pinned-argument path, to "
+        "provision the fresh image named by the root-owned configuration. "
+        "It needs a terminal and the typed mount path, and refuses without "
+        "that helper.")
     init.add_argument("--print-install", action="store_true",
                       help="print the install plan (the default)")
     init.add_argument("--apply", action="store_true",
-                      help="provision through the installed root helper")
+                      help="provision through the installed root helper "
+                      "(terminal, typed mount path, sudo password)")
     init.add_argument("--image", type=Path, default=Path("/var/lib/agent-scratch/scratch.btrfs"),
-                      help="image file (default: /var/lib/agent-scratch/scratch.btrfs)")
+                      help="image file outside system trees (default: "
+                      "/var/lib/agent-scratch/scratch.btrfs)")
     init.add_argument("--mount", type=Path, default=Path("/mnt/agent-scratch"),
-                      help="mount point (default: /mnt/agent-scratch)")
+                      help="one direct child of /mnt (default: /mnt/agent-scratch)")
     init.add_argument("--size", default="256GiB",
                       help="image size and admission budget (default: 256GiB)")
     init.add_argument("--state-dir", type=Path,
@@ -106,7 +111,7 @@ def build_parser() -> argparse.ArgumentParser:
     release.add_argument("--yes", action="store_true", help="actually delete")
     release.add_argument("--force", action="store_true",
                          help="human-only problem-entry release; needs --reason, "
-                         "--yes, a terminal, and the typed name")
+                         "--yes, a terminal, the typed name, and the sudo password")
     release.add_argument("--reason", help="reason, required with --force")
     fmt(release)
 
@@ -127,6 +132,7 @@ def _size(text: str) -> int:
 def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
                  coordinator: str | None, uid: int) -> str:
     """Return the human install text; install nothing."""
+    validate_config_paths(image, mount)
     config = {
         "schema": CONFIG_SCHEMA, "image": str(image), "mount": str(mount),
         "fs_uuid": None, "budget_bytes": size, "uid": uid,
@@ -137,12 +143,14 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
     return f"""Human install steps. This tool installs none of them.
 
 1. Install a root-owned copy of the package and helper. A checkout copy must
-   never be the sudoers target:
+   never be the sudoers target. The helper refuses code whose file or
+   parent chain is not root-owned and free of group/other write:
      install -d -o root -g root -m 0755 /usr/local/lib/agent-scratch
      cp -r py/agent_scratch /usr/local/lib/agent-scratch/
      find /usr/local/lib/agent-scratch -name __pycache__ -type d -exec rm -rf {{}} +
      chown -R root:root /usr/local/lib/agent-scratch
      chmod -R go-w /usr/local/lib/agent-scratch
+     install -d -o root -g root -m 0755 /etc/agent-scratch {image.parent}
    {HELPER_PATH} (root:root 0755):
      #!/usr/bin/python3 -I
      import sys
@@ -150,21 +158,29 @@ def install_plan(image: Path, mount: Path, size: int, state_dir: Path,
      from agent_scratch.helper import run_helper
      raise SystemExit(run_helper())
 
-2. Configuration {CONFIG_PATH} (root:root 0644; the parent root-owned too).
-   Edit paths, uid, coordinator, and caps before installing:
+2. Configuration {CONFIG_PATH} (root:root 0644; every parent root-owned
+   too). The mount is one direct child of /mnt and the image is outside
+   system trees. Edit uid, coordinator, and caps before installing:
 {json.dumps(config, indent=1)}
 
-3. Sudoers, validated with visudo, naming only the installed helper:
-     Defaults!/usr/local/libexec/agent-scratch-helper !requiretty
-     #{uid} ALL=(root) NOPASSWD: {HELPER_PATH}
+3. Sudoers, validated with visudo, naming only the installed helper. The
+   no-argument entry is NOPASSWD and the helper refuses force and init
+   there; the pinned force argument is PASSWD and serves those two only.
+   timestamp_timeout=0 means the password is asked every time:
+     Defaults!/usr/local/libexec/agent-scratch-helper !requiretty, timestamp_timeout=0
+     #{uid} ALL=(root) NOPASSWD: {HELPER_PATH} ""
+     #{uid} ALL=(root) PASSWD: {HELPER_PATH} force
 
-4. Provision, then inspect a dry run before any timer:
+4. Provision at a terminal (typed mount path, then the sudo password),
+   then inspect a dry run before any timer. First run the gated root
+   proof in the user guide on a fresh disposable image:
      agent-scratch init --apply
      agent-scratch list
      agent-scratch reap
 
 5. Timer units a human enables. The image must be mounted at boot by a
-   human-owned mount unit or fstab entry first; nothing here mounts it on
+   human-owned mount unit or fstab entry first, with
+   loop,compress=zstd:3,noatime,nosuid,nodev; nothing here mounts it on
    ordinary calls.
    agent-scratch-reap.service:
      [Unit]
@@ -200,6 +216,14 @@ def _service() -> Service:
     return Service(config, HelperBackend(config))
 
 
+def _human_gate(expected: str, action: str) -> None:
+    """Terminal plus typed text, before the passworded helper path."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise ScratchError(f"{action} is human-only: it needs a terminal")
+    if input(f"Type {expected} to {action}: ") != expected:
+        raise ScratchError("typed text did not match; nothing was done")
+
+
 def main(argv: Sequence[str] | None = None, service: Service | None = None,
          now: int | None = None) -> int:
     """Run the command line."""
@@ -223,6 +247,7 @@ def main(argv: Sequence[str] | None = None, service: Service | None = None,
             return 0
         svc = service or _service()
         if args.command == "init":
+            _human_gate(str(svc.config.mount), "provision it")
             _emit(svc.backend.init_image(), args.format)
         elif args.command == "create":
             _emit(svc.create(args.name, args.purpose, args.owner, args.lane,
@@ -237,10 +262,7 @@ def main(argv: Sequence[str] | None = None, service: Service | None = None,
             if args.force:
                 if not args.yes or not args.reason:
                     raise ScratchError("--force needs --yes and --reason")
-                if not (sys.stdin.isatty() and sys.stdout.isatty()):
-                    raise ScratchError("force-release is human-only: it needs a terminal")
-                if input(f"Type {args.name} to force-release it: ") != args.name:
-                    raise ScratchError("typed name did not match; nothing deleted")
+                _human_gate(args.name, "force-release it")
                 _emit(svc.force_release(args.name, args.reason, moment), args.format)
             else:
                 _emit(svc.release(args.name, moment, yes=args.yes), args.format)

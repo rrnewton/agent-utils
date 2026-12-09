@@ -18,6 +18,7 @@ import fcntl
 import json
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import uuid as uuid_module
@@ -32,7 +33,8 @@ SCHEMA = "agent-scratch-reservation/v1"
 CONFIG_SCHEMA = "agent-scratch-config/v1"
 CONFIG_PATH = Path("/etc/agent-scratch/config.json")
 HELPER_PATH = Path("/usr/local/libexec/agent-scratch-helper")
-HELPER_VERSION = "1"
+SUDO_PATH = Path("/usr/bin/sudo")
+HELPER_VERSION = "2"
 
 DAY = 86_400
 GIB = 1024**3
@@ -53,6 +55,15 @@ COMPILED_MAX_LANE_QUOTA_BYTES = 512 * GIB
 WARNING_THRESHOLDS = (DAY, 3600)
 MISSED_WARNING_DEFERRAL_SECONDS = DAY
 METADATA_LIMIT = 64 * 1024
+CONFIG_LIMIT = 64 * 1024
+# Renewals are a history, not a log: 256 grants cover a 90-day lifetime
+# renewed about every eight hours, and keep the record inside the limit
+# above at ordinary reason lengths. Warnings are the two thresholds plus
+# the missed-warning stamp, each at most once per grant.
+MAX_RENEWALS = 256
+MAX_WARNINGS = 3
+MAX_NESTED_SUBVOLUMES = 1024
+MAX_EPOCH = 4_102_444_800  # 2100-01-01; metadata times stay renderable
 RESERVED_NAMES = frozenset({"validate", "lost+found"})
 _SLUG = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,46}[a-z0-9])?\Z")
 _OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
@@ -60,6 +71,14 @@ _OWNER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 
 class ScratchError(RuntimeError):
     """A reservation, configuration, or backend refusal with a remedy."""
+
+
+def loads_json(data: str | bytes) -> object:
+    """Parse JSON; deep nesting is a refusal, not a crash."""
+    try:
+        return json.loads(data)
+    except RecursionError as exc:
+        raise ScratchError("JSON is nested too deeply") from exc
 
 
 @dataclass(frozen=True)
@@ -82,6 +101,102 @@ def _is_int(value: object) -> TypeGuard[int]:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+# Lexical location policy, checked when configuration is parsed so the
+# printed install text, the client, and the helper all see the same rule.
+# The mount is one direct child of /mnt; the image is a dedicated file
+# outside system, home, temporary, and mount trees. A root-owned parent
+# chain (below) is the second half: a permitted spelling under a
+# user-writable directory still refuses in the helper.
+_SYSTEM_IMAGE_TREES = (
+    "/bin", "/boot", "/dev", "/etc", "/home", "/lib", "/lib64", "/mnt",
+    "/proc", "/root", "/run", "/sbin", "/sys", "/tmp", "/usr", "/var/tmp",
+)
+
+
+def validate_config_paths(image: Path, mount: Path) -> None:
+    """Refuse mount and image locations a root helper must never serve."""
+    if mount.parent != Path("/mnt") or not _SLUG.match(mount.name) \
+            or mount.name in RESERVED_NAMES:
+        raise ScratchError(
+            f"config mount {mount} must be one direct child of /mnt "
+            "with a lowercase slug name")
+    if not image.is_absolute() or len(image.parts) < 3 or image.name in ("", ".", "..") \
+            or image == mount or mount in image.parents \
+            or any(image == Path(tree) or Path(tree) in image.parents
+                   for tree in _SYSTEM_IMAGE_TREES):
+        raise ScratchError(
+            f"config image {image} must be a dedicated file outside "
+            "system, home, temporary, and mount trees")
+
+
+def _check_owned(info: os.stat_result, path: Path, owner: int, kind: str) -> None:
+    if info.st_uid != owner or info.st_mode & 0o022:
+        raise ScratchError(
+            f"{kind} {path} must be owned by uid {owner} and not "
+            "group/other writable")
+
+
+def check_directory_chain(directory: Path, *, owner: int = 0,
+                          allow_missing: bool = False) -> None:
+    """Prove every directory from / down is owned, unwritable, no symlink.
+
+    The walk opens each component with O_NOFOLLOW relative to the previous
+    descriptor and fstats the descriptor it opened, so a symlink swapped
+    in after a pathname check is still the thing refused. With
+    ``allow_missing``, the nearest existing ancestor must pass: a root
+    helper may then create the rest under it, and the caller re-checks.
+    """
+    if not directory.is_absolute():
+        raise ScratchError(f"directory chain {directory} must be absolute")
+    fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        current = Path("/")
+        _check_owned(os.fstat(fd), current, owner, "directory")
+        for part in directory.parts[1:]:
+            current = current / part
+            try:
+                child = os.open(part, os.O_RDONLY | os.O_DIRECTORY
+                                | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=fd)
+            except FileNotFoundError:
+                if allow_missing:
+                    return
+                raise ScratchError(f"directory {current} is missing") from None
+            except OSError as exc:
+                raise ScratchError(
+                    f"directory {current} is not a plain directory: {exc}") from exc
+            os.close(fd)
+            fd = child
+            _check_owned(os.fstat(fd), current, owner, "directory")
+    finally:
+        os.close(fd)
+
+
+def check_file_ancestry(path: Path, *, owner: int = 0) -> None:
+    """Root self-check: one plain owned file under an owned chain.
+
+    The leaf is lstat-checked, not opened: an execute-only helper is a
+    legitimate installation, and a link is not a regular file.
+    """
+    check_directory_chain(path.parent, owner=owner)
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ScratchError(f"file {path} is not a regular file")
+    _check_owned(info, path, owner, "file")
+
+
+def config_to_json(config: Config) -> dict[str, object]:
+    """Return the canonical configuration document."""
+    return {
+        "schema": CONFIG_SCHEMA, "image": str(config.image),
+        "mount": str(config.mount), "fs_uuid": config.fs_uuid,
+        "budget_bytes": config.budget_bytes, "uid": config.uid,
+        "state_dir": str(config.state_dir), "coordinator": config.coordinator,
+        "lane_quota_bytes": config.lane_quota_bytes,
+        "max_lifetime_seconds": config.max_lifetime_seconds,
+        "quota_mode": config.quota_mode,
+    }
+
+
 def parse_config(value: object) -> Config:
     """Validate configuration strictly; unknown fields and raised caps refuse."""
     if not isinstance(value, dict):
@@ -99,8 +214,10 @@ def parse_config(value: object) -> Config:
 
     def path(name: str) -> Path:
         raw = value.get(name)
-        if not isinstance(raw, str) or not Path(raw).is_absolute():
-            raise ScratchError(f"config {name} must be an absolute path")
+        if not isinstance(raw, str) or not Path(raw).is_absolute() \
+                or ".." in Path(raw).parts or "\0" in raw:
+            raise ScratchError(
+                f"config {name} must be an absolute path with no '..'")
         return Path(raw)
 
     def integer(name: str, low: int, high: int, default: int | None = None) -> int:
@@ -120,8 +237,10 @@ def parse_config(value: object) -> Config:
     quota_mode = value.get("quota_mode", "simple")
     if quota_mode not in ("simple", "full"):
         raise ScratchError("config quota_mode must be simple or full")
+    image, mount = path("image"), path("mount")
+    validate_config_paths(image, mount)
     return Config(
-        image=path("image"), mount=path("mount"), state_dir=path("state_dir"),
+        image=image, mount=mount, state_dir=path("state_dir"),
         budget_bytes=integer("budget_bytes", MIN_QUOTA_BYTES, 64 * 1024**4),
         uid=integer("uid", 1, 2**31 - 1),
         lane_quota_bytes=integer(
@@ -134,17 +253,34 @@ def parse_config(value: object) -> Config:
     )
 
 
-def load_config(path: Path = CONFIG_PATH, *, require_root: bool = False) -> Config:
-    """Read configuration; the helper additionally requires a root-owned file."""
+def load_config(path: Path = CONFIG_PATH, *, require_root: bool = False,
+                chain_owner: int = 0) -> Config:
+    """Read configuration through O_NOFOLLOW, bounded, fstat-checked.
+
+    The helper additionally requires a root-owned parent chain: every
+    directory from / to the configuration directory, opened component by
+    component with O_NOFOLLOW, plus a root-owned plain file.
+    """
+    if require_root:
+        check_directory_chain(path.parent, owner=chain_owner)
     try:
-        info = path.lstat()
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     except OSError as exc:
         raise ScratchError(f"no configuration at {path}: {exc}; run agent-scratch init") from exc
-    if require_root and (info.st_uid != 0 or info.st_mode & 0o022 or not path.is_file()):
-        raise ScratchError(f"configuration {path} must be a root-owned file, not group/other writable")
     try:
-        return parse_config(json.loads(path.read_text(encoding="utf-8")))
-    except (OSError, ValueError) as exc:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > CONFIG_LIMIT:
+            raise ScratchError(f"configuration {path} must be a plain file of at most 64KiB")
+        if require_root:
+            _check_owned(info, path, chain_owner, "configuration")
+        data = os.read(fd, CONFIG_LIMIT + 1)
+    finally:
+        os.close(fd)
+    if len(data) > CONFIG_LIMIT:
+        raise ScratchError(f"configuration {path} exceeds 64KiB")
+    try:
+        return parse_config(loads_json(data))
+    except (ValueError, RecursionError) as exc:
         raise ScratchError(f"cannot read configuration {path}: {exc}") from exc
 
 
@@ -243,6 +379,16 @@ class Reservation:
         }
 
 
+def metadata_text(reservation: Reservation) -> str:
+    """Encode metadata, refusing a record the reader would call oversize."""
+    text = json.dumps(reservation.to_json(), indent=1, sort_keys=True) + "\n"
+    if len(text.encode("utf-8")) > METADATA_LIMIT:
+        raise ScratchError(
+            "metadata would exceed 64KiB; refusing to write a record "
+            "that would read back unreadable")
+    return text
+
+
 def _field_int(value: Mapping[str, object], name: str, low: int, high: int) -> int:
     raw = value.get(name)
     if not _is_int(raw) or not low <= int(raw) <= high:
@@ -284,22 +430,24 @@ def reservation_from_json(value: object, expected_name: str) -> Reservation:
     if not _OWNER.match(owner):
         raise ScratchError("metadata owner is not an agent name")
     renewals_raw, warnings_raw = value.get("renewals"), value.get("warnings")
-    if not isinstance(renewals_raw, list) or len(renewals_raw) > 1000:
-        raise ScratchError("metadata renewals must be a list of at most 1000")
-    if not isinstance(warnings_raw, list) or len(warnings_raw) > 1000:
-        raise ScratchError("metadata warnings must be a list of at most 1000")
+    if not isinstance(renewals_raw, list) or len(renewals_raw) > MAX_RENEWALS:
+        raise ScratchError(f"metadata renewals must be a list of at most {MAX_RENEWALS}")
+    if not isinstance(warnings_raw, list) or len(warnings_raw) > MAX_WARNINGS:
+        raise ScratchError(f"metadata warnings must be a list of at most {MAX_WARNINGS}")
     renewals: list[Renewal] = []
     for item in renewals_raw:
         if not isinstance(item, dict) or set(item) != {
                 "at", "previous_expires_at", "expires_at", "ttl_seconds", "reason"}:
             raise ScratchError("metadata renewal has wrong fields")
         reason = item.get("reason")
-        if reason is not None and not isinstance(reason, str):
-            raise ScratchError("metadata renewal reason must be a string or null")
+        if reason is not None:
+            if not isinstance(reason, str):
+                raise ScratchError("metadata renewal reason must be a string or null")
+            _check_text(reason, "reason", 500, one_line=True)
         renewals.append(Renewal(
-            _field_int(item, "at", 0, 2**62),
-            _field_int(item, "previous_expires_at", 0, 2**62),
-            _field_int(item, "expires_at", 0, 2**62),
+            _field_int(item, "at", 0, MAX_EPOCH),
+            _field_int(item, "previous_expires_at", 0, MAX_EPOCH),
+            _field_int(item, "expires_at", 0, MAX_EPOCH),
             _field_int(item, "ttl_seconds", MIN_TTL_SECONDS, MAX_TTL_SECONDS),
             reason))
     warnings: list[Warning] = []
@@ -313,9 +461,13 @@ def reservation_from_json(value: object, expected_name: str) -> Reservation:
         via = _field_str(item, "via")
         if via not in ("owner", "coordinator"):
             raise ScratchError("metadata warning via must be owner or coordinator")
+        to = _field_str(item, "to")
+        if not _OWNER.match(to):
+            raise ScratchError("metadata warning to is not an agent name")
+        if via == "owner" and to != owner:
+            raise ScratchError("metadata warning via owner must name the owner")
         warnings.append(Warning(
-            threshold, _field_int(item, "sent_at", 0, 2**62),
-            _field_str(item, "to"), via))
+            threshold, _field_int(item, "sent_at", 0, MAX_EPOCH), to, via))
     result = Reservation(
         name=name, uuid=ident,
         purpose=_check_text(_field_str(value, "purpose"), "purpose", 160, one_line=True),
@@ -323,8 +475,8 @@ def reservation_from_json(value: object, expected_name: str) -> Reservation:
         lane=_check_text(_field_str(value, "lane"), "lane", 128, one_line=True),
         readme=_check_text(_field_str(value, "readme"), "readme", 2000),
         uid=_field_int(value, "uid", 1, 2**31 - 1),
-        created_at=_field_int(value, "created_at", 0, 2**62),
-        expires_at=_field_int(value, "expires_at", 0, 2**62),
+        created_at=_field_int(value, "created_at", 0, MAX_EPOCH),
+        expires_at=_field_int(value, "expires_at", 0, MAX_EPOCH),
         ttl_seconds=_field_int(value, "ttl_seconds", MIN_TTL_SECONDS, MAX_TTL_SECONDS),
         quota_bytes=_field_int(value, "quota_bytes", MIN_QUOTA_BYTES, MAX_QUOTA_BYTES),
         renewals=tuple(renewals), warnings=tuple(warnings))
@@ -332,6 +484,28 @@ def reservation_from_json(value: object, expected_name: str) -> Reservation:
         raise ScratchError("metadata expires_at must be after created_at")
     if result.expires_at - result.created_at > COMPILED_MAX_LIFETIME_SECONDS:
         raise ScratchError("metadata expiry exceeds the compiled cumulative lifetime cap")
+    # The history must be the grant: no orphan expiry a writer invented.
+    if len({w.threshold_seconds for w in result.warnings}) != len(result.warnings):
+        raise ScratchError("metadata warning thresholds must be unique")
+    if any(w.sent_at < result.created_at for w in result.warnings):
+        raise ScratchError("metadata warning predates creation")
+    previous: int | None = None
+    for renewal in result.renewals:
+        if renewal.at < result.created_at \
+                or renewal.expires_at != renewal.at + renewal.ttl_seconds \
+                or renewal.expires_at - result.created_at \
+                > COMPILED_MAX_LIFETIME_SECONDS \
+                or (previous is not None
+                    and renewal.previous_expires_at != previous):
+            raise ScratchError("metadata renewal history is inconsistent")
+        previous = renewal.expires_at
+    if result.renewals:
+        if result.expires_at != result.renewals[-1].expires_at \
+                or result.ttl_seconds != result.renewals[-1].ttl_seconds:
+            raise ScratchError("metadata expiry does not match its last renewal")
+    elif result.expires_at != result.created_at + result.ttl_seconds:
+        raise ScratchError("metadata expiry does not match its grant")
+    metadata_text(result)
     return result
 
 
@@ -367,14 +541,17 @@ class Entry:
 
 def _read_metadata(shell: Path, name: str) -> Reservation:
     path = shell / "reservation.json"
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     try:
-        if os.fstat(fd).st_size > METADATA_LIMIT:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            raise ScratchError("metadata is not a regular file")
+        if info.st_size > METADATA_LIMIT:
             raise ScratchError("metadata exceeds 64KiB")
         data = os.read(fd, METADATA_LIMIT + 1)
     finally:
         os.close(fd)
-    return reservation_from_json(json.loads(data.decode("utf-8")), name)
+    return reservation_from_json(loads_json(data), name)
 
 
 def read_entries(mount: Path, qgroups: Mapping[str, int] | None = None) -> tuple[Entry, ...]:
@@ -393,7 +570,7 @@ def read_entries(mount: Path, qgroups: Mapping[str, int] | None = None) -> tuple
             # A blank or absent owner is its own remedy, not generic damage.
             raw = child / "reservation.json"
             if raw.is_file() and not raw.is_symlink() and raw.stat().st_size <= METADATA_LIMIT:
-                parsed = json.loads(raw.read_text(encoding="utf-8"))
+                parsed = loads_json(raw.read_bytes())
                 if isinstance(parsed, dict) and not parsed.get("owner"):
                     entries.append(Entry(name, "unowned", "metadata owner is blank",
                                          qgroup_bytes=size))
@@ -448,6 +625,10 @@ def renew_reservation(
     """Return a renewed record, or refuse a cap."""
     if not MIN_TTL_SECONDS <= ttl_seconds <= MAX_TTL_SECONDS:
         raise ScratchError("TTL is outside 4h to 30d per grant")
+    if len(old.renewals) >= MAX_RENEWALS:
+        raise ScratchError(
+            f"renewal refused: {MAX_RENEWALS} renewals already recorded; "
+            "release and create a fresh reservation")
     expires = now + ttl_seconds  # from now, never added to the old expiry
     if expires - old.created_at > config.max_lifetime_seconds:
         raise ScratchError(
@@ -455,18 +636,59 @@ def renew_reservation(
             f"of {config.max_lifetime_seconds} seconds from creation")
     if reason is not None:
         _check_text(reason, "reason", 500, one_line=True)
-    return replace(
+    updated = replace(
         old, expires_at=expires, ttl_seconds=ttl_seconds, warnings=(),
         renewals=(*old.renewals, Renewal(now, old.expires_at, expires, ttl_seconds, reason)))
+    # Round-trip through the strict reader (count, consistency, and the
+    # 64KiB limit) so a writer can never leave an unreadable authority.
+    return reservation_from_json(updated.to_json(), old.name)
 
 
 def stamp_warnings(
-    old: Reservation, thresholds: Sequence[int], now: int, to: str, via: str
+    old: Reservation, thresholds: Sequence[int], now: int, to: str, via: str,
+    coordinator: str | None = None,
 ) -> Reservation:
-    """Return a record with warning stamps."""
-    kept = tuple(w for w in old.warnings if w.threshold_seconds not in thresholds)
-    return replace(old, warnings=kept + tuple(
-        Warning(t, now, to, via) for t in thresholds))
+    """Return a record with warning stamps, round-tripped before writing.
+
+    ``to`` and ``via`` must agree with the reservation and configuration:
+    an owner stamp names the owner, a coordinator stamp names the one
+    configured coordinator. Thresholds are the two warning thresholds or
+    the missed-warning stamp, each once.
+    """
+    wanted = tuple(dict.fromkeys(thresholds))
+    if not wanted or any(t not in (*WARNING_THRESHOLDS, 0) for t in wanted):
+        raise ScratchError("warning thresholds must be 24h, 1h, or expiry")
+    if 0 in wanted and now < old.expires_at:
+        raise ScratchError("the missed-warning stamp is only for expired data")
+    if via == "owner" and to != old.owner:
+        raise ScratchError("warning via owner must name the reservation owner")
+    if via == "coordinator" and (coordinator is None or to != coordinator):
+        raise ScratchError("warning via coordinator must name the configured coordinator")
+    if via not in ("owner", "coordinator"):
+        raise ScratchError("warning via must be owner or coordinator")
+    kept = tuple(w for w in old.warnings if w.threshold_seconds not in wanted)
+    updated = replace(old, warnings=kept + tuple(
+        Warning(t, now, to, via) for t in wanted))
+    return reservation_from_json(updated.to_json(), old.name)
+
+
+def missed_warning_deferral(reservation: Reservation, now: int) -> str | None:
+    """Why an expired deletion must wait, from metadata stamps alone.
+
+    A warning delivered before expiry clears deletion. Otherwise the
+    earliest post-expiry stamp buys 24 hours, and no stamp at all never
+    clears it. The helper calls this too, so a direct expired delete
+    cannot skip the reaper's deferral.
+    """
+    r = reservation
+    if any(w.sent_at < r.expires_at for w in r.warnings):
+        return None
+    if not r.warnings:
+        return "expired without a delivered warning; warn and defer 24h"
+    until = min(w.sent_at for w in r.warnings) + MISSED_WARNING_DEFERRAL_SECONDS
+    if now < until:
+        return f"missed-warning deferral until {iso(until)}"
+    return None
 
 
 def _fsync_dir(path: Path) -> None:
@@ -477,16 +699,27 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _write_atomic(path: Path, text: str) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o444)
+def write_atomic(path: Path, text: str, mode: int = 0o444) -> None:
+    """Replace one file from an O_EXCL temporary; never follow a link."""
+    if path.is_symlink():
+        raise ScratchError(f"refusing to rewrite symlink {path}")
+    fd, raw = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.",
+                               suffix=".tmp")
+    tmp = Path(raw)
     try:
         os.write(fd, text.encode("utf-8"))
+        os.fchmod(fd, mode)
         os.fsync(fd)
-    finally:
         os.close(fd)
-    os.chmod(tmp, 0o444)
-    os.replace(tmp, path)
+        fd = -1
+        if path.is_symlink():
+            raise ScratchError(f"refusing to rewrite symlink {path}")
+        os.replace(tmp, path)
+        _fsync_dir(path.parent)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        tmp.unlink(missing_ok=True)
 
 
 def render_readme(r: Reservation) -> str:
@@ -500,10 +733,10 @@ def render_readme(r: Reservation) -> str:
 
 
 def write_metadata(shell: Path, r: Reservation) -> None:
-    """Atomically write metadata and README."""
-    _write_atomic(shell / "reservation.json",
-                  json.dumps(r.to_json(), indent=1, sort_keys=True) + "\n")
-    _write_atomic(shell / "README.md", render_readme(r))
+    """Atomically write metadata and README, inside the read limit."""
+    reservation_from_json(r.to_json(), r.name)
+    write_atomic(shell / "reservation.json", metadata_text(r))
+    write_atomic(shell / "README.md", render_readme(r))
     _fsync_dir(shell)
 
 
@@ -512,14 +745,50 @@ def iso(epoch: int) -> str:
     return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+@dataclass(frozen=True)
+class MountRow:
+    """One mountinfo row: device, filesystem root, mount point, type."""
+
+    device: str
+    root: str
+    mountpoint: str
+    fstype: str
+    options: str = ""
+
+
+def _unescape_proc(value: str) -> str:
+    return re.sub(r"\\([0-7]{3})",
+                  lambda m: chr(int(m.group(1), 8)), value)
+
+
+def parse_mountinfo_rows(text: str) -> tuple[MountRow, ...]:
+    """Parse mountinfo, unescaping octal path escapes."""
+    rows: list[MountRow] = []
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) < 8 or "-" not in fields:
+            continue
+        sep = fields.index("-")
+        if sep < 6 or sep + 1 >= len(fields):
+            continue
+        rows.append(MountRow(
+            device=fields[2], root=_unescape_proc(fields[3]),
+            mountpoint=_unescape_proc(fields[4]), fstype=fields[sep + 1],
+            options=fields[5]))
+    return tuple(rows)
+
+
 def parse_mountinfo(text: str, mount: Path) -> str | None:
     """Filesystem type of the topmost mount at ``mount``, or None."""
     found: str | None = None
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) > 6 and fields[4] == str(mount) and "-" in fields:
-            found = fields[fields.index("-") + 1]
+    for row in parse_mountinfo_rows(text):
+        if row.mountpoint == str(mount):
+            found = row.fstype
     return found
+
+
+def _under(value: str, target: str) -> bool:
+    return value == target or value.startswith(target.rstrip("/") + "/")
 
 class Backend(Protocol):
     """Privileged operations. Every method re-reads and re-validates."""
@@ -556,29 +825,100 @@ class Backend(Protocol):
         ...
 
 
-def proc_in_use(path: Path, proc: Path = Path("/proc")) -> list[str]:
-    """Open-file and cwd evidence under ``path``; absence of /proc blocks."""
+def proc_in_use(path: Path, proc: Path = Path("/proc"), *,
+                strict: bool = False) -> list[str]:
+    """Evidence a reservation shell is in use; absence of /proc blocks.
+
+    Every process is checked for open files (``fd``), ``cwd``, ``exe``,
+    chroot ``root``, memory-``maps`` pathnames, and ``mountinfo`` mounts
+    at or under the shell or bind mounts of anything inside it. A bind
+    is recognised by the scratch filesystem device and its root inside
+    that filesystem, taken from the caller's own mount table, so a
+    container that sees only the bound work directory still counts.
+
+    Vanishing processes are ignored. With ``strict`` (the root helper),
+    a process whose evidence cannot be read is itself evidence: root
+    can read every task, so unreadable means the negative is unproven.
+    The unprivileged client leaves ``strict`` off, because other users'
+    tasks are routinely unreadable there and the helper re-checks.
+    """
     target = str(path)
     try:
-        pids = [p for p in proc.iterdir() if p.name.isdigit()]
+        pids = sorted((p for p in proc.iterdir() if p.name.isdigit()),
+                      key=lambda p: int(p.name))
     except OSError:
         return ["proc-unavailable"]
     evidence: list[str] = []
+
+    def unreadable(pid: Path, kind: str, exc: OSError) -> None:
+        if strict and not isinstance(
+                exc, (FileNotFoundError, NotADirectoryError, ProcessLookupError)):
+            evidence.append(f"pid {pid.name} {kind} unreadable: {exc}")
+
+    def reference(rows: Sequence[MountRow]) -> MountRow | None:
+        found = [r for r in rows if r.mountpoint == str(path.parent)]
+        return found[-1] if found else None
+
+    own: MountRow | None = None
+    try:
+        own = reference(parse_mountinfo_rows(
+            (proc / "self" / "mountinfo").read_text(encoding="utf-8")))
+    except OSError:
+        own = None
     for pid in pids:
-        links = [pid / "cwd", pid / "exe"]
+        links = [(kind, pid / kind) for kind in ("cwd", "exe", "root")]
         try:
-            links += sorted((pid / "fd").iterdir())
-        except OSError:
-            pass  # another user's fd directory; the served uid's are readable
-        for link in links:
+            links += [(f"fd {link.name}", link)
+                      for link in sorted((pid / "fd").iterdir(),
+                                         key=lambda p: p.name)]
+        except OSError as exc:
+            unreadable(pid, "fd", exc)
+        for label, link in links:
             try:
                 dest = os.readlink(link).removesuffix(" (deleted)")
-            except OSError:
+            except OSError as exc:
+                unreadable(pid, label, exc)
                 continue
-            if dest == target or dest.startswith(target + "/"):
-                evidence.append(f"pid {pid.name} {link.name} {dest}")
-                break
-    return evidence
+            if _under(dest, target):
+                evidence.append(f"pid {pid.name} {label} {dest}")
+        try:
+            maps = (pid / "maps").read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            unreadable(pid, "maps", exc)
+            maps = ""
+        for line in maps.splitlines():
+            fields = line.split(None, 5)
+            if len(fields) == 6:
+                dest = _unescape_proc(
+                    fields[5].strip().removesuffix(" (deleted)"))
+                if _under(dest, target):
+                    evidence.append(f"pid {pid.name} maps {dest}")
+                    break
+        try:
+            rows = parse_mountinfo_rows(
+                (pid / "mountinfo").read_text(encoding="utf-8", errors="replace"))
+        except OSError as exc:
+            unreadable(pid, "mountinfo", exc)
+            rows = ()
+        ref = own or reference(rows)
+        for row in rows:
+            if _under(row.mountpoint, target):
+                evidence.append(
+                    f"pid {pid.name} mountinfo mount {row.mountpoint}")
+            elif ref is not None and row.device == ref.device and _under(
+                    row.root, (ref.root.rstrip("/") + "/" + path.name)
+                    if ref.root != "/" else "/" + path.name):
+                evidence.append(
+                    f"pid {pid.name} mountinfo bind {row.root} "
+                    f"on {row.mountpoint}")
+            elif ref is None and row.fstype == "btrfs" \
+                    and _under(row.root, "/" + path.name):
+                evidence.append(
+                    f"pid {pid.name} mountinfo bind {row.root} "
+                    f"on {row.mountpoint}")
+        if len(evidence) >= 32:
+            break
+    return evidence[:32]
 
 
 def agentctl_notify(agent: str, text: str) -> bool:
@@ -789,8 +1129,8 @@ class Service:
         """First-seen state outside the image; it can never change a TTL."""
         path = self.config.state_dir / "problems.json"
         try:
-            state = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-        except ValueError:
+            state = loads_json(path.read_bytes()) if path.is_file() else {}
+        except (ValueError, ScratchError):
             state = {}
         if not isinstance(state, dict):
             state = {}

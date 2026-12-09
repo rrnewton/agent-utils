@@ -1,38 +1,59 @@
 """The checking root helper. Installed root-owned; never run from a checkout.
 
-Fixed argv, one JSON request on stdin, no general path or command operation.
-Paths, budget, caps, and the one served uid come only from the root-owned
-configuration. The invoking user is ``SUDO_UID``. The helper's own clock
-decides expiry and stamps, so a caller cannot tell it the future. Delete
-re-reads metadata and checks name, UUID, and subvolume root before acting.
+Two fixed argv modes, one JSON request on stdin, no general path or
+command operation. No argument is the ordinary NOPASSWD mode and refuses
+force and init; the pinned ``force`` argument is the PASSWD mode and
+serves force_delete and init only. Paths, budget, caps, and the one
+served uid come only from the root-owned configuration. The invoking
+user is ``SUDO_UID``. The helper's own clock decides expiry and stamps,
+so a caller cannot tell it the future.
+
+Every mutation holds a root flock beside the configuration and writes a
+root audit log there, attempt and outcome. Delete re-reads metadata,
+checks name, UUID, and subvolume root, enforces the missed-warning
+deferral from the stamps for expired deletes, proves the shell is not
+in use in /proc, and deletes nested subvolumes confined, deepest first.
 """
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import pwd
 import re
+import stat
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
+from typing import Concatenate, ParamSpec
 
 from agent_scratch.backends import valid_entry
 from agent_scratch.core import (
     CONFIG_PATH,
     HELPER_VERSION,
+    MAX_NESTED_SUBVOLUMES,
     Config,
     ScratchError,
     check_admission,
+    check_directory_chain,
+    check_file_ancestry,
+    config_to_json,
     load_config,
+    loads_json,
+    missed_warning_deferral,
     parse_mountinfo,
+    proc_in_use,
     read_entries,
     renew_reservation,
     reservation_from_json,
     stamp_warnings,
     validate_name,
+    write_atomic,
     write_metadata,
 )
 
@@ -44,6 +65,7 @@ def btrfs_argv(op: str, *args: str) -> list[str]:
     table = {
         "subvolume_create": ["btrfs", "subvolume", "create"],
         "subvolume_delete": ["btrfs", "subvolume", "delete"],
+        "subvolume_list": ["btrfs", "subvolume", "list"],
         "qgroup_limit": ["btrfs", "qgroup", "limit"],
         "qgroup_show": ["btrfs", "qgroup", "show", "-re", "--raw"],
         "rootid": ["btrfs", "inspect-internal", "rootid"],
@@ -77,22 +99,128 @@ def parse_qgroups(text: str) -> dict[str, int]:
     return result
 
 
+def parse_subvolume_list(text: str) -> tuple[str, ...]:
+    """Paths relative to the top level; one unparsable line refuses all.
+
+    A subvolume name with a newline cannot be represented in this output,
+    so refusing is the confined answer, never a guessed delete.
+    """
+    paths: list[str] = []
+    for line in text.splitlines():
+        if not line:
+            continue
+        match = re.fullmatch(
+            r"ID [0-9]+ gen [0-9]+ top level [0-9]+ path (.+)", line)
+        if match is None:
+            raise ScratchError(f"unparsable btrfs subvolume list line {line!r}")
+        paths.append(match.group(1).removeprefix("<FS_TREE>/"))
+    return tuple(paths)
+
+
+_P = ParamSpec("_P")
+
+
+def _mutating(fn: Callable[Concatenate[RootHelper, _P], dict[str, object]]) \
+        -> Callable[Concatenate[RootHelper, _P], dict[str, object]]:
+    def wrapper(self: RootHelper, /, *args: _P.args,
+                **kwargs: _P.kwargs) -> dict[str, object]:
+        with self._locked():
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
+# Exact request fields per operation. A client clock, a claimed human,
+# or any other extra field is an unknown field and refuses.
+_REQUEST_FIELDS = {
+    "version": {"op"},
+    "qgroups": {"op"},
+    "init": {"op"},
+    "create": {"op", "reservation"},
+    "renew": {"op", "name", "uuid", "ttl_seconds", "reason"},
+    "stamp_warning": {"op", "name", "uuid", "thresholds", "to", "via"},
+    "delete": {"op", "name", "uuid", "expired_only"},
+    "force_delete": {"op", "name", "reason"},
+}
+_PRIVILEGED = frozenset({"force_delete", "init"})
+
+
 class RootHelper:
     """Checking root operations over the configured image."""
     def __init__(self, config: Config, config_path: Path = CONFIG_PATH,
-                 run: Runner = _run) -> None:
+                 run: Runner = _run, proc: Path = Path("/proc"),
+                 chain_owner: int = 0) -> None:
         self.config, self.config_path, self.run = config, config_path, run
+        self.proc, self.chain_owner = proc, chain_owner
+        self._lock_depth = 0
+
+    def _check_chain(self, directory: Path, *,
+                     allow_missing: bool = False) -> None:
+        check_directory_chain(directory, owner=self.chain_owner,
+                              allow_missing=allow_missing)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """One root flock beside the configuration, for every mutation."""
+        if self._lock_depth:
+            self._lock_depth += 1
+            try:
+                yield
+            finally:
+                self._lock_depth -= 1
+            return
+        path = self.config_path.parent / "mutation.lock"
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
+                     | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise ScratchError(f"mutation lock {path} is not an owned plain file")
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            self._lock_depth = 1
+            yield
+        finally:
+            self._lock_depth = 0
+            os.close(fd)
+
+    def _audit(self, row: Mapping[str, object]) -> None:
+        """Append one root audit row beside the configuration, fsynced."""
+        path = self.config_path.parent / "audit.jsonl"
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND
+                     | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid():
+                raise ScratchError(f"audit log {path} is not an owned plain file")
+            os.fchmod(fd, 0o600)
+            os.write(fd, (json.dumps(dict(row), sort_keys=True) + "\n")
+                     .encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def _refuse_in_use(self, shell: Path) -> None:
+        evidence = proc_in_use(shell, self.proc, strict=True)
+        if evidence:
+            raise ScratchError(
+                f"reservation {shell.name} is in use ({'; '.join(evidence)})")
+
+    def _filesystem_bytes(self) -> int:
+        info = os.statvfs(self.config.mount)
+        return info.f_blocks * info.f_frsize
 
     def _verify_mount(self) -> None:
         cfg = self.config
         if cfg.fs_uuid is None:
             raise ScratchError("configuration has no fs_uuid; run init --apply first")
+        self._check_chain(cfg.mount.parent)
         if cfg.mount.is_symlink() or not cfg.mount.is_dir():
             raise ScratchError(f"mount {cfg.mount} is missing")
         fd = os.open(cfg.mount, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
         os.close(fd)
         fstype = parse_mountinfo(
-            Path("/proc/self/mountinfo").read_text(encoding="utf-8"), cfg.mount)
+            (self.proc / "self" / "mountinfo").read_text(encoding="utf-8"),
+            cfg.mount)
         if fstype != "btrfs":
             raise ScratchError(
                 f"{cfg.mount} is not a btrfs mount (got {fstype!r}); refusing "
@@ -112,12 +240,67 @@ class RootHelper:
                     result[child.name] = by_rootid[rootid]
         return result
 
+    @staticmethod
+    def _is_subvolume_root(path: Path) -> bool:
+        try:
+            info = path.lstat()
+        except OSError:
+            return False
+        return stat.S_ISDIR(info.st_mode) and info.st_ino == 256
+
     def _subvolume(self, name: str) -> Path:
         shell = self.config.mount / validate_name(name)
-        if shell.is_symlink() or not shell.is_dir() or shell.stat().st_ino != 256:
+        if not self._is_subvolume_root(shell):
             raise ScratchError(f"{name} is not a btrfs subvolume root")
         return shell
 
+    def _confined(self, parts: Sequence[str]) -> Path:
+        """One listed subvolume, proven under the mount with no link."""
+        current = self.config.mount
+        for part in parts:
+            current = current / part
+            info = current.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ScratchError(
+                    f"nested subvolume path {current} crosses a link or "
+                    "non-directory; refusing the whole delete")
+        if not self._is_subvolume_root(current):
+            raise ScratchError(f"nested path {current} is not a subvolume root")
+        return current
+
+    def _delete_confined(self, shell: Path) -> None:
+        """Delete nested subvolumes confined and deepest first, then shell.
+
+        The btrfs list is the census. Entries outside this shell are not
+        this reservation's; an entry spelled under it with ``..``, an
+        empty component, a link in the chain, or no subvolume root
+        refuses the whole delete before anything is removed.
+        """
+        listed = parse_subvolume_list(
+            self.run(btrfs_argv("subvolume_list", str(self.config.mount))))
+        nested: list[tuple[str, ...]] = []
+        for raw in listed:
+            if raw == shell.name or not raw.startswith(shell.name + "/"):
+                continue
+            parts = tuple(raw.split("/"))
+            if any(part in ("", ".", "..") for part in parts):
+                raise ScratchError(
+                    f"nested subvolume {raw!r} is not confined to {shell.name}")
+            nested.append(parts)
+        if len(nested) != len(set(nested)):
+            raise ScratchError("btrfs subvolume list repeats a nested path")
+        if len(nested) > MAX_NESTED_SUBVOLUMES:
+            raise ScratchError(
+                f"more than {MAX_NESTED_SUBVOLUMES} nested subvolumes; "
+                "a human must inspect this reservation first")
+        ordered = sorted(nested, key=lambda p: (-len(p), p))
+        targets = [self._confined(parts) for parts in ordered]
+        for parts, target in zip(ordered, targets, strict=True):
+            self._confined(parts)  # prove it again at the moment of use
+            self.run(btrfs_argv("subvolume_delete", str(target)))
+        self.run(btrfs_argv("subvolume_delete", str(shell)))
+
+    @_mutating
     def create(self, value: object, now: int) -> dict[str, object]:
         """Create one reservation after re-validation."""
         if not isinstance(value, dict) or not isinstance(value.get("name"), str):
@@ -128,7 +311,13 @@ class RootHelper:
         if abs(r.created_at - now) > 600:
             raise ScratchError("new reservation creation time is not close to the helper clock")
         self._verify_mount()
-        check_admission(self.config, read_entries(self.config.mount, self._qgroups()), r)
+        # Admission fits the smaller of the configured budget and the
+        # filesystem statvfs actually reports, never the spelling alone.
+        budget = min(self.config.budget_bytes, self._filesystem_bytes())
+        if budget <= 0:
+            raise ScratchError("scratch filesystem reports no size; refusing creation")
+        check_admission(replace(self.config, budget_bytes=budget),
+                        read_entries(self.config.mount, self._qgroups()), r)
         shell = self.config.mount / r.name
         if shell.exists() or shell.is_symlink():
             raise ScratchError(f"reservation {r.name} already exists")
@@ -151,6 +340,7 @@ class RootHelper:
             raise
         return {"reservation": r.to_json()}
 
+    @_mutating
     def renew(self, req: Mapping[str, object], now: int) -> dict[str, object]:
         """Renew one reservation after re-validation."""
         self._verify_mount()
@@ -168,6 +358,7 @@ class RootHelper:
         write_metadata(self.config.mount / name, updated)
         return {"reservation": updated.to_json()}
 
+    @_mutating
     def stamp(self, req: Mapping[str, object], now: int) -> dict[str, object]:
         """Stamp delivered warnings after re-validation."""
         self._verify_mount()
@@ -179,25 +370,32 @@ class RootHelper:
             raise ScratchError("thresholds must be a non-empty integer list")
         updated = stamp_warnings(
             valid_entry(self.config.mount, name, _str(req, "uuid")),
-            [int(t) for t in thresholds], now, _str(req, "to"), _str(req, "via"))
-        # Re-validate the stamped record before it becomes authority.
-        reservation_from_json(updated.to_json(), name)
+            [int(t) for t in thresholds], now, _str(req, "to"), _str(req, "via"),
+            coordinator=self.config.coordinator)
         write_metadata(self.config.mount / name, updated)
         return {"reservation": updated.to_json()}
 
+    @_mutating
     def delete(self, req: Mapping[str, object], now: int) -> dict[str, object]:
         """Delete one reservation after re-validation."""
         self._verify_mount()
         name = _str(req, "name")
         shell = self._subvolume(name)
         r = valid_entry(self.config.mount, name, _str(req, "uuid"))
-        if req.get("expired_only") is True and now < r.expires_at:
+        expired_only = req.get("expired_only")
+        if not isinstance(expired_only, bool):
+            raise ScratchError("expired_only must be a boolean")
+        if expired_only and now < r.expires_at:
             raise ScratchError(f"reservation {name} has not expired by the helper clock")
-        # One delete, no recursive flag: a nested subvolume refuses here and
-        # is reported by the caller, never dismantled by guesswork.
-        self.run(btrfs_argv("subvolume_delete", str(shell)))
+        if expired_only and (reason := missed_warning_deferral(r, now)):
+            raise ScratchError(f"reservation {name}: {reason}")
+        # In use blocks every delete, expired or ordinary release alike:
+        # the client scan is advice, this root scan is the authority.
+        self._refuse_in_use(shell)
+        self._delete_confined(shell)
         return {"deleted": name}
 
+    @_mutating
     def force_delete(self, req: Mapping[str, object]) -> dict[str, object]:
         """Force-delete one problem entry."""
         self._verify_mount()
@@ -205,30 +403,44 @@ class RootHelper:
         reason = _str(req, "reason")
         if not reason.strip():
             raise ScratchError("force-release needs a reason")
+        if len(reason) > 500 or "\n" in reason or "\r" in reason:
+            raise ScratchError("force-release reason must be one line of at most 500 characters")
         entry = next((e for e in read_entries(self.config.mount, self._qgroups())
                       if e.name == name), None)
         if entry is None or entry.status in ("valid", "foreign"):
             raise ScratchError(f"force-release refuses {name}: "
                                f"{entry.status if entry else 'missing'}")
-        self.run(btrfs_argv("subvolume_delete", str(self._subvolume(name))))
+        shell = self._subvolume(name)
+        self._refuse_in_use(shell)
+        self._delete_confined(shell)
         return {"deleted": name, "status": entry.status}
 
+    @_mutating
     def init(self) -> dict[str, object]:
         """Provision a fresh dedicated image. No overwrite, no non-empty mount.
 
-        Untested against a real kernel in this slice: the gated root tests in
-        the user guide must run before enablement.
+        Untested against a real kernel in this slice: the gated root proof
+        script in the user guide must run before enablement. The mount
+        spelling is one direct child of /mnt and the image is outside
+        system trees (both proven when configuration was parsed); here
+        both parent chains must be root-owned, with no link.
         """
         cfg = self.config
         if cfg.fs_uuid is not None or cfg.image.exists() or cfg.image.is_symlink():
             raise ScratchError("init refuses: image or fs_uuid already exists")
+        self._check_chain(cfg.image.parent, allow_missing=True)
+        self._check_chain(cfg.mount.parent)
+        if self.config_path.is_symlink() or not self.config_path.is_file():
+            raise ScratchError("init refuses: configuration is not a plain file")
         if cfg.mount.exists() and (cfg.mount.is_symlink() or not cfg.mount.is_dir()
                                    or any(cfg.mount.iterdir())):
             raise ScratchError("init refuses: mount point is not an empty directory")
-        if parse_mountinfo(Path("/proc/self/mountinfo").read_text(encoding="utf-8"),
-                           cfg.mount) is not None:
+        if parse_mountinfo(
+                (self.proc / "self" / "mountinfo").read_text(encoding="utf-8"),
+                cfg.mount) is not None:
             raise ScratchError("init refuses: mount point is already mounted")
         cfg.image.parent.mkdir(parents=True, exist_ok=True)
+        self._check_chain(cfg.image.parent)
         fd = os.open(cfg.image, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         os.close(fd)
         mounted = False
@@ -239,7 +451,11 @@ class RootHelper:
             self.run(["mkfs.btrfs", "-f", "-m", "single", "-d", "single",
                       "-L", "agent-scratch", str(cfg.image)])
             cfg.mount.mkdir(parents=True, exist_ok=True)
-            self.run(["mount", "-o", "loop,compress=zstd:3,noatime",
+            self._check_chain(cfg.mount.parent)
+            if cfg.mount.is_symlink() or not cfg.mount.is_dir():
+                raise ScratchError("init refuses: mount point is not a plain directory")
+            self.run(["mount", "-o",
+                      "loop,compress=zstd:3,noatime,nosuid,nodev",
                       str(cfg.image), str(cfg.mount)])
             mounted = True
             self.run(btrfs_argv(
@@ -250,15 +466,12 @@ class RootHelper:
             match = re.search(r"uuid:\s*(\S+)", shown)
             if match is None:
                 raise ScratchError("could not read the new filesystem UUID")
-            raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-            if not isinstance(raw, dict):
-                raise ScratchError("configuration is not an object")
-            raw["fs_uuid"] = match.group(1)
-            tmp = self.config_path.with_name(self.config_path.name + ".tmp")
-            tmp.write_text(json.dumps(raw, indent=1, sort_keys=True) + "\n",
-                           encoding="utf-8")
-            os.chmod(tmp, 0o644)
-            os.replace(tmp, self.config_path)
+            # Canonical rewrite of the parsed configuration, from an
+            # O_EXCL temporary, refusing a symlink at the target.
+            updated = replace(cfg, fs_uuid=match.group(1))
+            write_atomic(self.config_path,
+                         json.dumps(config_to_json(updated), indent=1,
+                                    sort_keys=True) + "\n", 0o644)
             return {"fs_uuid": match.group(1), "mount": str(cfg.mount)}
         except BaseException:
             if mounted:
@@ -266,44 +479,98 @@ class RootHelper:
             cfg.image.unlink(missing_ok=True)
             raise
 
-    def handle(self, req: Mapping[str, object], now: int) -> dict[str, object]:
-        """Dispatch one validated helper request."""
+    def handle(self, req: Mapping[str, object], now: int,
+               mode: str = "ordinary") -> dict[str, object]:
+        """Dispatch one validated request in its authorisation mode."""
+        if mode not in ("ordinary", "force"):
+            raise ScratchError(f"unknown helper mode {mode!r}")
         op = req.get("op")
+        if not isinstance(op, str) or op not in _REQUEST_FIELDS:
+            raise ScratchError(f"unknown helper operation {op!r}")
+        if set(req) != _REQUEST_FIELDS[op]:
+            raise ScratchError(
+                f"helper {op} fields must be exactly "
+                f"{sorted(_REQUEST_FIELDS[op])}, got {sorted(req)}")
+        if mode == "ordinary" and op in _PRIVILEGED:
+            raise ScratchError(
+                f"helper {op} needs the passworded force mode; the "
+                "no-argument mode refuses it")
+        if mode == "force" and op not in _PRIVILEGED:
+            raise ScratchError("helper force mode serves force_delete and init only")
         if op == "version":
             return {"version": HELPER_VERSION}
-        if op == "init":
-            return self.init()
         if op == "qgroups":
             self._verify_mount()
             return {"qgroup_bytes": self._qgroups()}
-        if op == "create":
-            return self.create(req.get("reservation"), now)
-        if op == "renew":
-            return self.renew(req, now)
-        if op == "stamp_warning":
-            return self.stamp(req, now)
-        if op == "delete":
-            return self.delete(req, now)
-        if op == "force_delete":
-            return self.force_delete(req)
-        raise ScratchError(f"unknown helper operation {op!r}")
+        with self._locked():
+            row: dict[str, object] = {
+                "event": "helper_mutation", "phase": "attempt",
+                "at": now, "op": op, "uid": self.config.uid, "mode": mode}
+            for key in ("name", "uuid", "expired_only"):
+                if key in req and isinstance(req[key], (str, bool)):
+                    row[key] = req[key]
+            if isinstance(req.get("reason"), str):
+                row["reason"] = str(req["reason"])[:500]
+            reservation = req.get("reservation")
+            if isinstance(reservation, dict) \
+                    and isinstance(reservation.get("name"), str):
+                row["name"] = str(reservation["name"])[:48]
+            self._audit(row)
+            try:
+                if op == "init":
+                    result = self.init()
+                elif op == "create":
+                    result = self.create(req.get("reservation"), now)
+                elif op == "renew":
+                    result = self.renew(req, now)
+                elif op == "stamp_warning":
+                    result = self.stamp(req, now)
+                elif op == "delete":
+                    result = self.delete(req, now)
+                else:
+                    result = self.force_delete(req)
+            except BaseException as exc:
+                self._audit({**row, "phase": "refused", "error": str(exc)[:500]})
+                raise
+            self._audit({**row, "phase": "ok",
+                         **{k: result[k] for k in
+                            ("deleted", "status", "fs_uuid") if k in result}})
+            return result
+
+
+def helper_mode(argv: Sequence[str]) -> str:
+    """Fixed argv: no argument is ordinary, ``force`` is passworded."""
+    if not argv:
+        return "ordinary"
+    if list(argv) == ["force"]:
+        return "force"
+    raise ScratchError("helper takes no argument, or the pinned force argument")
 
 
 def run_helper() -> int:
     """Installed entry: root only, served SUDO_UID only, helper clock only."""
     try:
+        mode = helper_mode(sys.argv[1:])
         if os.geteuid() != 0:
             raise ScratchError("agent-scratch helper must run as root")
+        # Ancestry self-check: the running code and the invoked helper
+        # must be plain root-owned files under root-owned chains, so a
+        # checkout or user-writable copy can never be the root copy.
+        check_file_ancestry(Path(__file__).resolve())
+        if sys.argv[0]:
+            check_file_ancestry(Path(sys.argv[0]).resolve())
+        os.chdir("/")  # the helper's own cwd is never in-use evidence
         config = load_config(CONFIG_PATH, require_root=True)
         if os.environ.get("SUDO_UID") != str(config.uid):
             raise ScratchError("SUDO_UID is not the configured served uid")
         data = sys.stdin.read(64 * 1024 + 1)
         if len(data) > 64 * 1024:
             raise ScratchError("helper request exceeds 64KiB")
-        request = json.loads(data)
+        request = loads_json(data)
         if not isinstance(request, dict):
             raise ScratchError("helper request must be an object")
-        print(json.dumps(RootHelper(config).handle(request, int(time.time()))))
+        print(json.dumps(RootHelper(config).handle(
+            request, int(time.time()), mode)))
         return 0
     except (ScratchError, OSError, ValueError) as exc:
         print(f"agent-scratch-helper: {exc}", file=sys.stderr)

@@ -27,18 +27,35 @@ passwordless sudo can bypass the helper entirely. Ordinary writes to the
 image root or a reservation root fail, and every tool mutation goes
 through one checking root helper. The helper reads paths, budget, caps,
 and the served uid only from root-owned configuration at
-`/etc/agent-scratch/config.json`. It checks `SUDO_UID`, the btrfs mount
-and filesystem UUID, direct-child slugs, metadata, UUID, and subvolume
-root. Its own clock decides expiry. No operation takes a general path,
-a command, or a shell string.
+`/etc/agent-scratch/config.json`, opened without following a link, with
+every parent directory root-owned. The mount is one direct child of
+`/mnt`, the image is outside system trees under a root-owned chain, and
+the helper refuses its own code if that file or chain is not root-owned.
+It checks `SUDO_UID`, the btrfs mount and filesystem UUID, direct-child
+slugs, metadata, UUID, and subvolume root. Its own clock decides expiry;
+requests carry no client clock or claimed human, and unknown fields
+refuse. No operation takes a general path, a command, or a shell string.
+
+Sudoers has two entries for the one helper. No argument is `NOPASSWD`,
+for ordinary operations, and refuses force and init. The pinned `force`
+argument is `PASSWD`, with the timestamp timeout at zero, and serves
+force-delete and init only. Every mutation holds a root flock beside the
+configuration and appends attempt and outcome, including any force
+reason, to the root audit log there. The client's state-directory audit
+is a report copy, never the authority.
 
 ## Numbers
 
 The default TTL is 3d and the default quota is 16GiB. One grant allows
 4h to 30d and 64MiB to 128GiB. Bare numbers refuse. Admission has no
 overcommit: valid quotas at face value, plus referenced bytes for
-problem entries, plus the new quota must fit the configured budget.
+problem entries, plus the new quota must fit the smaller of the
+configured budget and the size `statvfs` reports for the filesystem.
 Unknown problem bytes refuse creation rather than count as zero.
+Metadata is at most 64KiB, with at most 256 renewals and one stamp per
+warning threshold. Renewal and stamp writers round-trip the strict
+reader before writing, so a record that would read back unreadable is
+refused instead.
 
 Two cumulative caps also apply. Quotas in one lane sum to at most the
 configured lane cap, 128GiB in the printed configuration. One
@@ -73,8 +90,10 @@ deletes only the subvolume it made; a failed rollback leaves an entry
 the report names. `renew` sets expiry to now plus the TTL, revives an
 expired reservation that still exists, and clears warning stamps.
 `release` names one valid reservation. It has no pattern, list, or bulk
-form. Open-file or working-directory use blocks it. A live owner blocks
-only the reaper; the owner may still release on purpose.
+form. In-use evidence blocks it in the root helper, not only in the
+client. A live owner blocks only the reaper; the owner may still release
+on purpose. `init --apply` needs a terminal, the typed mount path, and
+the sudo password.
 
 Reports accept `--format human` or `--format json`. JSON is the stable
 surface. There is no clock flag or environment override.
@@ -89,18 +108,23 @@ A stamp is written only after delivery succeeds, so a failed delivery is
 retried on the next run.
 
 Expired data with no warning delivered before expiry is warned once and
-kept for 24h after that warning. Undeliverable data is kept and reported.
-Deletion also needs valid metadata and no process with an open file,
-working directory, or executable inside the reservation, and no live
-owner. The helper re-checks name, UUID, subvolume root, and expiry.
-A nested subvolume can make the single delete refuse; the row reports
-that refusal. Space return after kernel cleanup and any trim are human
-concerns; the reaper never trims.
+kept for 24h after that warning. The helper enforces the same deferral
+from the metadata stamps, so a direct expired delete cannot skip it.
+Undeliverable data is kept and reported. Deletion also needs valid
+metadata, no in-use evidence, and, for the reaper, no live owner. The
+helper re-checks name, UUID, subvolume root, and expiry. Nested
+subvolumes inside the shell are deleted confined and deepest first,
+from the btrfs list, with no link in any chain; an unconfined or
+unparsable entry refuses the whole delete. Space return after kernel
+cleanup and any trim are human concerns; the reaper never trims.
 
-The in-use scan reads `/proc`. It sees the served user's descriptors; it
-cannot prove a negative for other users, kernel references, or a process
-that starts after the scan. Owner liveness uses positive running
-evidence from `agentctl status`. Both are deletion blocks, not a census.
+The root in-use scan reads every process in `/proc`: open files, working
+directory, executable, chroot root, memory maps, and mounts at or under
+the shell or bind mounts of anything inside it. Unreadable evidence
+blocks the helper. It still cannot prove a negative for kernel
+references or a process that starts after the scan. Owner liveness uses
+positive running evidence from `agentctl status`. Both are deletion
+blocks, not a census.
 
 A dry run sends nothing and mutates no reservation. Applied runs append
 audit rows and problem first-seen state under the configured state
@@ -115,11 +139,10 @@ modification time. Applied reaps warn the coordinator when a problem is
 first seen and again after seven days.
 
 Force-release is for one unreadable, unowned, or incomplete entry. It
-needs `--force --yes --reason TEXT`, a terminal, and the typed name.
-In-use evidence still blocks it. Foreign entries refuse. The reason
-enters the audit log. Non-interactive callers cannot use this path; a
-terminal check is a human gate for cooperative use, not proof of a
-person against a hostile process.
+needs `--force --yes --reason TEXT`, a terminal, the typed name, and the
+sudo password on the pinned `force` path. In-use evidence still blocks
+it in the helper. Foreign entries refuse. The reason enters the root
+audit log. Non-interactive callers cannot use this path.
 
 ## Limits of this slice
 
@@ -127,11 +150,14 @@ There is no migration, copy-in claim, adoption, quota resize, audit walk,
 boot mount, grow, or trim command. Existing scratch outside the image
 stays outside it until a human inventories and decides each entry. The
 image must be mounted by a human-owned mount unit or fstab entry before
-ordinary calls; an unmounted or wrong mount refuses.
+ordinary calls, with `loop,compress=zstd:3,noatime,nosuid,nodev`; an
+unmounted or wrong mount refuses.
 
-Before a timer is enabled, a human must run gated root tests on a fresh
-temporary image: ordinary writes to the root and shell refuse while
-`work/` accepts them, and a small quota actually bounds writes while a
-neighbour still writes. Directory-backend tests prove decision logic,
-not kernel enforcement. `init --apply`, mount, simple quotas, nested
-subvolumes, and delete behaviour need that real-image proof.
+Before a timer is enabled, a human must run the gated root proof on a
+fresh disposable image. `PYTHONPATH=/usr/local/lib/agent-scratch python3 -m agent_scratch.root_proof` prints the
+checklist and does nothing; `--run --disposable` also needs root, a
+terminal with the typed mount path, a small budget, and an empty mount.
+It proves served-uid writes, quota, in-use, nested, deferral, force,
+lock, and audit behaviour through the helper, and leaves sudoers,
+password, init, and boot-mount items as manual checklist lines.
+Directory-backend tests prove decision logic, not kernel enforcement.
