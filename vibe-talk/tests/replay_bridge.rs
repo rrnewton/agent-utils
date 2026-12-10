@@ -498,6 +498,11 @@ async fn a_recap_armed_by_the_page_rides_once_in_the_profile_the_bridge_fetches_
     );
     let (_, after_hello) = call(&app, "GET", &format!("/api/v1/voice-recap/{id}"), None).await;
     assert_eq!(after_hello["state"], json!("armed"), "{after_hello}");
+    // `voice-reconnect-intro`: a withheld fetch keeps the fresh greeting too.
+    assert_eq!(
+        bridge.profiles().last().expect("the hello's profile")["greeting"],
+        json!("Hello, you're connected to your chat.")
+    );
 
     // So does read-aloud on this backend: its session is the server's own too, and withheld.
     state
@@ -517,6 +522,11 @@ async fn a_recap_armed_by_the_page_rides_once_in_the_profile_the_bridge_fetches_
     );
     let (_, after_read) = call(&app, "GET", &format!("/api/v1/voice-recap/{id}"), None).await;
     assert_eq!(after_read["state"], json!("armed"), "{after_read}");
+    assert_eq!(
+        bridge.profiles()[2]["greeting"],
+        json!("Hello, you're connected to your chat."),
+        "read-aloud was told a context was restored"
+    );
 
     // Each of those was owed ONE fetch, now spent: the page's session, opened at once, is served.
     // Its profile carries the record, fenced, before the capability section, and the fingerprint
@@ -543,6 +553,15 @@ async fn a_recap_armed_by_the_page_rides_once_in_the_profile_the_bridge_fetches_
     assert_eq!(served["recap"]["id"], json!(id));
     assert_eq!(served["recap"]["lines"], json!(2));
     assert_eq!(served["recap"]["dropped"], json!(1));
+    // Armed with no reason, so `resume`: the greeting counts the record served, and names what
+    // did not come back with it.
+    assert_eq!(
+        bridge.profiles().last().expect("the call's profile")["greeting"],
+        json!(
+            "Context restored: 2 lines, 11 words, 1 older line dropped. \
+             Tool results were not restored."
+        )
+    );
 
     // The page's answer, and its last word, say it was served.
     let (_, now) = call(&app, "GET", &format!("/api/v1/voice-recap/{id}"), None).await;
@@ -558,6 +577,38 @@ async fn a_recap_armed_by_the_page_rides_once_in_the_profile_the_bridge_fetches_
     assert!(
         bridge.replays().is_empty(),
         "a replay frame went to a bridge that lists none"
+    );
+    assert_eq!(
+        bridge.profiles().last().expect("the next profile")["greeting"],
+        json!("Hello, you're connected to your chat."),
+        "the greeting outlived the recap"
+    );
+
+    // `voice-reconnect-intro`: a reason outside the closed set is refused, never read as either;
+    // `reconnect` is the one greeting that may say the session was disconnected.
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/api/v1/voice-recap",
+        Some(json!({"conversation_id": "conv_earlier", "reason": "dropped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let (status, armed) = call(
+        &app,
+        "POST",
+        "/api/v1/voice-recap",
+        Some(json!({"conversation_id": "conv_earlier", "reason": "reconnect"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{armed}");
+    session_as_the_page(&bridge).await;
+    assert_eq!(
+        bridge.profiles().last().expect("the reconnect's profile")["greeting"],
+        json!(
+            "Session was disconnected; context restored: 2 lines, 11 words, \
+             1 older line dropped. Tool results were not restored."
+        )
     );
 }
 
@@ -577,6 +628,11 @@ async fn a_recap_is_never_served_to_a_read_token_nor_after_it_was_withdrawn_or_f
     let id = armed["id"].as_u64().expect("an id");
     session_as_the_page(&bridge).await;
     assert!(!prompt_text(&bridge.prompts()[0]).contains("the deploy is green"));
+    assert_eq!(
+        bridge.profiles()[0]["greeting"],
+        json!("Hello, you're connected to your chat."),
+        "a read token was told a context was restored"
+    );
     let (_, settled) = call(&app, "DELETE", &format!("/api/v1/voice-recap/{id}"), None).await;
     assert_eq!(settled["state"], json!("withdrawn"), "{settled}");
 

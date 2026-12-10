@@ -13,6 +13,8 @@ export interface Recap {
   readonly dropped?: number;
   readonly transport?: string | null;
   readonly reconnected?: boolean;
+  /** The reconnect was after a dropped connection, not a turn the voice service lost. */
+  readonly afterDrop?: boolean;
 }
 
 /** Everything a "new conversation" seam says. */
@@ -240,10 +242,10 @@ function reconnectedRecapLine(recap: Recap, ack: string | null, freshBecause: (w
     const older = (recap.dropped as number) > 0
       ? `; ${recap.dropped} older line${recap.dropped === 1 ? "" : "s"} did not fit`
       : "";
-    return `Reconnected after a lost turn: ${recapVerb(recap, ack, "caught the agent up with", "handing the agent", "sent the agent")} ` +
+    return `${recap.afterDrop ? "Reconnected after the connection dropped" : "Reconnected after a lost turn"}: ${recapVerb(recap, ack, "caught the agent up with", "handing the agent", "sent the agent")} ` +
       `${amount}${older}`;
   }
-  return `Reconnected after a lost turn: started fresh, as ${wordsFor(RECONNECT_FRESH, recap.why) || freshBecause(recap.why)}`;
+  return `${recap.afterDrop ? "Reconnected after the connection dropped" : "Reconnected after a lost turn"}: started fresh, as ${wordsFor(RECONNECT_FRESH, recap.why) || freshBecause(recap.why)}`;
 }
 
 /**

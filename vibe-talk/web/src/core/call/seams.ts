@@ -105,8 +105,10 @@ const CARD_OUTCOMES = new Set(["sent", "partial", "unconfirmed"]);
  * The "reconnected" line for a new session handed this call's record (`recap`) or nothing (`fresh`),
  * by what went to it again (`resend`); undefined for a pair no sentence names.
  */
-export function reconnectSeamDetail(handed: string, resend: unknown): string | undefined {
-  return wordsFor(RECONNECT_SEAM_DETAILS, `${handed}_${resend}`);
+export function reconnectSeamDetail(handed: string, resend: unknown, dropped: boolean = false): string | undefined {
+  const detail = wordsFor(RECONNECT_SEAM_DETAILS, `${handed}_${resend}`);
+  // A dropped connection lost no named turn, and the line must not say it did.
+  return detail && dropped ? detail.replace("The voice service lost a turn", "The voice connection dropped") : detail;
 }
 
 /** What a draft's "Not sent" line says for `why`: a spoken no's, a named reason's, or a lapse's. */

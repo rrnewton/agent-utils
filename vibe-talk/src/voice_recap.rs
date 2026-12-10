@@ -39,7 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// How long after one of this server's own bridge sessions has started the profile fetch it is owed
 /// may still arrive and be taken for it ([`OwnSessions`]). A bridge that fetches as its session
@@ -160,11 +160,39 @@ impl RecapState {
     }
 }
 
+/// Why a recap was armed. `voice-reconnect-intro`.
+///
+/// A closed set, named by the page when it arms one, because the two greetings differ in what
+/// they may claim: only a session the page knows was disconnected may say so. Absent from the
+/// request it is [`Self::Resume`], the claim that holds either way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecapReason {
+    /// A call taking up an earlier conversation.
+    #[default]
+    Resume,
+    /// The same call again, after its session was disconnected.
+    Reconnect,
+}
+
+impl RecapReason {
+    /// The word a log line and the wire carry.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resume => "resume",
+            Self::Reconnect => "reconnect",
+        }
+    }
+}
+
 /// The record a profile fetch takes into the prompt, with the counts that describe it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Served {
     /// Which recap it was.
     pub id: u64,
+    /// Why it was armed. `voice-reconnect-intro`.
+    pub reason: RecapReason,
     /// The whole payload: [`crate::replay::PREAMBLE`], then the fenced record.
     pub text: String,
     /// Words of the lines it holds.
@@ -226,7 +254,12 @@ impl VoiceRecaps {
     ///
     /// A replay with nothing included is not armed: an empty preamble would claim a continuity
     /// with no record behind it ([`crate::replay`]). The caller says so instead.
-    pub fn arm(&self, replay: &crate::replay::Replay, now: Instant) -> Option<u64> {
+    pub fn arm(
+        &self,
+        replay: &crate::replay::Replay,
+        reason: RecapReason,
+        now: Instant,
+    ) -> Option<u64> {
         if replay.included == 0 || replay.text.is_empty() {
             return None;
         }
@@ -250,6 +283,7 @@ impl VoiceRecaps {
             state: RecapState::Armed,
             record: Some(Served {
                 id,
+                reason,
                 text: replay.text.clone(),
                 words: replay.words,
                 lines: replay.included,
@@ -261,6 +295,7 @@ impl VoiceRecaps {
             words = replay.words,
             lines = replay.included,
             dropped = replay.dropped,
+            reason = reason.as_str(),
             "voice_recap event=armed"
         );
         Some(id)
@@ -346,6 +381,7 @@ impl VoiceRecaps {
             words = served.words,
             lines = served.lines,
             dropped = served.dropped,
+            reason = served.reason.as_str(),
             after_ms = u64::try_from(now.saturating_duration_since(slot.armed_at).as_millis())
                 .unwrap_or(u64::MAX),
             "voice_recap event=served"
@@ -402,7 +438,11 @@ mod tests {
         let recaps = VoiceRecaps::new();
         let now = Instant::now();
         let id = recaps
-            .arm(&replay(&["is the build green", "it is"]), now)
+            .arm(
+                &replay(&["is the build green", "it is"]),
+                RecapReason::Resume,
+                now,
+            )
             .expect("armed");
         assert_eq!(recaps.state(id, now), RecapState::Armed);
         assert!(recaps.armed(now));
@@ -416,10 +456,39 @@ mod tests {
     }
 
     #[test]
+    fn the_reason_armed_is_the_reason_served_and_an_unknown_one_is_refused() {
+        // `voice-reconnect-intro`. The wire words are the closed set, and absent is the
+        // request's default ([`RecapReason::default`]).
+        assert_eq!(RecapReason::default(), RecapReason::Resume);
+        for (wire, reason) in [
+            ("\"resume\"", RecapReason::Resume),
+            ("\"reconnect\"", RecapReason::Reconnect),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<RecapReason>(wire).expect("a known reason"),
+                reason
+            );
+            assert_eq!(reason.as_str(), wire.trim_matches('"'));
+        }
+        assert!(serde_json::from_str::<RecapReason>("\"dropped\"").is_err());
+        let recaps = VoiceRecaps::new();
+        let now = Instant::now();
+        recaps
+            .arm(&replay(&["hello"]), RecapReason::Reconnect, now)
+            .expect("armed");
+        assert_eq!(
+            recaps.serve(now, false).expect("served").reason,
+            RecapReason::Reconnect
+        );
+    }
+
+    #[test]
     fn the_hellos_fetch_is_withheld_and_leaves_the_recap_for_the_call() {
         let recaps = VoiceRecaps::new();
         let now = Instant::now();
-        let id = recaps.arm(&replay(&["hello"]), now).expect("armed");
+        let id = recaps
+            .arm(&replay(&["hello"]), RecapReason::Resume, now)
+            .expect("armed");
         assert_eq!(recaps.serve(now, true), None);
         assert_eq!(recaps.state(id, now), RecapState::Armed);
         assert!(recaps.serve(now, false).is_some());
@@ -429,7 +498,9 @@ mod tests {
     fn an_unserved_recap_expires_and_a_withdrawn_one_is_never_served() {
         let recaps = VoiceRecaps::new();
         let now = Instant::now();
-        let id = recaps.arm(&replay(&["hello"]), now).expect("armed");
+        let id = recaps
+            .arm(&replay(&["hello"]), RecapReason::Resume, now)
+            .expect("armed");
         let later = now + RECAP_TTL;
         assert_eq!(
             recaps.serve(later, false),
@@ -440,7 +511,9 @@ mod tests {
         assert_eq!(recaps.withdraw(id, later), RecapState::Expired);
         assert!(!recaps.armed(later));
 
-        let id = recaps.arm(&replay(&["hello"]), now).expect("armed");
+        let id = recaps
+            .arm(&replay(&["hello"]), RecapReason::Resume, now)
+            .expect("armed");
         assert_eq!(recaps.withdraw(id, now), RecapState::Withdrawn);
         assert_eq!(
             recaps.serve(now, false),
@@ -454,8 +527,12 @@ mod tests {
     fn arming_replaces_the_last_recap_and_nothing_is_armed_from_an_empty_record() {
         let recaps = VoiceRecaps::new();
         let now = Instant::now();
-        let first = recaps.arm(&replay(&["alpha zulu"]), now).expect("armed");
-        let second = recaps.arm(&replay(&["bravo yankee"]), now).expect("armed");
+        let first = recaps
+            .arm(&replay(&["alpha zulu"]), RecapReason::Resume, now)
+            .expect("armed");
+        let second = recaps
+            .arm(&replay(&["bravo yankee"]), RecapReason::Resume, now)
+            .expect("armed");
         assert_ne!(first, second);
         assert_eq!(recaps.state(first, now), RecapState::Withdrawn);
         let served = recaps.serve(now, false).expect("served");
@@ -463,12 +540,14 @@ mod tests {
         assert!(served.text.contains("bravo yankee") && !served.text.contains("alpha zulu"));
 
         assert_eq!(
-            recaps.arm(&replay(&[]), now),
+            recaps.arm(&replay(&[]), RecapReason::Resume, now),
             None,
             "an empty record was armed"
         );
         // The served one keeps its answer after a third replaces it, for the page still asking.
-        let third = recaps.arm(&replay(&["charlie xray"]), now).expect("armed");
+        let third = recaps
+            .arm(&replay(&["charlie xray"]), RecapReason::Resume, now)
+            .expect("armed");
         assert_eq!(recaps.state(second, now), RecapState::Served);
         assert_eq!(recaps.withdraw(second, now), RecapState::Served);
         recaps.withdraw_any(now);

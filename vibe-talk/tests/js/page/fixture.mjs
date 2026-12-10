@@ -4869,7 +4869,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           if (kept.length > 0) {
             for (const recap of page.recaps.values()) if (recap.state === "armed") recap.state = "replaced";
             id = page.recaps.size + 1;
-            page.recaps.set(id, { state: "armed", conversation: asked.conversation_id });
+            page.recaps.set(id, { state: "armed", conversation: asked.conversation_id, reason: asked.reason });
           }
           return json(200, {
             id, armed: id !== undefined, included: kept.length, dropped: spoken.length - kept.length,
@@ -7066,6 +7066,21 @@ const TUNING_BANDS = {
     "how many automatic reconnects one call may make: one ends a long call at the bridge's second " +
     "lost turn however far apart; past five a bridge that loses a turn every minute keeps the call " +
     "limping on new sessions for as long as the reader stays"],
+  DROP_RECONNECT_BASE_MS: [100, 2000,
+    "the ceiling of the first jittered wait after a connection drops: shorter meets a service " +
+    "coming back with every page at once; longer leaves the reader talking to nobody before the " +
+    "first try even goes"],
+  DROP_RECONNECT_CAP_MS: [5000, 30000,
+    "the ceiling one wait between tries at a dropped connection grows to: shorter hammers a " +
+    "service that is down for the whole episode; longer sits silent well after it is back"],
+  DROP_RECONNECT_DEADLINE_MS: [60000, 600000,
+    "how long a dropped call keeps trying: shorter gives up on a restart or a network handover " +
+    "that would have carried it on; longer holds the microphone open on a call that is not " +
+    "coming back"],
+  DROP_RECONNECT_STABLE_MS: [30000, 600000,
+    "how long a session must stand before its drop earns fresh reconnect bounds: shorter lets a " +
+    "flapping connection reconnect without limit; longer ends a long call at a rare later drop " +
+    "for reconnects long since spent"],
   // `#486 read-aloud-pieces`.
   READ_PIECE_WORDS: [40, 90,
     "the most words one piece of a block says aloud, unless one sentence is longer: fewer cuts a " +

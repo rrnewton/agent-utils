@@ -896,6 +896,7 @@ fn zero_cases() -> Vec<(&'static str, String)> {
         ("/api/v1/channels", "/api/v1/channels".into()),
         ("/api/v1/agent-tools", "/api/v1/agent-tools".into()),
         ("/api/v1/client-config", "/api/v1/client-config".into()),
+        ("/api/v1/voice-relays", "/api/v1/voice-relays".into()),
         ("/api/v1/voice-agent", "/api/v1/voice-agent".into()),
         (
             "/api/v1/voice-recap/{id}",
@@ -1900,6 +1901,7 @@ fn classification() -> Vec<Entry> {
                 reason: "websocket relay; live vendor dial 10s",
             },
         ),
+        e("GET", "/api/v1/voice-relays", Class::Zero),
         e("GET", "/api/v1/voice-agent", Class::Zero),
         e(
             "POST",

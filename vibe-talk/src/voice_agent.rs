@@ -408,9 +408,51 @@ pub struct MentionCapability {
     pub source: &'static str,
 }
 
+/// What a session that was handed no recap opens with. `voice-reconnect-intro`.
+pub const FRESH_GREETING: &str = "Hello, you're connected to your chat.";
+
+/// What the session a recap was served into opens with: why it is starting again, how much of
+/// the earlier conversation came back, and what did not. `voice-reconnect-intro`.
+///
+/// Counts only, of the record actually served, so the greeting cannot promise more continuity
+/// than the prompt holds. Tool results are named because the record is what was said aloud: an
+/// agent that read a channel before the break has the words it said about it and nothing it read.
+#[must_use]
+pub fn recap_greeting(recap: &crate::voice_recap::Served) -> String {
+    let counted = |count: usize, one: &str, many: &str| {
+        format!("{count} {}", if count == 1 { one } else { many })
+    };
+    let dropped = if recap.dropped == 0 {
+        String::new()
+    } else {
+        format!(
+            ", {} older {} dropped",
+            recap.dropped,
+            if recap.dropped == 1 { "line" } else { "lines" }
+        )
+    };
+    let restored = format!(
+        "{}, {}",
+        counted(recap.lines, "line", "lines"),
+        counted(recap.words, "word", "words")
+    );
+    match recap.reason {
+        crate::voice_recap::RecapReason::Reconnect => format!(
+            "Session was disconnected; context restored: {restored}{dropped}. \
+             Tool results were not restored."
+        ),
+        crate::voice_recap::RecapReason::Resume => {
+            format!("Context restored: {restored}{dropped}. Tool results were not restored.")
+        }
+    }
+}
+
 /// Everything a conversational provider needs to configure one call.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct VoiceAgentProfile {
+    /// What this session opens by saying. `voice-reconnect-intro`: [`FRESH_GREETING`], unless a
+    /// recap was served into this very profile, when it is [`recap_greeting`] of that record.
+    pub greeting: String,
     /// The operating instructions, matching `write_available`.
     pub prompt: PromptDescriptor,
     /// Human-readable name of the chat service behind the tools, for the agent to say aloud.
@@ -470,6 +512,7 @@ pub fn profile(
         .iter()
         .any(|tool| tool.access == ToolAccess::Write && tool.available);
     VoiceAgentProfile {
+        greeting: FRESH_GREETING.to_owned(),
         prompt: prompt_with(Variant::for_caller(write_available, approval), owner),
         chat_provider_name: chat_provider_name.to_owned(),
         time_zone: time_zone.to_owned(),
@@ -1258,6 +1301,46 @@ mod tests {
             assert_eq!(profile.prompt, prompt(Variant::Read), "{approval:?}");
             assert_eq!(profile.ask_before_send, approval.asks());
         }
+    }
+
+    #[test]
+    fn a_profile_greets_fresh_and_a_served_recap_says_what_came_back() {
+        // `voice-reconnect-intro`.
+        use crate::voice_recap::RecapReason::{Reconnect, Resume};
+        for scope in [Scope::Read, Scope::Write] {
+            assert_eq!(
+                profile_for(scope, Approval::Ask).greeting,
+                "Hello, you're connected to your chat."
+            );
+        }
+        let served = |reason, lines, words, dropped| crate::voice_recap::Served {
+            id: 1,
+            reason,
+            text: String::new(),
+            words,
+            lines,
+            dropped,
+        };
+        assert_eq!(
+            recap_greeting(&served(Reconnect, 12, 340, 3)),
+            "Session was disconnected; context restored: 12 lines, 340 words, \
+             3 older lines dropped. Tool results were not restored."
+        );
+        assert_eq!(
+            recap_greeting(&served(Resume, 12, 340, 0)),
+            "Context restored: 12 lines, 340 words. Tool results were not restored."
+        );
+        // One of each, and no dropped clause invented for nothing dropped above.
+        assert_eq!(
+            recap_greeting(&served(Reconnect, 1, 1, 1)),
+            "Session was disconnected; context restored: 1 line, 1 word, \
+             1 older line dropped. Tool results were not restored."
+        );
+        assert_eq!(
+            recap_greeting(&served(Resume, 1, 1, 2)),
+            "Context restored: 1 line, 1 word, 2 older lines dropped. \
+             Tool results were not restored."
+        );
     }
 
     #[test]

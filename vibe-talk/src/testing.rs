@@ -2185,7 +2185,7 @@ impl LogCapture {
 pub struct FakeVoiceBridge {
     url: String,
     sessions: Arc<Mutex<Vec<Vec<serde_json::Value>>>>,
-    prompts: Arc<Mutex<Vec<serde_json::Value>>>,
+    profiles: Arc<Mutex<Vec<serde_json::Value>>>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -2233,9 +2233,9 @@ impl FakeVoiceBridge {
             listener.local_addr().expect("the fake bridge's address")
         );
         let sessions = Arc::new(Mutex::new(Vec::new()));
-        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let profiles = Arc::new(Mutex::new(Vec::new()));
         let kept = Arc::clone(&sessions);
-        let fetched = Arc::clone(&prompts);
+        let fetched = Arc::clone(&profiles);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(serve_fake_bridge_session(
@@ -2251,19 +2251,29 @@ impl FakeVoiceBridge {
         Self {
             url,
             sessions,
-            prompts,
+            profiles,
             task,
         }
     }
 
-    /// The `prompt` of every profile fetched so far, one per session that fetched one, in the order
-    /// the fetches were answered. Empty for a bridge that does not fetch.
+    /// Every profile fetched so far, one per session that fetched one, in the order the fetches
+    /// were answered. Empty for a bridge that does not fetch. `voice-reconnect-intro`: the whole
+    /// profile, so a test can hold its `greeting` beside the prompt.
     #[must_use]
-    pub fn prompts(&self) -> Vec<serde_json::Value> {
-        self.prompts
+    pub fn profiles(&self) -> Vec<serde_json::Value> {
+        self.profiles
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// The `prompt` of every profile fetched so far ([`Self::profiles`]).
+    #[must_use]
+    pub fn prompts(&self) -> Vec<serde_json::Value> {
+        self.profiles()
+            .iter()
+            .filter_map(|profile| profile.get("prompt").cloned())
+            .collect()
     }
 
     /// Where it listens, as `ws://127.0.0.1:PORT/voice`.
@@ -2325,7 +2335,7 @@ async fn serve_fake_bridge_session(
     let frame = |frame: &VibeTalkV1ServerFrame| {
         Message::Text(serde_json::to_string(frame).unwrap_or_default().into())
     };
-    if let Some((fetch, prompts)) = profile {
+    if let Some((fetch, profiles)) = profile {
         // As the deployment-managed bridge does: the session's instructions come from the profile,
         // fetched before the session is announced.
         let answer = async {
@@ -2343,11 +2353,11 @@ async fn serve_fake_bridge_session(
                 .ok()
         }
         .await;
-        if let Some(prompt) = answer.and_then(|profile| profile.get("prompt").cloned()) {
-            prompts
+        if let Some(profile) = answer.filter(|profile| profile.get("prompt").is_some()) {
+            profiles
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .push(prompt);
+                .push(profile);
         }
     }
     let started = VibeTalkV1ServerFrame::SessionStarted {

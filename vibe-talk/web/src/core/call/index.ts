@@ -2,11 +2,18 @@
 // on, without the audio or the socket themselves. Its public interface. `#624 voice-page-modularity`.
 
 export {
+  DROP_RECONNECT_BASE_MS,
+  DROP_RECONNECT_CAP_MS,
+  DROP_RECONNECT_DEADLINE_MS,
+  DROP_RECONNECT_STABLE_MS,
   LOST_TURN,
   RECONNECT_ASKED,
   RECONNECT_MIN_GAP_MS,
   RECONNECT_RECORDS_WAIT_MS,
   RECONNECTS_PER_CALL_MAX,
+  dropReconnectDelayMs,
+  dropReconnectable,
+  dropRetryTerminalClose,
   reconnectAsked,
   reconnectVerdict,
 } from "./reconnect.ts";

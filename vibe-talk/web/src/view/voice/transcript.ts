@@ -796,12 +796,13 @@ const PROFILE_RECAP_ANSWER_WAIT_MS = 8000;
  * frame.
  *
  * @param {string} conversationId
+ * @param {"resume" | "reconnect"} reason a new call resuming, or a call being carried on
  * @returns {Promise<{armed: {profileRecap: number, included: number, dropped: number, words: number | null} | null, why: "empty" | "too_long" | "failed" | "unavailable" | null, dropped: number}>}
  */
-async function armProfileRecap(conversationId: string) {
+async function armProfileRecap(conversationId: string, reason: "resume" | "reconnect") {
   const count = (value: unknown) => Math.min(MARKER_NUMBER_MAX, Math.max(0, Math.round(Number(value) || 0)));
   try {
-    const answer = await deps.api("/api/v1/voice-recap", { method: "POST", body: { conversation_id: conversationId } });
+    const answer = await deps.api("/api/v1/voice-recap", { method: "POST", body: { conversation_id: conversationId, reason } });
     if (answer && answer.armed === true && typeof answer.id === "number") {
       deps.session.armedRecap = answer.id;
       return {
@@ -840,7 +841,7 @@ async function armProfileRecap(conversationId: string) {
 async function armRecapForCall(resume: Resume) {
   const conversationId = deps.resumeConversationId;
   if (!conversationId) return null;
-  const armed = await armProfileRecap(conversationId);
+  const armed = await armProfileRecap(conversationId, "resume");
   if (armed.armed) {
     deps.resumeLast = {
       ...deps.resumeLast,

@@ -1911,6 +1911,27 @@ pub async fn voice_session(
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(session)).into_response())
 }
 
+/// How many voice sockets this server is relaying now. `voice-reconnect-intro`.
+#[derive(Debug, Serialize)]
+pub struct VoiceRelaysResponse {
+    /// Sockets being relayed at this moment.
+    pub open: usize,
+    /// The most relayed at once.
+    pub max: usize,
+}
+
+/// `GET /api/v1/voice-relays` — how many relayed voice sockets are open, of how many allowed.
+///
+/// READ scope and counts only: no caller, ticket or upstream is named, so it says whether a
+/// restart would cut a call off and nothing about whose. `no-store`, being a point-in-time
+/// answer a drain check polls.
+pub async fn voice_relays(_scope: ReadScope) -> Response {
+    no_store(Json(VoiceRelaysResponse {
+        open: super::voice_socket::open_relays(),
+        max: super::voice_socket::MAX_RELAYS,
+    }))
+}
+
 /// `GET /api/v1/voice-agent` — the versioned system prompt and what this caller's agent can do.
 ///
 /// Provider-neutral on purpose: a hosted agent's operator reads the same prompt the QUICKSTART
@@ -1951,6 +1972,9 @@ pub async fn voice_agent(
             let variant =
                 crate::voice_agent::Variant::for_caller(profile.write_available, approval);
             profile.prompt = crate::voice_agent::prompt_with_recap(variant, &owner, Some(&recap));
+            // `voice-reconnect-intro`. Only the profile the record was served into says so:
+            // the hello, read-aloud and a read token keep the fresh greeting `profile` built.
+            profile.greeting = crate::voice_agent::recap_greeting(&recap);
         }
     }
     Ok(no_store(Json(profile)))
@@ -1962,6 +1986,10 @@ pub async fn voice_agent(
 pub struct ArmRecapRequest {
     /// The conversation the new session is to be caught up on.
     pub conversation_id: String,
+    /// Why it is being caught up: `resume` or `reconnect`. `voice-reconnect-intro`; absent is
+    /// `resume`, and anything else is refused rather than read as either.
+    #[serde(default)]
+    pub reason: crate::voice_recap::RecapReason,
 }
 
 /// What `POST /api/v1/voice-recap` armed, described as the replay route describes a record, minus
@@ -2035,7 +2063,9 @@ pub async fn arm_voice_recap(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let armed = state.voice_recap.arm(&built, std::time::Instant::now());
+    let armed = state
+        .voice_recap
+        .arm(&built, request.reason, std::time::Instant::now());
     Ok(no_store(Json(ArmRecapResponse {
         id: armed,
         armed: armed.is_some(),

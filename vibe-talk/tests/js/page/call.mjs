@@ -1097,14 +1097,15 @@ test("a typed start that never connects is retried as a typed start, with the me
   assert.equal(page.micRequests.length, 0, "a typed start was retried by opening the microphone");
 });
 
-test("a socket that opens in time is unaffected, and a drop mid-call keeps its own wording", async () => {
+test("a socket that opens in time is unaffected, and a drop mid-call reconnects rather than blaming the open", async () => {
   const page = newPage();
   const socket = await startNeutralCall(page);
   assert.equal(page.expireTimers(SOCKET_OPEN_TIMEOUT_MS), 0, "the deadline was not cleared on open");
   assert.equal(page.el("error").hidden, true);
   socket.onerror({});
   socket.onclose({ code: 1006, reason: "" });
-  assert.match(page.el("error").textContent, /connection to Internal voice preview failed/);
+  assert.equal(page.el("error").hidden, true, "a dropped call was reported as ended");
+  assert.equal(page.el("status").textContent, "Connection dropped — reconnecting…");
   assert.equal(page.el("retry-start").hidden, true, "Try again is for a start, not for a dropped call");
   assert.equal(page.timingPosts.length, 1);
   assert.ok(!("socket_failed" in page.timingPosts[0]), "an opened socket was recorded as failed");
@@ -5517,7 +5518,7 @@ test("`#268 voice-call-drops`: a call the voice service closes says so, how far 
   assert.match(seamDetail(seam), /^The voice service ended this call; you did not hang up\./);
 });
 
-test("`#268 voice-call-drops`: a connection reset mid-call says it dropped and when, not that it never opened", async () => {
+test("`#268 voice-call-drops`: a connection reset mid-call reconnects, recorded as a drop and when, not as a start that never opened", async () => {
   // The first drop: "Connection reset without closing handshake", 22 s into a call. The page said
   // "this browser could not open its WebSocket" about a socket that had been open the whole time.
   const page = newPage();
@@ -5526,12 +5527,10 @@ test("`#268 voice-call-drops`: a connection reset mid-call says it dropped and w
   socket.onerror({});
   socket.onclose({ code: 1006, reason: "" });
   await page.settle();
-  assert.match(page.el("error").textContent, /^The connection to Internal voice preview failed 22 s into the call: it was cut without a goodbye/);
-  assert.match(page.el("error").textContent, /not by Hang up/);
-  assert.doesNotMatch(page.el("error").textContent, /could not open/);
-  page.expireTimers(12_000);
-  assert.equal(page.el("error").hidden, false, "why the call dropped was taken off the screen by a timer");
-  assert.deepEqual(page.endPosts.map((r) => [r.ended_by, r.close_code, r.since_open_ms]), [["connection_lost", 1006, 22_000]]);
+  assert.equal(page.el("error").hidden, true, "a reset call was reported as ended instead of carried on");
+  assert.equal(page.el("status").textContent, "Connection dropped — reconnecting…");
+  assert.equal(page.el("hang-up").hidden, false, "Hang up went away, so the call is over");
+  assert.deepEqual(page.endPosts.map((r) => [r.ended_by, r.close_code, r.since_open_ms]), [["reconnected", 1006, 22_000]]);
 
   // In the background it is still the pause it always was, and is recorded as one.
   const away = newPage();
@@ -6754,9 +6753,10 @@ test("`#330 voice-long-turn-drop`: the call-end record says what decides who end
   socket.onclose({ code: 1011, reason: "interrupt boundary timed out;\nreconnect" });
   await page.settle();
   const [end] = page.endPosts;
-  assert.equal(end.ended_by, "server_closed");
+  // Its reason asks for a reconnect, so the socket's record is a reconnect's, code and all.
+  assert.equal(end.ended_by, "reconnected");
   assert.equal(end.close_code, 1011);
-  assert.equal(end.close_reason, "interrupt boundary timed out; reconnect", "the reason must be one line");
+  assert.equal(end.close_reason, "the voice connection dropped (code 1011: interrupt boundary timed out; reconnect)", "the reason must be one line");
   assert.equal(end.last_audio_end_ms, 2_000);
   assert.equal(end.visibility, "visible");
   assert.ok(end.queued_audio_ms > 0, `the answer still queued to play was not recorded: ${JSON.stringify(end)}`);
@@ -7331,6 +7331,123 @@ async function reconnectTo(page, lost, started = { greeting: false }) {
 /** The JSON frames the page sent on `socket`, by type, binary ones as "binary". */
 const allFrames = (socket) =>
   socket.sent.map((frame) => (typeof frame === "string" ? JSON.parse(frame).type : "binary"));
+
+/** Let a dropped call's jittered wait (under `ms`) pass and its next try reach a socket. */
+async function dropTrySocket(page, before, ms = 600) {
+  await passTime(page, ms);
+  for (let step = 0; step < 40 && page.sockets.at(-1) === before; step += 1) await page.settle();
+  assert.notEqual(page.sockets.at(-1), before, "the dropped call opened no new socket");
+  return page.sockets.at(-1);
+}
+
+test("a dropped connection keeps the call: a jittered wait, a failed try retried on a fresh mint, nothing on the wire sent again, and the transcript says dropped, not a lost turn", async () => {
+  const page = newPage();
+  const { socket } = await relayInFlight(page);
+  socket.onerror({});
+  socket.onclose({ code: 1006, reason: "" });
+  await page.settle();
+  assert.equal(page.sockets.length, 1, "the first try went before its jittered wait");
+  assert.equal(page.el("status").textContent, "Connection dropped — reconnecting…");
+  assert.equal(page.el("hang-up").hidden, false);
+  assert.ok(!controlFrames(socket).includes("quit"), "a dropped socket was said goodbye to");
+  // The first replacement is refused before it opens: one try of an episode, not the call's end.
+  const refused = await dropTrySocket(page, socket);
+  refused.onclose({ code: 1006, reason: "" });
+  await page.settle();
+  assert.equal(page.el("error").hidden, true, "one failed try ended the call");
+  const next = await dropTrySocket(page, refused, 1100);
+  assert.equal(sessionsAsked(page), 3, "a try reused an earlier mint");
+  next.onopen();
+  next.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false }) });
+  await page.settle();
+  await passTime(page, CAPTURE_RESUME_MS + 2000);
+  // A drop names no turn that never started, so the relay on the wire may have acted: never again.
+  assert.deepEqual(promptsSent(next), [], "the turn on the wire at the drop was sent again");
+  const [seamLine] = reconnectedSeams(page);
+  assert.match(seamDetail(seamLine), /^The voice connection dropped, so the call moved to a new session/);
+  assert.doesNotMatch(seamDetail(seamLine), /lost a turn/);
+  assert.match(callRecap(page), /^Reconnected after the connection dropped:/);
+  assert.deepEqual(page.endPosts.map((r) => [r.ended_by, r.close_code]), [["reconnected", 1006]]);
+  assert.equal(state(page), "live");
+});
+
+test("a dropped connection's controls: a normal or plain server close and a suspension reconnect nothing, and a policy close ends the episode at once", async () => {
+  for (const [code, reason] of [[1000, "session expired."], [1011, "backend unavailable"], [1008, "client silent; reconnect"]]) {
+    const page = newPage();
+    const socket = await startNeutralCall(page);
+    socket.onclose({ code, reason });
+    await passTime(page, 3000);
+    assert.equal(page.sockets.length, 1, `a ${code} close reconnected`);
+    assert.equal(sessionsAsked(page), 1, `a ${code} close minted a session`);
+  }
+  const away = newPage();
+  const awaySocket = await startNeutralCall(away);
+  await away.setVisibility("hidden");
+  awaySocket.onclose({ code: 1006, reason: "" });
+  await passTime(away, 3000);
+  assert.equal(away.sockets.length, 1, "a suspension reconnected unasked");
+  assert.deepEqual(away.endPosts.map((r) => r.ended_by), ["suspended"]);
+
+  const page = newPage();
+  const socket = await startNeutralCall(page);
+  socket.onclose({ code: 1011, reason: "client silent; reconnect" });
+  const refused = await dropTrySocket(page, socket);
+  refused.onclose({ code: 1008, reason: "policy" });
+  await passTime(page, 5000);
+  assert.equal(page.sockets.length, 2, "a policy close was retried");
+  assert.match(page.el("error").textContent, /^The voice connection dropped and the page could not reconnect:/);
+});
+
+test("a session stable for a minute earns fresh bounds: a fourth dropped episode still reconnects", async () => {
+  const page = newPage();
+  let socket = await startNeutralCall(page);
+  for (let episode = 0; episode < 4; episode += 1) {
+    page.setClock(page.clock() + 61_000);
+    socket.onclose({ code: 1006, reason: "" });
+    socket = await dropTrySocket(page, socket);
+    socket.onopen();
+    socket.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false }) });
+    await page.settle();
+    assert.equal(state(page), "live", `episode ${episode + 1} did not carry the call on`);
+  }
+  assert.equal(page.sockets.length, 5);
+  assert.equal(page.el("error").hidden, true);
+});
+
+test("a dropped connection's episode ends: at its deadline, at refused credentials at once, and at Hang up during the wait", async () => {
+  const page = newPage();
+  let socket = await startNeutralCall(page);
+  const droppedAt = page.clock();
+  socket.onclose({ code: 1006, reason: "" });
+  for (let tries = 0; tries < 20 && page.el("error").hidden; tries += 1) {
+    socket = await dropTrySocket(page, socket, 20_000);
+    socket.onclose({ code: 1006, reason: "" });
+    await page.settle();
+  }
+  assert.match(page.el("error").textContent, /^The voice connection dropped and the page could not reconnect:/);
+  assert.ok(page.clock() - droppedAt >= 180_000, "the episode gave up before its deadline");
+  const tries = page.sockets.length;
+  await passTime(page, 30_000);
+  assert.equal(page.sockets.length, tries, "a try went after the deadline");
+
+  const refused = newPage();
+  const refusedSocket = await startNeutralCall(refused);
+  refused.setFetch(errorResponse(401, "unauthorized", "the token is refused"));
+  refusedSocket.onclose({ code: 1006, reason: "" });
+  await passTime(refused, 600);
+  assert.match(refused.el("error").textContent, /^The voice connection dropped and the page could not reconnect:/);
+  const asked = sessionsAsked(refused);
+  await passTime(refused, 30_000);
+  assert.equal(sessionsAsked(refused), asked, "refused credentials were retried");
+
+  const hungUp = newPage();
+  const hungUpSocket = await startNeutralCall(hungUp);
+  hungUpSocket.onclose({ code: 1006, reason: "" });
+  await hungUp.el("hang-up").click();
+  await passTime(hungUp, 30_000);
+  assert.equal(hungUp.sockets.length, 1, "a timer reconnected a call the reader hung up");
+  assert.equal(sessionsAsked(hungUp), 1);
+});
 
 test("`#352 voice-reconnect-on-bridge-error`: the bridge losing a turn keeps the call — a new session on a new socket, the deployed bridge's greeting, the lost relay sent again once after it, and the transcript says the new session saw nothing above (negative control: the page that ended every error's call)", async () => {
   const run = async (script) => {
@@ -8327,6 +8444,7 @@ async function profileRecapCall(page, { fetches = true } = {}) {
   const socket = await startV1Call(page, undefined, { started: false });
   assert.deepEqual(page.recapCalls, ["POST /api/v1/voice-recap"], "the recap was not armed before the socket opened");
   assert.equal(page.recaps.get(1).conversation, "conv_earlier");
+  assert.equal(page.recaps.get(1).reason, "resume", "a new call armed its recap for something else");
   if (fetches) page.bridgeFetchesProfile();
   socket.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false }) });
   await page.settle();
@@ -8423,6 +8541,7 @@ test("`#512 voice-recap-private-stack`: a reconnected session that lists no repl
     const armed = [...page.recaps.entries()].at(-1);
     assert.equal(armed[0], 2, "the reconnect armed no recap of its own");
     assert.notEqual(armed[1].conversation, "conv_earlier", "the reconnect armed the conversation the call resumed from");
+    assert.equal(armed[1].reason, "reconnect", "a reconnect armed its recap as a resume");
     next.onopen();
     if (fetches) page.bridgeFetchesProfile();
     next.onmessage({ data: JSON.stringify({ type: "session_started", greeting: false }) });

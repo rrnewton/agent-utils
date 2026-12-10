@@ -63,6 +63,11 @@ async fn bridge() -> (String, mpsc::UnboundedReceiver<String>) {
                                 .await;
                             return;
                         }
+                        if text.as_str() == "drop-me" {
+                            // No close frame at all: the connection simply ends, as a bridge
+                            // process going away leaves it.
+                            return;
+                        }
                         if socket.send(Message::Text(text)).await.is_err() {
                             return;
                         }
@@ -386,4 +391,94 @@ async fn a_close_passes_through_with_its_code_and_reason() {
     ] {
         assert!(line.contains(field), "{field}: {line}");
     }
+}
+
+/// `voice-reconnect-intro`: a bridge whose connection is lost is said so, in a close the page
+/// can read, rather than leaving a bare drop it cannot tell from its own network.
+#[tokio::test]
+async fn a_lost_bridge_is_a_1011_close_saying_to_reconnect() {
+    let (upstream, _seen) = bridge().await;
+    let base = server(&upstream).await;
+    let mut socket = open(
+        &ws(&base, "/api/v1/voice-socket?mode=voice"),
+        Some(VOICE_TOKEN),
+    )
+    .await
+    .expect("opens");
+    assert_eq!(
+        next_text(&mut socket).await,
+        r#"{"type":"session_started"}"#
+    );
+    socket
+        .send(Message::Text("drop-me".into()))
+        .await
+        .expect("sends");
+    let frame = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), socket.next())
+            .await
+            .expect("a frame in time")
+        {
+            Some(Ok(Message::Close(frame))) => break frame.expect("a close frame with a reason"),
+            Some(Ok(_)) => {}
+            other => panic!("expected the relay's close frame, got {other:?}"),
+        }
+    };
+    assert_eq!(u16::from(frame.code), 1011);
+    assert_eq!(
+        frame.reason.as_str(),
+        "voice bridge connection lost; reconnect"
+    );
+}
+
+/// `voice-reconnect-intro`: the drain check's counts, read scope, never cached.
+#[tokio::test]
+async fn voice_relays_counts_an_open_socket_for_a_read_token_only() {
+    let (upstream, _seen) = bridge().await;
+    let base = server(&upstream).await;
+    let client = reqwest::Client::new();
+    for token in [None, Some(VOICE_TOKEN)] {
+        let mut asked = client.get(format!("{base}/api/v1/voice-relays"));
+        if let Some(token) = token {
+            asked = asked.bearer_auth(token);
+        }
+        assert_eq!(
+            asked.send().await.expect("asks").status().as_u16(),
+            401,
+            "{token:?}"
+        );
+    }
+    let mut socket = open(
+        &ws(&base, "/api/v1/voice-socket?mode=voice"),
+        Some(VOICE_TOKEN),
+    )
+    .await
+    .expect("opens");
+    assert_eq!(
+        next_text(&mut socket).await,
+        r#"{"type":"session_started"}"#
+    );
+    let answer = client
+        .get(format!("{base}/api/v1/voice-relays"))
+        .bearer_auth(READ_TOKEN)
+        .send()
+        .await
+        .expect("asks");
+    assert_eq!(answer.status().as_u16(), 200);
+    assert_eq!(
+        answer
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let body: Value = answer.json().await.expect("json");
+    assert_eq!(body["max"], serde_json::json!(16), "{body}");
+    // At least this test's socket: the permits are one process-wide set, and the other tests in
+    // this binary relay beside it, so an exact count would be a count of them too.
+    assert!(
+        body["open"]
+            .as_u64()
+            .is_some_and(|open| (1..=16).contains(&open)),
+        "{body}"
+    );
 }

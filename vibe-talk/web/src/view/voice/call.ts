@@ -5,7 +5,7 @@ import type * as VibeTalk from "../../contract/index.ts";
 import * as VibeTalkContract from "../../contract/index.ts";
 import type { CallSession, LiveTurn, VoiceRow, Resume, ReconnectAttempt, Timer } from "./types.ts";
 import { SPEECH_HOLD_CAP_MS_DEFAULT, SPEECH_HOLD_DBFS_DEFAULT, bufferDbfs, downsampleTo, floatToPcm16 } from "../../core/speech/index.ts";
-import { LOST_TURN, RECONNECT_RECORDS_WAIT_MS, reconnectAsked as callReconnectAsked, reconnectFreshWords, reconnectSeamDetail, reconnectVerdict } from "../../core/call/index.ts";
+import { DROP_RECONNECT_DEADLINE_MS, DROP_RECONNECT_STABLE_MS, LOST_TURN, RECONNECT_RECORDS_WAIT_MS, dropReconnectDelayMs, dropReconnectable, dropRetryTerminalClose, reconnectAsked as callReconnectAsked, reconnectFreshWords, reconnectSeamDetail, reconnectVerdict } from "../../core/call/index.ts";
 import { childByClass } from "../../view/dom/index.ts";
 import { CUT_OFF_MARK, answerWords, classifySpokenAnswer, closeReason, mergeHypothesis, shownSpoken, spokenText } from "../../present/call/index.ts";
 import { serviceEndedSentence } from "../../present/notices/index.ts";
@@ -108,7 +108,7 @@ export interface VoiceCallDependencies {
   withdrawProfileRecap: (id: unknown) => void;
   endReplayAnswerWait: () => void;
   resetSpokenYes: (why?: "earlier_draft" | "replaced_session") => void;
-  armProfileRecap: (conversationId: string) => Promise<{ armed: { profileRecap: number; included: number; dropped: number; words: number | null; } | null; why: string | null; dropped: number; }>;
+  armProfileRecap: (conversationId: string, reason: "resume" | "reconnect") => Promise<{ armed: { profileRecap: number; included: number; dropped: number; words: number | null; } | null; why: string | null; dropped: number; }>;
   resumeAllowed: boolean;
   resumeWanted: () => boolean;
   sendReplayFrame: (resume: unknown) => void;
@@ -325,6 +325,9 @@ const session: CallSession = {
   // for, by the wall clock, or 0.
   reconnects: 0,
   lastReconnectAt: 0,
+  // When the current `vibe-talk-v1` session started, by the wall clock, or 0: a session stable
+  // long enough earns a dropped connection fresh reconnect bounds.
+  v1ReadyAt: 0,
   // ...and the page's word on a send card that the lost session never answered: it goes to the new
   // session only once that session has taken this call's record, which says what the card was.
   /** @type {{item: {text: string, kind: "notice", relays: {channel: string}[]}, timer: ReturnType<typeof setTimeout>} | null} */
@@ -2271,7 +2274,19 @@ function wireCallSocket(socket: WebSocket, socketUrl: string, resume: Resume | n
       const reason = deps.redact(String(event.reason || "")).slice(0, 120).replace(/[\s.]+$/u, "");
       failReconnect(opened
         ? `its new voice session closed before it started${reason ? `: ${reason}` : ""}`
-        : "its new voice socket was refused");
+        : "its new voice socket was refused", dropRetryTerminalClose(event.code));
+      return;
+    }
+    // A started session whose connection merely dropped, while the reader is looking at the
+    // page: carry the call on a new session, as a lost turn is carried on. A suspension is not
+    // a drop (nothing reopens the microphone unasked), and neither is a hang-up, whose socket
+    // is no longer the call's above.
+    if (opened && !session.reconnect && document.visibilityState === "visible" && !wasSuspended() &&
+        dropReconnectable(session, event.code, event.reason || "")) {
+      deps.addDetail(`closed with code ${event.code}${event.reason ? `: ${event.reason}` : ""}`);
+      const reason = deps.redact(String(event.reason || "")).replace(/\s+/gu, " ").trim();
+      reconnectOrEnd(`the voice connection dropped (code ${event.code}${reason ? `: ${reason}` : ""})`,
+        "drop", event.code);
       return;
     }
     // `#209 voice-socket-open`. Closed before it ever opened, and not by the reader: the start
@@ -3337,8 +3352,11 @@ function fileTurnIn(conversationId: string | null, speaker: string, text: string
 // answer to it arrived, since a turn that began may have acted. The transcript, the line under the
 // call, the status line, the connection details and the stored record say so.
 //
-// Nothing else reconnects: not a hang-up, not a drop, not any other error, not an error before the
-// session started, and never the hosted vendor's protocol. And not for ever: a request within
+// A started session's connection dropping while the page is visible (`dropReconnectable`) is
+// carried on the same way, after a jittered wait and with retries inside one bounded episode;
+// nothing on the wire then goes again, since a drop names no turn that never started. Nothing
+// else reconnects: not a hang-up, not a suspension, not any other error or close, not one before
+// the session started, and never the hosted vendor's protocol. And not for ever: a request within
 // RECONNECT_MIN_GAP_MS of the last reconnect, or past RECONNECTS_PER_CALL_MAX in one call, ends the
 // call as `reconnect_limit`, and a reconnect that cannot get a working session ends it as
 // `reconnect_failed`, each said in red as an `error` frame's end is.
@@ -3375,34 +3393,45 @@ function reconnectAsked(said: string) {
 
 
 /**
- * The voice service lost a turn and asked to reconnect: carry the call on a new session, or end it
- * at the bound.
+ * The voice service lost a turn, or the connection dropped: carry the call on a new session, or
+ * end it at the bound.
  *
- * @param {string} said the error's words
+ * @param {string} said the error's words, or the drop said in words
+ * @param {"lost_turn" | "drop"} cause which of the two it was
+ * @param {number | null} code the close code, for a drop
  */
-function reconnectOrEnd(said: string) {
+function reconnectOrEnd(said: string, cause: "lost_turn" | "drop" = "lost_turn", code: number | null = null) {
   const now = Date.now();
+  // A session that stood stable before it dropped is not the flapping one the bounds refuse:
+  // its drop starts them afresh. A lost turn keeps them exactly as they were.
+  if (cause === "drop" && session.v1ReadyAt && now - session.v1ReadyAt >= DROP_RECONNECT_STABLE_MS) {
+    session.reconnects = 0;
+    session.lastReconnectAt = 0;
+  }
+  const dropped = cause === "drop";
   const verdict = reconnectVerdict(session, now);
   if (verdict === "count") {
     const times = session.reconnects;
-    endCall("reconnect_limit", said, `a lost turn after ${times} reconnects in this call`);
+    endCall("reconnect_limit", said,
+      `${dropped ? "a dropped connection" : "a lost turn"} after ${times} reconnects in this call`, code);
     deps.showError(
-      `The voice service lost a turn again after the page had reconnected this call ${times} times, ` +
+      `${dropped ? "The voice connection dropped again" : "The voice service lost a turn again"} after the page had reconnected this call ${times} times, ` +
         `so the call has ended: ${said}. Tap Talk to start a new call.`,
       { stay: true }
     );
     return;
   }
   if (verdict === "soon") {
-    endCall("reconnect_limit", said, "a second lost turn within a minute of reconnecting");
+    endCall("reconnect_limit", said,
+      dropped ? "a second dropped connection within a minute of reconnecting" : "a second lost turn within a minute of reconnecting", code);
     deps.showError(
-      "The voice service lost a turn again less than a minute after the page reconnected, so the " +
+      `${dropped ? "The voice connection dropped again" : "The voice service lost a turn again"} less than a minute after the page reconnected, so the ` +
         `call has ended: ${said}. Tap Talk to start a new call.`,
       { stay: true }
     );
     return;
   }
-  reconnectCall(said, now);
+  reconnectCall(said, now, cause, code);
 }
 
 
@@ -3414,10 +3443,11 @@ function reconnectOrEnd(said: string) {
  * @param {string} said the error's words
  * @param {number} now when the error arrived, by the wall clock
  */
-function reconnectCall(said: string, now: number) {
+function reconnectCall(said: string, now: number, cause: "lost_turn" | "drop" = "lost_turn", code: number | null = null) {
   const lost = session.socket;
   // This socket's end, recorded as the session it was; the call goes on and records its own end later.
-  postCallEnd("reconnected", null, said);
+  postCallEnd("reconnected", code, said);
+  session.failed = false;
   const health = session.health;
   if (health) {
     health.endPosted = false;
@@ -3446,7 +3476,7 @@ function reconnectCall(said: string, now: number) {
   session.anonTurn = 0;
   session.lastTranscriptKey = null;
   /** @type {ReconnectAttempt} */
-  const attempt: ReconnectAttempt = { said, resend: "none", notice: null, recap: null, seam: null };
+  const attempt: ReconnectAttempt = { said, cause, tries: 0, deadline: now + DROP_RECONNECT_DEADLINE_MS, resend: "none", notice: null, recap: null, seam: null };
   queueLostTurn(attempt, said);
   // Goodbye to the lost session, and nothing more from it.
   if (failureTimer !== null) {
@@ -3454,7 +3484,8 @@ function reconnectCall(said: string, now: number) {
     failureTimer = null;
   }
   if (lost) {
-    sayGoodbye(lost);
+    // A dropped socket hears no goodbye; it is already gone.
+    if (cause !== "drop") sayGoodbye(lost);
     lost.onopen = null;
     lost.onmessage = null;
     lost.onerror = null;
@@ -3485,12 +3516,14 @@ function reconnectCall(said: string, now: number) {
   deps.resetSpokenYes("replaced_session");
   session.reconnect = attempt;
   deps.setState("working");
-  deps.setStatus("Reconnecting after a lost turn…");
-  deps.addDetail(`reconnected after the voice service lost a turn: ${said}`);
+  deps.setStatus(cause === "drop" ? "Connection dropped — reconnecting…" : "Reconnecting after a lost turn…");
+  deps.addDetail(cause === "drop" ? `reconnecting after ${said}` : `reconnected after the voice service lost a turn: ${said}`);
   renderControls();
-  continueReconnect(attempt).catch((error) => {
-    if (session.reconnect === attempt) failReconnect(String((error && (error as Error).message) || error));
-  });
+  // A drop waits a jittered moment first, so a service coming back is not met by every page at
+  // once; a bridge that asked for a reconnect is ready for one now.
+  if (cause === "drop") {
+    if (!scheduleDropReconnect(attempt)) failReconnect("the reconnect deadline passed", true);
+  } else launchReconnect(attempt);
 }
 
 
@@ -3515,7 +3548,8 @@ function queueLostTurn(attempt: ReconnectAttempt, said: string) {
   const lostTurn = named ? Number(named[1]) : null;
   const sent = inFlight.turn !== null ? inFlight.turn : (inFlight.after ?? 0) + 1;
   let why = "";
-  if (inFlight.answered) why = "some of its answer had arrived";
+  if (attempt.cause === "drop") why = "a dropped connection says nothing about whether it started";
+  else if (inFlight.answered) why = "some of its answer had arrived";
   else if (inFlight.resent) why = "it had been sent again once already";
   else if (lostTurn === null) why = "the voice service did not say it never started";
   else if (lostTurn !== sent) why = `the voice service named turn ${lostTurn}, not the page's turn ${sent}`;
@@ -3530,7 +3564,7 @@ function queueLostTurn(attempt: ReconnectAttempt, said: string) {
     deps.addDetail("the turn the voice service lost goes to the new session again");
     return;
   }
-  deps.addDetail(`the turn the voice service lost does not go again: ${why}`);
+  deps.addDetail(`the turn ${attempt.cause === "drop" ? "on the wire" : "the voice service lost"} does not go again: ${why}`);
   if (inFlight.kind === "relay" && !inFlight.answered) reportUnrelayed(inFlight.relays, "lost");
   if (inFlight.kind === "typed" && !inFlight.answered) attempt.resend = "unsent";
 }
@@ -3547,12 +3581,15 @@ async function continueReconnect(attempt: ReconnectAttempt) {
   try {
     minted = await openVoiceSession();
   } catch (error) {
-    if (session.reconnect === attempt) failReconnect(`the server gave no new voice session: ${(error as Error).message}`);
+    const status = Number((error as { status?: unknown }).status) || 0;
+    if (session.reconnect === attempt) {
+      failReconnect(`the server gave no new voice session: ${(error as Error).message}`, status === 401 || status === 403);
+    }
     return;
   }
   if (session.reconnect !== attempt) return;
   if (minted.protocol !== "vibe-talk-v1") {
-    failReconnect("the server now offers a different kind of voice session");
+    failReconnect("the server now offers a different kind of voice session", true);
     return;
   }
   session.providerName = String(minted.provider || deps.conversationalVoice.name);
@@ -3563,7 +3600,7 @@ async function continueReconnect(attempt: ReconnectAttempt) {
   // `#512 voice-recap-private-stack`. Where the bridge takes the recap in the profile it fetches, it
   // is armed now, just before the new socket opens.
   if (attempt.recap.resume && deps.resumeViaProfile && session.conversationId) {
-    const armed = await deps.armProfileRecap(session.conversationId);
+    const armed = await deps.armProfileRecap(session.conversationId, "reconnect");
     if (session.reconnect !== attempt) {
       if (armed.armed) deps.withdrawProfileRecap(armed.armed.profileRecap);
       return;
@@ -3619,19 +3656,82 @@ async function fetchCallRecap() {
 }
 
 
+/** Run one try at a replacement session, reporting anything it throws as that try's failure. */
+function launchReconnect(attempt: ReconnectAttempt) {
+  continueReconnect(attempt).catch((error) => {
+    if (session.reconnect === attempt) failReconnect(String((error && (error as Error).message) || error));
+  });
+}
+
+
 /**
- * A reconnect could not get a working session: the call ends, said in red.
+ * Wait a full-jitter backoff (`dropReconnectDelayMs`), then try a dropped call's replacement
+ * session again — a fresh mint, a fresh recap and a fresh socket every try, never the last
+ * try's address or armed recap. Answers false once the episode's deadline would pass before
+ * the try could begin. Hang up or teardown clears the attempt, and the timer then does nothing.
+ *
+ * @param {ReconnectAttempt} attempt
+ * @param {string} why the last try's failure, or "" before the first
+ */
+function scheduleDropReconnect(attempt: ReconnectAttempt, why: string = ""): boolean {
+  const delay = dropReconnectDelayMs(attempt.tries);
+  if (Date.now() + delay >= attempt.deadline) return false;
+  if (why) {
+    if (failureTimer !== null) {
+      clearTimeout(failureTimer);
+      failureTimer = null;
+    }
+    clearOpenTimer();
+    // The failed socket is let go but left the call's, so Hang up still ends a call; a recap
+    // armed for it goes back, and the next try fetches and arms its own.
+    const failed = session.socket;
+    if (failed) {
+      failed.onopen = null;
+      failed.onmessage = null;
+      failed.onerror = null;
+      failed.onclose = (event) => {
+        deps.addDetail(`closed with code ${event.code}${event.reason ? `: ${event.reason}` : ""}`);
+      };
+      try {
+        failed.close();
+      } catch (_error) {
+        // Already closing.
+      }
+    }
+    if (session.armedRecap !== null) deps.withdrawProfileRecap(session.armedRecap);
+    attempt.recap = null;
+    session.connected = false;
+    session.failed = false;
+    deps.addDetail(`reconnecting again after the connection dropped: ${why}`);
+    deps.setStatus("Connection dropped — reconnecting…");
+    renderControls();
+  }
+  attempt.tries += 1;
+  setTimeout(() => {
+    if (session.reconnect === attempt) launchReconnect(attempt);
+  }, delay);
+  return true;
+}
+
+
+/**
+ * A reconnect could not get a working session. Inside a dropped connection's episode that is
+ * one try, retried until its deadline unless the failure is terminal — refused credentials, a
+ * different protocol, a policy or protocol close — which no wait would fix. Otherwise, and for
+ * a lost turn always, the call ends, said in red.
  *
  * @param {string} why
+ * @param {boolean} terminal whether waiting cannot fix it
  */
-function failReconnect(why: string) {
+function failReconnect(why: string, terminal: boolean = false) {
+  const attempt = session.reconnect;
+  if (attempt && attempt.cause === "drop" && !terminal && scheduleDropReconnect(attempt, why)) return;
   endCall("reconnect_failed", why, `a reconnect could not get a working session: ${why}`);
   deps.showError(
-    `The voice service lost a turn and the page could not reconnect: ${why}. Tap Talk to start a new call.`,
+    `${attempt && attempt.cause === "drop" ? "The voice connection dropped" : "The voice service lost a turn"} and the page could not reconnect: ${why}. Tap Talk to start a new call.`,
     { stay: true }
   );
 }
-
 
 /**
  * The session a reconnect opened has started: hand it this call's record where it lists `replay` and
@@ -3653,19 +3753,19 @@ function offerReplayAtReconnect(message: VibeTalk.VibeTalkV1ServerFrame, attempt
     if (armed !== null) deps.withdrawProfileRecap(armed);
     deps.sendReplayFrame(fetched.resume);
     session.recapAck = "waiting";
-    session.recap = { ...deps.recapFor(fetched.resume, "replay_frame"), reconnected: true };
+    session.recap = { ...deps.recapFor(fetched.resume, "replay_frame"), reconnected: true, afterDrop: attempt.cause === "drop" };
     deps.addDetail("the reconnected session was sent this call's record");
   } else if (armed !== null) {
     // `#512 voice-recap-private-stack`. Armed in the profile the bridge fetched as the session opened.
     session.recapAck = "waiting";
-    session.recap = { ...deps.recapFor(fetched.resume, "profile"), reconnected: true };
+    session.recap = { ...deps.recapFor(fetched.resume, "profile"), reconnected: true, afterDrop: attempt.cause === "drop" };
     deps.addDetail("the reconnected session was handed this call's record in its instructions, if it fetched them");
     deps.watchProfileRecap(armed, settleReconnectProfileRecap);
   } else {
     // Resuming off on the server or this device is said as that, not as a session that takes none.
     const why = listed ? fetched.why || "empty" : fetched.why === "off" ? "off" : "unsupported";
     session.recapAck = null;
-    session.recap = { state: "none", why, dropped: 0, reconnected: true };
+    session.recap = { state: "none", why, dropped: 0, reconnected: true, afterDrop: attempt.cause === "drop" };
     deps.addDetail(`the reconnected session was sent no record: ${reconnectFreshWords(why) || deps.freshBecause(why)}`);
   }
   deps.renderCallRecap();
@@ -3701,7 +3801,7 @@ function settleReconnectProfileRecap(served: boolean | null) {
     settleNoticeForRecap(true, "");
   } else {
     session.recapAck = "not_taken";
-    session.recap = { state: "none", why: "not_taken", dropped: 0, reconnected: true };
+    session.recap = { state: "none", why: "not_taken", dropped: 0, reconnected: true, afterDrop: Boolean(session.recap && session.recap.afterDrop) };
     deps.addDetail("the reconnected session did not take this call's record: no fetch of its instructions carried it");
     reconnectedSessionRefused("did not take");
     settleNoticeForRecap(false, "the new session did not take the record that says what the card was");
@@ -3740,10 +3840,11 @@ function settleNoticeForRecap(taken: boolean, why: string) {
  */
 function noteReconnected(attempt: ReconnectAttempt) {
   const handed = session.recap && session.recap.state === "sent" ? "recap" : "fresh";
-  const detail = reconnectSeamDetail(handed, attempt.resend);
+  const detail = reconnectSeamDetail(handed, attempt.resend, attempt.cause === "drop");
   const li = deps.transcriptSeam("reconnected", detail);
   // What went again, so a refused record can change what the line says the session knows.
   li.setAttribute("data-reconnected", attempt.resend);
+  if (attempt.cause === "drop") li.setAttribute("data-reconnected-drop", "");
   attempt.seam = li;
   deps.recordTurn("note", `Reconnected: ${detail}`);
 }
@@ -3759,7 +3860,7 @@ function reconnectedSessionRefused(verb: string = "refused") {
   for (let at = rows.length - 1; at >= 0; at -= 1) {
     const resend = rows[at]!.getAttribute("data-reconnected");
     if (resend === null) continue;
-    const detail = reconnectSeamDetail("fresh", resend);
+    const detail = reconnectSeamDetail("fresh", resend, rows[at]!.getAttribute("data-reconnected-drop") !== null);
     const summary = childByClass(rows[at]!, "seam-summary");
     const body = childByClass(rows[at]!, "seam-detail");
     if (!detail || !summary || !body) return;
@@ -3786,6 +3887,7 @@ function handleVibeTalk(message: VibeTalk.VibeTalkV1ServerFrame) {
       session.lastCompletedTurn = null;
       deps.addDetail(`voice session ${message.session_id || "started"}`);
       session.v1Ready = true;
+      session.v1ReadyAt = Date.now();
       // `#352 voice-reconnect-on-bridge-error`. The session a reconnect asked for: handed this
       // call's record where it takes one, and then sent what the lost session never started.
       const reconnected = session.reconnect;
@@ -4467,6 +4569,7 @@ function teardown() {
  */
 function resetVibeTalkTurnState() {
   session.v1Ready = false;
+  session.v1ReadyAt = 0;
   if (session.captureResumeTimer !== null) {
     clearTimeout(session.captureResumeTimer);
     session.captureResumeTimer = null;
@@ -4532,7 +4635,7 @@ function sayGoodbye(socket: WebSocket) {
  * @param {string} [why] how the page came to end it, for the connection details, when not hang_up
  *   or error_frame
  */
-function endCall(endedBy: "hang_up" | "error_frame" | "reconnect_limit" | "reconnect_failed", reason: string = "", why: string = "") {
+function endCall(endedBy: "hang_up" | "error_frame" | "reconnect_limit" | "reconnect_failed", reason: string = "", why: string = "", code: number | null = null) {
   // With no call there is no Hang up in the pane at all, so this is unreachable from the screen;
   // it stays as a guard rather than as a second way to end something that is already over.
   if (!session.socket) {
@@ -4540,7 +4643,7 @@ function endCall(endedBy: "hang_up" | "error_frame" | "reconnect_limit" | "recon
   }
   // Recorded BEFORE the goodbye: the record says when this page last sent `audio_end`, and the
   // goodbye's own is not what ended the call. `#330 voice-long-turn-drop`.
-  postCallEnd(endedBy, null, reason);
+  postCallEnd(endedBy, code, reason);
   sayGoodbye(session.socket);
   const span = callSpan();
   if (span) {

@@ -25,6 +25,28 @@ test("`#624 voice-page-modularity`: when a call reconnects after a lost turn, an
   assert.equal(reconnectVerdict({ ...call, reconnects: RECONNECTS_PER_CALL_MAX, lastReconnectAt: 0 }, 1e9), "count");
 });
 
+test("a dropped connection: which closes carry a started call on, and the jittered waits between tries", () => {
+  const { dropReconnectable, dropReconnectDelayMs, dropRetryTerminalClose } = CALL;
+  const call = { protocol: "vibe-talk-v1", v1Ready: true, reconnects: 0, lastReconnectAt: 0 };
+  for (const code of [1001, 1006, 1012, 1013]) assert.equal(dropReconnectable(call, code, ""), true, `${code}`);
+  for (const code of [1000, 1002, 1003, 1005, 1007, 1008, 1009, 1010, 1011, 1014, 4000, 4401, 4999]) {
+    assert.equal(dropReconnectable(call, code, "backend unavailable"), false, `plain ${code} reconnected`);
+  }
+  // The server's own word, on the codes it closes a relay with; never past a normal or policy close.
+  assert.equal(dropReconnectable(call, 1011, "client silent; reconnect"), true);
+  assert.equal(dropReconnectable(call, 1011, "voice bridge connection lost; reconnect"), true);
+  assert.equal(dropReconnectable(call, 1000, "client silent; reconnect"), false);
+  assert.equal(dropReconnectable(call, 1008, "client silent; reconnect"), false);
+  assert.equal(dropReconnectable({ ...call, v1Ready: false }, 1006, ""), false, "a session that never started reconnected");
+  assert.equal(dropReconnectable({ ...call, protocol: "elevenlabs" }, 1006, ""), false, "the hosted protocol reconnected");
+  // Full jitter: under 500 ms doubled per try, capped under 15 s, and 0 at the draw's floor.
+  assert.deepStrictEqual([0, 1, 2, 5, 6, 30].map((tries) => dropReconnectDelayMs(tries, () => 0.999999)),
+    [499, 999, 1999, 14999, 14999, 14999]);
+  assert.equal(dropReconnectDelayMs(3, () => 0), 0);
+  for (const code of [1002, 1003, 1007, 1008, 1009, 1010, 4000]) assert.equal(dropRetryTerminalClose(code), true, `${code}`);
+  for (const code of [1000, 1001, 1006, 1011, 1012, 1013]) assert.equal(dropRetryTerminalClose(code), false, `${code}`);
+});
+
 test("`#624 voice-page-modularity`: what a call's seams and the line under it say of its recap, from the module alone", () => {
   const { boundaryFor, callRecapLine, recapChip, recapWords, seamDetailFor, reconnectFreshWords, STORED_SEAM_DETAIL } = CALL;
   const fresh = (why) => `the page's reason for ${why}`;

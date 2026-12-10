@@ -8,7 +8,7 @@ export interface Prompt { text: string; kind: "typed" | "notice" | "relay"; rela
 export interface Notice { text: string; kind: "notice"; relays: {channel: string}[]; }
 export interface TurnInFlight extends Prompt { resent: boolean; after: number | null; echoed: boolean; turn: number | null; answered: boolean; }
 export interface Resume { text?: string; transport?: string; included?: number; dropped?: number; words?: number | null; profileRecap?: number; }
-export interface ReconnectAttempt { said: string; resend: "relay" | "typed" | "none" | "unsent"; notice: Notice | null; recap: {resume: Resume | null; why: string | null} | null; seam: Element | null; }
+export interface ReconnectAttempt { said: string; cause: "lost_turn" | "drop"; tries: number; deadline: number; resend: "relay" | "typed" | "none" | "unsent"; notice: Notice | null; recap: {resume: Resume | null; why: string | null} | null; seam: Element | null; }
 export interface FoldEntry { fold: HTMLElement; [key: string]: unknown; }
 export interface VoiceRow extends HTMLLIElement { foldEntry?: FoldEntry; linkText?: string; }
 export interface LiveTurn { key: string; who: string; settled: string; pending: string; li: VoiceRow | null; atMs: number; stored: boolean; echo: boolean; cut: boolean; savedCopy: boolean; takenElsewhere: boolean; pageEcho?: boolean; agentEcho?: boolean; nearAgent?: boolean; audibleAtStart?: boolean; undecided?: boolean; }
@@ -90,6 +90,7 @@ export interface CallSession {
   reconnect: ReconnectAttempt | null;
   reconnects: number;
   lastReconnectAt: number;
+  v1ReadyAt: number;
   noticeAwaitingRecap: {item: Notice; timer: Timer} | null;
   recordedAny?: boolean;
   recap?: Recap | null;

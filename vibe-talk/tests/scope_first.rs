@@ -184,6 +184,8 @@ fn inventory() -> Vec<Route> {
         route("GET", "/api/v1/voice-session", Write, Nothing),
         // `#553 voice-ws-relay-auth`.
         route("GET", "/api/v1/voice-socket", Relay, Nothing),
+        // `voice-reconnect-intro`.
+        route("GET", "/api/v1/voice-relays", Read, Nothing),
         route("GET", "/api/v1/voice-agent", Read, Nothing),
         // `#512 voice-recap-private-stack`.
         route(

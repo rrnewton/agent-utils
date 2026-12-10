@@ -252,6 +252,9 @@ fn routes(state: AppState) -> Router {
         // `#553 voice-ws-relay-auth`. The voice socket, relayed to `conversation.relay_upstream`:
         // a page's single-use ticket or the voice-only token, never a browser token.
         .route("/api/v1/voice-socket", get(voice_socket::relay))
+        // `voice-reconnect-intro`. READ scope, counts only: whether a restart would cut a
+        // relayed call off, for a drain check to poll.
+        .route("/api/v1/voice-relays", get(api::voice_relays))
         // `#14 voice-agent-prompt`. READ scope: the prompt is public text from this repository and
         // the tool list is filtered to the caller's own scope, so it discloses nothing the same
         // credential could not learn from `tools/list`. A private bridge fetches it at session open.

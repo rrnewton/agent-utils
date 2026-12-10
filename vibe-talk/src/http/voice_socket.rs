@@ -32,7 +32,8 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use futures_util::{SinkExt as _, StreamExt as _};
-use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
 use tokio_tungstenite::tungstenite::Message;
 
 use super::api::ApiError;
@@ -63,6 +64,13 @@ pub const CLIENT_SILENCE: Duration = Duration::from_secs(45);
 
 /// Sockets being relayed now; one permit each, held for the socket's life.
 static RELAYS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_RELAYS);
+
+/// How many relay places are taken now, a socket being dialed included: its permit is held from
+/// before the bridge is dialed until the socket ends. `voice-reconnect-intro`.
+#[must_use]
+pub fn open_relays() -> usize {
+    MAX_RELAYS.saturating_sub(RELAYS.available_permits())
+}
 
 /// Who opened the socket.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -372,10 +380,29 @@ pub struct Ended {
     pub from_bridge: u64,
 }
 
+/// The close this relay itself sends the client when nobody sent one it could pass on, or `None`
+/// when a close already crossed or the client is the side that went away. `voice-reconnect-intro`.
+///
+/// 1011 with a reason, rather than a bare close a page cannot tell from its own network dropping:
+/// the page reads it as a session to reconnect, and says why. A silent client may never read it;
+/// sending it costs nothing and a client that was only stalled does.
+fn explicit_close(how: EndedBy) -> Option<CloseFrame> {
+    let reason = match how {
+        EndedBy::ClientSilent => "client silent; reconnect",
+        EndedBy::BridgeGone => "voice bridge connection lost; reconnect",
+        EndedBy::ClientClose | EndedBy::ClientGone | EndedBy::BridgeClose => return None,
+    };
+    Some(CloseFrame {
+        code: CloseCode::Error,
+        reason: reason.into(),
+    })
+}
+
 /// Copy frames both ways until either side closes, fails, or the client goes silent; then close
 /// both, and say which it was ([`Ended`]). A close frame is passed on with its code and reason;
 /// pings and pongs are each hop's own (tungstenite answers a ping itself), and the relay keeps its
-/// own watch on the client.
+/// own watch on the client. When the client goes silent or the bridge's connection is lost, the
+/// client is sent [`explicit_close`]'s 1011 before both sides close.
 async fn pump<C, B>(client: C, bridge: B) -> Ended
 where
     C: futures_util::Stream<Item = Result<Message, tokio_tungstenite::tungstenite::Error>>
@@ -390,9 +417,7 @@ where
     let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = tokio::time::Instant::now();
     let (mut from_client, mut from_bridge) = (0_u64, 0_u64);
-    let code_of = |frame: &Option<tokio_tungstenite::tungstenite::protocol::CloseFrame>| {
-        frame.as_ref().map(|frame| u16::from(frame.code))
-    };
+    let code_of = |frame: &Option<CloseFrame>| frame.as_ref().map(|frame| u16::from(frame.code));
     let (how, code) = loop {
         tokio::select! {
             message = client_rx.next() => {
@@ -441,6 +466,9 @@ where
             }
         }
     };
+    if let Some(frame) = explicit_close(how) {
+        let _ = client_tx.send(Message::Close(Some(frame))).await;
+    }
     let _ = client_tx.close().await;
     let _ = bridge_tx.close().await;
     Ended {
@@ -540,6 +568,31 @@ mod tests {
         assert_eq!(ticket_in(Some("a=1&ticket=x%2Dy")).as_deref(), Some("x-y"));
         assert_eq!(ticket_in(Some("a=1")), None);
         assert_eq!(ticket_in(None), None);
+    }
+
+    #[test]
+    fn only_silence_and_a_lost_bridge_get_the_relays_own_close() {
+        // `voice-reconnect-intro`. The silent case is proved here rather than on a socket: it
+        // takes [`CLIENT_SILENCE`] to reach. The lost bridge is also proved on the wire in
+        // `tests/voice_relay.rs`.
+        for (how, reason) in [
+            (EndedBy::ClientSilent, "client silent; reconnect"),
+            (
+                EndedBy::BridgeGone,
+                "voice bridge connection lost; reconnect",
+            ),
+        ] {
+            let frame = explicit_close(how).expect("the relay's own close");
+            assert_eq!(u16::from(frame.code), 1011, "{how:?}");
+            assert_eq!(frame.reason.as_str(), reason);
+        }
+        for how in [
+            EndedBy::ClientClose,
+            EndedBy::ClientGone,
+            EndedBy::BridgeClose,
+        ] {
+            assert!(explicit_close(how).is_none(), "{how:?}");
+        }
     }
 
     #[test]
