@@ -201,15 +201,6 @@ def viewport_is_mobile(page: "Page") -> bool:
     return viewport is not None and viewport["width"] < 600
 
 
-def settled(samples: list[dict]) -> list[dict]:
-    """Samples where the list had come to rest (same scrollTop as the frame before)."""
-    out = []
-    for before, sample in zip(samples, samples[1:]):
-        if sample["top"] == before["top"] and sample["reading"]:
-            out.append(sample)
-    return out
-
-
 def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     print(f"step {name}: goto", flush=True)
     page.goto(url, wait_until="load")
@@ -348,7 +339,7 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     # bug: on main the row's top is 54px above the port by Paragraph 04) can win
     # the first rest and lose the next.
     early = [s for s in rest if re.match(r"Paragraph 0[1-5]\b", s["litText"])]
-    check(early and all(-8 <= s["rowTop"] <= 72 for s in early),
+    check(bool(early) and all(-8 <= s["rowTop"] <= 72 for s in early),
           f"{name}: a rest with Paragraphs 01-05 lit left the row's top: {early}")
     tops = [sample["top"] for sample in rest]
     # The landing itself may settle a few pixels as the row redraws (still
@@ -364,7 +355,7 @@ def walk(page: "Page", url: str, screenshots: Path | None, name: str) -> None:
     check(all(later >= earlier - 2 for earlier, later in zip(follow_tops, follow_tops[1:])),
           f"{name}: the follow moved the list back up; settled scrollTops: {tops}; rests: {rest}")
     lit = [sample for sample in rest if sample["litText"] != ""]
-    check(lit and all(-2 <= s["litTop"] and s["litBottom"] <= s["portHeight"] + 2 for s in lit),
+    check(bool(lit) and all(-2 <= s["litTop"] and s["litBottom"] <= s["portHeight"] + 2 for s in lit),
           f"{name}: a settled sample left the lit sentence outside the port; samples: {lit}")
     # The jump-to-reading chip, on a held read (the chip stands while paused,
     # `#837`, and a pause keeps the lit sentence from advancing under the walk):
