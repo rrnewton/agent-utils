@@ -6038,12 +6038,12 @@ def _act_settings_columns(driver: Driver) -> None:
 
 
 def _act_settings_columns_folded(driver: Driver) -> None:
-    """`#345 settings-multi-column`: Settings folded, its five titles tiled into columns on a desk, and
+    """`#345 settings-multi-column`: Settings folded, its six titles tiled into columns on a desk, and
     the Tab key walked from the first title through the rest, which is recorded for the check."""
     _act_settings_folded(driver)
     driver.js("(() => { document.getElementById('fold-settings-voice-agent').focus(); window.__tabbed = "
               "[document.activeElement.id]; return true; })()")
-    for _ in range(6):
+    for _ in range(7):
         driver.page.keyboard.press("Tab")
         driver.js("(() => { window.__tabbed.push(document.activeElement.id); return true; })()")
     driver.js("(() => { document.activeElement.blur(); return true; })()")
@@ -11395,10 +11395,10 @@ SCENES: tuple[Scene, ...] = (
             (
                 # The owner's name for the list, and the old one gone.
                 # Mark read on reply sits under Your own messages.
-                "Messages holds Appearance, Your own messages, Mark read on reply, Mark-read automatically, Empty messages, Combining messages and Rich headers",
+                "Messages holds Your own messages, Mark read on reply, Mark-read automatically, Empty messages, Combining messages and Rich headers",
                 "(() => { const heads = [...document.querySelectorAll('#settings-messages .settings-group .group-head > h3')]"
                 ".map((h) => h.textContent.trim()); "
-                "return ['Appearance', 'Your own messages', 'Mark read on reply', 'Mark-read automatically']"
+                "return ['Your own messages', 'Mark read on reply', 'Mark-read automatically']"
                 ".every((h, i) => heads[i] === h) && !heads.includes('Read automatically') "
                 "&& ['hide-empty-messages', 'combine-messages', 'rich-headers'].every((id) => document.getElementById(id)); })()",
             ),
@@ -11751,15 +11751,15 @@ SCENES: tuple[Scene, ...] = (
     ),
     Scene(
         name="71-settings-columns-folded",
-        what="Settings folded: the five titles tiled into columns on a desk, and Tab going through them in their order",
+        what="Settings folded: the six titles tiled into columns on a desk, and Tab going through them in their order",
         act=_act_settings_columns_folded,
         profiles=SETTINGS_PROFILES,
         expect=(
             ("the settings screen is up", "window.__visible('screen-settings')"),
             (
                 # THE other half: the focus order is the markup's, whatever the columns did with the boxes.
-                "Tab went through the five section titles in their order, Channels' ? after its title",
-                "JSON.stringify(window.__tabbed) === JSON.stringify(['fold-settings-voice-agent', 'fold-settings-messages', "
+                "Tab went through the six section titles in their order, Channels' ? after its title",
+                "JSON.stringify(window.__tabbed) === JSON.stringify(['fold-settings-voice-agent', 'fold-settings-appearance', 'fold-settings-messages', "
                 "'fold-settings-channels', 'settings-channel', 'help-link-channel-alias', 'fold-settings-screen', 'fold-settings-storage'])",
             ),
             (

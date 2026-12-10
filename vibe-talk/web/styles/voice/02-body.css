@@ -181,7 +181,7 @@
 }
 
 /* The section's heading is the loudest thing on the screen after the title bar: a size up from a
-   group's, so the five read before the rows inside them. */
+   group's, so the six read before the rows inside them. */
 #screen-settings .settings-section > h2,
 #screen-settings .settings-section > .group-head > h2 {
   font-size: 1.05rem;
@@ -1391,7 +1391,7 @@
 .theme-token input[disabled] { opacity: 0.55; }
 
 /* `#2155` Part B: the editor's live preview pane, wearing the edited tokens inline. */
-#theme-preview { background: var(--bg); color: var(--ink); border: 1px solid var(--edge); border-radius: 0.6rem; padding: 0.6rem; margin-top: 0.5rem; display: grid; gap: 0.45rem; }
+#theme-preview { background: var(--bg); color: var(--ink); border: 1px solid var(--edge); border-radius: 0.6rem; padding: 0.6rem; display: grid; gap: 0.45rem; }
 #theme-preview[hidden] { display: none; }
 .theme-preview-head { background: var(--discuss-head-bg); color: var(--ink); border-radius: 0.4rem; padding: 0.45rem 0.6rem; font-weight: 600; }
 .theme-preview-card { border: 1px solid var(--edge); border-radius: 0.5rem; padding: 0.45rem 0.6rem; }
@@ -1404,19 +1404,24 @@
 .theme-preview-quiet { color: var(--muted); font-size: 0.85rem; }
 .theme-preview-button { background: var(--accent); color: var(--on-accent); justify-self: end; }
 
-/* `#2155` sticky preview: beside the list on a desk, a compact pinned pane on a phone,
-   so the colour being edited and its effect stay in view together. */
-.theme-editor > :not(#theme-preview-slot) { grid-column: 1; }
-#theme-preview-slot { position: sticky; top: 0.25rem; z-index: 5; align-self: start; }
-@media (min-width: 900px) {
-  /* The Settings column is too narrow to split, so the rail floats beside it. */
-  #theme-preview-slot { position: fixed; right: 1rem; top: 4.5rem; width: 340px; z-index: var(--z-menu); }
-  #theme-preview { max-height: calc(100dvh - 8.5rem); overflow-y: auto; box-shadow: 0 0.5rem 1.5rem color-mix(in srgb, var(--shadow) 35%, transparent); }
-}
+/* vt-settings-appearance: the preview is a column of the Settings layout, never an
+   overlay. On a desk it is a 340px right sidebar that sticks while the settings
+   scroll past it; the panes shrink by that much and their own 24rem column width
+   (`#345 settings-multi-column`) reflows them -- two columns become one where the
+   remaining room holds one, with no second breakpoint to keep in step. Below 900px
+   it is a full-width panel above the settings column, which takes over the scrolling
+   while it is open, so the colour being edited and its effect stay in view together
+   and no control is covered. Closed, it costs the screen nothing. */
+#screen-settings { display: flex; align-items: flex-start; gap: 1rem; }
+#screen-settings > .settings-column { flex: 1 1 auto; min-width: 0; }
+#theme-preview-slot { flex: 0 0 340px; position: sticky; top: 0; min-width: 0; }
+#theme-preview { max-height: calc(100dvh - 6rem); overflow-y: auto; }
 @media (max-width: 899px) {
   #theme-preview .theme-preview-third, #theme-preview .theme-preview-code, #theme-preview .theme-preview-quiet { display: none; }
-  /* A thin edge where the pinned pane meets the list scrolling under it. */
-  #theme-preview { border-top: 2px solid var(--edge); box-shadow: 0 0.6rem 1rem -0.4rem color-mix(in srgb, var(--shadow) 45%, transparent); }
+  #screen-settings[data-preview="open"] { flex-direction: column; align-items: stretch; overflow: hidden; }
+  #screen-settings[data-preview="open"] > #theme-preview-slot { order: 1; flex: 0 1 auto; position: static; width: 100%; }
+  #screen-settings[data-preview="open"] > .settings-column { order: 2; flex: 1 1 auto; min-height: 0; width: 100%; overflow-y: auto; overscroll-behavior: contain; }
+  #theme-preview { max-height: 40dvh; }
 }
 
 .theme-preview-focus { border-top: 1px solid var(--edge); padding-top: 0.4rem; }

@@ -731,7 +731,9 @@ test("the header shows two things at a time, and which two depends on the screen
   // the channel it lists — at the leading edge with the others. `#281 view-keys` retired that screen
   // for the thread list, a view of the main screen, and its way back with it. `#410
   // inline-reply-editor` retired the reply screen, Reply opening in the list, and its way back too.
-  assert.deepStrictEqual(ids, ["close-settings", "close-help"]);
+  // vt-settings-appearance added Preview, at the owner's word: in the header bar that
+  // says Settings, and up only on that screen (the loop below).
+  assert.deepStrictEqual(ids, ["close-settings", "close-help", "theme-preview-toggle"]);
 
   const page = newPage();
   const showing = () =>
@@ -739,6 +741,7 @@ test("the header shows two things at a time, and which two depends on the screen
       "close-settings",
       "close-help",
       "topbar-title",
+      "theme-preview-toggle",
       "view-switch",
       "open-settings",
     ].filter((id) => !page.el(id).hidden);
@@ -746,7 +749,7 @@ test("the header shows two things at a time, and which two depends on the screen
   assert.deepStrictEqual(showing(), ["view-switch", "open-settings"]);
 
   await page.el("open-settings").click();
-  assert.deepStrictEqual(showing(), ["close-settings", "topbar-title"]);
+  assert.deepStrictEqual(showing(), ["close-settings", "topbar-title", "theme-preview-toggle"]);
 
   await page.el("close-settings").click();
   assert.deepStrictEqual(showing(), ["view-switch", "open-settings"]);

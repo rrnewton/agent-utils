@@ -272,8 +272,6 @@ export interface ElementById {
   "error-wrap": HTMLDivElement;
   "expand-all": HTMLButtonElement;
   "expand-all-label": HTMLSpanElement;
-  "fold-appearance": HTMLButtonElement;
-  "fold-appearance-body": HTMLDivElement;
   "fold-auto-read": HTMLButtonElement;
   "fold-auto-read-body": HTMLDivElement;
   "fold-canned-prompts": HTMLButtonElement;
@@ -304,6 +302,8 @@ export interface ElementById {
   "fold-reading-full": HTMLButtonElement;
   "fold-reading-full-body": HTMLDivElement;
   "fold-settings-all": HTMLButtonElement;
+  "fold-settings-appearance": HTMLButtonElement;
+  "fold-settings-appearance-body": HTMLDivElement;
   "fold-settings-channels": HTMLButtonElement;
   "fold-settings-channels-body": HTMLDivElement;
   "fold-settings-messages": HTMLButtonElement;
@@ -706,6 +706,8 @@ export interface ElementById {
   "server-sep-label": HTMLSpanElement;
   "service-facts": HTMLParagraphElement;
   "settings-agent-audio": HTMLOptionElement;
+  "settings-appearance": HTMLElement;
+  "settings-appearance-title": HTMLHeadingElement;
   "settings-audio-source": HTMLSelectElement;
   "settings-chain-order": HTMLParagraphElement;
   "settings-channel": HTMLSelectElement;
@@ -829,7 +831,7 @@ export interface ElementById {
   "theme-groups": HTMLDivElement;
   "theme-mode": HTMLSelectElement;
   "theme-preview": HTMLDivElement;
-  "theme-preview-slot": HTMLDivElement;
+  "theme-preview-slot": HTMLElement;
   "theme-preview-toggle": HTMLButtonElement;
   "theme-reset": HTMLButtonElement;
   "theme-state": HTMLParagraphElement;

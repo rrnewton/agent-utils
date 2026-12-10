@@ -674,10 +674,11 @@ const FIXTURE_TREE = {
   // which folds a hidden group takes out of Expand all. From the box of sections down, not from
   // #screen-settings, which scrolls and so stays out of this model (see SCROLLERS); a control nested
   // deeper in an unnamed box is listed under the nearest named one, which holds it all the same.
-  "settings-panes": ["settings-voice-agent", "settings-messages", "settings-channels", "settings-screen", "settings-storage"],
+  "settings-panes": ["settings-voice-agent", "settings-appearance", "settings-messages", "settings-channels", "settings-screen", "settings-storage"],
   "settings-voice-agent": ["fold-settings-voice-agent", "fold-settings-voice-agent-body"],
   "fold-settings-voice-agent-body": ["voice-ask-before-send-state", "agent-settings"],
   "agent-settings": ["agent-console-link"],
+  "settings-appearance": ["fold-settings-appearance", "fold-settings-appearance-body"],
   "settings-messages": ["fold-settings-messages", "fold-settings-messages-body"],
   "fold-settings-messages-body": ["fold-mark-own", "dismissed-group"],
   // `#402 who-is-who-channel-box` put Who is who back at the foot of the channel box, and `#401

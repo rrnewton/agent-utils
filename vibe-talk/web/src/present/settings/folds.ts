@@ -3,7 +3,7 @@
 // Why they fold, and how, is told in web/src/view/settings, which draws them.
 
 /**
- * Every fold on Settings, by slug: the five sections (`settings-<id>`) and every headed group in them.
+ * Every fold on Settings, by slug: the six sections (`settings-<id>`) and every headed group in them.
  * Declared in the markup like every id here; the page suite holds this list to it in both directions.
  */
 // `#1815 vibe-talk-settings-density-and-channel-header`: only groups with
@@ -16,8 +16,8 @@ const SETTINGS_FOLDS: readonly string[] = Object.freeze([
   "reading-full",
   "canned-prompts",
   "microphone",
+  "settings-appearance",
   "settings-messages",
-  "appearance",
   "mark-own",
   "mark-read",
   "auto-read",

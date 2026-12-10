@@ -112,6 +112,8 @@ export function createScreenShowing(deps: ScreenShowingDependencies): ScreenShow
     el("close-settings").hidden = name !== "settings";
     el("close-help").hidden = name !== "help";
     el("topbar-title").hidden = !destination;
+    // vt-settings-appearance: Preview stands in the Settings header bar, and only there.
+    el("theme-preview-toggle").hidden = name !== "settings";
     if (destination) {
       el("topbar-title").textContent = SCREEN_TITLES[name] ?? "";
     }

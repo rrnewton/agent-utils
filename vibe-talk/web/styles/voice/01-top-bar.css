@@ -30,6 +30,12 @@
   letter-spacing: 0.01em;
 }
 
+/* vt-settings-appearance: Preview at the Settings header bar's end. */
+#theme-preview-toggle {
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
 /* `#197 floating-search`. With the header gone, nothing on the main screen was applying the TOP
    safe-area inset: it lived only in the header's padding above, so a notch or a status bar drawn
    over the page (`viewport-fit=cover`) would sit on the first line of the list and on the floating

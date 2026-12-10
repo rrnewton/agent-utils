@@ -127,6 +127,9 @@
           screen is up — which is the defect, not the layout.
         -->
         <div id="control-bar-top"></div>
+        <!-- vt-settings-appearance: the theme Preview toggle lives in the header bar that
+             says 'Settings', shown only there (screenshowing.ts), not floating over the page. -->
+        <button type="button" id="theme-preview-toggle" class="secondary" aria-expanded="false" aria-controls="theme-preview-slot" hidden>Preview</button>
 
         <!--
           `#129 message-search` used to keep its magnifying glass at the end of this row, and that
@@ -1821,7 +1824,7 @@
               top-level panes into width-dependent columns, each pane kept whole and packed, order and focus
               order unchanged; phone/narrow single column."
             
-              So the five sections that fold sit in one box, `.settings-panes`, which on a desktop window (the
+              So the six sections that fold sit in one box, `.settings-panes`, which on a desktop window (the
               one desktop block at the foot of web/voice.css) is laid out in CSS columns at least 24rem wide:
               as many as the window has room for, two at 900px, three at 1280 and four at 1920. A section never
               breaks across two (`break-inside: avoid`), the columns are balanced so the sections pack under
@@ -1848,6 +1851,7 @@
                   Voice agent — what it may send, what it is told, what it hears and remembers, and
                     (`#332 settings-voice-agent-section`) every way a message is read out: Resuming,
                     Live messages and Reading full messages in channel view, together.
+                  Appearance — light or dark, the colour theme, and custom theme colours.
                   Messages — how a channel's messages are marked and drawn.
                   Channels — the one per-channel box.
                   Screen and keys — text size, width, the control bar and the keyboard.
@@ -2193,52 +2197,49 @@
                 </div>
               </section>
 
+              <!-- vt-settings-appearance: Appearance is a top-level section of its own, before
+                   Messages, at the owner's word; every key, id and stored choice is unchanged. -->
+              <section class="settings-section" id="settings-appearance" aria-labelledby="settings-appearance-title">
+                <h2 id="settings-appearance-title" title="Light or dark, the colour theme, and your own theme colours."><button class="fold-toggle" id="fold-settings-appearance" type="button" aria-expanded="false" aria-controls="fold-settings-appearance-body">Appearance</button></h2>
+                <div class="fold-body" id="fold-settings-appearance-body" hidden="until-found">
+                  <select id="appearance" aria-label="Appearance" aria-describedby="appearance-state">
+                    <option value="system">System — follow your device</option>
+                    <option value="light">Light</option>
+                    <option value="dark">Dark</option>
+                  </select>
+                  <p id="appearance-state" class="hint" aria-live="polite"></p>
+                  <label for="colour-theme">Colour theme</label>
+                  <select id="colour-theme" aria-label="Colour theme" aria-describedby="colour-theme-state">
+                    <option value="blue">Blue</option>
+                    <option value="blue-hc">Blue, high contrast</option>
+                    <option value="teal">Teal</option>
+                    <option value="plum">Plum</option>
+                    <option value="amber">Amber</option>
+                  </select>
+                  <p id="colour-theme-state" class="hint" aria-live="polite"></p>
+                  <p class="hint" id="colour-theme-note">Colour theme presets repaint the accent family of the Default theme below. Custom colours override them.</p>
+                  <div class="theme-editor" id="theme-editor">
+                    <p class="hint" id="theme-explain">Edit one scheme at a time. Its Theme is a premade theme (the Default, Extra dark on the Dark scheme, or one modelled on another app) or your own Custom colours (started from the Default).</p>
+                    <div class="theme-edit-toggle" role="group" aria-label="Scheme to edit">
+                      <button type="button" id="theme-edit-light" aria-pressed="false">Light</button>
+                      <button type="button" id="theme-edit-dark" aria-pressed="true">Dark</button>
+                    </div>
+                    <label for="theme-mode">Theme</label>
+                    <select id="theme-mode" aria-label="Theme" aria-describedby="theme-state">
+                      <option value="default">Default</option>
+                      <option value="extra">Extra dark (true black)</option>
+                      <option value="custom">Custom</option>
+                    </select>
+                    <button type="button" id="theme-reset" class="secondary">Reset custom to Default</button>
+                    <p id="theme-state" class="hint" aria-live="polite"></p>
+                    <div id="theme-groups"></div>
+                  </div>
+                </div>
+              </section>
+
               <section class="settings-section" id="settings-messages" aria-labelledby="settings-messages-title">
                 <h2 id="settings-messages-title" title="How messages are marked and shown."><button class="fold-toggle" id="fold-settings-messages" type="button" aria-expanded="false" aria-controls="fold-settings-messages-body">Messages</button></h2>
                 <div class="fold-body" id="fold-settings-messages-body" hidden="until-found">
-                  <section class="settings-group">
-                    <div class="group-head">
-                      <h3><button class="fold-toggle" id="fold-appearance" type="button" aria-expanded="false" aria-controls="fold-appearance-body">Appearance</button></h3>
-                    </div>
-                    <div class="fold-body" id="fold-appearance-body" hidden="until-found">
-                      <select id="appearance" aria-label="Appearance" aria-describedby="appearance-state">
-                        <option value="system">System — follow your device</option>
-                        <option value="light">Light</option>
-                        <option value="dark">Dark</option>
-                      </select>
-                      <p id="appearance-state" class="hint" aria-live="polite"></p>
-                      <label for="colour-theme">Colour theme</label>
-                      <select id="colour-theme" aria-label="Colour theme" aria-describedby="colour-theme-state">
-                        <option value="blue">Blue</option>
-                        <option value="blue-hc">Blue, high contrast</option>
-                        <option value="teal">Teal</option>
-                        <option value="plum">Plum</option>
-                        <option value="amber">Amber</option>
-                      </select>
-                      <p id="colour-theme-state" class="hint" aria-live="polite"></p>
-                      <p class="hint" id="colour-theme-note">Colour theme presets repaint the accent family of the Default theme below. Custom colours override them.</p>
-                      <div class="theme-editor" id="theme-editor">
-                        <p class="hint" id="theme-explain">Edit one scheme at a time. Its Theme is a premade theme (the Default, Extra dark on the Dark scheme, or one modelled on another app) or your own Custom colours (started from the Default).</p>
-                        <div class="theme-edit-toggle" role="group" aria-label="Scheme to edit">
-                          <button type="button" id="theme-edit-light" aria-pressed="false">Light</button>
-                          <button type="button" id="theme-edit-dark" aria-pressed="true">Dark</button>
-                        </div>
-                        <label for="theme-mode">Theme</label>
-                        <select id="theme-mode" aria-label="Theme" aria-describedby="theme-state">
-                          <option value="default">Default</option>
-                          <option value="extra">Extra dark (true black)</option>
-                          <option value="custom">Custom</option>
-                        </select>
-                        <button type="button" id="theme-reset" class="secondary">Reset custom to Default</button>
-                        <p id="theme-state" class="hint" aria-live="polite"></p>
-                        <div id="theme-preview-slot">
-                          <button type="button" id="theme-preview-toggle" class="secondary" aria-expanded="true" aria-controls="theme-preview">Preview</button>
-                          <div id="theme-preview" role="img" aria-label="Preview of the edited theme on sample messages"></div>
-                        </div>
-                        <div id="theme-groups"></div>
-                      </div>
-                    </div>
-                  </section>
 
                   <section class="settings-group">
                     <div class="group-head">
@@ -3337,6 +3338,12 @@
               </section>
             </div>
           </div>
+          <!-- vt-settings-appearance: the preview is a column of the layout, never an overlay:
+               a right sidebar on a desk (the settings panes reflow by their own column width),
+               a full-width panel above a separately scrolling settings column on a phone. -->
+          <aside id="theme-preview-slot" aria-label="Theme preview" hidden>
+            <div id="theme-preview" role="img" aria-label="Preview of the edited theme on sample messages"></div>
+          </aside>
         </section>
 
         <!-- --------------------------------------------------------------------- help screen -->

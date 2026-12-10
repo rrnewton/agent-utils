@@ -177,7 +177,7 @@ test("`#2297 vibe-talk-settings-header-layout`: the check refuses the end-aligne
     "the button row is held narrower than the column",
   ]);
   // Open help out of the head, at the foot of the screen.
-  const foot = HTML.replace(help, "").replace(/(\n {10}<\/div>\n {8}<\/section>\n\n {8}<!-- -+ help screen -->)/,
+  const foot = HTML.replace(help, "").replace(/(\n {8}<\/section>\n\n {8}<!-- -+ help screen -->)/,
     `<p class="hint">\n  ${help}\n</p>$1`);
   assert.ok(foot.includes(`<p class="hint">\n  ${help}`), "the negative control changed nothing");
   assert.deepStrictEqual(settingsHeadProblems(foot, CSS_CODE), [
@@ -1441,8 +1441,8 @@ const SETTINGS_SECTIONS = settingsHeadings(HTML.slice(HTML.indexOf('id="screen-s
 test("`#271 settings-groups`: Settings is a handful of sections, and every group is inside one", () => {
   assert.deepStrictEqual(
     SETTINGS_SECTIONS,
-    ["Server", "Voice agent", "Messages", "Channel Settings:", "Screen and keys", "Storage and connection"],
-    "the sections are not the six the screen is arranged around"
+    ["Server", "Voice agent", "Appearance", "Messages", "Channel Settings:", "Screen and keys", "Storage and connection"],
+    "the sections are not the seven the screen is arranged around"
   );
   const settings = HTML.slice(HTML.indexOf('id="screen-settings"'), HTML.indexOf('id="screen-help"'));
   const groups = [...settings.matchAll(/<section class="settings-group"/g)].length;
@@ -1488,8 +1488,8 @@ test("`#271 settings-groups`: the Messages section holds the message options, an
   // `#1321 after-done-setting` put After Done after Message links: what e does after marking
   // is a choice about marking messages, and it syncs as the choices beside it do.
   // `#1825` put Labels last: the hashtag labels of the loaded history are about messages.
-  // `#1845 vibe-talk-appearance-setting` put Appearance first in Messages: how messages are drawn, synced like its neighbours.
-  assert.deepStrictEqual(messages, ["Appearance", "Your own messages", "Mark read on reply", "Mark-read automatically", "Message links", "Hidden glossary words", "Recently dismissed", "Labels"]);
+  // vt-settings-appearance took Appearance out to a top-level section of its own.
+  assert.deepStrictEqual(messages, ["Your own messages", "Mark read on reply", "Mark-read automatically", "Message links", "Hidden glossary words", "Recently dismissed", "Labels"]);
   for (const agentGroup of ["Sending", "Instructions", "Resuming", "Arriving messages during a call",
     "Reading full messages in channel view"]) {
     assert.ok(!messages.includes(agentGroup), `"${agentGroup}" is in Messages`);
@@ -3014,8 +3014,8 @@ function columnProblems(html, css) {
     }
   }
   const held = [...box.matchAll(/<section class="settings-section" id="settings-([a-z-]+)"/g)].map((m) => m[1]);
-  if (held.join(" ") !== "voice-agent messages channels screen storage") {
-    problems.push(`the panes box holds ${held.join(", ") || "nothing"}, not the five sections in their order`);
+  if (held.join(" ") !== "voice-agent appearance messages channels screen storage") {
+    problems.push(`the panes box holds ${held.join(", ") || "nothing"}, not the six sections in their order`);
   }
   if (!/<section class="settings-section" id="settings-server"[\s\S]*<div class="settings-panes"/.test(settings)) {
     problems.push("the server's address is not above the panes");
@@ -3049,7 +3049,7 @@ test("`#345 settings-multi-column`: the check refuses columns on a phone, a pane
     `${storage}</section><div class="settings-panes" id="settings-panes">`);
   assert.notEqual(out, HTML, "the negative control changed nothing");
   assert.deepStrictEqual(columnProblems(out, CSS_CODE),
-    ["the panes box holds voice-agent, messages, channels, screen, not the five sections in their order"]);
+    ["the panes box holds voice-agent, appearance, messages, channels, screen, not the six sections in their order"]);
 });
 
 test("`#345 settings-multi-column`: a heading pressed is brought back on screen, since its section can move to another column", async () => {

@@ -17,7 +17,7 @@ import tempfile
 import threading
 from http.server import ThreadingHTTPServer
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict, cast
 
 if TYPE_CHECKING:
     from playwright.sync_api import Page
@@ -65,6 +65,68 @@ def open_editor(page: Page) -> None:
         "() => document.getElementById('theme-mode').checkVisibility()",
         timeout=STATE_MS,
     )
+
+
+class Box(TypedDict):
+    left: float
+    right: float
+    top: float
+    bottom: float
+    width: float
+
+
+class Boxes(TypedDict):
+    sectionParent: str | None
+    inMessages: bool
+    sections: list[str]
+    lefts: list[int]
+    toggleParent: str
+    title: str
+    expanded: str
+    previewHidden: bool
+    preview: Box
+    column: Box
+    panes: Box
+    toggle: Box
+    topbar: Box
+    vh: int
+
+
+def boxes(page: Page) -> Boxes:
+    return cast(Boxes, page.evaluate("""() => {
+      const box = (n) => { const b = n.getBoundingClientRect();
+        return {left: b.left, right: b.right, top: b.top, bottom: b.bottom, width: b.width}; };
+      const section = document.getElementById('settings-appearance');
+      const toggle = document.getElementById('theme-preview-toggle');
+      return {
+        sectionParent: section && section.parentElement.id,
+        inMessages: !!section && !!section.closest('#settings-messages'),
+        sections: [...document.querySelectorAll('#settings-panes > .settings-section')].map((n) => n.id),
+        lefts: [...new Set([...document.querySelectorAll('#settings-panes > .settings-section')]
+          .map((n) => Math.round(n.getBoundingClientRect().left)))],
+        toggleParent: toggle.parentElement.id,
+        title: document.getElementById('topbar-title').textContent,
+        expanded: toggle.getAttribute('aria-expanded'),
+        previewHidden: document.getElementById('theme-preview-slot').hidden,
+        preview: box(document.getElementById('theme-preview-slot')),
+        column: box(document.querySelector('.settings-column')),
+        panes: box(document.getElementById('settings-panes')),
+        toggle: box(toggle), topbar: box(document.getElementById('topbar')),
+        vh: innerHeight,
+      };
+    }"""))
+
+
+def check_header(page: Page) -> Boxes:
+    got = boxes(page)
+    check(got["sectionParent"] == "settings-panes" and not got["inMessages"],
+          f"Appearance is a top-level Settings section, not in Messages: {got}")
+    check(got["sections"][:3] == ["settings-voice-agent", "settings-appearance", "settings-messages"],
+          f"Appearance keeps its place before Messages: {got['sections']}")
+    check(got["toggleParent"] == "topbar-row" and got["title"] == "Settings"
+          and got["topbar"]["top"] <= got["toggle"]["top"] and got["toggle"]["bottom"] <= got["topbar"]["bottom"],
+          f"Preview stands in the Settings header bar: {got}")
+    return got
 
 
 def bg(page: Page) -> str:
@@ -117,6 +179,18 @@ def main() -> int:
                 except Exception:
                     pass
                 open_editor(page)
+                got = check_header(page)
+                check(got["previewHidden"] and got["expanded"] == "false",
+                      f"preview starts closed, costing Settings nothing: {got}")
+                page.focus("#theme-preview-toggle")
+                page.keyboard.press("Enter")
+                got = boxes(page)
+                # Phone choice: a full-width in-flow panel above a separately
+                # scrolling settings column, so it stays usable while editing
+                # and covers no control.
+                check(not got["previewHidden"] and got["preview"]["bottom"] <= got["column"]["top"] + 1
+                      and abs(got["preview"]["width"] - got["column"]["width"]) <= 1,
+                      f"phone preview is above, not over, the settings: {got}")
 
                 labels = page.evaluate("() => document.getElementById('theme-groups').textContent")
                 check("Page background" in labels and "Message card" in labels, "editor rows use plain labels, not token names")
@@ -138,7 +212,7 @@ def main() -> int:
                 }""")
                 check(preview["head"] == "rgb(46, 35, 64)", f"preview Discuss head follows Extra: {preview}")
                 page.click("#theme-preview-toggle")
-                check(page.evaluate("() => document.getElementById('theme-preview').hidden"), "preview toggle hides the pane")
+                check(page.evaluate("() => document.getElementById('theme-preview-slot').hidden"), "preview toggle hides the pane")
                 page.click("#theme-preview-toggle")
 
 
@@ -183,6 +257,9 @@ def main() -> int:
                   return { top: host.top, bottom: host.bottom, sampleTop: sample.top, vh: innerHeight };
                 }""")
                 check(sticky["top"] >= -1 and sticky["bottom"] <= sticky["vh"] + 1 and sticky["sampleTop"] >= sticky["top"], f"phone compact preview visible while editing Danger: {sticky}")
+                got = boxes(page)
+                check(got["preview"]["bottom"] <= got["column"]["top"] + 1,
+                      f"phone preview still covers no control at Danger: {got}")
                 if args.screenshots:
                     page.screenshot(path=str(args.screenshots / "theme-sticky-phone-focus.png"))
 
@@ -194,6 +271,7 @@ def main() -> int:
                 page.select_option("#appearance", "light")
                 page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#fafafa'", timeout=STATE_MS)
                 if args.screenshots:
+                    page.screenshot(path=str(args.screenshots / "theme-preview-phone-light.png"))
                     page.reload(wait_until="load")
                     page.wait_for_selector("#discord-log", state="visible", timeout=STATE_MS)
                     page.screenshot(path=str(args.screenshots / "theme-main-light-custom.png"))
@@ -215,46 +293,59 @@ def main() -> int:
                 page.wait_for_function("() => getComputedStyle(document.documentElement).getPropertyValue('--bg').trim() === '#112233'", timeout=STATE_MS)
                 check(True, "reload restores Custom")
                 context.close()
-            if args.screenshots:
-                with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-theme-desk-") as profile:
-                    desk = playwright.chromium.launch_persistent_context(
-                        profile, headless=True, executable_path=args.browser_executable,
-                        viewport={"width": 1280, "height": 800}, color_scheme="dark",
-                    )
-                    browser_waits.hot_host_timeouts(desk)
-                    dpage = desk.pages[0]
-                    dpage.goto(url, wait_until="load")
-                    dpage.fill("#api-token", TOKEN)
-                    dpage.click("#save-token")
-                    try:
-                        dpage.wait_for_function(
-                            "() => !document.getElementById('screen-welcome').hidden"
-                            " || !document.getElementById('screen-main').hidden", timeout=3000)
-                        if dpage.evaluate("() => !document.getElementById('screen-welcome').hidden"):
-                            dpage.click("#welcome-start")
-                    except Exception:
-                        pass
-                    open_editor(dpage)
+            with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-theme-desk-") as profile:
+                desk = playwright.chromium.launch_persistent_context(
+                    profile, headless=True, executable_path=args.browser_executable,
+                    viewport={"width": 1100, "height": 800}, color_scheme="dark",
+                )
+                browser_waits.hot_host_timeouts(desk)
+                dpage = desk.pages[0]
+                dpage.goto(url, wait_until="load")
+                dpage.fill("#api-token", TOKEN)
+                dpage.click("#save-token")
+                try:
+                    dpage.wait_for_function(
+                        "() => !document.getElementById('screen-welcome').hidden"
+                        " || !document.getElementById('screen-main').hidden", timeout=3000)
+                    if dpage.evaluate("() => !document.getElementById('screen-welcome').hidden"):
+                        dpage.click("#welcome-start")
+                except Exception:
+                    pass
+                # 1100px: two settings columns closed; the 340px sidebar
+                # leaves room for one, by the panes' own column width.
+                dpage.click("#open-settings")
+                dpage.click("#fold-settings-all")
+                dpage.wait_for_function("() => document.getElementById('fold-settings-all').textContent === 'Fold all'", timeout=STATE_MS)
+                got = check_header(dpage)
+                check(len(got["lefts"]) == 2, f"desktop settings start in two columns: {got}")
+                dpage.click("#theme-preview-toggle")
+                got = boxes(dpage)
+                check(len(got["lefts"]) == 1, f"open preview reflows settings to one column: {got}")
+                check(got["column"]["right"] <= got["preview"]["left"] + 1
+                      and got["panes"]["right"] <= got["preview"]["left"] + 1
+                      and 330 <= got["preview"]["width"] <= 350,
+                      f"preview is a right sidebar beside, not over, Settings: {got}")
+                if args.screenshots:
                     dpage.screenshot(path=str(args.screenshots / "theme-editor-desktop.png"))
-                    # Sticky rail: scroll the colour list; the preview stays in view beside it.
-                    dpage.evaluate("() => document.querySelector('#theme-groups input[data-token=\"--danger\"]').scrollIntoView({block: 'end'})")
-                    dpage.wait_for_timeout(300)
-                    rail = dpage.evaluate("""() => {
-                      const host = document.getElementById('theme-preview').getBoundingClientRect();
-                      const groups = document.getElementById('theme-groups').getBoundingClientRect();
-                      return { top: host.top, bottom: host.bottom, left: host.left, groupsRight: groups.right, vh: innerHeight };
-                    }""")
-                    check(rail["top"] >= -1 and rail["bottom"] <= rail["vh"] + 1, f"desktop preview sticks in viewport: {rail}")
-                    check(rail["left"] > 600, f"desktop preview beside the list: {rail}")
-                    if args.screenshots:
-                        dpage.screenshot(path=str(args.screenshots / "theme-sticky-desktop-dark.png"))
-                    dpage.select_option("#appearance", "light")
-                    dpage.wait_for_function("() => document.documentElement.getAttribute('data-theme') === 'light'", timeout=STATE_MS)
-                    dpage.evaluate("() => document.querySelector('#theme-groups input[data-token=\"--danger\"]').scrollIntoView({block: 'end'})")
-                    dpage.wait_for_timeout(300)
-                    if args.screenshots:
-                        dpage.screenshot(path=str(args.screenshots / "theme-sticky-desktop-light.png"))
-                    desk.close()
+                # Sticky rail: scroll the colour list; the preview stays in view beside it.
+                dpage.evaluate("() => document.querySelector('#theme-groups input[data-token=\"--danger\"]').scrollIntoView({block: 'end'})")
+                dpage.wait_for_timeout(300)
+                rail = dpage.evaluate("""() => {
+                  const host = document.getElementById('theme-preview').getBoundingClientRect();
+                  const groups = document.getElementById('theme-groups').getBoundingClientRect();
+                  return { top: host.top, bottom: host.bottom, left: host.left, groupsRight: groups.right, vh: innerHeight };
+                }""")
+                check(rail["top"] >= -1 and rail["bottom"] <= rail["vh"] + 1, f"desktop preview sticks in viewport: {rail}")
+                check(rail["left"] > 600, f"desktop preview beside the list: {rail}")
+                if args.screenshots:
+                    dpage.screenshot(path=str(args.screenshots / "theme-sticky-desktop-dark.png"))
+                dpage.select_option("#appearance", "light")
+                dpage.wait_for_function("() => document.documentElement.getAttribute('data-theme') === 'light'", timeout=STATE_MS)
+                dpage.evaluate("() => document.querySelector('#theme-groups input[data-token=\"--danger\"]').scrollIntoView({block: 'end'})")
+                dpage.wait_for_timeout(300)
+                if args.screenshots:
+                    dpage.screenshot(path=str(args.screenshots / "theme-sticky-desktop-light.png"))
+                desk.close()
         print("theme editor browser: ok")
         return 0
     finally:

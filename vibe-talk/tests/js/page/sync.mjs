@@ -2680,12 +2680,11 @@ test("THE SCROLLER IS SIZED BY ITS CELL ALONE, so a change beside it does not la
   // no more than Discuss's bars do.
   assert.match(cssBlock(".thread-picker-group"), /position:\s*sticky/, "the THREADS heading does not stick in its pane");
   const withoutPickerGroup = withoutComposer.replace(/\.thread-picker-group\s*\{[^}]*\}/, " ");
-  // The theme preview's exception (`#2155` sticky preview): `#theme-preview-slot`
-  // sticks (phone) or floats fixed (desk) inside Settings, outside #scroll-area,
-  // so it hangs off the list no more than Discuss's bars do.
+  // The theme preview's exception (vt-settings-appearance): `#theme-preview-slot`
+  // is Settings' own sticky sidebar column, outside #scroll-area, so it hangs off
+  // the list no more than Discuss's bars do. It is never fixed.
   const withoutPreview = withoutPickerGroup
-    .replace(/#theme-preview-slot\s*\{[^}]*\}/, " ")
-    .replace(/#theme-preview-slot\s*\{[^}]*position:\s*fixed[^}]*\}/, " ");
+    .replace(/#theme-preview-slot\s*\{[^}]*\}/, " ");
   // The split panes' exceptions (`#2263 vibe-talk-discuss-split-pane`): the current summary's
   // header sticks inside the summary pane, and the Latest pair's header inside the Latest block,
   // both scrollers of #discuss-panel, outside #scroll-area. Exactly those two selectors.

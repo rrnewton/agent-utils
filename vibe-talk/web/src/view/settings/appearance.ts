@@ -372,11 +372,29 @@ export function mountAppearance(deps: AppearanceDependencies): AppearanceControl
   });
   const previewToggle = deps.lookup("theme-preview-toggle") as HTMLButtonElement | null;
   if (previewToggle) listen<Event>(previewToggle, "click", () => {
-    const host = deps.lookup("theme-preview");
+    // vt-settings-appearance: the slot is a layout column beside (desk) or above
+    // (phone) the settings, so opening it reflows them and covers nothing. On a
+    // phone the settings column takes over the scrolling while it is open, so the
+    // reader's place is handed between the two scrollers.
+    const host = deps.lookup("theme-preview-slot");
     if (!host) return;
+    const screen = deps.lookup("screen-settings");
+    const column = host.previousElementSibling as HTMLElement | null;
+    // Whether the column is the scroller is the stylesheet's answer, read back.
+    const columnScrolls = (): boolean =>
+      !!column && typeof getComputedStyle === "function" && getComputedStyle(column).overflowY === "auto";
+    const wasColumn = columnScrolls();
+    const place = screen && column ? (host.hidden ? screen.scrollTop : column.scrollTop) : null;
     const open = previewToggle.getAttribute("aria-expanded") !== "false";
     previewToggle.setAttribute("aria-expanded", String(!open));
     host.hidden = open;
+    if (screen) {
+      if (open) screen.removeAttribute("data-preview");
+      else screen.setAttribute("data-preview", "open");
+    }
+    if (place !== null && screen && column && (open ? wasColumn : columnScrolls())) {
+      (open ? screen : column).scrollTop = place;
+    }
   });
   const groupsFocusHost = deps.lookup("theme-groups");
   if (groupsFocusHost) listen<Event>(groupsFocusHost, "focusin", (event: Event) => {
