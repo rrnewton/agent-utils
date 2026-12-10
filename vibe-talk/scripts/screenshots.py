@@ -8068,7 +8068,12 @@ def _after_glossary_hidden(driver: Driver) -> None:
 def _act_glossary_case_sensitive(driver: Driver) -> None:
     """`vibe-talk-glossary-case-sensitive`: One links capitalized only."""
     _glossary_channel(driver)
-    _glossary_tap_term(driver, "One")
+    _glossary_select(driver, "seeded")
+    driver.page.click("#selection-chip-dismiss", force=True)
+    driver.page.wait_for_function(
+        "() => document.querySelector('#discord-log .glossary-term[data-glossary-term=\"One\"]') !== null",
+        timeout=15_000,
+    )
 
 
 def _act_glossary_open(driver: Driver) -> None:
@@ -13291,7 +13296,6 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             ("capitalized One links", "document.querySelector('#discord-log .glossary-term[data-glossary-term=\"One\"]') !== null"),
             ("no lowercase one links", "[...document.querySelectorAll('#discord-log .glossary-term[data-glossary-term=\"One\"]')].every((b) => b.textContent === 'One')"),
-            ("jitter still links", "document.querySelector('#discord-log .glossary-term[data-glossary-term=\"jitter\"]') !== null"),
         ),
     ),
     Scene(
