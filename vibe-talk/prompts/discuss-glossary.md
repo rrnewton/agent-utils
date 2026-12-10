@@ -16,7 +16,7 @@
 - **worktree**: a linked checkout that shares one repository history with the main checkout.
 - **pane**: one terminal pane inside Herdr hosting a single agent session.
 - **catch-up**: a Discuss read that briefs the messages a reader has not yet marked read.
-- **Discuss**: the catch-up side agent in vibe-talk that briefs a channel window on request.
+- **Discuss** [case-sensitive]: the catch-up side agent in vibe-talk that briefs a channel window on request.
 - **warm-up**: reference files prepended to a Discuss request as background, cut to a character budget.
 - **glossary**: this file: one short line per term, shown to Discuss as warm-up reference.
 - **unknown terms**: the trailing "Terms I didn't understand" list a Discuss answer reports for debugging.

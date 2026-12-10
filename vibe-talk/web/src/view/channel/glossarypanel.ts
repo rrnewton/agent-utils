@@ -33,6 +33,14 @@ export interface GlossaryTerm {
   definition: string;
   source: { kind: string; href: string; label: string } | null;
   origin: string;
+  case_sensitive?: boolean;
+}
+
+/** Where `entry` links in `text`: exact case when marked, else case-insensitive. */
+export function glossaryMatchAt(text: string, entry: Pick<GlossaryTerm, "term" | "case_sensitive">, lower = text.toLowerCase()): number {
+  return entry.case_sensitive
+    ? text.indexOf(entry.term.trim().split(/\s+/).filter(Boolean).join(" "))
+    : lower.indexOf(normalizeGlossaryTerm(entry.term));
 }
 
 /** Where a glossary source may take the reader: an in-app message, a fetched document, or nowhere. */

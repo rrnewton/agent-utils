@@ -11,7 +11,7 @@ import type { MessageLinkRef } from "../../foundation/index.ts";
 import { createListening } from "../dom/index.ts";
 import { setHiddenIfChanged } from "../dom/index.ts";
 import type { ElementById } from "../dom/index.ts";
-import { createGlossaryPanel, glossarySourceTarget } from "./glossarypanel.ts";
+import { createGlossaryPanel, glossaryMatchAt, glossarySourceTarget } from "./glossarypanel.ts";
 import type { GlossaryTerm } from "./glossarypanel.ts";
 
 export type { GlossaryTerm } from "./glossarypanel.ts";
@@ -354,7 +354,7 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       let best: { at: number; entry: GlossaryTerm } | null = null;
       for (const entry of terms) {
         if (hidden.has(normalize(entry.term))) continue;
-        const at = lower.indexOf(normalize(entry.term));
+        const at = glossaryMatchAt(text, entry, lower);
         if (at >= 0 && (!best || at < best.at || (at === best.at && entry.term.length > best.entry.term.length))) {
           best = { at, entry };
         }

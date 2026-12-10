@@ -8065,6 +8065,12 @@ def _after_glossary_hidden(driver: Driver) -> None:
     )
 
 
+def _act_glossary_case_sensitive(driver: Driver) -> None:
+    """`vibe-talk-glossary-case-sensitive`: One links capitalized only."""
+    _glossary_channel(driver)
+    _glossary_tap_term(driver, "One")
+
+
 def _act_glossary_open(driver: Driver) -> None:
     """`#2233`: the glossary opened from a defined term's popup: full screen, at that term."""
     _glossary_channel(driver)
@@ -13278,6 +13284,17 @@ SCENES: tuple[Scene, ...] = (
         ),
     ),
     Scene(
+        name="161-glossary-case-sensitive",
+        profiles=MATRIX_PROFILES,
+        what="One marked case-sensitive links capitalized only; plain one stays text",
+        act=_act_glossary_case_sensitive,
+        expect=(
+            ("capitalized One links", "document.querySelector('#discord-log .glossary-term[data-glossary-term=\"One\"]') !== null"),
+            ("no lowercase one links", "[...document.querySelectorAll('#discord-log .glossary-term[data-glossary-term=\"One\"]')].every((b) => b.textContent === 'One')"),
+            ("jitter still links", "document.querySelector('#discord-log .glossary-term[data-glossary-term=\"jitter\"]') !== null"),
+        ),
+    ),
+    Scene(
         name=SUMMARY_FAILED_STATE,
         what="summary mode when the summariser fails: the row says so quietly and keeps the message",
         act=_act_summary_failed,
@@ -13557,7 +13574,7 @@ def run_captures(
     discuss_scenes = [s for s in scenes if s.name.startswith(("73-", "74-", "75-", "76-", "78-", "84-", "85-", "89-", "90-", "91-", "92-", "93-", "94-", "95-", "96-", "97-", "98-", "99-", "100-", "101-", "102-", "103-",
                                                                         "107-", "108-", "109-", "110-", "111-", "112-", "113-", "114-", "115-", "116-", "117-",
                                                                         "120-", "121-", "123-", "124-", "125-", "126-", "127-", "128-", "129-", "130-", "131-", "138-",
-                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-", "159-", "160-"))]
+                                                                        "140-", "141-", "142-", "143-", "144-", "145-", "146-", "154-", "156-", "157-", "158-", "159-", "160-", "161-"))]
     discuss_only = bool(wanted) and len(wanted) == len(discuss_scenes)
     if discuss_scenes and not seed_discuss_cache(60 if discuss_only else 10):
         if discuss_only:

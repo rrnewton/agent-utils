@@ -2198,6 +2198,8 @@ pub struct GlossaryTermView {
     pub source: Option<GlossarySourceView>,
     /// `reviewed` (committed or per-channel file) or `dynamic` (WTF-learned).
     pub origin: String,
+    /// Only the exact case links in message text.
+    pub case_sensitive: bool,
 }
 
 /// The answer of one WTF lookup.

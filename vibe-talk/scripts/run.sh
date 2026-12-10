@@ -764,8 +764,8 @@ Its output is above. Without it Discuss cannot answer and its states are unreach
     SHOTS_GLOSSARY=0
     SHOTS_READER=0
     for shots_state in "${SHOTS_ONLY[@]}"; do
-        case "$shots_state" in 73-*|74-*|75-*|76-*|78-*|84-*|85-*|89-*|90-*|91-*|92-*|99-*|100-*|101-*|10[7-9]-*|11[0-7]-*|12[01]-*|12[3-9]-*|13[01]-*|14[0-6]-*|15[0-9]-*) SHOTS_DISCUSS=1 ;; esac
-        case "$shots_state" in 10[7-9]-*|11[0-3]-*|11[5-7]-*) SHOTS_GLOSSARY=1 ;; esac
+        case "$shots_state" in 73-*|74-*|75-*|76-*|78-*|84-*|85-*|89-*|90-*|91-*|92-*|99-*|100-*|101-*|10[7-9]-*|11[0-7]-*|12[01]-*|12[3-9]-*|13[01]-*|14[0-6]-*|15[0-9]-*|16[01]-*) SHOTS_DISCUSS=1 ;; esac
+        case "$shots_state" in 10[7-9]-*|11[0-3]-*|11[5-7]-*|16[01]-*) SHOTS_GLOSSARY=1 ;; esac
         case "$shots_state" in 118-*|119-*|13[2-7]-*) SHOTS_READER=1 ;; esac
     done
     if [ "$SHOTS_GLOSSARY" = 1 ]; then
@@ -776,6 +776,7 @@ Made-up entries for the screenshot walk only; several name words the fake chat's
 messages use, so they link in the list.
 
 - **arm64 job**: the made-up build job that runs on the one arm64 runner
+- **One** [case-sensitive]: a synthetic capitalized term, never the plain word
 - **jitter**: a random delay added before a retry, so callers do not all wake at once
 - **runner pool**: the set of build machines a job may be scheduled on
 - **changelog script**: a made-up script that writes release notes from merged changes

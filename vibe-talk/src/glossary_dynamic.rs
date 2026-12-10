@@ -91,6 +91,9 @@ pub struct DynamicEntry {
     /// Tombstone: the latest row for `norm` removes the entry.
     #[serde(default)]
     pub deleted: bool,
+    /// Only the exact case links (`vibe-talk-glossary-case-sensitive`).
+    #[serde(default)]
+    pub case_sensitive: bool,
 }
 
 /// Normalize a term to its identity: trimmed, whitespace-collapsed, case-folded.
@@ -233,6 +236,7 @@ mod tests {
             model: "test".to_owned(),
             created: "2026-11-23T00:00:00Z".to_owned(),
             deleted: false,
+            case_sensitive: false,
         }
     }
 

@@ -21,6 +21,8 @@ pub struct GlossaryEntry {
     pub term: String,
     /// One line of meaning, without the term.
     pub definition: String,
+    /// Only the exact case links in message text (`vibe-talk-glossary-case-sensitive`).
+    pub case_sensitive: bool,
 }
 
 impl GlossaryEntry {
@@ -33,7 +35,12 @@ impl GlossaryEntry {
     /// The line stored in the committed file: `- **term**: definition`.
     #[must_use]
     pub fn file_line(&self) -> String {
-        format!("- **{}**: {}", self.term, self.definition)
+        let mark = if self.case_sensitive {
+            " [case-sensitive]"
+        } else {
+            ""
+        };
+        format!("- **{}**{}: {}", self.term, mark, self.definition)
     }
 }
 
@@ -54,6 +61,10 @@ pub fn parse_glossary(text: &str) -> Vec<GlossaryEntry> {
         let Some((term, definition)) = split_entry(rest.trim()) else {
             continue;
         };
+        let (term, case_sensitive) = match term.trim().strip_suffix("[case-sensitive]") {
+            Some(rest) => (rest.trim(), true),
+            None => (term, false),
+        };
         let term = term
             .trim()
             .trim_matches('*')
@@ -73,6 +84,7 @@ pub fn parse_glossary(text: &str) -> Vec<GlossaryEntry> {
         entries.push(GlossaryEntry {
             term: term.to_owned(),
             definition: definition.to_owned(),
+            case_sensitive,
         });
     }
     entries
@@ -176,6 +188,7 @@ pub fn build_glossary(
             .map(|(key, definition)| GlossaryEntry {
                 term: key.clone(),
                 definition: definition.clone(),
+                case_sensitive: false,
             })
     };
     let mut out: Vec<GlossaryEntry> = Vec::new();
@@ -496,6 +509,7 @@ mod tests {
         GlossaryEntry {
             term: term.to_owned(),
             definition: definition.to_owned(),
+            case_sensitive: false,
         }
     }
 
@@ -517,6 +531,18 @@ mod tests {
         assert_eq!(entries[1].term, "lane");
         assert_eq!(entries[2].term, "slot");
         assert_eq!(entries[3].term, "gate");
+    }
+
+    #[test]
+    fn a_case_sensitive_mark_parses_and_renders() {
+        let entries =
+            parse_glossary("- **Discuss** [case-sensitive]: the agent.\n- **jitter**: delay.\n");
+        assert!(entries[0].case_sensitive && entries[0].term == "Discuss");
+        assert!(!entries[1].case_sensitive);
+        assert_eq!(
+            entries[0].file_line(),
+            "- **Discuss** [case-sensitive]: the agent."
+        );
     }
 
     #[test]

@@ -4117,6 +4117,7 @@ pub async fn glossary_terms(
             definition: entry.definition,
             source: None,
             origin: "reviewed".to_owned(),
+            case_sensitive: entry.case_sensitive,
         });
     }
     for row in dynamic_glossary_entries(&state) {
@@ -4131,6 +4132,7 @@ pub async fn glossary_terms(
             definition: row.definition.clone(),
             source: row.source.as_ref().map(glossary_source_view),
             origin: "dynamic".to_owned(),
+            case_sensitive: row.case_sensitive,
         });
     }
     Ok(Json(crate::contract::GlossaryTermsResponse { terms }).into_response())
@@ -4613,6 +4615,7 @@ definition rests on>\"}. When the evidence does not define the words, answer \
             model,
             created: jiff::Timestamp::now().to_string(),
             deleted: false,
+            case_sensitive: false,
         };
         if let Some(state_dir) = dyn_gloss::state_dir_of(state.config.storage.path.as_deref()) {
             let path = dyn_gloss::glossary_path(&state_dir);
@@ -4847,6 +4850,7 @@ pub async fn catchup(
                     .map(|row| crate::glossary::GlossaryEntry {
                         term: row.term.clone(),
                         definition: row.definition.clone(),
+                        case_sensitive: row.case_sensitive,
                     })
                     .collect();
                 let budget = state
