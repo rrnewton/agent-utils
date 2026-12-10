@@ -176,3 +176,125 @@ test("#2153: a saved transcript place is checked at the storage boundary", () =>
   assert.equal(CORE.validTranscriptPlace(null), false);
   assert.equal(CORE.validTranscriptPlace("C1"), false);
 });
+
+// `#3203 vibe-talk-transcript-pending-open`: the view over a small fake
+// DOM, its follow interval captured and fired by hand (counts and order,
+// never a wall clock).
+function transcriptFixture(dayAnswers) {
+  const element = () => {
+    const el = {
+      children: [], listeners: {}, dataset: {}, hidden: false, disabled: false,
+      className: "", value: "", scrollTop: 0, scrollHeight: 1000, clientHeight: 500,
+      style: { setProperty() {} },
+      classList: { add() {} },
+      append(...kids) { el.children.push(...kids); },
+      replaceChildren(...kids) { el.children = [...kids]; },
+      addEventListener(type, run) { (el.listeners[type] ||= []).push(run); },
+      setAttribute() {},
+      getBoundingClientRect: () => ({ top: 0, bottom: 50 }),
+      querySelectorAll: () => el.children.filter((kid) => kid.dataset.transcriptMessage),
+      querySelector: (selector) => el.children.find(
+        (kid) => selector.includes(`"${kid.dataset.transcriptMessage}"`)) || null,
+    };
+    let text = "";
+    Object.defineProperty(el, "textContent", {
+      get: () => text + el.children.map((kid) => kid.textContent).join(" "),
+      set: (value) => { text = String(value ?? ""); if (value) el.children = []; },
+    });
+    return el;
+  };
+  const els = {};
+  for (const id of ["transcripts-view", "scroll-area", "transcripts-list", "transcripts-note",
+    "transcripts-log", "transcripts-search", "transcripts-title", "transcripts-day",
+    "transcripts-older"]) els[id] = element();
+  const calls = [];
+  const statuses = [];
+  let interval = null;
+  const savedDocument = globalThis.document;
+  const savedCss = globalThis.CSS;
+  globalThis.document = { createElement: () => element() };
+  globalThis.CSS = { escape: (value) => String(value) };
+  const view = VIEW.createTranscriptsView({
+    el: (id) => els[id],
+    api: (path) => {
+      calls.push(path);
+      if (path === "/api/v1/transcripts") return Promise.resolve({ transcripts: [rows[1]] });
+      const answer = dayAnswers.length > 1 ? dayAnswers.shift() : dayAnswers[0];
+      return typeof answer === "function" ? answer(path) : Promise.resolve(answer);
+    },
+    setStatus: (text) => statuses.push(text),
+    every: (ms, run) => {
+      interval = { ms, run, stopped: false };
+      const own = interval;
+      return () => { own.stopped = true; };
+    },
+  });
+  return {
+    view, els, calls, statuses,
+    interval: () => interval,
+    async tick() {
+      if (interval && !interval.stopped) interval.run();
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    },
+    restore() {
+      if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
+      if (savedCss === undefined) delete globalThis.CSS; else globalThis.CSS = savedCss;
+    },
+  };
+}
+
+const pendingDay = { classification_pending: true, messages: [], has_more: false, next_before: null };
+const dayChunk = (id, s) => ({ id, timestamp: `2026-11-15T00:00:${String(s).padStart(2, "0")}Z`, content: `chunk ${id}` });
+
+test("#3203: a pending day retries on the follow interval and adopts the landed window whole", async () => {
+  // A search target (not following): pending empty, then a newest window
+  // with a way back, then the older window holding the target. The retry
+  // must fire although the day is not followed, and the landed cursor
+  // must be adopted or the target walk has nowhere to go.
+  const fx = transcriptFixture([
+    pendingDay,
+    { messages: [dayChunk("m3", 3)], has_more: true, next_before: "cur-1" },
+    { messages: [dayChunk("m1", 1), dayChunk("m2", 2)], has_more: false, next_before: null },
+  ]);
+  try {
+    await fx.view.open();
+    await fx.view.openAt({ channel_id: "C1", thread: { id: "t1" }, id: "m1" });
+    assert.equal(fx.els["transcripts-log"].children.length, 0);
+    assert.equal(fx.interval().ms, 4000, "the follow interval is reused");
+    await fx.tick();
+    assert.ok(fx.calls.some((path) => path.includes("before=cur-1")), `the landed cursor was not adopted: ${fx.calls}`);
+    assert.deepEqual(
+      fx.els["transcripts-log"].children.map((kid) => kid.dataset.transcriptMessage),
+      ["m1", "m2", "m3"],
+    );
+  } finally { fx.restore(); }
+});
+
+test("#3203: an always-pending day stops at its cap with a visible status", async () => {
+  const fx = transcriptFixture([pendingDay]);
+  try {
+    await fx.view.open();
+    fx.els["transcripts-list"].children[0].children[0].listeners.click[0]();
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    for (let i = 0; i < 60 && !fx.interval().stopped; i += 1) await fx.tick();
+    assert.equal(fx.calls.filter((path) => path.includes("/t1")).length, 46, "the open plus forty-five retries");
+    assert.equal(fx.interval().stopped, true);
+    assert.ok(fx.statuses.some((text) => /still/.test(text)), `no visible status: ${fx.statuses}`);
+  } finally { fx.restore(); }
+});
+
+test("#3203: a 404 during pending is shown once and stops", async () => {
+  const gone = new Error("not a transcript thread");
+  gone.status = 404;
+  const fx = transcriptFixture([pendingDay, () => Promise.reject(gone)]);
+  try {
+    await fx.view.open();
+    fx.els["transcripts-list"].children[0].children[0].listeners.click[0]();
+    for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    await fx.tick();
+    await fx.tick();
+    assert.equal(fx.calls.filter((path) => path.includes("/t1")).length, 2, "the 404 was retried");
+    assert.equal(fx.interval().stopped, true);
+    assert.equal(fx.statuses.filter((text) => /not a transcript/.test(text)).length, 1);
+  } finally { fx.restore(); }
+});

@@ -84,6 +84,8 @@ export interface TranscriptWindow<Chunk extends TranscriptChunk> {
   messages?: Chunk[];
   has_more?: boolean;
   next_before?: string | null;
+  /** The day's class is not known yet (`#3203`): no rows or cursors are carried. */
+  classification_pending?: boolean;
 }
 
 /** Chunks in reading order: oldest first, by timestamp then id. */

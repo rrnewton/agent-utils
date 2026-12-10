@@ -462,6 +462,7 @@ fn timeline(view: TimelineView, page: TimelinePage) -> TimelineResponse {
         // `#529 page-build-stale-notice`.
         page_build: Some("0123456789abcdef0123456789abcdef"),
         around: None,
+        classification_pending: false,
         untrusted_content_notice: "third-party text",
     }
 }
@@ -797,6 +798,19 @@ fn samples() -> Value {
                 older_pending: true,
                 ..TimelinePage::default()
             })),
+            // `#3203 vibe-talk-transcript-pending-open`: a dated transcript
+            // day whose class is not known yet — pending, and nothing of
+            // the page but its dated fields.
+            to(&TimelineResponse {
+                classification_pending: true,
+                dismissed: Vec::new(),
+                ..timeline(TimelineView::Thread, TimelinePage {
+                    refresh_failed: Some("cache-first".into()),
+                    as_of: Some("2026-10-04T07:00:00Z".into()),
+                    observed_ms: Some(1_790_000_000_000),
+                    ..TimelinePage::default()
+                })
+            }),
             // `#2426 vibe-talk-sparse-loading-program`: an answer around one message, from the
             // copy alone: the stretch it holds, more below with this server's cursor, and nothing
             // newer known.
@@ -1936,6 +1950,29 @@ fn samples() -> Value {
                         label: "09:52 · Ben".into(),
                     },
                 ],
+                fetch_pending: false,
+            }),
+            // `#3202`: a truncated thread held at once, one page behind it.
+            to(&CatchupPreview {
+                channel: channel(),
+                thread_id: Some("t1".into()),
+                view: "thread".into(),
+                window: CatchupWindow {
+                    count: 99,
+                    unread_count: 2,
+                    read_count: 97,
+                    from_id: Some(MessageId("1000".into())),
+                    through_id: Some(MessageId("1098".into())),
+                    truncated: true,
+                    noise_hidden: 0,
+                    fetch_blocked: false,
+                },
+                unread: vec![CatchupUnreadRef {
+                    id: MessageId("1098".into()),
+                    at_ms: Some(1_700_000_000_000),
+                    label: "09:52 · Ben".into(),
+                }],
+                fetch_pending: true,
             }),
         ],
         "CatchupRecordResponse": [

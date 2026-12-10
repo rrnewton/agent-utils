@@ -178,6 +178,7 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
     const px = Math.round(Number(value));
     return Number.isFinite(px) ? Math.min(960, Math.max(320, px)) : 560;
   };
+  const timers = [];
   let currentSelection = selection;
   let inDocs = false;
   const deps = {
@@ -196,6 +197,11 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
       return Promise.resolve(previewBody ?? preview());
     },
     ...(nowMs === undefined ? {} : { now: () => nowMs }),
+    // `#3202`: recorded timers, fired by hand; no wall clock.
+    clock: {
+      setTimeout: (run, ms) => { const timer = { run, ms }; timers.push(timer); return timer; },
+      clearTimeout: (timer) => { const at = timers.indexOf(timer); if (at >= 0) timers.splice(at, 1); },
+    },
     catchupRecord: (channelId, scope) => {
       calls.records.push({ channelId, scope });
       return Promise.resolve({ exists: false, current_summary: null, timeline: [], staleness: null });
@@ -274,7 +280,7 @@ function fixture({ selection = { view: "flat", threadId: null, thread: null }, r
     },
   };
   return {
-    els, calls, deps, kept,
+    els, calls, deps, kept, timers,
     setSelection(next) { currentSelection = next; },
     setInDocuments(next) { inDocs = next; },
     restore() {
@@ -543,12 +549,12 @@ test("catchup: typing the bound is free — no clamp, snap or rewrite (#1817)", 
   } finally { fx.restore(); }
 });
 
-test("catchup: a thread preview polls while older pages fetch, and the count caps at the whole thread (#1761)", async () => {
+test("catchup: a pending thread preview draws its bound at once and retries on a clock (#3202)", async () => {
   const fx = fixture({
     selection: { view: "thread", threadId: "t1", thread: { title: "Long thread" } },
     previewBodies: [
-      preview({ window: { count: 99, unread_count: 2, truncated: true } }),
-      preview({ window: { count: 198, unread_count: 2, truncated: true } }),
+      preview({ fetch_pending: true, window: { count: 99, unread_count: 2, truncated: true } }),
+      preview({ fetch_pending: true, window: { count: 198, unread_count: 2, truncated: true } }),
       preview({ window: { count: 211, unread_count: 2, truncated: false } }),
     ],
   });
@@ -557,11 +563,87 @@ test("catchup: a thread preview polls while older pages fetch, and the count cap
     view.mountControls();
     view.open();
     await flush();
+    // One preview, no immediate recursion: the held bound is usable now
+    // and exactly one retry is timed.
+    assert.equal(fx.calls.previews.length, 1);
+    assert.equal(fx.els["discuss-count"].value, "2");
+    assert.equal(fx.els["discuss-summarize"].disabled, false, "the held bound was not usable at once");
+    assert.match(fx.els["discuss-status"].textContent, /99 held/);
+    assert.deepEqual(fx.timers.map((timer) => timer.ms), [1000]);
+    fx.timers.shift().run();
     await flush();
-    assert.equal(fx.calls.previews.length, 3, "the preview did not poll the fetch");
+    assert.equal(fx.calls.previews.length, 2);
+    assert.match(fx.els["discuss-status"].textContent, /198 held/);
+    assert.deepEqual(fx.timers.map((timer) => timer.ms), [2000]);
+    fx.timers.shift().run();
+    await flush();
+    assert.equal(fx.calls.previews.length, 3);
     assert.equal(fx.els["discuss-status"].textContent, "2 unread ready.");
-    // `#1817`: the count no longer carries a cap; typing is free.
+    assert.deepEqual(fx.timers, [], "a complete preview timed another retry");
     assert.ok(!fx.els["discuss-count"].max, "the count still carries a max cap");
+  } finally { fx.restore(); }
+});
+
+test("catchup: an always-pending preview stops at its cap with honest words (#3202)", async () => {
+  const fx = fixture({
+    selection: { view: "thread", threadId: "t1", thread: { title: "Long thread" } },
+    previewBodies: [preview({ fetch_pending: true, window: { count: 99, unread_count: 2, truncated: true } })],
+  });
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    const delays = [];
+    while (fx.timers.length > 0) {
+      const timer = fx.timers.shift();
+      delays.push(timer.ms);
+      timer.run();
+      await flush();
+    }
+    assert.equal(fx.calls.previews.length, 91, "the first preview plus ninety retries");
+    assert.deepEqual(delays.slice(0, 5), [1000, 2000, 4000, 8000, 8000]);
+    assert.ok(delays.every((ms) => ms <= 8000));
+    assert.match(fx.els["discuss-status"].textContent, /still being fetched/);
+    assert.match(fx.els["discuss-status"].textContent, /covers what is held/);
+    assert.equal(fx.els["discuss-summarize"].disabled, false);
+  } finally { fx.restore(); }
+});
+
+test("catchup: a preview retry keeps a user-edited bound and the saved record (#3202)", async () => {
+  const fx = fixture({
+    selection: { view: "thread", threadId: "t1", thread: { title: "Long thread" } },
+    previewBodies: [
+      preview({ fetch_pending: true, window: { count: 99, unread_count: 2, truncated: true } }),
+      preview({
+        window: { count: 198, unread_count: 3, truncated: false },
+        unread: [
+          { id: "m0", at_ms: T1 - 60_000, label: "09:50 · Ada" },
+          { id: "m1", at_ms: T1, label: "09:51 · Ada" },
+          { id: "m2", at_ms: T2, label: "09:52 · Ben" },
+        ],
+      }),
+    ],
+  });
+  fx.deps.catchupRecord = (channelId, scope) => {
+    fx.calls.records.push({ channelId, scope });
+    return Promise.resolve(savedRecord());
+  };
+  try {
+    const view = createDiscussView(fx.deps);
+    view.mountControls();
+    view.open();
+    await flush();
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point", "the record was discarded");
+    const count = fx.els["discuss-count"];
+    count.value = "1";
+    fireInput(count);
+    assert.equal(fx.timers.length, 1);
+    fx.timers.shift().run();
+    await flush();
+    assert.equal(fx.calls.previews.length, 2);
+    assert.equal(count.value, "1", "the retry clobbered the edited bound");
+    assert.equal(fx.els["discuss-answer"].textContent, "saved point");
   } finally { fx.restore(); }
 });
 

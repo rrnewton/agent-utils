@@ -251,6 +251,10 @@
           "$ref": "#/$defs/ChannelInfo",
           "description": "The channel read, as configured here."
         },
+        "fetch_pending": {
+          "description": "Whether one missing thread page is being fetched behind this held\nanswer (`#3202 vibe-talk-discuss-preview-cache-only`): a bounded,\nbacked-off re-preview may hold more. Preview-only — no model answer\nis pending. Absent when false.",
+          "type": "boolean"
+        },
         "thread_id": {
           "description": "The thread covered, or null for a channel read.",
           "type": [
@@ -4972,6 +4976,10 @@
             }
           ],
           "description": "What this server knows of the channel's threads as a whole. Absent when its cache\ncannot say, and from an older server."
+        },
+        "classification_pending": {
+          "description": "On a transcript day only (`#3203 vibe-talk-transcript-pending-open`):\nthe copy answered dated and the thread's class is not known yet, so\nthe page carries no rows, summaries or cursors at all — only its\ndated fields — and a bounded re-read may bring the day, or the real\nnot-a-transcript answer, once a provider page lands. Absent when false.",
+          "type": "boolean"
         },
         "delta": {
           "anyOf": [

@@ -737,6 +737,76 @@ async fn search_never_goes_upstream() {
     }
 }
 
+#[tokio::test]
+async fn a_thread_preview_and_a_cold_transcript_answer_pending_while_the_provider_is_held() {
+    // `#3202`/`#3203`: neither route waits upstream. A thread preview
+    // holds nothing yet and says one page is behind it; a cold transcript
+    // day says its class is pending and carries no rows. Each provider
+    // read is really entered and held while its answer stands.
+    let d = deployment("state-sync-discuss-transcript").await;
+    let root = d.ids[5].clone();
+    d.fake.seed_reply(
+        &ChannelId(READ_CHANNEL.to_owned()),
+        "Ada",
+        "thread reply",
+        &root,
+    );
+    let mut held = d.counting.hold_next_any();
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            &path(READ_CHANNEL, &format!("/catchup/preview?thread_id={root}")),
+            WRITE_TOKEN,
+        ),
+    )
+    .await
+    .expect("the preview answered while the provider was held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], 0, "{body}");
+    assert_eq!(body["fetch_pending"], true, "{body}");
+    tokio::time::timeout(WAIT, &mut held.entered)
+        .await
+        .expect("the preview page reached the provider")
+        .expect("the held call's entered side is open");
+    let _ = held.release.send(());
+    settled(&d.state).await;
+    d.counting.clear_holds();
+
+    // Another thread, still cold, for the transcript route.
+    let cold = d.ids[6].clone();
+    d.fake.seed_reply(
+        &ChannelId(READ_CHANNEL.to_owned()),
+        "Ada",
+        "cold reply",
+        &cold,
+    );
+    let mut held = d.counting.hold_next_any();
+    let (status, body) = tokio::time::timeout(
+        WAIT,
+        call(
+            &d.state,
+            &format!("/api/v1/transcripts/{READ_CHANNEL}/{cold}?limit=50"),
+            WRITE_TOKEN,
+        ),
+    )
+    .await
+    .expect("the transcript answered while the provider was held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["classification_pending"], true, "{body}");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(body["returned"], 0, "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+    assert!(body["refresh_failed"].is_string(), "dated: {body}");
+    tokio::time::timeout(WAIT, &mut held.entered)
+        .await
+        .expect("the transcript read reached the provider")
+        .expect("the held call's entered side is open");
+    let _ = held.release.send(());
+    settled(&d.state).await;
+    d.counting.clear_holds();
+}
+
 /// Concrete `Zero` cases: (route template, request URI). Each must complete (a missing
 /// object may 404: that refusal is this server's own) with no upstream call begun, behind
 /// answers included. `every_router_route_is_classified` keeps this list and
@@ -765,10 +835,6 @@ fn zero_cases() -> Vec<(&'static str, String)> {
             "/api/v1/voice-recap/missing".into(),
         ),
         ("/api/v1/transcripts", "/api/v1/transcripts?limit=5".into()),
-        (
-            "/api/v1/channels/{channel_id}/catchup/preview",
-            path(ch, "/catchup/preview?view=flat"),
-        ),
         (
             "/api/v1/channels/{channel_id}/catchup/record",
             path(ch, "/catchup/record"),
@@ -1842,10 +1908,7 @@ fn classification() -> Vec<Entry> {
         e(
             "GET",
             "/api/v1/transcripts/{channel_id}/{thread_id}",
-            Class::Awaited {
-                bound: "via timeline provider arms",
-                step: "S3",
-            },
+            Class::Held,
         ),
         e("GET", "/api/v1/channels/{channel_id}/digest", Class::Held),
         e("GET", "/api/v1/channels/{channel_id}/recap", Class::Held),
@@ -1860,7 +1923,7 @@ fn classification() -> Vec<Entry> {
         e(
             "GET",
             "/api/v1/channels/{channel_id}/catchup/preview",
-            Class::Zero,
+            Class::Held,
         ),
         e(
             "GET",
@@ -2226,11 +2289,6 @@ const CONDITIONS: &[(&str, &str, &str)] = &[
         "S3",
     ),
     (
-        "catch-up preview in thread scope (step fill)",
-        "one provider timeline page per poll",
-        "S4",
-    ),
-    (
         "refused-class provider errors (access, cursor, refusal)",
         "error returned even when rows are held",
         "JUSTIFY",
@@ -2258,6 +2316,8 @@ const HELD_TEMPLATES: &[(&str, &str)] = &[
     ),
     ("GET", "/api/v1/channels/{channel_id}/layout"),
     ("GET", "/api/v1/channels/{channel_id}/pinned-threads"),
+    ("GET", "/api/v1/channels/{channel_id}/catchup/preview"),
+    ("GET", "/api/v1/transcripts/{channel_id}/{thread_id}"),
 ];
 
 /// Every `(METHOD, path)` the router source registers with a literal path. The same

@@ -49,6 +49,10 @@ export interface TranscriptsDependencies {
 export const DAY_WINDOW = 50;
 /** How often an open day looks for newer chunks while it is followed. */
 export const FOLLOW_MS = 4_000;
+/** `#3203`: follow-interval re-reads one pending day makes at most. */
+export const TRANSCRIPT_PENDING_MAX_RETRIES = 45;
+/** `#3203`: older windows one target walk reads at most. */
+export const TRANSCRIPT_TARGET_WINDOWS = 50;
 
 /**
  * A chunk's time the way the channel rows say it (`#1608` review): the
@@ -107,6 +111,15 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
   // scroller the reader has since taken to another view.
   let generation = 0;
   let olderBound = false;
+  // `#3203`: a day whose class is not known yet, how many interval
+  // re-reads it has had, and where it was headed — a search target to
+  // centre (`offset` null) or a saved anchor at its offset — so the
+  // landed window reruns the same bounded walk, never lands silently
+  // at the newest chunk instead.
+  let classificationPending = false;
+  let pendingAttempts = 0;
+  let pendingReading = false;
+  let pendingTarget: { id: string; offset: number | null } | null = null;
 
   const panel = () => deps.el("transcripts-view");
   const scroller = (): HTMLElement => deps.el("scroll-area");
@@ -312,6 +325,48 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     return await deps.api(dayPath(row, before)) as TranscriptWindow<TranscriptMessage>;
   }
 
+  /** Step back, bounded, until `target` is held; false where superseded. */
+  async function walkToTarget(gen: number, row: TranscriptThread, target: string): Promise<boolean> {
+    for (let windows = 0; windows < TRANSCRIPT_TARGET_WINDOWS; windows += 1) {
+      if (target === "" || chunkHeld(chunks, target) || !hasMore || nextBefore === null) break;
+      const cursor = nextBefore;
+      const older = await readWindow(row, cursor);
+      if (gen !== generation) return false;
+      chunks = mergeChunks(chunks, older.messages || []);
+      nextBefore = older.next_before ?? null;
+      hasMore = older.has_more === true && nextBefore !== null;
+      // A pending or repeated cursor makes no progress: stop rather
+      // than ask the same step for ever.
+      if (nextBefore === cursor) break;
+    }
+    if (target !== "" && !chunkHeld(chunks, target)) {
+      deps.setStatus?.("That chunk is not in the transcript windows read yet.");
+    }
+    return true;
+  }
+
+  function adoptWindow(answer: TranscriptWindow<TranscriptMessage>): void {
+    chunks = sortChunks(answer.messages || []);
+    nextBefore = answer.next_before ?? null;
+    hasMore = answer.has_more === true && nextBefore !== null;
+    loadingOlder = false;
+  }
+
+  function beginPending(target: { id: string; offset: number | null } | null): void {
+    classificationPending = true;
+    pendingAttempts = 0;
+    pendingReading = false;
+    pendingTarget = target;
+    deps.setStatus?.("This transcript is still being read.");
+  }
+
+  function endPending(): void {
+    classificationPending = false;
+    pendingAttempts = 0;
+    pendingReading = false;
+    pendingTarget = null;
+  }
+
   async function openDay(row: TranscriptThread, atMessage: string): Promise<void> {
     // Read first, swap after: the day on screen stays until its
     // replacement is in hand (no placeholder flash, `#1886` part B).
@@ -320,19 +375,15 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     if (gen !== generation) return;
     openRow = row;
     expandedSent.clear();
-    chunks = sortChunks(answer.messages || []);
-    nextBefore = answer.next_before ?? null;
-    hasMore = answer.has_more === true && nextBefore !== null;
-    loadingOlder = false;
+    adoptWindow(answer);
     following = atMessage === "";
-    highlightId = atMessage;
-    // A search hit below the newest window: step back until it is held.
-    while (atMessage !== "" && !chunkHeld(chunks, atMessage) && hasMore) {
-      const older = await readWindow(row, nextBefore);
-      if (gen !== generation) return;
-      chunks = mergeChunks(chunks, older.messages || []);
-      nextBefore = older.next_before ?? null;
-      hasMore = older.has_more === true && nextBefore !== null;
+    highlightId = "";
+    if (answer.classification_pending === true) {
+      beginPending(atMessage === "" ? null : { id: atMessage, offset: null });
+    } else {
+      endPending();
+      highlightId = atMessage;
+      if (!(await walkToTarget(gen, row, atMessage))) return;
     }
     renderDay();
     if (atMessage === "") toBottom();
@@ -365,12 +416,59 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     }
   }
 
+  /** One interval re-read of a pending day (`#3203`), followed or not. */
+  async function pollPending(): Promise<void> {
+    if (!active || !openRow || !classificationPending || pendingReading) return;
+    const row = openRow;
+    const gen = generation;
+    pendingAttempts += 1;
+    pendingReading = true;
+    const stop = (text: string): void => {
+      endPending();
+      stopFollow?.();
+      stopFollow = null;
+      deps.setStatus?.(text);
+    };
+    let answer: TranscriptWindow<TranscriptMessage>;
+    try {
+      answer = await readWindow(row, null);
+    } catch (error) {
+      pendingReading = false;
+      if (gen !== generation) return;
+      if ((error as { status?: unknown } | null)?.status === 404) {
+        stop("That is not a transcript thread.");
+      } else if (pendingAttempts >= TRANSCRIPT_PENDING_MAX_RETRIES) {
+        stop("This transcript is still being read; it has not landed yet.");
+      }
+      return;
+    }
+    pendingReading = false;
+    if (gen !== generation) return;
+    if (answer.classification_pending === true) {
+      if (pendingAttempts >= TRANSCRIPT_PENDING_MAX_RETRIES) {
+        stop("This transcript is still being read; it has not landed yet.");
+      }
+      return;
+    }
+    // The first real answer whole, cursor included: merging it into the
+    // empty pending day would lose the way back.
+    const target = pendingTarget;
+    endPending();
+    adoptWindow(answer);
+    if (target && !(await walkToTarget(gen, row, target.id))) return;
+    if (target && target.offset === null) highlightId = target.id;
+    renderDay();
+    if (target && target.offset !== null) restoreAnchor({ id: target.id, offset: target.offset });
+    else if (!target) toBottom();
+    notePlace();
+  }
+
   /** Bring an open day up to its newest chunk, where it is followed. */
   async function followNew(): Promise<void> {
     if (!active || !openRow) return;
     const gen = generation;
     const answer = await readWindow(openRow, null);
-    if (gen !== generation) return;
+    if (gen !== generation || answer.classification_pending === true) return;
     const merged = mergeChunks(chunks, answer.messages || []);
     if (merged.length === chunks.length && chunks.every((chunk, at) => chunk.id === merged[at]?.id)) return;
     chunks = merged;
@@ -388,7 +486,8 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     stopFollow = null;
     if (!deps.every) return;
     stopFollow = deps.every(FOLLOW_MS, () => {
-      if (following) void followNew().catch(() => {});
+      if (classificationPending) void pollPending();
+      else if (following) void followNew().catch(() => {});
     });
   }
 
@@ -431,6 +530,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     close() {
       active = false;
       generation += 1;
+      endPending();
       panel().hidden = true;
       stopFollow?.();
       stopFollow = null;
@@ -455,6 +555,7 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
     },
     closeDay() {
       generation += 1;
+      endPending();
       stopFollow?.();
       stopFollow = null;
       openRow = null;
@@ -486,29 +587,24 @@ export function createTranscriptsView(deps: TranscriptsDependencies): Transcript
         return;
       }
       const gen = ++generation;
-      let answer = await readWindow(row, null);
+      const answer = await readWindow(row, null);
       if (gen !== generation) return;
-      let held = sortChunks(answer.messages || []);
-      let before = answer.next_before ?? null;
-      let more = answer.has_more === true && before !== null;
-      while (place.anchor && !chunkHeld(held, place.anchor) && more) {
-        const older = await readWindow(row, before);
-        if (gen !== generation) return;
-        held = mergeChunks(held, older.messages || []);
-        before = older.next_before ?? null;
-        more = older.has_more === true && before !== null;
-      }
       openRow = row;
       expandedSent.clear();
-      chunks = held;
-      nextBefore = before;
-      hasMore = more;
-      loadingOlder = false;
+      adoptWindow(answer);
       following = place.atNewest;
       highlightId = "";
-      renderDay();
-      if (place.atNewest) toBottom();
-      else if (place.anchor) restoreAnchor({ id: place.anchor, offset: place.offset });
+      if (answer.classification_pending === true) {
+        beginPending(place.anchor && !place.atNewest ? { id: place.anchor, offset: place.offset } : null);
+        renderDay();
+        if (place.atNewest) toBottom();
+      } else {
+        endPending();
+        if (place.anchor && !(await walkToTarget(gen, row, place.anchor))) return;
+        renderDay();
+        if (place.atNewest) toBottom();
+        else if (place.anchor) restoreAnchor({ id: place.anchor, offset: place.offset });
+      }
       notePlace();
       startFollow();
     },

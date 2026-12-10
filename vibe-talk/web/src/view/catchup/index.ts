@@ -35,6 +35,7 @@ export type {
 
 import { createListening } from "../dom/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
+import type { ClockPort } from "../../ports/index.ts";
 import { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, createDiscussPanel, discussRefusal } from "./panel.ts";
 import type { CatchupAnswer, CatchupRequestBody, DiscussCoverage, DiscussFoldState, DiscussScope } from "./panel.ts";
 import {
@@ -204,6 +205,8 @@ export interface DiscussViewDependencies {
   keepPanelState?(state: DiscussPanelState): void;
   /** `#1524 discuss-bound-hours-control`. Now, forwarded to the panel; injected in tests. */
   now?(): number;
+  /** `#3202`: the panel's preview-retry timers, forwarded. */
+  clock?: ClockPort;
   /** `#1501 discuss-read-aloud-parity`. The shared read-aloud owner, forwarded to the panel. */
   readDocument?(doc: {
     key: string;
@@ -568,6 +571,7 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     readDocument: deps.readDocument,
     stopSpeaking: deps.stopSpeaking,
     now: deps.now,
+    clock: deps.clock,
   });
 
   /** Where Discuss is aimed now: the open thread, else the channel in its current view. */

@@ -3147,58 +3147,52 @@ pub async fn transcript_thread(
         .scope(ops::timeline(&state, caller, &channel_id, &request))
         .await?;
     attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead).await;
-    let mut is_transcript = class.is_some()
+    let is_transcript = class.is_some()
         || page
             .messages
             .iter()
             .any(|m| m.thread.as_ref().is_some_and(|t| t.class.is_some()));
-    if !is_transcript && page.refresh_failed.is_some() {
-        // A cold copy answered dated-empty while its thread read runs
-        // behind (`#2848`): the day's class is not disproven, only not
-        // read yet. Wait for that read to land (bounded by the stand-in
-        // wait) and read once more, rather than 404 a real day on its
-        // first open (`#2846`).
-        let key = crate::cache::RefreshKey::timeline(
-            channel_ref.clone(),
-            crate::threads::TimelineView::Thread,
-            Some(&thread_id),
-            limit,
-        );
-        let wait = ops::stand_in_after(&state.config);
-        let landed = tokio::time::timeout(wait, async {
-            while !state.landed.holds(&key, None) {
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .is_ok();
-        if landed {
-            let (_channel, landed_page) = reason
-                .scope(ops::timeline(&state, caller, &channel_id, &request))
-                .await?;
-            page = landed_page;
-            attach_transcript_classes(&state, &channel.id, &mut page, caller != Scope::TestRead)
-                .await;
-            is_transcript = class.is_some()
-                || page
-                    .messages
-                    .iter()
-                    .any(|m| m.thread.as_ref().is_some_and(|t| t.class.is_some()));
-        }
-    }
-    if !is_transcript {
+    // `#3203 vibe-talk-transcript-pending-open`: a newest page the copy
+    // answered dated has not disproven the day's class, only not read it
+    // yet. That is pending at once, never a landed poll in the request —
+    // and it carries nothing of the page but its dated fields, because
+    // dated held rows may be an ordinary thread and this route must not
+    // become a transcript-labelled leak. `refresh_failed` does not prove
+    // a read is running this instant (a dated page may be schedule-spent
+    // or claim-held), which is why this is classification pending, not a
+    // read running: bounded re-reads cross the refresh schedule, and a
+    // landed provider page with no class is the real 404 below. A
+    // `before=` step gets no pending: a legitimate cursor was issued only
+    // after classification, whose class the store recorded.
+    let classification_pending =
+        !is_transcript && query.before.is_none() && page.refresh_failed.is_some();
+    if !is_transcript && !classification_pending {
         return Err(ApiError::new(
             axum::http::StatusCode::NOT_FOUND,
             "not_found",
             "not a transcript thread",
         ));
     }
+    if classification_pending {
+        page.messages.clear();
+        page.threads.clear();
+        page.thread = None;
+        page.has_more = false;
+        page.next_before = None;
+        page.next_after = None;
+        page.delta = None;
+        page.settled_below_ms = None;
+        page.older_pending = false;
+        page.notice = None;
+    }
     // `#1886` part C: the messages a v2 entry says the agent sent stand
     // in this timeline where they happened, resolved from this server's
     // own cache copy of the channel (never an upstream read here) and
     // marked vestigial for the page. A reference the cache cannot say
     // is skipped, never invented; one already on the page stands once.
-    interleave_sent_messages(&state, &channel.id, &mut page).await;
+    if !classification_pending {
+        interleave_sent_messages(&state, &channel.id, &mut page).await;
+    }
     for message in &mut page.messages {
         let stripped = crate::transcripts::strip_legacy_label(&message.content).to_owned();
         message.content = stripped;
@@ -3224,6 +3218,7 @@ pub async fn transcript_thread(
         reply_dismissals: None,
         page_build: Some(crate::http::assets::page_build()),
         around: None,
+        classification_pending,
         untrusted_content_notice: untrusted::NOTICE,
     })))
 }
@@ -3386,6 +3381,7 @@ pub async fn timeline(
         reply_dismissals,
         page_build: Some(crate::http::assets::page_build()),
         around,
+        classification_pending: false,
         untrusted_content_notice: untrusted::NOTICE,
     })))
 }
@@ -4704,8 +4700,9 @@ pub async fn catchup_preview(
         .map(str::trim)
         .filter(|id| !id.is_empty());
     let (view, view_name) = catchup_view(thread_id, query.view.as_deref())?;
-    // `#1761`: a thread preview fetches one missing older page per call, so a
-    // polling panel watches the held count grow toward the thread's start.
+    // `#1761`, `#3202`: a thread preview answers what is held and fetches
+    // one missing page behind it, so a polling panel watches the held
+    // count grow toward the thread's start and never waits on upstream.
     let fill = if thread_id.is_some() {
         ops::CatchupFill::Step
     } else {
@@ -4754,6 +4751,7 @@ pub async fn catchup_preview(
             fetch_blocked: fetched.fetch_blocked,
         },
         unread,
+        fetch_pending: fetched.fetch_pending,
     })))
 }
 

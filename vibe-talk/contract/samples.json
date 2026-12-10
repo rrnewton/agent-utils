@@ -140,6 +140,35 @@
         "truncated": false,
         "unread_count": 2
       }
+    },
+    {
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "fetch_pending": true,
+      "thread_id": "t1",
+      "unread": [
+        {
+          "at_ms": 1700000000000,
+          "id": "1098",
+          "label": "09:52 · Ben"
+        }
+      ],
+      "view": "thread",
+      "window": {
+        "count": 99,
+        "from_id": "1000",
+        "noise_hidden": 0,
+        "read_count": 97,
+        "through_id": "1098",
+        "truncated": true,
+        "unread_count": 2
+      }
     }
   ],
   "CatchupRecordResponse": [
@@ -2511,6 +2540,33 @@
       "threads": [],
       "untrusted_content_notice": "third-party text",
       "view": "flat"
+    },
+    {
+      "as_of": "2026-10-04T07:00:00Z",
+      "channel": {
+        "added": false,
+        "alias": null,
+        "id": "100",
+        "label": "general",
+        "provider": "discord",
+        "writable": true
+      },
+      "classification_pending": true,
+      "dismissed": [],
+      "has_more": false,
+      "has_threads": false,
+      "limit": 50,
+      "messages": [],
+      "next_before": null,
+      "notice": null,
+      "observed_ms": 1790000000000,
+      "page_build": "0123456789abcdef0123456789abcdef",
+      "refresh_failed": "cache-first",
+      "returned": 0,
+      "thread": null,
+      "threads": [],
+      "untrusted_content_notice": "third-party text",
+      "view": "thread"
     },
     {
       "around": {

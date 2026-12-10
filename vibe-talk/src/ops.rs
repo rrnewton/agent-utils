@@ -8873,6 +8873,10 @@ pub struct CatchupFetch {
     /// failed timeline read (`#1761`): the window then covers only what is held,
     /// and `truncated` says older messages exist outside it.
     pub fetch_blocked: bool,
+    /// Whether one missing page is being fetched behind this answer
+    /// (`#3202 vibe-talk-discuss-preview-cache-only`): the window is what
+    /// is held now, and a later preview holds more where that page lands.
+    pub fetch_pending: bool,
 }
 
 /// How far a Discuss thread read may go past the held copy (`#1761`).
@@ -8880,8 +8884,9 @@ pub struct CatchupFetch {
 pub enum CatchupFill {
     /// The held copy alone, as `#1348 discuss-cache-only` shipped.
     CacheOnly,
-    /// One paced timeline page toward the thread's start, then re-answer: the
-    /// panel polls this so the owner watches the held count grow.
+    /// One paced page toward the thread's start, fetched behind the held
+    /// answer (`#3202`): the panel polls this so the owner watches the
+    /// held count grow, and no preview ever waits on the provider.
     Step,
     /// Paced timeline pages until the thread's start (or a bound refuses).
     All,
@@ -8931,9 +8936,12 @@ pub async fn catchup_fetch(
 /// nothing of it), fetch the missing older pages through the ordinary paced
 /// timeline read — the same rate-budgeted path every page read takes — until
 /// the thread's start, the [`MAX_RECAP_PAGES`] bound, or a refused read.
-/// `Step` fetches one page per call so a polling caller shows progress; `All`
-/// fetches to the start. A refused or failed page never fails the read: what
-/// is held still answers, with `truncated` and `fetch_blocked` set. Channel
+/// `Step` never reads in the request (`#3202`): what is held answers at
+/// once, one page is fetched behind it under the view's backward claim,
+/// and `fetch_pending` (or `fetch_blocked`, backed off or with nowhere
+/// for a page to land) says which. Explicit `All` — a Summarize press —
+/// fetches to the start in band, as it always has. A refused or failed
+/// page never fails the read: what is held still answers. Channel
 /// scopes never fill: they keep the `#1348` cache-only rule whole.
 pub async fn catchup_fetch_filled(
     state: &AppState,
@@ -8990,15 +8998,22 @@ pub async fn catchup_fetch_filled(
         (held, truncated)
     };
     // `#1761`: a whole-thread read whose held walk stopped short of the start
-    // (or holds nothing) fetches its missing older pages, one paced timeline
-    // page per step, newest-held-first. Every fetched page also lands in the
-    // cache through the ordinary read path, so the held copy grows behind it.
+    // (or holds nothing) fetches its missing older pages. `#3202`: a `Step`
+    // fetches none of them here — one page goes behind the held answer
+    // ([`spawn_discuss_preview_page`]) — where explicit `All` walks the
+    // ordinary timeline read in band to the start.
     let mut fetch_blocked = false;
-    if whole_thread && fill != CatchupFill::CacheOnly && (truncated || held.is_empty()) {
-        let mut steps = match fill {
-            CatchupFill::Step => 1,
-            _ => MAX_RECAP_PAGES,
-        };
+    let mut fetch_pending = false;
+    if whole_thread && fill == CatchupFill::Step && (truncated || held.is_empty()) {
+        // An empty copy proves nothing about the thread, so its window is
+        // cut short of what was asked for however the step ends.
+        truncated = true;
+        if let Some(thread_id) = thread_id {
+            (fetch_pending, fetch_blocked) =
+                spawn_discuss_preview_page(state, caller, &channel.id, thread_id, &held);
+        }
+    } else if whole_thread && fill == CatchupFill::All && (truncated || held.is_empty()) {
+        let mut steps = MAX_RECAP_PAGES;
         while steps > 0 {
             steps -= 1;
             let before = held
@@ -9061,6 +9076,7 @@ pub async fn catchup_fetch_filled(
         truncated,
         noise_hidden,
         fetch_blocked,
+        fetch_pending,
     })
 }
 
@@ -9828,6 +9844,108 @@ async fn recap_from_cache(
     ))
 }
 
+/// Begin one Discuss preview page behind its held answer (`#3202
+/// vibe-talk-discuss-preview-cache-only`), answering `(pending, blocked)`.
+/// The recap fill's chained offer is the machinery, never a bare `Before`
+/// page: rows without a listing claim are excluded by the held walk, so a
+/// landed page would be re-walked for ever. One page at a time under the
+/// view's backward claim, with the older walk's backoff and end event:
+/// backed off, or nowhere for a page to land (no cache, route or grant,
+/// a copy that writes no rows, an oldest row with no instant), is
+/// blocked; a claim another read holds is pending, and no second read
+/// begins. A provider error, a writer that did not apply the page, and a
+/// page after which the held walk holds no more (empty, or rows a shape
+/// proves no listing for) all count as failure for the backoff, so an
+/// empty or unprovable thread is not re-read on every preview. The page
+/// is asked as the in-band step always asked it — before the oldest held
+/// row's own id — so a provider that issues only its own cursors refuses
+/// it, backs off, and says blocked, exactly the bound `All` already met.
+fn spawn_discuss_preview_page(
+    state: &AppState,
+    caller: crate::auth::Scope,
+    channel: &ChannelId,
+    thread_id: &str,
+    held: &[Message],
+) -> (bool, bool) {
+    use crate::threads::TimelineView;
+    let oldest = held
+        .iter()
+        .min_by_key(|message| (message.created_ms().unwrap_or(i64::MAX), message.id.clone()));
+    let (before, below_ms) = match oldest {
+        Some(oldest) => match oldest.created_ms() {
+            Some(at_ms) => (Some(oldest.id.as_str().to_owned()), Some(at_ms)),
+            None => return (false, true),
+        },
+        None => (None, None),
+    };
+    let key = RefreshKey::timeline_backward(channel.clone(), TimelineView::Thread, Some(thread_id));
+    if state.older_walks.backed_off(&key) {
+        return (false, true);
+    }
+    let cursor = before.clone().unwrap_or_default();
+    let Some(claim) = state.older_walks.claim_or_wait(&key, &cursor, || {
+        state.message_cache.claim_refresh(key.clone())
+    }) else {
+        return (true, false);
+    };
+    let request = crate::threads::TimelineRequest {
+        view: TimelineView::Thread,
+        thread_id: Some(thread_id.to_owned()),
+        before,
+        after: None,
+        limit: MAX_PAGE,
+    };
+    let Some(fill) = state
+        .message_cache
+        .begin_foreground(caller, channel)
+        .filter(crate::cache::sink::Fill::writes_rows)
+    else {
+        let waiting = state.older_walks.release(&key, claim);
+        publish_older_ends(state, channel, &request, waiting, false);
+        return (false, true);
+    };
+    let held_count = held.len();
+    let (state, channel, thread_id) = (state.clone(), channel.clone(), thread_id.to_owned());
+    drop(tokio::spawn(
+        crate::read_reason::ReadReason::OlderWalk.scope(crate::read_reason::hurry(
+            false,
+            async move {
+                let read = fill_page_with(&state, &channel, &request, Some(fill), below_ms).await;
+                let ok = match read {
+                    Ok(page) if !page.messages.is_empty() => {
+                        // Applied before the end is said, as a re-list is:
+                        // a preview the event prompts must hold this page.
+                        let applied = match state.message_cache.cache() {
+                            Some(cache) => cache.barrier(RELIST_SETTLE).await,
+                            None => false,
+                        };
+                        let walk = catchup_walk_scope(
+                            &state,
+                            &channel,
+                            TimelineView::Thread,
+                            Some(&thread_id),
+                            MAX_RECAP_MESSAGES,
+                        )
+                        .await;
+                        applied && walk.0.len() > held_count
+                    }
+                    _ => false,
+                };
+                state.older_walks.note_outcome(&key, ok);
+                let waiting = state.older_walks.release(&key, claim);
+                publish_older_ends(
+                    &state,
+                    &channel,
+                    &request,
+                    std::iter::once(request.before.clone().unwrap_or_default()).chain(waiting),
+                    ok,
+                );
+            },
+        )),
+    ));
+    (true, false)
+}
+
 /// Schedule the one bounded fill walk for a pending recap window, under the server's
 /// refresher grant (`#2846 serve-off-upstream-first`): the test credential starts no
 /// walk. Single-flight per window under
@@ -9879,6 +9997,18 @@ async fn recap_fill_page(
     below_ms: Option<i64>,
 ) -> Result<crate::threads::TimelinePage, ChatError> {
     let fill = state.message_cache.begin(&grant, channel);
+    fill_page_with(state, channel, request, fill, below_ms).await
+}
+
+/// [`recap_fill_page`] under a fill begun by its caller, where the caller
+/// had to know a page could land before it promised one (`#3202`).
+async fn fill_page_with(
+    state: &AppState,
+    channel: &ChannelId,
+    request: &crate::threads::TimelineRequest,
+    fill: Option<crate::cache::sink::Fill>,
+    below_ms: Option<i64>,
+) -> Result<crate::threads::TimelinePage, ChatError> {
     let page = state.chat.fetch_timeline(channel, request).await?;
     if let Some(fill) = fill {
         match below_ms {

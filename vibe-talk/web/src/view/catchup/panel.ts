@@ -22,6 +22,14 @@ import { withoutTimestampCitations } from "../../foundation/index.ts";
 export { withoutTimestampCitations };
 import { deepLinkRefFrom } from "../../foundation/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
+import type { ClockPort } from "../../ports/index.ts";
+
+/** `#3202`: the first re-preview of a thread page fetched behind the held answer. */
+export const DISCUSS_PREVIEW_RETRY_BASE_MS = 1000;
+/** `#3202`: the longest wait between those re-previews, doubling from the base. */
+export const DISCUSS_PREVIEW_RETRY_MAX_MS = 8000;
+/** `#3202`: re-previews one opening makes at most, then it stops and says so. */
+export const DISCUSS_PREVIEW_MAX_RETRIES = 90;
 import type {
   CatchupFooterLink as WireFooterLink,
   CatchupStamp as WireStamp,
@@ -49,6 +57,8 @@ export interface CatchupUnreadRef {
 export interface CatchupPreview {
   window: CatchupWindow | null;
   unread: CatchupUnreadRef[];
+  /** One missing thread page is being fetched behind this held answer (`#3202`). */
+  fetch_pending?: boolean;
 }
 
 /** The window the server read, as far as the panel reports it. */
@@ -229,6 +239,8 @@ export interface DiscussPanelDependencies {
   stopSpeaking?(key: string): unknown;
   /** `#1524 discuss-bound-hours-control`. Now, for the hours end of the bound; injected in tests. */
   now?(): number;
+  /** `#3202`: timers for a pending preview's capped backoff; absent, no retry is timed. */
+  clock?: ClockPort;
 }
 
 /**
@@ -620,6 +632,7 @@ export function asCatchupPreview(value: unknown): CatchupPreview {
       fetch_blocked: rawWindow.fetch_blocked === true,
     },
     unread,
+    fetch_pending: record.fetch_pending === true,
   };
 }
 
@@ -2615,44 +2628,66 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   }
 
   /** Read the scope's preview and offer its bound; no model is asked. */
-  function previewFor(scope: DiscussScope, again = false): void {
-    generation += 1;
-    const asked = generation;
+  function previewFor(scope: DiscussScope, attempt = 0, askedGeneration?: number): void {
+    // `#3202`: only the first attempt bumps the generation. A retry keeps
+    // the opening's, so close, rescope and Summarize invalidate it and
+    // the saved record read beside the opening is never discarded.
+    if (attempt === 0) generation += 1;
+    const asked = askedGeneration ?? generation;
+    if (asked !== generation || (attempt > 0 && !isOpen())) return;
     lastScope = scope;
     deps.byId("discuss-scope").textContent = scope.label;
     setTitle(scope);
-    if (!again) sayStatus("Checking what to summarize…");
+    if (attempt === 0) sayStatus("Checking what to summarize…");
     void deps.catchupPreview(scope.channelId, scope).then(
       (value) => {
         if (asked !== generation || !isOpen()) return;
         const preview = asCatchupPreview(value);
         previewUnread = preview.unread;
         previewWindowCount = preview.window?.count ?? preview.unread.length;
-        boundCount = preview.unread.length;
-        boundStartMs = null;
-        boundOwner = null;
-        boundHours = null;
-        boundTyped = null;
-        // `#1842`: with a prior summary in this scope, the default bound
-        // starts where it ended, so repeated Summaries are contiguous.
-        const coveredEnd = lastCoveredEnd(scope);
-        if (coveredEnd !== null && preview.unread.length > 0) {
-          boundStartMs = coveredEnd;
-          boundOwner = "since";
+        // A retry never resets a bound an end already owns: the reader may
+        // have edited it while the page behind was fetched, and a covered
+        // default stands for the same reason. Its count or start is read
+        // over the grown unread set by `currentBound`.
+        if (attempt === 0 || boundOwner === null) {
+          boundCount = preview.unread.length;
+          boundStartMs = null;
+          boundOwner = null;
+          boundHours = null;
+          boundTyped = null;
+          // `#1842`: with a prior summary in this scope, the default bound
+          // starts where it ended, so repeated Summaries are contiguous.
+          const coveredEnd = lastCoveredEnd(scope);
+          if (coveredEnd !== null && preview.unread.length > 0) {
+            boundStartMs = coveredEnd;
+            boundOwner = "since";
+          }
         }
-        // `#1761`: a thread whose older pages are still being fetched polls
-        // again — each preview fetches one more page — so the held count on
-        // screen grows toward the whole thread before Summarize is offered.
-        if (scope.threadId !== null && preview.window?.truncated === true && preview.window.fetch_blocked !== true) {
-          sayStatus(`Fetching older messages… ${previewWindowCount} held so far.`);
+        // `#3202`: the held bound draws and is usable at once; one page
+        // behind it is re-previewed on a capped backoff, never by
+        // immediate recursion, and the cap stops with honest words rather
+        // than calling it blocked where the server did not.
+        if (scope.threadId !== null && preview.fetch_pending === true) {
           drawBound();
-          previewFor(scope, true);
+          drawUncovered();
+          if (attempt >= DISCUSS_PREVIEW_MAX_RETRIES || !deps.clock) {
+            sayStatus(`Older messages are still being fetched. A summary covers what is held so far (${previewWindowCount} held).`);
+            return;
+          }
+          sayStatus(`Fetching older messages… ${previewWindowCount} held so far.`);
+          const delay = Math.min(
+            DISCUSS_PREVIEW_RETRY_MAX_MS,
+            DISCUSS_PREVIEW_RETRY_BASE_MS * 2 ** attempt,
+          );
+          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked); }, delay);
           return;
         }
-        if (previewUnread.length === 0) {
-          sayStatus("Nothing unread here.");
-        } else if (preview.window?.fetch_blocked === true) {
+        if (preview.window?.fetch_blocked === true) {
           sayStatus(`${previewUnread.length} unread ready. Older messages could not be fetched, so a summary covers only what is held.`);
+        } else if (scope.threadId !== null && preview.window?.truncated === true) {
+          sayStatus(`${previewUnread.length} unread ready. Older messages are not held yet, so a summary covers only what is held.`);
+        } else if (previewUnread.length === 0) {
+          sayStatus("Nothing unread here.");
         } else {
           sayStatus(`${previewUnread.length} unread ready.`);
         }
@@ -2661,6 +2696,11 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         if (asked !== generation || !isOpen()) return;
+        if (attempt > 0) {
+          // What was held still stands; only the re-check failed.
+          sayError("Older messages could not be checked again, so a summary covers what is held.");
+          return;
+        }
         previewUnread = [];
         drawBound();
         drawUncovered();

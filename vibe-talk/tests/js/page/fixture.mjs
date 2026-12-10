@@ -5834,6 +5834,19 @@ const TUNING_BANDS = {
   // opening a day reads the whole history, never so few that stepping
   // back is all the reader does.
   DAY_WINDOW: [10, 500, "chunks in one window of a transcript day"],
+  // `#3202`: a pending Discuss preview's re-reads. Under a few hundred ms
+  // the first asks while a healthy page is still reading; a ceiling past a
+  // minute leaves the held count stale long after the page landed; too few
+  // retries caps a long thread mid-walk, too many polls an open panel for
+  // hours.
+  DISCUSS_PREVIEW_RETRY_BASE_MS: [250, 10000, "the first re-preview of a thread page fetched behind the held answer"],
+  DISCUSS_PREVIEW_RETRY_MAX_MS: [1000, 60000, "the longest wait between those re-previews"],
+  DISCUSS_PREVIEW_MAX_RETRIES: [10, 300, "re-previews one Discuss opening makes at most"],
+  // `#3203`: a pending transcript day's interval re-reads, and one target
+  // walk's windows. Too few gives up while a slow read is landing or
+  // strands a deep target; unbounded either polls or steps for ever.
+  TRANSCRIPT_PENDING_MAX_RETRIES: [5, 300, "follow-interval re-reads one pending transcript day makes at most"],
+  TRANSCRIPT_TARGET_WINDOWS: [5, 500, "older windows one transcript target walk reads at most"],
   // `#1800 vibe-talk-read-aloud-chunk-start-clipping`. The silence before a cold chunk and how
   // long the output stays alive after a read: enough to wake a sleeping Bluetooth sink and to
   // bridge back-to-back reads, never so long that a cold chunk waits seconds or the output is

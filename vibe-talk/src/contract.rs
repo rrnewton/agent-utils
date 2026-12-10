@@ -1119,6 +1119,13 @@ pub struct TimelineResponse {
     /// its neighbours. `#2426 vibe-talk-sparse-loading-program`. See [`TimelineAround`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub around: Option<TimelineAround>,
+    /// On a transcript day only (`#3203 vibe-talk-transcript-pending-open`):
+    /// the copy answered dated and the thread's class is not known yet, so
+    /// the page carries no rows, summaries or cursors at all — only its
+    /// dated fields — and a bounded re-read may bring the day, or the real
+    /// not-a-transcript answer, once a provider page lands. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub classification_pending: bool,
     /// Channel content remains untrusted data in every view.
     pub untrusted_content_notice: &'static str,
 }
@@ -2245,6 +2252,12 @@ pub struct CatchupPreview {
     pub window: CatchupWindow,
     /// Every unread message in the window, oldest first: the set N and HH:MM choose over.
     pub unread: Vec<CatchupUnreadRef>,
+    /// Whether one missing thread page is being fetched behind this held
+    /// answer (`#3202 vibe-talk-discuss-preview-cache-only`): a bounded,
+    /// backed-off re-preview may hold more. Preview-only — no model answer
+    /// is pending. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fetch_pending: bool,
 }
 
 /// What one Discuss read covered. `catchup-side-agent`.

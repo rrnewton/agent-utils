@@ -179,6 +179,13 @@ export interface CatchupPreview {
    */
   channel: ChannelInfo;
   /**
+   * Whether one missing thread page is being fetched behind this held
+   * answer (`#3202 vibe-talk-discuss-preview-cache-only`): a bounded,
+   * backed-off re-preview may hold more. Preview-only — no model answer
+   * is pending. Absent when false.
+   */
+  fetch_pending?: boolean;
+  /**
    * The thread covered, or null for a channel read.
    */
   thread_id: string | null;
@@ -3917,6 +3924,14 @@ export interface TimelineResponse {
    * cannot say, and from an older server.
    */
   channel_summary?: ChannelSummary | null;
+  /**
+   * On a transcript day only (`#3203 vibe-talk-transcript-pending-open`):
+   * the copy answered dated and the thread's class is not known yet, so
+   * the page carries no rows, summaries or cursors at all — only its
+   * dated fields — and a bounded re-read may bring the day, or the real
+   * not-a-transcript answer, once a provider page lands. Absent when false.
+   */
+  classification_pending?: boolean;
   /**
    * Present exactly on an answer to `after`: the page then carries only what is new or changed
    * since that cursor, and rows absent from it are UNCHANGED, never deleted.

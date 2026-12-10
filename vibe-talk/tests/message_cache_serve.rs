@@ -5495,6 +5495,13 @@ fn trace_meta(kind: &str, day: &str) -> Value {
 async fn slack_transcript_deployment(
     tag: &str,
 ) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
+    slack_transcript_deployment_with(tag, "").await
+}
+
+async fn slack_transcript_deployment_with(
+    tag: &str,
+    extra: &str,
+) -> (AppState, slack_fake::Fake, Arc<ManualClock>, TempDir) {
     let mut fixture = slack_fake::FakeState::default();
     let mut history: Vec<Value> = (0..3)
         .map(|n| {
@@ -5563,6 +5570,23 @@ async fn slack_transcript_deployment(
         "Ada",
         "message after traces",
     ));
+    // An ordinary thread, never a transcript: the leak and 404 cases.
+    let mut ordinary = slack_fake::profiled(
+        &slack_fake::ts(1200, 0),
+        "UADA00001",
+        "Ada",
+        "ordinary private root",
+    );
+    slack_fake::thread(
+        &mut fixture,
+        SLACK_CH,
+        &mut ordinary,
+        &[
+            (slack_fake::ts(1260, 0), "ordinary private reply".to_owned()),
+            (slack_fake::ts(1320, 0), "ordinary private tail".to_owned()),
+        ],
+    );
+    history.push(ordinary);
     fixture.history.insert(SLACK_CH.to_owned(), history);
     let fake = slack_fake::Fake::start(fixture, 10).await;
     let dir = TempDir::new(tag);
@@ -5570,7 +5594,7 @@ async fn slack_transcript_deployment(
     let text = format!(
         "[auth]\nread_token = \"{READ_TOKEN}\"\nwrite_token = \"{WRITE_TOKEN}\"\n\n[[providers]]\nkey = \"{SLACK}\"\nkind = \"slack\"\napi_base = \"{base}\"\ntoken = \"{token}\"\n\n[[channels]]\nid = \"{SLACK_CH}\"\nlabel = \"team\"\nwritable = true\n",
         base = fake.base, token = slack_fake::TOKEN,
-    );
+    ) + extra;
     let (mut state, _d, _s) = testing::state_with_store_from_toml(&text);
     let router = ChatRouter::from_config(&state.config).expect("providers build");
     state.replace_providers(Arc::new(router));
@@ -5823,6 +5847,168 @@ async fn a_transcript_day_interleaves_the_sent_messages_v2_names() {
             .all(|m| m.get("sent_vestigial").is_none()),
         "a trace chunk was marked vestigial: {body}"
     );
+}
+
+/// `#3203 vibe-talk-transcript-pending-open`: drive `uri` while the fake
+/// holds its replies read, and require the answer before release.
+async fn transcript_while_held(
+    state: &AppState,
+    uri: &str,
+    hold: &slack_fake::Hold,
+) -> (StatusCode, Value) {
+    let state = state.clone();
+    let uri = uri.to_owned();
+    let task = tokio::spawn(async move { call(&state, &uri, WRITE_TOKEN).await });
+    tokio::time::timeout(WAIT, hold.arrived.notified())
+        .await
+        .expect("the provider read began");
+    tokio::time::timeout(WAIT, task)
+        .await
+        .expect("the transcript answered before upstream was released")
+        .expect("the transcript task ran")
+}
+
+#[tokio::test]
+async fn a_cold_unclassified_transcript_is_pending_at_once_then_reads_its_chunks() {
+    // `#3203`: a 60s fallback, so the old landed poll could not pass this
+    // slowly inside the 20s backstop. The cold answer is pending with
+    // nothing carried; the read behind it lands the real day.
+    let (state, fake, _clock, _dir) = slack_transcript_deployment_with(
+        "transcript-pending",
+        "\n[message_cache]\ntimeline_fallback_ms = 60000\n",
+    )
+    .await;
+    let root_a = slack_fake::ts(600, 0);
+    let uri = format!("/api/v1/transcripts/{SLACK_CH}/{root_a}?limit=50");
+    let hold = slack_fake::Hold::new(&root_a);
+    fake.with(|fixture| fixture.hold_replies = Some(hold.clone()));
+    let (status, body) = transcript_while_held(&state, &uri, &hold).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["classification_pending"], true, "{body}");
+    assert_eq!(body["messages"], serde_json::json!([]), "{body}");
+    assert_eq!(body["threads"], serde_json::json!([]), "{body}");
+    assert!(body["thread"].is_null(), "{body}");
+    assert!(body["next_before"].is_null(), "{body}");
+    assert!(body.get("next_after").is_none(), "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+    assert_eq!(body["returned"], 0, "{body}");
+    assert!(body["refresh_failed"].is_string(), "dated: {body}");
+    hold.release.notify_one();
+    landed(
+        &state,
+        &RefreshKey::timeline(
+            ChannelId(SLACK_CH.to_owned()),
+            TimelineView::Thread,
+            Some(&root_a),
+            50,
+        ),
+        None,
+    )
+    .await;
+    let body = ok(&state, &uri, WRITE_TOKEN).await;
+    assert!(body.get("classification_pending").is_none(), "{body}");
+    assert_eq!(texts(&body).len(), 3, "{body}");
+}
+
+#[tokio::test]
+async fn an_ordinary_thread_is_404_once_its_page_lands_and_a_before_step_is_404_at_once() {
+    // `#3203`: pending is not a verdict. A provider page with no class
+    // is the real 404, and an unclassified `before=` step never waits
+    // for a landed key its walk does not keep.
+    let (state, fake, _clock, _dir) = slack_transcript_deployment_with(
+        "transcript-ordinary",
+        "\n[message_cache]\ntimeline_fallback_ms = 60000\n",
+    )
+    .await;
+    let ordinary = slack_fake::ts(1200, 0);
+    let uri = format!("/api/v1/transcripts/{SLACK_CH}/{ordinary}?limit=50");
+    let (status, body) = call(&state, &uri, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["classification_pending"], true, "{body}");
+    landed(
+        &state,
+        &RefreshKey::timeline(
+            ChannelId(SLACK_CH.to_owned()),
+            TimelineView::Thread,
+            Some(&ordinary),
+            50,
+        ),
+        None,
+    )
+    .await;
+    let (status, body) = call(&state, &uri, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+
+    // A provider cursor for the same ordinary thread, then its step held.
+    let page = in_band(
+        &state,
+        SLACK_CH,
+        vibe_talk::threads::TimelineRequest {
+            thread_id: Some(ordinary.clone()),
+            ..ask(TimelineView::Thread, 2)
+        },
+    )
+    .await;
+    settled(&state).await;
+    let cursor = page["next_before"].as_str().expect("a way back").to_owned();
+    let hold = slack_fake::Hold::new(&ordinary);
+    fake.with(|fixture| fixture.hold_replies = Some(hold.clone()));
+    let (status, body) = transcript_while_held(
+        &state,
+        &format!(
+            "/api/v1/transcripts/{SLACK_CH}/{ordinary}?limit=2&before={}",
+            url_encode(&cursor)
+        ),
+        &hold,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    hold.release.notify_one();
+    settled(&state).await;
+}
+
+#[tokio::test]
+async fn dated_held_unclassified_rows_are_pending_with_the_rows_cleared() {
+    // `#3203`, the leak case: the copy holds an ordinary thread and
+    // answers it dated. The transcript route may say classification is
+    // pending; it may not carry one ordinary row, summary or cursor.
+    let (state, _fake, clock, _dir) = slack_transcript_deployment("transcript-dated-leak").await;
+    let ordinary = slack_fake::ts(1200, 0);
+    let held = in_band(
+        &state,
+        SLACK_CH,
+        vibe_talk::threads::TimelineRequest {
+            thread_id: Some(ordinary.clone()),
+            ..ask(TimelineView::Thread, 50)
+        },
+    )
+    .await;
+    assert_eq!(texts(&held).len(), 3, "{held}");
+    settled(&state).await;
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+    clock.advance(2 * HOUR);
+    let (status, body) = call(
+        &state,
+        &format!("/api/v1/transcripts/{SLACK_CH}/{ordinary}?limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["classification_pending"], true, "{body}");
+    assert_eq!(body["messages"], serde_json::json!([]), "{body}");
+    assert_eq!(body["threads"], serde_json::json!([]), "{body}");
+    assert!(body["thread"].is_null(), "{body}");
+    assert!(body["next_before"].is_null(), "{body}");
+    assert!(body.get("next_after").is_none(), "{body}");
+    assert_eq!(body["has_more"], false, "{body}");
+    assert_eq!(body["returned"], 0, "{body}");
+    assert!(body["refresh_failed"].is_string(), "dated: {body}");
+    assert!(
+        !body.to_string().contains("ordinary private"),
+        "an ordinary row leaked: {body}"
+    );
+    settled(&state).await;
 }
 
 /// A step back of All in [`SLACK_CH`] from `cursor`, as the page asks for it when the reader

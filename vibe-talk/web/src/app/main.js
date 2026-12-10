@@ -1562,6 +1562,7 @@ const documentsView = createDocumentsView({
 
 /** The mounted Discuss view. */
 const discussView = createDiscussView({
+  clock: clockOnUse(),
   byId: (id) => el(id),
   api: (path, options) => api(path, options),
   // No direct LLM summarizer, no Discuss: client-config's `discuss_available`,

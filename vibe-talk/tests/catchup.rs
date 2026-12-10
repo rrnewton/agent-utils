@@ -19,7 +19,7 @@ use vibe_talk::auth::Scope;
 use vibe_talk::chat::{ChatClient, ChatError, ChatIdentity};
 use vibe_talk::model::{ChannelId, Message, MessageId, UserId};
 use vibe_talk::store::StateStore as _;
-use vibe_talk::testing::{self, READ_TOKEN, WRITE_CHANNEL, WRITE_TOKEN};
+use vibe_talk::testing::{self, CountingChat, READ_TOKEN, WRITE_CHANNEL, WRITE_TOKEN};
 use vibe_talk::threads::{TimelinePage, TimelineRequest, TimelineView};
 
 const THREAD_A: &str = "thread-A";
@@ -350,10 +350,13 @@ async fn fill_newest_page(
 
 #[tokio::test]
 async fn thread_fill_walks_past_the_newest_page_to_the_whole_thread() {
-    // `#1761`: the cache-only walk stops at the newest page (99 of 211); the
-    // filled read steps back one page per Step, then to the start under All.
+    // Two seconds apart, so the oldest held row lies below the copy's
+    // unsettled band and a chained listing can claim up to it.
+    // `#1761`: the cache-only walk stops at the newest page (99 of 211).
+    // `#3202`: a Step answers that at once and fetches one page behind it,
+    // so the next Step holds 198; explicit All still walks to the start.
     let messages: Vec<Message> = (0..211)
-        .map(|seq| message(seq, Some((THREAD_A, seq == 0)), false))
+        .map(|seq| message(seq * 2, Some((THREAD_A, seq == 0)), false))
         .collect();
     let backend = backend_with(messages.clone());
     let (state, _store, _summarizer, _dir) =
@@ -373,19 +376,28 @@ async fn thread_fill_walks_past_the_newest_page_to_the_whole_thread() {
     assert_eq!(held_only.messages.len(), 99, "the held walk's first page");
     assert!(held_only.truncated);
 
-    let stepped = vibe_talk::ops::catchup_fetch_filled(
-        &state,
-        Scope::Write,
-        WRITE_CHANNEL,
-        TimelineView::Thread,
-        Some(THREAD_A),
-        150,
-        vibe_talk::ops::CatchupFill::Step,
-    )
-    .await
-    .expect("step fetch");
+    let mut ended = state.live.subscribe_older();
+    let step = |state: vibe_talk::state::AppState| async move {
+        vibe_talk::ops::catchup_fetch_filled(
+            &state,
+            Scope::Write,
+            WRITE_CHANNEL,
+            TimelineView::Thread,
+            Some(THREAD_A),
+            150,
+            vibe_talk::ops::CatchupFill::Step,
+        )
+        .await
+        .expect("step fetch")
+    };
+    let stepped = step(state.clone()).await;
+    assert_eq!(stepped.messages.len(), 99, "what is held, at once");
+    assert!(stepped.truncated && stepped.fetch_pending && !stepped.fetch_blocked);
+    assert!(older_ended(&mut ended).await.ok);
+    let stepped = step(state.clone()).await;
     assert_eq!(stepped.messages.len(), 198, "one fetched page further back");
-    assert!(stepped.truncated);
+    assert!(stepped.truncated && stepped.fetch_pending);
+    assert!(older_ended(&mut ended).await.ok);
 
     let filled = vibe_talk::ops::catchup_fetch_filled(
         &state,
@@ -408,6 +420,184 @@ async fn thread_fill_walks_past_the_newest_page_to_the_whole_thread() {
         .collect();
     let want: Vec<&str> = messages.iter().map(|held| held.id.as_str()).collect();
     assert_eq!(ids, want, "every message, oldest first");
+}
+
+/// `#3202 vibe-talk-discuss-preview-cache-only`: one preview through the
+/// real router while a scripted upstream hold is in place. The hold must
+/// be entered (a behind read really began) and the request must finish
+/// before it is released; 20s is a hang backstop, never a latency claim.
+async fn preview_while_held(
+    app: &axum::Router,
+    held: &mut testing::HeldRead,
+) -> (StatusCode, Value) {
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/catchup/preview?thread_id={THREAD_A}");
+    let app = app.clone();
+    let task = tokio::spawn(async move { get(&app, &path, WRITE_TOKEN).await });
+    tokio::time::timeout(std::time::Duration::from_secs(20), &mut held.entered)
+        .await
+        .expect("a behind read began")
+        .expect("the hold was entered");
+    tokio::time::timeout(std::time::Duration::from_secs(20), task)
+        .await
+        .expect("the preview answered before upstream was released")
+        .expect("the preview task ran")
+}
+
+async fn older_ended(
+    ended: &mut tokio::sync::broadcast::Receiver<vibe_talk::contract::LiveOlderEvent>,
+) -> vibe_talk::contract::LiveOlderEvent {
+    tokio::time::timeout(std::time::Duration::from_secs(20), ended.recv())
+        .await
+        .expect("the behind page said it ended")
+        .expect("an older event")
+}
+
+/// As [`cached_state`], with the backend counted from the start: wrapping
+/// it after the cache was installed would re-route the channel unverified.
+async fn cached_counting_state(
+    backend: Arc<Backend>,
+) -> (
+    vibe_talk::state::AppState,
+    Arc<CountingChat>,
+    testing::TempDir,
+) {
+    let (mut state, _discord, _store, _summarizer) =
+        testing::state_with_summarizer(&testing::config_toml());
+    let counting = Arc::new(CountingChat::new(backend));
+    state.replace_chat(counting.clone());
+    let dir = testing::TempDir::new("catchup-counting-cache");
+    let clock = testing::ManualClock::at(base_ms() + 3_600_000);
+    let state = testing::with_message_cache(state, dir.path(), clock).await;
+    (state, counting, dir)
+}
+
+#[tokio::test]
+async fn a_truncated_thread_preview_answers_held_at_once_and_grows_one_durable_page_at_a_time() {
+    // `#3202`: the held 99 answer at once while the one behind page is
+    // held upstream; a repeat starts no second read; each released page
+    // is chained into the copy, so the next preview really holds 198,
+    // then the whole 211 (a bare rows-only offer would fall back to 99).
+    let messages: Vec<Message> = (0..211)
+        .map(|seq| message(seq * 2, Some((THREAD_A, seq == 0)), false))
+        .collect();
+    let backend = backend_with(messages);
+    let (state, counting, _dir) = cached_counting_state(backend).await;
+    fill_newest_page(&state, TimelineView::Thread, Some(THREAD_A)).await;
+    let base = counting.count("fetch_timeline");
+    let mut ended = state.live.subscribe_older();
+    let app = vibe_talk::http::router(state);
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/catchup/preview?thread_id={THREAD_A}");
+
+    let mut held = counting.hold_next("fetch_timeline");
+    let (status, body) = preview_while_held(&app, &mut held).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], json!(99), "{body}");
+    assert_eq!(body["window"]["truncated"], json!(true), "{body}");
+    assert_eq!(body["fetch_pending"], json!(true), "{body}");
+    assert!(body["window"].get("fetch_blocked").is_none(), "{body}");
+    assert_eq!(counting.count("fetch_timeline"), base + 1);
+
+    let (status, again) = get(&app, &path, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["window"]["count"], json!(99), "{again}");
+    assert_eq!(again["fetch_pending"], json!(true), "{again}");
+    assert_eq!(
+        counting.count("fetch_timeline"),
+        base + 1,
+        "a repeat while the claim is held started a second read"
+    );
+
+    let _ = held.release.send(());
+    assert!(older_ended(&mut ended).await.ok);
+    let mut held = counting.hold_next("fetch_timeline");
+    let (status, body) = preview_while_held(&app, &mut held).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], json!(198), "{body}");
+    assert_eq!(body["fetch_pending"], json!(true), "{body}");
+    assert_eq!(counting.count("fetch_timeline"), base + 2);
+    let _ = held.release.send(());
+    assert!(older_ended(&mut ended).await.ok);
+
+    let (status, body) = get(&app, &path, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], json!(211), "{body}");
+    assert_eq!(body["window"]["truncated"], json!(false), "{body}");
+    assert!(
+        body.get("fetch_pending").is_none(),
+        "omitted when false: {body}"
+    );
+    assert_eq!(
+        counting.count("fetch_timeline"),
+        base + 2,
+        "a whole thread read on"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_preview_page_blocks_the_next_preview_without_a_new_read() {
+    // `#3202`: the behind page's failure backs the view off, so the next
+    // preview says fetch_blocked over what is held and begins nothing.
+    let messages: Vec<Message> = (0..211)
+        .map(|seq| message(seq, Some((THREAD_A, seq == 0)), false))
+        .collect();
+    let backend = backend_with(messages);
+    let (state, counting, _dir) = cached_counting_state(backend).await;
+    fill_newest_page(&state, TimelineView::Thread, Some(THREAD_A)).await;
+    let base = counting.count("fetch_timeline");
+    let mut ended = state.live.subscribe_older();
+    let app = vibe_talk::http::router(state);
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/catchup/preview?thread_id={THREAD_A}");
+    counting.fail_next(
+        "fetch_timeline",
+        Some(TimelineView::Thread),
+        ChatError::Transport("the provider is down".to_owned()),
+    );
+    let (status, body) = get(&app, &path, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["fetch_pending"], json!(true), "{body}");
+    assert!(
+        !older_ended(&mut ended).await.ok,
+        "the failure said it ended"
+    );
+    let (status, body) = get(&app, &path, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], json!(99), "{body}");
+    assert_eq!(body["window"]["fetch_blocked"], json!(true), "{body}");
+    assert!(body.get("fetch_pending").is_none(), "{body}");
+    assert_eq!(
+        counting.count("fetch_timeline"),
+        base + 1,
+        "backoff began a read"
+    );
+}
+
+#[tokio::test]
+async fn an_empty_held_thread_preview_is_pending_at_once_then_holds_the_newest_page() {
+    // `#3202`: nothing held is an empty pending answer, never the newest
+    // provider page awaited in the request.
+    let messages: Vec<Message> = (0..211)
+        .map(|seq| message(seq, Some((THREAD_A, seq == 0)), false))
+        .collect();
+    let backend = backend_with(messages);
+    let (state, counting, _dir) = cached_counting_state(backend).await;
+    let base = counting.count("fetch_timeline");
+    let mut ended = state.live.subscribe_older();
+    let app = vibe_talk::http::router(state);
+    let mut held = counting.hold_next("fetch_timeline");
+    let (status, body) = preview_while_held(&app, &mut held).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], json!(0), "{body}");
+    assert_eq!(body["fetch_pending"], json!(true), "{body}");
+    assert_eq!(counting.count("fetch_timeline"), base + 1);
+    let _ = held.release.send(());
+    assert!(older_ended(&mut ended).await.ok);
+    let path = format!("/api/v1/channels/{WRITE_CHANNEL}/catchup/preview?thread_id={THREAD_A}");
+    let (status, body) = get(&app, &path, WRITE_TOKEN).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["window"]["count"], json!(99), "{body}");
+    assert_eq!(body["fetch_pending"], json!(true), "{body}");
+    // Let the step that preview began finish, so nothing outlives the case.
+    let _ = older_ended(&mut ended).await;
 }
 
 #[tokio::test]
