@@ -4581,4 +4581,3 @@ test("`#3207 vibe-talk-older-pending-client`: a hung older step times out into t
     assert.equal(page.el("discord-log").children.length, 8);
   }
 });
-

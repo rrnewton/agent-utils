@@ -4688,4 +4688,3 @@ test("`#3207`: an older-threads event that beats the pending answer is remembere
   assert.equal(server.older.length, 2, "the early event was dropped");
   assert.equal(cardIds(page).length, 20);
 });
-

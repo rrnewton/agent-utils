@@ -197,4 +197,3 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     generation: () => liveGeneration.current(),
   };
 }
-

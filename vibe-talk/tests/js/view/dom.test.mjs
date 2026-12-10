@@ -2885,7 +2885,8 @@ test("`#624 voice-page-modularity`: the page hidden pauses and notes a call; bac
   away = 120000;
   visibility.onVisibility();
   await new Promise((resolve) => setTimeout(resolve, 0));
-  assert.deepStrictEqual(log, ["wakeLock", "visibleAt 1000", "retries", "quiet", "loadDiscord", "poll fresh", "side visible since", "resumeStream"]);
+  // `#3207`: the stream resumes first, in the same tick, so a hung read cannot hold it.
+  assert.deepStrictEqual(log, ["wakeLock", "visibleAt 1000", "retries", "resumeStream", "quiet", "loadDiscord", "poll fresh", "side visible since"]);
 });
 
 test("`#1251 scroll-single-owner`: the dom focus reveal is the owner's write once the page hands it in, and its own before that", () => {
