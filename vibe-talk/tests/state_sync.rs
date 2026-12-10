@@ -807,6 +807,73 @@ async fn a_thread_preview_and_a_cold_transcript_answer_pending_while_the_provide
     d.counting.clear_holds();
 }
 
+#[tokio::test]
+async fn a_cold_channel_directory_answers_pending_while_slack_is_held() {
+    // `#3201 vibe-talk-directory-pending-first`: the real Slack client
+    // behind the real router, its listing gated at the loopback fake (not
+    // CountingChat, which would hold the local read itself). A cold search
+    // answers empty pending, the handler's behind refresh really reaches
+    // Slack and is held there, the identical request answers pending again
+    // while held, and after release the same request carries the rows.
+    let fixture = crate::slack_fake::FakeState {
+        memberships: vec![
+            serde_json::json!({"id": "C0000TEAM1", "name": "team"}),
+            serde_json::json!({"id": "C0000OPS01", "name": "eng-ops"}),
+        ],
+        ..Default::default()
+    };
+    let fake = crate::slack_fake::Fake::start(fixture, 50).await;
+    let gate = crate::slack_fake::ReplyGate::new();
+    fake.with(|state| {
+        state
+            .gates
+            .insert("users.conversations".to_owned(), gate.clone());
+    });
+    let state = crate::slack_group_dm_names::deployment(&fake).await;
+    let uri = "/api/v1/channel-directory?limit=10&q=team";
+    let (status, body) = tokio::time::timeout(WAIT, call(&state, uri, WRITE_TOKEN))
+        .await
+        .expect("the cold directory answered while Slack was held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], true, "{body}");
+    assert_eq!(body["partial"], true, "{body}");
+    assert_eq!(body["next_cursor"], Value::Null, "{body}");
+    assert_eq!(body["entries"], serde_json::json!([]), "{body}");
+    tokio::time::timeout(WAIT, async {
+        while gate.arrived() == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind listing reached Slack");
+    assert_eq!(gate.arrived(), 1);
+    let (status, body) = tokio::time::timeout(WAIT, call(&state, uri, WRITE_TOKEN))
+        .await
+        .expect("the repoll answered while Slack was still held");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["pending"], true, "{body}");
+    gate.open();
+    let body = tokio::time::timeout(WAIT, async {
+        loop {
+            let (status, body) = call(&state, uri, WRITE_TOKEN).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            if body["pending"] == false {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the listing landed");
+    assert_eq!(body["partial"], false, "{body}");
+    assert_eq!(body["entries"][0]["name"], "#team", "{body}");
+    assert_eq!(
+        fake.calls("users.conversations"),
+        1,
+        "one behind listing, however many polls"
+    );
+}
+
 /// Concrete `Zero` cases: (route template, request URI). Each must complete (a missing
 /// object may 404: that refusal is this server's own) with no upstream call begun, behind
 /// answers included. `every_router_route_is_classified` keeps this list and
@@ -2107,14 +2174,7 @@ fn classification() -> Vec<Entry> {
                 step: "S6",
             },
         ),
-        e(
-            "GET",
-            "/api/v1/channel-directory",
-            Class::Awaited {
-                bound: "cold discovery; repeats kept 120s",
-                step: "S5",
-            },
-        ),
+        e("GET", "/api/v1/channel-directory", Class::Held),
         e(
             "DELETE",
             "/api/v1/channels/{channel_id}",
@@ -2318,6 +2378,7 @@ const HELD_TEMPLATES: &[(&str, &str)] = &[
     ("GET", "/api/v1/channels/{channel_id}/pinned-threads"),
     ("GET", "/api/v1/channels/{channel_id}/catchup/preview"),
     ("GET", "/api/v1/transcripts/{channel_id}/{thread_id}"),
+    ("GET", "/api/v1/channel-directory"),
 ];
 
 /// Every `(METHOD, path)` the router source registers with a literal path. The same

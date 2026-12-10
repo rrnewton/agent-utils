@@ -115,7 +115,7 @@ test("`#19 channel-browser`, `#371 channel-search-hash`: what the channel browse
   assert.equal(directoryAskingWords(false, ""), "Loading channels…");
   assert.equal(directoryWaitWords("Loading channels…", 400, "slack"), "Loading channels… 1 s so far.");
   assert.equal(directoryWaitWords("Loading channels…", DIRECTORY_SLOW_MS, "slack"),
-    "Loading channels… 3 s so far. Slack can take a while to list its channels; the same search again within two minutes answers at once.");
+    "Loading channels… 3 s so far. Slack can take a while to list its channels.");
   assert.deepStrictEqual([401, 403, 501, 500, undefined].map((status) => directoryFailureIsFinal({ status })), [true, true, true, false, false]);
   assert.match(directoryFailureSentence({ code: "channel_directory_denied" }, "slack"), /^Slack does not allow this app to list channels\./);
   assert.match(directoryFailureSentence({ status: 403 }, "slack"), /^This sign-in cannot browse channels/);
@@ -141,6 +141,10 @@ test("`#19 channel-browser`, `#371 channel-search-hash`: what the channel browse
     "2 channels shown so far. Still listing… Listing as of 03:04 UTC.");
   assert.equal(directoryShouldContinue(shown({ partial: true, nextCursor: "n" })), true);
   assert.equal(directoryShouldContinue(shown({ partial: true })), false, "partial without a cursor cannot continue");
+  // `#3201`: pending is repolled, never continued, and says still listing.
+  assert.equal(directoryShouldContinue(shown({ partial: true, pending: true, nextCursor: "n" })), false, "a pending answer was continued");
+  assert.equal(directorySummary(shown({ query: "x", partial: true, pending: true }), "Slack"),
+    'Still listing Slack channels… No matches for "x" yet.');
   assert.equal(directoryShouldContinue(shown({ nextCursor: "n" })), false, "a complete page waits for the reader");
   assert.equal(directoryLabel(` ${"é".repeat(CHANNEL_LABEL_MAX + 5)}`).length, CHANNEL_LABEL_MAX - 1, "cut by characters, then trimmed");
 });

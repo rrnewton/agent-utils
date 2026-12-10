@@ -103,6 +103,22 @@ fn fixture() -> FakeState {
     state
 }
 
+/// One request settled (`#3201`): local answer, behind refresh, identical
+/// request again, bounded.
+async fn discover(
+    client: &dyn ChatClient,
+    request: &DirectoryRequest,
+) -> vibe_talk::directory::DirectoryPage {
+    for _ in 0..64 {
+        let page = client.discover_channels(request).await.expect("a page");
+        if !page.pending {
+            return page;
+        }
+        client.refresh_channel_directory().await;
+    }
+    panic!("directory request stayed pending")
+}
+
 async fn browse(client: &dyn ChatClient, query: Option<&str>) -> Vec<(String, String)> {
     let mut request = DirectoryRequest {
         query: query.map(str::to_owned),
@@ -111,7 +127,7 @@ async fn browse(client: &dyn ChatClient, query: Option<&str>) -> Vec<(String, St
     };
     let mut names = Vec::new();
     loop {
-        let page = client.discover_channels(&request).await.expect("a page");
+        let page = discover(client, &request).await;
         names.extend(
             page.entries
                 .into_iter()
@@ -283,6 +299,7 @@ owner_user_id = "UOWNER001"
 channel_registration = true
 channel_discovery = true
 registered_channels_writable = true
+request_timeout_seconds = 120
 
 [[channels]]
 id = "C0000TEAM1"
@@ -293,7 +310,7 @@ writable = true
     )
 }
 
-async fn deployment(fake: &Fake) -> AppState {
+pub(crate) async fn deployment(fake: &Fake) -> AppState {
     let text = config_text(&fake.base);
     let (mut state, _discord, _store) = vibe_talk::testing::state_with_store_from_toml(&text);
     let router = ChatRouter::from_config(&state.config).expect("providers build");
@@ -339,14 +356,25 @@ async fn call(
 async fn a_group_dm_added_from_the_browser_is_listed_by_its_members() {
     let fake = Fake::start(fixture(), 20).await;
     let state = deployment(&fake).await;
-    let (status, page) = call(
-        &state,
-        "GET",
-        "/api/v1/channel-directory?limit=10&q=Ada",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    // Cold is pending at once (`#3201`); the identical request is repolled
+    // while the handler's behind refresh walks and names the listing. The
+    // clock is a hang backstop only.
+    let uri = "/api/v1/channel-directory?limit=10&q=Ada";
+    let (status, first) = call(&state, "GET", uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["pending"], true, "{first}");
+    let page = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        loop {
+            let (status, page) = call(&state, "GET", uri, None).await;
+            assert_eq!(status, StatusCode::OK, "{page}");
+            if page["pending"] == false {
+                break page;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the listing landed");
     let entry = page["entries"]
         .as_array()
         .expect("entries")

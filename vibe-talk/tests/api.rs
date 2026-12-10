@@ -5248,6 +5248,7 @@ async fn the_channel_directory_marks_tracked_channels_and_pages_through_the_back
     assert_eq!(page["truncated"], false);
     // `#2963 vibe-talk-directory-cold-search`: a complete, fresh page says so.
     assert_eq!(page["partial"], false, "{page}");
+    assert_eq!(page["pending"], false, "always serialized: {page}");
     assert_eq!(page["as_of_ms"], Value::Null, "{page}");
     let cursor = page["next_cursor"]
         .as_str()
@@ -5320,6 +5321,21 @@ async fn the_channel_directory_carries_partial_and_dated_pages() {
     assert_eq!(page["partial"], true, "{page}");
     assert_eq!(page["as_of_ms"], 1_700_000_000_000i64, "{page}");
     assert!(page["next_cursor"].is_string(), "{page}");
+    // `#3201`: a pending page reaches the caller pending, cursorless.
+    harness.discord.set_directory_pending(true);
+    let (status, page) = call(
+        &harness,
+        "GET",
+        "/api/v1/channel-directory?limit=2",
+        Some(WRITE_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    assert_eq!(page["pending"], true, "{page}");
+    assert_eq!(page["partial"], true, "{page}");
+    assert_eq!(page["next_cursor"], Value::Null, "{page}");
+    assert_eq!(page["truncated"], false, "{page}");
 }
 
 /// `#371 channel-search-hash`: a service may keep its channel listing for a while, and is told to

@@ -58,13 +58,13 @@ const directoryAskingWords = (more: boolean, query: string): string => more
     : "Loading channels…";
 
 /**
- * The line once a read has taken `waited` ms: how long, and once it is slow, why the next will not be.
+ * The line once a read has taken `waited` ms: how long, and once it is slow, why.
  * `#371 channel-search-hash`.
  */
 function directoryWaitWords(asking: string, waited: number, serviceName: string): string {
   const seconds = Math.max(1, Math.round(waited / 1000));
   const why = waited >= DIRECTORY_SLOW_MS
-    ? ` ${sentenceStart(serviceName)} can take a while to list its channels; the same search again within two minutes answers at once.`
+    ? ` ${sentenceStart(serviceName)} can take a while to list its channels.`
     : "";
   return `${asking} ${seconds} s so far.${why}`;
 }
@@ -108,9 +108,15 @@ function directoryAsOfWords(asOfMs: number): string {
  * vibe-talk-directory-cold-search`.
  */
 function directoryShouldContinue(
-  shown: { readonly partial?: boolean; readonly nextCursor: string | null },
+  shown: { readonly partial?: boolean; readonly pending?: boolean; readonly nextCursor: string | null },
 ): boolean {
-  return shown.partial === true && shown.nextCursor !== null;
+  // Pending is repolled unchanged, never continued (`#3201`).
+  return shown.pending !== true && shown.partial === true && shown.nextCursor !== null;
+}
+
+/** The line when a pending listing never lands within its poll limit (`#3201`). */
+function directoryPendingLimitWords(serviceName: string): string {
+  return `Could not load channels. ${sentenceStart(serviceName)} has not finished listing them yet. Try again.`;
 }
 
 /** The standing sentence under the search box once a page has arrived. */
@@ -271,6 +277,7 @@ export {
   directoryFailureSentence,
   directoryLabel,
   directoryPath,
+  directoryPendingLimitWords,
   directoryShouldContinue,
   directorySummary,
   directoryWaitWords,

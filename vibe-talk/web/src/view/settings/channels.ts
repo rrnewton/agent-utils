@@ -521,7 +521,7 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
     }
     // `#371 channel-search-hash`. A directory read still on its way when the list is closed is given up
     // on: its count stops, and its answer is not drawn into a list nobody is looking at. Opening the list
-    // again reads it again (the server answers from what it kept).
+    // again resumes it (the server answers from what it kept, pending while the rest lands).
     if (which !== "browse-channel-fields") deps.browser().giveUp();
   }
 

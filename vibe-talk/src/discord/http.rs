@@ -1607,6 +1607,9 @@ impl ChatClient for HttpDiscordClient {
         &self,
         request: &crate::directory::DirectoryRequest,
     ) -> Result<crate::directory::DirectoryPage, ChatError> {
+        // Local state only (`#3201 vibe-talk-directory-pending-first`): a kept
+        // page at any age, dated past its keep with its refresh recorded; a
+        // missing one empty `pending`, or its stored behind failure, consumed.
         async {
             if !self.channel_registration {
                 return Err(ChatError::Refused(
@@ -1622,18 +1625,64 @@ impl ChatClient for HttpDiscordClient {
                 request.cursor.clone(),
                 request.limit,
             );
-            if let Some(kept) = self.directory_pages.get(&key) {
+            if let Some((mut kept, age)) = self.directory_pages.get_kept(&key) {
+                if age >= self.directory_pages.keep() {
+                    self.directory_pages.want(key);
+                    kept.as_of_ms = Some(
+                        crate::ops::now_ms()
+                            .saturating_sub(i64::try_from(age.as_millis()).unwrap_or(i64::MAX)),
+                    );
+                }
                 return Ok(kept);
             }
-            let value = self
-                .send(channel_directory_request(&self.api_base, request)?)
-                .await?;
-            let page = crate::directory::parse_directory_page(&value, request.limit)?;
-            self.directory_pages.put(key, page.clone());
-            Ok(page)
+            if let Some(error) = self.directory_pages.take_failure(&key) {
+                return Err(error);
+            }
+            self.directory_pages.want(key);
+            Ok(crate::directory::DirectoryPage {
+                partial: true,
+                pending: true,
+                ..Default::default()
+            })
         }
         .await
         .map_err(|error| error.with_provider(self.provider_name()))
+    }
+
+    /// Fetch the directory pages answers recorded, behind them, newest first
+    /// (typing supersedes: the current search never queues behind abandoned
+    /// ones), filing each page or its failure by key. No warm override: a
+    /// startup guess at a query would leave its failure lying in wait for the
+    /// first browse. `#3201 vibe-talk-directory-pending-first`.
+    async fn refresh_channel_directory(&self) {
+        if !self.channel_registration || !self.directory_pages.claim_refresh() {
+            return;
+        }
+        loop {
+            while let Some(key) = self.directory_pages.take_wanted() {
+                if self.directory_pages.get(&key).is_some() {
+                    self.directory_pages.done(&key);
+                    continue;
+                }
+                let request = crate::directory::DirectoryRequest {
+                    query: key.0.clone(),
+                    cursor: key.1.clone(),
+                    limit: key.2,
+                };
+                let generation = self.directory_pages.generation();
+                let result = async {
+                    let value = self
+                        .send(channel_directory_request(&self.api_base, &request)?)
+                        .await?;
+                    crate::directory::parse_directory_page(&value, request.limit)
+                }
+                .await;
+                self.directory_pages.finish(&key, generation, result);
+            }
+            if !self.directory_pages.refresh_done() {
+                break;
+            }
+        }
     }
 
     async fn unregister_channel(&self, channel: &ChannelId) -> Result<(), ChatError> {
@@ -2323,6 +2372,16 @@ mod tests {
             cursor: None,
             limit: 10,
         };
+        // Cold pending, no request yet (`#3201`); the refresh spends the one
+        // answer and the identical request carries it.
+        assert!(
+            client
+                .discover_channels(&asked("#Team"))
+                .await
+                .expect("cold")
+                .pending
+        );
+        client.refresh_channel_directory().await;
         let first = client
             .discover_channels(&asked("#Team"))
             .await
@@ -2342,14 +2401,246 @@ mod tests {
             "the same search, with or without its hash, asked the bridge again"
         );
         assert!(
-            client.discover_channels(&asked("builds")).await.is_err(),
+            client
+                .discover_channels(&asked("builds"))
+                .await
+                .expect("cold")
+                .pending,
             "another search was answered from a kept one"
         );
+        client.refresh_channel_directory().await;
+        assert!(
+            client.discover_channels(&asked("builds")).await.is_err(),
+            "the dead bridge's stored failure never surfaced"
+        );
         client.forget_channel_directory();
+        assert!(
+            client
+                .discover_channels(&asked("Team"))
+                .await
+                .expect("cold")
+                .pending
+        );
+        client.refresh_channel_directory().await;
         assert!(
             client.discover_channels(&asked("Team")).await.is_err(),
             "a forgotten answer was given"
         );
+    }
+
+    /// A loopback bridge recording each request line on arrival, holding its
+    /// answer at a gate, then answering from a queue (`#3201`).
+    struct GatedBridge {
+        base: String,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        answers: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
+        open: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl GatedBridge {
+        async fn start() -> Self {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback");
+            let base = format!("http://{}", listener.local_addr().expect("address"));
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let answers =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            let (open, _) = tokio::sync::watch::channel(true);
+            let (seen, queued, gate) = (requests.clone(), answers.clone(), open.clone());
+            tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let (seen, queued, gate) = (seen.clone(), queued.clone(), gate.clone());
+                    tokio::spawn(async move {
+                        let mut request = vec![0_u8; 4096];
+                        let read = socket.read(&mut request).await.unwrap_or(0);
+                        let text = String::from_utf8_lossy(&request[..read]).into_owned();
+                        seen.lock()
+                            .expect("requests")
+                            .push(text.lines().next().unwrap_or_default().to_owned());
+                        let mut open = gate.subscribe();
+                        let _ = open.wait_for(|open| *open).await;
+                        let answer = queued
+                            .lock()
+                            .expect("answers")
+                            .pop_front()
+                            .unwrap_or_else(|| http_answer(500, "{}"));
+                        let _ = socket.write_all(answer.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base,
+                requests,
+                answers,
+                open,
+            }
+        }
+
+        fn queue(&self, status: u16, body: &str) {
+            self.answers
+                .lock()
+                .expect("answers")
+                .push_back(http_answer(status, body));
+        }
+
+        fn seen(&self) -> Vec<String> {
+            self.requests.lock().expect("requests").clone()
+        }
+
+        async fn saw(&self, n: usize) {
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while self.seen().len() < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the bridge was asked");
+        }
+    }
+
+    fn http_answer(status: u16, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn directory_ask(query: &str) -> crate::directory::DirectoryRequest {
+        crate::directory::DirectoryRequest {
+            query: Some(query.to_owned()),
+            cursor: None,
+            limit: 10,
+        }
+    }
+
+    /// `#3201 vibe-talk-directory-pending-first`: a gated bridge — cold
+    /// pending before release and while held, rows after; then stale at any
+    /// age, dated, while its refresh is held behind it.
+    #[tokio::test]
+    async fn a_gated_bridge_directory_answers_pending_then_dated() {
+        let bridge = GatedBridge::start().await;
+        bridge.queue(200, r#"{"entries":[{"source":"room/1","name":"team-builds"}],"next_cursor":null,"truncated":false}"#);
+        bridge.open.send_replace(false);
+        let mut client = bridge_client(bridge.base.clone(), false);
+        client.channel_registration = true;
+        client.directory_pages = crate::directory::Kept::new(std::time::Duration::from_millis(50));
+        let client = std::sync::Arc::new(client);
+        let ask = directory_ask("team");
+        let cold = client.discover_channels(&ask).await.expect("cold");
+        assert!(cold.pending && cold.partial && cold.entries.is_empty());
+        assert!(bridge.seen().is_empty(), "the read went upstream");
+        let behind = {
+            let client = client.clone();
+            tokio::spawn(async move { client.refresh_channel_directory().await })
+        };
+        bridge.saw(1).await;
+        assert!(client.discover_channels(&ask).await.expect("held").pending);
+        bridge.open.send_replace(true);
+        behind.await.expect("refresh");
+        let done = client.discover_channels(&ask).await.expect("repoll");
+        assert_eq!(done.entries[0].name, "team-builds");
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        bridge.queue(200, r#"{"entries":[{"source":"room/2","name":"team-renamed"}],"next_cursor":null,"truncated":false}"#);
+        bridge.open.send_replace(false);
+        let stale = client.discover_channels(&ask).await.expect("stale");
+        assert_eq!(stale.entries[0].name, "team-builds");
+        assert!(stale.as_of_ms.is_some() && !stale.pending, "{stale:?}");
+        let behind = {
+            let client = client.clone();
+            tokio::spawn(async move { client.refresh_channel_directory().await })
+        };
+        bridge.saw(2).await;
+        let held = client.discover_channels(&ask).await.expect("held stale");
+        assert_eq!(held.entries[0].name, "team-builds", "the stale read waited");
+        bridge.open.send_replace(true);
+        behind.await.expect("refresh");
+        assert_eq!(
+            client
+                .discover_channels(&ask)
+                .await
+                .expect("landed")
+                .entries[0]
+                .name,
+            "team-renamed"
+        );
+    }
+
+    /// `#3201 vibe-talk-directory-pending-first`: a denied bridge answers
+    /// pending once, then the real stored 403; a retry re-queues. Two wanted
+    /// searches are fetched newest first.
+    #[tokio::test]
+    async fn a_denied_bridge_surfaces_its_stored_error_and_newest_wants_go_first() {
+        let bridge = GatedBridge::start().await;
+        let mut client = bridge_client(bridge.base.clone(), false);
+        client.channel_registration = true;
+        bridge.queue(403, r#"{"error":"denied"}"#);
+        assert!(
+            client
+                .discover_channels(&directory_ask("team"))
+                .await
+                .expect("cold")
+                .pending
+        );
+        client.refresh_channel_directory().await;
+        let error = client
+            .discover_channels(&directory_ask("team"))
+            .await
+            .expect_err("the stored 403");
+        assert!(
+            matches!(error.cause(), ChatError::Status { status: 403, .. }),
+            "{error}"
+        );
+        bridge.queue(200, r#"{"entries":[{"source":"room/1","name":"team"}],"next_cursor":null,"truncated":false}"#);
+        assert!(
+            client
+                .discover_channels(&directory_ask("team"))
+                .await
+                .expect("retry")
+                .pending
+        );
+        client.refresh_channel_directory().await;
+        assert_eq!(
+            client
+                .discover_channels(&directory_ask("team"))
+                .await
+                .expect("landed")
+                .entries
+                .len(),
+            1
+        );
+
+        bridge.queue(
+            200,
+            r#"{"entries":[],"next_cursor":null,"truncated":false}"#,
+        );
+        bridge.queue(
+            200,
+            r#"{"entries":[],"next_cursor":null,"truncated":false}"#,
+        );
+        assert!(
+            client
+                .discover_channels(&directory_ask("old"))
+                .await
+                .expect("old")
+                .pending
+        );
+        assert!(
+            client
+                .discover_channels(&directory_ask("new"))
+                .await
+                .expect("new")
+                .pending
+        );
+        client.refresh_channel_directory().await;
+        let seen = bridge.seen();
+        assert!(seen[2].contains("query=new"), "{seen:?}");
+        assert!(seen[3].contains("query=old"), "{seen:?}");
+        // Warm guesses no query.
+        client.warm_channel_directory().await;
+        assert_eq!(bridge.seen().len(), 4);
     }
 
     #[test]

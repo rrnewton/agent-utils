@@ -1649,7 +1649,7 @@ test("channel browser: a slow read says how long it has taken, then why, and sto
   page.expireTimers(1000);
   assert.equal(
     said(),
-    'Searching for "release"… 3 s so far. Discord can take a while to list its channels; the same search again within two minutes answers at once.'
+    'Searching for "release"… 3 s so far. Discord can take a while to list its channels.'
   );
   page.directoryHold = null;
   answer();
@@ -1818,6 +1818,164 @@ test("channel browser: a refusal is final, stays on screen, and never signs the 
     assert.doesNotMatch(page.el("channel-directory-state").text(), /bridge/i);
     assert.equal(page.el("channel-directory-retry").hidden, true, `${failure.error} offered a retry`);
   }
+});
+
+// `#3201 vibe-talk-directory-pending-first`: a pending answer is repolled
+// unchanged until the listing lands behind it.
+const listed = (n) => ({ source: `room/p${n}`, name: `Pending ${n}`, tracked: false, channel_id: null });
+const pendingPage = (...ns) => ({ entries: ns.map(listed), next_cursor: null, truncated: false, partial: true, pending: true });
+const wholePage = (cursor, ...ns) => ({ entries: ns.map(listed), next_cursor: cursor, truncated: false, partial: false, pending: false });
+const partialPage = (cursor, ...ns) => ({ ...wholePage(cursor, ...ns), partial: true });
+const directoryAsked = (page) => page.directoryCalls.map((url) => url.pathname + url.search);
+async function pollDirectory(page) {
+  page.setClock(page.clock() + 1000);
+  assert.equal(page.expireTimers(1000), 1, "nothing was armed to ask again");
+  await page.settle();
+}
+
+test("channel browser: a pending search asks the same question again until the listing lands", async () => {
+  const page = browsingPage();
+  await openBrowser(page);
+  page.directoryAnswers.push(pendingPage(), pendingPage(), wholePage(null, 1, 2));
+  const search = page.el("channel-directory-search");
+  await search.setValue("pending");
+  await search.dispatch("keydown", { key: "Enter" });
+  await page.settle();
+  const said = () => page.el("channel-directory-state").text();
+  assert.equal(said(), 'Still listing Discord channels… No matches for "pending" yet.');
+  assert.equal(page.el("channel-directory-more").hidden, true, "a pending list offered More");
+  assert.equal(page.el("channel-directory-retry").hidden, true);
+  await pollDirectory(page);
+  assert.equal(said(), 'Still listing Discord channels… No matches for "pending" yet.');
+  await pollDirectory(page);
+  assert.deepEqual(directoryRows(page), ["Pending 1 | Add", "Pending 2 | Add"]);
+  assert.equal(said(), "2 channels shown.");
+  assert.deepEqual(directoryAsked(page).slice(1),
+    Array(3).fill("/api/v1/channel-directory?limit=25&q=pending"),
+    "the repoll was not the same request");
+  assert.equal(page.expireTimers(1000), 0, "a finished listing went on asking");
+});
+
+test("channel browser: a pending page's rows replace that page, never pile onto it", async () => {
+  const page = browsingPage();
+  page.directoryAnswers.push(wholePage("o:1", 0), pendingPage(1), pendingPage(1, 2), wholePage(null, 1, 2, 3));
+  await openBrowser(page);
+  await page.el("channel-directory-more").click();
+  await page.settle();
+  assert.deepEqual(directoryRows(page), ["Pending 0 | Add", "Pending 1 | Add"]);
+  assert.equal(page.el("channel-directory-state").text(), "2 channels shown so far. Still listing…");
+  await pollDirectory(page);
+  assert.deepEqual(directoryRows(page), ["Pending 0 | Add", "Pending 1 | Add", "Pending 2 | Add"]);
+  await pollDirectory(page);
+  assert.deepEqual(directoryRows(page),
+    ["Pending 0 | Add", "Pending 1 | Add", "Pending 2 | Add", "Pending 3 | Add"],
+    "the prefix was drawn twice");
+  assert.deepEqual(directoryAsked(page).slice(1),
+    Array(3).fill("/api/v1/channel-directory?limit=25&cursor=o%3A1"));
+});
+
+test("channel browser: waiting for a listing spends none of the pages a search follows by itself", async () => {
+  const page = browsingPage();
+  page.directoryAnswers.push(
+    ...Array.from({ length: 30 }, () => pendingPage()),
+    partialPage("p1", 1), partialPage("p2", 2), wholePage(null, 3));
+  await openBrowser(page);
+  for (let poll = 0; poll < 29; poll += 1) await pollDirectory(page);
+  assert.equal(page.directoryCalls.length, 30);
+  assert.deepEqual(directoryRows(page), []);
+  await pollDirectory(page);
+  assert.deepEqual(directoryRows(page), ["Pending 1 | Add", "Pending 2 | Add", "Pending 3 | Add"],
+    "the polls used up the continuations");
+  assert.deepEqual(page.directoryCalls.slice(30).map((url) => url.searchParams.get("cursor")),
+    [null, "p1", "p2"]);
+  assert.equal(page.directoryCalls.length, 33);
+});
+
+test("channel browser: closing stops the asking, reopening resumes it, a new search and another service drop it", async () => {
+  const page = browsingPage();
+  page.directoryAnswers.push(pendingPage(1), wholePage(null, 1, 2));
+  await openBrowser(page);
+  await page.el("close-browse-channels").click();
+  await page.settle();
+  assert.equal(page.expireTimers(1000), 0, "a closed list went on asking");
+  assert.equal(page.directoryCalls.length, 1);
+  await page.el("open-browse-channels").click();
+  await page.settle();
+  assert.deepEqual(directoryAsked(page), Array(2).fill("/api/v1/channel-directory?limit=25"));
+  assert.deepEqual(directoryRows(page), ["Pending 1 | Add", "Pending 2 | Add"],
+    "a pending prefix reopened stranded");
+
+  const searched = browsingPage();
+  await openBrowser(searched);
+  searched.directoryAnswers.push(pendingPage());
+  const search = searched.el("channel-directory-search");
+  await search.setValue("pending");
+  await search.dispatch("keydown", { key: "Enter" });
+  await searched.settle();
+  await search.setValue("release");
+  await search.dispatch("keydown", { key: "Enter" });
+  await searched.settle();
+  assert.deepEqual(directoryRows(searched), ["Release Train | Add"]);
+  assert.equal(searched.expireTimers(1000), 0, "the abandoned search asked again");
+  assert.equal(searched.directoryCalls.length, 3);
+
+  const services = await servicesPage((one) => { one.directoryAnswers.push(pendingPage(1)); });
+  await services.el("open-settings").click();
+  await services.settle();
+  await services.el("open-browse-channels").click();
+  await services.settle();
+  assert.equal(services.directoryCalls.at(-1).searchParams.get("provider"), "slack");
+  await chooseService(services, "gchat");
+  const calls = services.directoryCalls.length;
+  services.expireTimers(1000);
+  await services.settle();
+  assert.equal(services.directoryCalls.length, calls, "the old service's listing was asked for again");
+  assert.equal(services.el("channel-directory-list").children.length, 0);
+});
+
+test("channel browser: a listing that never lands offers Try again, which asks the same page", async () => {
+  const limit = sourceConstant("DIRECTORY_PENDING_LIMIT_MS");
+  const page = browsingPage();
+  page.directoryAnswers.push(wholePage("o:1", 0), pendingPage(1), pendingPage(1));
+  await openBrowser(page);
+  await page.el("channel-directory-more").click();
+  await page.settle();
+  page.setClock(page.clock() + limit);
+  assert.equal(page.expireTimers(1000), 1);
+  await page.settle();
+  assert.match(page.el("channel-directory-state").text(), /^Could not load channels\./);
+  assert.equal(page.el("channel-directory-retry").hidden, false, "no way to ask again");
+  assert.deepEqual(directoryRows(page), ["Pending 0 | Add", "Pending 1 | Add"], "the rows held were thrown away");
+  assert.equal(page.expireTimers(1000), 0, "it went on asking past its limit");
+  page.directoryAnswers.push(pendingPage(1), wholePage(null, 1, 2));
+  await page.el("channel-directory-retry").click();
+  await page.settle();
+  assert.equal(page.el("channel-directory-state").text(), "2 channels shown so far. Still listing…",
+    "Try again was given no time of its own");
+  await pollDirectory(page);
+  assert.deepEqual(directoryRows(page), ["Pending 0 | Add", "Pending 1 | Add", "Pending 2 | Add"]);
+  assert.deepEqual(directoryAsked(page).slice(1),
+    Array(4).fill("/api/v1/channel-directory?limit=25&cursor=o%3A1"),
+    "Try again asked for the first page instead of the page owed");
+
+  // A stored refusal arriving on a poll is final, as a first answer's is.
+  const denied = browsingPage();
+  denied.directoryAnswers.push(pendingPage(),
+    { status: 403, error: "channel_directory_denied", detail: "no" });
+  await openBrowser(denied);
+  await pollDirectory(denied);
+  assert.match(denied.el("channel-directory-state").text(), /^Discord does not allow this app to list channels\./);
+  assert.equal(denied.el("channel-directory-retry").hidden, true);
+  assert.equal(denied.expireTimers(1000), 0);
+});
+
+test("channel browser: a dated complete listing is not polled", async () => {
+  const page = browsingPage();
+  page.directoryAnswers.push({ ...wholePage(null, 1), as_of_ms: Date.UTC(2026, 11, 9, 3, 4) });
+  await openBrowser(page);
+  assert.deepEqual(directoryRows(page), ["Pending 1 | Add"]);
+  assert.equal(page.expireTimers(1000), 0, "a dated complete listing was repolled");
+  assert.equal(page.directoryCalls.length, 1);
 });
 
 test("channel browser: Add registers the source through the ordinary add route", async () => {

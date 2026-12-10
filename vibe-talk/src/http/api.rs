@@ -10754,11 +10754,15 @@ pub struct ChannelDirectoryResponse {
     pub next_cursor: Option<String>,
     /// Whether the bridge stopped listing before the end of what its account can see.
     pub truncated: bool,
-    /// Whether more of the listing is still being walked behind this answer: follow
-    /// `next_cursor` for the rest. `#2963 vibe-talk-directory-cold-search`.
+    /// Whether more of the listing is still being walked behind this answer;
+    /// without `pending`, follow `next_cursor` for the rest. `#2963 vibe-talk-directory-cold-search`.
     pub partial: bool,
+    /// Whether this exact request is incomplete while the listing is walked
+    /// and named behind it: repoll it unchanged (partial, no cursor, the held
+    /// prefix). `#3201 vibe-talk-directory-pending-first`.
+    pub pending: bool,
     /// When the oldest listing page behind this answer was read (ms since the epoch),
-    /// when it rests on a kept page past its fresh keep; null when read for this answer.
+    /// when it rests on a kept page past its fresh keep; null when every page is fresh.
     pub as_of_ms: Option<i64>,
 }
 
@@ -10862,9 +10866,9 @@ pub async fn channel_directory(
         None => state.chat.discover_channels(&request).await,
     }
     .map_err(directory_error)?;
-    // The listing this answer may have left stale or part-warmed is re-listed behind
-    // it, so the next search walks kept pages (`#2949
-    // vibe-talk-channel-add-slow-slack-timeout`).
+    // What this local answer recorded — a pending page, a stale listing — is
+    // walked and named behind it (`#3201 vibe-talk-directory-pending-first`).
+    // Only on Ok: a consumed stored failure must not respawn the walk.
     {
         let state = state.clone();
         let key = scope.map(|entry| entry.key.clone());
@@ -10910,6 +10914,7 @@ pub async fn channel_directory(
         next_cursor: page.next_cursor,
         truncated: page.truncated,
         partial: page.partial,
+        pending: page.pending,
         as_of_ms: page.as_of_ms,
     })))
 }

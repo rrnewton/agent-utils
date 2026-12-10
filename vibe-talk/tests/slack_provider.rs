@@ -811,7 +811,11 @@ async fn a_flat_read_that_reaches_its_budget_mid_batch_keeps_what_it_read_and_ow
     let (roots, state) = six_threads();
     let fake = Fake::start(state, 20).await;
     let gate = slack_fake::ReplyGate::new();
-    fake.with(|state| state.replies_gate = Some(gate.clone()));
+    fake.with(|state| {
+        state
+            .gates
+            .insert("conversations.replies".to_owned(), gate.clone())
+    });
     let profile = vibe_talk::upstream_profile::UpstreamProfile::new().provider("slack", "Slack");
     let client = std::sync::Arc::new(
         HttpSlackClient::new(&vibe_talk::slack::SlackConfig {
@@ -1239,6 +1243,23 @@ async fn registration_accepts_every_link_shape_and_verifies_access() {
     ));
 }
 
+/// One directory request settled (`#3201`): the local answer, the behind
+/// refresh it recorded, the identical request again, bounded. Tests whose
+/// subject is pending, staleness or a stored failure call the trait raw.
+async fn discover(
+    client: &dyn ChatClient,
+    request: &DirectoryRequest,
+) -> Result<vibe_talk::directory::DirectoryPage, ChatError> {
+    for _ in 0..64 {
+        let page = client.discover_channels(request).await?;
+        if !page.pending {
+            return Ok(page);
+        }
+        client.refresh_channel_directory().await;
+    }
+    panic!("directory request stayed pending: {request:?}")
+}
+
 fn directory_fixture() -> FakeState {
     let mut state = FakeState::default();
     let mut memberships = Vec::new();
@@ -1275,7 +1296,7 @@ async fn discovery_names_conversations_filters_and_never_overflows_a_page() {
     };
     let mut names = Vec::new();
     loop {
-        let page = client.discover_channels(&request).await.expect("page");
+        let page = discover(&client, &request).await.expect("page");
         assert!(page.entries.len() <= 5);
         for entry in &page.entries {
             assert!(entry.registered_channel_id.is_none());
@@ -1310,7 +1331,7 @@ async fn discovery_names_conversations_filters_and_never_overflows_a_page() {
     };
     let mut matched = Vec::new();
     loop {
-        let page = client.discover_channels(&request).await.expect("page");
+        let page = discover(&client, &request).await.expect("page");
         assert!(page.entries.len() <= 3);
         matched.extend(page.entries.into_iter().map(|entry| entry.name));
         request.cursor = page.next_cursor;
@@ -1353,8 +1374,7 @@ async fn discovery_finds_a_channel_with_or_without_its_hash_in_any_case() {
         };
         let client = &client;
         async move {
-            client
-                .discover_channels(&request)
+            discover(client, &request)
                 .await
                 .expect("page")
                 .entries
@@ -1386,8 +1406,7 @@ async fn discovery_keeps_slacks_listing_for_searches_that_follow() {
         };
         let client = &client;
         async move {
-            client
-                .discover_channels(&request)
+            discover(client, &request)
                 .await
                 .expect("page")
                 .entries
@@ -1407,19 +1426,30 @@ async fn discovery_keeps_slacks_listing_for_searches_that_follow() {
         "the list of channels changed, yet the old listing was used"
     );
 
-    // Kept for no time, every search asks; kept briefly, it asks again once that time is up.
+    // A ZERO keep is always stale, never unkept (`#3201`): cold pending with
+    // no call, one behind listing, then a dated complete answer whose refresh
+    // lists again because nothing is ever fresh.
     let every = fake.client().with_directory_keep(Duration::ZERO);
     let before = listings();
-    for query in ["ops", "ops"] {
+    let request = DirectoryRequest {
+        query: Some("ops".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    assert!(
         every
-            .discover_channels(&DirectoryRequest {
-                query: Some(query.to_owned()),
-                cursor: None,
-                limit: 50,
-            })
+            .discover_channels(&request)
             .await
-            .expect("page");
-    }
+            .expect("cold")
+            .pending
+    );
+    assert_eq!(listings(), before, "the cold read asked Slack");
+    every.refresh_channel_directory().await;
+    assert_eq!(listings(), before + 1);
+    let dated = every.discover_channels(&request).await.expect("dated");
+    assert!(!dated.pending && dated.as_of_ms.is_some(), "{dated:?}");
+    assert_eq!(listings(), before + 1);
+    every.refresh_channel_directory().await;
     assert_eq!(listings(), before + 2);
     let brief = fake.client().with_directory_keep(Duration::from_millis(50));
     let ask = || {
@@ -1429,7 +1459,16 @@ async fn discovery_keeps_slacks_listing_for_searches_that_follow() {
             limit: 50,
         })
     };
-    ask().await.expect("page");
+    discover(
+        &brief,
+        &DirectoryRequest {
+            query: None,
+            cursor: None,
+            limit: 50,
+        },
+    )
+    .await
+    .expect("page");
     ask().await.expect("page");
     assert_eq!(listings(), before + 3);
     tokio::time::sleep(Duration::from_millis(80)).await;
@@ -1463,7 +1502,7 @@ async fn paging_through_the_kept_listing_gives_every_conversation_once() {
         };
         let mut names = Vec::new();
         loop {
-            let page = client.discover_channels(&request).await.expect("page");
+            let page = discover(&client, &request).await.expect("page");
             names.extend(page.entries.into_iter().map(|entry| entry.source));
             request.cursor = page.next_cursor;
             if request.cursor.is_none() {
@@ -1492,14 +1531,16 @@ async fn paging_through_the_kept_listing_gives_every_conversation_once() {
 async fn discovery_asks_for_the_widest_listing_pages() {
     let fake = Fake::start(directory_fixture(), 4).await;
     let client = fake.client();
-    client
-        .discover_channels(&DirectoryRequest {
+    discover(
+        &client,
+        &DirectoryRequest {
             query: None,
             cursor: None,
             limit: 5,
-        })
-        .await
-        .expect("page");
+        },
+    )
+    .await
+    .expect("page");
     let limits: Vec<String> = fake.with(|state| {
         state
             .requests
@@ -1529,8 +1570,7 @@ async fn discovery_answers_from_a_stale_listing_without_waiting() {
         limit: 50,
     };
     assert_eq!(
-        client
-            .discover_channels(&request)
+        discover(&client, &request)
             .await
             .expect("first search")
             .entries
@@ -1561,12 +1601,11 @@ fn wide_directory_fixture() -> FakeState {
     state
 }
 
-/// `#2963 vibe-talk-directory-cold-search`: a cold search pays for one listing page
-/// on the person's path, answers partial with what that page held, and the walk
-/// finishes behind the answer: the same search then completes with no more calls
-/// than the one walk.
+/// `#3201 vibe-talk-directory-pending-first` (was `#2963`'s one inline page):
+/// a cold search answers empty pending with no call at all, and the identical
+/// request completes after the one behind walk.
 #[tokio::test]
-async fn a_cold_search_answers_after_one_listing_page_and_completes_behind_it() {
+async fn a_cold_search_answers_pending_and_completes_behind_it() {
     let fake = Fake::start(wide_directory_fixture(), 4).await;
     let client = fake.client();
     let listings =
@@ -1576,99 +1615,52 @@ async fn a_cold_search_answers_after_one_listing_page_and_completes_behind_it() 
         cursor: None,
         limit: 50,
     };
-    let first = client
-        .discover_channels(&request)
-        .await
-        .expect("first page");
-    assert_eq!(
-        listings(),
-        1,
-        "the cold answer waited on more than one page"
-    );
-    assert!(
-        first.partial,
-        "the bounded answer did not say it is partial"
-    );
-    assert!(
-        first.next_cursor.is_some(),
-        "the bounded answer lost its continuation"
-    );
-    assert_eq!(
-        first
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_str())
-            .collect::<Vec<_>>(),
-        ["#team-3"],
-        "the first page's matches were not the answer"
-    );
+    let first = client.discover_channels(&request).await.expect("cold");
+    assert_eq!(listings(), 0, "the cold answer asked Slack");
+    assert!(first.pending && first.partial && !first.truncated);
+    assert_eq!(first.next_cursor, None);
+    assert!(first.entries.is_empty());
     client.refresh_channel_directory().await;
+    assert_eq!(listings(), 8, "the walk behind re-asked for pages");
+    let done = client.discover_channels(&request).await.expect("repoll");
+    assert!(!done.pending && !done.partial);
     assert_eq!(
-        listings(),
-        8,
-        "the walk behind the answer re-asked for pages"
+        done.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["#team-3", "#team-30", "#team-31"]
     );
-    let mut names: Vec<String> = first.entries.into_iter().map(|entry| entry.name).collect();
-    let mut cursor = first.next_cursor;
-    while let Some(at) = cursor {
-        let page = client
-            .discover_channels(&DirectoryRequest {
-                query: Some("team-3".to_owned()),
-                cursor: Some(at),
-                limit: 50,
-            })
-            .await
-            .expect("continuation");
-        assert!(
-            !page.partial,
-            "a continuation over the kept listing stayed partial"
-        );
-        names.extend(page.entries.into_iter().map(|entry| entry.name));
-        cursor = page.next_cursor;
-    }
-    assert_eq!(names, ["#team-3", "#team-30", "#team-31"]);
     assert_eq!(listings(), 8, "completing the search asked Slack again");
 }
 
-/// `#2963 vibe-talk-directory-cold-search`: a cold search whose matches sit on the
-/// last listing page answers partial with no entries — never a final "none" — and
-/// the continuation after the behind walk finds them.
+/// `#3201 vibe-talk-directory-pending-first`: a cold search whose matches sit
+/// on the last listing page answers pending with no entries — never a final
+/// "none" — and the identical request finds them after the behind walk.
 #[tokio::test]
-async fn a_cold_search_with_no_first_page_match_answers_partial_not_none() {
+async fn a_cold_search_with_no_first_page_match_answers_pending_not_none() {
     let fake = Fake::start(wide_directory_fixture(), 4).await;
     let client = fake.client();
     let listings =
         || fake.with(|state| state.calls.get("users.conversations").copied().unwrap_or(0));
-    let first = client
-        .discover_channels(&DirectoryRequest {
-            query: Some("team-29".to_owned()),
-            cursor: None,
-            limit: 50,
-        })
-        .await
-        .expect("first page");
-    assert_eq!(listings(), 1);
-    assert!(first.entries.is_empty());
-    assert!(
-        first.partial,
-        "an empty partial answer read as a final none"
-    );
+    let request = DirectoryRequest {
+        query: Some("team-29".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    let first = client.discover_channels(&request).await.expect("cold");
+    assert_eq!(listings(), 0);
+    assert!(first.entries.is_empty() && first.pending && first.partial);
+    assert_eq!(first.next_cursor, None);
     client.refresh_channel_directory().await;
-    let mut names = Vec::new();
-    let mut cursor = first.next_cursor;
-    while let Some(at) = cursor {
-        let page = client
-            .discover_channels(&DirectoryRequest {
-                query: Some("team-29".to_owned()),
-                cursor: Some(at),
-                limit: 50,
-            })
-            .await
-            .expect("continuation");
-        names.extend(page.entries.into_iter().map(|entry| entry.name));
-        cursor = page.next_cursor;
-    }
-    assert_eq!(names, ["#team-29"]);
+    let done = client.discover_channels(&request).await.expect("repoll");
+    assert_eq!(
+        done.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["#team-29"]
+    );
     assert_eq!(listings(), 8);
 }
 
@@ -1699,7 +1691,10 @@ async fn warming_the_directory_at_startup_makes_the_first_search_warm() {
             .collect::<Vec<_>>(),
         ["#team-29"]
     );
-    assert!(!found.partial, "the warmed search answered partial");
+    assert!(
+        !found.partial && !found.pending,
+        "the warmed search answered partial"
+    );
     assert_eq!(listings(), 8, "the warmed search asked Slack again");
     client.warm_channel_directory().await;
     assert_eq!(listings(), 8, "warming a warm listing listed it again");
@@ -1725,13 +1720,16 @@ async fn a_stale_directory_answer_is_dated() {
         cursor: None,
         limit: 50,
     };
-    let fresh = client.discover_channels(&request).await.expect("fresh");
+    let fresh = discover(&client, &request).await.expect("fresh");
     assert_eq!(fresh.as_of_ms, None, "a fresh answer was dated");
-    assert!(!fresh.partial);
+    assert!(!fresh.partial && !fresh.pending);
     tokio::time::sleep(Duration::from_millis(80)).await;
     let stale = client.discover_channels(&request).await.expect("stale");
     assert_eq!(stale.entries.len(), 10);
-    assert!(!stale.partial, "a complete stale answer read as partial");
+    assert!(
+        !stale.partial && !stale.pending,
+        "a complete stale answer read as partial"
+    );
     let as_of = stale.as_of_ms.expect("the stale answer was not dated");
     let now_ms = i64::try_from(
         std::time::SystemTime::now()
@@ -1780,15 +1778,23 @@ async fn discovery_names_group_dms_concurrently() {
     }
     let fake = Fake::start(state, 50).await;
     let client = fake.client();
+    let request = DirectoryRequest {
+        query: Some("grace".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    // Naming is behind now (`#3201`); the concurrency bound is the refresh's.
+    assert!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("cold")
+            .pending
+    );
+    assert_eq!(fake.calls("conversations.members"), 0);
     let began = Instant::now();
-    let page = client
-        .discover_channels(&DirectoryRequest {
-            query: Some("grace".to_owned()),
-            cursor: None,
-            limit: 50,
-        })
-        .await
-        .expect("page");
+    client.refresh_channel_directory().await;
+    let page = client.discover_channels(&request).await.expect("page");
     assert_eq!(page.entries.len(), 6, "{:?}", page.entries);
     assert!(
         began.elapsed() < Duration::from_millis(1000),
@@ -1797,38 +1803,33 @@ async fn discovery_names_group_dms_concurrently() {
     );
 }
 
-/// `#2949 vibe-talk-channel-add-slow-slack-timeout`, bounded by `#2963
-/// vibe-talk-directory-cold-search`: a browse pays for one listing page, answers
-/// partial, and leaves the rest warming behind it, so the search that follows is
-/// answered from kept pages instead of walking Slack page by page on the person's wait.
+/// `#3201 vibe-talk-directory-pending-first`: a cold browse answers pending
+/// with no call, the listing warms behind it, and the identical browse and
+/// the search that follows answer from kept pages.
 #[tokio::test]
-async fn discovery_warms_the_rest_of_the_listing_behind_a_browse() {
+async fn discovery_warms_the_listing_behind_a_browse() {
     let fake = Fake::start(directory_fixture(), 4).await;
     let client = fake.client();
     let listings =
         || fake.with(|state| state.calls.get("users.conversations").copied().unwrap_or(0));
-    let page = client
-        .discover_channels(&DirectoryRequest {
-            query: None,
-            cursor: None,
-            limit: 5,
-        })
-        .await
-        .expect("page");
-    assert!(page.next_cursor.is_some(), "the browse ended the listing");
-    assert!(page.partial, "the bounded browse did not say it is partial");
-    assert_eq!(
-        page.entries.len(),
-        4,
-        "the browse held back its page's entries"
-    );
-    assert_eq!(listings(), 1, "the browse walked past its page");
-    // 21 memberships in pages of 4: six pages in all. The refresh the answer leaves
-    // behind walks the rest; a second refresh finds every page fresh and asks nothing.
+    let request = DirectoryRequest {
+        query: None,
+        cursor: None,
+        limit: 5,
+    };
+    let page = client.discover_channels(&request).await.expect("cold");
+    assert!(page.pending && page.partial && page.entries.is_empty());
+    assert_eq!(page.next_cursor, None);
+    assert_eq!(listings(), 0, "the browse asked Slack");
+    // 21 memberships in pages of 4: six pages in all; a second refresh finds
+    // every page fresh and asks nothing.
     client.refresh_channel_directory().await;
-    assert_eq!(listings(), 6, "the rest of the listing never warmed");
+    assert_eq!(listings(), 6, "the listing never warmed");
     client.refresh_channel_directory().await;
     assert_eq!(listings(), 6, "a warm listing was listed again");
+    let page = client.discover_channels(&request).await.expect("repoll");
+    assert_eq!(page.entries.len(), 5);
+    assert!(page.next_cursor.is_some() && !page.pending);
     let found = client
         .discover_channels(&DirectoryRequest {
             query: Some("team".to_owned()),
@@ -1896,7 +1897,9 @@ async fn the_add_check_probe_spends_the_whole_history_ceiling() {
     );
 }
 
-/// A failed listing is not kept: the next search asks Slack again.
+/// A failed listing is not kept (`#3201`): cold pending, the behind failure
+/// stored and surfaced once by the poll that is missing the page, and a retry
+/// asks Slack again and lands.
 #[tokio::test]
 async fn a_failed_listing_is_not_kept() {
     let fake = Fake::start(directory_fixture(), 50).await;
@@ -1912,18 +1915,360 @@ async fn a_failed_listing_is_not_kept() {
             "internal_error".to_owned(),
         );
     });
-    assert!(client.discover_channels(&request).await.is_err());
-    fake.with(|state| state.fail.clear());
-    assert_eq!(
+    assert!(
         client
             .discover_channels(&request)
             .await
-            .expect("page")
+            .expect("cold")
+            .pending
+    );
+    assert_eq!(fake.calls("users.conversations"), 0);
+    client.refresh_channel_directory().await;
+    assert_eq!(fake.calls("users.conversations"), 1);
+    assert!(
+        client.discover_channels(&request).await.is_err(),
+        "the stored failure never surfaced"
+    );
+    fake.with(|state| state.fail.clear());
+    assert_eq!(
+        discover(&client, &request)
+            .await
+            .expect("retry")
             .entries
             .len(),
         21,
         "a failure was kept"
     );
+    assert_eq!(fake.calls("users.conversations"), 2);
+}
+
+/// Wait until a gate has seen `n` arrivals; the clock is a hang backstop only.
+async fn gate_saw(gate: &slack_fake::ReplyGate, n: usize) {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while gate.arrived() < n {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the gated call arrived");
+}
+
+fn gated_client(fake: &Fake) -> std::sync::Arc<HttpSlackClient> {
+    let mut config = fake.config();
+    config.request_timeout_seconds = 3_600;
+    std::sync::Arc::new(HttpSlackClient::new(&config).expect("client"))
+}
+
+/// `#3201 vibe-talk-directory-pending-first`: a cold listing gated upstream —
+/// pending before release, pending again while the one behind walk is held
+/// (a concurrent refresh claims nothing), rows after, one chain of calls.
+#[tokio::test]
+async fn a_gated_cold_listing_answers_pending_until_it_lands() {
+    let fake = Fake::start(directory_fixture(), 4).await;
+    let gate = slack_fake::ReplyGate::new();
+    fake.with(|state| {
+        state
+            .gates
+            .insert("users.conversations".to_owned(), gate.clone())
+    });
+    let client = gated_client(&fake);
+    let request = DirectoryRequest {
+        query: Some("team".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    let cold = client.discover_channels(&request).await.expect("cold");
+    assert!(cold.pending && cold.entries.is_empty());
+    assert_eq!(gate.arrived(), 0, "the read went upstream");
+    let behind = {
+        let client = client.clone();
+        tokio::spawn(async move { client.refresh_channel_directory().await })
+    };
+    gate_saw(&gate, 1).await;
+    assert!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("held")
+            .pending,
+        "the answer waited on the held listing"
+    );
+    client.refresh_channel_directory().await;
+    assert_eq!(gate.arrived(), 1, "a second refresh walked too");
+    gate.open();
+    behind.await.expect("refresh");
+    let done = client.discover_channels(&request).await.expect("repoll");
+    assert_eq!(done.entries.len(), 10);
+    assert!(!done.pending);
+    assert_eq!(fake.calls("users.conversations"), 6, "exactly one chain");
+}
+
+/// `#3201 vibe-talk-directory-pending-first`: naming never happens on a read.
+/// A gated `users.info` holds the behind naming while the read answers
+/// pending; once filed, the name is the filed one even after Slack's changes
+/// and naming is gated again, with naming counts unchanged.
+#[tokio::test]
+async fn directory_names_are_filed_behind_and_never_read_live() {
+    let fake = Fake::start(directory_fixture(), 50).await;
+    let gate = slack_fake::ReplyGate::new();
+    fake.with(|state| state.gates.insert("users.info".to_owned(), gate.clone()));
+    let client = gated_client(&fake);
+    let request = DirectoryRequest {
+        query: Some("Ada".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    assert!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("cold")
+            .pending
+    );
+    assert_eq!(fake.calls("users.info"), 0);
+    let behind = {
+        let client = client.clone();
+        tokio::spawn(async move { client.refresh_channel_directory().await })
+    };
+    gate_saw(&gate, 1).await;
+    assert!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("held")
+            .pending
+    );
+    gate.open();
+    behind.await.expect("refresh");
+    let done = client.discover_channels(&request).await.expect("repoll");
+    assert!(
+        done.entries.iter().any(|e| e.name == "DM: Ada Lovelace"),
+        "{:?}",
+        done.entries
+    );
+    // Slack renames her and naming is held again: the read is still local.
+    let regate = slack_fake::ReplyGate::new();
+    fake.with(|state| {
+        state.users.insert(
+            "UADA00001".to_owned(),
+            json!({"id":"UADA00001","name":"ada","profile":{"display_name":"","real_name":"Changed Name"}}),
+        );
+        state.gates.insert("users.info".to_owned(), regate.clone());
+        state.gates.insert("conversations.members".to_owned(), regate.clone());
+    });
+    let naming = (
+        fake.calls("users.info"),
+        fake.calls("conversations.members"),
+    );
+    let again = client.discover_channels(&request).await.expect("filed");
+    assert!(again.entries.iter().any(|e| e.name == "DM: Ada Lovelace"));
+    assert_eq!(regate.arrived(), 0, "the read named live");
+    assert_eq!(
+        (
+            fake.calls("users.info"),
+            fake.calls("conversations.members")
+        ),
+        naming
+    );
+}
+
+/// `#3201 vibe-talk-directory-pending-first`: a gap after a kept prefix. The
+/// chain's second page fails once behind; that failure surfaces to the poll
+/// missing it, the next poll answers the prefix pending, and the identical
+/// request completes with no duplicates.
+#[tokio::test]
+async fn a_gap_after_a_kept_prefix_answers_the_prefix_pending() {
+    let fake = Fake::start(wide_directory_fixture(), 4).await;
+    fake.with(|state| {
+        state.fail_latest.insert(
+            "users.conversations".to_owned(),
+            ("internal_error".to_owned(), 1),
+        );
+    });
+    let client = fake.client();
+    let request = DirectoryRequest {
+        query: Some("team-3".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    assert!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("cold")
+            .pending
+    );
+    client.refresh_channel_directory().await;
+    assert!(
+        client.discover_channels(&request).await.is_err(),
+        "the gap page's stored failure never surfaced"
+    );
+    let prefix = client.discover_channels(&request).await.expect("prefix");
+    assert!(prefix.pending && prefix.partial);
+    assert_eq!(prefix.next_cursor, None);
+    assert_eq!(
+        prefix
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["#team-3"]
+    );
+    client.refresh_channel_directory().await;
+    let done = client.discover_channels(&request).await.expect("repoll");
+    assert_eq!(
+        done.entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        ["#team-3", "#team-30", "#team-31"],
+        "the prefix was duplicated or the gap stayed"
+    );
+}
+
+/// `#3201 vibe-talk-directory-pending-first`: an exact wanted cursor is
+/// fetched before the chain, so a refetched chain that no longer reaches an
+/// old gap cursor (the listing now fits one page) still answers it.
+#[tokio::test]
+async fn an_exact_wanted_cursor_is_fetched_before_a_changed_chain() {
+    let fake = Fake::start(wide_directory_fixture(), 4).await;
+    fake.with(|state| {
+        state.fail_latest.insert(
+            "users.conversations".to_owned(),
+            ("internal_error".to_owned(), 1),
+        );
+    });
+    let client = fake.client().with_directory_keep(Duration::from_millis(50));
+    let browse = DirectoryRequest {
+        query: None,
+        cursor: None,
+        limit: 4,
+    };
+    assert!(
+        client
+            .discover_channels(&browse)
+            .await
+            .expect("cold")
+            .pending
+    );
+    client.refresh_channel_directory().await;
+    let first = client.discover_channels(&browse).await.expect("root");
+    let continuation = DirectoryRequest {
+        query: None,
+        cursor: first.next_cursor.clone(),
+        limit: 50,
+    };
+    assert!(continuation.cursor.is_some());
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(client.discover_channels(&continuation).await.is_err());
+    assert!(
+        client
+            .discover_channels(&continuation)
+            .await
+            .expect("gap")
+            .pending
+    );
+    // The chain changes under it: one page now holds the whole listing.
+    fake.with(|state| state.page_cap = 50);
+    let before = fake.requests("users.conversations").len();
+    client.refresh_channel_directory().await;
+    let sent = fake.requests("users.conversations");
+    assert_eq!(
+        sent[before].get("cursor").map(String::as_str),
+        Some("off:4"),
+        "the exact cursor was not fetched first: {sent:?}"
+    );
+    assert!(!sent[before + 1].contains_key("cursor"), "then the chain");
+    let done = client
+        .discover_channels(&continuation)
+        .await
+        .expect("repoll");
+    assert_eq!(done.entries.len(), 28);
+    assert!(!done.pending);
+}
+
+/// `#3201`: a stale listing whose refresh fails keeps answering dated — a
+/// stored failure surfaces only when its page is missing.
+#[tokio::test]
+async fn a_stale_listing_survives_a_failing_refresh() {
+    let fake = Fake::start(directory_fixture(), 50).await;
+    let client = fake.client().with_directory_keep(Duration::from_millis(50));
+    let request = DirectoryRequest {
+        query: Some("team".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    assert_eq!(
+        discover(&client, &request)
+            .await
+            .expect("warm")
+            .entries
+            .len(),
+        10
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    fake.with(|state| {
+        state.fail.insert(
+            "users.conversations".to_owned(),
+            "internal_error".to_owned(),
+        );
+    });
+    assert!(client
+        .discover_channels(&request)
+        .await
+        .expect("stale")
+        .as_of_ms
+        .is_some());
+    client.refresh_channel_directory().await;
+    let stale = client
+        .discover_channels(&request)
+        .await
+        .expect("still stale");
+    assert_eq!(stale.entries.len(), 10);
+    assert!(stale.as_of_ms.is_some() && !stale.pending);
+}
+
+/// `#3201`: past the chain bound and the kept-page budget — ten kept pages
+/// answer partial with a real continuation, and pages the 25-page chain never
+/// reached land by exact wants.
+#[tokio::test]
+async fn a_listing_past_the_chain_bound_lands_page_by_page() {
+    let mut state = FakeState::default();
+    for i in 0..110 {
+        state.memberships.push(
+            json!({"id": format!("C0000WIDE{i:03}"), "name": format!("team-{i}"), "is_private": false}),
+        );
+    }
+    let fake = Fake::start(state, 4).await;
+    let client = fake.client();
+    let mut request = DirectoryRequest {
+        query: Some("team-109".to_owned()),
+        cursor: None,
+        limit: 50,
+    };
+    assert!(
+        client
+            .discover_channels(&request)
+            .await
+            .expect("cold")
+            .pending
+    );
+    client.refresh_channel_directory().await;
+    assert_eq!(fake.calls("users.conversations"), 25, "the chain bound");
+    let first = client.discover_channels(&request).await.expect("kept walk");
+    assert!(first.partial && !first.pending && first.next_cursor.is_some());
+    request.cursor = first.next_cursor;
+    let mut names = Vec::new();
+    loop {
+        let page = discover(&client, &request).await.expect("page");
+        names.extend(page.entries.into_iter().map(|e| e.name));
+        request.cursor = page.next_cursor;
+        if request.cursor.is_none() {
+            break;
+        }
+    }
+    assert_eq!(names, ["#team-109"]);
+    assert_eq!(fake.calls("users.conversations"), 28, "exact pages only");
 }
 
 #[tokio::test]

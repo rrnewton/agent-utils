@@ -49,6 +49,7 @@ export {
   directoryFailureSentence,
   directoryLabel,
   directoryPath,
+  directoryPendingLimitWords,
   directoryShouldContinue,
   directorySummary,
   directoryWaitWords,

@@ -3981,7 +3981,11 @@ async fn slack_s_all_refresh_that_reaches_its_budget_mid_batch_lands_the_threads
         }
     });
     let gate = slack_fake::ReplyGate::new();
-    fake.with(|fixture| fixture.replies_gate = Some(gate.clone()));
+    fake.with(|fixture| {
+        fixture
+            .gates
+            .insert("conversations.replies".to_owned(), gate.clone())
+    });
     let all = path(SLACK_CH, "/timeline?view=flat&limit=50&reason=enter");
     let first = ok(&state, &all, WRITE_TOKEN).await;
     assert!(first["refresh_failed"].is_string(), "{first}");

@@ -3815,17 +3815,26 @@ any; `truncated` says the bridge stopped listing before the end of what its acco
 malformed answer is refused rather than repaired. `401`/`403` reach the page as a refusal, and
 `404`/`405`/`501` as "this bridge has no directory". vibe-talk probes nothing at startup: it offers
 the list whenever `discord.channel_registration` is on, and a bridge without the route simply
-answers the first read with one of those statuses. Every string the bridge returns is drawn as text.
+answers the first read pending (below) and the poll with one of those statuses. Every string the bridge returns is drawn as text.
 A leading `#` in a search is optional (`#371 channel-search-hash`): `#team` searches for `team`, at
 every service, so the bridge is never sent it, and Slack, which writes every channel `#name`, finds
 `#team-builds` for `team`, `Team` or `#team` alike. A search of nothing but `#` lists everything.
-Each service's listing is kept on the server for two minutes, per service (`#371
-channel-search-hash`): Slack lists every conversation the app is in before it can answer one search,
-which can take several seconds, so the searches typed after the first walk the listing Slack gave
-it, and a bridge's answer to the same search, cursor and page size is given again. Every change to
-the list of channels here (an addition, a removal, a channel hidden or shown again) forgets what was
-kept, and whether an entry is already on the list is always decided afresh from the list. A
-service keeps at most 256 answers, the oldest going first, and never a failure.
+No directory read waits on a service (`#3201 vibe-talk-directory-pending-first`).
+Each service's listing is kept on the server, per service, fresh for two minutes and
+dated (`as_of_ms`) at any age past that until evicted: Slack's pages are walked and
+named — DM and group names included — only behind an answer, and a bridge's answer to
+the same search, cursor and page size is given again. A page not kept yet answers the
+held prefix at once with `pending: true` (also `partial`, no `next_cursor`, not
+`truncated`); the caller repolls the identical request — the page does, every second
+for up to ten minutes, then offers Try again — while the walk lands behind it. A behind
+failure is stored by page and surfaces, once, only to a poll that page is missing from,
+so a denied or missing directory answers pending first and its real status next, and a
+stale listing a refresh cannot replace keeps answering dated. `partial` without
+`pending` still means follow `next_cursor` for the rest of a kept walk. Every change to
+the list of channels here (an addition, a removal, a channel hidden or shown again)
+forgets what was kept, and whether an entry is already on the list is always decided
+afresh from the list. A service keeps at most 256 pages, the oldest going first. A caller
+that ignores `pending` sees an empty or partial page instead of waiting.
 
 A compatible provider bridge may separately implement `POST /channels/{id}/read` and opt in with
 `discord.upstream_read_marks = true`. The web app then offers **Mark read in** *the service* under each
@@ -5620,7 +5629,7 @@ beyond where the startup channel probe stands (including whether it was skipped)
 | GET | `/api/v1/channels` | read | configured channels |
 | GET | `/api/v1/activity?hours=&per_channel_limit=&channel_id=` | read | every listed channel's (or one channel's) last few hours in one read, the newest message named: the route behind `recent_activity` — see "The tools" |
 | POST | `/api/v1/channels` | **write** | direct mode: `{id,label,writable}`; managed mode: `{source,label}` — validate and add a tracked channel; with several services, `provider` names the service, whose own mode decides — see "Several chat providers in one server". Nothing is added unless the check reads the channel: one it cannot read answers `502 channel_unreadable` with the check's remedy, and a check the service rate-limited answers `503 channel_check_rate_limited` with `Retry-After` when the service named a wait (`#2797 vibe-talk-channel-add-state`) |
-| GET | `/api/v1/channel-directory?q=&limit=&cursor=&provider=` | **write** | managed mode: one page of the channels the bridge can see, each marked `tracked` when already a channel here; `provider` lists only that service's |
+| GET | `/api/v1/channel-directory?q=&limit=&cursor=&provider=` | **write** | managed mode: one page of the channels the bridge can see, each marked `tracked` when already a channel here, answered from kept pages only: `pending: true` means repoll the identical request while the listing lands behind it (`#3201`); `provider` lists only that service's |
 | DELETE | `/api/v1/channels/{id}` | **write** | take a channel off the list: one added in the app is forgotten (managed mode also unregisters it upstream); one from the configuration file is hidden — see "Taking a channel off the list" |
 | DELETE | `/api/v1/channels/{id}/hidden` | **write** | show a hidden configured channel again; `unknown_channel` for anything the file does not name |
 | GET | `/api/v1/client-config` | read | what the web app needs at startup, including the caller's own `token_scope`; a write-scope caller also gets `hidden_channels`, and `message_cache` (the status `PUT /api/v1/message-cache` answers) when the configuration has a `[message_cache]` table |

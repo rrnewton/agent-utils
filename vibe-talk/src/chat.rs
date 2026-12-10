@@ -1079,11 +1079,19 @@ pub trait ChatClient: Send + Sync {
         false
     }
 
-    /// Read one page of the channels this provider's account can see.
+    /// One page of the channels this provider's account can see, from local
+    /// state only (`#3201 vibe-talk-directory-pending-first`): kept pages,
+    /// fresh or dated at any age, never awaiting upstream and never naming.
+    /// A page not kept is recorded for [`ChatClient::refresh_channel_directory`]
+    /// and the answer is the held prefix `pending` (see
+    /// [`crate::directory::DirectoryPage::pending`]) — the caller repolls the
+    /// identical request — unless that page's behind failure is stored, which
+    /// is returned, consumed, so a retry re-queues it.
     ///
     /// # Errors
     ///
-    /// Returns [`ChatError`] when discovery is unsupported, denied, or fails.
+    /// Returns [`ChatError`] when discovery is unsupported or refused locally,
+    /// or a missing page's stored behind failure (denied, unsupported, …).
     async fn discover_channels(
         &self,
         _request: &crate::directory::DirectoryRequest,
@@ -1106,11 +1114,12 @@ pub trait ChatClient: Send + Sync {
     /// a provider that keeps nothing has nothing to forget.
     fn forget_channel_directory(&self) {}
 
-    /// Re-list the channel directory behind an answer already given, when that answer
-    /// left the listing wanting one (a stale page served, pages still unkept), so the
-    /// next search walks the kept listing. Nothing by default: a provider that keeps
-    /// no listing has nothing to refresh. `#2949
-    /// vibe-talk-channel-add-slow-slack-timeout`.
+    /// Do the directory work answers recorded, behind them: walk and name the
+    /// pages a pending or stale answer needs, filing each as it lands or
+    /// storing its failure by key. One claimed refresh at a time; a caller may
+    /// spawn this after every answer. Nothing by default: a provider that
+    /// keeps no listing has nothing to refresh. `#3201
+    /// vibe-talk-directory-pending-first`.
     async fn refresh_channel_directory(&self) {}
 
     /// Walk the channel listing once now, behind nobody's wait, so the first search

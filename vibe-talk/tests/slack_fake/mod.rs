@@ -107,9 +107,11 @@ pub struct FakeState {
     pub fail_posts: Vec<usize>,
     /// Answer the next `conversations.replies` request for one thread late: see [`Hold`].
     pub hold_replies: Option<Hold>,
-    /// Hold EVERY `conversations.replies` request until the gate opens: see [`ReplyGate`].
-    /// `#2433 slack-timeline-budget-drops-reads`.
-    pub replies_gate: Option<ReplyGate>,
+    /// Hold EVERY request of a method until its gate opens: see [`ReplyGate`].
+    /// `#2433 slack-timeline-budget-drops-reads`, per method for `#3201
+    /// vibe-talk-directory-pending-first` (a held listing or naming call counts
+    /// its arrival before it waits).
+    pub gates: HashMap<String, ReplyGate>,
     /// Answer the next `conversations.history` request for one conversation late: see [`Hold`],
     /// whose `thread` names the conversation here. `#2264 vibe-talk-all-view-older-load-stuck`.
     pub hold_history: Option<Hold>,
@@ -172,9 +174,10 @@ impl Hold {
     }
 }
 
-/// Every `conversations.replies` request held until the test opens the gate, so a whole batch of
-/// thread reads is in flight at once while the test moves the clock. Each request counts itself
-/// as it arrives; its answer is computed from the state once the gate opens.
+/// Every request of the gated method held until the test opens the gate, so a whole batch
+/// is in flight at once while the test moves the clock. Each request counts itself as it
+/// arrives, before waiting; its answer is computed from the state once the gate opens, so
+/// `calls` stays uncounted while held and `arrived` is the pre-release count.
 #[derive(Clone)]
 pub struct ReplyGate {
     arrived: Arc<std::sync::atomic::AtomicUsize>,
@@ -196,7 +199,7 @@ impl ReplyGate {
         }
     }
 
-    /// How many replies requests have reached the gate.
+    /// How many requests have reached the gate.
     pub fn arrived(&self) -> usize {
         self.arrived.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -243,9 +246,12 @@ impl Fake {
             let shared = Arc::clone(&shared);
             async move {
                 let hold = take_hold(&shared, &uri, &body);
-                let gate = (uri.path().trim_start_matches("/api/") == "conversations.replies")
-                    .then(|| shared.lock().expect("state").replies_gate.clone())
-                    .flatten();
+                let gate = shared
+                    .lock()
+                    .expect("state")
+                    .gates
+                    .get(uri.path().trim_start_matches("/api/"))
+                    .cloned();
                 if let Some(gate) = gate {
                     gate.pass().await;
                 }

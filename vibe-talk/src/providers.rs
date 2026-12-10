@@ -472,6 +472,7 @@ impl ChatRouter {
                 .map(|inner| encode_cursor(index, Some(inner))),
             truncated: page.truncated,
             partial: page.partial,
+            pending: page.pending,
             as_of_ms: page.as_of_ms,
         })
     }
@@ -1188,15 +1189,23 @@ impl ChatClient for ChatRouter {
     }
 
     async fn refresh_channel_directory(&self) {
-        for entry in &self.entries {
-            entry.client.refresh_channel_directory().await;
-        }
+        // Concurrently (`#3201`): a hung provider's behind walk must not
+        // block the next provider's in the same spawned task.
+        futures_util::future::join_all(
+            self.entries
+                .iter()
+                .map(|entry| entry.client.refresh_channel_directory()),
+        )
+        .await;
     }
 
     async fn warm_channel_directory(&self) {
-        for entry in &self.entries {
-            entry.client.warm_channel_directory().await;
-        }
+        futures_util::future::join_all(
+            self.entries
+                .iter()
+                .map(|entry| entry.client.warm_channel_directory()),
+        )
+        .await;
     }
 
     /// One provider's own policy; among several there is no one policy, and each channel is
@@ -1234,7 +1243,9 @@ impl ChatClient for ChatRouter {
                 })?,
         };
         let mut page = self.discover_page(index, inner, request).await?;
-        if page.next_cursor.is_none() {
+        // A pending page has no cursor by contract (`#3201`): substituting
+        // the next provider's would silently skip the cold one.
+        if !page.pending && page.next_cursor.is_none() {
             page.next_cursor = indices
                 .iter()
                 .find(|candidate| **candidate > index)
@@ -1565,6 +1576,9 @@ mod tests {
             request: &DirectoryRequest,
         ) -> Result<crate::directory::DirectoryPage, ChatError> {
             self.inner.discover_channels(request).await
+        }
+        fn forget_channel_directory(&self) {
+            self.inner.forget_channel_directory();
         }
         async fn refresh_channel_directory(&self) {
             self.inner.refresh_channel_directory().await
@@ -2044,5 +2058,80 @@ mod tests {
         );
         assert_eq!(three.provider_name(), "Discord, Slack, and Google Chat");
         assert_eq!(three.self_author_id().as_deref(), Some("Discord-self"));
+    }
+    #[tokio::test]
+    async fn a_pending_provider_is_never_skipped_for_the_next_one() {
+        // `#3201 vibe-talk-directory-pending-first`: pending has no cursor by
+        // contract, so the unscoped walk must not substitute the next
+        // provider's; scoped, pending propagates.
+        let Pair {
+            router,
+            gchat,
+            slack,
+        } = pair();
+        let entry = |source: &str, name: &str| DirectoryEntry {
+            source: source.to_owned(),
+            name: name.to_owned(),
+            registered_channel_id: None,
+        };
+        gchat.enable_channel_registration(&ChannelId("9".to_owned()), false, false);
+        gchat.enable_channel_directory(vec![entry("spaces/A", "Alpha")], false);
+        gchat.set_directory_pending(true);
+        slack.enable_channel_registration(&ChannelId("C1".to_owned()), false, false);
+        slack.enable_channel_directory(vec![entry("C0123ABCDE", "#team")], false);
+        let ask = DirectoryRequest {
+            query: None,
+            cursor: None,
+            limit: 2,
+        };
+        let page = router.discover_channels(&ask).await.expect("pending");
+        assert!(page.pending && page.partial);
+        assert_eq!(page.next_cursor, None, "the cold provider was skipped");
+        assert_eq!(page.entries[0].source, "spaces/A");
+        assert!(slack.directory_calls().is_empty());
+        let scoped = router
+            .discover_channels_of("gchat", &ask)
+            .await
+            .expect("scoped");
+        assert!(scoped.pending && scoped.next_cursor.is_none());
+        gchat.set_directory_pending(false);
+        let page = router.discover_channels(&ask).await.expect("landed");
+        assert!(
+            !page.pending && page.next_cursor.is_some(),
+            "the walk never resumed"
+        );
+    }
+    #[tokio::test]
+    async fn a_hung_providers_directory_refresh_blocks_no_other() {
+        // `#3201`: refresh and warm run per provider concurrently.
+        let Pair {
+            router,
+            gchat,
+            slack,
+        } = pair();
+        let router = Arc::new(router);
+        for warm in [false, true] {
+            let gate = gchat.hold_directory_refreshes();
+            let before = slack.directory_refreshes();
+            let behind = {
+                let router = router.clone();
+                tokio::spawn(async move {
+                    if warm {
+                        router.warm_channel_directory().await;
+                    } else {
+                        router.refresh_channel_directory().await;
+                    }
+                })
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(20), async {
+                while slack.directory_refreshes() == before {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the other provider refreshed while one was hung");
+            gate.add_permits(1);
+            behind.await.expect("refresh");
+        }
     }
 }

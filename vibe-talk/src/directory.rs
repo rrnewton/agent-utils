@@ -5,7 +5,7 @@
 //! bridge: a source is an opaque string that is handed back, unchanged, to channel registration,
 //! and a cursor is an opaque token that is handed back, unchanged, for the next page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -58,13 +58,19 @@ pub struct DirectoryPage {
     /// Whether the bridge stopped listing before it reached the end of what the account can see.
     pub truncated: bool,
     /// Whether more of this listing is still being walked behind this answer: the answer
-    /// rests on part of the listing, and following `next_cursor` reaches the rest.
+    /// rests on part of the listing; without `pending`, following `next_cursor` reaches the rest.
     /// `#2963 vibe-talk-directory-cold-search`.
     pub partial: bool,
+    /// Whether this exact request is incomplete because a page it needs is not
+    /// kept yet: the listing is being walked and named behind this answer, and
+    /// the caller repolls the identical request unchanged. `pending` implies
+    /// `partial`, no `next_cursor`, not `truncated`, and entries that are only
+    /// the held prefix (always under the limit). `#3201
+    /// vibe-talk-directory-pending-first`.
+    pub pending: bool,
     /// When the oldest listing page this answer rests on was read, in milliseconds since
     /// the epoch, when any of it was answered from a kept page past its fresh keep: the
-    /// answer is dated, as a cache-first answer is. `None` when every page was read for
-    /// this answer. `#2963 vibe-talk-directory-cold-search`.
+    /// answer is dated, as a cache-first answer is. `None` when every page is fresh. `#2963 vibe-talk-directory-cold-search`.
     pub as_of_ms: Option<i64>,
 }
 
@@ -79,125 +85,246 @@ pub fn name_filter(query: &str) -> Option<String> {
 }
 
 /// Most answers one service's listing keeps; the oldest goes first. A bridge keeps one per search,
-/// so this bounds what a client typing many searches within [`DIRECTORY_KEEP`] can make it hold.
+/// so this bounds what a client typing many searches can make it hold.
 pub const MAX_KEPT: usize = 256;
 
-/// How long a service's channel listing is kept: searches typed one after another while it is
-/// kept answer from it, without asking the service again. `#371 channel-search-hash`.
+/// How long a service's channel listing stays fresh: past it a kept page still
+/// answers, dated at any age until evicted, while its refresh runs behind the
+/// answer. `#371 channel-search-hash`, `#3201 vibe-talk-directory-pending-first`.
 pub const DIRECTORY_KEEP: Duration = Duration::from_secs(120);
 
-/// How old a kept listing page may be and still answer a search dated, while its
-/// refresh runs behind the answer (`#2949 vibe-talk-channel-add-slow-slack-timeout`,
-/// `#2963 vibe-talk-directory-cold-search`).
-pub const DIRECTORY_STALE_MAX: Duration = Duration::from_secs(1800);
-
-/// What a service answered for its channel listing, kept for a while by what was asked.
+/// What a service answered for its channel listing, kept by what was asked, and
+/// the behind work its answers recorded (`#3201
+/// vibe-talk-directory-pending-first`).
 ///
 /// A service's listing changes when its account joins or leaves a channel, which is rare, and
 /// reading it can take seconds (Slack lists every conversation the app is in before one search
-/// can be answered). So each answer is kept for [`DIRECTORY_KEEP`], and all of them are forgotten
-/// whenever this server's own list of channels changes
-/// ([`crate::chat::ChatClient::forget_channel_directory`]). Only answers are kept, never a failure.
-/// Whether an entry is already on the list is decided afresh for every request, from the list, so
-/// a kept listing never says "Already added" wrongly.
+/// can be answered). So a read answers only from what is kept here — fresh, or dated at any
+/// age until the [`MAX_KEPT`] bound evicts it — and records what it needs (`want`, a whole
+/// `want_walk`) for the one claimed refresh behind it, which files each page as it lands or
+/// stores its failure by key. All of it is forgotten whenever this server's own list of
+/// channels changes ([`crate::chat::ChatClient::forget_channel_directory`]); the generation
+/// stops a refresh begun before a forget filing anything back. A stored failure surfaces
+/// only when its page is missing, and is consumed then, so a retry re-queues it. Whether an
+/// entry is already on the list is decided afresh for every request, from the list, so a
+/// kept listing never says "Already added" wrongly.
 #[derive(Debug)]
 pub struct Kept<K, V> {
     keep: Duration,
-    /// How long an answer stays kept for a caller that judges staleness itself
-    /// ([`Kept::get_kept`]): retention runs to here, freshness only to `keep`.
-    stale_horizon: Duration,
-    answers: Mutex<HashMap<K, (Instant, V)>>,
+    inner: Mutex<KeptInner<K, V>>,
+}
+
+#[derive(Debug)]
+struct KeptInner<K, V> {
+    answers: HashMap<K, (Instant, V)>,
+    /// Keys a read needs fetched, deduped, newest last.
+    wanted: Vec<K>,
+    /// Keys the claimed refresh is fetching now: a poll never re-queues one.
+    in_flight: HashSet<K>,
+    /// The behind failure per key, until a read that is missing the page takes it.
+    failures: HashMap<K, ChatError>,
+    /// Whether a whole-listing walk is wanted (Slack's chain; a bridge never asks).
+    walk_wanted: bool,
+    /// Whether the one refresh is claimed.
+    claimed: bool,
+    generation: u64,
+}
+
+impl<K, V> Default for KeptInner<K, V> {
+    fn default() -> Self {
+        Self {
+            answers: HashMap::new(),
+            wanted: Vec::new(),
+            in_flight: HashSet::new(),
+            failures: HashMap::new(),
+            walk_wanted: false,
+            claimed: false,
+            generation: 0,
+        }
+    }
 }
 
 impl<K, V> Default for Kept<K, V> {
     fn default() -> Self {
         Self {
             keep: DIRECTORY_KEEP,
-            stale_horizon: DIRECTORY_KEEP,
-            answers: Mutex::new(HashMap::new()),
+            inner: Mutex::new(KeptInner::default()),
         }
     }
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> Kept<K, V> {
-    /// Keep answers for `keep`; `Duration::ZERO` keeps nothing. Retention runs to
-    /// `keep` too: past it, no answer is kept at all.
+    /// Keep answers fresh for `keep`, retained at any age until evicted;
+    /// `Duration::ZERO` means always stale, never unkept.
     #[must_use]
     pub fn new(keep: Duration) -> Self {
-        Self::with_stale_horizon(keep, keep)
-    }
-
-    /// Keep answers fresh for `keep`, and retained until `stale_horizon` for a caller
-    /// that answers from a stale page while refreshing it behind the answer (`#2963
-    /// vibe-talk-directory-cold-search`): keeping a fresh answer must not evict a
-    /// stale one still inside its horizon.
-    #[must_use]
-    pub fn with_stale_horizon(keep: Duration, stale_horizon: Duration) -> Self {
         Self {
             keep,
-            stale_horizon: stale_horizon.max(keep),
-            answers: Mutex::new(HashMap::new()),
+            inner: Mutex::new(KeptInner::default()),
         }
+    }
+
+    fn lock(&self) -> Option<std::sync::MutexGuard<'_, KeptInner<K, V>>> {
+        self.inner.lock().ok()
     }
 
     /// The answer kept for `key`, while it is still fresh.
     pub fn get(&self, key: &K) -> Option<V> {
-        let answers = self.answers.lock().ok()?;
-        let (at, value) = answers.get(key)?;
+        let inner = self.lock()?;
+        let (at, value) = inner.answers.get(key)?;
         (at.elapsed() < self.keep).then(|| value.clone())
     }
 
-    /// The answer kept for `key` and how old it is, fresh or not: a caller that can
-    /// answer from a stale page while refreshing it behind the answer (`#2949
-    /// vibe-talk-channel-add-slow-slack-timeout`) judges the age itself. `None` when
-    /// nothing is kept, including when keeping is off.
+    /// The answer kept for `key` and how old it is, at any age still kept: a
+    /// caller answers from a stale page dated while refreshing it behind the
+    /// answer, and judges the age itself.
     pub fn get_kept(&self, key: &K) -> Option<(V, Duration)> {
-        if self.keep.is_zero() {
-            return None;
-        }
-        let answers = self.answers.lock().ok()?;
-        let (at, value) = answers.get(key)?;
+        let inner = self.lock()?;
+        let (at, value) = inner.answers.get(key)?;
         Some((value.clone(), at.elapsed()))
     }
 
-    /// How long answers are kept.
+    /// How long answers stay fresh.
     #[must_use]
     pub fn keep(&self) -> Duration {
         self.keep
     }
 
-    /// How long answers stay kept for a caller judging staleness itself.
-    #[must_use]
-    pub fn stale_horizon(&self) -> Duration {
-        self.stale_horizon
+    /// Keep `value` as the answer for `key`, evicting only the oldest past
+    /// [`MAX_KEPT`] (never by age, and never another key when replacing one).
+    pub fn put(&self, key: K, value: V) {
+        if let Some(mut inner) = self.lock() {
+            Self::put_locked(&mut inner, key, value);
+        }
     }
 
-    /// Keep `value` as the answer for `key`, dropping any past the stale horizon.
-    pub fn put(&self, key: K, value: V) {
-        if self.keep.is_zero() {
-            return;
-        }
-        if let Ok(mut answers) = self.answers.lock() {
-            let horizon = self.stale_horizon;
-            answers.retain(|_, (at, _)| at.elapsed() < horizon);
-            while answers.len() >= MAX_KEPT {
-                let Some(oldest) = answers
+    fn put_locked(inner: &mut KeptInner<K, V>, key: K, value: V) {
+        if !inner.answers.contains_key(&key) {
+            while inner.answers.len() >= MAX_KEPT {
+                let Some(oldest) = inner
+                    .answers
                     .iter()
                     .min_by_key(|(_, (at, _))| *at)
                     .map(|(key, _)| key.clone())
                 else {
                     break;
                 };
-                answers.remove(&oldest);
+                inner.answers.remove(&oldest);
             }
-            answers.insert(key, (Instant::now(), value));
+        }
+        inner.answers.insert(key, (Instant::now(), value));
+    }
+
+    /// Record that `key` is needed behind the answer, newest last. A key in
+    /// flight is not re-queued, however often a poller asks.
+    pub fn want(&self, key: K) {
+        if let Some(mut inner) = self.lock() {
+            if inner.in_flight.contains(&key) {
+                return;
+            }
+            inner.wanted.retain(|wanted| wanted != &key);
+            inner.wanted.push(key);
         }
     }
 
-    /// Forget every kept answer.
+    /// Record that the whole listing wants walking behind the answer.
+    pub fn want_walk(&self) {
+        if let Some(mut inner) = self.lock() {
+            inner.walk_wanted = true;
+        }
+    }
+
+    /// Take the wanted walk, if any.
+    pub fn take_walk(&self) -> bool {
+        self.lock()
+            .is_some_and(|mut inner| std::mem::take(&mut inner.walk_wanted))
+    }
+
+    /// Claim the one refresh; `false` when another is already running.
+    pub fn claim_refresh(&self) -> bool {
+        self.lock().is_some_and(|mut inner| {
+            let free = !inner.claimed;
+            inner.claimed = true;
+            free
+        })
+    }
+
+    /// End a claimed refresh pass: `true`, claim kept, when work arrived
+    /// meanwhile and the caller should go round again; otherwise release.
+    pub fn refresh_done(&self) -> bool {
+        self.lock().is_some_and(|mut inner| {
+            let more = !inner.wanted.is_empty() || inner.walk_wanted;
+            inner.claimed = more;
+            more
+        })
+    }
+
+    /// The newest wanted key, moved in flight, if any: typing supersedes, so
+    /// the current request never queues behind abandoned ones.
+    pub fn take_wanted(&self) -> Option<K> {
+        let mut inner = self.lock()?;
+        let key = inner.wanted.pop()?;
+        inner.in_flight.insert(key.clone());
+        Some(key)
+    }
+
+    /// Mark `key` in flight for a walk fetch, unqueueing any want of it.
+    pub fn begin(&self, key: &K) {
+        if let Some(mut inner) = self.lock() {
+            inner.wanted.retain(|wanted| wanted != key);
+            inner.in_flight.insert(key.clone());
+        }
+    }
+
+    /// The listing's generation, to hand back to [`Kept::finish`].
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.lock().map_or(0, |inner| inner.generation)
+    }
+
+    /// File one behind fetch: its page at once, or its failure by key, only
+    /// while `generation` is still the listing's.
+    pub fn finish(&self, key: &K, generation: u64, result: Result<V, ChatError>) {
+        if let Some(mut inner) = self.lock() {
+            inner.in_flight.remove(key);
+            if inner.generation != generation {
+                return;
+            }
+            match result {
+                Ok(value) => {
+                    inner.failures.remove(key);
+                    Self::put_locked(&mut inner, key.clone(), value);
+                }
+                Err(error) => {
+                    inner.failures.insert(key.clone(), error);
+                }
+            }
+        }
+    }
+
+    /// Drop `key` from flight with nothing filed (it was fresh after all).
+    pub fn done(&self, key: &K) {
+        if let Some(mut inner) = self.lock() {
+            inner.in_flight.remove(key);
+        }
+    }
+
+    /// The stored behind failure for `key`, consumed: a retry re-queues it.
+    pub fn take_failure(&self, key: &K) -> Option<ChatError> {
+        self.lock().and_then(|mut inner| inner.failures.remove(key))
+    }
+
+    /// Forget every kept answer, want and failure, and end the generation a
+    /// refresh in flight began under. The claim stands: that refresh finishes
+    /// its pass, files nothing stale, and picks up any new work.
     pub fn forget(&self) {
-        if let Ok(mut answers) = self.answers.lock() {
-            answers.clear();
+        if let Some(mut inner) = self.lock() {
+            inner.answers.clear();
+            inner.wanted.clear();
+            inner.in_flight.clear();
+            inner.failures.clear();
+            inner.walk_wanted = false;
+            inner.generation = inner.generation.wrapping_add(1);
         }
     }
 }
@@ -314,34 +441,67 @@ mod tests {
         kept.put("a", 2);
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(kept.get(&"a"), None, "a stale answer was given");
+        // ZERO is always stale, never unkept (`#3201`): dated, not pending forever.
         let nothing: Kept<&str, u32> = Kept::new(Duration::ZERO);
         nothing.put("a", 1);
         assert_eq!(nothing.get(&"a"), None);
+        assert_eq!(nothing.get_kept(&"a").map(|(value, _)| value), Some(1));
         assert_eq!(Kept::<u8, u8>::default().keep, DIRECTORY_KEEP);
     }
 
-    /// `#2963 vibe-talk-directory-cold-search`: a page past its fresh keep but inside
-    /// its stale horizon survives another page being kept: the stale serve judges its
-    /// age itself, so keeping a fresh page must not evict the stale one it may serve.
+    /// `#3201 vibe-talk-directory-pending-first`: the behind machinery a read
+    /// records and the one claimed refresh drains — newest want first, an
+    /// in-flight key never re-queued by a poll, a failure stored by key and
+    /// consumed once, a forget ending what an earlier generation may file,
+    /// and work arriving mid-pass keeping the claim.
     #[test]
-    fn a_stale_kept_answer_survives_a_fresh_one_being_kept() {
-        let kept: Kept<&str, u32> =
-            Kept::with_stale_horizon(Duration::from_millis(40), Duration::from_millis(500));
+    fn kept_records_wants_failures_and_one_claimed_refresh() {
+        let kept: Kept<&str, u32> = Kept::default();
+        assert!(kept.claim_refresh());
+        assert!(!kept.claim_refresh(), "a second refresh was claimed");
+        kept.want("old");
+        kept.want("new");
+        kept.want("old");
+        assert_eq!(kept.take_wanted(), Some("old"), "newest want first");
+        kept.want("old");
+        assert_eq!(
+            kept.take_wanted(),
+            Some("new"),
+            "a poll re-queued the in-flight key"
+        );
+        let generation = kept.generation();
+        kept.finish(
+            &"old",
+            generation,
+            Err(ChatError::Refused("denied".to_owned())),
+        );
+        assert!(kept.take_failure(&"old").is_some());
+        assert!(kept.take_failure(&"old").is_none(), "not consumed");
+        kept.forget();
+        kept.finish(&"new", generation, Ok(2));
+        assert_eq!(kept.get_kept(&"new"), None, "a forgotten generation filed");
+        assert!(!kept.refresh_done(), "the claim was not released");
+        assert!(kept.claim_refresh());
+        kept.want_walk();
+        assert!(kept.refresh_done(), "work meanwhile lost the claim");
+        assert!(kept.take_walk());
+        assert!(!kept.refresh_done());
+    }
+
+    /// `#3201 vibe-talk-directory-pending-first`: retention is unbounded by age
+    /// (only the oldest-out bound evicts), so a page far past its fresh keep
+    /// survives another page being kept and still answers dated.
+    #[test]
+    fn a_kept_answer_is_retained_at_any_age_until_evicted() {
+        let kept: Kept<&str, u32> = Kept::new(Duration::from_millis(40));
         kept.put("a", 1);
-        std::thread::sleep(Duration::from_millis(60));
+        std::thread::sleep(Duration::from_millis(80));
         kept.put("b", 2);
         assert_eq!(kept.get(&"a"), None, "a stale answer was given as fresh");
         assert_eq!(
             kept.get_kept(&"a").map(|(value, _)| value),
             Some(1),
-            "the stale answer was evicted by keeping a fresh one"
-        );
-        std::thread::sleep(Duration::from_millis(500));
-        kept.put("c", 3);
-        assert_eq!(
-            kept.get_kept(&"a"),
-            None,
-            "an answer past its stale horizon was kept"
+            "an answer past its keep was evicted by age"
         );
     }
 
@@ -366,7 +526,7 @@ mod tests {
             // Distinct instants, so "oldest" is well defined.
             std::thread::sleep(Duration::from_micros(50));
         }
-        assert_eq!(kept.answers.lock().map(|a| a.len()).unwrap_or(0), MAX_KEPT);
+        assert_eq!(kept.lock().map(|a| a.answers.len()).unwrap_or(0), MAX_KEPT);
         assert_eq!(
             kept.get(&0),
             None,

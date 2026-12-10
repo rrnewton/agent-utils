@@ -70,6 +70,15 @@ impl ChatClient for SlackLike {
     ) -> Result<vibe_talk::directory::DirectoryPage, ChatError> {
         self.0.discover_channels(request).await
     }
+    fn forget_channel_directory(&self) {
+        self.0.forget_channel_directory();
+    }
+    async fn refresh_channel_directory(&self) {
+        self.0.refresh_channel_directory().await
+    }
+    async fn warm_channel_directory(&self) {
+        self.0.warm_channel_directory().await
+    }
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         self.0.identity().await
     }

@@ -240,18 +240,10 @@ pub struct HttpSlackClient {
     /// Where each Web API request is timed, by method and outcome, when the client was built with
     /// one. `#208 persistent-cache`; see [`crate::upstream_profile`].
     shim_profile: Option<Arc<ProviderProfile>>,
-    /// The `users.conversations` pages the channel browser read, by cursor, so searches typed one
-    /// after another walk the same listing without asking Slack again. `#371 channel-search-hash`.
-    pub(super) directory_pages: crate::directory::Kept<String, Value>,
-    /// Whether a directory answer left the listing wanting a refresh: a stale page was
-    /// served, or the walk stopped with pages still unkept. `#2949
-    /// vibe-talk-channel-add-slow-slack-timeout`.
-    pub(super) directory_refresh_wanted: std::sync::atomic::AtomicBool,
-    /// Whether the one background listing refresh is running.
-    pub(super) directory_refreshing: std::sync::atomic::AtomicBool,
-    /// The listing's generation: bumped when it is forgotten, so a refresh begun
-    /// before a forget puts nothing back.
-    pub(super) directory_generation: std::sync::atomic::AtomicU64,
+    /// The `users.conversations` pages the channel browser keeps, named, by cursor,
+    /// with the wants, failures, claim and generation of the refresh behind an
+    /// answer. `#371 channel-search-hash`, `#3201 vibe-talk-directory-pending-first`.
+    pub(super) directory_pages: crate::directory::Kept<String, super::timeline::ListingPage>,
     /// What Slack has said lately of each method's rate limit, whichever request it answered:
     /// what background crawling holds off for ([`ChatClient::crawl_hold`]) and the diagnostics
     /// report. `#602 history-settings-and-limits`.
@@ -346,13 +338,7 @@ impl HttpSlackClient {
             live_threads: Mutex::new(HashMap::new()),
             post_limit: config.post_limit(),
             shim_profile: None,
-            directory_pages: crate::directory::Kept::with_stale_horizon(
-                crate::directory::DIRECTORY_KEEP,
-                crate::directory::DIRECTORY_STALE_MAX,
-            ),
-            directory_refresh_wanted: std::sync::atomic::AtomicBool::new(false),
-            directory_refreshing: std::sync::atomic::AtomicBool::new(false),
-            directory_generation: std::sync::atomic::AtomicU64::new(0),
+            directory_pages: crate::directory::Kept::default(),
             pressure: Mutex::new(HashMap::new()),
             known_roots: Mutex::new(HashMap::new()),
             writes_in_flight: std::sync::atomic::AtomicUsize::new(0),
@@ -407,14 +393,13 @@ impl HttpSlackClient {
         self
     }
 
-    /// How long the channel browser keeps Slack's listing of the app's conversations: two minutes
-    /// unless set ([`crate::directory::DIRECTORY_KEEP`]), and forgotten whenever the list of
-    /// channels here changes. `Duration::ZERO` reads it again for every search.
-    /// `#371 channel-search-hash`.
+    /// How long the channel browser's listing of the app's conversations stays
+    /// fresh: two minutes unless set ([`crate::directory::DIRECTORY_KEEP`]), dated
+    /// at any age past it, and forgotten whenever the list of channels here
+    /// changes. `Duration::ZERO` is always stale. `#371 channel-search-hash`.
     #[must_use]
     pub fn with_directory_keep(mut self, keep: Duration) -> Self {
-        self.directory_pages =
-            crate::directory::Kept::with_stale_horizon(keep, crate::directory::DIRECTORY_STALE_MAX);
+        self.directory_pages = crate::directory::Kept::new(keep);
         self
     }
 
@@ -1619,43 +1604,28 @@ impl ChatClient for HttpSlackClient {
     }
 
     fn forget_channel_directory(&self) {
-        self.directory_generation
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        self.directory_refresh_wanted
-            .store(false, std::sync::atomic::Ordering::SeqCst);
         self.directory_pages.forget();
     }
 
-    /// Re-list the directory in the background when a directory answer left it
-    /// wanting one: walk the cursor chain once, fetching only pages missing or
-    /// stale, so the next search walks kept pages. One at a time; a forget during
-    /// the walk ends its puts. `#2949 vibe-talk-channel-add-slow-slack-timeout`.
+    /// Walk and name what directory answers recorded, behind them: exact
+    /// cursors first, then the chain, one claimed refresh at a time. `#3201
+    /// vibe-talk-directory-pending-first`.
     async fn refresh_channel_directory(&self) {
-        use std::sync::atomic::Ordering;
-        if !self.channel_discovery
-            || !self.directory_refresh_wanted.swap(false, Ordering::SeqCst)
-            || self.directory_refreshing.swap(true, Ordering::SeqCst)
-        {
-            return;
-        }
-        let generation = self.directory_generation.load(Ordering::SeqCst);
-        let result = crate::read_reason::ReadReason::DirectoryRefresh
-            .scope(self.refresh_directory_pages(generation))
-            .await;
-        self.directory_refreshing.store(false, Ordering::SeqCst);
-        if result.is_err() {
-            // Nothing was promised anyone: the next directory answer asks again.
-            self.directory_refresh_wanted.store(true, Ordering::SeqCst);
+        if self.channel_discovery {
+            crate::read_reason::ReadReason::DirectoryRefresh
+                .scope(self.refresh_directory_pages())
+                .await;
         }
     }
 
-    /// Warm the listing at startup (`#2963 vibe-talk-directory-cold-search`): want
-    /// the refresh the first search would want, and run it now at its background
-    /// priority, so the first search walks kept pages.
+    /// Warm the listing at startup (`#2963 vibe-talk-directory-cold-search`):
+    /// want the chain and run it now at background priority, naming included,
+    /// so the first search walks kept pages.
     async fn warm_channel_directory(&self) {
-        use std::sync::atomic::Ordering;
-        self.directory_refresh_wanted.store(true, Ordering::SeqCst);
-        self.refresh_channel_directory().await;
+        if self.channel_discovery {
+            self.directory_pages.want_walk();
+            self.refresh_channel_directory().await;
+        }
     }
 
     /// While it registers channels, every conversation added in the app is one it registered, and

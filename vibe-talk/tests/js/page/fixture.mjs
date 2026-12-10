@@ -2435,6 +2435,9 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     directoryFailures: [],
     /** `#371 channel-search-hash`. While set, a promise every directory read waits for before it answers. */
     directoryHold: null,
+    /** `#3201`. Whole answers the next directory reads give, one each: a page as the
+     *  server sends it, or `{status, error, detail}`. Empty, the little directory answers. */
+    directoryAnswers: [],
     /** `#2483 labels-redraw-drops-focus`. While set, a promise every labels read waits for before it answers. */
     labelsHold: null,
     /** Make adding answer 409, the way the server does for a source it already reads. */
@@ -3956,6 +3959,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         const url = new URL(path, "http://fixture.test");
         page.directoryCalls.push(url);
         if (page.directoryHold) await page.directoryHold;
+        const scripted = page.directoryAnswers.shift();
+        if (scripted) {
+          const { status = 200, ...body } = scripted;
+          return json(status, body);
+        }
         const failure = page.directoryFailures.shift();
         if (failure) {
           return json(failure.status, { error: failure.error, detail: failure.detail });
@@ -5801,6 +5809,10 @@ const TUNING_BANDS = {
   // on a manual press), few enough that a cold directory's completion stays a
   // bounded walk of provider pages, never an open-ended one.
   DIRECTORY_AUTO_CONTINUES: [1, 100, "partial directory pages one search continues by itself"],
+  // `#3201`. Shorter gives up on a sick listing page still being read and named
+  // behind the answer; longer leaves a panel asking for half an hour about a
+  // listing that is not coming.
+  DIRECTORY_PENDING_LIMIT_MS: [60000, 1800000, "how long one pending directory request is repolled"],
   MENTION_POPUP_ROWS: [3, 12, "people one mention popup offers at once"],
   MENTION_QUERY_MAX: [8, 80, "characters of @ query the mention popup completes"],
   MENTION_PICKS_MAX: [8, 256, "picks one draft keeps for its send"],

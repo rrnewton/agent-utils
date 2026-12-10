@@ -25,6 +25,7 @@ import {
   directoryFailureSentence,
   directoryLabel,
   directoryPath,
+  directoryPendingLimitWords,
   directoryShouldContinue,
   directorySummary,
   directoryWaitWords,
@@ -43,7 +44,7 @@ interface AddRetry {
 }
 
 /** A page of the directory as the server answers it; anything else reads as no entries. */
-type DirectoryPage = { readonly entries?: unknown; readonly next_cursor?: unknown; readonly truncated?: unknown; readonly partial?: unknown; readonly as_of_ms?: unknown } | null;
+type DirectoryPage = { readonly entries?: unknown; readonly next_cursor?: unknown; readonly truncated?: unknown; readonly partial?: unknown; readonly pending?: unknown; readonly as_of_ms?: unknown } | null;
 
 /** What an add answers: the channel list, and the channel added. */
 type AddedChannel = { readonly channel?: { readonly id?: unknown } | null } & Record<string, unknown>;
@@ -93,7 +94,7 @@ export interface ChannelDirectory {
   search(): Promise<void>;
   /** Read a page of the directory: the first page of the current search, or the next one. */
   load(more: boolean): Promise<void>;
-  /** Retry what failed: the next page when rows are already showing, otherwise the first. */
+  /** Retry the stored request that failed or never landed (`#3201`). */
   retry(): Promise<void>;
   /** Draw the rows. */
   render(): void;
@@ -111,6 +112,23 @@ export interface ChannelDirectory {
 /** Most partial answers one search follows by itself (`#2963`): past it, More is the reader's. */
 const DIRECTORY_AUTO_CONTINUES = 25;
 
+/**
+ * How long one pending request is repolled (`#3201
+ * vibe-talk-directory-pending-first`), at the tick: a sick listing page can
+ * spend several request timeouts, a rate-limit wait and the naming of two
+ * hundred groups behind the answer, and the local polls are cheap. Past it,
+ * Try again is the reader's.
+ */
+const DIRECTORY_PENDING_LIMIT_MS = 600000;
+
+/** The request still owed an answer: pending, or failed and offered Try again. The built path, so a repoll is identical by construction. */
+interface OwedDirectoryRequest {
+  readonly path: string;
+  readonly asking: string;
+  readonly base: DirectoryEntry[];
+  since: number;
+}
+
 /** Nothing read. Made once, where the page wires its Settings. */
 export function mountChannelDirectory(deps: ChannelDirectoryDependencies): ChannelDirectory {
   /**
@@ -126,7 +144,8 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     failed: boolean; generation: number; searchTimer: ReturnType<typeof setTimeout> | null;
     ticker: ReturnType<typeof setTimeout> | null; adding: Set<string>;
     refused: Map<string, AddFailure>; retrying: Map<string, AddRetry>; addedHere: Set<string>; unsure: Set<string>;
-    resets: number; leaves: number; autoContinues: number;
+    resets: number; leaves: number; autoContinues: number; pending: boolean;
+    pendingTimer: ReturnType<typeof setTimeout> | null; owed: OwedDirectoryRequest | null;
   } = {
     query: "",
     entries: [],
@@ -159,6 +178,9 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     resets: 0,
     leaves: 0,
     autoContinues: 0,
+    pending: false,
+    pendingTimer: null,
+    owed: null,
   };
 
   const tracked = (entry: DirectoryEntry): boolean => directoryEntryTracked(entry, deps.known);
@@ -167,6 +189,12 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
   function stopTicker(): void {
     if (channelDirectory.ticker !== null) deps.clearTimeout(channelDirectory.ticker);
     channelDirectory.ticker = null;
+  }
+
+  /** Stop repolling a pending request (`#3201`). */
+  function stopPending(): void {
+    if (channelDirectory.pendingTimer !== null) deps.clearTimeout(channelDirectory.pendingTimer);
+    channelDirectory.pendingTimer = null;
   }
 
   /** A short status beside a row's control: what the add is doing, or what it came to. */
@@ -260,11 +288,13 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
    * than saying page three failed.
    */
   async function load(more: boolean): Promise<void> {
-    const generation = more ? channelDirectory.generation : ++channelDirectory.generation;
+    if (!more) channelDirectory.generation += 1;
     const cursor = more ? channelDirectory.nextCursor : null;
     if (more && !cursor) return;
-    channelDirectory.loading = true;
-    channelDirectory.failed = false;
+    // A new request supersedes any pending one (`#3201`).
+    stopPending();
+    channelDirectory.owed = null;
+    channelDirectory.pending = false;
     if (!more) {
       channelDirectory.autoContinues = 0;
       channelDirectory.entries = [];
@@ -273,36 +303,68 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       channelDirectory.partial = false;
       channelDirectory.asOfMs = null;
     }
-    render();
-    const said = deps.lookup("channel-directory-state");
     // `#2963`: an automatic continuation of a partial answer keeps saying the
     // listing is still arriving, not a bare loading line.
     const asking = more && channelDirectory.partial
       ? directorySummary(channelDirectory, deps.serviceName())
       : directoryAskingWords(more, channelDirectory.query);
-    said.textContent = asking;
-    // `#371 channel-search-hash`. A service may take seconds to list its channels (Slack lists every
-    // conversation the app is in before it can answer one search), so the line says how long this read
-    // has taken, and once it is slow, why the next will not be. The server keeps the listing for two
-    // minutes, so the searches after it answer at once.
-    if (channelDirectory.ticker !== null) deps.clearTimeout(channelDirectory.ticker);
-    const startedAt = deps.now();
-    const tick = (): void => {
-      channelDirectory.ticker = null;
-      if (generation !== channelDirectory.generation || !channelDirectory.loading) return;
-      said.textContent = directoryWaitWords(asking, deps.now() - startedAt, deps.serviceName());
+    await loadPage({
+      path: directoryPath(channelDirectory.query, cursor, deps.provider()),
+      asking,
+      base: more ? [...channelDirectory.entries] : [],
+      since: deps.now(),
+    }, false);
+  }
+
+  /** Arm the one repoll of a pending request (`#3201`): unseen, it asks nothing and waits again. */
+  function armPending(request: OwedDirectoryRequest, generation: number): void {
+    stopPending();
+    channelDirectory.pendingTimer = deps.setTimeout(() => {
+      channelDirectory.pendingTimer = null;
+      if (generation !== channelDirectory.generation || channelDirectory.owed !== request) return;
+      if (!deps.listShown()) return armPending(request, generation);
+      void loadPage(request, true);
+    }, DIRECTORY_TICK_MS);
+  }
+
+  /**
+   * Issue one directory request (`#3201 vibe-talk-directory-pending-first`).
+   * Its entries replace that segment of the rows (`base` plus the page), so a
+   * growing pending prefix is never drawn twice; a pending answer is repolled
+   * identical at the tick, bounded, spending no auto-continuation; a failure
+   * or the limit keeps the rows and the stored request for Try again; a dated
+   * complete answer stands unpolled. `quiet` repolls leave "Still listing…"
+   * standing instead of counting a local read every second.
+   */
+  async function loadPage(request: OwedDirectoryRequest, quiet: boolean): Promise<void> {
+    const generation = channelDirectory.generation;
+    channelDirectory.loading = true;
+    channelDirectory.failed = false;
+    render();
+    const said = deps.lookup("channel-directory-state");
+    if (!quiet) {
+      said.textContent = request.asking;
+      // `#371 channel-search-hash`. The line says how long a slow read has taken.
+      stopTicker();
+      const startedAt = deps.now();
+      const tick = (): void => {
+        channelDirectory.ticker = null;
+        if (generation !== channelDirectory.generation || !channelDirectory.loading) return;
+        said.textContent = directoryWaitWords(request.asking, deps.now() - startedAt, deps.serviceName());
+        channelDirectory.ticker = deps.setTimeout(tick, DIRECTORY_TICK_MS);
+      };
       channelDirectory.ticker = deps.setTimeout(tick, DIRECTORY_TICK_MS);
-    };
-    channelDirectory.ticker = deps.setTimeout(tick, DIRECTORY_TICK_MS);
-    const path = directoryPath(channelDirectory.query, cursor, deps.provider());
+    }
     let payload: DirectoryPage = null;
     try {
-      payload = await deps.request(path) as DirectoryPage;
+      payload = await deps.request(request.path) as DirectoryPage;
     } catch (error) {
       if (generation !== channelDirectory.generation) return;
       stopTicker();
       channelDirectory.loading = false;
       channelDirectory.failed = true;
+      channelDirectory.pending = false;
+      channelDirectory.owed = request;
       render();
       said.textContent = directoryFailureSentence(error as DirectoryFailure, deps.serviceName());
       // Retrying cannot change a refusal or a missing feature; it can change everything else.
@@ -313,14 +375,33 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     stopTicker();
     channelDirectory.loading = false;
     const entries = Array.isArray(payload && payload.entries) ? (payload as { entries: DirectoryEntry[] }).entries : [];
-    channelDirectory.entries = more ? [...channelDirectory.entries, ...entries] : entries;
+    channelDirectory.entries = [...request.base, ...entries];
     channelDirectory.nextCursor =
       payload && typeof payload.next_cursor === "string" && payload.next_cursor
         ? payload.next_cursor
         : null;
     channelDirectory.truncated = payload !== null && payload.truncated === true;
     channelDirectory.partial = payload !== null && payload.partial === true;
+    channelDirectory.pending = payload !== null && payload.pending === true;
     channelDirectory.asOfMs = payload !== null && typeof payload.as_of_ms === "number" ? payload.as_of_ms : null;
+    if (channelDirectory.pending) {
+      channelDirectory.owed = request;
+      // The poll that crosses the limit still went out, so a listing that
+      // landed at the boundary is shown rather than refused.
+      if (deps.now() - request.since >= DIRECTORY_PENDING_LIMIT_MS) {
+        channelDirectory.pending = false;
+        channelDirectory.failed = true;
+        render();
+        said.textContent = directoryPendingLimitWords(deps.serviceName());
+        deps.lookup("channel-directory-retry").hidden = false;
+        return;
+      }
+      render();
+      said.textContent = directorySummary(channelDirectory, deps.serviceName());
+      armPending(request, generation);
+      return;
+    }
+    channelDirectory.owed = null;
     render();
     said.textContent = directorySummary(channelDirectory, deps.serviceName());
     // `#2963 vibe-talk-directory-cold-search`: a partial answer is still listing
@@ -431,7 +512,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       fresh.tracked = false;
       fresh.channel_id = null;
     }
-    const confirmed = listRead && !channelDirectory.failed;
+    const confirmed = listRead && !channelDirectory.failed && !channelDirectory.pending;
     if (addOutcomeUnknown(failure)) return refuse(fresh || entry, failure, null, true);
     if (!confirmed) return refuse(fresh || entry, failure, addConflictUnconfirmedWords(entry.name), true);
     refuse(fresh || entry, failure, addConflictUnlistedWords(entry.name));
@@ -526,7 +607,7 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     }
     const query = (deps.lookup("channel-directory-search") as HTMLInputElement).value.trim();
     const showing = !channelDirectory.failed && channelDirectory.entries.length > 0;
-    if (query === channelDirectory.query && showing) return;
+    if (query === channelDirectory.query && (showing || channelDirectory.pending)) return;
     channelDirectory.query = query;
     await load(false);
   }
@@ -535,7 +616,10 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     async open() {
       deps.showPanel("browse-channel-fields");
       deps.lookup("channel-directory-search").focus();
-      if (channelDirectory.entries.length === 0 || channelDirectory.failed) {
+      if (channelDirectory.pending && channelDirectory.owed && channelDirectory.pendingTimer === null) {
+        // Closed while pending (`#3201`): resume the identical request.
+        await loadPage(channelDirectory.owed, true);
+      } else if (channelDirectory.entries.length === 0 || channelDirectory.failed) {
         await load(false);
       } else {
         render();
@@ -550,9 +634,19 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
     },
     search,
     load,
-    retry: () => load(channelDirectory.entries.length > 0 && channelDirectory.nextCursor !== null),
+    retry: async () => {
+      // The stored request, with a fresh poll budget (`#3201`); else the old guess.
+      const owed = channelDirectory.owed;
+      if (!owed) return load(channelDirectory.entries.length > 0 && channelDirectory.nextCursor !== null);
+      owed.since = deps.now();
+      await loadPage(owed, false);
+    },
     render,
     reset() {
+      stopPending();
+      stopTicker();
+      channelDirectory.owed = null;
+      channelDirectory.pending = false;
       channelDirectory.generation += 1;
       channelDirectory.resets += 1;
       if (channelDirectory.searchTimer !== null) {
@@ -584,6 +678,9 @@ export function mountChannelDirectory(deps: ChannelDirectoryDependencies): Chann
       // an add still on its way arms none.
       channelDirectory.leaves += 1;
       for (const retry of [...channelDirectory.retrying.values()]) cancelRetry(retry.entry);
+      // A pending list is not loading between polls (`#3201`); its timer stops
+      // either way, and reopening resumes the stored request.
+      stopPending();
       if (!channelDirectory.loading) return;
       stopTicker();
       channelDirectory.generation += 1;

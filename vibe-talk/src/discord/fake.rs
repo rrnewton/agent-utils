@@ -116,11 +116,15 @@ struct State {
     directory_truncated: bool,
     /// Whether the directory claims more listing is still being walked (`#2963`).
     directory_partial: bool,
+    /// Whether the directory answers pending (`#3201`).
+    directory_pending: bool,
     /// The date the directory claims its listing was read at (`#2963`).
     directory_as_of_ms: Option<i64>,
     directory_calls: Vec<DirectoryRequest>,
     /// Times the server said its list of channels changed. `#371 channel-search-hash`.
     directory_forgotten: usize,
+    directory_refreshes: usize,
+    directory_refresh_gate: Option<std::sync::Arc<tokio::sync::Semaphore>>,
     upstream_read_marks_enabled: bool,
     upstream_read_marks: Vec<(ChannelId, MessageId)>,
     /// `#300 reply-marks-read`: queued failures for the owner's mark, and an optional gate a test
@@ -272,6 +276,12 @@ impl FakeDiscord {
         state.directory_as_of_ms = as_of_ms;
     }
 
+    /// Answer directory pages pending (`#3201`): the computed entries as the
+    /// held prefix, partial, no cursor, not truncated, by contract.
+    pub fn set_directory_pending(&self, pending: bool) {
+        self.lock().directory_pending = pending;
+    }
+
     /// Answer the next directory read with this HTTP status and body.
     pub fn fail_next_directory(&self, status: u16, body: &str) {
         self.lock().directory_status = Some((status, body.to_owned()));
@@ -287,6 +297,19 @@ impl FakeDiscord {
     #[must_use]
     pub fn directory_forgotten(&self) -> usize {
         self.lock().directory_forgotten
+    }
+
+    /// Directory refreshes and warms begun (`#3201`).
+    #[must_use]
+    pub fn directory_refreshes(&self) -> usize {
+        self.lock().directory_refreshes
+    }
+
+    /// Hold directory refreshes until the gate is given permits (`#3201`).
+    pub fn hold_directory_refreshes(&self) -> std::sync::Arc<tokio::sync::Semaphore> {
+        let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        self.lock().directory_refresh_gate = Some(std::sync::Arc::clone(&gate));
+        gate
     }
 
     /// Keep no reply pointer on what is posted from now on, as Slack keeps none: a reply comes back,
@@ -1184,6 +1207,24 @@ impl ChatClient for FakeDiscord {
         self.lock().directory_forgotten += 1;
     }
 
+    async fn refresh_channel_directory(&self) {
+        let gate = {
+            let mut state = self.lock();
+            state.directory_refreshes += 1;
+            state.directory_refresh_gate.clone()
+        };
+        if let Some(gate) = gate {
+            gate.acquire()
+                .await
+                .expect("the test keeps the gate open")
+                .forget();
+        }
+    }
+
+    async fn warm_channel_directory(&self) {
+        self.refresh_channel_directory().await;
+    }
+
     async fn discover_channels(
         &self,
         request: &DirectoryRequest,
@@ -1228,9 +1269,11 @@ impl ChatClient for FakeDiscord {
                 .iter()
                 .map(|entry| (*entry).clone())
                 .collect(),
-            next_cursor: (end < matching.len()).then(|| format!("offset:{end}")),
-            truncated: state.directory_truncated,
-            partial: state.directory_partial,
+            next_cursor: (!state.directory_pending && end < matching.len())
+                .then(|| format!("offset:{end}")),
+            truncated: state.directory_truncated && !state.directory_pending,
+            partial: state.directory_partial || state.directory_pending,
+            pending: state.directory_pending,
             as_of_ms: state.directory_as_of_ms,
         })
     }
