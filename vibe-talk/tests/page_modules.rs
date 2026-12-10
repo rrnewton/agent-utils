@@ -49,6 +49,7 @@ const SUITES: &[&str] = &[
     "tests/js/view/channel-columnstate.test.mjs",
     "tests/js/view/channel-smallwords.test.mjs",
     "tests/js/view/channel-textselection.test.mjs",
+    "tests/js/view/channel-glossary.test.mjs",
     "tests/js/view/channel-next11.test.mjs",
     "tests/js/view/channel-next12.test.mjs",
     "tests/js/view/channel-gathering.test.mjs",
