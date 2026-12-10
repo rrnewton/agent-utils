@@ -785,6 +785,71 @@ fn claude_session_keys_are_refused_on_other_backends_and_vice_versa() {
 }
 
 #[test]
+fn a_muse_exec_section_names_its_model_and_takes_harness_defaults() {
+    // `#2964 vibe-talk-summariser-gateway-403`: red on the tree before the backend
+    // existed, where `muse_exec` was not a backend a section could name at all.
+    let cfg = load(
+        "[summaries.llm]\nbackend = \"muse_exec\"\nmodel = \"small-muse-model\"\n\
+         reasoning_effort = \"minimal\"\n[summaries.llm.models]\n\
+         message = [\"small-muse-model\", \"stable-muse-model\"]\n",
+    )
+    .expect("valid");
+    let llm = cfg.summaries.llm.expect("the section is read");
+    assert_eq!(llm.backend, LlmBackend::MuseExec);
+    assert_eq!(llm.backend.as_str(), "muse_exec");
+    assert_eq!(llm.muse_program, "muse");
+    assert_eq!(llm.pool_size, DEFAULT_MUSE_POOL_SIZE);
+    assert_eq!(llm.reasoning_effort, ReasoningEffort::Minimal);
+    assert_eq!(
+        llm.chain_for(crate::config::SummaryKind::Message),
+        vec![
+            "small-muse-model".to_owned(),
+            "stable-muse-model".to_owned()
+        ]
+    );
+    // No model name is built in: a preview checkpoint is a deployment's choice,
+    // and a section that names none must say so rather than ask a default.
+    assert!(matches!(
+        load("[summaries.llm]\nbackend = \"muse_exec\"\n"),
+        Err(ConfigError::Missing(message)) if message.contains("summaries.llm.model")
+    ));
+}
+
+#[test]
+fn muse_exec_keys_are_refused_on_other_backends_and_vice_versa() {
+    // `#2964 vibe-talk-summariser-gateway-403`.
+    for (section, field) in [
+        (
+            "[summaries.llm]\napi_key_file = \"/k\"\nmuse_program = \"muse\"\n",
+            "summaries.llm.muse_program",
+        ),
+        (
+            "[summaries.llm]\nbackend = \"muse_exec\"\nmodel = \"m\"\n\
+             client_identity_file = \"/identity.pem\"\n",
+            "summaries.llm.client_identity_file",
+        ),
+        (
+            "[summaries.llm]\nbackend = \"muse_exec\"\nmodel = \"m\"\nmax_tokens = 512\n",
+            "summaries.llm.max_tokens",
+        ),
+        (
+            "[summaries.llm]\nbackend = \"muse_exec\"\nmodel = \"m\"\nrecycle_turns = 10\n",
+            "summaries.llm.recycle_turns",
+        ),
+        (
+            "[summaries.llm]\nbackend = \"muse_exec\"\nmodel = \"m\"\npool_size = 5\n",
+            "summaries.llm.pool_size",
+        ),
+        (
+            "[summaries.llm]\nbackend = \"claude_session\"\nmuse_program = \"muse\"\n",
+            "summaries.llm.muse_program",
+        ),
+    ] {
+        assert_eq!(invalid_field(load(section)), field, "{section}");
+    }
+}
+
+#[test]
 fn model_chains_read_strings_and_lists_and_keep_order() {
     // `#1564`: a single string is a one-element chain; a list keeps its order.
     let single = load(

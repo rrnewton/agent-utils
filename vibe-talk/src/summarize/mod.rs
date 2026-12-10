@@ -1,7 +1,7 @@
 //! Turning one long channel message into one short line, behind a trait — and a cache key that
 //! knows when it has gone stale.
 //!
-//! There are THREE shipped summarisers, and [`summarizer_for`] picks one:
+//! There are FIVE shipped summarisers, and [`summarizer_for`] picks one:
 //!
 //! * [`messages_api::MessagesApiSummarizer`], when `[summaries.llm]` is configured without a
 //!   `backend` of its own: one plain Messages API call per summary, with no agent harness and
@@ -10,13 +10,19 @@
 //! * [`meta_gateway::MetaGatewaySummarizer`], when `[summaries.llm]` says
 //!   `backend = "meta_gateway"`: one plain AI-gateway chat-completions call per summary, on the
 //!   same terms. It also names threads. `#1027 vibe-talk-spark-summarizer`.
+//! * [`claude_session::ClaudeSessionSummarizer`], on `backend = "claude_session"`: a warm
+//!   persistent Claude session, tools off. `#1331 claude-session-summarizer`.
+//! * [`muse_exec::MuseExecSummarizer`], on `backend = "muse_exec"`: one isolated Muse
+//!   harness process per call through its public launcher, which owns the gateway identity
+//!   this service may not present itself, tools off.
+//!   `#2964 vibe-talk-summariser-gateway-403`.
 //! * otherwise [`agent::AgentSummarizer`], which asks the deployment's ElevenLabs conversational
 //!   agent.
 //!
 //! The ElevenLabs agent summarizer backend ([`agent`]) is maintained and first-class (the
 //! owner's external OSS deployments); keep it working and tested in summarizer changes.
 //! The per-kind model map (`[summaries.llm.models]`, `#1324 per-kind-summarizer-model`)
-//! applies to the two direct-LLM backends; on the agent backend every kind is served by
+//! applies to the direct-LLM and harness backends; on the agent backend every kind is served by
 //! the one configured agent, whose model is a property of that agent, and thread naming
 //! is not offered there.
 //!
@@ -77,6 +83,7 @@ pub mod fake;
 pub mod health;
 pub mod messages_api;
 pub mod meta_gateway;
+pub mod muse_exec;
 pub mod rate_limit;
 pub mod threads;
 
@@ -120,6 +127,9 @@ pub fn summarizer_for(
             crate::config::LlmBackend::ClaudeSession => {
                 Arc::new(claude_session::ClaudeSessionSummarizer::new(llm.clone()))
             }
+            crate::config::LlmBackend::MuseExec => {
+                Arc::new(muse_exec::MuseExecSummarizer::new(llm.clone()))
+            }
         };
     }
     Arc::new(agent::AgentSummarizer::new(
@@ -136,6 +146,9 @@ pub const CATCHUP_MAX_TOKENS_GATEWAY: u32 = 8192;
 pub const CATCHUP_MAX_TOKENS_MESSAGES: u32 = 4096;
 /// How long one side-agent call may take, in seconds: it reads a whole window, not one message.
 pub const CATCHUP_TIMEOUT_SECS: u64 = 60;
+/// The same, on the Muse harness: launcher start and a medium-effort window read.
+/// `#2964 vibe-talk-summariser-gateway-403`.
+pub const CATCHUP_MUSE_TIMEOUT_SECS: u64 = 180;
 
 /// Build the Discuss side agent's own backend instance, when `[summaries.llm]` is present.
 /// `catchup-side-agent`.
@@ -160,10 +173,20 @@ pub fn catchup_summarizer_for(summaries: &SummariesConfig) -> Option<Arc<dyn Sum
     llm.max_tokens = llm.max_tokens.max(match llm.backend {
         crate::config::LlmBackend::MetaGateway => CATCHUP_MAX_TOKENS_GATEWAY,
         crate::config::LlmBackend::MessagesApi => CATCHUP_MAX_TOKENS_MESSAGES,
-        crate::config::LlmBackend::ClaudeSession => CATCHUP_MAX_TOKENS_MESSAGES,
+        crate::config::LlmBackend::ClaudeSession | crate::config::LlmBackend::MuseExec => {
+            CATCHUP_MAX_TOKENS_MESSAGES
+        }
     });
-    llm.timeout_secs = llm.timeout_secs.max(CATCHUP_TIMEOUT_SECS);
-    if llm.backend == crate::config::LlmBackend::MetaGateway {
+    llm.timeout_secs = llm.timeout_secs.max(match llm.backend {
+        crate::config::LlmBackend::MuseExec => CATCHUP_MUSE_TIMEOUT_SECS,
+        _ => CATCHUP_TIMEOUT_SECS,
+    });
+    if matches!(
+        llm.backend,
+        crate::config::LlmBackend::MetaGateway | crate::config::LlmBackend::MuseExec
+    ) {
+        // A window is not a sentence: the side agent reasons at medium even
+        // where summaries are configured faster.
         llm.reasoning_effort = crate::config::ReasoningEffort::Medium;
     }
     Some(match llm.backend {
@@ -176,6 +199,7 @@ pub fn catchup_summarizer_for(summaries: &SummariesConfig) -> Option<Arc<dyn Sum
         crate::config::LlmBackend::ClaudeSession => {
             Arc::new(claude_session::ClaudeSessionSummarizer::new(llm))
         }
+        crate::config::LlmBackend::MuseExec => Arc::new(muse_exec::MuseExecSummarizer::new(llm)),
     })
 }
 
@@ -587,6 +611,14 @@ pub fn policy_version_v2(prompt: &str, config: &SummariesConfig, backend: &str) 
                 llm.model,
                 llm.effort.as_deref().unwrap_or("")
             ),
+            // `#2964`: effort changes what the harness writes; the pool, the
+            // deadline and the launcher's path do not.
+            crate::config::LlmBackend::MuseExec => format!(
+                "{}|{}|{}",
+                llm.backend.as_str(),
+                llm.model,
+                llm.reasoning_effort.as_str()
+            ),
         };
         // `#1324 per-kind-summarizer-model`: cache keys use the EFFECTIVE model per kind.
         // No overrides, no segment: existing deployments keep their keys byte for byte.
@@ -746,6 +778,7 @@ mod tests {
             ca_bundle_file: None,
             extra_headers: std::collections::BTreeMap::new(),
             claude_program: "claude".to_owned(),
+            muse_program: "muse".to_owned(),
             pool_size: crate::config::DEFAULT_CLAUDE_POOL_SIZE,
             recycle_turns: crate::config::DEFAULT_CLAUDE_RECYCLE_TURNS,
             recycle_tokens: crate::config::DEFAULT_CLAUDE_RECYCLE_TOKENS,

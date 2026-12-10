@@ -10,6 +10,9 @@ Older changes are in the git history. If your team went down, start with the
 **agentctl**
 - agentctl 0.2.0: agents and Herdr tabs order by the owner policy — lead coordinator and liaison seats, then coordinators (agents with direct reports) by transitive report count, then workers pinned to a live chat thread, then other workers (#2950 agentctl-tab-ordering-policy).
 
+**vibe-talk**
+- Summaries can run on a Muse harness process (`backend = "muse_exec"`): one isolated, tool-free `muse exec` call per summary through the public launcher, which owns the gateway agent identity, with per-kind fallback chains and the loud health banner (#2964).
+
 **docs**
 - The owner vibe-talk backlog staffing proposal, [`ai_docs/reports/research/2026-12-09-owner-ui-staffing-proposal.md`](ai_docs/reports/research/2026-12-09-owner-ui-staffing-proposal.md), reads the audited 82 rows against their landed commits and proposes lane queues, a close pass, and the owner decisions that unblock the rest (task `owner-ui-backlog-plan`; no tracking issue filed).
 

@@ -892,6 +892,9 @@ pub enum LlmBackend {
     MetaGateway,
     /// A warm persistent Claude Code session per pool slot. `#1331 claude-session-summarizer`.
     ClaudeSession,
+    /// One isolated `muse exec` harness process per call, bounded by a pool.
+    /// `#2964 vibe-talk-summariser-gateway-403`.
+    MuseExec,
 }
 
 impl LlmBackend {
@@ -902,6 +905,7 @@ impl LlmBackend {
             Self::MessagesApi => "messages_api",
             Self::MetaGateway => "meta_gateway",
             Self::ClaudeSession => "claude_session",
+            Self::MuseExec => "muse_exec",
         }
     }
 }
@@ -911,7 +915,7 @@ impl LlmBackend {
 ///
 /// A reasoning model spends its output budget on reasoning first, so the effort is part of what
 /// a summary SAYS (and of whether any text survives the budget at all), not transport. Only the
-/// `meta_gateway` backend sends it; naming it on `messages_api` is refused at load.
+/// `meta_gateway` and `muse_exec` backends send it; naming it on `messages_api` is refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ReasoningEffort {
@@ -1111,7 +1115,7 @@ pub struct LlmConfig {
     /// Per-kind model overrides (`[summaries.llm.models]`); an absent kind uses `model`.
     /// `#1324 per-kind-summarizer-model`.
     pub models: KindModels,
-    /// How hard the model reasons before writing. `meta_gateway` only; held at
+    /// How hard the model reasons before writing. `meta_gateway` and `muse_exec`; held at
     /// [`ReasoningEffort::DEFAULT`] and never sent by `messages_api`.
     pub reasoning_effort: ReasoningEffort,
     /// Google Cloud project. Vertex only, and required there.
@@ -1141,7 +1145,11 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
     /// The `claude` program for the `claude_session` backend. `#1331 claude-session-summarizer`.
     pub claude_program: String,
-    /// Warm sessions kept by the `claude_session` backend (1-2).
+    /// The `muse` launcher for the `muse_exec` backend, never a binary it starts.
+    /// `#2964 vibe-talk-summariser-gateway-403`.
+    pub muse_program: String,
+    /// Harness processes at once: warm `claude_session` sessions (1-2), or isolated
+    /// `muse_exec` calls in flight (1-4).
     pub pool_size: u32,
     /// Turns one `claude_session` process serves before it is recycled.
     pub recycle_turns: u64,
@@ -1224,6 +1232,8 @@ pub const DEFAULT_CLAUDE_POOL_SIZE: u32 = 1;
 pub const DEFAULT_CLAUDE_RECYCLE_TURNS: u64 = 50;
 /// Tokens one warm session serves before recycling when unnamed. `#1331`.
 pub const DEFAULT_CLAUDE_RECYCLE_TOKENS: u64 = 100_000;
+/// Isolated Muse harness calls in flight when unnamed. `#2964`.
+pub const DEFAULT_MUSE_POOL_SIZE: u32 = 2;
 /// Where the Anthropic dialect sends requests by default.
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 /// Default output budget: a slug and a sentence, or one sentence, with room to spare.
@@ -2346,6 +2356,7 @@ struct FileLlm {
     extra_headers: Option<BTreeMap<String, String>>,
     models: Option<FileKindModels>,
     claude_program: Option<String>,
+    muse_program: Option<String>,
     pool_size: Option<u32>,
     recycle_turns: Option<u64>,
     recycle_tokens: Option<u64>,
@@ -3801,7 +3812,7 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
     if backend == LlmBackend::MessagesApi && file.reasoning_effort.is_some() {
         return Err(invalid(
             "reasoning_effort",
-            "is a meta_gateway setting and this section does not say backend = \"meta_gateway\"; \
+            "is a meta_gateway or muse_exec setting and this section says neither; \
              the messages_api backend sends no reasoning effort"
                 .to_owned(),
         ));
@@ -3822,6 +3833,13 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
             return Err(ConfigError::Missing(
                 "summaries.llm.model (the meta_gateway backend has no default model; name the \
                  model the gateway should be asked for)"
+                    .to_owned(),
+            ));
+        }
+        None if backend == LlmBackend::MuseExec => {
+            return Err(ConfigError::Missing(
+                "summaries.llm.model (the muse_exec backend has no default model; name the \
+                 Muse model the harness should be asked for)"
                     .to_owned(),
             ));
         }
@@ -3948,7 +3966,7 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
                     .to_owned(),
             ));
         }
-    } else if backend != LlmBackend::ClaudeSession {
+    } else if !matches!(backend, LlmBackend::ClaudeSession | LlmBackend::MuseExec) {
         match dialect {
             LlmDialect::Anthropic => {
                 for (field, set) in [
@@ -4009,55 +4027,112 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
         }
     }
 
-    // `#1331 claude-session-summarizer`: the session backend refuses HTTP-backend keys by
-    // name, and every other backend refuses the session keys, so a copied section fails loudly.
+    // `#1331 claude-session-summarizer`, `#2964 vibe-talk-summariser-gateway-403`:
+    // each harness backend refuses the other backends' keys by name, and the HTTP
+    // backends refuse the harness keys, so a copied section fails loudly instead
+    // of half-applying. `pool_size` is the one key both harness backends share.
     let claude_keys = [
         ("claude_program", file.claude_program.is_some()),
-        ("pool_size", file.pool_size.is_some()),
         ("recycle_turns", file.recycle_turns.is_some()),
         ("recycle_tokens", file.recycle_tokens.is_some()),
         ("effort", file.effort.is_some()),
     ];
-    if backend == LlmBackend::ClaudeSession {
-        for (field, set) in [
-            ("dialect", file.dialect.is_some()),
-            ("base_url", file.base_url.is_some()),
-            ("project", project.is_some()),
-            ("region", region.is_some()),
-            ("api_key_file", api_key_file.is_some()),
-            ("bearer_token_file", bearer_token_file.is_some()),
-            ("bearer_token_command", bearer_token_command.is_some()),
-            ("client_identity_file", client_identity_file.is_some()),
-            ("ca_bundle_file", ca_bundle_file.is_some()),
-            ("reasoning_effort", file.reasoning_effort.is_some()),
-        ] {
-            if set {
-                return Err(invalid(
-                    field,
-                    "is an HTTP-backend setting and this section says backend = \
-                     \"claude_session\"; the session backend starts a local claude process"
-                        .to_owned(),
-                ));
+    let http_keys = [
+        ("dialect", file.dialect.is_some()),
+        ("base_url", file.base_url.is_some()),
+        ("project", project.is_some()),
+        ("region", region.is_some()),
+        ("api_key_file", api_key_file.is_some()),
+        ("bearer_token_file", bearer_token_file.is_some()),
+        ("bearer_token_command", bearer_token_command.is_some()),
+        ("client_identity_file", client_identity_file.is_some()),
+        ("ca_bundle_file", ca_bundle_file.is_some()),
+    ];
+    let refuse = |keys: &[(&str, bool)], why: String| -> Result<(), ConfigError> {
+        for (field, set) in keys {
+            if *set {
+                return Err(invalid(field, why.clone()));
             }
         }
-    } else {
-        for (field, set) in claude_keys {
-            if set {
-                return Err(invalid(
-                    field,
-                    "is a claude_session setting and this section does not say backend = \
-                     \"claude_session\""
-                        .to_owned(),
-                ));
-            }
+        Ok(())
+    };
+    match backend {
+        LlmBackend::ClaudeSession => {
+            refuse(
+                &http_keys,
+                "is an HTTP-backend setting and this section says backend = \
+                 \"claude_session\"; the session backend starts a local claude process"
+                    .to_owned(),
+            )?;
+            refuse(
+                &[
+                    ("reasoning_effort", file.reasoning_effort.is_some()),
+                    ("muse_program", file.muse_program.is_some()),
+                ],
+                "is not a claude_session setting; the session backend takes effort \
+                 and claude_program"
+                    .to_owned(),
+            )?;
+        }
+        LlmBackend::MuseExec => {
+            refuse(
+                &http_keys,
+                "is an HTTP-backend setting and this section says backend = \
+                 \"muse_exec\"; the harness launcher owns the gateway and its identity, \
+                 so this server holds no credential for it"
+                    .to_owned(),
+            )?;
+            refuse(
+                &claude_keys,
+                "is a claude_session setting and this section says backend = \
+                 \"muse_exec\", whose calls are fresh processes with nothing to recycle"
+                    .to_owned(),
+            )?;
+            // Keys the harness call would silently ignore are a lie in the file:
+            // `muse exec` takes no output budget, and the pool, not a request
+            // pace, bounds how much harness work runs at once.
+            refuse(
+                &[
+                    ("extra_headers", file.extra_headers.is_some()),
+                    ("max_tokens", file.max_tokens.is_some()),
+                    ("requests_per_minute", file.requests_per_minute.is_some()),
+                    ("burst", file.burst.is_some()),
+                ],
+                "is not a muse_exec setting; pool_size bounds the harness calls \
+                 and the harness owns its own output budget"
+                    .to_owned(),
+            )?;
+        }
+        LlmBackend::MessagesApi | LlmBackend::MetaGateway => {
+            refuse(
+                &claude_keys,
+                "is a claude_session setting and this section does not say backend = \
+                 \"claude_session\""
+                    .to_owned(),
+            )?;
+            refuse(
+                &[
+                    ("muse_program", file.muse_program.is_some()),
+                    ("pool_size", file.pool_size.is_some()),
+                ],
+                "is a harness-backend setting and this section names an HTTP backend".to_owned(),
+            )?;
         }
     }
     let claude_program = text(file.claude_program).unwrap_or_else(|| "claude".to_owned());
-    let pool_size = file.pool_size.unwrap_or(DEFAULT_CLAUDE_POOL_SIZE);
-    if !(1..=2).contains(&pool_size) {
+    let muse_program = text(file.muse_program).unwrap_or_else(|| "muse".to_owned());
+    let pool_size = file.pool_size.unwrap_or(match backend {
+        LlmBackend::MuseExec => DEFAULT_MUSE_POOL_SIZE,
+        _ => DEFAULT_CLAUDE_POOL_SIZE,
+    });
+    let pool_max = match backend {
+        LlmBackend::MuseExec => 4,
+        _ => 2,
+    };
+    if !(1..=pool_max).contains(&pool_size) {
         return Err(invalid(
             "pool_size",
-            format!("{pool_size} is outside 1 to 2 warm sessions"),
+            format!("{pool_size} is outside 1 to {pool_max} harness processes"),
         ));
     }
     let recycle_turns = file.recycle_turns.unwrap_or(DEFAULT_CLAUDE_RECYCLE_TURNS);
@@ -4156,7 +4231,7 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
     let max_tokens = file.max_tokens.unwrap_or(match backend {
         LlmBackend::MessagesApi => DEFAULT_LLM_MAX_TOKENS,
         LlmBackend::MetaGateway => DEFAULT_META_GATEWAY_MAX_TOKENS,
-        LlmBackend::ClaudeSession => DEFAULT_LLM_MAX_TOKENS,
+        LlmBackend::ClaudeSession | LlmBackend::MuseExec => DEFAULT_LLM_MAX_TOKENS,
     });
     if !(1..=4096).contains(&max_tokens) {
         return Err(invalid(
@@ -4211,6 +4286,7 @@ fn llm_config(file: FileLlm) -> Result<LlmConfig, ConfigError> {
         ca_bundle_file,
         extra_headers,
         claude_program,
+        muse_program,
         pool_size,
         recycle_turns,
         recycle_tokens,

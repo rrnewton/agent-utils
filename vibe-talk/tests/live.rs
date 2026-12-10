@@ -1231,6 +1231,7 @@ async fn a_stream_attaching_after_a_change_carries_the_standing_first() {
         max_tokens: vibe_talk::config::DEFAULT_META_GATEWAY_MAX_TOKENS,
         timeout_secs: 10,
         claude_program: "claude".to_owned(),
+        muse_program: "muse".to_owned(),
         pool_size: 1,
         recycle_turns: 1,
         recycle_tokens: 1,

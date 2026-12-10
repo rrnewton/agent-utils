@@ -837,6 +837,19 @@ enabled = true
 # recycle_turns = 50                               # recycle a session after this many turns
 # recycle_tokens = 100000                          # ... or this many reported tokens
 # effort = "low"                                   # optional --effort
+#
+# One isolated Muse harness process per call, through its public launcher, which
+# owns the gateway identity this service may not present itself (#2964). Tools off,
+# fresh context per call, no credential in this section:
+# [summaries.llm]
+# backend = "muse_exec"
+# model = "my-small-muse-model"                    # required; no model is built in
+# reasoning_effort = "low"                         # default; "minimal" is faster
+# pool_size = 2                                    # harness processes at once, 1-4
+# timeout_secs = 60                                # one call, harness start included
+# muse_program = "muse"                            # default: the public launcher
+# [summaries.llm.models]                           # chains, so a withdrawn preview
+# message = ["my-small-muse-model", "my-stable-muse-model"]  # model gives way
 
 [replay]
 # RESUMING A CONVERSATION ACROSS A HANG-UP. The vendor cannot resume a closed conversation, so

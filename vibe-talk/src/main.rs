@@ -721,6 +721,17 @@ async fn main() -> anyhow::Result<()> {
                 pool_size = llm.pool_size,
                 "summaries and thread names come from a warm persistent Claude session, with NO tools"
             ),
+            vibe_talk::config::LlmBackend::MuseExec => tracing::info!(
+                backend = llm.backend.as_str(),
+                model = %llm.model,
+                program = %llm.muse_program,
+                pool_size = llm.pool_size,
+                reasoning_effort = llm.reasoning_effort.as_str(),
+                timeout_secs = llm.timeout_secs,
+                "summaries and thread names come from one isolated Muse harness process \
+                 apiece, started through its launcher as a child of this service, with NO \
+                 tools; the launcher owns the gateway identity"
+            ),
             vibe_talk::config::LlmBackend::MetaGateway => tracing::info!(
                 backend = llm.backend.as_str(),
                 model = %llm.model,

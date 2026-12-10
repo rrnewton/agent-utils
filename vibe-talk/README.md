@@ -2481,16 +2481,56 @@ ca_bundle_file = "/path/to/private-root.pem"
 reasoning_effort = "low"                         # or "off" for a model that refuses the field
 ```
 
+### A Muse harness process (`muse_exec`)
+
+Where an AI gateway refuses inference from an identity with no agent attribute — whatever model
+is asked for — a service running as its operator cannot call it in process, and must not borrow an
+agent's certificate to try (`#2964 vibe-talk-summariser-gateway-403`). The public `muse` launcher
+is the sanctioned way in: it jails the harness and provisions its agent identity itself. This
+backend starts that launcher as a child of this service, once per call:
+
+```toml
+[summaries.llm]
+backend = "muse_exec"
+model = "my-small-muse-model"          # required: no model name is built in
+reasoning_effort = "low"               # the default; "minimal" is faster
+pool_size = 2                          # harness processes at once, 1-4
+timeout_secs = 60                      # one call, harness start included
+# muse_program = "muse"                # the public launcher, never a binary it starts
+
+[summaries.llm.models]                 # per-kind chains, as on the HTTP backends
+message = ["my-small-muse-model", "my-stable-muse-model"]
+thread_name = ["my-small-muse-model", "my-stable-muse-model"]
+side_agent = ["my-small-muse-model", "my-stable-muse-model"]
+```
+
+Each call is a fresh `muse exec` with the empty preset and every tool surface off — no shell, no
+writes, no web, no reminders, no questions back, no session log, and none of the operator's
+personal rules or skills — so one channel's fenced text can leak into no other summary, and a
+model offered no tool cannot call one. The prompt travels in a private file in an empty directory
+of its own, never in an argument a process listing would show. Fresh rather than warm on
+measurement: a warm host answered no faster than an isolated call and took fewer isolation
+settings. Expect seconds per summary, harness start included, where a direct gateway call takes
+about one; that is the compromise this backend is. A semaphore bounds the processes in flight, a
+call that outlives `timeout_secs` is ended with everything it started, and the fallback chain,
+cool-down and loud health are the shared ones, so a withdrawn preview model gives way to the next
+configured model instead of failing every row. Each answered call logs its kind, model, time and
+token counts, and no text. Discuss answers through the same tool-free call at medium effort, so
+the gateway backend's read-only Discuss tools are not available here. This server holds no gateway
+credential for this backend and refuses the HTTP backends' keys by name. One real call against
+synthetic text, only when asked: `VIBE_TALK_MUSE_SMOKE_MODEL=<model> cargo test --lib muse_exec --
+--ignored` from `vibe-talk/`.
+
 ### Every setting
 
 | Setting | Default | Notes |
 |---|---|---|
-| `backend` | `messages_api` | `messages_api` or `meta_gateway`; absent means `messages_api`, as before |
+| `backend` | `messages_api` | `messages_api`, `meta_gateway`, `claude_session` or `muse_exec`; absent means `messages_api`, as before |
 | `dialect` | `anthropic` | `messages_api` only: `anthropic` or `vertex` |
 | `base_url` | per dialect | `https://` only; plain `http://` is accepted for a loopback address (a local mock or sidecar). No credentials, query or fragment. **Required for `meta_gateway`** |
-| `model` | `claude-haiku-4-5` | letters, digits, `-`, `.`, `_`, `@`. Never taken from `summaries.model`. **Required for `meta_gateway`** (no default) |
+| `model` | `claude-haiku-4-5` | letters, digits, `-`, `.`, `_`, `@`. Never taken from `summaries.model`. **Required for `meta_gateway` and `muse_exec`** (no default) |
 | `models` | none | optional per-kind models (`#1324 per-kind-summarizer-model`): a `[summaries.llm.models]` table with any of `message`, `thread_name`, `digest`, `side_agent`; an absent kind uses `model`. Cache keys use the effective model per kind. On the ElevenLabs agent backend (maintained, first-class) there is no `[summaries.llm]` section: every kind is served by the one configured agent and thread naming is not offered |
-| `reasoning_effort` | `low` | `meta_gateway` only: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `off` (send no effort field, for a model that refuses one) |
+| `reasoning_effort` | `low` | `meta_gateway` and `muse_exec`: `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `off` (send no effort field, for a model that refuses one) |
 | `project`, `region` | — | Vertex only, and required there |
 | `api_key_file` | — | **required for `anthropic`**; on `vertex`, sent only when set; refused on `meta_gateway` |
 | `bearer_token_file` | — | Vertex only; re-read on every call |
@@ -2502,6 +2542,8 @@ reasoning_effort = "low"                         # or "off" for a model that ref
 | `timeout_secs` | `30` | per HTTP request, `1`–`600`; also how long, in all, a summary may wait for rate-limit slots |
 | `requests_per_minute` | `15` | client-side ceiling across summaries and thread names; at least `1` |
 | `burst` | `3` | calls that may go out back to back before the pace applies; at least `1` |
+| `muse_program` | `muse` | `muse_exec` only: the public launcher to start, never a binary it starts |
+| `pool_size` | `1` (`2` for `muse_exec`) | harness processes at once: `claude_session` 1–2 warm sessions, `muse_exec` 1–4 calls in flight |
 
 Every path must be absolute. **Secrets are only ever read from files or a command, at call time,
 and never logged**; writing `api_key` or `bearer_token` inline is refused at startup by name. Of
