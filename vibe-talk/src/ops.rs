@@ -5424,7 +5424,7 @@ fn span_start(value: Option<&str>) -> Result<Option<SpanStart>, OpError> {
 /// was dropped, `None` for none or for a step the read `/page` always made answered. A message
 /// whose id is not a snowflake cannot be resumed after, and is resumed past at the next
 /// millisecond, as every walk was before.
-fn resume_point(last: &Message, beyond: Option<i64>) -> Option<String> {
+pub(crate) fn resume_point(last: &Message, beyond: Option<i64>) -> Option<String> {
     let ms = message_ms(last)?;
     if beyond.is_some_and(|beyond| beyond > ms) || last.id.numeric().is_none() {
         return Some(crate::clock::iso_from_ms(ms + 1));

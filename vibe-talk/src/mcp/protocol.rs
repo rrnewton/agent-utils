@@ -945,6 +945,107 @@ async fn list_channels_text(state: &AppState) -> String {
     out
 }
 
+/// The hard ceiling on a `read_page`, `search` or `read_message` answer's final text, in bytes:
+/// header, untrusted-content notice and fences, messages, and any cut note all counted. The same
+/// size [`MAX_ACTIVITY_BYTES`] gives a catch-up, for the same reason: a speech model has to take
+/// the whole answer in before it may speak. An answer already within it is handed back exactly as
+/// it was rendered before this cap; only a longer one is re-rendered with what it kept, what it
+/// left out, and (where the tool has one) the cursor that reaches the rest.
+pub const MAX_TOOL_TEXT_BYTES: usize = 32 * 1024;
+
+/// `text`'s first `max` bytes at most, never splitting a character.
+fn char_cut(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// A header field (a channel's name, a query) held to `max` bytes in a capped answer, marked when
+/// it was shortened, so a long one cannot spend the budget the messages were capped to fit.
+fn bounded_field(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    format!("{}…", char_cut(text, max.saturating_sub('…'.len_utf8())))
+}
+
+/// Which of an answer's rendered lines a capped answer shows: `lines[start..end]`, and whether
+/// the one line shown was itself cut where the cap falls (only when no whole line fits). This is
+/// also the hook a later structured answer reads its shown messages from: the selection, not a
+/// re-parse of the text.
+struct ShownLines {
+    start: usize,
+    end: usize,
+    cut: bool,
+}
+
+impl ShownLines {
+    fn count(&self) -> usize {
+        self.end - self.start
+    }
+}
+
+/// Which end of the lines a capped answer keeps: the first (a walk forward, a newest-first
+/// search) or the last (a page stepping back, whose newest end is where the reader is).
+#[derive(Clone, Copy)]
+enum KeepLines {
+    First,
+    Last,
+}
+
+/// `header` plus as many whole `lines` from the kept end as fit [`MAX_TOOL_TEXT_BYTES`] with the
+/// fence around them, or — when not even the kept end's first line fits whole — that one line cut
+/// at a character boundary where the cap falls.
+///
+/// The header is built from the selection, so its counts, dropped number and cursor are the ones
+/// actually shown, and its own bytes are in the reckoning: a selection is accepted only with the
+/// header it will really carry. Lines arrive neutralized and newline-ended (as a catch-up's do),
+/// so fencing the kept ones neither grows them nor lets a cut forge a fence.
+fn capped_fenced_text(
+    lines: &[String],
+    keep: KeepLines,
+    header: impl Fn(&ShownLines) -> String,
+) -> String {
+    let fence = untrusted::NOTICE.len() + 2 * untrusted::FENCE.len() + 3;
+    let selection = |count: usize, cut: bool| match keep {
+        KeepLines::First => ShownLines {
+            start: 0,
+            end: count,
+            cut,
+        },
+        KeepLines::Last => ShownLines {
+            start: lines.len() - count,
+            end: lines.len(),
+            cut,
+        },
+    };
+    if lines.is_empty() {
+        let shown = selection(0, false);
+        return format!("{}{}", header(&shown), untrusted::fenced(""));
+    }
+    for count in (1..=lines.len()).rev() {
+        let shown = selection(count, false);
+        let head = header(&shown);
+        let body: usize = lines[shown.start..shown.end].iter().map(String::len).sum();
+        if head.len() + fence + body <= MAX_TOOL_TEXT_BYTES {
+            return format!(
+                "{head}{}",
+                untrusted::fenced(&lines[shown.start..shown.end].concat())
+            );
+        }
+    }
+    let shown = selection(1, true);
+    let head = header(&shown);
+    // One byte more than the fence: a cut line need not end in a newline, and `fenced` adds one.
+    let room = MAX_TOOL_TEXT_BYTES.saturating_sub(head.len() + fence + 1);
+    format!(
+        "{head}{}",
+        untrusted::fenced(char_cut(&lines[shown.start], room))
+    )
+}
+
 /// The first line of a digest, which is the sentence a model reads aloud as a count.
 ///
 /// It said `{n} message(s)` until `#62 message-count-accuracy`, and `n` was the FETCH WINDOW —
@@ -1036,6 +1137,105 @@ fn noise_note(noise: usize) -> String {
     }
 }
 
+/// What a capped page was asked for, so its cursor can be said in the same walk's terms.
+struct PageAsk<'a> {
+    /// A walk forward (`since`, or `hours`): the oldest end is kept. Otherwise the newest.
+    forward: bool,
+    /// Asked as `hours`, which stands alone: the way on is `since` alone, never `hours` again
+    /// (that would re-read this same window from a later now).
+    hours: bool,
+    /// The span's end, repeated beside a forward cursor so the next step stays inside it.
+    until: Option<&'a str>,
+    unread_only: bool,
+    /// The sentences the uncapped header would have carried after its count: noise left out, how
+    /// current a cached copy is, read messages hidden.
+    notes: &'a str,
+}
+
+/// A page whose whole rendering passed [`MAX_TOOL_TEXT_BYTES`], re-rendered within it.
+///
+/// Direction-aware: a walk forward keeps its oldest messages and a step back (or the newest page)
+/// its newest, whole lines while any fit. When messages were left out the cursor moves to the
+/// boundary actually shown — `before` the oldest shown, or a `since` resuming exactly after the
+/// newest shown ([`ops::resume_point`], so a message created in its millisecond is not lost) —
+/// never the page's own cursor, which would step over the messages this answer dropped. A page
+/// that shows everything it returned (only its header, or one oversize message, was cut) keeps
+/// the page's own way onward. The messages here are the page's after noise and read filtering, so
+/// a boundary cursor may re-read a filtered message beside it; it loses none that would be shown.
+fn capped_page_text(page: &ops::Page, lines: &[String], ask: &PageAsk<'_>) -> String {
+    let keep = if ask.forward {
+        KeepLines::First
+    } else {
+        KeepLines::Last
+    };
+    capped_fenced_text(lines, keep, |shown| {
+        let total = page.messages.len();
+        let dropped = total - shown.count();
+        let cut = if shown.cut {
+            " The one message shown is cut where the cap falls: only its beginning is below, and \
+             the rest of that message is not in this answer."
+        } else {
+            ""
+        };
+        let onward = if dropped == 0 {
+            page_onward(page)
+        } else if ask.forward {
+            match ops::resume_point(&page.messages[shown.end - 1], None) {
+                Some(since) => {
+                    let until = ask
+                        .until
+                        .map_or_else(String::new, |until| format!(" and until={until}"));
+                    let unread = if ask.unread_only {
+                        " and unread_only=true"
+                    } else {
+                        ""
+                    };
+                    let alone = if ask.hours {
+                        " Do not give hours again."
+                    } else {
+                        ""
+                    };
+                    format!(
+                        " There are more messages inside that span; call read_page again with \
+                         since={since}{until}{unread} to continue.{alone}"
+                    )
+                }
+                None => " No cursor can be given past the messages shown; ask for a narrower \
+                         span or a smaller limit."
+                    .to_owned(),
+            }
+        } else {
+            let unread = if ask.unread_only {
+                " and unread_only=true"
+            } else {
+                ""
+            };
+            format!(
+                " There are older messages beyond the ones shown; call read_page again with \
+                 before={}{unread} to step back.",
+                page.messages[shown.start].id
+            )
+        };
+        // A cursor is given exact or not at all; one too long to leave room for a message
+        // (no real id is) is not shortened into a cursor that names nothing.
+        let onward = if onward.len() > 1024 {
+            " No cursor can be given within this answer; ask for a smaller limit.".to_owned()
+        } else {
+            onward
+        };
+        format!(
+            "Page of {} (id {}): showing {} of {total} messages this page returned, oldest \
+             first; {dropped} {} left out to keep this answer within {MAX_TOOL_TEXT_BYTES} \
+             bytes. This is a PAGE, not the channel's total.{cut}{onward}{}\n",
+            bounded_field(page.channel.display_name(), 256),
+            bounded_field(page.channel.id.as_str(), 256),
+            shown.count(),
+            if ask.forward { "newer" } else { "older" },
+            bounded_field(ask.notes, 1024),
+        )
+    })
+}
+
 async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<String, OpError> {
     let channel_id = arg_id(args, "channel_id").unwrap_or_default();
     let before = arg_id(args, "before");
@@ -1099,28 +1299,74 @@ async fn run_page(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         }
     };
     // `#649 voice-agent-tools`: a page from the message cache says how current it is.
-    let header = match (&page.as_of, header.strip_suffix('\n')) {
-        (Some(as_of), Some(line)) => format!(
-            "{line} From this server's copy, as of {} ({}); a fresh read is running behind this \
-             answer.\n",
+    let copy = page.as_of.as_ref().map_or_else(String::new, |as_of| {
+        format!(
+            " From this server's copy, as of {} ({}); a fresh read is running behind this \
+             answer.",
             crate::clock::spoken(as_of, &state.config.timezone),
             crate::clock::instant_ms(as_of).map_or_else(
                 || "an earlier moment".to_owned(),
                 |at| age(cache_now_ms(state), at)
             )
-        ),
+        )
+    });
+    let header = match header.strip_suffix('\n') {
+        Some(line) if !copy.is_empty() => format!("{line}{copy}\n"),
         _ => header,
+    };
+    let hidden_note = if hidden > 0 {
+        format!(
+            " Only unread messages are shown: {hidden} on this page marked read on this server \
+             were left out."
+        )
+    } else {
+        String::new()
     };
     let header = match header.strip_suffix('\n') {
-        Some(line) if hidden > 0 && !page.messages.is_empty() => format!(
-            "{line} Only unread messages are shown: {hidden} on this page marked read on this \
-             server were left out.\n"
-        ),
+        Some(line) if hidden > 0 && !page.messages.is_empty() => {
+            format!("{line}{hidden_note}\n")
+        }
         _ => header,
     };
-    Ok(format!(
+    let owner = crate::owner::Owner::of(state);
+    let whole = format!(
         "{header}{}",
-        untrusted::render_for_model_read(&page.messages, &crate::owner::Owner::of(state), &read)
+        untrusted::render_for_model_read(&page.messages, &owner, &read)
+    );
+    if whole.len() <= MAX_TOOL_TEXT_BYTES {
+        return Ok(whole);
+    }
+    let lines: Vec<String> = page
+        .messages
+        .iter()
+        .map(|message| {
+            untrusted::neutralize(&untrusted::model_line_read(
+                message,
+                &owner,
+                None,
+                Some(read.contains(&message.id)),
+            ))
+        })
+        .collect();
+    let notes = format!("{}{copy}{hidden_note}", noise_note(noise));
+    // The span's end as this server read it (milliseconds), not the caller's spelling of it.
+    let until = until
+        .as_deref()
+        .and_then(crate::clock::instant_ms)
+        .map(crate::clock::iso_from_ms);
+    Ok(capped_page_text(
+        &page,
+        &lines,
+        &PageAsk {
+            forward: hours.is_some()
+                || since
+                    .as_deref()
+                    .is_some_and(|since| !since.trim().is_empty()),
+            hours: hours.is_some(),
+            until: until.as_deref(),
+            unread_only,
+            notes: &notes,
+        },
     ))
 }
 
@@ -1455,7 +1701,7 @@ fn digest_line(
 pub const MAX_ACTIVITY_BYTES: usize = 32 * 1024;
 
 /// The longest message text a `recent_activity` answer carries whole, in characters. A longer one
-/// is cut there and says that `read_message` has the rest, so one pasted log cannot crowd out every
+/// is cut there and says that `read_message` has more of it, so one pasted log cannot crowd out every
 /// other message. `#437 voice-full-text-catchup`.
 pub const MAX_ACTIVITY_MESSAGE_CHARS: usize = 2_000;
 
@@ -2039,6 +2285,113 @@ async fn run_find(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     Ok(format!("{header}{}", untrusted::fenced(&body)))
 }
 
+/// How much of a capped search answer its per-channel scope lines may take, in bytes. The rest are
+/// counted, not silently dropped: a server with hundreds of channels must not spend the whole
+/// answer saying how far back each was searched and show no hit.
+const MAX_SEARCH_SCOPE_BYTES: usize = 4 * 1024;
+
+/// A search whose whole rendering passed [`MAX_TOOL_TEXT_BYTES`], re-rendered within it: the
+/// newest hits whole, in their newest-first order, while any fit. This tool takes no cursor (the
+/// search underneath can resume below an instant, but no argument here carries one), so the
+/// header offers none — it says how many hits were dropped and to narrow the search, rather than
+/// implying a next call continues where this one stopped.
+fn capped_search_text(query: &str, lines: &[String], scopes: &[String]) -> String {
+    let mut scope_block = String::new();
+    let mut omitted = 0;
+    for line in scopes {
+        if scope_block.len() + line.len() <= MAX_SEARCH_SCOPE_BYTES {
+            scope_block.push_str(line);
+        } else {
+            omitted += 1;
+        }
+    }
+    if omitted > 0 {
+        scope_block.push_str(&format!(
+            "{omitted} more channel scope line(s) left out to keep this answer within \
+             {MAX_TOOL_TEXT_BYTES} bytes.\n"
+        ));
+    }
+    if lines.is_empty() {
+        scope_block.push_str("No hits in the window searched; absence here is not absence ever.\n");
+    }
+    capped_fenced_text(lines, KeepLines::First, |shown| {
+        let total = lines.len();
+        let dropped = total - shown.count();
+        let cut = if shown.cut {
+            " The one hit shown is cut where the cap falls: only its beginning is below, and the \
+             rest of that message is not in this answer."
+        } else {
+            ""
+        };
+        let onward = if dropped > 0 {
+            " This tool has no cursor for the hits left out, and calling it again repeats this \
+             answer; narrow the query, channel or dates to reach older hits."
+        } else {
+            ""
+        };
+        format!(
+            "Search for \"{}\": {total} hit(s), newest first; showing {} of {total}, {dropped} \
+             dropped to keep this answer within {MAX_TOOL_TEXT_BYTES} bytes.{cut}{onward}\n{scope_block}",
+            bounded_field(query, 512),
+            shown.count(),
+        )
+    })
+}
+
+/// One message as `read_message` answers it: exactly as rendered before the cap while that fits
+/// [`MAX_TOOL_TEXT_BYTES`], and otherwise its beginning, cut at a character boundary, with the
+/// cut said in this server's words OUTSIDE the fence. No offset or continuation is offered,
+/// because the tool takes none: the note says the rest is not in the answer and nothing here
+/// fetches it, so a model cannot present the beginning as the whole message or invent a way on.
+fn message_text(
+    info: &crate::model::ChannelInfo,
+    message: &crate::model::Message,
+    owner: &crate::owner::Owner,
+    read: &std::collections::HashSet<crate::model::MessageId>,
+) -> String {
+    let whole = format!(
+        "Message {} from {}:\n{}",
+        message.id.as_str(),
+        info.display_name(),
+        untrusted::render_for_model_read(std::slice::from_ref(message), owner, read)
+    );
+    if whole.len() <= MAX_TOOL_TEXT_BYTES {
+        return whole;
+    }
+    let header = format!(
+        "Message {} from {}:\n",
+        bounded_field(message.id.as_str(), 256),
+        bounded_field(info.display_name(), 256)
+    );
+    let line = untrusted::neutralize(&untrusted::model_line_read(
+        message,
+        owner,
+        None,
+        Some(read.contains(&message.id)),
+    ));
+    // Only the header was too long: the message itself fits whole under a shortened one.
+    let shortened = format!("{header}{}", untrusted::fenced(&line));
+    if shortened.len() <= MAX_TOOL_TEXT_BYTES {
+        return shortened;
+    }
+    let note = |shown: usize| {
+        format!(
+            "Cut by this server to keep this answer within {MAX_TOOL_TEXT_BYTES} bytes: showing \
+             the first {shown} of {} bytes of the message's rendered line. The rest is not in \
+             this answer, and this tool has no offset or continuation that fetches it; do not \
+             present this as the whole message.\n",
+            line.len()
+        )
+    };
+    let fence = untrusted::NOTICE.len() + 2 * untrusted::FENCE.len() + 3;
+    // Reckon the note at the widest shown count it could carry, and one byte for the newline
+    // `fenced` adds after a cut line, so the note as finally written still fits.
+    let room = MAX_TOOL_TEXT_BYTES
+        .saturating_sub(header.len() + fence + 1 + note(MAX_TOOL_TEXT_BYTES).len());
+    let shown = char_cut(&line, room);
+    format!("{header}{}{}", untrusted::fenced(shown), note(shown.len()))
+}
+
 /// `search` (`#1338 vibe-talk-search-cli`): the server's own copy, searched with the shared
 /// language, hits newest first with their permalinks; the scope lines say how far back each
 /// channel was searched, so a silent window is never handed over as the whole history.
@@ -2062,9 +2415,9 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
     )
     .await?;
     let owner = crate::owner::Owner::of(state);
-    let mut body = String::new();
+    let mut lines = Vec::new();
     for hit in &answer.hits {
-        body.push_str(&format!(
+        lines.push(format!(
             "[HIT | {} | {} | exact {} | {} {}{} | {}] {}\n",
             hit.id.as_str(),
             hit.spoken(),
@@ -2076,19 +2429,16 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
             untrusted::continued(&hit.content)
         ));
     }
-    let mut header = format!(
-        "Search for \"{query}\": {} hit(s), newest first.\n",
-        answer.hits.len()
-    );
+    let mut scopes = Vec::new();
     for scope in &answer.scopes {
         if scope.state != "searched" {
-            header.push_str(&format!(
+            scopes.push(format!(
                 "Not searched: {} ({}).\n",
                 scope.channel.display_name(),
                 scope.reason.unwrap_or("not_searched")
             ));
         } else if !scope.whole {
-            header.push_str(&format!(
+            scopes.push(format!(
                 "Searched {} back to {} (cached window only{}).\n",
                 scope.channel.display_name(),
                 scope
@@ -2102,10 +2452,23 @@ async fn run_search(state: &AppState, caller: Scope, args: &Value) -> Result<Str
             ));
         }
     }
+    let mut header = format!(
+        "Search for \"{query}\": {} hit(s), newest first.\n{}",
+        answer.hits.len(),
+        scopes.concat()
+    );
     if answer.hits.is_empty() {
         header.push_str("No hits in the window searched; absence here is not absence ever.\n");
     }
-    Ok(format!("{header}{}", untrusted::fenced(&body)))
+    let whole = format!("{header}{}", untrusted::fenced(&lines.concat()));
+    if whole.len() <= MAX_TOOL_TEXT_BYTES {
+        return Ok(whole);
+    }
+    let lines: Vec<String> = lines
+        .iter()
+        .map(|line| untrusted::neutralize(line))
+        .collect();
+    Ok(capped_search_text(&query, &lines, &scopes))
 }
 
 async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<String, OpError> {
@@ -2127,13 +2490,12 @@ async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
     {
         let info = ops::allowed_channel(state, &channel_id).await?;
         crate::cache_first::note(crate::cache_first::Source::CacheFirst);
-        let id = message.id.clone();
         let read = read_set(state, caller, &info.id, std::slice::from_ref(&message)).await;
-        return Ok(format!(
-            "Message {} from {}:\n{}",
-            id.as_str(),
-            info.display_name(),
-            untrusted::render_for_model_read(&[message], &crate::owner::Owner::of(state), &read)
+        return Ok(message_text(
+            &info,
+            &message,
+            &crate::owner::Owner::of(state),
+            &read,
         ));
     }
     let (info, message) = ops::message_by_id_scoped(
@@ -2145,13 +2507,12 @@ async fn run_read(state: &AppState, caller: Scope, args: &Value) -> Result<Strin
         thread_id.as_deref(),
     )
     .await?;
-    let id = message.id.clone();
     let read = read_set(state, caller, &info.id, std::slice::from_ref(&message)).await;
-    Ok(format!(
-        "Message {} from {}:\n{}",
-        id.as_str(),
-        info.display_name(),
-        untrusted::render_for_model_read(&[message], &crate::owner::Owner::of(state), &read)
+    Ok(message_text(
+        &info,
+        &message,
+        &crate::owner::Owner::of(state),
+        &read,
     ))
 }
 
@@ -3344,8 +3705,8 @@ mod tests {
         );
         assert!(
             text.contains(
-                "[cut here by this server: 516 more characters; read_message has the whole \
-                 message]"
+                "[cut here by this server: 516 more characters; read_message has more of it, \
+                 up to its own cap]"
             ) && !text.contains("TAIL-NEVER-SHOWN"),
             "{text}"
         );
@@ -3681,6 +4042,445 @@ mod discuss_tool_tests {
             fake.fetch_count(),
             before,
             "Discuss tools must not call the chat upstream"
+        );
+    }
+}
+
+#[cfg(test)]
+mod tool_cap_tests {
+    use super::*;
+    use crate::model::{ChannelId, ChannelInfo, Message, MessageId, UserId};
+
+    fn channel() -> ChannelInfo {
+        ChannelInfo {
+            id: ChannelId("111".to_owned()),
+            label: "lead team".to_owned(),
+            writable: true,
+            alias: None,
+            added: false,
+            provider: None,
+            write_source: None,
+        }
+    }
+
+    fn message(n: u64, content: String) -> Message {
+        // One millisecond apart, so a forward cursor is a real snowflake resume point.
+        let base = MessageId::at_time_ms(1_786_000_000_000)
+            .numeric()
+            .expect("snowflake");
+        Message {
+            edited_timestamp: None,
+            thread: None,
+            id: MessageId((base + (n << 22) + n).to_string()),
+            channel_id: ChannelId("111".to_owned()),
+            author: "ada".to_owned(),
+            author_id: UserId("2000000000000000001".to_owned()),
+            author_is_bot: false,
+            timestamp: "2026-08-18T12:00:00+00:00".to_owned(),
+            spoken_time: "08:00".to_owned(),
+            reply_to: None,
+            content,
+            spoken_content: String::new(),
+            content_html: String::new(),
+            noise: false,
+            labels: Vec::new(),
+            plain_labels: Vec::new(),
+            manual_labels: Vec::new(),
+            reactions: None,
+            heading: None,
+            mentions: Vec::new(),
+            upstream_url: None,
+            upstream_app_url: None,
+            op_key: None,
+            observed_ms: None,
+            sent_refs: Vec::new(),
+            sent_vestigial: false,
+        }
+    }
+
+    fn sized(n: u64, bytes: usize) -> Message {
+        message(n, format!("MSG-{n} {} END-{n}", "x".repeat(bytes)))
+    }
+
+    fn page(messages: Vec<Message>) -> ops::Page {
+        ops::Page {
+            channel: channel(),
+            limit: 99,
+            has_more: true,
+            next_before: messages.first().map(|m| m.id.clone()),
+            next_since: None,
+            as_of: None,
+            refresh_failed: None,
+            older_pending: false,
+            messages,
+        }
+    }
+
+    fn lines(page: &ops::Page) -> Vec<String> {
+        page.messages
+            .iter()
+            .map(|m| {
+                untrusted::neutralize(&untrusted::model_line_read(
+                    m,
+                    &crate::owner::Owner::nobody(),
+                    None,
+                    Some(false),
+                ))
+            })
+            .collect()
+    }
+
+    fn ask(forward: bool) -> PageAsk<'static> {
+        PageAsk {
+            forward,
+            hours: false,
+            until: None,
+            unread_only: false,
+            notes: "",
+        }
+    }
+
+    fn present(text: &str, count: u64) -> Vec<u64> {
+        (0..count)
+            .filter(|n| text.contains(&format!("MSG-{n} ")))
+            .collect()
+    }
+
+    #[test]
+    fn a_capped_page_stepping_back_keeps_whole_newest_lines_and_moves_its_cursor() {
+        let page = page((0..20).map(|n| sized(n, 4_000)).collect());
+        let text = capped_page_text(&page, &lines(&page), &ask(false));
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        let shown = present(&text, 20);
+        assert_eq!(shown.last(), Some(&19), "the newest is kept");
+        assert!(shown[0] > 0, "older messages were dropped: {shown:?}");
+        assert_eq!(
+            shown,
+            (shown[0]..20).collect::<Vec<_>>(),
+            "a suffix, no gaps"
+        );
+        for n in &shown {
+            assert!(text.contains(&format!("END-{n}")), "line {n} was cut");
+        }
+        assert!(
+            text.contains(&format!(
+                "showing {} of 20 messages this page returned, oldest first; {} older left out",
+                shown.len(),
+                20 - shown.len()
+            )),
+            "{}",
+            &text[..400]
+        );
+        assert!(
+            text.contains(&format!(
+                "before={} to step back",
+                page.messages[shown[0] as usize].id
+            )),
+            "the cursor is the oldest SHOWN, not the page's own: {}",
+            &text[..500]
+        );
+    }
+
+    #[test]
+    fn a_capped_page_forward_keeps_the_oldest_and_resumes_after_the_newest_shown() {
+        let page = page((0..20).map(|n| sized(n, 4_000)).collect());
+        let lines = lines(&page);
+        let until = "2026-08-19T00:00:00Z";
+        let text = capped_page_text(
+            &page,
+            &lines,
+            &PageAsk {
+                forward: true,
+                hours: false,
+                until: Some(until),
+                unread_only: true,
+                notes: " A note the uncapped header carried.",
+            },
+        );
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        let shown = present(&text, 20);
+        assert_eq!(shown, (0..shown.len() as u64).collect::<Vec<_>>());
+        assert!(shown.len() < 20);
+        let resume = ops::resume_point(&page.messages[shown.len() - 1], None).expect("resume");
+        assert!(
+            text.contains(&format!(
+                "since={resume} and until={until} and unread_only=true to continue"
+            )),
+            "{}",
+            &text[..600]
+        );
+        assert!(text.contains(&format!("{} newer left out", 20 - shown.len())));
+        assert!(text.contains("A note the uncapped header carried."));
+
+        // `hours` stands alone, so the way on is that same `since` with no hours beside it.
+        let text = capped_page_text(
+            &page,
+            &lines,
+            &PageAsk {
+                forward: true,
+                hours: true,
+                until: None,
+                unread_only: false,
+                notes: "",
+            },
+        );
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        assert!(
+            text.contains("Do not give hours again."),
+            "{}",
+            &text[..600]
+        );
+        assert!(!text.contains("until="), "{}", &text[..600]);
+    }
+
+    #[test]
+    fn one_oversize_message_is_cut_at_a_character_boundary_and_the_walk_moves_past_it() {
+        // Forward: the huge message is first. Back: it is newest. Either way it alone is shown,
+        // cut, and the cursor steps past it instead of offering the same page for ever.
+        let huge = |n| message(n, format!("MSG-{n} {} END-{n}", "é".repeat(60_000)));
+        let forward = page(vec![huge(0), sized(1, 10), sized(2, 10)]);
+        let text = capped_page_text(&forward, &lines(&forward), &ask(true));
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        assert!(text.contains("showing 1 of 3"), "{}", &text[..400]);
+        assert!(text.contains("cut where the cap falls"), "{}", &text[..400]);
+        assert!(!text.contains("END-0") && !text.contains("MSG-1 "));
+        let resume = ops::resume_point(&forward.messages[0], None).expect("resume");
+        assert!(
+            text.contains(&format!("since={resume}")),
+            "{}",
+            &text[..600]
+        );
+
+        let back = page(vec![sized(0, 10), sized(1, 10), huge(2)]);
+        let text = capped_page_text(&back, &lines(&back), &ask(false));
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        assert!(text.contains("showing 1 of 3"), "{}", &text[..400]);
+        assert!(text.contains("MSG-2 ") && !text.contains("MSG-1 "));
+        assert!(
+            text.contains(&format!("before={} to step back", back.messages[2].id)),
+            "{}",
+            &text[..600]
+        );
+    }
+
+    #[test]
+    fn a_capped_search_keeps_whole_newest_hits_counts_the_rest_and_offers_no_cursor() {
+        let lines: Vec<String> = (0..20)
+            .map(|n| format!("[HIT] MSG-{n} {} END-{n}\n", "x".repeat(4_000)))
+            .collect();
+        let scopes: Vec<String> = (0..200)
+            .map(|n| {
+                format!("Searched channel {n} back to the oldest held (cached window only).\n")
+            })
+            .collect();
+        let text = capped_search_text(&"é".repeat(2_000), &lines, &scopes);
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        let shown = present(&text, 20);
+        assert_eq!(shown, (0..shown.len() as u64).collect::<Vec<_>>());
+        assert!(!shown.is_empty() && shown.len() < 20, "{shown:?}");
+        for n in &shown {
+            assert!(text.contains(&format!("END-{n}\n")), "hit {n} was cut");
+        }
+        let head = &text[..text.find(untrusted::NOTICE).expect("fence notice")];
+        assert!(
+            head.contains(&format!(
+                "20 hit(s), newest first; showing {} of 20, {} dropped",
+                shown.len(),
+                20 - shown.len()
+            )),
+            "{head}"
+        );
+        assert!(head.contains("no cursor for the hits left out"), "{head}");
+        assert!(
+            head.contains("more channel scope line(s) left out"),
+            "{head}"
+        );
+        assert!(
+            !head.contains("since=") && !head.contains("before="),
+            "{head}"
+        );
+    }
+
+    #[test]
+    fn an_oversize_message_says_its_cut_outside_the_fence_with_no_continuation() {
+        let owner = crate::owner::Owner::nobody();
+        let read = std::collections::HashSet::new();
+        let huge = message(0, format!("start {} TAIL", "é".repeat(60_000)));
+        let text = message_text(&channel(), &huge, &owner, &read);
+        assert!(text.len() <= MAX_TOOL_TEXT_BYTES, "{}", text.len());
+        assert_eq!(text.matches(untrusted::FENCE).count(), 2);
+        assert!(!text.contains("TAIL"));
+        let (fenced, note) = text
+            .rsplit_once(&format!("{}\n", untrusted::FENCE))
+            .expect("closing fence");
+        assert!(fenced.contains("start "), "the beginning is the data shown");
+        let line = untrusted::neutralize(&untrusted::model_line_read(
+            &huge,
+            &owner,
+            None,
+            Some(false),
+        ));
+        let shown: usize = note
+            .split("showing the first ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect("bytes shown");
+        assert!(shown < line.len(), "{shown} of {}", line.len());
+        assert!(
+            note.contains(&format!(
+                "of {} bytes of the message's rendered line",
+                line.len()
+            )),
+            "{note}"
+        );
+        assert!(note.contains("no offset or continuation"), "{note}");
+        // The bytes said are the bytes fenced: the cut kept a character boundary.
+        let body = fenced
+            .rsplit_once(&format!("{}\n", untrusted::FENCE))
+            .expect("opening fence")
+            .1;
+        assert_eq!(body.trim_end_matches('\n').len(), shown);
+
+        // Within the cap, byte for byte what the tool rendered before it.
+        let small = message(1, "the mac runner is green".to_owned());
+        assert_eq!(
+            message_text(&channel(), &small, &owner, &read),
+            format!(
+                "Message {} from lead team:\n{}",
+                small.id,
+                untrusted::render_for_model_read(std::slice::from_ref(&small), &owner, &read)
+            )
+        );
+    }
+
+    /// The caps on the real dispatch path, and the cursor a capped page gives really reaching
+    /// the messages it dropped — in both directions.
+    #[tokio::test]
+    async fn capped_pages_and_messages_answer_within_the_cap_and_their_cursors_advance() {
+        use crate::testing::{self, READ_CHANNEL};
+        let (state, fake) = testing::state();
+        let channel = ChannelId(READ_CHANNEL.to_owned());
+        for n in 0..20 {
+            fake.seed(
+                &channel,
+                "ada",
+                &format!("MSG-{n} {} END-{n}", "x".repeat(4_000)),
+            );
+        }
+        let call = |tool: &str, arguments: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": { "name": tool, "arguments": arguments },
+            })
+        };
+        let text_of = |outcome: &Outcome| match outcome {
+            Outcome::Reply(response) | Outcome::Forbidden(response) => {
+                response.result.as_ref().expect("result")["content"][0]["text"]
+                    .as_str()
+                    .expect("text")
+                    .to_owned()
+            }
+            Outcome::Accepted => panic!("a tool call answers"),
+        };
+        let first = text_of(
+            &dispatch(
+                &state,
+                Scope::Read,
+                &call(
+                    "read_page",
+                    json!({ "channel_id": READ_CHANNEL, "limit": 20 }),
+                ),
+            )
+            .await,
+        );
+        assert!(first.len() <= MAX_TOOL_TEXT_BYTES, "{}", first.len());
+        let shown = present(&first, 20);
+        assert_eq!(shown.last(), Some(&19), "{shown:?}");
+        let before = first
+            .split("before=")
+            .nth(1)
+            .and_then(|rest| rest.split([' ', '.']).next())
+            .expect("a cursor")
+            .to_owned();
+        let next = text_of(
+            &dispatch(
+                &state,
+                Scope::Read,
+                &call(
+                    "read_page",
+                    json!({ "channel_id": READ_CHANNEL, "limit": 20, "before": before }),
+                ),
+            )
+            .await,
+        );
+        assert!(next.len() <= MAX_TOOL_TEXT_BYTES, "{}", next.len());
+        let older = present(&next, 20);
+        assert!(
+            older.last().is_some_and(|n| *n + 1 == shown[0]),
+            "the next step ends where the capped one began: {older:?} then {shown:?}"
+        );
+
+        // Forward, every seeded id in one millisecond: the resume point must name the message,
+        // or the rest of that millisecond is lost.
+        let forward = text_of(
+            &dispatch(
+                &state,
+                Scope::Read,
+                &call(
+                    "read_page",
+                    json!({
+                        "channel_id": READ_CHANNEL, "limit": 20,
+                        "since": "2020-01-01T00:00:00Z",
+                    }),
+                ),
+            )
+            .await,
+        );
+        assert!(forward.len() <= MAX_TOOL_TEXT_BYTES, "{}", forward.len());
+        let shown = present(&forward, 20);
+        assert_eq!(shown.first(), Some(&0), "{shown:?} {}", &forward[..400]);
+        let since = forward
+            .split("since=")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .expect("a resume point")
+            .to_owned();
+        let next = text_of(
+            &dispatch(
+                &state,
+                Scope::Read,
+                &call(
+                    "read_page",
+                    json!({ "channel_id": READ_CHANNEL, "limit": 20, "since": since }),
+                ),
+            )
+            .await,
+        );
+        assert!(next.len() <= MAX_TOOL_TEXT_BYTES, "{}", next.len());
+        assert_eq!(
+            present(&next, 20).first(),
+            shown.last().map(|n| n + 1).as_ref(),
+            "the next step starts at the first dropped message"
+        );
+
+        let huge = fake.seed(&channel, "ada", &"é".repeat(60_000));
+        let read = text_of(
+            &dispatch(
+                &state,
+                Scope::Read,
+                &call(
+                    "read_message",
+                    json!({ "channel_id": READ_CHANNEL, "message_id": huge.as_str() }),
+                ),
+            )
+            .await,
+        );
+        assert!(read.len() <= MAX_TOOL_TEXT_BYTES, "{}", read.len());
+        assert!(
+            read.contains("no offset or continuation"),
+            "{}",
+            &read[read.len() - 400..]
         );
     }
 }

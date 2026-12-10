@@ -304,8 +304,12 @@ pub fn tool_manifest_with_services(
         ToolDescriptor {
             name: "read_page",
             description: "Read further back than recent_activity reaches, or a particular \
-                          period, a page at a time: each message in full, oldest first within \
-                          the page. THE ANSWER IS A PAGE, NEVER A CHANNEL TOTAL: it says how many it \
+                          period, a page at a time: whole messages, oldest first within the \
+                          page, in an answer of at most 32768 bytes. When that cap leaves \
+                          messages out, the answer says how many of the page it shows and \
+                          gives the cursor that reaches the rest; one message too large to \
+                          fit at all is cut and the answer says so. THE ANSWER IS A PAGE, \
+                          NEVER A CHANNEL TOTAL: it says how many it \
                           returned and whether more remain. With no arguments beyond the channel \
                           you get the most recent page; to go further back, call it again with \
                           `before` set to the cursor the previous answer gave you. For the last \
@@ -403,7 +407,10 @@ pub fn tool_manifest_with_services(
                           page holds. The answer says how far back each channel was searched: \
                           only the cached window is searched, so no hits means no match in that \
                           window, not no match ever — say so rather than presenting silence as \
-                          the whole history. `#1338 vibe-talk-search-cli`; the shell twin is \
+                          the whole history. The answer is at most 32768 bytes: when that cap \
+                          drops older hits it says how many, and there is no cursor for them, \
+                          so narrow the query, channel or dates rather than calling it \
+                          again. `#1338 vibe-talk-search-cli`; the shell twin is \
                           `vibe-talk search`."
                 .to_owned(),
             method: "GET",
@@ -424,7 +431,10 @@ pub fn tool_manifest_with_services(
         },
         ToolDescriptor {
             name: "read_message",
-            description: "Read one known message in full, by its id. For a reply in a thread, \
+            description: "Read one known message by its id, in full unless it is too large \
+                          for an answer of at most 32768 bytes; then only its beginning is \
+                          shown, the answer says how many bytes of it that is, and there is \
+                          no continuation that fetches the rest. For a reply in a thread, \
                           also pass the thread id its line gave (| thread <thread id>) as \
                           thread_id. The result carries the author's <@author id> mention token, \
                           which is what a reply must contain to notify them, and two times: a \
@@ -1014,6 +1024,25 @@ mod tests {
             page.description
         );
         assert!(page.description.contains("whether more remain"));
+        // The answer cap is promised before the call, in each capped tool's own terms: a page
+        // gives the cursor on, a search has none, a message has no continuation.
+        assert!(page.description.contains("at most 32768 bytes"));
+        assert!(page
+            .description
+            .contains("gives the cursor that reaches the rest"));
+        assert!(!page.description.contains("each message in full"));
+        let described = |name: &str| {
+            manifest
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("{name} is offered"))
+                .description
+                .clone()
+        };
+        assert!(described("search").contains("at most 32768 bytes"));
+        assert!(described("search").contains("there is no cursor for them"));
+        assert!(described("read_message").contains("at most 32768 bytes"));
+        assert!(described("read_message").contains("no continuation that fetches the rest"));
 
         let count = manifest
             .iter()

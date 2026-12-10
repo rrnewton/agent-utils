@@ -198,7 +198,7 @@ pub fn one_line(text: &str) -> String {
 }
 
 /// `content`, or its first `max` characters and a note saying how many more there are and that
-/// `read_message` has all of it.
+/// `read_message` has more of it, up to that tool's own answer cap.
 fn cut_body(content: &str, max: Option<usize>) -> std::borrow::Cow<'_, str> {
     let Some(max) = max else {
         return content.into();
@@ -209,7 +209,7 @@ fn cut_body(content: &str, max: Option<usize>) -> std::borrow::Cow<'_, str> {
     }
     let kept: String = content.chars().take(max).collect();
     format!(
-        "{} [cut here by this server: {} more characters; read_message has the whole message]",
+        "{} [cut here by this server: {} more characters; read_message has more of it, up to its own cap]",
         kept.trim_end(),
         total - max
     )
