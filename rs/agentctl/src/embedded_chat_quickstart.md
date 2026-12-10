@@ -95,7 +95,7 @@ directory.
    maximum is 30 days (`max_grant_seconds`); `grant-limit` changes it in the
    existing state. Names require a directory-capable outbound helper; raw
    provider IDs work without one. For Slack, take an ID from
-   a message the bridge already delivered; a server-backed directory read
+   a message the bridge already delivered, or from the operator; a server-backed directory read
    is `#1695`, and no agent looks a person up against Slack directly
    (`#1698`). `--all-members` uses the
    helper to enumerate every configured channel and lists separate grants for

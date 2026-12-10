@@ -3,7 +3,7 @@
 use super::*;
 use crate::chat_runtime::SenderDirectory;
 
-const ID_HELP: &str = "Use authenticated provider sender IDs, from a delivered message or a helper supporting resolve_sender; a server-backed directory read is #1695, and no agent looks a person up against Slack directly (#1698).";
+const ID_HELP: &str = "Use authenticated provider sender IDs, from a delivered message, or from the operator, or a helper supporting resolve_sender; a server-backed directory read is #1695, and no agent looks a person up against Slack directly (#1698).";
 
 /// Grant explicit senders, or the current explicitly enumerated members of every configured
 /// channel, permission to create requests for a bounded duration.

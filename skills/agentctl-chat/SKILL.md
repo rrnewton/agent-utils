@@ -213,12 +213,18 @@ owner is talking to you directly; work the thread as your own.
 
 ## Reads go through vibe-talk or bridge state
 
-Never read Slack directly (`#1698`): a thread is `agentctl chat thread`,
-history and search are `vibe-talk search`, a shared file is
-`vibe-talk file --file-id=F… --channel-id=C… --output-path=DIR` (`#1697`),
-and a person is named by the ID a delivered message already carries until
-the server-backed directory read (`#1695`) lands. Write recipes stay only
-where the single-writer bridge keeps them.
+Never read Slack directly (`#1698`). Resolve the binary first (it is not
+assumed on `PATH`): `VT="${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}"`.
+One reader per recipe: a retained thread (allowed requests only) is
+`agentctl chat thread`; `"$VT" search` is the local message cache only — no
+server, no token, no permalink, and not complete history; `"$VT"
+search-server` asks the running server with the READ token from its
+configuration (pass `--config PATH` unless `$VIBE_TALK_CONFIG` or
+`./vibe-talk.toml` names it) and carries permalinks and scope lines; a shared
+file is `VT="${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}"; "$VT" file --file-id=F… --channel-id=C… --output-path=DIR` (`#1697`);
+and a person is named by the ID a delivered message already carries, or from
+the operator, until the server-backed directory read (`#1695`) lands. Write
+recipes stay only where the single-writer bridge keeps them.
 
 ## Find a prior discussion
 
@@ -228,12 +234,14 @@ conversation with the vibe-talk CLI and link the hits — do not reconstruct the
 from memory:
 
 ```sh
-vibe-talk search "deploy freeze"
-vibe-talk search "runner offline" --channel "lead team" --since 2026-10-30 --limit 20
+VT="${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}"; "$VT" search-server "deploy freeze" --config PATH
+"$VT" search-server "runner offline" --channel "lead team" --since 2026-10-30 --limit 20 --config PATH
 ```
 
-Run it where the server runs, with the server's `--config` and environment (the READ token
-and addresses come from that configuration; never print the token). Each hit line carries
+This is `search-server`, not the cache-only `search`: the channel must be
+configured in the running server, and `PATH` is that server's configuration
+(omit `--config` only when `$VIBE_TALK_CONFIG` or `./vibe-talk.toml` names
+it; the READ token and addresses come from it, never print the token). Each hit line carries
 the message's permalink in its own service and its vibe-talk deep link; quote those links
 in the reply.
 
@@ -254,11 +262,11 @@ The bridge also guards the habit: `thread 060`, `reply 060` or `per your 0060`
 naming a retained thread is rewritten to the linked tagged form and reported, and
 `(060)` is reported without being rewritten. Inside code fences and inline code,
 references stay literal, as written. The lines after the hits say how far back each channel was searched: search
-covers only what the server's cache holds, a recent window until full-history retention
+covers only what the running server's cache holds, not complete history until full-history retention
 lands, so when a channel's reach is partial, say so in the reply ("searched back to …;
 older discussion is outside the cached window") rather than presenting the hits as the
 whole history. `--json` gives the same hits structured. Full reference:
-`vibe-talk search --help`.
+`"$VT" search-server --help`.
 
 ## Do not
 

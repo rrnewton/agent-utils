@@ -7,7 +7,7 @@ This crate holds two executables for an `agentctl chat` bridge:
   `agentctl-chat-subscription` v1 on stdin/stdout and turns `message.created`
   events from one Slack channel into ordered, durably cursored requests. The
   event stream never carries a message with an attached file, so a periodic
-  rescan of the channel's history (`slack.message list`, every
+  rescan of the channel's history (through its own configured client, every
   `rescan_interval_seconds`, 90 by default) delivers the messages the stream
   missed, once, with each file's ID and download command in the request text.
   Relay channels may also be polled on their own faster cadence
@@ -42,13 +42,11 @@ model, and a recipe for running a separate bridge for one test agent are in
 ### Sender lookup and channel membership
 
 `agentctl chat grant` can resolve a unixname or email to the Slack user ID the
-bridge stores. The helper runs `slack.user describe --user=QUERY
---columns=user_id --output=json`. Raw Slack IDs (`U…` or `W…`) also work; find
-one in the person's Slack profile if directory lookup is unavailable.
+bridge stores, through its own configured client. Raw Slack IDs (`U…` or
+`W…`) also work, from a delivered message or from the operator.
 
-For `grant --all-members`, the helper uses `slack.conversation members
---channel-id=C… --limit=20 --columns=user_id --output=json` and follows every
-`--page-token`. It returns sorted, distinct IDs, never a wildcard. A person
+For `grant --all-members`, the helper lists the configured channel's members
+through its own configured client and follows every page. It returns sorted, distinct IDs, never a wildcard. A person
 joining later is not included. Every page must confirm complete source data,
 zero dropped rows, and consistent pagination; the helper refuses incomplete
 results, repeated page tokens, or more than 256 distinct members. All pages
@@ -82,7 +80,7 @@ The helper's guarded action is:
 {"version":1,"id":"<uuid>","action":"ensure_rejection","channel_id":"C…","message_id":"C…/messages/<ts>","sender_id":"U…","emoji":"❌"}
 ```
 
-Before each actual write it runs `slack.user describe --user=ID --columns=user_id,is_bot --output=json` and requires
+Before each actual write it looks the author up through its own configured client and requires
 that exact ID with boolean `is_bot=false`. Bot accounts, including the bridge's own U-prefixed
 bot user, and unknown or ambiguous account data cause no reaction. The helper returns
 `author_not_human`, `not_applied`, nonretryable for a fresh operation. Lookup errors also stop

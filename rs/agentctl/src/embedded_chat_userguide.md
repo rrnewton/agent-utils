@@ -3113,8 +3113,11 @@ has caught up (it has written a heartbeat, delivered an event or proved a
 position, or ten minutes have passed), the plugin lists the channel's top-level
 history from the last `rescan_window_seconds` (a day by default) with
 its own configured client, as the same member the tail runs as. That listing
-is the bridge's alone: an agent reads messages through `agentctl chat
-thread` or `vibe-talk search`, never against Slack (`#1698`). It also lists the replies of each thread in that history whose newest reply
+is the bridge's alone: an agent never reads against Slack (`#1698`).
+`agentctl chat thread` holds retained allowed requests only; `VT="${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}"; "$VT" search`
+is the local cache only (no server, token or permalink, not complete
+history), and `"$VT" search-server --config PATH` asks the running server
+(READ token, permalinks, configured channels only). It also lists the replies of each thread in that history whose newest reply
 it has not yet listed, and of each thread the stream carried a reply in during
 the last 30 minutes whose root is older than that history, and of each watched
 thread (below) whose root is older than that history. A thread whose

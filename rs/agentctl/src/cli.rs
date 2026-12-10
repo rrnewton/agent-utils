@@ -12115,8 +12115,18 @@ mod tests {
     #[test]
     fn embedded_chat_guides_teach_no_direct_slack_read() {
         // `#1698`: reads go through vibe-talk or bridge state; the bridge's own
-        // internal calls are described without an agent recipe to copy.
-        for guide in [crate::CHAT_USER_GUIDE, crate::CHAT_QUICKSTART] {
+        // internal calls are described without an agent recipe to copy. Only
+        // these agent-facing surfaces are guarded: the bridge's internal
+        // transport code (chat-subscription-slack src/, its cli.rs included)
+        // is explicitly exempt, as is the example's write recipe.
+        for guide in [
+            crate::CHAT_USER_GUIDE,
+            crate::CHAT_QUICKSTART,
+            include_str!("../../../skills/agentctl-chat/SKILL.md"),
+            include_str!("../../chat-subscription-slack/examples/slack_format_compare.rs"),
+            include_str!("../../chat-subscription-slack/README.md"),
+            include_str!("chat_service/sender_grants.rs"),
+        ] {
             for direct in [
                 "slack.user describe",
                 "slack.message list",
@@ -12126,7 +12136,8 @@ mod tests {
                 assert!(!guide.contains(direct), "a guide still teaches {direct:?}");
             }
         }
-        assert!(crate::CHAT_USER_GUIDE.contains("vibe-talk file --file-id="));
+        assert!(crate::CHAT_USER_GUIDE.contains("\"$VT\" file --file-id="));
+        assert!(crate::CHAT_USER_GUIDE.contains("search-server"));
         assert!(crate::CHAT_USER_GUIDE.contains("#1695"));
     }
 

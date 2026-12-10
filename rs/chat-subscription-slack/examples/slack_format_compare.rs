@@ -93,8 +93,10 @@ fn main() -> ExitCode {
              the vendor CLI's `slack.message send --channel-id={channel} --markdown=file://FILE --as=<APP>` and \
              with the converted mrkdwn from this harness's dry-run output via \
              `--slack-mrkdwn=file://-`, then read back with \
-             `vibe-talk search` against the running server (or the channel in \
-             vibe-talk itself; #1698, never a direct Slack read) and compare blank lines, tables, headings and links"
+             `VT=\"${{VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}}\"; \"$VT\" search-server 'QUERY' --config PATH` \
+             (only when the test channel is configured in that running server and PATH is its \
+             configuration; for an unconfigured test channel there is no live read-back, \
+             #1698, never a direct Slack read) and compare blank lines, tables, headings and links"
         );
         return ExitCode::from(2);
     }
