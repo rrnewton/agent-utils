@@ -2800,10 +2800,10 @@ async function warmChannelReopen(arrange = null, view = null) {
   return { page, data };
 }
 
-test("a reopen reads once its stream has attached, so an edit out of the tail costs no second read", async () => {
-  // Only a read begun after the attach answers for the stream's replay tail. Begun before it — at
-  // load, ahead of sign-in — an edit out of that tail waits on a read that cannot answer for it,
-  // and makes another: two reads of the newest page on nearly every reopen.
+test("`#3207`: a reopen reads at once, and an edit out of the tail costs exactly one replay read", async () => {
+  // The read no longer waits for the stream to attach: the ledger cannot let a read begun
+  // before attach answer for a tail mutation, so that mutation costs one cache-priced
+  // replay read — the stated price of not holding saved rows behind a slow stream.
   const { page, data } = await warmChannelReopen();
   await page.settle();
   assert.equal(page.streamOpens.length, 1, "the reopen never attached its live stream");
@@ -2814,12 +2814,12 @@ test("a reopen reads once its stream has attached, so an edit out of the tail co
     sseDelete("d1", CHANNEL.id, "203", { replayed: true, from_tail: true }));
   await page.settle();
   await page.settle();
-  assert.deepStrictEqual(readKinds(page), ["flat"], "an edit the reopen's read had already seen was read again");
+  assert.deepStrictEqual(readKinds(page), ["flat", "flat"], "a tail edit and delete did not cost exactly one replay read");
   // The adapter's catch-up edit may be newer than that read, so it still gets one.
   await deliver(page, page.stream(), sseUpdate("u2", edited, { replayed: true }));
   await page.settle();
   await page.settle();
-  assert.deepStrictEqual(readKinds(page), ["flat", "flat"], "a catch-up edit lost its read");
+  assert.deepStrictEqual(readKinds(page), ["flat", "flat", "flat"], "a catch-up edit lost its read");
 
   // As on a phone: the read is still on the wire when the burst lands.
   let reads = null;
@@ -2833,10 +2833,10 @@ test("a reopen reads once its stream has attached, so an edit out of the tail co
   await slow.settle();
   await slow.settle();
   await slow.settle();
-  assert.deepStrictEqual(readKinds(slow), ["flat"], "a tail edit during the reopen's read queued another");
+  assert.deepStrictEqual(readKinds(slow), ["flat", "flat"], "a tail edit during the reopen's read did not queue exactly one replay read");
 });
 
-test("a reopen on Main reads nothing more for a reply out of the tail, in a thread Main does not show", async () => {
+test("`#3207`: a reopen on Main reads once more for a reply out of the tail, in a thread Main does not show", async () => {
   const reply = message({ id: "250", content: "answered before the reload",
     thread: { ...threadData().messages[1].thread, is_root: false } });
   const { page, data } = await warmChannelReopen((p) => {
@@ -2848,18 +2848,15 @@ test("a reopen on Main reads nothing more for a reply out of the tail, in a thre
   await deliver(page, page.stream(), replayedFrames([data.messages[0], reply]));
   await page.settle();
   await page.settle();
-  assert.deepStrictEqual(readKinds(page), ["main"], "a reply the reopen's read had already seen was read again");
+  assert.deepStrictEqual(readKinds(page), ["main", "main"], "an unshown tail reply did not cost exactly one replay read");
   assert.equal(threadButton(rowShowing(page, "first thread root")).textContent, "2 replies");
   assert.ok(!shownIds(page).includes("250"), "a thread reply was dropped into Main");
 });
 
-test("a stream slow to attach holds a reopen's read back a few seconds, and a refused one not at all", async () => {
+test("`#3207`: a stream slow to attach holds a reopen's read back not at all, nor a refused one", async () => {
   const { page } = await warmChannelReopen((p) => {
     p.streamHeld = new Promise(() => {});
   });
-  assert.deepStrictEqual(readKinds(page), [], "the reopen read before its stream attached");
-  assert.equal(page.expireTimers(sourceConstant("LIVE_ATTACH_WAIT_MS")), 1, "nothing bounds the wait for the stream");
-  await page.settle();
   assert.deepStrictEqual(readKinds(page), ["flat"], "a stream that never answered held the reopen's read back");
 
   const { page: refused } = await warmChannelReopen((p) => {
@@ -4618,4 +4615,56 @@ test("`#355 provider-grouped-channels`: a channel of no service the server descr
   await page.settle();
   assert.equal(page.el("settings-service").value, "");
   assert.equal(String(page.el("settings-channel").value), stray.id);
+});
+
+test("`#3207`: a dated empty page over held-but-uncovered threaded rows keeps the DOM, and a later read covers it", async () => {
+  const page = await mainOnlyThreadPage();
+  const serve = page.timeline;
+  let dated = true;
+  page.timeline = async (path, options) => {
+    if (viewOf(path) === "flat" && dated) return json(200, timelineAnswer({ view: "flat", has_more: true,
+      next_before: null, refresh_failed: "This server holds nothing of this view yet; it is being read.",
+      as_of: new Date(page.clock()).toISOString() }));
+    return serve(path, options);
+  };
+  await pickThread(page, "flat");
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "203"], "dated-empty blanked held-but-uncovered rows");
+  dated = false;
+  await pickThread(page, "main");
+  await pickThread(page, "flat");
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"], "a poisoned cover kept the later read out");
+});
+
+test("`#3207`: a hung client config times out, the reopen read is paid, and no saved shell still gets the poll", async () => {
+  const timeout = sourceConstant("CHANNEL_READ_TIMEOUT_MS");
+  const first = newPage();
+  await signIn(first);
+  await showDiscord(first, [message({ id: "801", content: "kept" })]);
+  await first.setVisibility("hidden");
+  const page = reloadWith(first.storage, [message({ id: "802", content: "landed" })], (p) => {
+    p.onlineConfig = p.clientConfig;
+    p.clientConfig = () => new Promise(() => {});
+  });
+  await page.settle();
+  assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded client config");
+  await page.settle(); await page.settle();
+  assert.deepStrictEqual(readKinds(page), ["page"], "the reopen read was not paid after config timed out");
+  // No saved shell: nothing owed, so the non-refused branch itself must arm the poll.
+  const bare = newPage(new Map(), undefined, (p) => {
+    p.onlineConfig = p.clientConfig;
+    p.clientConfig = () => new Promise(() => {});
+  });
+  bare.el("api-token").value = "write-token-aaaaaaaaaaaaaaaa";
+  void bare.el("save-token").click();
+  await bare.settle();
+  assert.ok(bare.expireTimers(timeout) >= 1, "nothing bounded a bare client config");
+  await bare.settle(); await bare.settle();
+  bare.clientConfig = bare.onlineConfig;
+  const asked = bare.requests.filter((r) => r.includes("client-config")).length;
+  assert.ok(bare.expireTimers(DISCORD_POLL_MS) >= 1, "no poll was armed with no saved shell");
+  await bare.settle(); await bare.settle();
+  assert.ok(bare.requests.filter((r) => r.includes("client-config")).length > asked,
+    "the poll did not re-ask client config");
 });

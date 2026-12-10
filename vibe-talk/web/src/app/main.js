@@ -18,7 +18,7 @@ import {createGathering,
   searchQueryTree,
   searchSubject,} from "../core/search/index.ts";
 import {speechHoldFrom} from "../core/speech/index.ts";
-import {createConnectivity, createServerFacts, isSlowFailure, readableFailure} from "../core/api/index.ts";
+import {CHANNEL_READ_TIMEOUT_MS, createConnectivity, createServerFacts, isSlowFailure, readableFailure} from "../core/api/index.ts";
 import {channelPostsOnce, allReachesThread, createChannelDirectory, createChannelStore, createCopyOrder, createIdentities, createProviderFacts, createThreadPresence, createUnpackReads, exactReplyCount, heldNow, newerPage, refreshFailed, threadOf, timeOf, upsertThreadSummary} from "../core/channels/index.ts";
 import {createReadLedger} from "../core/annotations/index.ts";
 import {REOPENED_VIEWS, UI_STATE_CHARS, UI_STATE_KEY, UI_STATE_VERSION, createBackStack, createDeepLinks, createLayoutChoice, createLinkJumps, createNavigation, createUiState, createViewPlaces, createVisits, deepLinkQuery, visitKey} from "../core/navigation/index.ts";
@@ -1565,6 +1565,8 @@ const discussView = createDiscussView({
   clock: clockOnUse(),
   byId: (id) => el(id),
   api: (path, options) => api(path, options),
+  // `#3207`: preview/record GETs only; the model POSTs keep the bare api.
+  readWithin: (request) => within(CHANNEL_READ_TIMEOUT_MS, request),
   // No direct LLM summarizer, no Discuss: client-config's `discuss_available`,
   // held with the other server facts and read here only when drawn or pressed.
   discussAvailable: () => serverFacts.discussAvailable(),
@@ -5237,7 +5239,6 @@ const openingViewOwner = createOpeningView({
   replayStarted: () => replayLedger.started(),
   readEnteredChannel: (fresh) => readEnteredChannel(fresh),
   freshAt: () => loadState().freshAt,
-  whenLiveAttached: (pay) => whenLiveAttached(pay),
 });
 const { windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openingChannelView, openChannelView, holdChannelPlace, savedThreadSummary, viewOnScreen, saveUiState, returnToSavedPlace, reopenSavedView, payReopenRead, oweChannelRead, landOnChannel } = openingViewOwner;
 
@@ -5247,10 +5248,9 @@ const { windowItem, keepWindowItem, defaultChannelView, threadStillKnown, openin
  *
  * NOT READ AT LOAD, though the rows are drawn then. A read sent before `/client-config` answers
  * uses a token nobody has proved: refused, its failure lands over sign-in's own explanation of the
- * refusal and arms a poll behind the sign-in form. And a read sent before the live stream attaches
- * cannot answer for the stream's replay tail (`#43 replay-burst-double-read`): an edit out of that
- * tail — an agent's placeholder edited in place, on nearly every reopen — waits on it in vain, and
- * makes a second read of the same newest page.
+ * refusal and arms a poll behind the sign-in form. `#3207`: it no longer waits for the live
+ * stream either; a tail edit then costs one cache-priced replay read (the `#43` double read,
+ * now cheap), rather than saved rows behind a slow stream.
  */
 const reopenReadOwed = createReopenRead();
 
@@ -5411,7 +5411,9 @@ const threadList = createThreadList({
   closeSideThread: () => closeSideThread(),
   setLayout,
   paintCard: (row, choice, tally) => paintThreadCard(row, choice, /** @type {any} */ (tally)),
-  fetchTimeline: (path) => apiDecoded("TimelineResponse", path),
+  // `#3207`: side list and older threads timed once, here.
+  fetchTimeline: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("TimelineResponse", path, { signal })),
+  clock: clockOnUse(), streamAttached: () => liveFollow.attached(),
   foldTimelineDelta: (p, sent, view, thread) => foldTimelineDelta(/** @type {any} */ (p), sent, view, /** @type {any} */ (thread)),
   foldTimelinePage: (p, o, view, thread) => foldTimelinePage(/** @type {any} */ (p), o, view, /** @type {any} */ (thread)),
   isCursorRefusal,
@@ -6574,14 +6576,14 @@ const serverSearchCopy = createServerSearchCopy({
   query: () => searchField.query(),
   // `#2251`: the ask's floor — a thread view asks from the newest (`serverAskBelowMs`).
   oldestLoadedMs: () => serverAskBelowMs(),
-  fetchAnswer: (path) => apiDecoded("SearchResponse", path),
+  fetchAnswer: (path) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("SearchResponse", path, { signal })),
   renderServerSearch: () => renderServerSearch(),
   guardQuietly,
   cacheOpen: () => serverCacheBox.open(),
   tokenScope: () => serverFacts.tokenScope(),
-  prioritize: (channel) => apiDecoded("ChannelHistoryState",
-    `/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "POST" }),
-  fetchHistoryState: (channel) => apiDecoded("ChannelHistoryState", `/api/v1/channels/${encodeURIComponent(channel)}/history`),
+  prioritize: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState",
+    `/api/v1/channels/${encodeURIComponent(channel)}/history/prioritize`, { method: "POST", signal })),
+  fetchHistoryState: (channel) => within(CHANNEL_READ_TIMEOUT_MS, (signal) => apiDecoded("ChannelHistoryState", `/api/v1/channels/${encodeURIComponent(channel)}/history`, { signal })),
   scheduleServerSearch: () => scheduleServerSearch(),
   cardsOnScreen: () => cardsOnScreen(),
   inColumn,
@@ -6607,7 +6609,9 @@ const serverSearchCopy = createServerSearchCopy({
   canon: () => channelStore.current(),
   currentCanon: () => channelStore.current(),
   heldNow: (canon) => heldNow(/** @type {any} */ (canon)),
-  readTimeline: (path, options) => timelineReader.readTimeline(path, options),
+  // `#3207`: only the replies walk reads through this; Stop combined, not replaced.
+  readTimeline: (path, options) => within(CHANNEL_READ_TIMEOUT_MS,
+    (signal) => timelineReader.readTimeline(path, { signal }), null, null, /** @type {any} */ (options)?.signal ?? null),
   pageLimit: DISCORD_PAGE_LIMIT,
   newerPage,
   foldLateTimelinePage: (p, r) => foldLateTimelinePage(/** @type {any} */ (p), /** @type {any} */ (r)),
@@ -8153,10 +8157,8 @@ const { flyThreadCard, endCardFlightPart, endCardFlight } = cardFlightOwner;
 // fallback if that adapter or the browser's stream is interrupted. How long between those reads
 // (`DISCORD_POLL_MS`) is web/src/core/sync's.
 
-// `#195 send-resilience`. How long a read of the newest messages may take before the page stops
-// waiting and says the refresh failed. Above what a slow service ordinarily takes — ten to twelve
-// seconds, in the incident this was written for — and well inside the server's own fifty.
-const CHANNEL_READ_TIMEOUT_MS = 20000;
+// `#195 send-resilience` / `#3207`: the one read timeout is core/api's
+// `CHANNEL_READ_TIMEOUT_MS`, imported above and handed to views that may not name it.
 
 // --- not asking again while the server still reads (`remote-ops-audit` W7) -----------------------
 //
@@ -8282,7 +8284,7 @@ const timelineView = createTimelineView({
   queuePlaceUnplaced, heldMessage: (id) => liveStream.heldMessage(id), removedUpstream: (id) => removedUpstream(id), prepareSpeech: () => readAloudOwner().prepareSpeech(), guardQuietly: (fn) => guardQuietly(fn),
   settleReplays: (read, answer) => settleReplays(read, answer), setStatus,
   liveSeen: (channel) => liveEvents.seen(channel), liveNews: (channel) => liveEvents.news(channel),
-  readsAsked: () => readOrder.asked(), readOrderNow: () => readOrder.now(), sentNumberOf, refreshFailed, within,
+  readsAsked: () => readOrder.asked(), readOrderNow: () => readOrder.now(), sentNumberOf, refreshFailed, within, readTimeoutMs: CHANNEL_READ_TIMEOUT_MS,
   cancellation: { create: () => browserPorts().cancellation.create() },
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(), discordNode,
   // `#2276`: a landing's thread-card rebuild and row grouping, as the client debug mode's spans.
@@ -8596,8 +8598,7 @@ const renderResumeState = () => resumePreference.render();
 // URL is logged by every proxy it passes and lands in the browser's own history. So: `fetch`, a
 // reader over the response body, and about thirty lines of SSE parsing.
 
-// Where the reconnect delay lives (`LIVE_RETRY_MS`), so the suite can walk the page past it, and how
-// long a read waits for the stream to attach (`LIVE_ATTACH_WAIT_MS`), are web/src/core/sync's.
+// Where the reconnect delay lives (`LIVE_RETRY_MS`), so the suite can walk the page past it, is web/src/core/sync's.
 
 
 // How often the server reads the channel, how it delivers live updates, and whether the selected provider can
@@ -8606,7 +8607,7 @@ const renderResumeState = () => resumePreference.render();
 // say) is the server facts' (`ServerFacts.tokenScope`).
 /**
  * The stream the page follows — which channel, its generation, the last event id it saw, whether it is
- * attached and whether that attach resumed, the reads waiting for it, and the loop that reads it and
+ * attached and whether that attach resumed, and the loop that reads it and
  * retries: web/src/core/sync's (`createChannelFollow`, `#624 voice-page-modularity`). The request and
  * what each frame means are the page's.
  */
@@ -8633,7 +8634,7 @@ const liveState = createLiveState({
   deviceStorage: () => deviceStorage(), el, setStatus, renderChannelFreshness,
   connectionLive: () => connectionReadouts.live(), liveFollow,
 });
-const { RELAY_MAX_CHARS, RELAY_PREAMBLE, RELAY_FENCE_OPEN, RELAY_FENCE_CLOSE, RELAY_MODES, RELAY_COALESCE_MS, RELAY_KEY, relayMode, renderReadNew, chooseReadNew, renderLiveState, stopChannelStream, whenLiveAttached, startChannelStream } = liveState;
+const { RELAY_MAX_CHARS, RELAY_PREAMBLE, RELAY_FENCE_OPEN, RELAY_FENCE_CLOSE, RELAY_MODES, RELAY_COALESCE_MS, RELAY_KEY, relayMode, renderReadNew, chooseReadNew, renderLiveState, stopChannelStream, startChannelStream } = liveState;
 
 // One SSE frame, as fields (`parseEventFrame`), is web/src/core/sync's, with the reading
 // (`readEventStream`, `#624 voice-page-modularity`).
@@ -8697,7 +8698,7 @@ const liveStream = createLiveStream({
   watchAllAttached: () => watchAll.attached(),
   voiceCanSendText: () => voiceCall().canSendText(), relayMode,
   reportUnrelayed: (messages, reason) => voiceCall().reportUnrelayed(/** @type {any} */ (messages), /** @type {any} */ (reason)),
-  refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => timelineView.takeOlderEvent(event),
+  refreshServerSettings: async () => { await refreshServerSettings(); }, onSettingsFrame: (frame) => onSettingsFrame(frame), onOlderEvent: (event) => { timelineView.takeOlderEvent(event); threadList.takeOlderEvent(event); },
   onLabelsEvent: (event) => postFactoLabelsRef?.onLabelsEvent(/** @type {any} */ (event)),
   onThreadsEvent: (event) => threadList.takeThreadsEvent(event),
   onSummariesHealthEvent: (event) => summariesHealthRef?.(/** @type {any} */ (event)), hiddenNow: () => document.hidden,
@@ -9318,6 +9319,10 @@ summariesHealthRef = (event) => {
 // SETUP guide's config steps, a snippet to copy, and a Check again over the client-config path
 // sign-in itself uses. It configures nothing itself.
 /** @type {import("../view/shell/index.ts").Welcome} */
+/** `#3207`: client config timed like every read; a timeout is non-refused. */
+const readClientConfig = () => within(CHANNEL_READ_TIMEOUT_MS,
+  (signal) => apiDecoded("ClientConfigResponse", "/api/v1/client-config", { signal }));
+
 const welcome = createWelcome({
   el: (id) => el(id),
   showScreen: (name) => showScreen(name),
@@ -9348,7 +9353,7 @@ const welcome = createWelcome({
   },
   checkAgain: async () => {
     try {
-      applyClientConfig(await apiDecoded("ClientConfigResponse", "/api/v1/client-config"));
+      applyClientConfig(await readClientConfig());
       return channelDirectory.channels().length > 0;
     } catch (_error) {
       return false;
@@ -9370,7 +9375,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   field: (id) => /** @type {{value: string}} */ (/** @type {unknown} */ (el(id))),
   token: () => token(),
   signedOutByRename: () => signedOutByRename(),
-  config: () => apiDecoded("ClientConfigResponse", "/api/v1/client-config"),
+  config: () => readClientConfig(),
   applyClientConfig: (config) => { applyClientConfig(config); discussView.sync(); },
   forgetMessages: () => forgetMessages(),
   showError: (text) => showError(text),
@@ -9380,6 +9385,7 @@ const { signIn, saveToken, forgetToken, setTokenState, noTokenSentence } = creat
   loadFreshAt: () => loadState().freshAt,
   setChannelFreshness: (state) => setChannelFreshness(state),
   payReopenRead: () => payReopenRead(),
+  schedulePoll: () => scheduleDiscordPoll(),
   channelContextKey: () => channelContextKey(),
   threading: () => providerFacts.threading(),
   reconcileChannelSnapshot: (drawn) => reconcileChannelSnapshot(drawn),
@@ -9668,7 +9674,7 @@ const application = createApplication({
     // screen, with every saved row gone. `#18 offline-message-cache`.
     //
     // ...and up where the reader left it: on the channel, in their view, at their message. The
-    // view's one read waits for the proof, and for the live stream it starts (`payReopenRead`).
+    // view's one read waits for the proof only (`payReopenRead`, `#3207`).
     // `#189 restore-ui-state`.
     { name: "the opening screen", act: () => {
       if (devicePairing.code() !== null) {

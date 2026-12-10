@@ -2628,7 +2628,10 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
   }
 
   /** Read the scope's preview and offer its bound; no model is asked. */
-  function previewFor(scope: DiscussScope, attempt = 0, askedGeneration?: number): void {
+  function previewFor(scope: DiscussScope, attempt = 0, askedGeneration?: number, landed = false): void {
+    // `#3207`: `landed` is whether a preview of THIS opening has landed; a
+    // first preview that timed out and retries must still reset the bound
+    // (the previous scope's stands in the panel until one lands).
     // `#3202`: only the first attempt bumps the generation. A retry keeps
     // the opening's, so close, rescope and Summarize invalidate it and
     // the saved record read beside the opening is never discarded.
@@ -2649,7 +2652,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
         // have edited it while the page behind was fetched, and a covered
         // default stands for the same reason. Its count or start is read
         // over the grown unread set by `currentBound`.
-        if (attempt === 0 || boundOwner === null) {
+        if (!landed || boundOwner === null) {
           boundCount = preview.unread.length;
           boundStartMs = null;
           boundOwner = null;
@@ -2679,7 +2682,7 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
             DISCUSS_PREVIEW_RETRY_MAX_MS,
             DISCUSS_PREVIEW_RETRY_BASE_MS * 2 ** attempt,
           );
-          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked); }, delay);
+          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked, true); }, delay);
           return;
         }
         if (preview.window?.fetch_blocked === true) {
@@ -2696,7 +2699,17 @@ export function createDiscussPanel(deps: DiscussPanelDependencies): DiscussPanel
       },
       (error: unknown) => {
         if (asked !== generation || !isOpen()) return;
-        if (attempt > 0) {
+        // `#3207`: a timeout enters the same capped backoff as fetch_pending
+        // (same cap, stated: each attempt may also spend the read bound);
+        // HTTP errors stay terminal below. No clock: terminal words.
+        if ((error as { timedOut?: boolean })?.timedOut && deps.clock &&
+            attempt < DISCUSS_PREVIEW_MAX_RETRIES) {
+          const delay = Math.min(DISCUSS_PREVIEW_RETRY_MAX_MS,
+            DISCUSS_PREVIEW_RETRY_BASE_MS * 2 ** attempt);
+          deps.clock.setTimeout(() => { previewFor(scope, attempt + 1, asked, landed); }, delay);
+          return;
+        }
+        if (landed) {
           // What was held still stands; only the re-check failed.
           sayError("Older messages could not be checked again, so a summary covers what is held.");
           return;

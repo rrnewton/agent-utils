@@ -76,7 +76,6 @@ export interface OpeningViewDependencies {
   replayStarted(): unknown;
   readEnteredChannel(fresh: boolean): void;
   freshAt(): number;
-  whenLiveAttached(pay: () => void): void;
   columnWork(): { side(): boolean };
   messageCache(): { storedExactly(key: string, value: string): void };
 }
@@ -95,7 +94,7 @@ export interface OpeningView {
   saveUiState(): void;
   returnToSavedPlace(): void;
   reopenSavedView(): void;
-  payReopenRead(): void;
+  payReopenRead(): boolean;
   oweChannelRead(): void;
   landOnChannel(): void;
 }
@@ -449,26 +448,24 @@ export function createOpeningView(deps: OpeningViewDependencies): OpeningView {
   }
 
   /**
-   * Read what the reopen put on screen, once sign-in has answered: at once on a channel without
-   * threads, whose replay is not accounted for by read, and on one with threads when the live stream
-   * has attached. A refusal reads nothing, and leaves it owed to the token that replaces this one.
+   * Read what the reopen put on screen, once sign-in has answered, at once
+   * (`#3207`: no attach gate — the replay ledger queues exactly one
+   * cache-priced replay read for a tail mutation or unshown reply a read
+   * begun before attach cannot answer for, which is the stated price).
+   * A refusal reads nothing. Answers whether a read went out.
    */
-  function payReopenRead(): void {
+  function payReopenRead(): boolean {
     const owed = deps.reopenReadOwed().take();
-    if (!owed) return;
-    const pay = () => {
-      // Signed out while it waited: owed to the next sign-in, as after a refusal.
-      if (!deps.token()) {
-        deps.reopenReadOwed().keep(owed);
-        return;
-      }
-      if (deps.screens().view() !== "discord" || deps.replayStarted() !== owed.after) return;
-      // Merged into the rows the snapshot drew, keeping the reader's message, as a channel change
-      // does; with nothing drawn it is a first visit and settles on the newest.
-      deps.readEnteredChannel(deps.freshAt() > 0);
-    };
-    if (deps.providerFacts.threading()) deps.whenLiveAttached(pay);
-    else pay();
+    if (!owed) return false;
+    if (!deps.token()) {
+      deps.reopenReadOwed().keep(owed);
+      return false;
+    }
+    if (deps.screens().view() !== "discord" || deps.replayStarted() !== owed.after) return false;
+    // Merged into the rows the snapshot drew, keeping the reader's message, as a channel change
+    // does; with nothing drawn it is a first visit and settles on the newest.
+    deps.readEnteredChannel(deps.freshAt() > 0);
+    return true;
   }
 
   /**

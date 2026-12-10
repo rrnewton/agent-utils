@@ -7700,3 +7700,70 @@ async fn a_tool_page_carries_no_page_route_dating() {
     assert!(!wire.contains("refresh_failed"), "{wire}");
     assert!(!wire.contains("older_pending"), "{wire}");
 }
+
+// `#3207 vibe-talk-older-pending-client`: a `/page` behind read with a
+// copy publishes what it lands, served ids excluded, corrections for
+// the served rows — the writer emits no live events of its own.
+#[tokio::test]
+async fn a_page_behind_read_with_a_copy_publishes_new_rows_and_corrects_served_ones() {
+    // Cold dated-empty: every landed row is published once, in order.
+    let d = deployment("page-route-publish-cold").await;
+    let channel = ChannelId(READ_CHANNEL.to_owned());
+    let mut subscription = d.state.live.subscribe(&channel, None);
+    while subscription.receiver.try_recv().is_ok() {}
+    let held = d.chat.hold_next_fetch();
+    let body = ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN).await;
+    assert!(texts(&body).is_empty(), "{body}");
+    held.entered
+        .await
+        .expect("the behind read reached the provider");
+    held.release.send(()).expect("the read is still out");
+    let mut creates = Vec::new();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while creates.len() < 12 {
+            let live = subscription.receiver.recv().await.expect("a published row");
+            if live.kind == LiveKind::Create {
+                creates.push(live.message.id);
+            }
+        }
+    })
+    .await
+    .expect("the cold behind page published its rows");
+    assert_eq!(creates, d.ids, "rows in order, exactly once");
+
+    // Warm: a new upstream row publishes, a served row does not come
+    // back as a create, and its edit arrives as a correction.
+    let d = deployment("page-route-publish-warm").await;
+    forward_cursor(&d).await;
+    let fresh = d
+        .fake
+        .seed_at(&channel, "Ada", "message 12", T0 + 12 * MINUTE);
+    d.fake.edit(&d.ids[10], "message 10, corrected");
+    d.clock.advance(2 * HOUR);
+    let mut subscription = d.state.live.subscribe(&channel, None);
+    while subscription.receiver.try_recv().is_ok() {}
+    let held = d.chat.hold_next_fetch();
+    let body = ok(&d.state, &path(READ_CHANNEL, "/page?limit=50"), WRITE_TOKEN).await;
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    held.entered
+        .await
+        .expect("the behind read reached the provider");
+    held.release.send(()).expect("the read is still out");
+    let (mut created, mut corrected) = (Vec::new(), None::<String>);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while created.is_empty() || corrected.is_none() {
+            let live = subscription.receiver.recv().await.expect("a live event");
+            match live.kind {
+                LiveKind::Create => created.push(live.message.id),
+                LiveKind::Update if live.message.id == d.ids[10] => {
+                    corrected = Some(live.message.content.clone());
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the warm behind page published and corrected");
+    assert_eq!(created, [fresh], "served ids excluded");
+    assert_eq!(corrected.as_deref(), Some("message 10, corrected"));
+}

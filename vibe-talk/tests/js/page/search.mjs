@@ -4059,3 +4059,62 @@ test("`#2425` follow-up: with a date window wholly above what is loaded, the ste
   assert.equal(chip.textContent, `Search before ${day}`);
   assert.equal(chip.disabled, false);
 });
+
+test("`#3207`: hung search, history and replies reads time out into their existing failures", async () => {
+  const timeout = sourceConstant("CHANNEL_READ_TIMEOUT_MS");
+  { // Search route.
+    const page = await serverSearchPage();
+    page.serverSearch = () => new Promise(() => {});
+    await searchServer(page, "kestrel");
+    assert.equal(page.serverSearchCalls.length, 1);
+    assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded the search route");
+    await page.settle();
+    assert.match(page.el("server-line").textContent, /could not be searched/, "a hung search stayed loading");
+  }
+  { // History state poll re-arms; prioritize timeout fails the gathering line.
+    const page = await serverSearchPage();
+    page.serverSearch = async () => searchAnswer([], [searchedScope()]);
+    const state = { channel_id: CHANNEL.id, server_mode: "full", mode: "full", settable: true, messages: 300,
+      oldest_ms: Date.parse("2026-08-01T12:00:00Z"), walking: true, complete: false, cycle_pages: 3, queue_position: 0,
+      now_ms: Date.now() };
+    page.history.set(CHANNEL.id, state);
+    await searchServer(page, "kestrel");
+    await expandServer(page);
+    await page.el("search-further").click(); await page.settle();
+    page.historyHold = new Promise(() => {});
+    page.expireTimers(SEARCH_FURTHER_POLL_MS); await page.settle();
+    assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded the history state");
+    await page.settle();
+    assert.match(page.el("search-scope").textContent, /gathering older history: .*did not answer within/);
+    page.historyHold = null;
+    const looks = page.historyCalls.length;
+    page.expireTimers(SEARCH_FURTHER_POLL_MS); await page.settle();
+    assert.ok(page.historyCalls.length > looks, "the history poll did not re-arm after a timeout");
+  }
+  {
+    const page = await serverSearchPage();
+    page.serverSearch = async () => searchAnswer([], [searchedScope()]);
+    page.history.set(CHANNEL.id, { channel_id: CHANNEL.id, server_mode: "full", mode: "full", settable: true,
+      messages: 300, oldest_ms: Date.parse("2026-08-01T12:00:00Z"), walking: true, complete: false,
+      cycle_pages: 3, queue_position: 0, now_ms: Date.now() });
+    await searchServer(page, "kestrel");
+    await expandServer(page);
+    page.historyHold = new Promise(() => {});
+    void page.el("search-further").click(); await page.settle();
+    assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded prioritize");
+    await page.settle();
+    assert.match(page.el("search-scope").textContent, /gathering older history: .*did not answer within/);
+  }
+  { // Replies walk read; Stop-during-hung is the existing Stop case over the combined signal.
+    const { page } = await repliesPage();
+    await search(page, "engine");
+    await page.settle();
+    page.olderHold = searchHold();
+    void repliesControl(page).click();
+    await page.settle();
+    assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded the replies read");
+    await page.settle(); await settleWalk(page);
+    assert.equal(page.el("status").textContent, "Could not search further back — try again.");
+    assert.match(repliesControl(page).textContent, /^Search replies before /);
+  }
+});

@@ -38,6 +38,14 @@ export type ApiRequestError = Error & {
   body?: unknown;
 };
 
+/**
+ * `#195 send-resilience`, one figure since `#3207`: how long a read may run before the page
+ * stops waiting. Above what a slow service ordinarily takes, well inside the server's own
+ * bound; the server answers at once now, so a socket this old is a sick proxy. Views that
+ * may not name this package take it as a dependency.
+ */
+export const CHANNEL_READ_TIMEOUT_MS = 20000;
+
 /** What a caller may say about one request. */
 export interface ApiRequestOptions {
   method?: string;
@@ -77,6 +85,7 @@ export interface ServerApi {
     request: (signal: CancelSignal | undefined) => Promise<T>,
     abandoned?: ((answer: Promise<T>) => void) | null,
     cancellation?: Cancellation | null,
+    caller?: CancelSignal | null,
   ): Promise<T>;
 }
 
@@ -229,11 +238,20 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     request: (signal: CancelSignal | undefined) => Promise<T>,
     abandoned: ((answer: Promise<T>) => void) | null = null,
     cancellation: Cancellation | null = null,
+    caller: CancelSignal | null = null,
   ): Promise<T> {
     // `#3205`: the holder's own cancellation where one is given, so a preempting read can
     // abort a chain the timeout alone would have left on the wire for its late answer.
     // The timeout still aborts only where there is no abandoned handler, as before.
-    const controller = cancellation || (!abandoned ? ports.cancellation.create() : null);
+    // `#3207`: a caller signal (a search walk's Stop) is combined, never used as the
+    // controller: its abort reaches the wire at once, and the timeout aborts only this
+    // request's own controller, so a timed-out step is a failure, not a silent Stop.
+    const controller = cancellation || (!abandoned || caller ? ports.cancellation.create() : null);
+    const stopWire = (): void => { controller?.abort(); };
+    if (caller && controller) {
+      if (caller.aborted) controller.abort();
+      else caller.addEventListener?.("abort", stopWire);
+    }
     let timer: TimerHandle | null = null;
     let gaveUp = false;
     const late = new Promise<never>((_resolve, reject) => {
@@ -256,6 +274,7 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
       throw error;
     } finally {
       if (timer !== null) ports.clock.clearTimeout(timer);
+      caller?.removeEventListener?.("abort", stopWire);
     }
   }
 

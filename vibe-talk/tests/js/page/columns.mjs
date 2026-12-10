@@ -3544,3 +3544,21 @@ test("`#298 thread-card-header`: from the thread list, the card moves up across 
     find: "    const from = deps.threadListOnScreen() ? deps.cardFlightStart(String(id)) : null;\n", replace: "    const from = null;\n" }]));
   assert.equal(still.page.el("thread-card").hasAttribute("data-flying"), false, "the negative control moved the card anyway");
 });
+
+test("`#3207`: a hung thread-list read times out once, with no blip retry, and the next poll lands", async () => {
+  const { page, server } = await twoColumnServer();
+  server.hold = { respond: (path) => (viewOf(path) === "threads" ? new Promise(() => {}) : server.answer(path)) };
+  page.setClock(page.clock() + THREAD_DIRECTORY_REFRESH_MS + 1000);
+  const calls = page.timelineCalls.length;
+  await pollOnce(page);
+  assert.equal(page.timelineCalls.slice(calls).filter((c) => viewOf(c) === "threads").length, 1);
+  assert.ok(page.expireTimers(sourceConstant("CHANNEL_READ_TIMEOUT_MS")) >= 1, "nothing bounded the side list");
+  await page.settle(); await page.settle();
+  assert.equal(page.timelineCalls.slice(calls).filter((c) => viewOf(c) === "threads").length, 1,
+    "a timeout got the blip retry");
+  assert.equal(page.el("side-freshness").hidden, false, "the timeout was not said");
+  assert.ok(cardIds(page).length > 0, "the timeout took the cards");
+  server.hold = null;
+  await pollOnce(page);
+  assert.equal(page.el("side-freshness").hidden, true, "the next poll did not land");
+});

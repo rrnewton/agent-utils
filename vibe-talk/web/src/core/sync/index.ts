@@ -29,7 +29,7 @@ export { createLiveEvents } from "./live.ts";
 export type { LiveEvents } from "./live.ts";
 export { createAbandonedReads } from "./abandoned.ts";
 export type { AbandonedRead, AbandonedReads, AbandonedReadsDependencies, AbandonedStore, HeldOptions } from "./abandoned.ts";
-export { LIVE_ATTACH_WAIT_MS, createChannelFollow } from "./follow.ts";
+export { createChannelFollow } from "./follow.ts";
 export type { ChannelFollow, ChannelFollowDependencies, StreamResponse } from "./follow.ts";
 export { LIVE_HIDDEN_CLOSE_MS, createHiddenStream } from "./hidden.ts";
 export type { HiddenResume, HiddenStream, HiddenStreamDependencies } from "./hidden.ts";

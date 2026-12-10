@@ -3630,3 +3630,53 @@ test("split: on a phone's half sheet a Latest pair collapses the timeline by def
     else globalThis.getComputedStyle = savedStyle;
   }
 });
+
+test("catchup: a preview timeout enters the capped backoff, a landed bound is not cleared, and only the GETs are timed (#3207)", async () => {
+  const timedOut = () => Object.assign(new Error("Discord did not answer within 20 seconds."), { timedOut: true });
+  { // First preview (channel scope too) times out, then lands with its own bound.
+    const fx = fixture();
+    let calls = 0;
+    fx.deps.catchupPreview = () => { calls += 1; return calls === 1 ? Promise.reject(timedOut()) : Promise.resolve(preview()); };
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls(); view.open(); await flush();
+      assert.deepEqual(fx.timers.map((t) => t.ms), [1000], "a timeout was terminal");
+      fx.timers.shift().run(); await flush();
+      assert.equal(calls, 2);
+      assert.equal(fx.els["discuss-count"].value, "2");
+      assert.equal(fx.els["discuss-status"].textContent, "2 unread ready.");
+    } finally { fx.restore(); }
+  }
+  { // HTTP error stays terminal.
+    const fx = fixture();
+    fx.deps.catchupPreview = () => Promise.reject(new Error("HTTP 502 chat_error: down"));
+    try {
+      const view = createDiscussView(fx.deps);
+      view.mountControls(); view.open(); await flush();
+      assert.deepEqual(fx.timers, []);
+    } finally { fx.restore(); }
+  }
+  { // Wiring: preview+record through readWithin with the signal; the POST never.
+    const fx = fixture();
+    const deps = { ...fx.deps };
+    delete deps.catchupPost; delete deps.catchupPreview; delete deps.catchupRecord;
+    const apiCalls = []; const wrapped = [];
+    deps.readWithin = (request) => { const c = new AbortController(); wrapped.push(c.signal); return request(c.signal); };
+    deps.api = (path, options) => {
+      apiCalls.push({ path, options });
+      if (path.includes("/catchup/preview")) return Promise.resolve(preview());
+      if (path.includes("/catchup/record")) return Promise.resolve({ exists: false, current_summary: null, timeline: [], staleness: null });
+      return Promise.resolve(answer());
+    };
+    try {
+      const view = createDiscussView(deps);
+      view.mountControls(); view.open(); await flush();
+      click(fx.els["discuss-summarize"]); await flush();
+      const gets = apiCalls.filter((c) => c.options.method === "GET");
+      assert.ok(gets.length >= 2 && gets.some((c) => c.path.includes("/preview")) && gets.some((c) => c.path.includes("/record")));
+      assert.ok(gets.every((c) => wrapped.includes(c.options.signal)), "a GET was not timed");
+      assert.ok(apiCalls.filter((c) => c.options.method === "POST").every((c) => !c.options.signal),
+        "a model POST got the read timeout");
+    } finally { fx.restore(); }
+  }
+});

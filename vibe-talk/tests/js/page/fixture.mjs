@@ -4649,6 +4649,7 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
         const id = decodeURIComponent(historyPath[1]);
         const bump = historyPath[2] === "/prioritize";
         page.historyCalls.push(`${method} ${id}${bump ? " prioritize" : ""} ${(options && options.body) || ""}`.trim());
+        if (page.historyHold) await page.historyHold;
         if (page.historyFailure) {
           const { status, error, detail } = page.historyFailure;
           return json(status, { error, detail });
@@ -6593,11 +6594,6 @@ const TUNING_BANDS = {
     "how long a hidden page with no call keeps its live stream. Under half a minute a glance at " +
     "another app closes and reopens it, and comes back to a pill without 'Live' while it does; past " +
     "ten minutes a phone in a pocket has its radio woken every fifteen seconds for that long"],
-  LIVE_ATTACH_WAIT_MS: [1000, 10000,
-    "how long a reopen's read waits for the live stream to attach. Under a second an ordinary " +
-    "phone connection has not answered yet, and an edit out of the replay tail costs a second " +
-    "read of the newest page; past ten seconds a proxy that holds the stream back leaves the " +
-    "reader looking at saved rows long after the server could have said what changed"],
   SUMMARY_IN_FLIGHT: [1, 3,
     "how many summary requests may be on the wire at once (`#564 message-summary-toggle`). Zero asks " +
     "nothing; past three a screenful outruns the server's burst of model calls and its rate limit " +

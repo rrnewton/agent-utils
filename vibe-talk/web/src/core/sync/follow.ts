@@ -2,7 +2,7 @@
 // page-energy-profile`, `#337 voice-relay-silent`; `#624 voice-page-modularity`, moved from the legacy
 // script into core/sync). The one owner of the stream the page follows: which channel, its generation,
 // the last event id it saw, whether the response body is open and whether that attach resumed from a
-// cursor, the reads waiting for it to attach, and the loop that reads it and retries. What a frame
+// cursor, and the loop that reads it and retries (`#3207`: no read waits for attach). What a frame
 // means, what Settings says about live updates, and the request itself are the page's. Why the stream is
 // read with `fetch` and not `EventSource`, and what the server does with `Last-Event-ID`, is told where
 // the legacy script opens the section.
@@ -11,13 +11,6 @@ import type { ClockPort } from "../../ports/index.ts";
 import { readEventStream } from "./events.ts";
 import type { ByteReader, EventFrame, TextChunkDecoder } from "./events.ts";
 import { LIVE_RETRY_MS, createStreamGeneration } from "./streams.ts";
-
-/**
- * The longest a read waits for the stream to attach (`whenAttached`). The server answers a
- * stream as soon as it has subscribed it, so on an ordinary connection this is one round trip; a
- * proxy that holds a streaming response back costs the reader this much of saved rows, no more.
- */
-const LIVE_ATTACH_WAIT_MS = 3000;
 
 /** The stream's response, as far as following it reads it. */
 export interface StreamResponse {
@@ -58,11 +51,6 @@ export interface ChannelFollow {
   start(channelId: string | null, resumeFrom?: string | null): void;
   /** Stop following whatever is being followed. Idempotent. */
   stop(): void;
-  /**
-   * Run `then` once the stream being followed has attached — or failed, or ended, or not answered in
-   * `LIVE_ATTACH_WAIT_MS` — and at once when it already has, or nothing is being followed.
-   */
-  whenAttached(then: () => void): void;
   /** The channel the stream is following, or null when nothing is attached. */
   channel(): string | null;
   /** The last `id:` this page saw, or null. */
@@ -95,20 +83,12 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
   /** Whether the channel stream's attach now open resumed from a cursor. `#337 voice-relay-silent`. */
   let liveAttachResumed = false;
 
-  /** Reads waiting for the stream to attach, each to be run once. */
-  const liveAttachWaiters = new Set<() => void>();
-
   function stopChannelStream(): void {
     liveGeneration.bump();
     liveChannel = null;
     liveAttached = false;
     liveLastEventId = null;
     deps.changed();
-  }
-
-  /** The stream attached, or will not for now: nothing waits on it any longer. */
-  function releaseLiveAttachWaiters(): void {
-    for (const waiter of [...liveAttachWaiters]) waiter();
   }
 
   /**
@@ -135,8 +115,6 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
       }
       liveAttached = false;
       deps.changed();
-      // Refused, or gone: a read held for the attach is not held through the retry delay as well.
-      releaseLiveAttachWaiters();
       const resumed = await liveRetryDelay(generation);
       if (!resumed) {
         return;
@@ -175,7 +153,6 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
     // The server subscribed this stream before it answered, so its replay tail is everything a read
     // begun from here on will see.
     deps.attached();
-    releaseLiveAttachWaiters();
     await readEventStream(reader, () => generation === liveGeneration.current(), onStreamFrame, deps.decoder());
   }
 
@@ -213,19 +190,6 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
       deps.guard(() => followChannel(channelId, generation));
     },
     stop: stopChannelStream,
-    whenAttached(then) {
-      if (liveChannel === null || liveAttached) {
-        then();
-        return;
-      }
-      const waiter = (): void => {
-        liveAttachWaiters.delete(waiter);
-        deps.clock.clearTimeout(timer);
-        then();
-      };
-      const timer = deps.clock.setTimeout(waiter, LIVE_ATTACH_WAIT_MS);
-      liveAttachWaiters.add(waiter);
-    },
     channel: () => liveChannel,
     lastEventId: () => liveLastEventId,
     attached: () => liveAttached,
@@ -234,5 +198,3 @@ export function createChannelFollow(deps: ChannelFollowDependencies): ChannelFol
   };
 }
 
-// What the page and the tests use of it.
-export { LIVE_ATTACH_WAIT_MS };

@@ -44,6 +44,7 @@ function fakeDeps(overrides = {}) {
       staleAsOf: () => null,
     },
     timelineDeltaPages: 4,
+    readTimeoutMs: 20000,
     isCursorRefusal: () => false,
     abandonedReads: { held: () => false, holdKey: () => "k", abandon: () => {} },
     channelReads: { claim: () => true, cursorOwed: () => false, oweCursor: () => {}, queued: () => false, payCursor: () => {} },

@@ -6,7 +6,7 @@
 export { createApplication, createKeyboardComposition, createServerAccess, createPageGuards } from "../app/index.ts";
 export { createGathering, createOpenedGaps, createParsedQueries, createRepliesWalk, createSearchField, createSearchHistory, createServerSearch, searchDateValue, searchFold, searchQueryDateBounds, searchQueryExpandLabels, searchQueryMatches, searchQueryTree, searchSubject } from "../core/search/index.ts";
 export { speechHoldFrom } from "../core/speech/index.ts";
-export { createConnectivity, createServerFacts, isSlowFailure, readableFailure } from "../core/api/index.ts";
+export { CHANNEL_READ_TIMEOUT_MS, createConnectivity, createServerFacts, isSlowFailure, readableFailure } from "../core/api/index.ts";
 export { channelPostsOnce, allReachesThread, createChannelDirectory, createChannelStore, createCopyOrder, createIdentities, createProviderFacts, createThreadPresence, createUnpackReads, exactReplyCount, heldNow, newerPage, refreshFailed, threadOf, timeOf, upsertThreadSummary } from "../core/channels/index.ts";
 export { createReadLedger } from "../core/annotations/index.ts";
 export { REOPENED_VIEWS, UI_STATE_CHARS, UI_STATE_KEY, UI_STATE_VERSION, createBackStack, createDeepLinks, createLayoutChoice, createLinkJumps, createNavigation, createUiState, createViewPlaces, createVisits, deepLinkQuery, visitKey } from "../core/navigation/index.ts";

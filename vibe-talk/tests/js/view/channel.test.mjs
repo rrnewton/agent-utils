@@ -3908,8 +3908,7 @@ test("`#624 voice-page-modularity`: the relay mode is read, drawn and switched f
     setStatus: (text) => status.push(text),
     renderChannelFreshness: () => calls.push("fresh"),
     connectionLive: () => calls.push("live"),
-    liveFollow: { start: (id, from) => calls.push(["start", id, from]), stop: () => calls.push("stop"),
-      whenAttached: (then) => { calls.push("wait"); then(); } },
+    liveFollow: { start: (id, from) => calls.push(["start", id, from]), stop: () => calls.push("stop") },
   });
   assert.equal(owner.relayMode(), "gist", "an absent choice did not fall through to the default");
   stored.set(owner.RELAY_KEY, "off");
@@ -3924,9 +3923,8 @@ test("`#624 voice-page-modularity`: the relay mode is read, drawn and switched f
   assert.deepStrictEqual(status, ["New messages: read out in full during a call"]);
   owner.renderLiveState();
   owner.startChannelStream("c1");
-  owner.whenLiveAttached(() => calls.push("then"));
   owner.stopChannelStream();
-  assert.deepStrictEqual(calls, ["fresh", "live", ["start", "c1", null], "wait", "then", "stop"]);
+  assert.deepStrictEqual(calls, ["fresh", "live", ["start", "c1", null], "stop"]);
 });
 
 test("`#624 voice-page-modularity`: Done's state, saving wait and refused-write settle, from the module alone", async () => {
@@ -4724,7 +4722,6 @@ test("`#624 voice-page-modularity`: a reopen enters the saved view and pays its 
     replayStarted: () => 7,
     readEnteredChannel: (fresh) => record.push(`read=${fresh}`),
     freshAt: () => state.freshAt,
-    whenLiveAttached: (pay) => pay(),
   });
   owner.reopenSavedView();
   assert.deepStrictEqual(record, ["settle", "show=discord", "owe"],

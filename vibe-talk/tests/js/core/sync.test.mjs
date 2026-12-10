@@ -195,8 +195,7 @@ test("`#624 voice-page-modularity`: which read a refresh makes, and how fresh it
 });
 
 test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps its cursor, retries, and stops", async () => {
-  const { createChannelFollow, LIVE_ATTACH_WAIT_MS, LIVE_RETRY_MS } = SYNC;
-  assert.equal(LIVE_ATTACH_WAIT_MS, 3000);
+  const { createChannelFollow, LIVE_RETRY_MS } = SYNC;
   const timers = new Map();
   let next = 0;
   const clock = {
@@ -241,20 +240,14 @@ test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps
       }) } },
     };
   };
-  // Nothing followed: a wait runs at once.
-  let ran = 0;
-  follow.whenAttached(() => { ran += 1; });
-  assert.equal(ran, 1);
   // Off on the server: nothing attaches, and Settings is told.
   delivery = "off";
   follow.start("42");
   assert.deepStrictEqual([follow.channel(), opened.length, said.slice(-1)[0]], [null, 0, "changed"]);
   delivery = "push";
-  // Attaching: a wait holds until it does.
+  // Attaching.
   follow.start("4 2");
   assert.equal(follow.channel(), "4 2");
-  follow.whenAttached(() => { ran += 1; });
-  assert.equal(ran, 1, "a wait ran before the stream attached");
   assert.deepStrictEqual(opened[0], ["/api/v1/channels/4%202/stream", { Authorization: "Bearer t0k" }]);
   chunks = ["id: 7\nevent: message\ndata: {}\n\n"];
   const first = body();
@@ -262,7 +255,6 @@ test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps
   await settle();
   assert.equal(follow.attached(), true);
   assert.equal(follow.resumed(), false);
-  assert.equal(ran, 2, "the wait did not run on the attach");
   assert.equal(follow.lastEventId(), "7");
   assert.deepStrictEqual(frames.map((frame) => frame.event), ["message"]);
   // The response ends: not attached, and a retry after LIVE_RETRY_MS resumes from the cursor.
@@ -278,7 +270,7 @@ test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps
   await settle();
   assert.equal(follow.resumed(), true);
   assert.equal(follow.lastEventId(), null, "a reset kept the cursor");
-  // A wait that is not answered in time runs anyway.
+  // Stopped and restarted from a cursor.
   const generation = follow.generation();
   follow.stop();
   assert.ok(follow.generation() > generation);
@@ -286,10 +278,7 @@ test("`#624 voice-page-modularity`: following a channel's stream attaches, keeps
   second.release();
   await settle();
   follow.start("9", "41");
-  follow.whenAttached(() => { ran += 1; });
   assert.deepStrictEqual(opened[2][1], { Authorization: "Bearer t0k", "Last-Event-ID": "41" });
-  fire(LIVE_ATTACH_WAIT_MS);
-  assert.equal(ran, 3, "a wait outlived LIVE_ATTACH_WAIT_MS");
   // A refusal is recorded and retried, and releases nothing twice.
   respond({ ok: false, status: 503, body: null });
   await settle();

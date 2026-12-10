@@ -4523,3 +4523,62 @@ test("`#2862`: at the newest, every choice waits for the top, so a read-ahead ne
   await page.settle();
   assert.equal(page.pagesServed.length, served + 1, "Eager did not read ahead once the reader left the newest");
 });
+
+
+test("`#3207 vibe-talk-older-pending-client`: a hung older step times out into tap-to-retry, threaded and plain, and its late answer is dropped", async () => {
+  const timeout = sourceConstant("CHANNEL_READ_TIMEOUT_MS");
+  { // Threaded timeline.
+    const page = newPage();
+    const { server } = olderWalkServer(page);
+    const serve = page.timeline;
+    let hang = true; let release = () => {};
+    page.timeline = async (path, options) => {
+      const before = new URL(path, "http://fixture.test").searchParams.get("before");
+      if (before && hang) { server.older.push(before); await new Promise((r) => { release = r; }); return serve(path, options); }
+      return serve(path, options);
+    };
+    server.walking = false;
+    await signIn(page); await showDiscord(page, page.messages);
+    const rows = page.el("discord-log").children.length;
+    page.el("scroll-area").scrollTop = 0;
+    await page.el("scroll-area").dispatch("scroll"); await page.settle();
+    assert.equal(server.older.length, 1);
+    assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded the older timeline step");
+    await page.settle();
+    assert.equal(page.el("load-older").textContent, "Couldn't fetch older messages from Discord. Tap to try again",
+      "a timed-out step did not become tap-to-retry");
+    page.el("scroll-area").scrollTop = 0;
+    await page.el("scroll-area").dispatch("scroll"); await page.settle();
+    assert.equal(server.older.length, 1, "scroll re-asked a timed-out step");
+    hang = false;
+    await page.el("load-older").click(); await page.settle();
+    assert.ok(page.el("discord-log").children.length > rows, "the tap retry drew nothing");
+    const landed = page.el("discord-log").children.length;
+    release(); await page.settle();
+    assert.equal(page.el("discord-log").children.length, landed, "the late answer changed the rows");
+  }
+  { // Plain page.
+    const page = newPage();
+    pagedChannel(page, { steps: 3, size: 4 });
+    const serve = page.channelPage;
+    let hang = true; const older = [];
+    page.channelPage = async (path) => {
+      if (/[?&]before=/.test(String(path))) { older.push(path); if (hang) await new Promise(() => {}); }
+      return serve(path);
+    };
+    await signIn(page); await showDiscord(page, []);
+    page.el("scroll-area").scrollTop = 0;
+    await page.el("scroll-area").dispatch("scroll"); await page.settle();
+    assert.equal(older.length, 1);
+    assert.ok(page.expireTimers(timeout) >= 1, "nothing bounded the plain older step");
+    await page.settle();
+    assert.match(page.el("load-older").textContent, /Tap to try again/);
+    page.el("scroll-area").scrollTop = 0;
+    await page.el("scroll-area").dispatch("scroll"); await page.settle();
+    assert.equal(older.length, 1, "scroll re-asked a timed-out plain step");
+    hang = false;
+    await page.el("load-older").click(); await page.settle();
+    assert.equal(page.el("discord-log").children.length, 8);
+  }
+});
+

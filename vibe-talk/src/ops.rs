@@ -5893,7 +5893,14 @@ async fn page_newest_from_copy(
     if let Some(stale) = state.message_cache.stale_timeline(&channel.id, &ask).await {
         let behind_wanted = behind_read_wanted(state, &channel.id, &request, &stale);
         if behind_wanted {
-            spawn_behind_page(state, caller, &channel.id, limit, false);
+            spawn_behind_page(
+                state,
+                caller,
+                &channel.id,
+                limit,
+                false,
+                stale.messages.clone(),
+            );
         }
         // Dated as the timeline dates a warm page (`#2851` F1): the head's checked instant,
         // else the oldest held row's observation — never now, which would claim a freshness
@@ -5939,7 +5946,7 @@ async fn page_newest_from_copy(
     }
     match state.message_cache.miss_timeline(&channel.id, &ask).await {
         Some(crate::cache::sink::MissAnswer::Miss(miss)) => {
-            spawn_behind_page(state, caller, &channel.id, limit, false);
+            spawn_behind_page(state, caller, &channel.id, limit, false, Vec::new());
             crate::cache_first::note(crate::cache_first::Source::CacheFirst);
             Some(Page {
                 channel: channel.clone(),
@@ -5997,7 +6004,7 @@ async fn page_newest_from_copy(
             let doomed = gated == crate::cache::sink::GateReason::Unrouted
                 && state.providers.client_for(&channel.id).is_none();
             if !doomed {
-                spawn_behind_page(state, caller, &channel.id, limit, no_copy);
+                spawn_behind_page(state, caller, &channel.id, limit, no_copy, Vec::new());
             }
             crate::cache_first::note(crate::cache_first::Source::CacheFirst);
             Some(Page {
@@ -6019,14 +6026,19 @@ async fn page_newest_from_copy(
 /// `#2851 page-route-cache-answer`: the upstream newest page read a dated page answer stands in
 /// for, behind the answer: one in flight per channel and page size (the Main timeline key, so a
 /// timeline refresh and a page refresh of the same rows are one read), scheduled under the
-/// timeline's own refresh discipline. Its rows land through the writer, whose events correct
-/// the page that was answered.
+/// timeline's own refresh discipline. Its rows land through the writer, which emits no live
+/// events of its own, so `#3207` publishes them here in every case — served ids excluded,
+/// then corrections for the served rows, as a timeline behind read does. A plain client's
+/// cursor and more-above still wait for its next poll (accepted: a first-row re-read races
+/// the writer and the burst), and a published row older than the drawn foot is ordered by
+/// that poll too.
 fn spawn_behind_page(
     state: &AppState,
     caller: crate::auth::Scope,
     channel: &ChannelId,
     limit: u16,
     no_copy: bool,
+    served: Vec<Message>,
 ) {
     let limit = usize::from(limit);
     // The claim is the discipline, as for a timeline answer's behind
@@ -6050,7 +6062,7 @@ fn spawn_behind_page(
         let limit = u16::try_from(limit).unwrap_or(u16::MAX);
         drop(tokio::spawn(async move {
             state.refresh_schedule.wait_until_due(&view_key).await;
-            spawn_behind_page(&state, caller, &channel, limit, true);
+            spawn_behind_page(&state, caller, &channel, limit, true, served);
         }));
         return;
     }
@@ -6077,11 +6089,10 @@ fn spawn_behind_page(
                     state
                         .read_ahead
                         .remember(&channel, None, &fetched, fetch_began);
-                    if no_copy {
-                        state.refresh_schedule.note_outcome(&view_key, true);
-                        // Kept and published, never discarded (`#3204`):
-                        // with no copy to fill, this page is the next
-                        // poll's rows and the stream's correction.
+                    {
+                        if no_copy {
+                            state.refresh_schedule.note_outcome(&view_key, true);
+                        }
                         let request = crate::threads::TimelineRequest {
                             view: crate::threads::TimelineView::Main,
                             thread_id: None,
@@ -6098,29 +6109,35 @@ fn spawn_behind_page(
                             ..crate::threads::TimelinePage::default()
                         };
                         let publish_page = page.clone();
-                        state.landed.keep_for_miss(
-                            key,
-                            None,
-                            state.landed.generation(),
-                            crate::cache_first::LandedAnswer::Page(Box::new(
-                                crate::cache_first::LandedRead {
-                                    page,
-                                    position: None,
-                                    began_ms: crate::store::now_ms(),
-                                    fetch_began,
-                                },
-                            )),
-                            crate::cache_first::OLDER_KEPT,
-                        );
+                        // Kept only with no copy (`#3204`); published always (`#3207`).
+                        if no_copy {
+                            state.landed.keep_for_miss(
+                                key,
+                                None,
+                                state.landed.generation(),
+                                crate::cache_first::LandedAnswer::Page(Box::new(
+                                    crate::cache_first::LandedRead {
+                                        page,
+                                        position: None,
+                                        began_ms: crate::store::now_ms(),
+                                        fetch_began,
+                                    },
+                                )),
+                                crate::cache_first::OLDER_KEPT,
+                            );
+                        }
                         publish_behind_page(
                             &state,
                             &channel,
                             &request,
                             &publish_page,
-                            &[],
+                            &served,
                             crate::store::now_ms(),
                         )
                         .await;
+                        if !served.is_empty() {
+                            publish_serve_corrections(&state, &channel, served).await;
+                        }
                     }
                 }
                 Err(error) => {

@@ -219,9 +219,12 @@ function pollDiscord(): void {
     // either, and it asks again first.
     let refused = false;
     try {
+      const beforeSignIn = replayLedger.started();
       refused = !serverFacts.configApplied() && !(await signIn());
       const since = replayLedger.started();
-      if (!refused) await loadDiscord({ keepPosition: true, reason: "poll" });
+      // `#3207`: sign-in's reopen read goes at once now; where it went, it is
+      // this poll's read, not one beside it.
+      if (!refused && since === beforeSignIn) await loadDiscord({ keepPosition: true, reason: "poll" });
       // `#229 desktop-two-column`. And the right column's thread, or its list of threads: another
       // view, one delta, never Main's again — nor the thread's again, when it was selected under
       // Main's read and read for that (`#231 two-column-polish`).
@@ -255,8 +258,8 @@ function pollDiscord(): void {
 //
 // Coming back pays for all of it at once (`onVisibility`): what the store took in is drawn from the
 // store as a read would have drawn it, the newest line followed or the reader's place kept and what
-// arrived counted; then one read of what changed; then the stream, resumed from its last event, so
-// what it replays is held already and nothing between is skipped. The pill says "Updated" rather
+// arrived counted; the stream resumed from its last event first (`#3207`, so a hung read cannot
+// hold it; replay dedups and the ledger may queue one extra read), then one read of what changed. The pill says "Updated" rather
 // than "Live · updated" from the stream's going until it is back, which is the only thing a reader
 // can see of this, and only in the moment after a return.
 

@@ -1,8 +1,8 @@
 // The read a reopen owes the channel it put on screen (`#624 voice-page-modularity`, moved from the legacy
 // script into core/sync): `after` is the count of timeline reads when it was owed, so a read the reader made
 // since — by the switch, by changing channel — has read the channel and paid it. Not read at load: a read sent
-// before `/client-config` answers uses a token nobody has proved, and one sent before the live stream
-// attaches cannot answer for the stream's replay tail (`#43 replay-burst-double-read`). When it is paid, and
+// before `/client-config` answers uses a token nobody has proved (`#3207`: no attach wait;
+// a tail mutation costs one replay read). When it is paid, and
 // what reading it means, are the page's (`reopenSavedView`, `payReopenRead`).
 
 /** What a reopen owes: the count of timeline reads when it was owed. */

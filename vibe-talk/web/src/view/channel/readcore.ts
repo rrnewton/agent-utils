@@ -223,7 +223,9 @@ export interface TimelineViewDependencies {
   readOrderNow(): number;
   sentNumberOf(payload: TimelineResponse): number;
   refreshFailed(payload: TimelineResponse): boolean;
-  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null): Promise<T>;
+  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null, caller?: CancelSignal | null): Promise<T>;
+  /** `#3207`: core/api's one read timeout, handed in (this package may not name it). */
+  readTimeoutMs: number;
   /** `#3205`: cancellations for a read holder's whole chain. Absent in doubles: no preemption. */
   cancellation?: { create(): Cancellation | null };
   clock: ClockPort;
@@ -480,8 +482,6 @@ export interface TimelineView {
   dispose(): void;
 }
 
-/** How long one timeline read may run before the page gives up on it. */
-const CHANNEL_READ_TIMEOUT_MS = 20000;
 /** `#2426` R3: a link's first fill, messages each way around its target (owner choice O3: about ten). */
 const LINK_AROUND_EACH_WAY = 10;
 /**
@@ -490,8 +490,8 @@ const LINK_AROUND_EACH_WAY = 10;
  * and with one, as the backstop for an `older` event a reconnect lost. Either repeat costs the server
  * nothing upstream: it begins no walk while the view's walk runs.
  */
-const OLDER_RECHECK_UNATTACHED_MS = 5000;
-const OLDER_RECHECK_ATTACHED_MS = 30000;
+export const OLDER_RECHECK_UNATTACHED_MS = 5000;
+export const OLDER_RECHECK_ATTACHED_MS = 30000;
 
 /** How many older pages `pagesBackTo` follows at most. */
 const REPLY_JUMP_PAGES = 5;
@@ -523,6 +523,7 @@ export function createTimelineView(deps: TimelineViewDependencies): TimelineView
   const sentNumberOf = deps.sentNumberOf;
   const refreshFailed = deps.refreshFailed;
   const within = deps.within;
+  const CHANNEL_READ_TIMEOUT_MS = deps.readTimeoutMs;
   const copyLedger = deps.copyLedger;
   const removalRecord = deps.removalRecord;
   const removedAfterRead = deps.removedAfterRead;
@@ -1899,7 +1900,10 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     steps.pause();
     let payload;
     try {
-      payload = await timelineReader.readTimeline(path, signal ? { signal } : undefined);
+      // `#3207`: timed, Stop combined into the wire signal. A hung socket is the tap
+      // path (failedAt below), never an auto-recheck loop; pending is the auto path.
+      payload = await within(CHANNEL_READ_TIMEOUT_MS,
+        (wire) => timelineReader.readTimeline(path, { signal: wire }), null, null, signal ?? null);
     } finally {
       steps.resume();
     }
@@ -2024,6 +2028,9 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
       }
       return;
     }
+    // `#3207`: a timeout holds the step for the reader's tap, or scroll re-asks the
+    // hung socket at once. A seed step has no cursor to hold it by, and stands as before.
+    if ((error as { timedOut?: boolean }).timedOut && sent !== null) olderPages().failedAt = sent;
     throw error;
   } finally {
     olderPages().inFlight = false;
@@ -2153,12 +2160,12 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
   try {
     let payload;
     try {
-      payload = await api(
+      payload = await within(CHANNEL_READ_TIMEOUT_MS, (wire) => api(
         `/api/v1/channels/${encodeURIComponent(channel)}/page` +
           `?limit=${DISCORD_PAGE_LIMIT}&before=${encodeURIComponent(sent as string)}&render=html` +
           `&reason=${timelineReader.olderReadReason()}`,
-        signal ? { signal } : undefined
-      );
+        { signal: wire }
+      ), null, null, signal ?? null);
     } catch (error) {
       // Stopped by the walk that asked for it: no failure, and nothing to draw. `#262`.
       if (signal && signal.aborted) return;
@@ -2171,6 +2178,9 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
         }
         olderPages().failedAt = olderPages().cursor;
         return;
+      }
+      if ((error as { timedOut?: boolean }).timedOut && channel === selectedChannelId()) {
+        olderPages().failedAt = sent;
       }
       throw error;
     }

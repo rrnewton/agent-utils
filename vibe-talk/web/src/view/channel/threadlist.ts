@@ -11,6 +11,8 @@ import { bindingKey, filedThreadSlug, firstLineOf, threadChoice, threadFacts, ti
 import type { ThreadChoice } from "../../present/rows/index.ts";
 import { nodeWithin, replyRowOf } from "../../view/dom/index.ts";
 import { noteRowBuilt } from "./rows.ts";
+import { OLDER_RECHECK_ATTACHED_MS, OLDER_RECHECK_UNATTACHED_MS } from "./readcore.ts";
+import type { ClockPort } from "../../ports/index.ts";
 
 
 /** How long a background read of one channel's thread list is reused by the selector. */
@@ -120,6 +122,9 @@ export interface ThreadListDependencies {
   readPinnedThreads?(channel: string, before: string | null, limit: number): Promise<PinnedThreadsPayload>;
   /** `#2848`: draw a landed thread list on the one-column list, when it is on screen. Optional for doubles. */
   drawThreadsPage?(payload: unknown): void;
+  /** `#3207`: the pending step's recheck timers, and whether the stream can hear its event. */
+  clock: ClockPort;
+  streamAttached(): boolean;
 }
 
 /** The thread list's commands and questions. */
@@ -144,6 +149,8 @@ export interface ThreadList {
   loadOlderThreads(): Promise<void>;
   /** `#2848`: fold a landed thread list from its live event, with no further request. */
   takeThreadsEvent(event: unknown): void;
+  /** `#3207`: the stream's `older` event, where it ends this list's pending step. */
+  takeOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void;
   olderThreadsFailure(): string;
   /** `#2848`: the being-read notice the last list answer carried, or "". */
   threadListNotice(): string;
@@ -538,6 +545,13 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     for (;;) {
       const heldBefore = threadChoices().length;
       await loadOlderThreads();
+      // `#3207`: pending stops without turning or claiming failure; the retake's
+      // render fills a short page in place (a full page will not auto-turn).
+      if (olderThreadsPending()) {
+        state.loading = "";
+        renderThreadSelect();
+        return;
+      }
       if (olderThreadsFailure()) {
         state.loading = "";
         state.failure = olderThreadsFailure();
@@ -1189,7 +1203,8 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
           }
           break;
         } catch (error) {
-          if (attempt >= 1) throw error;
+          // `#3207`: the retry is for blips; a timeout re-asked at once is 2x the bound.
+          if (attempt >= 1 || (error as { timedOut?: boolean }).timedOut) throw error;
         }
       }
       if (String(deps.selectedChannelId()) !== channel) return;
@@ -1269,12 +1284,19 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     return deps.changeChannelView(deps.selection().origin);
   }
 
-  interface ThreadPages { channel: string; cursor: string | null; loading: boolean; failed: boolean; error: string; generation: number }
-  const threadPages: ThreadPages = { channel: "", cursor: null, loading: false, failed: false, error: "", generation: 0 };
+  // `#3207`: the column's pending state mirrored, not a second protocol — each
+  // cursor fact holds only while it is still the list's cursor.
+  interface ThreadPages { channel: string; cursor: string | null; loading: boolean; failed: boolean; error: string; generation: number; pendingAt: string | null; walkEndedAt: string | null; walkEndedOk: boolean }
+  const threadPages: ThreadPages = { channel: "", cursor: null, loading: false, failed: false, error: "", generation: 0, pendingAt: null, walkEndedAt: null, walkEndedOk: false };
+
+  function olderThreadsPending(): boolean {
+    return threadPages.channel === String(deps.selectedChannelId()) &&
+      threadPages.cursor !== null && threadPages.pendingAt === threadPages.cursor;
+  }
 
   function threadPagesFor(channel: string): ThreadPages {
     if (threadPages.channel !== channel) {
-      Object.assign(threadPages, { channel, cursor: null, loading: false, failed: false, error: "" });
+      Object.assign(threadPages, { channel, cursor: null, loading: false, failed: false, error: "", pendingAt: null, walkEndedAt: null, walkEndedOk: false });
       threadPages.generation += 1;
     }
     return threadPages;
@@ -1295,9 +1317,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     const channel = String(deps.selectedChannelId());
     if (!deps.threading() || !channel || deps.currentCanon().scope) return;
     const pages = threadPagesFor(channel);
-    if (pages.loading) return;
+    if (pages.loading || (pages.cursor !== null && pages.pendingAt === pages.cursor)) return;
     const generation = ++pages.generation;
-    Object.assign(pages, { loading: true, failed: false, error: "" });
+    Object.assign(pages, { loading: true, failed: false, error: "", walkEndedAt: null, walkEndedOk: false });
     deps.renderSideColumn();
     const base = `/api/v1/channels/${encodeURIComponent(channel)}/timeline?view=threads&limit=${deps.pageLimit}`;
     const stale = (): boolean => generation !== pages.generation || String(deps.selectedChannelId()) !== channel;
@@ -1311,10 +1333,44 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         noteNewestThreadPage(channel, newest);
       }
       if (pages.cursor) {
-        const older = await deps.fetchTimeline(`${base}&reason=older&before=${encodeURIComponent(pages.cursor)}`) as { has_more?: boolean; next_before?: string };
+        const sent = pages.cursor;
+        const older = await deps.fetchTimeline(`${base}&reason=older&before=${encodeURIComponent(sent)}`) as { has_more?: boolean; next_before?: string; messages?: unknown[]; threads?: unknown[]; older_pending?: boolean };
         if (stale()) return;
-        deps.foldTimelinePage(older, true, "threads", null);
-        pages.cursor = older.has_more === true ? older.next_before || null : null;
+        // `#3207`: the column's exact predicate. Pending keeps the cursor and
+        // waits on the event or the recheck; backed off is a failure the reader
+        // can retry knowingly. A kept page is consumptive, so a retake may
+        // re-pend — that is this same branch again, not corruption.
+        if (older.next_before === sent && older.has_more === true &&
+            (older.messages || []).length === 0 && (older.threads || []).length === 0 &&
+            (older.older_pending === true || deps.refreshFailed(older))) {
+          const retake = (delay: number): void => {
+            deps.clock.setTimeout(() => {
+              if (stale() || pages.channel !== channel || pages.cursor !== sent || pages.pendingAt !== sent) return;
+              pages.pendingAt = null;
+              void deps.guardQuietly(loadOlderThreads)();
+            }, delay);
+          };
+          if (older.older_pending === true && pages.walkEndedAt === sent) {
+            const brought = pages.walkEndedOk;
+            pages.walkEndedAt = null;
+            pages.walkEndedOk = false;
+            pages.pendingAt = brought ? sent : null;
+            if (brought) retake(0);
+            else { pages.failed = true; pages.error = "the server's walk back failed and it is backing off"; }
+          } else if (older.older_pending === true) {
+            pages.pendingAt = sent;
+            retake(deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
+          } else {
+            pages.pendingAt = null;
+            pages.failed = true;
+            pages.error = "the server's walk back failed and it is backing off";
+          }
+        } else {
+          pages.pendingAt = null;
+          if (pages.walkEndedAt === sent) { pages.walkEndedAt = null; pages.walkEndedOk = false; }
+          deps.foldTimelinePage(older, true, "threads", null);
+          pages.cursor = older.has_more === true ? older.next_before || null : null;
+        }
       }
     } catch (error) {
       if (stale()) return;
@@ -1327,6 +1383,27 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     renderThreadSelect();
     renderThreadHeading();
     deps.renderSideColumn();
+  }
+
+  /** `#3207`: the `older` event for this list's step, as the column takes its own. */
+  function takeOlderEvent(event: { channel_id?: unknown; view?: unknown; thread_id?: unknown; before?: unknown; ok?: unknown }): void {
+    if (event.view !== "threads" || typeof event.before !== "string") return;
+    const pages = threadPages;
+    if (pages.channel !== String(event.channel_id) || pages.channel !== String(deps.selectedChannelId())) return;
+    if (pages.cursor !== event.before) return;
+    if (pages.pendingAt !== event.before) {
+      if (pages.loading) { pages.walkEndedAt = event.before; pages.walkEndedOk = event.ok === true; }
+      return;
+    }
+    pages.pendingAt = null;
+    if (event.ok === true) {
+      void deps.guardQuietly(loadOlderThreads)();
+    } else {
+      pages.failed = true;
+      pages.error = "the server's walk back failed and it is backing off";
+      renderThreadSelect();
+      deps.renderSideColumn();
+    }
   }
 
   /**
@@ -1538,8 +1615,8 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     noteThreadListLanded, threadWords, threadName, threadChoices, openThreadChoice,
     knownThreadChoice, openThreadName, olderThreadsOnServer, renderThreadSelect, refreshOpenPicker,
     renderThreadHeading, onThreadSelect, refreshThreadDirectory, openThread, closeThread,
-    olderThreadsToRead, loadOlderThreads, takeThreadsEvent, olderThreadsFailure, threadCards, addThreadDecoration, gatherCount,
-    threadPagesLoading: () => threadPages.loading && threadPages.channel === String(deps.selectedChannelId()),
+    olderThreadsToRead, loadOlderThreads, takeThreadsEvent, takeOlderEvent, olderThreadsFailure, threadCards, addThreadDecoration, gatherCount,
+    threadPagesLoading: () => threadPages.channel === String(deps.selectedChannelId()) && (threadPages.loading || olderThreadsPending()),
     noteNewestThreadPage,
     forgetDirectoryRead: (channel: string) => { threadDirectoryReadAt.delete(channel); },
     directoryReadAt: threadDirectoryReadAt,

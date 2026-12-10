@@ -296,7 +296,7 @@ function apiOnPorts(answers = []) {
     },
     cancellation: {
       create: () => {
-        const cancellation = { signal: { aborted: false }, abort() { this.signal.aborted = true; } };
+        const cancellation = new AbortController();
         record.cancellations.push(cancellation);
         return cancellation;
       },
@@ -403,4 +403,37 @@ test("`#841 page-test-runaway-memory`: a failing equality of two elements names 
   assert.equal(box, box);
   assert.notEqual(box, other);
   assert.throws(() => assert.equal(1, 2), assert.AssertionError);
+});
+
+test("`#3207`: `within` combines a caller signal without aborting it on timeout, and the holder form stands", async () => {
+  { // Stop survives: caller abort aborts the wire at once.
+    const { server } = apiOnPorts();
+    const caller = new AbortController();
+    let wire = null;
+    const waited = server.within(20_000, (s) => { wire = s;
+      return new Promise((_resolve, reject) => s.addEventListener("abort", () => reject(new Error("wire aborted")))); },
+      null, null, caller.signal).catch((e) => e);
+    caller.abort();
+    assert.equal(wire.aborted, true, "Stop did not reach the wire");
+    assert.equal((await waited).message, "wire aborted");
+  }
+  { // Timeout aborts only its own controller.
+    const { server, record } = apiOnPorts();
+    const caller = new AbortController();
+    const waited = server.within(20_000, () => new Promise(() => {}), null, null, caller.signal).catch((e) => e);
+    record.timers[0].run();
+    assert.equal((await waited).timedOut, true);
+    assert.equal(caller.signal.aborted, false, "the timeout aborted the caller's walk");
+  }
+  { // Holder + abandoned: timeout does not abort the holder, late answer handed back.
+    const { server, record } = apiOnPorts();
+    const holder = new AbortController();
+    const still = new Promise(() => {});
+    let handed = null;
+    const waited = server.within(20_000, () => still, (a) => { handed = a; }, holder).catch((e) => e);
+    record.timers[0].run();
+    assert.equal((await waited).timedOut, true);
+    assert.equal(holder.signal.aborted, false);
+    assert.equal(handed, still);
+  }
 });

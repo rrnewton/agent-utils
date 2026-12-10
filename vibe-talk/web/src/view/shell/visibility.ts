@@ -107,18 +107,17 @@ export function createPageVisibility(deps: PageVisibilityDependencies): PageVisi
     // came due in, or that let the stream go.
     if ((away >= deps.visibleRefreshMs || owed !== null || pollDue || resume !== null) &&
         deps.view() === "discord" && deps.threading() && deps.configApplied() && deps.selectedChannelId()) {
+      // `#3207`: the stream first, in the same tick — a hung read must not hold
+      // it. Replay dedups against the store and the ledger queues at most one
+      // extra cache-priced read for a tail mutation the visible read cannot
+      // answer for; that is the price, stated.
+      deps.resumeLiveStream(resume);
       deps.refreshQuietly(async () => {
-        try {
-          if (owed === "mutation") deps.refreshAfterLiveMutation();
-          else {
-            const since = deps.replayStarted();
-            await deps.loadDiscordVisible();
-            await deps.readSideColumn("visible", since);
-          }
-        } finally {
-          // The stream comes back once that read has brought what it missed, so what it replays
-          // from the last event it saw is held already rather than drawn a row at a time.
-          deps.resumeLiveStream(resume);
+        if (owed === "mutation") deps.refreshAfterLiveMutation();
+        else {
+          const since = deps.replayStarted();
+          await deps.loadDiscordVisible();
+          await deps.readSideColumn("visible", since);
         }
       })();
       deps.resumePolling("fresh");

@@ -4556,3 +4556,136 @@ test("`#2632 vibe-talk-thread-unread-count-one-fold`: marking a thread's replies
   const chipAgain = rowWithId(page, "301").descendants().find((node) => node.className === "thread-unread");
   assert.ok(!chipAgain || chipAgain.hidden, "Main's chip counts again with Discuss open");
 });
+
+
+// --- `#3207 vibe-talk-older-pending-client` -------------------------------------------------
+
+test("`#3207`: an older-threads step the server is fetching stays fetching, and the walk-end event retakes it; backed off and the recheck say their own things", async () => {
+  async function setup() {
+    const page = newPage();
+    page.threadingSupported = true;
+    const all = pagedSummaries(page, 20);
+    const serve = page.timeline;
+    const server = { mode: "pending", older: [] };
+    page.timeline = async (path, options) => {
+      const url = new URL(path, "http://fixture.test");
+      const before = url.searchParams.get("before");
+      if (url.searchParams.get("view") === "threads" && before) {
+        server.older.push(before);
+        if (server.mode !== "serve") return json(200, timelineAnswer({ view: "threads", has_threads: true,
+          has_more: true, next_before: before, refresh_failed: "cache-first",
+          ...(server.mode === "pending" ? { older_pending: true } : {}) }));
+      }
+      return serve(path, options);
+    };
+    await signIn(page);
+    await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+    await pickThread(page, "threads");
+    return { page, all, server };
+  }
+  const ev = (before, ok = true, channel = CHANNEL.id) =>
+    `event: older\ndata: ${JSON.stringify({ channel_id: channel, view: "threads", before, ok })}\n\n`;
+
+  { // Pending, an event for another step, then this step's event.
+    const { page, server } = await setup();
+    const more = page.el("side-more-threads");
+    await more.click(); await page.settle();
+    assert.equal(server.older.length, 1);
+    assert.equal(more.disabled, true, "a pending older-threads step went back to idle");
+    assert.equal(more.textContent, "Loading older threads…");
+    assert.equal(cardIds(page).length, 10, "pending dropped cards");
+    await deliver(page, page.stream(), ev("some-other-cursor"));
+    await deliver(page, page.stream(), ev(server.older[0], true, OTHER_CHANNEL.id));
+    await page.settle();
+    assert.equal(server.older.length, 1, "another step's event retook this one");
+    server.mode = "serve";
+    await deliver(page, page.stream(), ev(server.older[0]));
+    await page.settle();
+    assert.deepStrictEqual(server.older, [server.older[0], server.older[0]], "the walk-end event did not retake the list step");
+    assert.equal(cardIds(page).length, 20);
+  }
+  { // No event: the attached recheck backstop retakes it.
+    const { page, server } = await setup();
+    await page.el("side-more-threads").click(); await page.settle();
+    assert.equal(server.older.length, 1);
+    server.mode = "serve";
+    assert.ok(page.expireTimers(sourceConstant("OLDER_RECHECK_ATTACHED_MS")) >= 1, "no recheck was armed");
+    await page.settle();
+    assert.equal(server.older.length, 2, "the recheck did not retake the list step");
+    assert.equal(cardIds(page).length, 20);
+  }
+  { // Backed off: failure said, tap retries.
+    const { page, server } = await setup();
+    server.mode = "backed";
+    await page.el("side-more-threads").click(); await page.settle();
+    assert.match(page.el("side-list-state").textContent, /^Could not load older threads: /,
+      "a backed-off step was silent");
+    assert.equal(page.el("side-more-threads").disabled, false);
+    server.mode = "serve";
+    await page.el("side-more-threads").click(); await page.settle();
+    assert.equal(cardIds(page).length, 20);
+  }
+  { // The picker: pending stops without turning or claiming failure, the event fills in place.
+    const page = newPage();
+    page.threadingSupported = true;
+    const all = pagedSummaries(page, 20);
+    const serve = page.timeline;
+    const server = { mode: "pending", older: [] };
+    page.timeline = async (path, options) => {
+      const url = new URL(path, "http://fixture.test");
+      const before = url.searchParams.get("before");
+      if (url.searchParams.get("view") === "threads" && before) {
+        server.older.push(before);
+        if (server.mode !== "serve") return json(200, timelineAnswer({ view: "threads", has_threads: true,
+          has_more: true, next_before: before, refresh_failed: "cache-first", older_pending: true }));
+      }
+      return serve(path, options);
+    };
+    await signIn(page);
+    await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+    await openPicker(page);
+    await pickerPageButton(page, "Older threads").click(); await page.settle();
+    await pickerPageButton(page, "Older threads").click(); await page.settle();
+    assert.equal(server.older.length, 1, "the picker re-asked a pending step");
+    assert.equal(pickerPageLabel(page), "Page 2", "the picker turned on a pending step");
+    assert.doesNotMatch(pickerNote(page), /Could not/, "the picker claimed a pending step failed");
+    server.mode = "serve";
+    await deliver(page, page.stream(), ev(server.older[0]));
+    await page.settle();
+    assert.equal(server.older.length, 2);
+    assert.deepStrictEqual(pickerRowIds(page), all.slice(8, 16).map((t) => t.id).reverse(),
+      "the retake did not fill the short picker page in place");
+  }
+});
+
+test("`#3207`: an older-threads event that beats the pending answer is remembered", async () => {
+  const page = newPage();
+  page.threadingSupported = true;
+  pagedSummaries(page, 20);
+  const serve = page.timeline;
+  const server = { walking: true, older: [] };
+  let land = () => {};
+  page.timeline = async (path, options) => {
+    const url = new URL(path, "http://fixture.test");
+    const before = url.searchParams.get("before");
+    if (url.searchParams.get("view") !== "threads" || !before) return serve(path, options);
+    server.older.push(before);
+    if (!server.walking) return serve(path, options);
+    await new Promise((resolve) => { land = resolve; });
+    return json(200, timelineAnswer({ view: "threads", has_threads: true, has_more: true,
+      next_before: before, refresh_failed: "cache-first", older_pending: true }));
+  };
+  await signIn(page);
+  await showDiscord(page, [message({ id: "300", content: "main channel announcement" })]);
+  await pickThread(page, "threads");
+  page.el("side-more-threads").click();
+  await page.settle();
+  assert.equal(server.older.length, 1);
+  server.walking = false;
+  await deliver(page, page.stream(),
+    `event: older\ndata: ${JSON.stringify({ channel_id: CHANNEL.id, view: "threads", before: server.older[0], ok: true })}\n\n`);
+  land(); await page.settle(); await passTime(page, 1);
+  assert.equal(server.older.length, 2, "the early event was dropped");
+  assert.equal(cardIds(page).length, 20);
+});
+

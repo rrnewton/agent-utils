@@ -35,7 +35,7 @@ export type {
 
 import { createListening } from "../dom/index.ts";
 import type { MessageLinkRef } from "../../foundation/index.ts";
-import type { ClockPort } from "../../ports/index.ts";
+import type { CancelSignal, ClockPort } from "../../ports/index.ts";
 import { DISCUSS_DOCUMENTS_HINT, DISCUSS_UNAVAILABLE_HINT, createDiscussPanel, discussRefusal } from "./panel.ts";
 import type { CatchupAnswer, CatchupRequestBody, DiscussCoverage, DiscussFoldState, DiscussScope } from "./panel.ts";
 import {
@@ -103,7 +103,9 @@ export interface DiscussSelection {
 export interface DiscussViewDependencies {
   byId(id: string): HTMLElement;
   /** The page's API request, used where no `catchupPost` is injected. */
-  api?(path: string, options?: { method?: string; body?: unknown }): Promise<unknown>;
+  api?(path: string, options?: { method?: string; body?: unknown; signal?: CancelSignal }): Promise<unknown>;
+  /** `#3207`: the read timeout, for the preview/record GETs only — never a model POST. */
+  readWithin?<T>(request: (signal: CancelSignal | undefined) => Promise<T>): Promise<T>;
   /** POST one catch-up for `channelId`, where the page (or a test) injects its own. */
   catchupPost?(channelId: string, body: CatchupRequestBody): Promise<unknown>;
   /** GET one scope's unread preview, where the page (or a test) injects its own. */
@@ -368,7 +370,9 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     const query = new URLSearchParams();
     if (scope.threadId !== null) query.set("thread_id", scope.threadId);
     query.set("view", scope.view);
-    return deps.api(`/api/v1/channels/${encodeURIComponent(channelId)}/catchup/preview?${query.toString()}`, { method: "GET" });
+    const api = deps.api;
+    const path = `/api/v1/channels/${encodeURIComponent(channelId)}/catchup/preview?${query.toString()}`;
+    return deps.readWithin ? deps.readWithin((signal) => api(path, { method: "GET", signal })) : api(path, { method: "GET" });
   }
 
   function catchupRecord(channelId: string, scope: DiscussScope): Promise<unknown> {
@@ -377,7 +381,9 @@ export function createDiscussView(deps: DiscussViewDependencies): DiscussView {
     const query = new URLSearchParams();
     if (scope.threadId !== null) query.set("thread_id", scope.threadId);
     query.set("view", scope.view);
-    return deps.api(`/api/v1/channels/${encodeURIComponent(channelId)}/catchup/record?${query.toString()}`, { method: "GET" });
+    const api = deps.api;
+    const path = `/api/v1/channels/${encodeURIComponent(channelId)}/catchup/record?${query.toString()}`;
+    return deps.readWithin ? deps.readWithin((signal) => api(path, { method: "GET", signal })) : api(path, { method: "GET" });
   }
 
   // `#1395 discuss-scope-binding`. The scope Discuss is bound to, set on

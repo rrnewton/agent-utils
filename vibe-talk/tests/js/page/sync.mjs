@@ -7862,3 +7862,32 @@ test("`#3206`: a hidden page's edit frame goes into the store unpainted and draw
   held.open();
   for (let i = 0; i < 5; i += 1) { await page.settle(); page.expireTimers(50); }
 });
+
+test("`#3207`: coming back resumes the stream before the reads, so a frame lands while the visible read hangs", async () => {
+  const { page, server } = await forwardPage();
+  const first = server.post(message({ id: "370", content: "seen before the pocket" }));
+  await deliver(page, page.stream(), sseMessage(first));
+  await page.settle();
+  const stream = page.stream();
+  const opens = page.streamOpens.length;
+  await page.setVisibility("hidden");
+  assert.equal(page.expireTimers(LIVE_HIDDEN_CLOSE_MS), 1);
+  stream.push(": keep-alive\n\n");
+  await page.settle();
+  const missed = server.post(message({ id: "371", content: "posted while closed" }));
+  const held = gate(server.answer);
+  server.hold = held;
+  const reads = server.reads.length;
+  page.setClock(page.clock() + LIVE_HIDDEN_CLOSE_MS);
+  await page.setVisibility("visible");
+  await page.settle();
+  assert.equal(page.streamOpens.length, opens + 1, "the stream waited for the visible read");
+  await deliver(page, page.stream(), sseMessage(missed));
+  await page.settle();
+  assert.ok(shownIds(page).includes("371"), "the frame did not land while the read hung");
+  server.hold = null;
+  held.open();
+  for (let i = 0; i < 5; i += 1) await page.settle();
+  assert.equal(shownIds(page).filter((id) => id === "371").length, 1, "the read duplicated the frame");
+  assert.ok(server.reads.length - reads <= 2, `coming back read ${server.reads.length - reads} times`);
+});

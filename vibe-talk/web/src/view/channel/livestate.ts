@@ -1,6 +1,6 @@
 // The live channel stream's state on the page: which of the three relay modes the reader is on and
-// the drawing of both its controls, what Settings says about live updates, and stopping, waiting
-// for and starting the stream the page follows (`#624 voice-page-modularity`, moved from the legacy
+// the drawing of both its controls, what Settings says about live updates, and stopping
+// and starting the stream the page follows (`#624 voice-page-modularity`, moved from the legacy
 // script). The stream loop itself is core/sync's `createChannelFollow`; what each frame means is
 // view/channel's `createLiveStream`. Words, storage key and order are as they were in the script.
 
@@ -15,7 +15,6 @@ export interface LiveStorage {
 export interface LiveFollowSwitch {
   start(channelId: string | null, resumeFrom?: string | null): void;
   stop(): void;
-  whenAttached(then: () => void): void;
 }
 
 /** What the live state asks of the page. */
@@ -43,7 +42,6 @@ export interface LiveState {
   chooseReadNew(mode: string): void;
   renderLiveState(): void;
   stopChannelStream(): void;
-  whenLiveAttached(then: () => void): void;
   startChannelStream(channelId?: string | null, resumeFrom?: string | null): void;
 }
 
@@ -233,16 +231,6 @@ export function createLiveState(deps: LiveStateDependencies): LiveState {
   }
 
   /**
-   * Run `then` once the stream being followed has attached — or failed, or ended, or not answered in
-   * `LIVE_ATTACH_WAIT_MS` — and at once when it already has, or nothing is being followed. A read
-   * begun after the attach answers for the stream's whole replay tail; one begun before it cannot.
-   * `#189 restore-ui-state`, for the read a reopen owes.
-   */
-  function whenLiveAttached(then: () => void): void {
-    deps.liveFollow.whenAttached(then);
-  }
-
-  /**
    * Follow `channelId`, replacing any stream already running — from event `resumeFrom` on, for a
    * stream a hidden page let go (`#226 page-energy-profile`), and otherwise from the server's tail.
    */
@@ -253,6 +241,6 @@ export function createLiveState(deps: LiveStateDependencies): LiveState {
   return {
     RELAY_MAX_CHARS, RELAY_PREAMBLE, RELAY_FENCE_OPEN, RELAY_FENCE_CLOSE, RELAY_MODES,
     RELAY_COALESCE_MS, RELAY_KEY, READ_NEW_FACES, relayMode, renderReadNew, chooseReadNew,
-    renderLiveState, stopChannelStream, whenLiveAttached, startChannelStream,
+    renderLiveState, stopChannelStream, startChannelStream,
   };
 }

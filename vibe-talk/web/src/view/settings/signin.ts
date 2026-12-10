@@ -25,7 +25,9 @@ export interface SignInDependencies {
   showScreen(name: string): void;
   loadFreshAt(): unknown;
   setChannelFreshness(state: string): void;
-  payReopenRead(): void;
+  payReopenRead(): boolean;
+  /** `#3207`: arm the poll where no reopen read went out to arm it. */
+  schedulePoll(): void;
   channelContextKey(): string;
   threading(): boolean;
   reconcileChannelSnapshot(drawn: { key: string; threading: boolean }): void;
@@ -110,7 +112,8 @@ export function createSignIn(deps: SignInDependencies): SignIn {
       if (deps.loadFreshAt()) deps.setChannelFreshness(failure.network ? "offline" : "failed");
       // The token was not refused, and no stream will attach until `/client-config` answers: the
       // reopen's read goes now, and the poll it arms is what asks again. `#189 restore-ui-state`.
-      deps.payReopenRead();
+      // `#3207`: with no saved shell nothing was owed and no read armed that poll, so arm it here.
+      if (!deps.payReopenRead()) deps.schedulePoll();
       return true;
     }
     const drawn = { key: deps.channelContextKey(), threading: deps.threading() };

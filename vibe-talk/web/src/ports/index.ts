@@ -5,6 +5,9 @@
 /** What a cancellation hands a request: opaque to the core, read by the transport that honours it. */
 export interface CancelSignal {
   readonly aborted: boolean;
+  /** `#3207`: hear the abort, where the platform's signal says so (a real `AbortSignal`). */
+  addEventListener?(type: "abort", listener: () => void): void;
+  removeEventListener?(type: "abort", listener: () => void): void;
 }
 
 /** One request a caller may give up on. */

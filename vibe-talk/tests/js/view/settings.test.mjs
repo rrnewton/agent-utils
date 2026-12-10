@@ -690,7 +690,7 @@ test("`#624 voice-page-modularity`: sign-in shows the main screen on a network f
       forgetMessages: () => log.push("forget"), showError: (t) => log.push(`error:${t}`),
       setStatus: (t) => log.push(`status:${t}`), refusalSentence: (e) => `refused:${e.message}`,
       showScreen: (n) => log.push(`screen:${n}`), loadFreshAt: () => null,
-      setChannelFreshness: (s) => log.push(`fresh:${s}`), payReopenRead: () => log.push("reopen-read"),
+      setChannelFreshness: (s) => log.push(`fresh:${s}`), payReopenRead: () => { log.push("reopen-read"); return true; }, schedulePoll: () => log.push("poll"),
       channelContextKey: () => "k", threading: () => false,
       reconcileChannelSnapshot: () => log.push("reconcile"), clearError: () => {},
       reopenSavedView: () => log.push("reopen"), setState: (s) => log.push(`set:${s}`),
