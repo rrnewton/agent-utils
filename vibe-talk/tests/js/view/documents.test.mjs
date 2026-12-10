@@ -6,8 +6,8 @@
 //   2. render: renderDocumentMarkdown renders heading/paragraph/bold/code/link, and a malicious
 //      document renders INERT (no <script, onerror, javascript:, <style, <img) while its visible
 //      text still appears as text.
-//   3. list: refresh() renders the API's rows in order with the unfetched one dimmed; clicking the
-//      unfetched card fetches (POST) then opens; clicking the fetched card opens without fetching.
+//   3. list: refresh() renders the API's rows in order with the unfetched one dimmed; clicking any
+//      card opens it at once, leaving the open's fetch to the reader behind its first paint.
 //   4. reader (#1038 documents-outline-popup): the title links to a safe http(s) source and stays
 //      plain otherwise; the outline pop-up's entries come from the rendered headings (levels,
 //      duplicate ids), open/close together on the panel and its button, jump on a tap, mark HERE,
@@ -316,7 +316,22 @@ function fakeElement(tagName = "div") {
     },
     append(...kids) { for (const kid of kids) el.appendChild(kid); },
     appendChild(kid) { el.children.push(kid); el.childNodes.push(kid); if (kid && typeof kid === "object") kid.parentNode = el; return kid; },
-    replaceChildren(...kids) { el.children = []; el.childNodes = []; el.append(...kids); },
+    insertBefore(kid, before) {
+      const at = before ? el.children.indexOf(before) : -1;
+      el.children.splice(at < 0 ? el.children.length : at, 0, kid);
+      const nodeAt = before ? el.childNodes.indexOf(before) : -1;
+      el.childNodes.splice(nodeAt < 0 ? el.childNodes.length : nodeAt, 0, kid);
+      if (kid && typeof kid === "object") kid.parentNode = el;
+      return kid;
+    },
+    removeChild(kid) {
+      el.children = el.children.filter((one) => one !== kid);
+      el.childNodes = el.childNodes.filter((one) => one !== kid);
+      if (kid && typeof kid === "object") kid.parentNode = null;
+      return kid;
+    },
+    remove() { el.parentNode?.removeChild?.(el); },
+    replaceChildren(...kids) { el.children = []; el.childNodes = []; textContent = ""; innerHTML = ""; el.append(...kids); },
     addEventListener(type, listener) { (el.listeners[type] ||= []).push(listener); },
     removeEventListener(type, listener) { el.listeners[type] = (el.listeners[type] || []).filter((one) => one !== listener); },
     setAttribute(name, value) { el.attributes[name] = String(value); },
@@ -335,12 +350,13 @@ function fakeElement(tagName = "div") {
     },
     textContent: {
       get: () => textContent + el.children.map((kid) => (typeof kid === "string" ? kid : kid?.textContent ?? "")).join(""),
-      set: (value) => { textContent = String(value ?? ""); if (value) { el.children = []; el.childNodes = []; } },
+      set: (value) => { textContent = String(value ?? ""); el.children = []; el.childNodes = []; innerHTML = ""; },
     },
     innerHTML: {
       get: () => innerHTML,
-      set: (value) => { innerHTML = String(value ?? ""); },
+      set: (value) => { innerHTML = String(value ?? ""); textContent = ""; el.children = []; el.childNodes = []; },
     },
+    firstChild: { get: () => el.childNodes[0] ?? null },
   });
   el.click = () => dispatchClick(el);
   return el;
@@ -360,11 +376,16 @@ async function flush(pending) {
   for (let i = 0; i < 10; i += 1) await Promise.resolve();
 }
 
+/** Let unawaited continuations (the reader's behind fetch) run to their next held promise. */
+async function drain() {
+  for (let i = 0; i < 5; i += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
 function classText(el) {
   return `${el.className || ""} ${[...(el.classList ? [] : [])]}`;
 }
 
-test("documents list: refresh renders rows in order, unfetched dimmed; clicks fetch-then-open / open directly", async () => {
+test("documents list: refresh renders rows in order, unfetched dimmed; clicks open at once (#2852 documents-held-first-paint)", async () => {
   const mod = requireModule(LIST, "src/view/documents/list.ts");
   const factory = mod.createDocumentList || mod.createDocumentsList || mod.mountDocumentList || mod.mountDocumentsList || mod.createList;
   assert.equal(typeof factory, "function",
@@ -452,22 +473,21 @@ test("documents list: refresh renders rows in order, unfetched dimmed; clicks fe
     assert.equal(dimmed(cards[0]), false, "the fetched card carries the dimmed class");
     assert.equal(dimmed(cards[1]), true, `the unfetched card carries no dimmed class (className: ${JSON.stringify(cards[1].className)})`);
 
-    // Clicking the unfetched card fetches (POST) first, then opens it.
+    // Clicking the unfetched card opens it at once (`#2852`): the list spends
+    // no fetch of its own, so nothing upstream gates the reader's first paint.
     order.length = 0; fetchCalls.length = 0; opened.length = 0;
     let pending = dispatchClick(cards[1]);
     if (pending.length === 0 && (container.listeners.click || []).length) {
       pending = dispatchClick(container, { target: cards[1] });
     }
     await flush(pending);
-    assert.ok(fetchCalls.length > 0, "clicking the unfetched card fetched nothing");
-    assert.ok(order.indexOf("fetch") > -1 && order.findIndex((entry) => entry.startsWith("open:")) > order.indexOf("fetch"),
-      `the unfetched card did not fetch before opening (order: ${order.join(", ")})`);
+    assert.equal(fetchCalls.length, 0, "clicking the unfetched card fetched in the list");
+    assert.deepEqual(order, ["open:doc-beta"]);
     assert.equal(opened.length, 1, "clicking the unfetched card did not open it exactly once");
     assert.ok(JSON.stringify(opened[0]).includes("doc-beta") || JSON.stringify(opened[0]).includes("Beta doc"),
       "onOpen was not handed the unfetched row");
 
-    // Clicking the fetched card opens it without fetching. (Re-query: fetching a
-    // row redraws the list, so the first render's cards are detached by now.)
+    // Clicking the fetched card opens it without a list fetch too.
     order.length = 0; fetchCalls.length = 0; opened.length = 0;
     const fresh = [...(container.children.length ? container.children : container.childNodes)]
       .filter((kid) => kid && typeof kid === "object" && String(kid.className).includes("doc-card"));
@@ -1267,16 +1287,18 @@ async function withReader(options, run) {
   const headings = options.headings || [];
   els["doc-body"].querySelectorAll = () => headings;
   els["scroll-area"].rectTop = options.rootTop ?? 0;
-  const documentRow = { title: options.title ?? "Demo deployment report" };
+  const documentRow = { title: options.title ?? "Demo deployment report", file_name: "demo.md", version: "v1" };
   if (options.url !== undefined) documentRow.url = options.url;
   if (options.kind !== undefined) documentRow.kind = options.kind;
   if (options.issueNumber !== undefined) documentRow.issue_number = options.issueNumber;
   if (options.issueStatus !== undefined) documentRow.issue_status = options.issueStatus;
-  const api = async () => ({
-    document: documentRow,
-    content: options.content ?? "# Demo deployment report\n\nBody text.\n",
-    outline: options.outline ?? [],
-  });
+  const api = async (path, callOptions) => (callOptions?.method === "POST"
+    ? { fetched: [{ key: callOptions.body.key, title: documentRow.title, version: "v1", fetched_ms: 1 }] }
+    : {
+      document: documentRow,
+      content: options.content ?? "# Demo deployment report\n\nBody text.\n",
+      outline: options.outline ?? [],
+    });
   const reads = [];
   const readFroms = [];
   const stops = [];
@@ -1479,7 +1501,14 @@ test("documents reader: current() is null before any open and when content never
     onBack: () => {},
   });
   assert.equal(reader.current(), null, "current() before any open is not null");
-  await reader.open("gone-doc");
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => readerEl(tag) };
+  try {
+    await reader.open("gone-doc");
+    await drain(); // the behind fetch lands no content either (`#2852`)
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
+  }
   assert.equal(reader.current(), null, "a document whose content never arrived stayed current");
 });
 
@@ -1693,11 +1722,9 @@ async function withLinkedReader(options, run) {
   const opened = [];
   const reader = mod.createDocumentsReader({
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
-    api: options.api || (async () => ({
-      document: { title: "Intro" },
-      content: "# Intro\n\nLinked body.\n",
-      outline: [],
-    })),
+    api: options.api || (async (_path, callOptions) => (callOptions?.method === "POST"
+      ? { fetched: [{ key: callOptions.body.key, title: "Intro", version: "v1", fetched_ms: 1 }] }
+      : { document: { title: "Intro", file_name: "intro.md", version: "v1" }, content: "# Intro\n\nLinked body.\n", outline: [] })),
     byId: (id) => {
       assert.ok(id in els, `reader looked up an element the test did not provide: ${id}`);
       return els[id];
@@ -1777,6 +1804,7 @@ test("documents reader: an unindexed key falls through to fetch, other failures 
     return { document: { title: "Never mentioned" }, content: "# Never mentioned\n\nBody.\n", outline: [] };
   };
   await withLinkedReader({ key, api }, async ({ reader }) => {
+    await drain(); // the open resolved at its fetching paint; the fetch lands behind it
     assert.equal(reader.current()?.key, key, "the unindexed document did not open");
     assert.deepEqual(calls, [
       `GET /api/v1/documents/${encodeURIComponent(key)}`,
@@ -1845,7 +1873,8 @@ test("documents reader: a failed private fetch shows its reason and an Open on G
   const savedDocument = globalThis.document;
   globalThis.document = { createElement: (tag) => readerEl(tag) };
   try {
-    await assert.rejects(reader.open(key), /document_fetch_failed/);
+    await reader.open(key); // resolves at the fetching paint (`#2852`)
+    await drain(); // the behind fetch fails in place, never as the open's rejection
   } finally {
     if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
   }
@@ -1952,6 +1981,7 @@ async function openFailing(api, key = DOC_KEY_2241) {
   });
   globalThis.document = { createElement: (tag) => readerEl(tag) };
   await reader.open(key).then(() => null, (error) => error);
+  await drain(); // a behind fetch's failure lands after the first paint (`#2852`)
   return { els, statuses, reader };
 }
 
@@ -2086,6 +2116,304 @@ test("documents load failure: a gateway's own JSON 5xx is the front end's, not v
   assert.equal(network.source, "network");
 });
 
+// ---- held first paint, the fetch behind it (`#2852 documents-held-first-paint`) -----------------
+//
+// Order and counts only: a held (deferred) POST is the fetcher that never
+// answers, the DOM is read while its completions stand at zero, then it is
+// released. The one upstream read is the POST; a local re-GET of this
+// server's own copy is named as such where one is spent.
+
+function deferred() {
+  let release;
+  let refuse;
+  const promise = new Promise((resolve, reject) => { release = resolve; refuse = reject; });
+  return { promise, release, refuse };
+}
+
+async function withScriptedReader(api, run, options = {}) {
+  const mod = requireModule(READER, "src/view/documents/reader.ts");
+  const els = {};
+  for (const id of ["doc-title", "doc-kind", "doc-outline", "doc-outline-pop", "doc-outline-open",
+    "doc-back", "doc-read", "doc-body", "scroll-area"]) els[id] = readerEl("div");
+  els["doc-body"].querySelectorAll = () => options.headings || [];
+  const statuses = [];
+  const reader = mod.createDocumentsReader({
+    intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
+    api, byId: (id) => els[id], readDocument: () => {}, onBack: () => {},
+    onStatus: (text) => statuses.push(text),
+  });
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => readerEl(tag), createTextNode: (text) => ({ nodeType: 3, textContent: String(text) }) };
+  try {
+    await run({ reader, els, statuses });
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document; else globalThis.document = savedDocument;
+  }
+}
+
+const heldRow = (key, version = "v1") => ({
+  title: `${key} title`, file_name: `${key}.md`, version, kind: "github_markdown",
+  url: `https://github.com/octo/widgets/blob/main/docs/${key}.md`,
+});
+const fetchingNotice = (els) => els["doc-body"].children.find((kid) => kid.className === "doc-fetching");
+
+test("documents reader: a held copy paints before the behind refresh answers; fresh replaces it, same version re-reads nothing (#2852)", async () => {
+  for (const [name, posted, getsAfter, wordsAfter] of [
+    ["changed", { fetched: [{ key: "doc-a", version: "v2" }] }, 2, /Fresh words/],
+    ["same version", { fetched: [{ key: "doc-a", version: "v1" }] }, 1, /Held words/],
+    ["unreadable answer", {}, 2, /Fresh words/],
+  ]) {
+    const post = deferred();
+    let completions = 0;
+    post.promise.then(() => { completions += 1; });
+    const calls = [];
+    let gets = 0;
+    const api = async (path, options = {}) => {
+      calls.push({ method: options.method || "GET", path, body: options.body });
+      if (options.method === "POST") return post.promise;
+      gets += 1;
+      return gets === 1
+        ? { document: heldRow("doc-a"), content: "# Doc A\n\nHeld words.\n", outline: [] }
+        : { document: heldRow("doc-a", "v2"), content: "# Doc A\n\nFresh words.\n", outline: [] };
+    };
+    await withScriptedReader(api, async ({ reader, els }) => {
+      let resolved = false;
+      const opening = reader.open("doc-a").then(() => { resolved = true; });
+      await drain();
+      assert.equal(resolved, true, `${name}: the open did not resolve at first paint`);
+      assert.equal(completions, 0, `${name}: the fetcher answered before first paint`);
+      assert.match(els["doc-body"].innerHTML, /Held words/, `${name}: the held copy did not paint`);
+      assert.equal(reader.current()?.key, "doc-a");
+      const notice = fetchingNotice(els);
+      assert.ok(notice, `${name}: no fetching state stands in place`);
+      assert.equal(notice.tagName, "DIV");
+      assert.equal(notice.textContent, "Fetching…");
+      assert.equal(notice.children.length, 0, "the notice wraps its words in a reading block");
+      assert.deepEqual(calls.filter((one) => one.method === "POST").map((one) => one.body),
+        [{ key: "doc-a", refresh: true }], `${name}: the behind read is not one refresh`);
+      post.release(posted);
+      await opening;
+      await drain();
+      assert.match(els["doc-body"].innerHTML, wordsAfter, `${name}: the landed copy does not stand`);
+      assert.equal(calls.filter((one) => one.method === "POST").length, 1,
+        `${name}: more than the one behind upstream fetch was spent`);
+      assert.equal(gets, getsAfter, `${name}: local GETs`);
+      assert.equal(fetchingNotice(els), undefined, `${name}: the fetching notice outlived the fetch`);
+    });
+  }
+});
+
+test("documents reader: an unheld indexed document paints its index identity and fetching state first (#2852)", async () => {
+  const post = deferred();
+  const calls = [];
+  let betaGets = 0;
+  const api = async (path, options = {}) => {
+    calls.push({ method: options.method || "GET", path, body: options.body });
+    if (options.method === "POST") {
+      return options.body.key === "doc-beta" ? post.promise : { fetched: [{ key: options.body.key, version: "v1" }] };
+    }
+    if (path.endsWith("doc-prev")) return { document: heldRow("doc-prev"), content: "# Prev\n\nPrevious words.\n", outline: [] };
+    betaGets += 1;
+    return betaGets === 1
+      ? { document: { ...heldRow("doc-beta"), title: "a whole linking message", version: null }, content: null, outline: [] }
+      : { document: heldRow("doc-beta"), content: "# Beta\n\nLanded words.\n", outline: [] };
+  };
+  await withScriptedReader(api, async ({ reader, els }) => {
+    await reader.open("doc-prev");
+    await drain();
+    assert.match(els["doc-body"].innerHTML, /Previous words/);
+    let resolved = false;
+    void reader.open("doc-beta").then(() => { resolved = true; });
+    await drain();
+    assert.equal(resolved, true, "the unheld open did not resolve at its fetching paint");
+    assert.equal(els["doc-body"].innerHTML, "", "the previous document stands under the fetching state");
+    assert.equal(els["doc-body"].textContent, "Fetching…");
+    assert.equal(els["doc-title"].textContent, "doc-beta.md", "the linking message names the unheld document");
+    assert.equal(els["doc-title"].children[0]?.getAttribute("href"), heldRow("doc-beta").url);
+    assert.match(els["doc-kind"].textContent, /GitHub markdown/);
+    assert.equal(reader.current(), null);
+    assert.deepEqual(calls.filter((one) => one.method === "POST" && one.body.key === "doc-beta").map((one) => one.body),
+      [{ key: "doc-beta" }]);
+    post.release({ fetched: [{ key: "doc-beta", version: "v1" }] });
+    await drain();
+    assert.match(els["doc-body"].innerHTML, /Landed words/);
+    assert.equal(reader.current()?.key, "doc-beta");
+    assert.equal(betaGets, 2, "the landed copy took more than one local re-GET");
+  });
+});
+
+test("documents reader: an unindexed key paints the key and fetching state, then the landed document (#2852)", async () => {
+  const key = "github:octo/widgets@main:docs/new.md";
+  const post = deferred();
+  const calls = [];
+  let indexed = false;
+  const api = async (path, options = {}) => {
+    calls.push(`${options.method || "GET"} ${path}`);
+    if (options.method === "POST") { indexed = true; return post.promise; }
+    if (!indexed) throw Object.assign(new Error("HTTP 404 unknown_document: no such document"), { code: "unknown_document" });
+    return { document: heldRow("new"), content: "# New\n\nRegistered words.\n", outline: [] };
+  };
+  await withScriptedReader(api, async ({ reader, els }) => {
+    let resolved = false;
+    void reader.open(key).then(() => { resolved = true; });
+    await drain();
+    assert.equal(resolved, true, "the unindexed open did not resolve at its fetching paint");
+    assert.equal(els["doc-title"].textContent, key, "an identity was invented for an unindexed key");
+    assert.equal(els["doc-title"].children.length, 0, "an address was invented for an unindexed key");
+    assert.equal(els["doc-body"].textContent, "Fetching…");
+    post.release({ fetched: [{ key, version: "v1" }] });
+    await drain();
+    assert.match(els["doc-body"].innerHTML, /Registered words/);
+    assert.deepEqual(calls, [
+      `GET /api/v1/documents/${encodeURIComponent(key)}`,
+      "POST /api/v1/documents/fetch",
+      `GET /api/v1/documents/${encodeURIComponent(key)}`,
+    ]);
+  });
+});
+
+test("documents reader: the 15 s timeout stands in place over the held copy, and Retry opens again (#2852)", async () => {
+  const detail = "GitHub (raw.githubusercontent.com) did not answer within 15 s, so vibe-talk stopped waiting; try again later";
+  for (const held of [true, false]) {
+    let posts = 0;
+    const row = JSON.stringify({
+      document: { ...heldRow("stalled"), title: held ? "Stalled title" : "a linking message", version: held ? "v1" : null, url: DOC_URL_2241 },
+      content: held ? "# Stalled\n\nHeld words.\n" : null, outline: [],
+    });
+    const { api } = realApi((method) => {
+      if (method !== "POST") return { status: 200, text: row };
+      posts += 1;
+      return posts === 1
+        ? { status: 504, text: JSON.stringify({ error: "document_fetch_timeout", detail }) }
+        : { status: 200, text: JSON.stringify({ fetched: [{ key: "stalled", version: "v1" }] }) };
+    });
+    await withScriptedReader(api, async ({ reader, els, statuses }) => {
+      await reader.open("stalled");
+      await drain();
+      const box = els["doc-body"].children.find((kid) => kid.className === "doc-load-error");
+      assert.ok(box, `held=${held}: no failure stands in place`);
+      assert.equal(box.children.find((kid) => kid.className === "doc-load-error-reason").textContent,
+        `vibe-talk could not fetch this document: ${detail}`);
+      assert.equal(box.children.find((kid) => kid.tagName === "A")?.getAttribute("href"), DOC_URL_2241,
+        `held=${held}: the source link is gone`);
+      assert.equal(fetchingNotice(els), undefined);
+      assert.deepEqual(statuses, []);
+      if (held) {
+        assert.match(els["doc-body"].innerHTML, /Held words/, "the timeout replaced the held copy");
+        assert.equal(reader.current()?.key, "stalled", "the timeout dropped the held document");
+        const retry = box.children.find((kid) => kid.tagName === "BUTTON");
+        for (const listener of retry.listeners.click || []) listener({ type: "click" });
+        await drain();
+        assert.equal(posts, 2, "Retry spent no new fetch");
+        assert.equal(els["doc-body"].children.some((kid) => kid.className === "doc-load-error"), false,
+          "the failure outlived a landed retry");
+        assert.match(els["doc-body"].innerHTML, /Held words/);
+      } else {
+        assert.equal(els["doc-title"].textContent, "stalled.md");
+        assert.equal(reader.current(), null);
+      }
+    });
+  }
+});
+
+test("documents reader: one fetch per key in flight, and a superseded open paints nothing (#2852)", async () => {
+  // A double open of one key joins the fetch already in flight.
+  const post = deferred();
+  let posts = 0;
+  let gets = 0;
+  await withScriptedReader(async (_path, options = {}) => {
+    if (options.method === "POST") { posts += 1; return post.promise; }
+    gets += 1;
+    return gets <= 2
+      ? { document: heldRow("doc-a"), content: "# A\n\nHeld words.\n", outline: [] }
+      : { document: heldRow("doc-a", "v2"), content: "# A\n\nFresh words.\n", outline: [] };
+  }, async ({ reader, els }) => {
+    await reader.open("doc-a");
+    await reader.open("doc-a");
+    await drain();
+    assert.equal(posts, 1, "a double open spent two upstream fetches");
+    post.release({ fetched: [{ key: "doc-a", version: "v2" }] });
+    await drain();
+    assert.match(els["doc-body"].innerHTML, /Fresh words/);
+    assert.equal(gets, 3, "the joined fetch re-read the local copy more than once");
+  });
+  // A fetch landing after another document opened paints nothing over it.
+  const postA = deferred();
+  const getCounts = {};
+  await withScriptedReader(async (path, options = {}) => {
+    if (options.method === "POST") {
+      return options.body.key === "doc-a" ? postA.promise : { fetched: [{ key: options.body.key, version: "v1" }] };
+    }
+    const key = decodeURIComponent(path.split("/").at(-1));
+    getCounts[key] = (getCounts[key] || 0) + 1;
+    return { document: heldRow(key), content: `# ${key}\n\n${key} words.\n`, outline: [] };
+  }, async ({ reader, els }) => {
+    await reader.open("doc-a");
+    await drain();
+    await reader.open("doc-b");
+    await drain();
+    postA.release({ fetched: [{ key: "doc-a", version: "v2" }] });
+    await drain();
+    assert.match(els["doc-body"].innerHTML, /doc-b words/, "a superseded fetch painted over the open document");
+    assert.equal(reader.current()?.key, "doc-b");
+    assert.equal(getCounts["doc-a"], 1, "a superseded fetch still re-read its copy");
+  });
+  // So does a local read landing late: it starts no fetch and draws nothing.
+  const getA = deferred();
+  const posted = [];
+  await withScriptedReader(async (path, options = {}) => {
+    if (options.method === "POST") { posted.push(options.body.key); return { fetched: [{ key: options.body.key, version: "v1" }] }; }
+    if (path.endsWith("doc-a")) return getA.promise;
+    return { document: heldRow("doc-b"), content: "# B\n\ndoc-b words.\n", outline: [] };
+  }, async ({ reader, els }) => {
+    const openingA = reader.open("doc-a");
+    await drain();
+    await reader.open("doc-b");
+    await drain();
+    getA.release({ document: heldRow("doc-a"), content: "# A\n\nLate words.\n", outline: [] });
+    await openingA;
+    await drain();
+    assert.match(els["doc-body"].innerHTML, /doc-b words/, "a superseded local read painted");
+    assert.deepEqual(posted, ["doc-b"], "a superseded local read started a fetch");
+  });
+});
+
+test("documents reader: a cross-document fragment lands on the first content and never re-scrolls (#2852)", async () => {
+  for (const held of [true, false]) {
+    const headings = [headingEl(2, "doc-install-steps", "Install steps")];
+    const postB = deferred();
+    let getsB = 0;
+    const api = async (path, options = {}) => {
+      if (options.method === "POST") {
+        return options.body.key === "doc-b" ? postB.promise : { fetched: [{ key: options.body.key, version: "v1" }] };
+      }
+      if (path.endsWith("doc-a")) return { document: heldRow("doc-a"), content: "# A\n\nA words.\n", outline: [] };
+      getsB += 1;
+      if (getsB > 1) return { document: heldRow("doc-b", "v2"), content: "# B\n\n## Install steps\n\nFresh steps.\n", outline: [] };
+      return held
+        ? { document: heldRow("doc-b"), content: "# B\n\n## Install steps\n\nHeld steps.\n", outline: [] }
+        : { document: { ...heldRow("doc-b"), version: null }, content: null, outline: [] };
+    };
+    await withScriptedReader(api, async ({ reader, els }) => {
+      await reader.open("doc-a");
+      await drain();
+      const anchor = readerEl("a");
+      anchor.setAttribute("data-doc", "doc-b");
+      anchor.setAttribute("data-doc-anchor", "install-steps");
+      els["doc-body"].appendChild(anchor);
+      dispatchClick(els["doc-body"], { target: anchor });
+      await drain();
+      assert.equal(headings[0].scrolls.length, held ? 1 : 0,
+        `held=${held}: the fragment scrolled at the wrong paint`);
+      postB.release({ fetched: [{ key: "doc-b", version: "v2" }] });
+      await drain();
+      assert.match(els["doc-body"].innerHTML, /Fresh steps/);
+      assert.equal(headings[0].scrolls.length, 1,
+        `held=${held}: the fragment did not land exactly once`);
+    }, { headings });
+  }
+});
+
 // ---- reader kind header (`#1327 doc-reader-kind-header`) ---------------------------------------
 //
 // The header bar names what the open document IS: `github_issue` is a
@@ -2170,7 +2498,7 @@ test("documents reader kind: a failed or different open leaves no stale kind", a
   els["doc-body"].querySelectorAll = () => [];
   let answer = {
     document: {
-      title: "Issue", kind: "github_issue", issue_number: 833, issue_status: "open",
+      title: "Issue", file_name: "widgets-833.md", version: "v1", kind: "github_issue", issue_number: 833, issue_status: "open",
       url: "https://github.com/octo/widgets/blob/main/.minibeads/issues/widgets-833.md",
     },
     content: "# Issue\n\nBody.\n", outline: [],
@@ -2178,8 +2506,9 @@ test("documents reader kind: a failed or different open leaves no stale kind", a
   let fail = false;
   const reader = mod.createDocumentsReader({
     intoView: (element, block, inline) => { if (element && typeof element.scrollIntoView === "function") element.scrollIntoView(inline === undefined ? { block } : { block, inline }); },
-    api: async () => {
-      if (fail) throw Object.assign(new Error("HTTP 500 boom"), { code: "boom" });
+    api: async (_path, callOptions) => {
+      if (fail && callOptions?.method !== "POST") throw Object.assign(new Error("HTTP 500 boom"), { code: "boom" });
+      if (callOptions?.method === "POST") return { fetched: [{ key: callOptions.body.key, version: "v1" }] };
       return answer;
     },
     byId: (id) => {
@@ -2200,7 +2529,7 @@ test("documents reader kind: a failed or different open leaves no stale kind", a
     assert.equal(els["doc-kind"].hidden, true, "a failed open keeps the kind's header room");
     fail = false;
     answer = {
-      document: { title: "Note", kind: "paste", url: "https://paste.example/note" },
+      document: { title: "Note", file_name: "note.md", version: "v1", kind: "paste", url: "https://paste.example/note" },
       content: "# Note\n\nBody.\n", outline: [],
     };
     await reader.open("note-doc");
@@ -2263,13 +2592,16 @@ async function withDocumentsView(options, run) {
       if (options.listGate) await options.listGate;
       return { documents: options.listRows ?? [], total: (options.listRows ?? []).length, revision: 1 };
     }
+    if (String(path) === "/api/v1/documents/fetch") {
+      return { fetched: [{ key: callOptions?.body?.key, version: "v1", fetched_ms: 1 }] };
+    }
     const one = /^\/api\/v1\/documents\/([^/?]+)$/.exec(String(path));
     if (one) {
       if (options.docGate) await options.docGate;
       const doc = docs[decodeURIComponent(one[1])];
       if (!doc) throw new Error("no such document");
       opened.push(one[1]);
-      return { document: { title: doc.title }, content: doc.content, outline: [] };
+      return { document: { title: doc.title, file_name: `${one[1]}.md`, version: "v1" }, content: doc.content, outline: [] };
     }
     return {};
   };

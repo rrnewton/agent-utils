@@ -696,12 +696,12 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
         swipeClaimedClick = false;
         return;
       }
-      void open(row);
+      open(row);
     });
     listening.listen(card, "keydown", (event: KeyboardEvent) => {
       if (event.key === "Enter" || event.key === " ") {
         event.preventDefault();
-        void open(row);
+        open(row);
       }
     });
     return card;
@@ -1157,24 +1157,13 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     }
   }
 
-  async function open(row: DocumentRow): Promise<void> {
-    if (busy.has(row.key)) return;
-    if (row.fetched) {
-      deps.onOpen(row.key);
-      return;
-    }
-    const place = captureCardPlace(row.key);
-    busy.add(row.key);
-    errors.delete(row.key);
-    render(rowsNow);
-    restoreCardPlace(place);
-    const ok = await fetchRow(row);
-    busy.delete(row.key);
-    if (!ok) {
-      render(rowsNow);
-      restoreCardPlace(place);
-      return;
-    }
+  // A tap opens at once, fetched or not (`#2852 documents-held-first-paint`):
+  // the reader paints what the server holds and owns the fetch behind that
+  // paint, so no upstream answer gates the tap. The explicit download and
+  // bulk fetches keep their busy cards and awaited shape; opening a row one
+  // of those already holds busy can spend a second upstream fetch, as no
+  // single-flight is shared between them and the reader.
+  function open(row: DocumentRow): void {
     deps.onOpen(row.key);
   }
 

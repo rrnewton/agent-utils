@@ -1784,12 +1784,15 @@ fn classification() -> Vec<Entry> {
                 reason: "page shell static",
             },
         ),
+        // #2852 paints the held copy in the client and leaves this POST
+        // unawaited behind it; the route itself still awaits its upstream
+        // before answering, so it stays NotChat, never Held.
         e("GET", "/api/v1/documents", Class::Zero),
         e(
             "POST",
             "/api/v1/documents/fetch",
             Class::NotChat {
-                bound: "document upstream 45s",
+                bound: "document upstream 15s",
                 step: "S5",
             },
         ),
@@ -1797,7 +1800,7 @@ fn classification() -> Vec<Entry> {
             "POST",
             "/api/v1/documents/fetch-recent",
             Class::NotChat {
-                bound: "serial to 20 x 45s",
+                bound: "serial to 20 x 15s",
                 step: "S5",
             },
         ),
@@ -1808,7 +1811,7 @@ fn classification() -> Vec<Entry> {
             "GET",
             "/api/v1/documents/{key}/freshness",
             Class::NotChat {
-                bound: "document upstream 45s",
+                bound: "document upstream 15s",
                 step: "S5",
             },
         ),

@@ -3866,10 +3866,20 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           const doc = page.documents.find((entry) => entry.key === decodeURIComponent(one[1]));
           if (!doc) return json(404, { error: "unknown_document", detail: "no such document" });
           return json(200, {
-            document: { title: doc.title, url: doc.url ?? "https://paste.example/demo", moved_to: null },
+            document: { title: doc.title, kind: "paste", file_name: "demo.md", version: "v1", url: doc.url ?? "https://paste.example/demo", moved_to: null },
             content: doc.content,
             outline: doc.outline ?? [],
           });
+        }
+        if (String(path) === "/api/v1/documents/fetch" && ((options && options.method) || "GET") === "POST") {
+          // The reader's behind fetch (`#2852`): the copy this fixture holds
+          // is already current, so its version matches the read's and no
+          // open re-reads or redraws the document it just painted.
+          const asked = JSON.parse(options.body || "{}");
+          const doc = page.documents.find((entry) => entry.key === asked.key);
+          if (!doc) return json(200, { fetched: [] });
+          doc.fetched = true;
+          return json(200, { fetched: [{ key: doc.key, title: doc.title, version: "v1", fetched_ms: 1 }] });
         }
         return json(200, {});
       }

@@ -154,9 +154,12 @@ export function highlightSearchTerms(body: HTMLElement, terms: readonly string[]
 /** The reader's commands. */
 export interface DocumentsReader {
   /**
-   * Fetch the document `key` (fetching its content first if uncached) and
-   * draw it. With `highlightTerms` (the search answer's folded terms), mark
-   * its search hits and scroll the first into view (`#1266 documents-search`).
+   * Draw what this server holds of `key` and resolve at that first paint
+   * (`#2852 documents-held-first-paint`): the held copy, or the index
+   * identity (the key alone where unindexed) over a fetching state. One
+   * fetch starts behind the paint and lands in place when it answers. With
+   * `highlightTerms` (the search answer's folded terms), mark its search
+   * hits and scroll the first into view (`#1266 documents-search`).
    */
   open(key: string, highlightTerms?: readonly string[]): Promise<void>;
   /** The last successfully opened document, or null where none is open. */
@@ -198,6 +201,8 @@ interface DocumentAnswer {
     url?: unknown;
     moved_to?: unknown;
     kind?: unknown;
+    file_name?: unknown;
+    version?: unknown;
     issue_number?: unknown;
     issue_status?: unknown;
   } | null;
@@ -211,7 +216,7 @@ function asAnswer(value: unknown): DocumentAnswer {
   const record = value as { document?: unknown; content?: unknown; outline?: unknown };
   const doc = record.document;
   return {
-    document: typeof doc === "object" && doc !== null ? (doc as { title?: unknown; url?: unknown; moved_to?: unknown }) : null,
+    document: typeof doc === "object" && doc !== null ? (doc as NonNullable<DocumentAnswer["document"]>) : null,
     content: record.content,
     outline: record.outline,
   };
@@ -234,6 +239,23 @@ function isUnknownDocument(error: unknown): boolean {
   const record = error as { code?: unknown; message?: unknown };
   if (record.code === "unknown_document") return true;
   return typeof record.message === "string" && record.message.includes("unknown_document");
+}
+
+/**
+ * The version a fetch answer says it landed for `key`, or null where the
+ * answer does not say one readably (`#2852`): only a version known to be
+ * the held copy's own may spare the local re-read.
+ */
+function fetchedVersionOf(value: unknown, key: string): string | null {
+  if (typeof value !== "object" || value === null) return null;
+  const fetched = (value as { fetched?: unknown }).fetched;
+  if (!Array.isArray(fetched)) return null;
+  const entry = fetched.find((one) => typeof one === "object" && one !== null
+    && (one as { key?: unknown }).key === key)
+    ?? (fetched.length === 1 && typeof fetched[0] === "object" && fetched[0] !== null
+      && (fetched[0] as { key?: unknown }).key === undefined ? fetched[0] : undefined);
+  const version = (entry as { version?: unknown } | undefined)?.version;
+  return typeof version === "string" ? version : null;
 }
 
 // The failure wording is shared with the list (`#2241`); re-exported so the
@@ -453,6 +475,16 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   let markerElement: HTMLElement | null = null;
   /** A body tap's landing keeps the reader's scroll where the tap put it. */
   let keepScrollOnce = false;
+  // Held first paint (`#2852`): which open is newest and the key it names,
+  // so a superseded local read or behind fetch paints nothing; the one
+  // fetch in flight per key, joined by a second open of that key; and a
+  // followed link's `#fragment`, kept until content stands to scroll to.
+  // `callerWillScroll` marks the click path, which scrolls only after the
+  // view's own top landing, so that landing cannot overwrite the fragment.
+  let openGeneration = 0;
+  let openKey: string | null = null;
+  const fetchInFlight = new Map<string, Promise<unknown>>();
+  let wantedAnchor: { key: string; anchor: string; callerWillScroll: boolean } | null = null;
 
   /** Scroll the rendered heading `id` into view; say whether it was drawn. */
   function scrollToHeading(id: string): boolean {
@@ -638,6 +670,27 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
   }
 
   /**
+   * The fetching state said in place (`#2852`): a `div` holding its words
+   * directly, never a paragraph — a `p` is a read-aloud block, and one
+   * standing over a held copy would shift every block index after it.
+   */
+  function fetchingNotice(): HTMLElement {
+    const notice = document.createElement("div");
+    notice.className = "doc-fetching";
+    notice.setAttribute("role", "status");
+    notice.textContent = "Fetching…";
+    return notice;
+  }
+
+  /** Scroll to a followed fragment once content stands; consumed either way. */
+  function consumeWantedAnchor(key: string): void {
+    if (wantedAnchor === null || wantedAnchor.key !== key) return;
+    const anchor = wantedAnchor.anchor;
+    wantedAnchor = null;
+    scrollToAnchor(anchor);
+  }
+
+  /**
    * Draw a failed load in the body (`#1980`): the specific reason as text,
    * saying whose answer it was (`#2241`), a Retry that runs the same load
    * again, and, where the document's address is a safe one, the way out to
@@ -649,6 +702,7 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     failure: DocumentLoadFailure,
     titleText: string,
     retry: () => Promise<void>,
+    options: { keepBody?: boolean } = {},
   ): boolean {
     drawTitle(titleText, failure.href ?? undefined);
     let body: HTMLElement;
@@ -662,7 +716,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     box.className = "doc-load-error";
     box.setAttribute("role", "alert");
     box.setAttribute("data-source", failure.source);
-    const words = document.createElement("p");
+    // Over a held copy the reason is no reading block either (`#2852`).
+    const words = document.createElement(options.keepBody ? "div" : "p");
     words.className = "doc-load-error-reason";
     words.textContent = failure.reason;
     box.appendChild(words);
@@ -693,7 +748,8 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       link.textContent = failure.linkLabel;
       box.appendChild(link);
     }
-    body.replaceChildren(box);
+    if (options.keepBody) body.insertBefore(box, body.firstChild);
+    else body.replaceChildren(box);
     return true;
   }
 
@@ -1572,87 +1628,40 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
       scrollToAnchor(anchor);
       return;
     }
+    // Kept in the reader (`#2852`): the open resolves at its first paint,
+    // which may hold no content yet, so the fragment must survive until
+    // content stands. This path scrolls a copy already standing itself,
+    // after the view's top landing; a copy landing behind the paint is
+    // scrolled by that landing, and neither scrolls twice.
+    const wanted = anchor === null ? null : { key: docKey, anchor, callerWillScroll: true };
+    wantedAnchor = wanted;
     try {
       if (deps.onOpenDocument) await deps.onOpenDocument(docKey);
       else await open(docKey);
     } catch {
+      if (wantedAnchor === wanted && wanted !== null) wanted.callerWillScroll = false;
       // The open already said what happened; stay on this document.
       return;
     }
-    if (anchor !== null && currentDoc !== null && currentDoc.key === docKey) scrollToAnchor(anchor);
+    if (wantedAnchor === wanted && wanted !== null) {
+      wanted.callerWillScroll = false;
+      if (currentDoc !== null && currentDoc.key === docKey) consumeWantedAnchor(docKey);
+    }
   }
 
-  /** Fetch the document `key` (fetching its content first if uncached) and draw it. */
-  async function open(key: string, highlightTerms?: readonly string[]): Promise<void> {
-    wire();
-    currentDoc = null;
-    // No stale kind either (`#1327`): the header names nothing until this
-    // open's own document is drawn, so a failed load cannot leave the
-    // previous document's kind over whatever stands in the reader.
-    drawKind(null);
-    // A new open carries no reading light from the last document (`#1330`).
-    clearReadingLight();
-    readingActive = false;
-    readKey = null;
-    setOutlineOpen(false);
-    stopWatching();
-    const path = `/api/v1/documents/${encodeURIComponent(key)}`;
-    let answer: DocumentAnswer;
-    // The document's own address, from any answer that landed before a
-    // failure, so the failure can still link out to it (`#1980`).
-    let knownUrl: unknown;
-    let knownTitle: unknown;
-    const noteAnswer = (landed: DocumentAnswer): void => {
-      if (landed.document?.url !== undefined) knownUrl = landed.document.url;
-      if (landed.document?.title !== undefined) knownTitle = landed.document.title;
-    };
-    // Whether a fetch was spent, so a failed one may re-read the row it
-    // registered for the failure's own address (`#1980`).
-    let fetchAttempted = false;
-    try {
-      try {
-        answer = asAnswer(await deps.api(path));
-        noteAnswer(answer);
-      } catch (error) {
-        // Unindexed (followed from another document, never mentioned in chat):
-        // the fetch route admits a canonical key, registering then fetching
-        // it, so read again after it. Any other failure keeps today's shape.
-        if (!isUnknownDocument(error)) throw error;
-        fetchAttempted = true;
-        await deps.api("/api/v1/documents/fetch", { method: "POST", body: { key } });
-        answer = asAnswer(await deps.api(path));
-        noteAnswer(answer);
-      }
-      if (typeof answer.content !== "string") {
-        fetchAttempted = true;
-        await deps.api("/api/v1/documents/fetch", { method: "POST", body: { key } });
-        answer = asAnswer(await deps.api(path));
-        noteAnswer(answer);
-      }
-    } catch (error) {
-      if (fetchAttempted && knownUrl === undefined) {
-        // The fetch registered the key before it failed: its row now names
-        // the document's own address, the failure's way out. Best effort —
-        // the original failure is the one reported either way.
-        try {
-          noteAnswer(asAnswer(await deps.api(path)));
-        } catch {
-          // No row landed; the failure shows its reason without a link.
-        }
-      }
-      const failure = documentLoadFailure(error, knownUrl);
-      const drawn = drawLoadFailure(
-        failure,
-        typeof knownTitle === "string" && knownTitle !== "" ? knownTitle : key,
-        () => open(key, highlightTerms),
-      );
-      // The reader says it once, where the reader is looking (`#2241`): a
-      // failure drawn in the body is not repeated on the status line, whose
-      // toast stood over the reader's controls repeating the same sentence.
-      // Only a host with no body to draw in says it there.
-      if (!drawn) deps.onStatus?.(failure.reason);
-      throw error;
-    }
+  /**
+   * Draw one landed answer: body, outline, title, kind, star and navigator.
+   * `firstContent` is this open's first copy, so its reading and navigator
+   * state starts fresh; a changed copy landing behind a held one keeps
+   * what the redraw does not force it to drop, and never scrolls.
+   * Answers the title drawn, for a failure that may stand over it.
+   */
+  function drawAnswer(
+    key: string,
+    answer: DocumentAnswer,
+    highlightTerms: readonly string[] | undefined,
+    options: { firstContent: boolean; scrollHighlight: boolean },
+  ): string {
     markdown = typeof answer.content === "string" ? answer.content : null;
     const body = deps.byId("doc-body");
     if (markdown !== null) {
@@ -1706,19 +1715,223 @@ export function createDocumentsReader(deps: DocumentsReaderDependencies): Docume
     }
     const movedTo = answer.document?.moved_to;
     if (typeof movedTo === "string" && movedTo !== "") deps.onStatus?.(`Moved to ${movedTo}`);
-    if (markdown !== null) currentDoc = { key, title: titleText, outline, markdown };
+    currentDoc = markdown !== null ? { key, title: titleText, outline, markdown } : null;
     navBlocks = markdown !== null ? documentReadBlocks(markdown) : null;
     navModel = navBlocks !== null ? buildSections(navBlocks) : null;
-    navBlock = 0;
+    if (options.firstContent) {
+      navBlock = 0;
+      clearReadStartMarker();
+      keepScrollOnce = false;
+    } else {
+      // The redraw detached the lit block; the read's next report lights
+      // the new copy's own block. Its place is clamped, never rewound.
+      clearReadingLight();
+      navBlock = Math.max(0, Math.min(navBlock, (navBlocks?.length ?? 1) - 1));
+    }
     navBuiltKey = null;
-    clearReadStartMarker();
-    keepScrollOnce = false;
     renderNavigator();
     startWatching();
     if (highlightTerms !== undefined && markdown !== null) {
       const first = highlightSearchTerms(body, highlightTerms);
-      if (first !== null) deps.intoView(first, "center");
+      if (first !== null && options.scrollHighlight) deps.intoView(first, "center");
     }
+    return titleText;
+  }
+
+  /** The one fetch in flight for `key`, started here or joined (`#2852`). */
+  function fetchOnce(key: string, body: { key: string; refresh?: boolean }): Promise<unknown> {
+    const standing = fetchInFlight.get(key);
+    if (standing !== undefined) return standing;
+    let promise: Promise<unknown>;
+    try {
+      promise = Promise.resolve(deps.api("/api/v1/documents/fetch", { method: "POST", body }));
+    } catch (error) {
+      promise = Promise.reject(error);
+    }
+    fetchInFlight.set(key, promise);
+    const done = (): void => {
+      if (fetchInFlight.get(key) === promise) fetchInFlight.delete(key);
+    };
+    void promise.then(done, done);
+    return promise;
+  }
+
+  /**
+   * The fetch behind one first paint (`#2852`): the POST's own promise is
+   * the completion and typed-failure channel, deadline sentence included,
+   * so no wire or polling path joins it. A held copy already at the landed
+   * version is left exactly as drawn; a changed, unreadable or unheld one
+   * takes one local re-GET of this server's copy. A failure stands in
+   * place, over the held copy where one exists, and is never thrown: the
+   * open resolved at its paint. A superseded open paints nothing at all,
+   * though its fetch still fills the server's cache.
+   */
+  async function fetchBehind(standing: {
+    generation: number;
+    key: string;
+    path: string;
+    highlightTerms: readonly string[] | undefined;
+    notice: HTMLElement;
+    held: boolean;
+    heldVersion: string | null;
+    knownUrl: unknown;
+    titleText: string;
+  }): Promise<void> {
+    const { generation, key, path, notice, held } = standing;
+    const current = (): boolean => generation === openGeneration && openKey === key;
+    const failInPlace = async (error: unknown): Promise<void> => {
+      let knownUrl = standing.knownUrl;
+      let titleText = standing.titleText;
+      if (knownUrl === undefined) {
+        // The fetch registered an unindexed key before it failed: its row
+        // now names the document's own address, the failure's way out
+        // (`#1980`). Best effort — the original failure is reported either way.
+        try {
+          const row = asAnswer(await deps.api(path));
+          knownUrl = row.document?.url;
+          const fileName = row.document?.file_name;
+          if (typeof fileName === "string" && fileName !== "") titleText = fileName;
+        } catch {
+          // No row landed; the failure shows its reason without a link.
+        }
+      }
+      if (!current()) return;
+      notice.remove();
+      const failure = documentLoadFailure(error, knownUrl);
+      const drawn = drawLoadFailure(
+        failure,
+        titleText,
+        () => open(key, standing.highlightTerms),
+        { keepBody: held },
+      );
+      // Said once, where the reader is looking (`#2241`); only a host with
+      // no body to draw in says it on the status line.
+      if (!drawn) deps.onStatus?.(failure.reason);
+    };
+    let posted: unknown;
+    try {
+      posted = await fetchOnce(key, held ? { key, refresh: true } : { key });
+    } catch (error) {
+      if (current()) await failInPlace(error);
+      return;
+    }
+    if (!current()) return;
+    if (held && standing.heldVersion !== null
+        && fetchedVersionOf(posted, key) === standing.heldVersion) {
+      notice.remove();
+      return;
+    }
+    let answer: DocumentAnswer;
+    try {
+      answer = asAnswer(await deps.api(path));
+    } catch (error) {
+      if (current()) await failInPlace(error);
+      return;
+    }
+    if (!current()) return;
+    drawAnswer(key, answer, standing.highlightTerms,
+      { firstContent: !held, scrollHighlight: false });
+    // A fragment the click path did not scroll itself lands on this first
+    // content; one it already scrolled was consumed there (`#2852`).
+    if (typeof answer.content === "string" && wantedAnchor?.callerWillScroll !== true) {
+      consumeWantedAnchor(key);
+    }
+  }
+
+  /**
+   * Paint what this server holds of `key`, start one fetch behind the
+   * paint, and resolve (`#2852`). Every held open spends that behind
+   * `refresh: true` fetch — no staleness fact exists to spend it only
+   * sometimes — and the 15 s deadline bounds that read, never this paint.
+   * Only a local read's own failure (an unindexed key aside) still fails
+   * the open, as it always has.
+   */
+  async function open(key: string, highlightTerms?: readonly string[]): Promise<void> {
+    wire();
+    const generation = ++openGeneration;
+    openKey = key;
+    if (wantedAnchor !== null && wantedAnchor.key !== key) wantedAnchor = null;
+    currentDoc = null;
+    markdown = null;
+    navBlocks = null;
+    navModel = null;
+    // No stale kind either (`#1327`): the header names nothing until this
+    // open's own document is drawn, so a failed load cannot leave the
+    // previous document's kind over whatever stands in the reader.
+    drawKind(null);
+    // A new open carries no reading light from the last document (`#1330`).
+    clearReadingLight();
+    readingActive = false;
+    readKey = null;
+    entries = [];
+    buttons = [];
+    hereIndex = -1;
+    try {
+      deps.byId("doc-outline").textContent = "";
+      deps.byId("doc-outline-open").hidden = true;
+    } catch {
+      // A host without the outline list keeps the reader as it was.
+    }
+    setOutlineOpen(false);
+    stopWatching();
+    renderNavigator();
+    drawStarFor(undefined);
+    // Nothing of the previous document stands under this key: the key
+    // itself, no invented address, and the fetching state.
+    drawTitle(key, undefined);
+    let notice = fetchingNotice();
+    deps.byId("doc-body").replaceChildren(notice);
+    const current = (): boolean => generation === openGeneration && openKey === key;
+    const path = `/api/v1/documents/${encodeURIComponent(key)}`;
+    let answer: DocumentAnswer;
+    try {
+      answer = asAnswer(await deps.api(path));
+    } catch (error) {
+      if (!current()) return;
+      if (isUnknownDocument(error)) {
+        // Unindexed (followed from another document, never mentioned in
+        // chat): no index identity exists, so the key and fetching state
+        // stand while the fetch route registers and fetches it behind them.
+        void fetchBehind({
+          generation, key, path, highlightTerms, notice,
+          held: false, heldVersion: null, knownUrl: undefined, titleText: key,
+        }).catch(() => {});
+        return;
+      }
+      const failure = documentLoadFailure(error, undefined);
+      const drawn = drawLoadFailure(failure, key, () => open(key, highlightTerms));
+      if (!drawn) deps.onStatus?.(failure.reason);
+      throw error;
+    }
+    if (!current()) return;
+    if (typeof answer.content === "string") {
+      const titleText = drawAnswer(key, answer, highlightTerms,
+        { firstContent: true, scrollHighlight: true });
+      notice = fetchingNotice();
+      const body = deps.byId("doc-body");
+      body.insertBefore(notice, body.firstChild);
+      // The click path scrolls its fragment after the view's top landing;
+      // any other open (a Retry, say) lands it on the copy just drawn.
+      if (wantedAnchor?.callerWillScroll !== true) consumeWantedAnchor(key);
+      const version = answer.document?.version;
+      void fetchBehind({
+        generation, key, path, highlightTerms, notice,
+        held: true,
+        heldVersion: typeof version === "string" ? version : null,
+        knownUrl: answer.document?.url, titleText,
+      }).catch(() => {});
+      return;
+    }
+    // The held index identity: the file name, as the list names an unfetched
+    // row — its title may be the linking message — with kind and source.
+    const fileName = answer.document?.file_name;
+    const titleText = typeof fileName === "string" && fileName !== "" ? fileName : key;
+    drawTitle(titleText, answer.document?.url);
+    drawKind(answer.document);
+    void fetchBehind({
+      generation, key, path, highlightTerms, notice,
+      held: false, heldVersion: null, knownUrl: answer.document?.url, titleText,
+    }).catch(() => {});
   }
 
   /** Draw the header star for the open document; hidden where no star was wired. */
