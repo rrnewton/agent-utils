@@ -11,7 +11,7 @@ import type { ApiRequestOptions, ServerApi } from "../core/api/index.ts";
 import { createCredentials, createDeviceSettings } from "../core/settings/index.ts";
 import type { Credentials, DeviceSettings } from "../core/settings/index.ts";
 import { sentenceStart } from "../foundation/index.ts";
-import type { CancelSignal, ClockPort, StoragePort, TimerHandle } from "../ports/index.ts";
+import type { CancelSignal, Cancellation, ClockPort, StoragePort, TimerHandle } from "../ports/index.ts";
 import type { Contract } from "../contract/index.ts";
 
 /** What the page's server access asks of the page, at the moment of use. */
@@ -40,7 +40,7 @@ export interface ServerAccess {
   theServer(): ServerApi;
   api(path: string, options?: ApiRequestOptions): Promise<unknown>;
   apiDecoded<K extends keyof Contract>(type: K, path: string, options?: ApiRequestOptions): Promise<Contract[K]>;
-  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null): Promise<T>;
+  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null): Promise<T>;
 }
 
 /** The server access over `deps`; everything in it is made on first use. */
@@ -189,8 +189,8 @@ export function createServerAccess(deps: ServerAccessDependencies): ServerAccess
    * (`abandonRead`). Without it the request is aborted, as it always was.
    *
    */
-  function within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null): Promise<T> {
-    return theServer().within(ms, request, abandoned);
+  function within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null): Promise<T> {
+    return theServer().within(ms, request, abandoned, cancellation);
   }
 
   return {

@@ -3819,8 +3819,18 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
     // there — `{ stream: true }` is doing real work rather than being copied from an example.
     TextDecoder,
     TextEncoder,
+    // A current browser always has one (`#3205`); `enableAbort` remains for tests naming it.
+    AbortController,
     WebSocket: FakeWebSocket,
-    fetch: async (path, options) => {
+    // `#3205 vibe-talk-read-lock-preempt`: a browser's fetch honours its signal, so this one
+    // does too, centrally — an already-aborted request is never sent, and one aborted on the
+    // wire rejects as an AbortError however long its route hangs. Without it a gated route
+    // could never be preempted here, and only here.
+    fetch: (path, options) => {
+      const signal = options && options.signal;
+      const aborted = () => Object.assign(new Error("aborted"), { name: "AbortError" });
+      if (signal && signal.aborted) return Promise.reject(aborted());
+      const answered = (async () => {
       page.requests.push(`${(options && options.method) || "GET"} ${path}`);
       // `#2730`: the whole connection dropped — every request fails as a fetch does.
       if (page.networkDown) throw new TypeError("Failed to fetch");
@@ -5119,6 +5129,11 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
           : { available: false, people: [] });
       }
       throw new Error(`the page fetched ${path}, which this fixture does not serve`);
+      })();
+      if (!signal || typeof signal.addEventListener !== "function") return answered;
+      return Promise.race([answered, new Promise((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(aborted()), { once: true });
+      })]);
     },
   };
   /**
@@ -5243,6 +5258,10 @@ function newPage(store = new Map(), script = SCRIPT, arrange = null) {
   /** `#262 search-load-older`. A way to abort a request, which a current browser has, and nothing else. */
   page.enableAbort = () => {
     context.AbortController = AbortController;
+  };
+  /** `#3205`: a browser with no way to abort, for the one test whose subject that is. */
+  page.disableAbort = () => {
+    delete context.AbortController;
   };
   /**
    * `#376 read-aloud-blocks`. A Media Session, as a phone's browser has one: the handlers the page

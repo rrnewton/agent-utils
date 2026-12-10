@@ -22,6 +22,10 @@ import { CHANNEL, CSS_CODE, DESKTOP_QUERY, DISCORD_POLL_MS, FakeElement, HTML, H
 
 const COLUMNS_STORAGE = "vibe-talk.voice.columns";
 
+/** `#3206`: frame paint off, for a control written when only a read could bring an edit. */
+const FRAME_PAINT_OFF = { file: "src/view/channel/livestream.ts",
+  find: "    const applied = deps.applyLiveMutation ? (", replace: "    const applied = false ? (" };
+
 // --- `#373 two-column-full-width` -----------------------------------------------------------------
 //
 // The owner, 2026-10-19: "I asked a while ago for full-width messages from the coding agent in
@@ -1086,7 +1090,7 @@ test("`#231 two-column-polish`: a thread selected while the poll's read of Main 
   const release = holdView(server, "main");
   page.expireTimers(DISCORD_POLL_MS);
   await page.settle();
-  // Selected under the poll: drawn from the rows the store holds, its read queued behind Main's.
+  // Selected under the poll: drawn from the rows the store holds, its read preempting Main's (`#3205`).
   await threadBadge(rowWithId(page, "203")).click();
   await page.settle();
   assert.deepStrictEqual(sideIds(page), ["203", "204"], "the thread was not drawn on the right from what the page holds");
@@ -1095,7 +1099,9 @@ test("`#231 two-column-polish`: a thread selected while the poll's read of Main 
   const views = server.reads.slice(reads).map((read) => read.view);
   assert.equal(views.filter((view) => view === "thread").length, 1,
     `the thread was read more than once between its selection and the end of the poll: ${JSON.stringify(views)}`);
-  assert.equal(views.filter((view) => view === "main").length, 1, `Main was not read once: ${JSON.stringify(views)}`);
+  // Main twice in the log: the aborted poll the gated route answered on release, and the
+  // still-current victim re-read once behind the thread (`#3205`).
+  assert.deepStrictEqual(views, ["thread", "main", "main"], `Main was not re-read once behind the thread: ${JSON.stringify(views)}`);
   // ...and the next poll reads it, as what changed since: collapsing a read is not losing the thread.
   const next = server.reads.length;
   await pollOnce(page);
@@ -1141,7 +1147,7 @@ test("`#231 two-column-polish`: on a channel whose changes carry additions alone
   assert.ok(ids.includes("205"), "the live reply left the thread on the right");
   // The control: any read of the thread since counts, a read of what changed too. The edit's read is
   // then collapsed into one that could not carry it, and the edit is never shown.
-  const control = await edited(await brokenModule([{ file: "src/view/channel/sidethread.ts",
+  const control = await edited(await brokenModule([FRAME_PAINT_OFF, { file: "src/view/channel/sidethread.ts",
     find: "      ((sent as { full: boolean }).full || deps.forwardCursor(reason) !== null);", replace: "      true;" }]));
   assert.deepStrictEqual(control.reads, ["main", "thread delta"],
     "the negative control still read the thread in full, so the check above proves nothing");

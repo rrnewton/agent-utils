@@ -6,7 +6,7 @@ import { isTranscriptMessage } from "../transcripts/index.ts";
 import type { ChannelCanon } from "./canon.ts";
 import { threadOf, timeOf } from "./canon.ts";
 import { insertSorted, messageIndex, noteMessageChanged } from "./incremental.ts";
-import { upsertThreadSummary } from "./fold.ts";
+import { pageCopyNewer, upsertThreadSummary } from "./fold.ts";
 import type { CopyOrder } from "./order.ts";
 
 /** What `foldLiveIn` asks of the page. */
@@ -157,4 +157,38 @@ export function foldLiveIn(
     noteMessageChanged(canon, String(root.id));
   }
   return kept;
+}
+
+/**
+ * An edit frame's copy merged onto the held one (`#3206 vibe-talk-paint-landed-pages`): what
+ * the frame knows — the words and their rendered, headed and spoken forms, the edit mark,
+ * noise and when the server observed it, reactions only where it carries them, a thread
+ * record only where it places a message held without one — over what only a read knows,
+ * which stands: labels, and a root's thread record with its count, name and binding. An
+ * absent rendered body clears the held one, or the row would go on showing the old words.
+ * The re-read behind the frame reconciles the rest.
+ */
+export function mergedEditCopy(held: Message, edit: Message): Message {
+  return {
+    ...held,
+    content: edit.content,
+    content_html: edit.content_html,
+    heading: edit.heading,
+    spoken_content: edit.spoken_content,
+    edited_timestamp: edit.edited_timestamp ?? held.edited_timestamp,
+    noise: edit.noise,
+    observed_ms: typeof edit.observed_ms === "number" ? edit.observed_ms : held.observed_ms,
+    ...(Array.isArray(edit.reactions) ? { reactions: edit.reactions } : {}),
+    ...(!threadOf(held) && threadOf(edit) ? { thread: edit.thread } : {}),
+  };
+}
+
+/**
+ * Whether a replay-tail edit is known newer than the held copy (`#3206`): both observed, and
+ * `pageCopyNewer` — edit time first — says so. Unknown is the ledger's read's, as before: a
+ * tail copy may be older than what a read already gave the store.
+ */
+export function tailEditNewer(held: Message, edit: Message): boolean {
+  return typeof held.observed_ms === "number" && typeof edit.observed_ms === "number" &&
+    pageCopyNewer(held, edit, { observed: edit.observed_ms }) === true;
 }

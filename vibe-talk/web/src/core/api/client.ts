@@ -7,6 +7,7 @@ import { decode, is } from "../../contract/index.ts";
 import type { Contract } from "../../contract/index.ts";
 import type {
   CancelSignal,
+  Cancellation,
   CancellationPort,
   ClockPort,
   HttpPort,
@@ -75,6 +76,7 @@ export interface ServerApi {
     ms: number,
     request: (signal: CancelSignal | undefined) => Promise<T>,
     abandoned?: ((answer: Promise<T>) => void) | null,
+    cancellation?: Cancellation | null,
   ): Promise<T>;
 }
 
@@ -102,6 +104,14 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     try {
       response = await ports.http.fetch(path, init);
     } catch (cause) {
+      // `#3205 vibe-talk-read-lock-preempt`: a request this page itself aborted says nothing
+      // about the server: never offline, and named so its holder can leave quietly.
+      if (options && options.signal && options.signal.aborted) {
+        const aborted: ApiRequestError = new Error("aborted");
+        aborted.name = "AbortError";
+        aborted.cause = cause;
+        throw aborted;
+      }
       deps.noteUnreachable?.();
       const action = init.method === "GET" ? "loading data" : "saving your change";
       const error: ApiRequestError = new Error(
@@ -218,14 +228,18 @@ export function createApi(ports: ApiPorts, deps: ApiDependencies): ServerApi {
     ms: number,
     request: (signal: CancelSignal | undefined) => Promise<T>,
     abandoned: ((answer: Promise<T>) => void) | null = null,
+    cancellation: Cancellation | null = null,
   ): Promise<T> {
-    const controller = !abandoned ? ports.cancellation.create() : null;
+    // `#3205`: the holder's own cancellation where one is given, so a preempting read can
+    // abort a chain the timeout alone would have left on the wire for its late answer.
+    // The timeout still aborts only where there is no abandoned handler, as before.
+    const controller = cancellation || (!abandoned ? ports.cancellation.create() : null);
     let timer: TimerHandle | null = null;
     let gaveUp = false;
     const late = new Promise<never>((_resolve, reject) => {
       timer = ports.clock.setTimeout(() => {
         gaveUp = true;
-        if (controller) controller.abort();
+        if (controller && !abandoned) controller.abort();
         const error: ApiRequestError = new Error(
           `${deps.answerer()} did not answer within ` +
             `${Math.round(ms / 1000)} seconds.`

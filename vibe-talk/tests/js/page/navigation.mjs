@@ -1398,7 +1398,7 @@ test("an All read on the wire when Main is picked lands in Main: what it brought
     "Main is not as current as the read that landed");
 });
 
-test("a read behind a switch, queued behind another read, stays quiet when a live message queues with it", async () => {
+test("a read behind a switch preempts the read of the view left and stays quiet, a live message after it merged in (`#3205`)", async () => {
   const page = await mainOnlyThreadPage();
   const serve = page.timeline;
   let release = () => {};
@@ -1407,21 +1407,23 @@ test("a read behind a switch, queued behind another read, stays quiet when a liv
     if (viewOf(path) === "main") await held;
     return serve(path, options);
   };
-  // A refresh of Main on the wire when All is picked: All's read queues behind it.
+  // A refresh of Main on the wire when All is picked: All's read preempts it (`#3205`).
   page.expireTimers(DISCORD_POLL_MS);
   await page.settle();
   assert.deepStrictEqual(page.timelineCalls.slice(-1).map(viewOf), ["main"], "Main's refresh is not on the wire");
   const seen = watchForBlank(page);
   await pickThread(page, "flat");
-  assert.deepStrictEqual(shownIds(page), ["200", "201", "203"], "All was not drawn from the held rows");
-  // ...and a live message queues a read with it: one read for both, still behind the rows.
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"],
+    "All's read waited behind the hung refresh of Main");
   page.stream().push(sseMessage(message({ id: "205", content: "posted meanwhile" })));
   await page.settle();
   release();
   for (let i = 0; i < 4; i += 1) await page.settle();
-  assert.deepStrictEqual(page.timelineCalls.slice(-2).map(viewOf), ["main", "flat"], "All was not read once, queued");
-  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"], "All's read was not merged in");
-  assert.deepStrictEqual(seen, { emptied: 0, loading: 0 }, "the queued read showed the loading line over the rows");
+  assert.deepStrictEqual(page.timelineCalls.slice(-3).map(viewOf), ["main", "flat", "flat"],
+    "the switch and the live message were not one read each");
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"], "the reads of All were not merged in");
+  assert.deepStrictEqual(seen, { emptied: 0, loading: 0 }, "the read behind the switch showed the loading line over the rows");
 });
 
 test("a view drawn from held rows whose read failed reads again when picked, behind another view's read", async () => {

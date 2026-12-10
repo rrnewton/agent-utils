@@ -3725,3 +3725,55 @@ test("documents selector: its document listeners put the cards away; the Documen
   selector.unmount();
   assert.deepEqual(fx.docListeners, [], "unmount left document listeners behind");
 });
+
+test("`#3206`: a deep refresh paints each page merged over the held window, anchor held, deletions only at the final exact render", async () => {
+  const rows = ["a", "b", "c", "d", "e"].map((key, i) => docRow(key, (i + 1) * 100));
+  let phase = 0;
+  let open = () => {};
+  const opened = new Promise((resolve) => { open = resolve; });
+  let befores = 0;
+  const answer = (path) => {
+    if (phase === 0) return { documents: rows, total: 5 };
+    if (!path.includes("before_ms=")) return { documents: [rows[2], rows[3], docRow("f", 600)], total: 4 };
+    befores += 1;
+    if (befores === 1) return opened.then(() => ({ documents: [rows[0]], total: 4 }));
+    return { documents: [], total: 4 };
+  };
+  await withMeasuredList(answer, async ({ list, scroller, cards, topOf }) => {
+    await list.refresh();
+    scroller.scrollTop = 200;
+    assert.equal(topOf("c"), 0, "fixture: card c is not at the band's top");
+    phase = 1;
+    const refreshing = list.refresh();
+    await flush([]);
+    await flush([]);
+    const keys = cards().map((kid) => kid.getAttribute("data-key"));
+    assert.ok(keys.includes("f"), "the first page's new card was withheld until the deep refresh ended");
+    assert.ok(keys.includes("a") && keys.includes("b"), "a partial render dropped the paged-in window");
+    assert.equal(topOf("c"), 0, "the partial render moved the anchor card");
+    open();
+    await refreshing;
+    assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["a", "c", "d", "f"],
+      "the final render was not exact: a deleted row stood");
+  });
+});
+
+test("`#3206`: a superseded documents refresh paints nothing when it lands late", async () => {
+  let calls = 0;
+  let open = () => {};
+  const opened = new Promise((resolve) => { open = resolve; });
+  const answer = () => {
+    calls += 1;
+    if (calls === 1) return opened.then(() => ({ documents: [docRow("stale", 100)], total: 1 }));
+    return { documents: [docRow("fresh", 200)], total: 1 };
+  };
+  await withMeasuredList(answer, async ({ list, cards }) => {
+    const first = list.refresh();
+    await list.refresh();
+    assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"]);
+    open();
+    await first;
+    assert.deepEqual(cards().map((kid) => kid.getAttribute("data-key")), ["fresh"],
+      "the older refresh painted over the newer");
+  });
+});

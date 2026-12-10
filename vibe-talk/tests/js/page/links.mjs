@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 
 import { moduleForTests } from "../../../web/build.mjs";
 
-import { CHANNEL, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
+import { CHANNEL, DISCORD_POLL_MS, OTHER_CHANNEL, CSS, GLYPHS, HOLD_MS, HTML_CODE, PRESENT_ROWS, REPO, SCRIPT, PAGE_CODE, SCRIPT_CODE, SETTINGS,
   assertMarkupContains, assistantSays, atBottomOf, backFacts, backlog, brokenModule, brokenScript,
   cssBlock, cssRules, doneButton, enterChannel, enterDocs, inReadingMode, linkPairs, linksOf, longMessage, message, mouseTo, newPage,
   focused, forwardTimeline, pagedTimeline, passTime, pickThread, press, reReadChannel, readAloudMessages, reloadWith, reopenedChannel, replyButton,
@@ -2549,4 +2549,30 @@ test("`#2863 vibe-talk-message-pop-out` with `#2884 vibe-talk-scheduled-send-and
   assert.deepStrictEqual(backFacts(page), { depth: 0, tag: "top" }, "closing the list left its entry standing");
   assert.match(page.storage.get("vibe-talk.voice.drafts"), /draft words for 204/, "the jump lost the reply draft");
   assert.match(page.storage.get("vibe-talk.channel-drafts"), /composer draft for B/, "the jump lost the composer draft");
+});
+
+test("`#3205`: a jump whose target is drawn lands under a hung read, with no wait expired, and the read landing after holds it", async () => {
+  const page = await linkedPage();
+  const serve = page.timeline;
+  let release = () => {};
+  const held = new Promise((resolve) => { release = resolve; });
+  let holding = true;
+  page.timeline = async (path, options) => {
+    if (holding) await held;
+    return serve(path, options);
+  };
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  await tapLink(page, linkIn(rowWithId(page, "300")));
+  await page.settle();
+  await page.settle();
+  assert.equal(rowWithId(page, "204")?.getAttribute("data-landed"), "true",
+    "the jump waited out a hung read for a row already drawn");
+  const top = rowWithId(page, "204").getBoundingClientRect().top;
+  holding = false;
+  release();
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.ok(rowWithId(page, "204"), "the read landing after the jump lost its target");
+  assert.ok(Math.abs(rowWithId(page, "204").getBoundingClientRect().top - top) <= 1,
+    "the read landing after the jump moved the landed row");
 });

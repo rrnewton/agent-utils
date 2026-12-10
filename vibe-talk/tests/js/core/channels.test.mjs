@@ -1283,3 +1283,28 @@ test("`#2385` S-t1: each box priced from its own reply's layout entry, from the 
   assert.equal(capped.count, PENDING_REPLY_BOXES_MAX);
   assert.equal(capped.heights[capped.heights.length - 1], folded, "the newest reply's box is kept");
 });
+
+test("`#3206`: an edit frame merges onto the held copy, a tail edit is judged by version, and a delta sent before an edit does not regress it", () => {
+  const { emptyCanon, foldDeltaIn, createCopyOrder, createRemovals, mergedEditCopy, tailEditNewer } = CHANNELS;
+  const at = (s) => `2026-10-01T00:00:${String(s).padStart(2, "0")}Z`;
+  const held = { id: "1", timestamp: at(1), content: "old", content_html: "<p>old</p>", labels: ["kept"],
+    thread: { id: "t", is_root: true, reply_count: 3 }, reactions: [{ emoji: "x", count: 1 }], observed_ms: 1000 };
+  const edit = { id: "1", timestamp: at(1), content: "new", edited_timestamp: at(5), observed_ms: 2000,
+    thread: { id: "t", is_root: true, reply_count: 0 } };
+  const merged = mergedEditCopy(held, edit);
+  assert.deepStrictEqual([merged.content, merged.content_html, merged.labels, merged.thread.reply_count, merged.reactions.length],
+    ["new", undefined, ["kept"], 3, 1], "the frame replaced what only a read knows, or kept the old rendered body");
+  assert.equal(tailEditNewer(held, edit), true);
+  assert.equal(tailEditNewer(merged, { ...edit, content: "older", observed_ms: 1500, edited_timestamp: at(4) }), false);
+  assert.equal(tailEditNewer(held, { ...edit, observed_ms: undefined }), false, "an unversioned tail edit was believed");
+  // The delta was sent (observed 1500) before the edit was observed (2000):
+  // its stale copy must not take the edited words back.
+  const canon = emptyCanon("c");
+  canon.messages = [merged];
+  canon.views.set("main", { floor: null, more: false, notice: "", top: null, dense: null, at: 0, live: false, cursor: null, newest: "cur" });
+  const deps = { ledger: createCopyOrder(), removals: createRemovals(), numberOf: () => 7, readsSent: () => 6,
+    forgetArchived: () => {}, foldReadState: () => false, noteReplyGaps: () => {}, markUnchanged: () => {}, staleAsOf: () => null };
+  assert.equal(foldDeltaIn(canon, { messages: [{ ...held, observed_ms: 1000 }], observed_ms: 1500,
+    delta: { deleted: [], removed_threads: [], complete: true }, next_after: "next" }, "cur", "main", "main", deps), true);
+  assert.equal(canon.messages[0].content, "new", "a delta sent before the edit regressed it");
+});

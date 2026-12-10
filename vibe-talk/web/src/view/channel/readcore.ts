@@ -19,12 +19,14 @@ import {
   foldPageIn,
   heldNow,
   inViewOf,
+  mergedEditCopy,
   newerPageSpeaksFor,
   pageFoldIn,
   planResidency,
   projectionOf,
   restoreCanon,
   sameMessage,
+  tailEditNewer,
   threadOf,
   timeOf,
 } from "../../core/channels/index.ts";
@@ -51,7 +53,17 @@ import { neighbourStayed, rowNeighbours } from "./cardplace.ts";
 import { answeredThread } from "../../core/channels/index.ts";
 import { gapCountFrom, gapHeightFromLayout } from "../../core/channels/index.ts";
 import { READ_RUN_PEEL_SIZE, foldedRunText, isNoise, joinsGroup } from "../../present/rows/index.ts";
-import type { CancelSignal, ClockPort } from "../../ports/index.ts";
+import type { CancelSignal, Cancellation, ClockPort } from "../../ports/index.ts";
+
+/** The read lock's holder (core/sync `ReadHolder`), as this view makes one (`#3205`). */
+export interface ReadHolder<Column> {
+  readonly column: Column;
+  readonly identity: string;
+  readonly options: TimelineReadOptions | undefined;
+  readonly cancellation: Cancellation | null;
+  preempted: boolean;
+  stillCurrent(): boolean;
+}
 
 /** The view on screen in the column being worked on (`selection()`). */
 export interface TimelineSelection {
@@ -185,7 +197,9 @@ export interface TimelineViewDependencies {
     abandon<T>(answer: Promise<T>, read: { key: string; channel: string; sentAt: number; live: number; news: number; canon: unknown; generation?: number; number?: number }, land: (payload: T) => void, settled?: ((landed: boolean, unused: T | null) => void) | null): void;
   };
   channelReads: {
-    claim(context: string | null): boolean;
+    claim(context: string | null, holder?: ReadHolder<TimelineColumn>): boolean;
+    /** `#3205`: preempt the holder for this claimant, where the lock's rule allows. Absent in doubles. */
+    preempt?(column: TimelineColumn, identity: string, options?: TimelineReadOptions): boolean;
     cursorOwed(): boolean;
     oweCursor(owed: boolean): void;
     queued(column: TimelineColumn): boolean;
@@ -209,7 +223,9 @@ export interface TimelineViewDependencies {
   readOrderNow(): number;
   sentNumberOf(payload: TimelineResponse): number;
   refreshFailed(payload: TimelineResponse): boolean;
-  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null): Promise<T>;
+  within<T>(ms: number, request: (signal: CancelSignal | undefined) => Promise<T>, abandoned?: ((answer: Promise<T>) => void) | null, cancellation?: Cancellation | null): Promise<T>;
+  /** `#3205`: cancellations for a read holder's whole chain. Absent in doubles: no preemption. */
+  cancellation?: { create(): Cancellation | null };
   clock: ClockPort;
   /** Whether the channel's live stream is open now, to hear the `older` event on (`#2264`). */
   streamAttached(): boolean;
@@ -426,6 +442,13 @@ export interface TimelineView {
   foldLateTimelinePage(payload: TimelineResponse, read: TimelineFoldRead): void;
   loadOlderTimeline(signal?: CancelSignal): Promise<void>;
   foldLiveMessage(message: Message, live?: boolean, replayed?: boolean, read?: unknown): Message;
+  /**
+   * `#3206 vibe-talk-paint-landed-pages`: an edit or delete frame applied at once — merged
+   * onto the held copy, or the row removed — with the reader held, the re-read behind it
+   * unchanged. A tail edit only where its version is known newer; an unheld edit inserts
+   * nothing. Hidden, the store takes it and nothing paints. True where it applied.
+   */
+  applyLiveMutation(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean;
   loadDiscord(options?: TimelineReadOptions): Promise<void>;
   placeReplyTarget(entry: { replyTo?: unknown; channel?: string }): Promise<string | null>;
   loadOlder(signal?: CancelSignal): Promise<void> | null;
@@ -846,6 +869,56 @@ function foldLiveMessage(message: Message, live = false, replayed = false, read:
     ledger: copyLedger,
     orderNow: () => orderNow(),
     nextArrival: () => unplacedArrivals.next() as number,
+  });
+}
+
+/**
+ * `#3206 vibe-talk-paint-landed-pages`: what an edit or delete frame already knows, painted
+ * at once instead of waiting out the lock and a re-read — which still follows, unchanged, to
+ * reconcile labels, counts and cards. Threading: the merged copy stands at `orderNow()`, not
+ * as posted (`foldLiveIn`'s held-copy rule would let a read already on the wire take its stale
+ * copy back over the edit), and each covered column redraws from the store with its reader
+ * held (`followPlacement`); an uncovered view and the thread cards keep what they had until
+ * the re-read. A plain channel's rows are the DOM, rebuilt from the drawn constituents and
+ * patched in place under the same hold.
+ */
+function applyLiveMutation(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean {
+  if (String(channel) !== String(selectedChannelId())) return false;
+  const id = String(edit ? edit.id : removedId);
+  if (providerFacts.threading()) {
+    const canon = channelStore.current();
+    if (canon.channel !== String(channel)) return false;
+    if (edit) {
+      const held = canon.messages.find((copy) => String(copy.id) === id);
+      if (!held || (fromTail && !tailEditNewer(held, edit))) return false;
+      const merged = mergedEditCopy(held, edit);
+      upsertMessage(canon, merged);
+      copyLedger.orderCopy(merged, orderNow());
+      if (threadOf(merged)) canon.unplaced.delete(id);
+    } else {
+      if (!removeMessage(canon, id)) return false;
+      canon.dismissed.delete(id);
+      doneState().archived.delete(id);
+    }
+    if (hidden) saveChannelScope();
+    else deps.followPlacement();
+    return true;
+  }
+  return inColumn(columns.main, () => {
+    const list = el("discord-log");
+    const drawn = [...list.children].flatMap((row) => rowMessages(row));
+    const held = drawn.find((copy) => String(copy.id) === id);
+    if (!held || (edit && fromTail && !tailEditNewer(held, edit))) return false;
+    const rows = (edit
+      ? drawn.map((copy) => (String(copy.id) === id ? mergedEditCopy(copy, edit) : copy))
+      : drawn.filter((copy) => String(copy.id) !== id)).filter((copy) => !hiddenEmpty(copy));
+    holdingMessage(() => {
+      patchRows(list, glom(rows), (group) => discordNode(group), [], (was, incoming) => was === incoming, selection().view);
+      islands.placeGaps();
+      holdingReplyArrows(renderChannelRows);
+      renderOlderControl();
+    });
+    return true;
   });
 }
 
@@ -1371,8 +1444,15 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
   const channel = String(selectedChannelId());
   const [view, thread, canon] = [selection().view, selection().threadId, channelStore.current()];
   if (!channel) return;
-  if (!channelReads.claim(context)) {
-    queueDiscordLoad(options);
+  // `#3205 vibe-talk-read-lock-preempt`: the holder, its identity the context and one
+  // cancellation for the whole chain, delta pages and the walk back included.
+  const hold: ReadHolder<TimelineColumn> = {
+    column: steps.column, identity: context, options,
+    cancellation: deps.cancellation ? deps.cancellation.create() : null, preempted: false,
+    stillCurrent: () => inColumn(steps.column, () => context === channelContextKey()),
+  };
+  if (!channelReads.claim(context, hold)) {
+    if (!channelReads.preempt?.(steps.column, context, options)) queueDiscordLoad(options);
     return;
   }
   const read = replayLedger.start();
@@ -1386,7 +1466,9 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
   const rowsUp = el(view === "threads" ? "thread-list" : "discord-log").children.length > 0;
   // `#2291 vibe-talk-top-anchor-arrival-27px-race`. A refresh nobody asked for, over rows on screen,
   // never puts the in-flow line up over them, however slow: the pill says "refreshing…".
-  renderChannelLoading(true, Boolean(options && options.quiet) && rowsUp, rowsUp && backgroundRead(options));
+  const quietLoading = Boolean(options && options.quiet) && rowsUp;
+  const backgroundLoading = rowsUp && backgroundRead(options);
+  renderChannelLoading(true, quietLoading, backgroundLoading);
   /** @type {VibeTalk.TimelineResponse[]} every page this refresh folded, in order */
   const landed: TimelineResponse[] = [];
   /** @type {VibeTalk.TimelineResponse[]} the delta pages among them, still to be drawn */
@@ -1405,11 +1487,13 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
   const behindHeld = keepPosition && view !== "threads" && sameStore() && !canon.views.has(viewKey(view, thread)) &&
     timelineRows().messages.length > 0;
   /** Draw the delta pages folded so far, as the one refresh they are. */
-  const drawDeltas = () => {
+  const drawDeltas = (partial = false) => {
+    // `#3206`: a chain of unchanged pages so far paints nothing (`#226`'s no-draw refresh).
+    if (partial && deltas.every((page) => unchangedDeltas.has(page))) return;
     renderChannelLoading(false);
     // `#226 page-energy-profile`. Nothing changed, and every row on screen is the row a redraw
     // would draw: the refresh says how fresh the rows are and draws nothing.
-    if (keepPosition && !ownAct && entryState().readOwed !== context &&
+    if (!partial && keepPosition && !ownAct && entryState().readOwed !== context &&
         deltas.every((page) => unchangedDeltas.has(page)) && rowsAsDrawn(deltas)) {
       timelineRows().messages = projectView() || timelineRows().messages;
       observeOutgoingMessages(deltas.flatMap((page) => page.messages || []));
@@ -1422,26 +1506,35 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       return;
     }
     // Where the reader is now, not where they were when the read went out. `#280 scroll-stability`.
-    const at = landedReadPosition(area, keepPosition, position.wasAtNewest);
+    // `#3206`: a partial paint never moves the reader, whatever the read was asked as; the
+    // final settle keeps today's semantics exactly. Arrivals need no chain base: each settle
+    // counts its own page from the newest the last left, and the jump chip accumulates them,
+    // so the chain counts whole and a reader who jumped meanwhile counts only what followed.
+    const landed = landedReadPosition(area, partial ? true : keepPosition, position.wasAtNewest);
+    const at = partial ? { ...landed, keepPosition: true } : landed;
     // One pass over the scroll tools, at the end, however often settling asks. `#226`.
     holdingScrollTools(() => {
       const messages = applyTimelinePage(timelineReader.joinedDeltas(deltas), false, false, true);
-      settleAfterRead(messages as readonly Message[], { area, ...at, ownAct });
-      noteFreshRead(deltas[deltas.length - 1] as TimelineResponse);
+      settleAfterRead(messages as readonly Message[], { area, ...at, ownAct: partial ? false : ownAct });
+      // `#3206`: final-only — a page saying more claims no freshness and trims no store.
+      if (!partial) noteFreshRead(deltas[deltas.length - 1] as TimelineResponse);
       saveChannelScope();
       // `#2427`: what the store keeps resident, once the read has landed and settled.
-      applyResidency(at.wasAtNewest);
+      if (!partial) applyResidency(at.wasAtNewest);
       renderScrollTools();
     });
     requestVisibleSummaries();
     // `#2385`: the replies this read brought take their boxes' places; boxes go before the landing
     // is kept, so its measure is of the rows alone.
     syncPendingReplies();
-    if (entryState().readOwed === context) entryState().readOwed = null;
-    payThreadEntry();
-    syncPendingReplies();
+    if (!partial) {
+      if (entryState().readOwed === context) entryState().readOwed = null;
+      payThreadEntry();
+      syncPendingReplies();
+    }
     // What it changed in the store may show in the other column too. `#229 desktop-two-column`.
     followInOtherColumn();
+    if (partial) renderChannelLoading(true, quietLoading, backgroundLoading);
   };
   try {
     for (;;) {
@@ -1463,12 +1556,13 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         const asked = within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }),
           // Once it settles, the placing read that waited for it goes (`placeUnplacedWaits`). `#308`.
           (answer) => abandonedReads.abandon(answer, abandoned, (late) => landAbandonedTimelineRead(late, abandoned),
-            queuePlaceUnplaced));
+            queuePlaceUnplaced), hold.cancellation);
         abandoned.number = readOrder.asked();
         payload = await asked;
         steps.resume();
       } catch (error) {
         steps.resume();
+        if (hold.preempted) throw error;
         // A cursor the server can no longer continue is not a failed refresh. Forget it and read
         // the newest page now, in the same hold: the pill says "refreshing…" and nothing else.
         if (sent && isCursorRefusal(error) && sameStore()) {
@@ -1479,6 +1573,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         }
         throw error;
       }
+      if (hold.preempted) return;
       const current = generation === loadState().generation && context === channelContextKey();
       // Folded by what ARRIVED, never by what was asked: a bridge that ignored `after` answers
       // with the newest page it is, and that is folded as one.
@@ -1513,6 +1608,9 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         }
         deltas.push(payload);
         if (payload.delta.more) {
+          // `#3206 vibe-talk-paint-landed-pages`: the page that landed paints now, the
+          // overflow's fourth included; a failure behind it leaves it standing.
+          drawDeltas(true);
           if (deltas.length < TIMELINE_DELTA_PAGES && payload.next_after) {
             sent = payload.next_after;
             continue;
@@ -1520,11 +1618,8 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
           // Still more after that many pages: read the newest page, AFTER dropping the view's
           // cover, as an explicit refresh does. The store keeps its rows, but the new page starts
           // coverage afresh instead of claiming continuity across what was not read.
-          timelineRows().messages = [];
-          timelineRows().threads = [];
-          olderPages().cursor = null;
-          channelReads.payCursor();
-          olderPages().moreAbove = false;
+          // `#3206`: the drawn rows and their cursor stand while it hangs — DOM and state
+          // agree — and its projection replaces both when it lands.
           channelStore.current().views.delete(viewKey());
           deltas.length = 0;
           sent = null;
@@ -1546,9 +1641,15 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         ? timelineRows().messages.find((message) => String(message.id) === reading.anchorId) : null;
       const placeAt = timeOf(anchored, "timestamp");
       steps.pause();
-      const older = Number.isFinite(placeAt)
-        ? await inColumn(steps.column, () => pagesBackTo(payload, placeAt, stillCurrent)) : [];
+      const walk = Number.isFinite(placeAt)
+        ? await inColumn(steps.column, () => pagesBackTo(payload, placeAt, stillCurrent, hold))
+        : { pages: [] as TimelineResponse[], heldAt: null as { cursor: string; pending: boolean } | null };
+      const older = walk.pages;
       steps.resume();
+      // `#3205`: the walk swallows its fetch errors, an abort included; a preempted holder
+      // bails unfolded here rather than settling the reader at the top of a partial walk,
+      // and the requeued read does it whole.
+      if (hold.preempted) return;
       if (!current || !stillCurrent()) {
         foldLateTimelinePage(payload, { context, channel, view, thread, canon, column: steps.column, held });
         return;
@@ -1589,6 +1690,22 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         applyResidency(at.wasAtNewest);
         renderScrollTools();
       });
+      // `#3206`: a walk the server answered pending or backed-off is recorded now the newest
+      // page is applied and its cursor is the column's, so the walk-end event (or the recheck
+      // backstop, as a step back arms it) lands the anchor stretch instead of dropping it.
+      if (walk.heldAt && olderPages().cursor === walk.heldAt.cursor) {
+        const cursor = walk.heldAt.cursor;
+        olderPages().pendingAt = walk.heldAt.pending ? cursor : null;
+        olderPages().failedAt = walk.heldAt.pending ? null : cursor;
+        if (walk.heldAt.pending) {
+          deps.clock.setTimeout(() => inColumn(steps.column, () => {
+            if (olderPages().pendingAt !== cursor || olderPages().cursor !== cursor) return;
+            olderPages().pendingAt = null;
+            guardQuietly(loadOlder)();
+          }), deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
+        }
+        renderOlderControl();
+      }
       requestVisibleSummaries();
       // `#2385`: the replies this read brought take their boxes' places; boxes go before the landing
       // is kept, so its measure is of the rows alone. Any still standing for replies this read did
@@ -1605,7 +1722,8 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       return;
     }
   } catch (error) {
-    if (generation === loadState().generation && context === channelContextKey()) {
+    // `#3205`: an aborted holder leaves quietly — no pill, no failure, no landing spent.
+    if (!hold.preempted && generation === loadState().generation && context === channelContextKey()) {
       // A landing left to this read is not paid by a later one: that finds a reader who has been
       // reading the rows the failure left up. `#221 read-modes`.
       if (entryState().threadAwaitsRead) entryState().threadOwed = null;
@@ -1617,9 +1735,17 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
       throw error;
     }
   } finally {
-    settleReplays(read, timelineReader.landedAnswer(landed));
+    // `#3205`: delta pages folded before an abort are safe — the cursor advanced with each —
+    // and a superseded view's are marked landed hidden, as a late page's are. The chain
+    // settles replays as failed: a partial chain must not answer for a tail edit in the
+    // remainder it never read, and its sent record answers for nothing either.
+    if (hold.preempted && landed.some((page) => page.delta) && sameStore() && !hold.stillCurrent()) {
+      const cover = canon.views.get(viewKey(view, thread));
+      if (cover) cover.landedHidden = true;
+    }
+    settleReplays(read, hold.preempted ? null : timelineReader.landedAnswer(landed));
     // A read that brought nothing back answers for nothing.
-    if (!landed.length && columnReadsSent.get(steps.column) === record) columnReadsSent.delete(steps.column);
+    if ((!landed.length || hold.preempted) && columnReadsSent.get(steps.column) === record) columnReadsSent.delete(steps.column);
     steps.pause();
     await finishDiscordLoad(steps.column);
   }
@@ -1689,27 +1815,38 @@ function foldLateTimelinePage(payload: TimelineResponse, read: TimelineFoldRead)
  * @returns {Promise<VibeTalk.TimelineResponse[]>}
  */
 
-async function pagesBackTo(payload: TimelineResponse, placeAt: number, current: () => boolean): Promise<TimelineResponse[]> {
+async function pagesBackTo(payload: TimelineResponse, placeAt: number, current: () => boolean, hold: ReadHolder<TimelineColumn>): Promise<{ pages: TimelineResponse[]; heldAt: { cursor: string; pending: boolean } | null }> {
   const steps = columnSteps();
   /** @type {VibeTalk.TimelineResponse[]} */
   const pages: TimelineResponse[] = [];
+  let heldAt: { cursor: string; pending: boolean } | null = null;
   let last = payload;
   try {
     while (pages.length < REPLY_JUMP_PAGES && last.has_more === true && last.next_before &&
         !(timeOf((last.messages || [])[0], "timestamp") <= placeAt)) {
-      const path = timelineReader.timelinePath(last.next_before, null, "older");
+      const sent = last.next_before;
+      const path = timelineReader.timelinePath(sent, null, "older");
       try {
         steps.pause();
-        last = await within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }));
+        last = await within(CHANNEL_READ_TIMEOUT_MS, (signal) => timelineReader.readTimeline(path, { signal }), null, hold.cancellation);
         steps.resume();
       } catch (_error) {
         steps.resume();
         break;
       }
       if (!current()) break;
+      // `#3206`: an empty step at the same cursor is the server fetching them
+      // (`older_pending`) or backed off, as a step back reads it: stop, rather than burn
+      // the walk's pages on instant repeats, and name the cursor for the caller to record.
+      if (last.next_before === sent && last.has_more === true &&
+          (last.messages || []).length === 0 && (last.threads || []).length === 0 &&
+          (last.older_pending === true || refreshFailed(last))) {
+        heldAt = { cursor: sent, pending: last.older_pending === true };
+        break;
+      }
       pages.push(last);
     }
-    return pages;
+    return { pages, heldAt };
   } finally {
     steps.pause();
   }
@@ -2868,9 +3005,16 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
     setStatus(deps.noChannelWords);
     return;
   }
-  // Not a timeline read: no view's read is out (`channelReads.readContext`).
-  if (!channelReads.claim(null)) {
-    queueDiscordLoad(options);
+  // Not a timeline read: no view's read is out (`channelReads.readContext`). `#3205`: its
+  // holder's identity is the channel, so switching channel preempts it and a poll does not.
+  const column = columnWork.active();
+  const hold: ReadHolder<TimelineColumn> = {
+    column, identity: String(channel), options,
+    cancellation: deps.cancellation ? deps.cancellation.create() : null, preempted: false,
+    stillCurrent: () => String(selectedChannelId()) === String(channel),
+  };
+  if (!channelReads.claim(null, hold)) {
+    if (!channelReads.preempt?.(column, String(channel), options)) queueDiscordLoad(options);
     return;
   }
   const area = el("scroll-area");
@@ -2895,7 +3039,8 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
       (answer) => abandonedReads.abandon(answer, abandoned, (late) => {
         if (late && typeof late === "object") readLedger.noteSent(late, sent);
         drawChannelPage(late, area, landedReadPosition(area, true, false));
-      }));
+      }), hold.cancellation);
+    if (hold.preempted) return;
     // When it was sent, for `noteBookmark`: a bookmark write settled since speaks over it.
     if (payload && typeof payload === "object") readLedger.noteSent(payload, sent);
     if (!currentDiscordLoad(generation, channel, false)) {
@@ -2905,10 +3050,11 @@ async function loadDiscord(options?: TimelineReadOptions): Promise<void> {
     // Where the reader is now, not where they were when the read went out. `#280 scroll-stability`.
     drawChannelPage(payload, area, landedReadPosition(area, keepPosition, position.wasAtNewest));
   } catch (error) {
+    if (hold.preempted) return;
     if (currentDiscordLoad(generation, channel, false)) noteChannelReadFailure(error);
     throw error;
   } finally {
-    await finishDiscordLoad();
+    await finishDiscordLoad(column);
   }
 }
 
@@ -3431,7 +3577,7 @@ function readRunsSuspended() {
     jumpAround, foldHitAsIsland, canFoldAsIsland, growAround, viewGaps: () => channelStore.current().views.get(viewKey())?.gaps || [], viewOldestMs, measureBetween, loadCanon, drawProjection, walkCursorOwed, heldViewRows, drawHeldRows,
     rowsAsDrawn, applyTimelinePage,
     renderCachedTimeline, mutationAwaitsRead, loadTimeline, foldLateTimelinePage,
-    loadOlderTimeline, foldLiveMessage, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta,
+    loadOlderTimeline, foldLiveMessage, applyLiveMutation, inView, projectView, holdingMessage, foldTimelinePage, foldTimelineDelta,
     loadDiscord, loadOlder, maybeLoadOlder, takeDeferredOlder, takeOlderEvent, olderStepHeld, appendChannelRow, appendToColumns, applyReadRuns, readRunPlan, readRunRows, cycleReadMode, readRunsSuspended, rowIsRead, openReadRun, openPinnedRun, peelReadRun, renderReadModeControl, applyNewestPage, channelReadPosition, settleAfterRead, landedReadPosition,
     dispose() { disposed = true; },
   };

@@ -802,3 +802,35 @@ test("`#624 voice-page-modularity`: reads given up on hold their view and their 
   await Promise.resolve(); await Promise.resolve();
   assert.deepStrictEqual(landedC, ["late"]);
 });
+
+test("`#3205`: preemption queues the successor first, aborts the holder, and requeues only a still-current victim with its reasons merged", () => {
+  const { createChannelReads } = SYNC;
+  const reads = createChannelReads();
+  const [main, side] = [{ name: "main" }, { name: "side" }];
+  let aborted = 0;
+  let current = true;
+  const holder = { column: main, identity: "main-ctx", options: { reason: "reset", keepPosition: true },
+    cancellation: { signal: { aborted: false }, abort() { aborted += 1; this.signal.aborted = true; } },
+    preempted: false, stillCurrent: () => current };
+  assert.equal(reads.claim("main-ctx", holder), true);
+  // Background other-column and same-identity reads never preempt.
+  assert.equal(reads.preempt(side, "thread-ctx", { reason: "poll" }), false);
+  assert.equal(reads.preempt(main, "main-ctx", { reason: "enter", ownAct: true }), false);
+  assert.equal(aborted, 0);
+  reads.queue(main, { reason: "live", keepPosition: true });
+  assert.equal(reads.preempt(side, "thread-ctx", { reason: "enter", ownAct: true }), true);
+  assert.deepStrictEqual([aborted, holder.preempted], [1, true]);
+  // The successor first, although main is named first; the victim behind it,
+  // its reset merged into the queued live read whose options win.
+  assert.equal(reads.release([main, side]).column, side);
+  const victim = reads.pending(main);
+  assert.deepStrictEqual([...victim.reason].sort(), ["live", "reset"], "the victim's reset was collapsed away");
+  // A superseded victim is not requeued.
+  const other = createChannelReads();
+  current = false;
+  const gone = { ...holder, preempted: false, cancellation: { signal: { aborted: false }, abort() { this.signal.aborted = true; } } };
+  other.claim("main-ctx", gone);
+  assert.equal(other.preempt(main, "all-ctx", { reason: "poll" }), true, "same column, another identity, any reason");
+  assert.equal(other.release([main, side]).column, main);
+  assert.equal(other.queued(main), false, "a superseded victim was requeued");
+});

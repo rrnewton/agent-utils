@@ -48,6 +48,8 @@ export interface LiveStreamDependencies {
   refreshAfterMutation(payload: unknown): void;
   noteChannelReadFailure(error: unknown): void;
   foldLiveMessage(message: Message, live?: boolean, replayed?: boolean, read?: unknown): Message;
+  /** `#3206`: paint an edit/delete frame at once (the timeline view's). Absent in doubles. */
+  applyLiveMutation?(edit: Message | null, removedId: string | null, channel: string, fromTail: boolean, hidden: boolean): boolean;
   appendChannelRow(message: Message, live?: boolean, folded?: boolean): void;
   appendToColumns(message: Message, live?: boolean, replayed?: boolean): Message;
   /** Run `act` with the reader held where they are, through the scroll owner (`#1251`). */
@@ -303,6 +305,17 @@ function onStreamFrame(frame: LiveFrame): void {
       noteLiveRemoval(payload.channel_id, payload.message_id,
         typeof payload.observed_ms === "number" ? payload.observed_ms : null);
     }
+    // `#3206 vibe-talk-paint-landed-pages`: what the frame knows paints now, merged onto
+    // the held copy or the row removed, the reader held; the ledger's read (tail) or the
+    // mutation re-read below still follows and reconciles the rest. Hidden, the store takes
+    // it unpainted and it counts as an arrival as well as a mutation, or coming back would
+    // not draw it.
+    const applied = deps.applyLiveMutation ? (frame.event === "message_update" && VibeTalkContract.is("LiveMessageEvent", payload)
+      ? deps.applyLiveMutation(payload.message, null, String(payload.message.channel_id), payload.from_tail === true, deps.hiddenNow())
+      : frame.event === "message_delete" && VibeTalkContract.is("LiveDeleteEvent", payload)
+        ? deps.applyLiveMutation(null, String(payload.message_id), String(payload.channel_id), payload.from_tail === true, deps.hiddenNow())
+        : false) : false;
+    if (applied && providerFacts.threading() && deps.hiddenNow()) hiddenStream.noteMessage();
     // An edit or removal out of the replay tail is on every page read begun after the attach, so
     // it waits for such a read rather than making its own. The page's copy of the message says
     // nothing about which edit it has seen, so no page can answer for it sooner.
@@ -314,9 +327,8 @@ function onStreamFrame(frame: LiveFrame): void {
       awaitReplayRead(`${frame.event}:${id}`, String(channel), replayLedger.attachedAfter());
       return;
     }
-    // A fetched row may combine several messages and the update may change whether they still
-    // combine. Re-reading the authoritative page is safer than trying to patch that derived DOM
-    // structure in place, and `keepPosition` preserves where the reader was.
+    // The authoritative re-read behind the paint (`#3206`): labels, counts, cards and any
+    // regrouping only a page knows, with `keepPosition` preserving where the reader was.
     refreshAfterLiveMutation();
     return;
   }

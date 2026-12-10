@@ -1280,8 +1280,12 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       deepLinks.setFocus(wanted.message);
       syncDeepLinkAddress();
       const movesBeforeSeek = deepLinks.readerMoves();
+      const target = wanted.message.message;
       // The first read of the view now open, waited for as a seek waits for All to land.
+      // `#3205`: a target already drawn ends the wait; the seek lands it at once, and a
+      // read landing after is held by the landing machinery.
       await waitForDeepLink(() => String(deps.selectedChannelId()) !== channel ||
+        Boolean(deps.rowHolding(target)) ||
         (deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
       if (epoch !== deepLinks.epoch() || String(deps.selectedChannelId()) !== channel) return;
       // Chosen while the read landed: the seek would walk views the reader just left.
@@ -1290,7 +1294,6 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
         syncDeepLinkAddress();
         return;
       }
-      const target = wanted.message.message;
       await deps.seekMessage(target, () => landOnDeepLink(target),
         () => deps.threading() && deps.selection().view !== "flat" && deps.answeredElsewhere(target));
       if (!deps.rowHolding(target)) {
@@ -1649,9 +1652,16 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
     }
   }
 
-  /** Wait for the channel on screen to have read the view it shows, or to be left; false when it was left. */
-  async function linkJumpRead(channel: string, ticket: number): Promise<boolean> {
+  /**
+   * Wait for the channel on screen to have read the view it shows, or to be left; false when
+   * it was left. `#3205 vibe-talk-read-lock-preempt`: `drawn`, where the jump names a
+   * message (or Back its anchor), ends the wait the moment that row is drawn — saved rows
+   * included — since the seek tries arriving first and a read landing after holds the
+   * landed row. A jump naming no message keeps the whole wait.
+   */
+  async function linkJumpRead(channel: string, ticket: number, drawn?: () => boolean): Promise<boolean> {
     await waitForDeepLink(() => !linkJumps.current(ticket) || String(deps.selectedChannelId()) !== channel ||
+      Boolean(drawn && drawn()) ||
       (deps.readsStarted() > 0 && deps.viewsHas(deps.viewKey()) && !deps.readsBusy()));
     return linkJumps.current(ticket) && String(deps.selectedChannelId()) === channel;
   }
@@ -1895,7 +1905,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       if (!linkJumps.current(ticket)) return linkJumps.holds(jump);
       if (ref.channel !== here) {
         arriveOnChannel(ref.channel);
-        if (!await linkJumpRead(ref.channel, ticket)) return linkJumps.holds(jump);
+        if (!await linkJumpRead(ref.channel, ticket, ref.message ? () => Boolean(deps.rowHolding(ref.message as string)) : undefined)) return linkJumps.holds(jump);
       }
       const channel = ref.channel;
       const now = channelPlace();
@@ -1929,7 +1939,7 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       }
       if (place) {
         arriveAtPlace(place);
-        if (!await linkJumpRead(channel, ticket)) return linkJumps.holds(jump);
+        if (!await linkJumpRead(channel, ticket, ref.message ? () => Boolean(deps.rowHolding(ref.message as string)) : undefined)) return linkJumps.holds(jump);
       }
       if (!ref.message) {
         if (options.linked !== false) {
@@ -2053,12 +2063,17 @@ export function createPageNavigation<Column, ThreadLike, Pane>(deps: PageNavigat
       }
     } else if (deps.screens().view() !== "discord") return;
     if (!deps.channels().some((channel) => String(channel.id) === place.channel)) return;
+    // `#3205`: Back's anchor drawn, in the column it will be put back in, ends either wait.
+    const anchorDrawn = spot.anchor && !spot.pinned ? (): boolean => deps.inColumn(
+      spot.column === "side" && deps.sideShowing() ? deps.sideColumn() : deps.mainColumn(),
+      () => [...deps.visibleList().children].some((candidate) =>
+        candidate.getAttribute("data-context-id") === spot.anchor || deps.idsOf(candidate as HTMLElement).includes(String(spot.anchor)))) : undefined;
     if (String(deps.selectedChannelId()) !== place.channel) {
       arriveOnChannel(place.channel);
-      if (!await linkJumpRead(place.channel, ticket)) return;
+      if (!await linkJumpRead(place.channel, ticket, anchorDrawn)) return;
     }
     arriveAtPlace(place);
-    if (!await linkJumpRead(place.channel, ticket)) return;
+    if (!await linkJumpRead(place.channel, ticket, anchorDrawn)) return;
     deepLinks.setFocus(spot.focus);
     syncDeepLinkAddress();
     const column = spot.column === "side" && deps.sideShowing() ? deps.sideColumn() : deps.mainColumn();

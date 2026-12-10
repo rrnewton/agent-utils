@@ -1946,6 +1946,7 @@ test("`#262 search-load-older`: the sentence over a list the search emptied is w
 test("`#262 search-load-older`: a walk in the other column ends this one, and reads only once this one's read is off the wire", async () => {
   const page = newPage();
   // No way to abort a request: the left column's read stays on the wire until it is answered.
+  page.disableAbort();
   threadHistory(page, { top: 24 });
   await signIn(page);
   await showDiscord(page, page.messages);

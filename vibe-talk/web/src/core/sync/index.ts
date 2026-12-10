@@ -36,7 +36,7 @@ export type { HiddenResume, HiddenStream, HiddenStreamDependencies } from "./hid
 export { createMutationRefresh } from "./coalesce.ts";
 export type { MutationRefresh, MutationRefreshDependencies } from "./coalesce.ts";
 export { createChannelReads } from "./reads.ts";
-export type { ChannelReads } from "./reads.ts";
+export type { ChannelReads, ReadHolder } from "./reads.ts";
 export { createTimelineReader } from "./timelineread.ts";
 export type { FreshDecision, LandedAnswer, ReadReasonSource, TimelineLedger, TimelineOrder, TimelineReader, TimelineReaderDependencies, TimelineWireOptions } from "./timelineread.ts";
 export { createArrivalCount, createChannelInFlight } from "./inflight.ts";

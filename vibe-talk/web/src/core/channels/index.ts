@@ -47,7 +47,7 @@ export { createCopyOrder } from "./order.ts";
 export type { CopyOrder } from "./order.ts";
 export { createRemovals, forgetUnplaced } from "./removals.ts";
 export type { Removals } from "./removals.ts";
-export { foldLiveIn, namedRecord } from "./live.ts";
+export { foldLiveIn, mergedEditCopy, namedRecord, tailEditNewer } from "./live.ts";
 export type { LiveFoldDependencies } from "./live.ts";
 export { answeredThread, newerPage, newerPageSpeaksFor, placeFromPage as placeFromPageIn } from "./placement.ts";
 export { emptyTally, exactReplyCount, replyTallyOf, tallyRecord, threadUnreadOf, unseenRepliesIn } from "./tally.ts";

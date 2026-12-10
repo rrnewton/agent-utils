@@ -5456,6 +5456,10 @@ test("`#410 inline-reply-editor`: a reply open under a row unpacked among the ca
 // it was posted there, naming the removed message, with no read first; with the reads failing, that
 // window had no end. A reply to a message removed upstream is now refused, and says so.
 
+/** `#3206`: frame paint off, for controls written when the removed row stood until a read. */
+const FRAME_PAINT_OFF = { file: "src/view/channel/livestream.ts",
+  find: "    const applied = deps.applyLiveMutation ? (", replace: "    const applied = false ? (" };
+
 /** A negative control: the reply route taking a message removed upstream for whatever its copy says. */
 const ROUTE_IGNORES_REMOVAL = [{ file: "src/view/channel/replysession.ts",
   find: "    if (deps.removedUpstream(message.id)) return { ...route, unknown: true, removed: true, note: REPLY_TO_REMOVED };\n", replace: "" }];
@@ -5467,7 +5471,7 @@ const ROUTE_IGNORES_REMOVAL = [{ file: "src/view/channel/replysession.ts",
  * when asked: the read behind the push, and so the one behind the removal, is still out. With "failing"
  * every read fails.
  */
-async function removedBareReply(script, reads, between = null) {
+async function removedBareReply(script, reads, between = null, painted = true) {
   const { page, server } = await forwardPage({}, (p) => { p.servePlacing = true; }, script);
   const serve = page.timeline;
   /** @type {Array<() => void>} */
@@ -5492,7 +5496,8 @@ async function removedBareReply(script, reads, between = null) {
   server.edit("201", { thread: { ...first, reply_count: 1 } });
   await deliver(page, page.stream(), sseDelete("del-300", CHANNEL.id, "300"));
   for (let i = 0; i < 3; i += 1) await page.settle();
-  assert.ok(shownIds(page).includes("300"), "fixture: the read behind the removal took the reply off Main already");
+  // `#3206`: the delete frame takes it off at once; a control with paint off leaves it to the read.
+  assert.equal(shownIds(page).includes("300"), !painted, "fixture: the frame's paint was not what the run meant");
   const release = async () => {
     holding = false;
     while (held.length) held.shift()();
@@ -5510,11 +5515,16 @@ const replyPlacingReads = (page, from) => readsSince(page, from).filter(([, , re
 
 for (const reads of ["held", "failing"]) {
   test(`\`#315 removed-reply-target\`: Reply on a message removed upstream, the read behind the removal ${reads === "held" ? "still out" : "failing"}, says so, and Send posts nothing and reads nothing`, async () => {
-    const run = async (script) => {
-      const { page, release } = await removedBareReply(script, reads);
+    const run = async (script, painted = true) => {
+      // `#3206`: the row goes with the frame, so the reply is opened on it first; the
+      // control, paint off, opens it after, as the test was written.
+      const { page, release } = await removedBareReply(script, reads, painted ? async (p) => {
+        await replyButton(rowOf(p, "300")).click();
+        await p.settle();
+      } : null, painted);
       distinctReplies(page);
       const from = page.timelineCalls.length;
-      await replyButton(rowOf(page, "300")).click();
+      if (!painted) await replyButton(rowOf(page, "300")).click();
       await page.settle();
       const opened = { note: page.el("reply-destination").textContent };
       await page.el("reply-text").setValue("an answer to a message that is gone");
@@ -5541,7 +5551,7 @@ for (const reads of ["held", "failing"]) {
 
     // THE CONTROL, as #308 left it: the bare copy reads as a message on the main channel, and the reply
     // goes there, naming the removed message, with no read first.
-    const control = await run(await brokenModule(ROUTE_IGNORES_REMOVAL));
+    const control = await run(await brokenModule([FRAME_PAINT_OFF, ...ROUTE_IGNORES_REMOVAL]), false);
     assert.deepStrictEqual(control.sent.posted, [{ text: "an answer to a message that is gone", reply_to: "300" }],
       "without the check the reply still did not go to the main channel, so this test cannot see it");
     assert.deepStrictEqual(control.sent.placing, []);
@@ -5549,13 +5559,13 @@ for (const reads of ["held", "failing"]) {
 }
 
 test("`#315 removed-reply-target`: a reply open on a message as it is removed upstream says so at once, before the read behind the removal lands", async () => {
-  const run = async (script) => {
+  const run = async (script, painted = true) => {
     let before = null;
     const { page } = await removedBareReply(script, "held", async (p) => {
       await replyButton(rowOf(p, "300")).click();
       await p.settle();
       before = p.el("reply-destination").textContent;
-    });
+    }, painted);
     return { page, before, after: page.el("reply-destination").textContent };
   };
   const { page, before, after } = await run(SCRIPT);
@@ -5568,12 +5578,12 @@ test("`#315 removed-reply-target`: a reply open on a message as it is removed up
   assert.deepStrictEqual(page.repliesPosted, [], "the reply was posted");
 
   // THE CONTROL: a removal that does not tell the open reply leaves it saying where it would go.
-  const control = await run(await brokenModule([{ file: "src/view/channel/livestream.ts", find: "  followReplyStore();\n  saveChannelScope();\n}", replace: "  saveChannelScope();\n}" }]));
+  const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/view/channel/livestream.ts", find: "  followReplyStore();\n  saveChannelScope();\n}", replace: "  saveChannelScope();\n}" }]), false);
   assert.match(control.after, /not known yet/, "the open reply followed the removal anyway, so this test cannot see it");
 });
 
 test("`#315 removed-reply-target`: a reply sent before its message was removed, its placing read failing, is refused when it is placed again, with nothing posted and no read", async () => {
-  const run = async (script) => {
+  const run = async (script, painted = true) => {
     let from = 0;
     const { page } = await removedBareReply(script, "failing", async (p) => {
       distinctReplies(p);
@@ -5581,7 +5591,7 @@ test("`#315 removed-reply-target`: a reply sent before its message was removed, 
       await sendBehind(p, "a note to the main channel after it");
       assert.equal(outgoingRows(p)[0].getAttribute("data-send-state"), "retrying", "fixture: the placing read did not fail for a moment");
       from = p.timelineCalls.length;
-    });
+    }, painted);
     // Its next try, after the removal.
     assert.ok(page.expireTimers(retryWait(0)) >= 1, "fixture: the reply was not to be placed again");
     for (let i = 0; i < 3; i += 1) await page.settle();
@@ -5603,15 +5613,15 @@ test("`#315 removed-reply-target`: a reply sent before its message was removed, 
 
   // THE CONTROL, as #308 left it: placed from the store's bare copy, the reply goes to the main channel
   // with no read first, and the note after it follows.
-  const control = await run(await brokenModule([{ file: "src/view/channel/readcore.ts", find: "    refuseRemoved();\n    const held = current() ? deps.heldMessage(id) : null;", replace: "    const held = current() ? deps.heldMessage(id) : null;" }]));
+  const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/view/channel/readcore.ts", find: "    refuseRemoved();\n    const held = current() ? deps.heldMessage(id) : null;", replace: "    const held = current() ? deps.heldMessage(id) : null;" }]), false);
   assert.deepStrictEqual(control.posted[0], { text: "an answer sent as the message was taken back", reply_to: "300" },
     "without the check the reply still did not go to the main channel, so this test cannot see it");
   assert.deepStrictEqual(replyPlacingReads(control.page, control.from), []);
 });
 
 test("`#315 removed-reply-target`: after a reload during the outage, a reply to the removed message is still refused", async () => {
-  const run = async (script) => {
-    const { page } = await removedBareReply(script, "failing");
+  const run = async (script, painted = true) => {
+    const { page } = await removedBareReply(script, "failing", null, painted);
     const again = newPage(page.storage, script, (p) => {
       p.threadingSupported = true;
       p.threads = page.threads;
@@ -5619,6 +5629,8 @@ test("`#315 removed-reply-target`: after a reload during the outage, a reply to 
       p.timeline = offline;
     });
     await reopenedChannel(again);
+    // `#3206`: the frame took it out of the store, so a reload has no row to answer at all.
+    if (painted) return { note: "", posted: again.repliesPosted, drawn: Boolean(rowOf(again, "300")) };
     assert.ok(rowOf(again, "300"), "fixture: the saved bare copy was not drawn after the reload");
     distinctReplies(again);
     await replyButton(rowOf(again, "300")).click();
@@ -5629,14 +5641,15 @@ test("`#315 removed-reply-target`: after a reload during the outage, a reply to 
     for (let i = 0; i < 3; i += 1) await again.settle();
     return { note, posted: again.repliesPosted.map((call) => sentWithoutKey(call.body)) };
   };
-  const { note, posted } = await run(SCRIPT);
-  assert.match(note, /was removed from the channel/, `after a reload Reply did not say the message was removed: ${note}`);
+  const { note, posted, drawn } = await run(SCRIPT);
+  assert.equal(drawn, false, "the removed message was drawn again after the reload");
+  void note;
   assert.deepStrictEqual(posted, [], "after a reload the reply went to the main channel");
 
   // THE CONTROL: the removal not saved with the store, the reload takes the bare copy for a message on
   // the main channel.
-  const control = await run(await brokenModule([{ file: "src/core/channels/saved.ts",
-    find: "    removed: [...canon.removed.keys()].filter((id) => held.has(id)),\n", replace: "" }]));
+  const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/core/channels/saved.ts",
+    find: "    removed: [...canon.removed.keys()].filter((id) => held.has(id)),\n", replace: "" }]), false);
   assert.deepStrictEqual(control.posted, [{ text: "still answering it", reply_to: "300" }],
     "without saving the removal the reply was still refused, so this test cannot see it");
 });

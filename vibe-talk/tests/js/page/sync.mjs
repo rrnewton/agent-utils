@@ -15,7 +15,7 @@ import { ALICE, BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, COUNTS_ALL_READ_MS, CS
   delayedReply, deliver, distinctReplies, doneButton, enterChannel, errorResponse, fillTranscript,
   firstCardInView, focusName, focused, forwardPage, forwardReadKinds, forwardTimeline,
   freshMessagePage, freshness, gate, groupsIn, helpEntry, inPlaceRows, inTwoColumns, json,
-  jumpSaysArrived, jumpShown, keptAt, keyedChannel, longMessage, manyThreads, mdBoxes, message,
+  jumpSaysArrived, jumpShown, keptAt, keyedChannel, longMessage, mainOnlyThreadPage, manyThreads, mdBoxes, message,
   messageCacheStatus, newPage, nodeWithinFixture, offline, openBrowser, openHelp, openReplyOn,
   openerOf, optionalSourceConstant, outgoingDismiss, outgoingEdit, outgoingRetry, outgoingRows,
   outgoingSpinner, pagedTimeline, pickThread, pinnedPlacePage, pollOnce, posted, postedWhere, press,
@@ -29,6 +29,10 @@ import { ALICE, BOTTOM_SLACK_PX, CHANNEL, CHARS_PER_LINE, COUNTS_ALL_READ_MS, CS
   tallChannel, tallColumns, test, threadBadge, threadButton, threadData, threadOptions, threadPage,
   timelineAnswer, turnTodoOn, twoColumnServer, twoColumns, unreadChip, viewOf, watchTurns, wideCard,
   withLiveChannel, withReplies, yOf, togglePinned, passTime } from "./fixture.mjs";
+
+/** `#3206`: frame paint off, for controls written when only a read could bring an edit or removal — the control must still prove its own rule, not be answered by the frame. */
+const FRAME_PAINT_OFF = { file: "src/view/channel/livestream.ts",
+  find: "    const applied = deps.applyLiveMutation ? (", replace: "    const applied = false ? (" };
 
 /** Placing in its module (`createPlacing`, `#624`): a patch there, and a page built with patches. */
 const placingPatch = ([find, replace]) => ({ file: "src/view/channel/placing.ts", find, replace });
@@ -3584,7 +3588,7 @@ for (const kind of ["replayed copy", "edit", "second copy"]) {
 
     // THE CONTROL: a copy that places nothing leaves the reply where the threadless one drew it.
     const control = await run(kind === "edit"
-      ? await brokenModule([{ file: "src/view/channel/livestream.ts", find: "      placeFromEdit(payload.message);\n", replace: "" }])
+      ? await brokenModule([FRAME_PAINT_OFF, { file: "src/view/channel/livestream.ts", find: "      placeFromEdit(payload.message);\n", replace: "" }])
       : await brokenModule([{ file: "src/view/channel/livestream.ts", find: "    const places = placesHeld(message);\n", replace: "    const places = false;\n" }]));
     if (kind === "second copy") {
       // The copy itself still replaces the store's, and the row on Main stays until a read redraws it.
@@ -4378,7 +4382,7 @@ for (const placing of ["newest", "delta"]) {
         const kept = savedMessage(control.page, "300");
         return Boolean(kept && kept.thread && kept.thread.id === control.first.id);
       };
-      const unplaced = await run(await brokenModule([{ file: "src/view/channel/livestream.ts", find: "  if (channelStore.current().channel !== String(channel)) return;\n  noteRemoved(channelStore.current(), String(id), observedMs);\n", replace: "  if (channelStore.current().channel !== String(channel)) return;\n" }]));
+      const unplaced = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/view/channel/livestream.ts", find: "  if (channelStore.current().channel !== String(channel)) return;\n  noteRemoved(channelStore.current(), String(id), observedMs);\n", replace: "  if (channelStore.current().channel !== String(channel)) return;\n" }]));
       assert.ok(inThread(unplaced), "the reply stayed gone anyway, so this test cannot see it");
       if (placing === "delta") {
         // And a placing delta folded whatever the stream removed since it was sent, its copy of the reply
@@ -4387,7 +4391,7 @@ for (const placing of ["newest", "delta"]) {
         // if also folded whatever the store has lost since (`heldAsSent`).
         const unremoved = ["    const unremoved = deps.liveEvents().removals(channel) === read.removals;\n",
           "    const unremoved = true;\n"];
-        const folded = await run(await brokenModule([REMOVALS_FORGOTTEN, placingPatch(unremoved),
+        const folded = await run(await brokenModule([FRAME_PAINT_OFF, REMOVALS_FORGOTTEN, placingPatch(unremoved),
           ...(landsFirst === "placing" ? [] : [placingPatch(FOLD_OVER_ANY_STORE)])]));
         assert.ok(inThread(folded), "the placing delta left the reply gone anyway, so this test cannot see it");
       }
@@ -4783,7 +4787,7 @@ for (const main of ["delta", "newest"]) {
 
     // THE CONTROL, as #308 left it: the store's copy takes only the answer's thread record. Where Main's
     // newest page took the bare copy out, the answer puts it back whole either way.
-    const control = await run(await brokenModule([{ file: "src/core/channels/placement.ts",
+    const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/core/channels/placement.ts",
       find: "    if (held && ledger.copyOlderThan(stored, id, number, held, true)) {\n", replace: "    if (false) {\n" }]));
     const controlled = savedMessage(control.page, "300");
     if (main === "delta") {
@@ -4816,7 +4820,7 @@ for (const removal of ["after", "before", "tail"]) {
   const named = { after: "answered after the removal", before: "answered before the removal",
     tail: "the removal replayed from the stream's tail, the page answered after it" }[removal];
   test(`\`#316 late-counts-resurrect\`: a message removed upstream while Main's newest page is out leaves Main and the store when that page lands (${named})`, async () => {
-    const run = async (script) => {
+    const run = async (script, painted = true) => {
       const { page, server } = await forwardPage({}, null, script);
       const inner = page.timeline;
       /** @type {Array<() => void>} */
@@ -4851,7 +4855,8 @@ for (const removal of ["after", "before", "tail"]) {
       const tail = removal === "tail" ? { replayed: true, from_tail: true } : {};
       await deliver(page, page.stream(), sseDelete("del-200", CHANNEL.id, "200", tail));
       for (let i = 0; i < 3; i += 1) await page.settle();
-      assert.ok(shownIds(page).includes("200"), "fixture: the message left Main before Main's page landed");
+      // `#3206`: the frame takes it off at once; the control, paint off, leaves it to the page.
+      assert.equal(shownIds(page).includes("200"), !painted, "fixture: the frame's paint was not what the run meant");
       held.shift()();
       for (let i = 0; i < 4; i += 1) {
         await page.settle();
@@ -4876,7 +4881,7 @@ for (const removal of ["after", "before", "tail"]) {
 
     // THE CONTROL: the removal left to the read behind it, the message stays, on Main and saved, through
     // every poll after.
-    const control = await run(await brokenModule([REMOVED_LEFT_TO_ITS_READ]));
+    const control = await run(await brokenModule([FRAME_PAINT_OFF, REMOVED_LEFT_TO_ITS_READ]), false);
     assert.ok(control.landed.shown.includes("200"), "the message left Main anyway, so this test cannot see it");
     assert.ok(control.landed.saved, "the message left the store anyway, so this test cannot see it");
     assert.ok(shownIds(control.page).includes("200") && savedMessage(control.page, "200"));
@@ -4928,7 +4933,7 @@ test("`#328 removal-outside-window`: a message the stream reports removed is tak
   await pollOnce(page);
   assert.deepStrictEqual(shownIds(page), ["201", "203"]);
   // THE CONTROL: below the window every held message stays, removed or not, until a read reaches it.
-  const control = await run(await brokenModule([REMOVED_BELOW_WINDOW]));
+  const control = await run(await brokenModule([FRAME_PAINT_OFF, REMOVED_BELOW_WINDOW]));
   assert.deepStrictEqual(shownIds(control), ["200", "201", "203"], "below the window the removed message went anyway, so this test cannot see it");
   assert.notEqual(savedMessage(control, "200"), null);
 });
@@ -5160,7 +5165,7 @@ test("`#310 stale-live-read-flicker`: Main's newest page brings the edit of a me
 
   // THE CONTROL: the stream's copy taken for newer in what it says than every read sent before it arrived,
   // Main's page refuses its own, and the polls after, deltas from its cursor, never bring the edit.
-  const control = await run(await brokenModule([{ file: "src/core/channels/order.ts",
+  const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/core/channels/order.ts",
     find: "      if (says && postedCopies.has(copy)) return true;\n", replace: "" }]));
   assert.equal(control.landed.saved, "Working…", "Main's page brought the edit anyway, so this test cannot see it");
   assert.deepStrictEqual(control.polls, ["Working…", "Working…", "Working…"]);
@@ -5209,7 +5214,7 @@ for (const change of ["edit", "pushed edit", "removal"]) {
 
     // THE CONTROL: the root's count stamped as new as the moment the live reply moved it on, Main's page,
     // sent before then, refuses its copy of the root, or its removal, and the polls after never bring it.
-    const control = await run(await brokenModule([{ file: "src/core/channels/live.ts",
+    const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/core/channels/live.ts",
       find: "    deps.ledger.buildCopyOn(counted, root);\n", replace: "    deps.ledger.orderCopy(counted, deps.orderNow());\n" }]));
     if (change === "removal") {
       assert.ok(control.landed.shown.includes("201") && control.landed.saved,
@@ -5224,7 +5229,7 @@ for (const change of ["edit", "pushed edit", "removal"]) {
 
 test("`#310 stale-live-read-flicker`: All's newest page brings a bridge's finished answer though the stream placed it while the page was out", async () => {
   const finished = "the bridge's answer, finished";
-  const run = async (script) => {
+  const run = async (script, painted = true) => {
     const { page, server, land } = await newestPageOut(script, "flat");
     // The bridge pushes its reply without a thread record, then edits it, and the edit's copy on the
     // stream names its thread, which places it (`placeFromEdit`).
@@ -5237,7 +5242,8 @@ test("`#310 stale-live-read-flicker`: All's newest page brings a bridge's finish
     for (let i = 0; i < 3; i += 1) await page.settle();
     const placed = savedMessage(page, "300");
     assert.ok(placed && placed.thread && placed.thread.id === first.id, "fixture: the edit's copy did not place the reply");
-    assert.equal(placed.content, pushed.content, "fixture: the reply's text changed before All's page landed");
+    assert.equal(placed.content, painted ? finished : pushed.content,
+      "fixture: the frame's paint was not what the run meant (`#3206`)");
     // All's page, answered after the edit, lands.
     await land();
     const saved = savedMessage(page, "300");
@@ -5252,7 +5258,7 @@ test("`#310 stale-live-read-flicker`: All's newest page brings a bridge's finish
 
   // THE CONTROL: the thread record the stream put on stamped as new as the moment it went in, All's page,
   // sent before then, refuses its copy, and the polls after never bring the finished text.
-  const control = await run(await brokenModule([{ file: "src/view/channel/livestream.ts", find: "    buildCopyOn(placed, held);\n", replace: "    orderCopy(placed, readOrder.now());\n" }]));
+  const control = await run(await brokenModule([FRAME_PAINT_OFF, { file: "src/view/channel/livestream.ts", find: "    buildCopyOn(placed, held);\n", replace: "    orderCopy(placed, readOrder.now());\n" }]), false);
   assert.equal(control.landed.saved, "the bridge's answer, in the first discussion",
     "All's page brought the finished answer anyway, so this test cannot see it");
   assert.deepStrictEqual(control.polls, Array(3).fill("the bridge's answer, in the first discussion"));
@@ -7614,3 +7620,245 @@ test("`#2569 walk-boot-signin-stall`: a right-column control the lookup cannot f
 });
 
 
+
+// --- `#3205 vibe-talk-read-lock-preempt` / `#3206 vibe-talk-paint-landed-pages` -------------------
+// Load-invariant throughout: a route is gated, assertions are made after settle() with no timer
+// expired past the read, and order/counts/anchor are what is asserted, never a clock.
+
+test("`#3205`: a view switch preempts the hung poll of the view left, draws at once, and never flashes offline", async () => {
+  const page = await mainOnlyThreadPage();
+  const serve = page.timeline;
+  let release = () => {};
+  const held = new Promise((resolve) => { release = resolve; });
+  page.timeline = async (path, options) => {
+    if (viewOf(path) === "main") await held;
+    return serve(path, options);
+  };
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  assert.deepStrictEqual(page.timelineCalls.slice(-1).map(viewOf), ["main"], "fixture: Main's poll is not on the wire");
+  const from = page.timelineCalls.length;
+  await pickThread(page, "flat");
+  await page.settle();
+  // Main's route is still gated: All was read and drawn without it.
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"], "All waited for the hung poll of Main");
+  assert.deepStrictEqual(page.timelineCalls.slice(from).map(viewOf), ["flat"], "the switch read more than All, once");
+  assert.notEqual(freshness(page).getAttribute("data-state"), "offline", "the abort was said as offline");
+  assert.equal(page.el("error").hidden, true, "the abort raised the error banner");
+  release();
+  await page.settle();
+  await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["200", "201", "202", "203", "204"], "the aborted poll landed late over All");
+  assert.deepStrictEqual(page.timelineCalls.slice(from).map(viewOf), ["flat"], "a superseded victim was requeued");
+});
+
+test("`#3205`: a side thread selected under Main's hung poll is read first, and Main is re-read exactly once behind it", async () => {
+  const { page, server } = await twoColumnServer((_page, data) => {
+    const second = data.threads[1];
+    Object.assign(second, { reply_count: 2, reply_count_exact: true });
+    for (const held of data.messages.filter((m) => m.thread && m.thread.id === second.id)) {
+      held.thread = { ...held.thread, reply_count: 2, reply_count_exact: true };
+    }
+  });
+  const reads = server.reads.length;
+  const calls = page.timelineCalls.length;
+  let open = () => {};
+  const opened = new Promise((resolve) => { open = resolve; });
+  server.hold = { respond: (path) => (viewOf(path) === "main" ? opened.then(() => server.answer(path)) : server.answer(path)) };
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  await threadBadge(rowWithId(page, "203")).click();
+  await page.settle();
+  await page.settle();
+  // Main's route is still gated, so no Main answer stands in the log: the thread went first.
+  assert.deepStrictEqual(server.reads.slice(reads).map((read) => read.view), ["thread"],
+    "the selected thread waited behind Main's hung poll");
+  assert.deepStrictEqual(sideIds(page), ["203", "204"]);
+  server.hold = null;
+  open();
+  for (let i = 0; i < 5; i += 1) await page.settle();
+  // On the wire: the aborted poll, the thread, and Main once more — the poll's own side
+  // read collapsed into the selection's. (The gated route logs the aborted original when
+  // released, so the wire, not the server log, is the count.)
+  assert.deepStrictEqual(page.timelineCalls.slice(calls).map(viewOf), ["main", "thread", "main"],
+    "the still-current victim was not re-read exactly once, or the poll read the thread again");
+});
+
+test("`#3205`: a live message under its own view's hung poll preempts nothing: one holder, then its joined read", async () => {
+  const { page, server } = await forwardPage();
+  const held = gate(server.answer);
+  server.hold = held;
+  const calls = page.timelineCalls.length;
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  const arriving = server.post(message({ id: "320", content: "arrived under the poll" }));
+  await deliver(page, page.stream(), sseMessage(arriving));
+  await page.settle();
+  assert.equal(page.timelineCalls.length, calls + 1, "a same-identity read went on the wire beside the holder");
+  server.hold = null;
+  held.open();
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.ok(shownIds(page).includes("320"));
+  assert.equal(page.timelineCalls.length, calls + 2, "the queued live read was lost or multiplied");
+});
+
+test("`#3206`: each delta page paints as it lands, the reader held, and only the final page claims fresh or counts the whole chain", async () => {
+  const { page, server } = await forwardPage();
+  server.deltaLimit = 1;
+  server.post(message({ id: "310", content: "first delta row" }));
+  server.post(message({ id: "311", content: "second delta row" }));
+  page.el("scroll-area").clientHeight = 50;
+  page.el("scroll-area").scrollTop = 0;
+  const before = readerOn(page);
+  let deltas = 0;
+  let open = () => {};
+  const opened = new Promise((resolve) => { open = resolve; });
+  server.hold = { respond: (path) => {
+    const after = new URL(path, "http://fixture.test").searchParams.get("after");
+    if (after && (deltas += 1) > 1) return opened.then(() => server.answer(path));
+    return server.answer(path);
+  } };
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  await page.settle();
+  assert.ok(shownIds(page).includes("310"), "the first delta page was withheld until the chain ended");
+  assert.ok(!shownIds(page).includes("311"), "fixture: the second page was not gated");
+  assert.deepStrictEqual(readerOn(page), before, "the partial paint moved the reader");
+  assert.match(freshness(page).textContent, /refreshing/, "a page saying more claimed the read was done");
+  server.hold = null;
+  open();
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.ok(shownIds(page).includes("311"));
+  assert.deepStrictEqual(readerOn(page), before, "the final paint moved the reader");
+  assert.doesNotMatch(freshness(page).textContent, /refreshing/);
+  assert.match(page.el("jump-newest-label").textContent, /2 new/, "the jump chip counted only the last delta page");
+});
+
+test("`#3206`: a delta chain that overflows paints its fourth page and keeps the rows up while the full read hangs; a mid-chain failure keeps what landed", async () => {
+  const { page, server } = await forwardPage();
+  server.deltaLimit = 1;
+  server.newestLimit = 2;
+  for (const id of ["310", "311", "312", "313", "314", "315"]) server.post(message({ id, content: `burst ${id}` }));
+  let open = () => {};
+  const opened = new Promise((resolve) => { open = resolve; });
+  server.hold = { respond: (path) => (new URL(path, "http://fixture.test").searchParams.get("after")
+    ? server.answer(path) : opened.then(() => server.answer(path))) };
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  await page.settle();
+  assert.ok(shownIds(page).includes("313"), "the fourth delta page was not painted before the full read");
+  assert.ok(shownIds(page).includes("200"), "the rows were cleared while the full read hung");
+  server.hold = null;
+  open();
+  for (let i = 0; i < 4; i += 1) await page.settle();
+  assert.deepStrictEqual(shownIds(page), ["314", "315"], "the full read did not replace the projection exactly");
+
+  const failed = await forwardPage();
+  failed.server.deltaLimit = 1;
+  failed.server.post(message({ id: "310", content: "landed before the failure" }));
+  failed.server.post(message({ id: "311", content: "behind the failure" }));
+  let deltas = 0;
+  failed.server.hold = { respond: async (path) => {
+    const after = new URL(path, "http://fixture.test").searchParams.get("after");
+    if (after && (deltas += 1) > 1) throw new TypeError("Failed to fetch");
+    return failed.server.answer(path);
+  } };
+  failed.page.expireTimers(DISCORD_POLL_MS);
+  for (let i = 0; i < 4; i += 1) await failed.page.settle();
+  assert.ok(shownIds(failed.page).includes("310"), "a mid-chain failure took the landed page back off screen");
+  assert.ok(!shownIds(failed.page).includes("311"));
+});
+
+test("`#3206`: edit and delete frames paint at once under a hung read, the reader held, and the reconciliation read still happens once", async () => {
+  const { page, server } = await forwardPage();
+  page.el("scroll-area").scrollTop = 0;
+  const before = readerOn(page);
+  const held = gate(server.answer);
+  server.hold = held;
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  server.edit("200", { content: "announcement, corrected" });
+  server.remove("203");
+  await deliver(page, page.stream(), sseUpdate("e-3206", page.messages.find((m) => m.id === "200")));
+  await deliver(page, page.stream(), sseDelete("d-3206", CHANNEL.id, "203"));
+  await page.settle();
+  assert.match(page.el("discord-log").text(), /announcement, corrected/, "the edit frame waited for the hung read");
+  assert.ok(!shownIds(page).includes("203"), "the delete frame waited for the hung read");
+  assert.equal(readerOn(page).id, before.id, "a frame paint moved the reader to another row");
+  assert.equal(readerOn(page).top, before.top, "a frame paint moved the row being read");
+  const reads = server.reads.length;
+  server.hold = null;
+  held.open();
+  for (let i = 0; i < 6; i += 1) { await page.settle(); page.expireTimers(50); }
+  await page.settle();
+  assert.ok(server.reads.length > reads + 1, "no reconciliation read followed the frames");
+  assert.match(page.el("discord-log").text(), /announcement, corrected/);
+  assert.ok(!shownIds(page).includes("203"));
+});
+
+test("`#3206`: a plain channel's edit and delete frames paint at once under a hung read, and the re-read still reconciles", async () => {
+  const page = newPage();
+  const original = Array.from({ length: 8 }, (_unused, index) =>
+    message({ id: `360-${index}`, content: longMessage(`plain ${index}`) }));
+  const stream = await withLiveChannel(page, original);
+  const serve = page.channelPage;
+  let release = () => {};
+  const held = new Promise((resolve) => { release = resolve; });
+  let holding = true;
+  page.channelPage = async (path, options) => {
+    if (holding) await held;
+    return serve(path, options);
+  };
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  const edited = { ...original[2], content: "plain 2, corrected" };
+  page.messages = [edited, ...original.filter((m) => m.id !== "360-2" && m.id !== "360-5")]
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
+  await deliver(page, stream, sseUpdate("e-plain", edited));
+  await deliver(page, stream, sseDelete("d-plain", CHANNEL.id, "360-5"));
+  await page.settle();
+  assert.match(page.el("discord-log").text(), /plain 2, corrected/, "the plain edit frame waited for the hung read");
+  assert.ok(!shownIds(page).includes("360-5"), "the plain delete frame waited for the hung read");
+  const reads = page.pageReads;
+  holding = false;
+  release();
+  for (let i = 0; i < 6; i += 1) { await page.settle(); page.expireTimers(50); }
+  await page.settle();
+  assert.ok(page.pageReads > reads, "no reconciliation read followed the plain frames");
+  assert.match(page.el("discord-log").text(), /plain 2, corrected/);
+});
+
+test("`#3206`: a tail delete removes at once and a tail edit with no version to judge by stays with the ledger's read", async () => {
+  const { page, server } = await forwardPage();
+  const held = gate(server.answer);
+  server.hold = held;
+  page.expireTimers(DISCORD_POLL_MS);
+  await page.settle();
+  server.remove("203");
+  await deliver(page, page.stream(), sseDelete("d-tail", CHANNEL.id, "203", { replayed: true, from_tail: true }));
+  assert.ok(!shownIds(page).includes("203"), "the tail delete was not applied");
+  const stale = { ...page.messages.find((m) => m.id === "200"), content: "tail words of unknown age" };
+  await deliver(page, page.stream(), sseUpdate("e-tail", stale, { replayed: true, from_tail: true }));
+  assert.doesNotMatch(page.el("discord-log").text(), /unknown age/, "an unversioned tail edit was believed over the store");
+  server.hold = null;
+  held.open();
+  for (let i = 0; i < 5; i += 1) await page.settle();
+});
+
+test("`#3206`: a hidden page's edit frame goes into the store unpainted and draws on return, before the read behind it lands", async () => {
+  const { page, server } = await forwardPage();
+  await page.setVisibility("hidden");
+  server.edit("200", { content: "announcement, corrected while hidden" });
+  await deliver(page, page.stream(), sseUpdate("e-hidden", page.messages.find((m) => m.id === "200")));
+  await page.settle();
+  assert.doesNotMatch(page.el("discord-log").text(), /corrected while hidden/, "a hidden page painted");
+  const held = gate(server.answer);
+  server.hold = held;
+  await page.setVisibility("visible");
+  await page.settle();
+  assert.match(page.el("discord-log").text(), /corrected while hidden/,
+    "coming back did not draw the hidden mutation from the store");
+  server.hold = null;
+  held.open();
+  for (let i = 0; i < 5; i += 1) { await page.settle(); page.expireTimers(50); }
+});

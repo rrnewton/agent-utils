@@ -8283,6 +8283,7 @@ const timelineView = createTimelineView({
   settleReplays: (read, answer) => settleReplays(read, answer), setStatus,
   liveSeen: (channel) => liveEvents.seen(channel), liveNews: (channel) => liveEvents.news(channel),
   readsAsked: () => readOrder.asked(), readOrderNow: () => readOrder.now(), sentNumberOf, refreshFailed, within,
+  cancellation: { create: () => browserPorts().cancellation.create() },
   clock: clockOnUse(), streamAttached: () => liveFollow.attached(), discordNode,
   // `#2276`: a landing's thread-card rebuild and row grouping, as the client debug mode's spans.
   threadCards: (threads) => clientDebug.span("thread-cards", () => threadCards(threads)),
@@ -8703,7 +8704,7 @@ const liveStream = createLiveStream({
   noteHiddenMessage: () => hiddenStream.noteMessage(),
   relayToAgent: (message, selfPosted, replayed, arrival) => voiceCall().relayToAgent(message, selfPosted, replayed, arrival),
   refreshAfterMutation: () => refreshAfterLiveMutation(), noteChannelReadFailure,
-  foldLiveMessage: timelineView.foldLiveMessage, appendChannelRow: timelineView.appendChannelRow,
+  foldLiveMessage: timelineView.foldLiveMessage, applyLiveMutation: timelineView.applyLiveMutation, appendChannelRow: timelineView.appendChannelRow,
   appendToColumns: timelineView.appendToColumns, preservingScroll: (act, cause) => preservingScroll(act, cause), renderOutgoingEverywhere: () => renderOutgoingEverywhere(), noteServerThreadHuesIn: (messages, summaries, channel, provisional) => noteServerThreadHuesIn(messages, summaries, channel, provisional),
   threadOf, loadCanon,
   replayLedger,

@@ -8,6 +8,23 @@
 
 import { joinQueuedReads } from "./streams.ts";
 import type { QueuedReadOptions } from "./streams.ts";
+import type { Cancellation } from "../../ports/index.ts";
+
+/**
+ * The holder of the one read (`#3205 vibe-talk-read-lock-preempt`): which column and identity
+ * it reads (a timeline context, or a plain channel's id — judged by identity, never by
+ * generation, which every same-column claimant bumps), what it was asked for, the cancellation
+ * its whole chain runs on, whether a successor has preempted it, and whether its identity is
+ * still its column's, asked at release for the requeue.
+ */
+export interface ReadHolder<Column> {
+  readonly column: Column;
+  readonly identity: string;
+  readonly options: QueuedReadOptions | undefined;
+  readonly cancellation: Cancellation | null;
+  preempted: boolean;
+  stillCurrent(): boolean;
+}
 
 /** The reads' commands and questions, over the page's columns. */
 export interface ChannelReads<Column> {
@@ -19,7 +36,16 @@ export interface ChannelReads<Column> {
    */
   readContext(): string | null;
   /** A read for view `context` (null where it is not a timeline read) goes on the wire, where none is: whether it may. */
-  claim(context: string | null): boolean;
+  claim(context: string | null, holder?: ReadHolder<Column>): boolean;
+  /**
+   * `#3205`: a read for `identity` in `column` that lost the claim takes the lock over where
+   * the holder is superseded (its own column, another identity, any reason) or the claimant
+   * is the reader's act in the other column (`ownAct`, or an enter/pull reason): the successor
+   * queues with priority and the holder is aborted. True where it did; false — same identity,
+   * a background read, no holder record or no cancellation — leaves the caller to queue as
+   * reads always have. One lock still: parallel reads would race the shared store.
+   */
+  preempt(column: Column, identity: string, options: QueuedReadOptions | undefined): boolean;
   /** Remember the newest read asked for in `column` while another is on the wire, joined with any queued there. */
   queue(column: Column, options: QueuedReadOptions | undefined): void;
   /** Whether a read is queued for `column`. */
@@ -50,16 +76,33 @@ export interface ChannelReads<Column> {
 export function createChannelReads<Column>(): ChannelReads<Column> {
   let discordFetchInFlight = false;
   let timelineReadContext: string | null = null;
+  let holder: ReadHolder<Column> | null = null;
+  let priority: Column | null = null;
   const discordQueuedLoads = new Map<Column, { options: QueuedReadOptions | undefined }>();
   let discordWalkCursorOwed = false;
 
   return {
     busy: () => discordFetchInFlight,
     readContext: () => timelineReadContext,
-    claim(context) {
+    claim(context, held) {
       if (discordFetchInFlight) return false;
       discordFetchInFlight = true;
       timelineReadContext = context;
+      holder = held || null;
+      return true;
+    },
+    preempt(column, identity, options) {
+      if (!discordFetchInFlight || !holder || !holder.cancellation) return false;
+      const reasons = options && Array.isArray(options.reason) ? options.reason : [options ? options.reason : undefined];
+      const userAct = Boolean(options && options.ownAct) ||
+        [...reasons, options ? options.readAs : undefined].some((reason) => reason === "enter" || reason === "pull");
+      const superseded = holder.column === column && holder.identity !== identity;
+      if (!superseded && !(holder.column !== column && userAct)) return false;
+      const queued = discordQueuedLoads.get(column);
+      discordQueuedLoads.set(column, { options: queued ? joinQueuedReads(queued.options, options) : options });
+      priority = column;
+      holder.preempted = true;
+      holder.cancellation.abort();
       return true;
     },
     queue(column, options) {
@@ -77,7 +120,19 @@ export function createChannelReads<Column>(): ChannelReads<Column> {
     release(columns) {
       discordFetchInFlight = false;
       timelineReadContext = null;
-      const next = columns.find((one) => discordQueuedLoads.has(one));
+      // `#3205`: a preempted victim whose identity is still its column's goes back in the
+      // queue, every reason merged with any read queued there (whose options win), so a
+      // reset is never collapsed into a delta; a superseded one is simply gone. The
+      // successor that preempted it goes first, whatever order the columns are named in.
+      if (holder && holder.preempted && holder.stillCurrent()) {
+        const queued = discordQueuedLoads.get(holder.column);
+        discordQueuedLoads.set(holder.column,
+          { options: queued ? joinQueuedReads(holder.options, queued.options) : holder.options });
+      }
+      holder = null;
+      const first = priority !== null && discordQueuedLoads.has(priority) ? priority : undefined;
+      priority = null;
+      const next = first !== undefined ? first : columns.find((one) => discordQueuedLoads.has(one));
       if (next === undefined) return null;
       const queued = discordQueuedLoads.get(next) as { options: QueuedReadOptions | undefined };
       discordQueuedLoads.delete(next);

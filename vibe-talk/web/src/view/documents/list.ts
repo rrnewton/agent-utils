@@ -710,6 +710,8 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
   const outer = createListening();
   let wiredOuter = false;
   let loadingOlder = false;
+  // `#3206`: which refresh is the newest; a superseded one paints nothing, however late it lands.
+  let refreshGeneration = 0;
   // Whether the last render put a captured place back (`#1999`): a refresh
   // whose redraw already restored the reader's relative place must not be
   // overwritten by the absolute offset the refresh captured before its reads.
@@ -1183,6 +1185,7 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     // A caller returning to the list (`#1264`) names the place instead: it was
     // recorded when the document opened, because by return time the shared
     // scroller holds the reader's place, not the list's.
+    const generation = ++refreshGeneration;
     const scroller = scrollerOrNull();
     const follow = place ? place.follow : scroller !== null && listOnScreen() && atBottom(scroller, FOLLOW_SLACK_PX);
     const top = place ? place.top : scroller ? scroller.scrollTop : 0;
@@ -1201,24 +1204,41 @@ export function createDocumentsList(deps: DocumentsListDependencies): DocumentsL
     const firstPath = heldCount >= 100
       ? `/api/v1/documents?limit=${Math.min(500, heldCount * 2)}`
       : LIST_PATH;
+    const held = rowsNow;
     const answer = (await deps.api(firstPath)) as DocumentsListAnswer;
+    if (generation !== refreshGeneration) return;
     totalNow = typeof answer?.total === "number" ? answer.total : 0;
     let fresh: readonly DocumentRow[] = Array.isArray(answer?.documents) ? answer.documents : [];
+    // `#3206 vibe-talk-paint-landed-pages`: each page paints as it lands, fresh merged over
+    // the held window by key — a partial render of the fresh rows alone would drop the
+    // paged-in window, anchor included. Deletions land only at the final exact render; a
+    // mid-chain failure leaves the merged list standing. The foot is followed only where
+    // the reader still stands there as the page lands, and a named place wins at the end.
+    const paintPartial = (): void => {
+      const keys = new Set(fresh.map((row) => row.key));
+      const following = !place && scroller !== null && listOnScreen() && atBottom(scroller, FOLLOW_SLACK_PX);
+      render([...held.filter((row) => !keys.has(row.key)), ...fresh]);
+      if (following && scroller) landAtFoot(scroller);
+    };
     if (heldOldest !== null) {
       const oldestOf = (rows: readonly DocumentRow[]): number | null => rows.reduce<number | null>(
         (min, row) => (row.last_mentioned_ms !== null && (min === null || row.last_mentioned_ms < min) ? row.last_mentioned_ms : min),
         null,
       );
       let oldest = oldestOf(fresh);
-      while (oldest !== null && (oldest > heldOldest || dedupeDocumentRows(fresh).length < heldCount)) {
+      const more = (): boolean => oldest !== null && (oldest > heldOldest || dedupeDocumentRows(fresh).length < heldCount);
+      if (more()) paintPartial();
+      while (more()) {
         const page = (await deps.api(`/api/v1/documents?limit=100&before_ms=${oldest}`)) as DocumentsListAnswer;
+        if (generation !== refreshGeneration) return;
         const older = Array.isArray(page?.documents) ? page.documents : [];
         if (older.length === 0) break;
         const heldBefore = dedupeDocumentRows(fresh).length;
         fresh = [...fresh, ...older];
         const next = oldestOf(older);
-        if (next === null || (next >= oldest && dedupeDocumentRows(fresh).length <= heldBefore)) break;
+        if (next === null || (next >= oldest! && dedupeDocumentRows(fresh).length <= heldBefore)) break;
         oldest = next;
+        if (more()) paintPartial();
       }
     }
     render(fresh);

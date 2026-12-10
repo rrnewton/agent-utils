@@ -583,7 +583,14 @@ export function foldDeltaIn(
       ? { ...message, upstream_url: held.upstream_url }
       : message;
   });
-  const fresh = arriving.filter((message) => !sameMessage(before.get(String(message.id)), message));
+  // `#3206 vibe-talk-paint-landed-pages`: a copy the server's versions say is older than the
+  // store's — this delta was sent before an edit frame the store already took — never takes
+  // the newer words back. Where the versions cannot judge, the delta stands as it always did.
+  const versions = serverVersions(payload);
+  const current = versions
+    ? arriving.filter((message) => pageCopyNewer(before.get(String(message.id)), message, versions) !== false)
+    : arriving;
+  const fresh = current.filter((message) => !sameMessage(before.get(String(message.id)), message));
   // `#1846` step 1: each fresh copy goes in by id (binary search, one splice); the rest of the
   // list — including every off-screen row — is not rebuilt, re-sorted, or re-versioned.
   for (const message of fresh) upsertMessage(canon, message);
