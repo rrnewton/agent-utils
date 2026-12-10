@@ -11,9 +11,9 @@ throwaway store and message cache, serving on), one per screen size. Through the
 fake-seed route it seeds a thread whose root's exact reply count the fake keeps (`reply_count`,
 raised by each seeded reply). The owner's case: the device sees the thread with its root and one
 reply (an earlier visit, in Main by its deep link), and eight more replies of four shapes are posted
-(one line, a paragraph, eight short lines, one long enough to fold). An untagged write-token read of
-the thread (a read the server makes upstream) brings them into the server's copy, and the layout
-route is asked until it answers all nine (a condition, not a clock).
+(one line, a paragraph, eight short lines, one long enough to fold). Untagged write-token reads of
+the thread, re-issued past the dated copy and the refresh schedule behind it, bring them into the
+server's copy, and the layout route is asked until it answers all nine (a condition, not a clock).
 
 The page then reopens in Main by its deep link and the reader opens the thread: its root says nine
 replies, the device holds one. In the browser only the thread's own timeline read (the bodies) is
@@ -191,14 +191,27 @@ class Server:
         self.replies += [self.seed_reply(k) for k in range(SEEN, REPLIES)]
 
     def fill_copy(self) -> Json:
-        """Bring the thread into the server's copy by an untagged write-token read (one the server
-        makes upstream, not a page's cache-first read), and wait until the real layout route answers
-        all of it."""
+        """Bring the thread into the server's copy by untagged write-token reads, and wait until
+        the real layout route answers all of it.
+
+        Such a read answers the copy at once and reads upstream behind it
+        (`#3204 vibe-talk-no-copy-dated-answer`), and a held thread's behind
+        refresh is dropped inside the server's 45 s refresh period --
+        the earlier visit began it -- so one read, and polling
+        the layout alone after it, may start nothing at all. The timeline
+        read is therefore re-issued beside every layout ask, so a re-read
+        crosses the schedule's due instant and starts the refresh the
+        replies land by. The condition is the layout holding every reply;
+        the shared hang backstop (120 s, past the 45 s schedule plus the
+        behind read and the writer under load -- `WAIT_S` alone leaves only
+        the schedule's own length for those) only reports a hang.
+        """
         thread = urllib.parse.quote(THREAD_ID, safe="")
-        call(self.base, "GET", f"/api/v1/channels/{CHANNEL}/timeline?view=thread&thread_id={thread}&limit=50",
-             WRITE_TOKEN)
-        deadline = time.monotonic() + WAIT_S
+        deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
         while True:
+            call(self.base, "GET",
+                 f"/api/v1/channels/{CHANNEL}/timeline?view=thread&thread_id={thread}&limit=50",
+                 WRITE_TOKEN)
             layout = call(self.base, "GET", f"/api/v1/channels/{CHANNEL}/threads/{thread}/layout", READ_TOKEN)
             entries = layout.get("entries")
             if isinstance(entries, list) and len(entries) == REPLIES:

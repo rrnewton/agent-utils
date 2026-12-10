@@ -95,8 +95,9 @@ class Server:
                               "thread_root": True, "reply_count": 0})
         self.seed(TEXT, {"author": "someone", "text": "A plain text channel message.",
                          "at_ms": now - 60_000})
-        # Untagged write-token reads, the ones the server makes upstream, bring both
-        # channels into its message cache before a page's cache-first read asks.
+        # Untagged write-token reads bring both channels into the server's copy
+        # behind their dated or pending answers (`timeline` re-issues those),
+        # before a page's cache-first read asks.
         for channel in (FORUM, TEXT):
             self.timeline(channel, "view=main&limit=50")
 
@@ -104,7 +105,26 @@ class Server:
         call(self.base, "POST", f"/api/v1/channels/{channel}/fake-seed", WRITE_TOKEN, body)
 
     def timeline(self, channel: str, query: str) -> Json:
-        return call(self.base, "GET", f"/api/v1/channels/{channel}/timeline?{query}", WRITE_TOKEN)
+        """One untagged timeline read, consumed as the page consumes it.
+
+        It answers the copy or pending at once and reads upstream behind it
+        (`#3204 vibe-talk-no-copy-dated-answer`), so the same read is
+        re-issued while it is `older_pending` or answers empty and dated
+        (a cold view, whose behind read or its armed retry has not landed).
+        A dated page holding rows is returned as it stands: a caller that
+        needs more of them polls its own condition (`served_until`), whose
+        re-reads cross the server's 45 s refresh schedule where a held
+        view's refresh was dropped for it. The hang backstop (120 s, past
+        that schedule) only ends the wait, on the last answer read.
+        """
+        deadline = time.monotonic() + HANG_BACKSTOP_MS / 1000
+        while True:
+            page = call(self.base, "GET", f"/api/v1/channels/{channel}/timeline?{query}", WRITE_TOKEN)
+            pending = bool(page.get("older_pending")) or (
+                bool(page.get("refresh_failed")) and not page.get("messages") and not page.get("threads"))
+            if not pending or time.monotonic() >= deadline:
+                return page
+            time.sleep(0.05)
 
     def threads(self) -> list[Json]:
         return cast(list[Json], self.timeline(FORUM, "view=threads")["threads"])
@@ -197,6 +217,9 @@ def check_clean(page: Page, errors: list[str], where: str) -> None:
 
 def walk(browser: Browser, server: Server) -> None:
     page, sent, errors = new_page(browser, 412, 915, touch=True)
+    # The thread list may still be the dated copy the setup's Main reads left;
+    # re-reading it is what lands the seeded roots in it.
+    served_until(page, lambda: len(server.threads()) == 2, "the seeded threads to be listed")
     check(len(server.threads()) == 2, f"the forum did not start with two threads: {server.threads()}")
 
     open_channel(page, server, FORUM, "the thread-only channel")

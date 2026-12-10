@@ -126,24 +126,45 @@ def call(base: str, method: str, path: str, token: str, body: Json | None = None
 
 
 def all_messages(base: str) -> dict[str, Json]:
-    """Every message in the channel by id, read back through the server's own pages."""
+    """Every seeded message by id, read back through the server's own pages.
+
+    An untagged timeline read answers the copy or pending at once and reads
+    upstream behind it (`#3204 vibe-talk-no-copy-dated-answer`), so a page
+    is consumed as the page consumes it: the same cursor is re-issued while
+    its step is `older_pending` (or a cold or backed-off read answers empty
+    and dated), and a walk a dated page left short of the seeded rows is
+    taken again, the re-reads crossing the server's 45 s refresh schedule
+    where a held view's refresh was dropped for it. The condition is the
+    seeded rows held; the hang backstop (120 s, past that schedule) only
+    ends it, leaving the caller's count to fail on what was read.
+    """
     seen: dict[str, Json] = {}
-    before: str | None = None
-    for _ in range(40):
-        path = f"/api/v1/channels/{CHANNEL}/timeline?view=flat&limit=100"
-        if before:
-            path += f"&before={before}"
-        page = call(base, "GET", path, READ_TOKEN)
-        messages = page.get("messages")
-        assert isinstance(messages, list)
-        for message in messages:
-            if isinstance(message, dict):
-                seen[str(message["id"])] = message
-        nxt = page.get("next_before")
-        if not messages or not page.get("has_more") or not nxt:
-            break
-        before = str(nxt)
-    return seen
+    deadline = time.monotonic() + browser_waits.HANG_BACKSTOP_MS / 1000
+    while True:
+        before: str | None = None
+        for _ in range(40):
+            path = f"/api/v1/channels/{CHANNEL}/timeline?view=flat&limit=100"
+            if before:
+                path += f"&before={before}"
+            while True:
+                page = call(base, "GET", path, READ_TOKEN)
+                messages = page.get("messages")
+                assert isinstance(messages, list)
+                pending = bool(page.get("older_pending")) or (
+                    not messages and bool(page.get("refresh_failed")))
+                if not pending or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+            for message in messages:
+                if isinstance(message, dict):
+                    seen[str(message["id"])] = message
+            nxt = page.get("next_before")
+            if not messages or not page.get("has_more") or not nxt:
+                break
+            before = str(nxt)
+        if len(seen) >= SEEDED or time.monotonic() >= deadline:
+            return seen
+        time.sleep(0.25)
 
 
 def mark(message: str, thread: str = "") -> str:

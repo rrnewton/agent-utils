@@ -1,6 +1,8 @@
 steps:
   # `#2858 vibe-talk-discord-bridge-open-threads` (viewer slice): a thread-only
-  # channel's composer carries the title its one Send opens a thread under.
+  # channel's composer carries the title its one Send opens a thread under. Its served
+  # counts re-read past the 45 s refresh schedule behind dated answers (#3204
+  # vibe-talk-no-copy-dated-answer), several views in turn: latency, not CPU.
   - group: check
     job: open-thread-browser
     desc: a thread-only channel shows one title field and a text channel none, an empty title sends nothing and says so, a titled send grows the served thread list by one and opens it, and a reply lands inside it, against the real server at 412x915 touch (#2858)
@@ -8,11 +10,11 @@ steps:
     cmd: cd vibe-talk && python3 tests/open_thread_browser.py
     jobs_flag: ""
     deps: [build.release, setup.contract-tools]
-    timeout: 480
+    timeout: 720
     cpu_timeout: 120
     hint:
       resources: {browser: 1}
-      est_duration_s: 60
+      est_duration_s: 270
       classification: latency-bound
       preferred_inner_jobs: 4
       rss_baseline_bytes: 1073741824
