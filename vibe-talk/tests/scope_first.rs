@@ -1564,6 +1564,37 @@ mod read_scope_writes_nothing {
         }
     }
 
+    /// Behind reads ended, every shadow evaluation was counted and
+    /// the writer caught up (`#3204`, as `message_cache_fill`'s
+    /// `behind_done`). A condition wait on the claims, with the
+    /// timeout only a hang backstop.
+    async fn behind_done(state: &vibe_talk::state::AppState) {
+        tokio::time::timeout(WAIT, async {
+            while state.message_cache.any_refresh_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the behind reads finished");
+        assert!(
+            state.message_cache.shadow_settled(WAIT).await,
+            "every evaluation was counted"
+        );
+        if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
+            assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
+        }
+    }
+
+    /// A decoupled setup fill finished: [`behind_done`], and neither
+    /// a landed page nor a spent refresh schedule is left to answer
+    /// (or suppress) the next setup read, as an in-band fill left
+    /// neither.
+    async fn filled(state: &vibe_talk::state::AppState) {
+        behind_done(state).await;
+        state.landed.age(Duration::from_secs(3600));
+        state.refresh_schedule.age(Duration::from_secs(3600));
+    }
+
     /// One request; the status, and the body unless the route streams.
     async fn send(
         router: &axum::Router,
@@ -1653,6 +1684,10 @@ mod read_scope_writes_nothing {
         let router = vibe_talk::http::router(state.clone());
 
         // A write-token session first, so the file holds rows, coverage, heads and a tombstone.
+        // Its untagged timeline reads answer the copy or pending at once and
+        // fill behind (`#3204`), so each setup read is waited to its fill
+        // ([`filled`]) before the next can be answered from, or suppressed
+        // by, what the last one left.
         let channel = |id: &str, rest: &str| format!("/api/v1/channels/{id}{rest}");
         for uri in [
             channel(READ_CHANNEL, "/messages?limit=50"),
@@ -1665,13 +1700,19 @@ mod read_scope_writes_nothing {
         ] {
             let (status, body) = send(&router, "GET", &uri, WRITE_TOKEN, None).await;
             assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            filled(&state).await;
         }
         let deleted = ids[2].clone();
         fake.delete(&deleted);
-        clock.advance(MINUTE);
+        // Past `LISTED_FRESH` (90 s): this channel is live-fed, so a
+        // cache-first answer whose newest end was listed a minute ago
+        // begins no read behind it at all, and the deletion would
+        // never be listed.
+        clock.advance(2 * MINUTE);
         let uri = channel(READ_CHANNEL, "/timeline?view=main&limit=50");
         let (status, _) = send(&router, "GET", &uri, WRITE_TOKEN, None).await;
         assert_eq!(status, StatusCode::OK);
+        filled(&state).await;
         clock.advance(MINUTE);
 
         let legacy = vibe_talk::config::LEGACY_DISCORD_PROVIDER_KEY;
@@ -1854,11 +1895,9 @@ mod read_scope_writes_nothing {
         }
 
         // The shadow evaluated beside every read the cache could one day answer, reading the file
-        // as it did; once every evaluation has been counted, still nothing has changed.
-        assert!(
-            state.message_cache.shadow_settled(WAIT).await,
-            "every evaluation was counted"
-        );
+        // as it did; once the reads behind the session's answers have ended and every
+        // evaluation has been counted, still nothing has changed.
+        behind_done(&state).await;
         let shadowed: BTreeMap<&str, u64> = state
             .message_cache
             .shadow_counts()

@@ -1860,7 +1860,10 @@ async fn a_read_says_why_it_was_made_and_a_reason_the_page_does_not_send_is_othe
 
     // The hourly line counts the provider's reads under the reason each was made for: the four
     // timeline reads above (refused by this provider, which has no threads, but asked all the same)
-    // and the recent-window read of the page below.
+    // and the recent-window read of the page below. Upstream, the three reads that arrived
+    // untagged or with a word the page does not send carry the server's own `page-untagged`
+    // (`#3204`: page-shaped, truthfully attributed, never an enter or older step the page took);
+    // only the access lines above keep what arrived (`other`, `-`).
     harness
         .discord
         .seed(&ChannelId(READ_CHANNEL.to_owned()), "Somebody", "something");
@@ -1881,8 +1884,7 @@ async fn a_read_says_why_it_was_made_and_a_reason_the_page_does_not_send_is_othe
         .collect();
     assert_eq!(hourly.len(), 1, "{hourly:?}");
     assert!(
-        hourly[0]
-            .contains("reasons=\"fetch_page side=1; fetch_timeline poll=1 other=2 untagged=1\""),
+        hourly[0].contains("reasons=\"fetch_page side=1; fetch_timeline poll=1 page-untagged=3\""),
         "{}",
         hourly[0]
     );

@@ -432,11 +432,38 @@ async fn fetch_recent_and_freshness_and_since_sync() {
     assert!(body["deleted"].as_array().expect("deleted").is_empty());
 }
 
+/// A decoupled fill finished (`#3204`, as `message_cache_serve`'s
+/// `filled`): the behind claims ended, every shadow evaluation was
+/// counted and the writer caught up, and neither a landed page nor a
+/// spent refresh schedule is left to answer (or suppress) the next
+/// read. A condition wait, with the timeout only a hang backstop.
+async fn filled(state: &vibe_talk::state::AppState) {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+    tokio::time::timeout(WAIT, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    assert!(
+        state.message_cache.shadow_settled(WAIT).await,
+        "every evaluation was counted"
+    );
+    if let Some(cache) = state.message_cache.cache().filter(|cache| cache.is_open()) {
+        assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
+    }
+    state.landed.age(std::time::Duration::from_secs(3600));
+    state
+        .refresh_schedule
+        .age(std::time::Duration::from_secs(3600));
+}
+
 #[tokio::test]
 async fn cache_fills_fold_the_index() {
-    // The real path: a write-token timeline read fills the cache, and the fill
-    // folds its messages into the document index. An edit read again replaces
-    // what the message mentioned.
+    // The real path: a write-token timeline read fills the cache behind its
+    // dated answer (`#3204`), and the fill folds its messages into the
+    // document index. An edit read again replaces what the message mentioned.
     const T0: i64 = 1_787_054_400_000;
     let (mut state, fake, _store) = testing::state_with_store_from_toml(&testing::config_toml());
     let seeded = fake.seed_at(
@@ -454,6 +481,7 @@ async fn cache_fills_fold_the_index() {
     let uri = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50");
     let (status, body) = call(&app, "GET", &uri, Some(WRITE_TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    filled(&state).await;
     assert_eq!(
         state.documents.index.len(),
         1,
@@ -468,6 +496,7 @@ async fn cache_fills_fold_the_index() {
     );
     let (status, body) = call(&app, "GET", &uri, Some(WRITE_TOKEN), None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    filled(&state).await;
     let keys: Vec<String> = state
         .documents
         .index
