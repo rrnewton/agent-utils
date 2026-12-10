@@ -175,8 +175,8 @@ async fn a_withdrawn_model_cools_down_and_the_chain_answers() {
     config.models.message = vec!["bad-preview".to_owned(), "stable-model".to_owned()];
     let under = MuseExecSummarizer::new(config);
     summarise(&under).await.expect("the fallback answers");
-    let models: Vec<&str> = fake
-        .calls()
+    let calls = fake.calls();
+    let models: Vec<&str> = calls
         .iter()
         .map(|c| c["model"].as_str().expect("a model"))
         .collect();
