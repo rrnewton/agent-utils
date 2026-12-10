@@ -1974,6 +1974,7 @@ is what one push does at Slack:
 | `users.conversations` | `types`, `limit`, `cursor`, `exclude_archived` |
 | `conversations.mark` | `channel`, `ts`; called only with `upstream_clear` on, and answering `{ok:true}` |
 | `conversations.members` | `channel`, `limit`, `cursor`; called by the channel browser for each group DM, to name it by its members; a bridge without it leaves group DMs named by their handles |
+| `files.info` | `file`; only on an authorised shared-file request, to prove the named whole conversation is among the file's shares before `url_private_download` is fetched once (bounded, in-memory cache); a bridge without it refuses file downloads |
 
 A bridge may cap any page below the `limit` asked for, as long as `has_more` and
 `response_metadata.next_cursor` say so.
@@ -1981,7 +1982,8 @@ A bridge may cap any page below the `limit` asked for, as long as `has_more` and
 A message's `files` array is read for each file's `name` (else `title`), its kind (`pretty_type`,
 else `filetype`, else `mimetype`) and its `permalink`, linked only when it is an `http(s)` address.
 None of them is required: a bridge that sends only `{"id": …, "name": …}` gets the name, and one
-with no name at all gets "a file". Nothing else of a file is read, and no file is fetched.
+with no name at all gets "a file". Nothing else of a file is read while reading messages, and no file is fetched then; only an
+authorised shared-file request reads `files.info` and the proven file, as the table says.
 
 ## Checking a deployment
 

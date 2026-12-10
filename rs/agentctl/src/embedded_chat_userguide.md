@@ -3131,14 +3131,16 @@ it came by the rescan; when the message has files, from either path, a further
 note names their IDs with the exact command to download each, for example:
 
 ```text
-[agentctl] This message has 1 attached file: F0123456789. To view it, download to a temporary path with:
-vibe-talk file --file-id=F0123456789 --channel-id=C0123456789 --output-path=/tmp/agentctl-slack-files/
-Each saves /tmp/agentctl-slack-files/<file id>-<file name> and prints that path.
+[agentctl] This message has 1 attached file: F0123456789. To view it, download through vibe-talk to a temporary path with:
+VT="${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}"; "$VT" file --file-id=F0123456789 --channel-id=C0123456789 --output-path="${TMPDIR:-/tmp}/agentctl-slack-files/"
+Each saves ${TMPDIR:-/tmp}/agentctl-slack-files/<file id>-<file name> and prints that path.
 ```
 
-The command is the plugin's own `cli_path`, which runs as the channel member and
-can read the channel's files; `cli_environment` values are left out of message
-text, so a client that needs them needs them in the agent's environment too. The provider payload
+The command resolves the vibe-talk binary as `$VIBE_TALK_BIN`, else the Slack
+instance release under the user home (it is not assumed on `PATH`), and the
+command itself finds the server configuration by the documented discovery
+candidates, so it runs as printed from any directory. The running server
+fetches and caches the file; no Slack client runs per agent. The provider payload
 also carries `file_ids` and, for a rescued message, `delivered_by: "rescan"`.
 
 A message is delivered once whichever way it comes. The plugin keeps

@@ -438,6 +438,18 @@ impl ChatClient for Recorder {
         self.note("supports_upstream_read_mark");
         true
     }
+    async fn fetch_shared_file(
+        &self,
+        _channel: &ChannelId,
+        _file_id: &str,
+    ) -> Result<vibe_talk::chat::SharedFile, ChatError> {
+        self.note("fetch_shared_file");
+        Ok(vibe_talk::chat::SharedFile {
+            name: "f.bin".to_owned(),
+            mimetype: "application/octet-stream".to_owned(),
+            bytes: vec![1],
+        })
+    }
     async fn identity(&self) -> Result<ChatIdentity, ChatError> {
         self.note("identity");
         Ok(ChatIdentity {
@@ -892,6 +904,15 @@ async fn every_method_reaches_the_wrapped_clients_own_override_and_each_upstream
     ran("added_channels_writable");
     assert!(client.supports_upstream_read_mark());
     ran("supports_upstream_read_mark");
+    assert_eq!(
+        client
+            .fetch_shared_file(&channel, "F1")
+            .await
+            .expect("file")
+            .bytes,
+        [1]
+    );
+    ran("fetch_shared_file");
     assert_eq!(client.identity().await.expect("identity").id, "U1");
     ran("identity");
     assert_eq!(

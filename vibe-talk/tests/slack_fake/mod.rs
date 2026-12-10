@@ -136,6 +136,10 @@ pub struct FakeState {
     pub lose_post_answers: Vec<usize>,
     /// File content by id, for a download a test opts into (`#1697`).
     pub file_bytes: HashMap<String, Vec<u8>>,
+    /// Scripted `files.info` file objects by id (`#1697` negative shapes).
+    pub file_info: HashMap<String, Value>,
+    /// File id -> `Location` its download redirects to (`#1697`).
+    pub file_redirects: HashMap<String, String>,
 }
 
 /// Take `metadata` off every message of a read answer that did not ask for it with
@@ -614,6 +618,14 @@ fn handle(shared: &Mutex<FakeState>, uri: &Uri, headers: &HeaderMap, body: &[u8]
             .split('/')
             .next()
             .unwrap_or_default();
+        if let Some(location) = state.file_redirects.get(id) {
+            return (
+                StatusCode::FOUND,
+                [(axum::http::header::LOCATION, location.clone())],
+                "",
+            )
+                .into_response();
+        }
         return match state.file_bytes.get(id) {
             Some(bytes) => (StatusCode::OK, bytes.clone()).into_response(),
             None => (StatusCode::NOT_FOUND, "no file").into_response(),
@@ -732,6 +744,9 @@ fn handle(shared: &Mutex<FakeState>, uri: &Uri, headers: &HeaderMap, body: &[u8]
         }
         "files.info" => {
             let want = params.get("file").cloned().unwrap_or_default();
+            if let Some(file) = state.file_info.get(&want) {
+                return ok(json!({"file": file}));
+            }
             let mut found = None;
             for (conversation, messages) in &state.history {
                 for message in messages.iter().chain(

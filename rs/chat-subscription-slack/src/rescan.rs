@@ -127,7 +127,7 @@ fn parse_seconds_after(text: &str, marker: &str) -> Option<u64> {
 /// Most entries in each ledger list.
 pub const MAX_LEDGER_ENTRIES: usize = 4_096;
 /// Where the download commands in a file note save files.
-pub const DOWNLOAD_DIRECTORY: &str = "/tmp/agentctl-slack-files/";
+pub const DOWNLOAD_DIRECTORY: &str = "${TMPDIR:-/tmp}/agentctl-slack-files/";
 const RESCUED_RETENTION_MICROS: u128 = 25 * 60 * 60 * 1_000_000;
 const CARRIED_MARGIN_MICROS: u128 = 60 * 60 * 1_000_000;
 const RESCUE_SUFFIX: &str = ";rescued:";
@@ -484,8 +484,9 @@ pub fn delivery_note(
     ));
     for file_id in file_ids {
         note.push_str(&format!(
-            "\nvibe-talk file --file-id={file_id} --channel-id={channel_id} \
-             --output-path={DOWNLOAD_DIRECTORY}"
+            "\nVT=\"${{VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}}\"; \
+             \"$VT\" file --file-id={file_id} --channel-id={channel_id} \
+             --output-path=\"{DOWNLOAD_DIRECTORY}\""
         ));
     }
     note.push_str(&format!(
@@ -559,8 +560,7 @@ mod tests {
         assert!(note.contains("through the periodic rescan"));
         assert!(note.contains("This message has 2 attached files: F0AAAAAAAA1, F0AAAAAAAA2."));
         assert!(note.contains(
-            "\nvibe-talk file --file-id=F0AAAAAAAA2 --channel-id=C0C91RW5FAR \
-             --output-path=/tmp/agentctl-slack-files/"
+            "\nVT=\"${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}\"; \"$VT\" file --file-id=F0AAAAAAAA2 --channel-id=C0C91RW5FAR --output-path=\"${TMPDIR:-/tmp}/agentctl-slack-files/\""
         ));
         assert_eq!(delivery_note(None, "C0C91RW5FAR", &[], false), "");
     }

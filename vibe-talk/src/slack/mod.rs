@@ -22,6 +22,7 @@
 //! | `users.conversations` | the channel browser |
 //! | `conversations.members` | a group DM's members, to name it by them in the channel browser (`slack/groups.rs`) |
 //! | `conversations.mark` | clearing unread in Slack, only with `upstream_clear` on (`slack/clear.rs`) |
+//! | `files.info` | only on an authorised shared-file request (`#1697`): proving the file is shared in the named whole conversation before its download is fetched once and cached in memory |
 //!
 //! Every call is a form-encoded `POST {api_base}/{method}` with `Authorization: Bearer <token>`.
 //! With `upstream_clear` on, `conversations.info` is also read for the account's cursor,
@@ -68,7 +69,9 @@
 //! stays as written, and nothing is changed in what is posted.
 //!
 //! A file a message shares is a line of its body, its name and kind linked to Slack's page for it
-//! (`#313 slack-file-posts`, `slack/files.rs`). No file, thumbnail or preview is ever fetched.
+//! (`#313 slack-file-posts`, `slack/files.rs`). Reading messages fetches no file, thumbnail or preview; only an authorised
+//! `GET .../files/{id}` request reads `files.info` and, after the share proof, the file itself
+//! (bounded, from Slack's file host or this API's origin, cached in memory only).
 //!
 //! There is no manual "Mark read in Slack" on a message. The one upstream write besides posting is
 //! the automatic clear of [`crate::upstream_clear`], off unless the deployment sets

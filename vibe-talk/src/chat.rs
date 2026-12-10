@@ -137,6 +137,13 @@ pub enum ChatError {
     /// fails the same way again. The caller reads the newest page instead, which issues a fresh one.
     #[error("cannot continue from that position: {0}")]
     CursorExpired(String),
+    /// A shared file is not proven shared where asked (`#1697`): unknown,
+    /// deleted, external, tombstone and unshared are one shape, no oracle.
+    #[error("no such shared file in this channel")]
+    FileNotShared,
+    /// A shared file over the download bound, after its share was proven.
+    #[error("shared file is over the download bound")]
+    FileTooLarge,
     /// A failure labeled by the backend that actually handled the request.
     #[error("{}", source.format_for(provider))]
     Provider {
@@ -191,6 +198,8 @@ impl ChatError {
                 format!("{provider} can no longer continue from that position: {detail}")
             }
             Self::RateLimited(detail) => detail.format_for(provider),
+            Self::FileNotShared => "no such shared file in this channel".to_owned(),
+            Self::FileTooLarge => "shared file is over the download bound".to_owned(),
             Self::Provider { .. } => unreachable!("cause removes provider context"),
         }
     }
@@ -228,9 +237,12 @@ impl ChatError {
         match self.cause() {
             Self::Transport(_) | Self::RateLimited(_) => true,
             Self::Status { status, .. } => *status >= 500 || *status == 408 || *status == 429,
-            Self::Shape(_) | Self::Refused(_) | Self::CursorExpired(_) | Self::Provider { .. } => {
-                false
-            }
+            Self::Shape(_)
+            | Self::Refused(_)
+            | Self::CursorExpired(_)
+            | Self::FileNotShared
+            | Self::FileTooLarge
+            | Self::Provider { .. } => false,
         }
     }
 
@@ -249,6 +261,8 @@ impl ChatError {
             Self::RateLimited(_)
             | Self::Refused(_)
             | Self::CursorExpired(_)
+            | Self::FileNotShared
+            | Self::FileTooLarge
             | Self::Provider { .. } => false,
         }
     }

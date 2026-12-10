@@ -1831,6 +1831,18 @@ impl crate::chat::ChatClient for CountingChat {
         self.inner.rate_limit_pressure()
     }
 
+    async fn fetch_shared_file(
+        &self,
+        channel: &crate::model::ChannelId,
+        file_id: &str,
+    ) -> Result<crate::chat::SharedFile, crate::chat::ChatError> {
+        self.counted(
+            call_in("fetch_shared_file", channel),
+            self.inner.fetch_shared_file(channel, file_id),
+        )
+        .await
+    }
+
     async fn clear_upstream_through(
         &self,
         channel: &crate::model::ChannelId,

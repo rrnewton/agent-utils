@@ -88,6 +88,10 @@ COMMANDS:
     search-server \"<q>\"   search through the running server (READ token), as before;
                           kept beside the cache-only `search`. See
                           `vibe-talk search-server --help`
+    file                  download one file shared in an allowlisted channel through
+                          the running server's cached endpoint (READ token), saving
+                          it under --output-path and printing the path. See
+                          `vibe-talk file --help`
     unknown-terms-report  list the most frequent Discuss unknown terms over the last N days
                           (default 7) from the debug log at PATH (the .jsonl file, its
                           directory, or the state directory). See

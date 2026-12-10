@@ -123,11 +123,12 @@ const FORBIDDEN: [&str; 8] = [
     "team_access_not_granted",
 ];
 /// Slack `error` strings that mean the named thing does not exist for this credential.
-const NOT_FOUND: [&str; 4] = [
+const NOT_FOUND: [&str; 5] = [
     "channel_not_found",
     "thread_not_found",
     "message_not_found",
     "user_not_found",
+    "file_not_found",
 ];
 
 /// Whether a request may wait out a rate limit or should give up at once.
@@ -1774,7 +1775,13 @@ impl ChatClient for HttpSlackClient {
     ) -> Result<crate::chat::SharedFile, ChatError> {
         // `#1697`: proof of sharing first, from files.info through the shared
         // budget; the caller never names a URL. Absent shares fail closed.
-        let conversation = ids::ChannelRef::parse(channel.as_str())
+        let reference = ids::ChannelRef::parse(channel.as_str());
+        if reference.as_ref().is_some_and(|r| r.thread_ts.is_some()) {
+            // A narrowed channel holds one thread; a conversation-level share
+            // proof would widen it, so fail closed with the one 404 shape.
+            return Err(ChatError::FileNotShared);
+        }
+        let conversation = reference
             .map(|reference| reference.conversation)
             .unwrap_or_else(|| channel.as_str().to_owned());
         let answer = self
@@ -1790,9 +1797,7 @@ impl ChatClient for HttpSlackClient {
             )
             || file.get("deleted").and_then(Value::as_bool) == Some(true)
         {
-            return Err(ChatError::Refused(format!(
-                "file {file_id} is not a hosted file this credential may read"
-            )));
+            return Err(ChatError::FileNotShared);
         }
         let named = |value: Option<&Value>| {
             value
@@ -1810,16 +1815,11 @@ impl ChatClient for HttpSlackClient {
                     .is_some_and(|by_channel| by_channel.contains_key(&conversation))
             });
         if !shared {
-            return Err(ChatError::Refused(format!(
-                "file {file_id} is not shared in channel {conversation}"
-            )));
+            return Err(ChatError::FileNotShared);
         }
         let size = file.get("size").and_then(Value::as_u64).unwrap_or(0);
         if size > crate::chat::MAX_SHARED_FILE_BYTES as u64 {
-            return Err(ChatError::Refused(format!(
-                "file {file_id} is {size} bytes, over the {} byte download bound",
-                crate::chat::MAX_SHARED_FILE_BYTES
-            )));
+            return Err(ChatError::FileTooLarge);
         }
         let mut url = file
             .get("url_private_download")
@@ -1830,7 +1830,9 @@ impl ChatClient for HttpSlackClient {
         let api = url::Url::parse(&self.api_base).ok();
         let allowed = |candidate: &str| {
             url::Url::parse(candidate).is_ok_and(|parsed| {
-                (parsed.scheme() == "https" && parsed.host_str() == Some("files.slack.com"))
+                (parsed.scheme() == "https"
+                    && parsed.host_str() == Some("files.slack.com")
+                    && parsed.port_or_known_default() == Some(443))
                     || api.as_ref().is_some_and(|api| {
                         parsed.scheme() == api.scheme()
                             && parsed.host_str() == api.host_str()
@@ -1838,7 +1840,7 @@ impl ChatClient for HttpSlackClient {
                     })
             })
         };
-        let http = reqwest::Client::builder()
+        let http = crate::egress::client_builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(self.request_timeout.max(std::time::Duration::from_secs(60)))
             .build()
@@ -1851,21 +1853,26 @@ impl ChatClient for HttpSlackClient {
                         .to_owned(),
                 ));
             }
+            crate::upstream_profile::count_call();
             let answer = http
                 .get(&url)
                 .bearer_auth(self.token.expose())
                 .send()
                 .await
-                .map_err(|error| {
-                    ChatError::Transport(format!("downloading a shared file: {error}"))
+                .map_err(|_| {
+                    // Never the reqwest error: it echoes the signed URL.
+                    ChatError::Transport("downloading a shared file failed".to_owned())
                 })?;
             if answer.status().is_redirection() {
-                url = answer
+                let location = answer
                     .headers()
                     .get(reqwest::header::LOCATION)
                     .and_then(|value| value.to_str().ok())
-                    .ok_or_else(|| ChatError::Shape("a redirect with no address".to_owned()))?
-                    .to_owned();
+                    .ok_or_else(|| ChatError::Shape("a redirect with no address".to_owned()))?;
+                url = url::Url::parse(&url)
+                    .and_then(|base| base.join(location))
+                    .map(|joined| joined.to_string())
+                    .map_err(|_| ChatError::Shape("a redirect with no address".to_owned()))?;
                 continue;
             }
             response = Some(answer);
@@ -1884,13 +1891,10 @@ impl ChatClient for HttpSlackClient {
         while let Some(chunk) = response
             .chunk()
             .await
-            .map_err(|error| ChatError::Transport(format!("downloading a shared file: {error}")))?
+            .map_err(|_| ChatError::Transport("downloading a shared file failed".to_owned()))?
         {
             if bytes.len() + chunk.len() > crate::chat::MAX_SHARED_FILE_BYTES {
-                return Err(ChatError::Refused(format!(
-                    "file {file_id} is over the {} byte download bound",
-                    crate::chat::MAX_SHARED_FILE_BYTES
-                )));
+                return Err(ChatError::FileTooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }

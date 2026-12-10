@@ -380,6 +380,10 @@ async fn a_file_posted_or_shared_into_a_thread_reaches_the_live_stream() {
 }
 
 fn deployment(fake: &Fake) -> AppState {
+    deployment_extra(fake, "")
+}
+
+fn deployment_extra(fake: &Fake, extra: &str) -> AppState {
     let text = format!(
         r#"
 [auth]
@@ -397,6 +401,7 @@ owner_user_id = "UOWNER001"
 id = "{CH}"
 label = "team"
 writable = true
+{extra}
 "#,
         read = vibe_talk::testing::READ_TOKEN,
         base = fake.base,
@@ -647,4 +652,239 @@ async fn a_shared_file_is_fetched_once_for_authorised_readers() {
     )
     .await;
     assert_ne!(status, StatusCode::OK);
+}
+
+async fn ask_file(state: &AppState, uri: &str) -> (StatusCode, Value) {
+    let response = vibe_talk::http::router(state.clone())
+        .oneshot(
+            Request::builder()
+                .uri(uri)
+                .header(
+                    "authorization",
+                    format!("Bearer {}", vibe_talk::testing::READ_TOKEN),
+                )
+                .body(Body::empty())
+                .expect("request"),
+        )
+        .await
+        .expect("router responds");
+    let status = response.status();
+    let bytes = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn scripted_file(base: &str, id: &str) -> Value {
+    let mut one = file(id, "x.bin", "Binary", base);
+    one["channels"] = json!([CH]);
+    one
+}
+
+/// `#1697` R1/R2: thread-narrowed, unknown, deleted, external, tombstone,
+/// unshared (huge included) and malformed are one identical typed 404;
+/// too-large after proof and a genuine upstream failure stay distinct.
+#[tokio::test]
+async fn file_refusals_are_one_shape_and_a_thread_channel_is_never_widened() {
+    let (fake, roots) = start().await;
+    let threaded = format!("{CH}~{}", roots.deploy);
+    fake.with(|state| {
+        for (id, key, value) in [
+            ("F0DELET1", "deleted", json!(true)),
+            ("F0EXTER1", "mode", json!("external")),
+            ("F0TOMBS1", "mode", json!("tombstone")),
+        ] {
+            let mut one = scripted_file(&fake.base, id);
+            one[key] = value;
+            state.file_info.insert(id.to_owned(), one);
+        }
+        let mut other = scripted_file(&fake.base, "F0OTHER1");
+        other["channels"] = json!(["C0000OTHER"]);
+        other["size"] = json!(u64::MAX / 2);
+        state.file_info.insert("F0OTHER1".to_owned(), other);
+        let mut huge = scripted_file(&fake.base, "F0HUGE001");
+        huge["size"] = json!(vibe_talk::chat::MAX_SHARED_FILE_BYTES + 1);
+        state.file_info.insert("F0HUGE001".to_owned(), huge);
+    });
+    let state = deployment_extra(
+        &fake,
+        &format!("\n[[channels]]\nid = \"{threaded}\"\nlabel = \"one thread\"\n"),
+    );
+    let want = (
+        StatusCode::NOT_FOUND,
+        json!({"error": "file_not_found", "detail": "no such file in this channel"}),
+    );
+    for id in [
+        "F0NOPE001",
+        "F0DELET1",
+        "F0EXTER1",
+        "F0TOMBS1",
+        "F0OTHER1",
+        "bad",
+    ] {
+        assert_eq!(
+            ask_file(&state, &format!("/api/v1/channels/{CH}/files/{id}")).await,
+            want,
+            "{id}"
+        );
+    }
+    let before = fake.calls("files.info");
+    assert_eq!(
+        ask_file(
+            &state,
+            &format!("/api/v1/channels/{threaded}/files/F0IMAGE01")
+        )
+        .await,
+        want,
+        "a conversation share must not widen a thread-narrowed channel"
+    );
+    assert_eq!(fake.calls("files.info"), before, "refused before upstream");
+    assert_eq!(
+        ask_file(&state, &format!("/api/v1/channels/{CH}/files/F0HUGE001")).await,
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error": "file_too_large", "detail": "the file is over the download bound"}),
+        )
+    );
+    fake.with(|s| {
+        s.fail
+            .insert("files.info".to_owned(), "internal_error".to_owned());
+    });
+    let (status, body) = ask_file(&state, &format!("/api/v1/channels/{CH}/files/F0DOWN001")).await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(body["error"], "file_unavailable", "{body}");
+}
+
+/// `#1697` R3: a relative redirect is joined, re-allowlisted and counted;
+/// an escape, a wrong port and a transport failure never echo the signed URL.
+#[tokio::test]
+async fn file_redirects_are_joined_counted_and_never_echoed() {
+    let (fake, _) = start().await;
+    let _state = deployment(&fake); // confines egress to loopback
+    fake.with(|state| {
+        state
+            .file_bytes
+            .insert("F0IMAGE01".to_owned(), b"PNG".to_vec());
+        for id in ["F0REDIR1", "F0ESCAPE1"] {
+            state
+                .file_info
+                .insert(id.to_owned(), scripted_file(&fake.base, id));
+        }
+        state.file_redirects.insert(
+            "F0REDIR1".to_owned(),
+            "../../T0000TEAM-F0IMAGE01/download/screenshot.png".to_owned(),
+        );
+        state.file_redirects.insert(
+            "F0ESCAPE1".to_owned(),
+            "https://evil.example/x?sig=SECRET-SIG".to_owned(),
+        );
+        for (id, url) in [
+            ("F0PORT001", "https://files.slack.com:8443/x?sig=SECRET-SIG"),
+            ("F0SIGN001", "https://files.slack.com/x?sig=SECRET-SIG"),
+        ] {
+            let mut one = scripted_file(&fake.base, id);
+            one["url_private_download"] = json!(url);
+            state.file_info.insert(id.to_owned(), one);
+        }
+    });
+    let client = fake.client();
+    let (got, calls) = vibe_talk::upstream_profile::counting_calls(
+        client.fetch_shared_file(&channel(), "F0REDIR1"),
+    )
+    .await;
+    assert_eq!(got.expect("relative redirect").bytes, b"PNG");
+    assert_eq!(calls, 3, "files.info + download + redirect");
+    for id in ["F0ESCAPE1", "F0PORT001", "F0SIGN001"] {
+        let error = client
+            .fetch_shared_file(&channel(), id)
+            .await
+            .expect_err(id)
+            .to_string();
+        assert!(
+            !error.contains("SECRET-SIG")
+                && !error.contains("evil.example")
+                && !error.contains("files.slack.com"),
+            "{id}: {error}"
+        );
+    }
+}
+
+/// `#1697` R4: the printed line runs as printed from an ordinary directory:
+/// binary from the home release path (not PATH), configuration from the
+/// discovery candidates, file through the running server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_printed_file_command_runs_as_printed() {
+    let (fake, _) = start().await;
+    fake.with(|s| {
+        s.file_bytes
+            .insert("F0IMAGE01".to_owned(), b"PNG-BYTES".to_vec());
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let address = listener.local_addr().expect("address");
+    let app = vibe_talk::http::router(deployment(&fake));
+    tokio::spawn(async move { axum::serve(listener, app).await.expect("serve") });
+    let root = std::env::temp_dir().join(format!(
+        "vt1697-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    let home = root.join("home");
+    let bin = home.join(".local/lib/vibe-talk-slack/current");
+    let conf = home.join(".config/vibe-talk-slack");
+    let cwd = root.join("ordinary");
+    for dir in [&bin, &conf, &cwd, &root.join("tmp")] {
+        std::fs::create_dir_all(dir).expect("dir");
+    }
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_vibe-talk"), bin.join("vibe-talk"))
+        .expect("binary");
+    std::fs::write(
+        conf.join("app.toml"),
+        format!(
+            "[server]\nbind = \"{address}\"\n[auth]\nread_token = \"{}\"\nwrite_token = \"{WRITE_TOKEN}\"\n[[providers]]\nkey = \"slack\"\nkind = \"slack\"\napi_base = \"{}\"\ntoken = \"{TOKEN}\"\nowner_user_id = \"UOWNER001\"\n[[channels]]\nid = \"{CH}\"\nlabel = \"team\"\nwritable = true\n",
+            vibe_talk::testing::READ_TOKEN,
+            fake.base
+        ),
+    )
+    .expect("config");
+    let line = format!(
+        "VT=\"${{VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}}\"; \"$VT\" file --file-id=F0IMAGE01 --channel-id={CH} --output-path=\"${{TMPDIR:-/tmp}}/agentctl-slack-files/\""
+    );
+    let tmp = root.join("tmp");
+    let out = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("/bin/sh")
+            .args(["-c", &line])
+            .current_dir(&cwd)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", &home)
+            .env("TMPDIR", &tmp)
+            .output()
+            .expect("sh")
+    })
+    .await
+    .expect("join");
+    assert!(
+        out.status.success(),
+        "{} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(
+        saved.ends_with("agentctl-slack-files/F0IMAGE01-screenshot.png"),
+        "{saved}"
+    );
+    assert_eq!(std::fs::read(&saved).expect("saved"), b"PNG-BYTES");
+    let _ = std::fs::remove_dir_all(&root);
 }

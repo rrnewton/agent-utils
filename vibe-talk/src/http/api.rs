@@ -2966,14 +2966,14 @@ pub async fn shared_file(
         return Err(ApiError::new(
             StatusCode::NOT_FOUND,
             "file_not_found",
-            format!("no file {file_id} in this channel"),
+            "no such file in this channel",
         ));
     }
     let client = state.providers.client_for(&channel.id).ok_or_else(|| {
         ApiError::new(
             StatusCode::NOT_FOUND,
             "file_not_found",
-            "no provider owns this channel",
+            "no such file in this channel",
         )
     })?;
     let provider = state.providers.key_for(&channel.id).unwrap_or_default();
@@ -2981,16 +2981,23 @@ pub async fn shared_file(
         .shared_files
         .file(&provider, client.as_ref(), &channel.id, &file_id)
         .await
-        .map_err(|error| {
-            let text = error.to_string();
-            let status = if text.contains("over the") && text.contains("download bound") {
-                StatusCode::PAYLOAD_TOO_LARGE
-            } else if text.contains("not shared in channel") || text.contains("not a hosted file") {
-                StatusCode::NOT_FOUND
-            } else {
-                StatusCode::BAD_GATEWAY
-            };
-            ApiError::new(status, "file_unavailable", text)
+        .map_err(|error| match error.cause() {
+            crate::chat::ChatError::FileNotShared
+            | crate::chat::ChatError::Status { status: 404, .. } => ApiError::new(
+                StatusCode::NOT_FOUND,
+                "file_not_found",
+                "no such file in this channel",
+            ),
+            crate::chat::ChatError::FileTooLarge => ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "file_too_large",
+                "the file is over the download bound",
+            ),
+            _ => ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "file_unavailable",
+                error.to_string(),
+            ),
         })?;
     let name: String = file
         .name

@@ -226,7 +226,7 @@ fn a_file_message_the_stream_never_carries_is_rescued_with_its_file_ids() {
         .text()
         .contains("This message has 1 attached file: F0CBYK33RNY."));
     assert!(message.text().contains(&format!(
-        "\nvibe-talk file --file-id=F0CBYK33RNY --channel-id={CHANNEL} --output-path=/tmp/agentctl-slack-files/"
+        "\nVT=\"${{VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}}\"; \"$VT\" file --file-id=F0CBYK33RNY --channel-id={CHANNEL} --output-path=\"${{TMPDIR:-/tmp}}/agentctl-slack-files/\""
     )));
     let payload = message.provider_payload().unwrap().data();
     assert_eq!(payload["file_ids"], json!(["F0CBYK33RNY"]));
@@ -687,7 +687,7 @@ fn the_bridge_admits_each_message_once_across_stream_rescan_and_restart() {
         .collect();
     assert!(texts
         .iter()
-        .any(|text| text.contains("F0EEEEEEEE1") && text.contains("vibe-talk file")));
+        .any(|text| text.contains("F0EEEEEEEE1") && text.contains("$VT")));
     assert!(texts.iter().all(|text| !text.contains("edited since")));
     fs::remove_dir_all(&directory).unwrap();
 }

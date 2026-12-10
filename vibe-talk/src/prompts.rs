@@ -268,6 +268,60 @@ pub fn parse_lenient(text: &str) -> anyhow::Result<PromptsConfig> {
     })
 }
 
+/// Locate the configuration `prompts` would read (`#1697` R4, shared with
+/// `file` so a printed command works from any directory): explicit flag or
+/// `$VIBE_TALK_CONFIG`, else the documented candidates, with a beside
+/// `*-overlay.toml`. Environment overlays are the caller's to add.
+///
+/// # Errors
+/// Nothing found; the error names every path looked for.
+pub fn locate_config(
+    config: Option<PathBuf>,
+    overlays: Vec<PathBuf>,
+) -> anyhow::Result<(PathBuf, Vec<PathBuf>)> {
+    if let Some(path) =
+        config.or_else(|| std::env::var_os(crate::config::ENV_CONFIG_PATH).map(PathBuf::from))
+    {
+        return Ok((path, overlays));
+    }
+
+    let candidates = config_candidates();
+    let found = candidates.iter().find(|candidate| candidate.exists());
+    match found {
+        Some(path) => {
+            let mut overlays = overlays.clone();
+            if let Some(dir) = path.parent() {
+                let mut beside: Vec<PathBuf> = std::fs::read_dir(dir)
+                    .map(|entries| {
+                        entries
+                            .filter_map(Result::ok)
+                            .map(|entry| entry.path())
+                            .filter(|entry| {
+                                entry
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .is_some_and(|name| name.ends_with("-overlay.toml"))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                beside.sort();
+                overlays.extend(beside.into_iter().take(1));
+            }
+            Ok((path.clone(), overlays))
+        }
+        None => anyhow::bail!(
+            "no vibe-talk configuration found; looked for: {}. Pass --config PATH or set {}",
+            candidates
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", "),
+            crate::config::ENV_CONFIG_PATH
+        ),
+    }
+}
+
 /// Load the configuration the way `prompts` finds it: an explicit flag or environment
 /// variable wins, else the documented discovery order under the user's config dir.
 /// The load is lenient (see [`PromptsConfig`]): no provider token is required.
@@ -276,50 +330,8 @@ pub fn parse_lenient(text: &str) -> anyhow::Result<PromptsConfig> {
 ///
 /// Nothing found (the error names every path looked for), or the file found is unusable.
 pub fn discover_config(options: &Options) -> anyhow::Result<PromptsConfig> {
-    let explicit = options
-        .config
-        .clone()
-        .or_else(|| std::env::var_os(crate::config::ENV_CONFIG_PATH).map(PathBuf::from));
-    let (base, mut overlays) = match explicit {
-        Some(path) => (Some(path), options.overlays.clone()),
-        None => {
-            let candidates = config_candidates();
-            let found = candidates.iter().find(|candidate| candidate.exists());
-            match found {
-                Some(path) => {
-                    let mut overlays = options.overlays.clone();
-                    if let Some(dir) = path.parent() {
-                        let mut beside: Vec<PathBuf> = std::fs::read_dir(dir)
-                            .map(|entries| {
-                                entries
-                                    .filter_map(Result::ok)
-                                    .map(|entry| entry.path())
-                                    .filter(|entry| {
-                                        entry
-                                            .file_name()
-                                            .and_then(|name| name.to_str())
-                                            .is_some_and(|name| name.ends_with("-overlay.toml"))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        beside.sort();
-                        overlays.extend(beside.into_iter().take(1));
-                    }
-                    (Some(path.clone()), overlays)
-                }
-                None => anyhow::bail!(
-                    "no vibe-talk configuration found; looked for: {}. Pass --config PATH or set {}",
-                    candidates
-                        .iter()
-                        .map(|path| path.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    crate::config::ENV_CONFIG_PATH
-                ),
-            }
-        }
-    };
+    let (base, mut overlays) = locate_config(options.config.clone(), options.overlays.clone())?;
+    let base = Some(base);
     if let Some(listed) = std::env::var_os(crate::config::ENV_CONFIG_OVERLAY) {
         overlays.extend(std::env::split_paths(&listed).filter(|path| !path.as_os_str().is_empty()));
     }

@@ -581,6 +581,42 @@ pub async fn run(options: Options) -> anyhow::Result<String> {
     Ok(render(&link_base, &answer))
 }
 
+/// Help for `vibe-talk file --help`.
+pub const FILE_USAGE: &str = "\
+vibe-talk file — download one shared file through the running server
+
+USAGE:
+    vibe-talk file --channel-id ID --file-id ID --output-path DIR
+                   [--config PATH] [--config-overlay PATH]...
+                   [--server URL] [--token-file PATH]
+
+Asks the running server for one file shared in an allowlisted channel (the
+server proves the share, caches the bytes in memory and serves authorised
+readers; no provider credential or signed URL reaches this command's output),
+saves it as DIR/<file id>-<file name>, creating DIR, and prints that path.
+A thread-narrowed channel is refused. The binary is not assumed on PATH:
+VT=\"${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}\"; \"$VT\" file ...
+
+OPTIONS:
+    --channel-id ID        the allowlisted channel (also --channel). Required
+    --file-id ID           the provider file id (F...). Required
+    --output-path DIR      directory to save in. Required; no default
+    --config PATH          configuration file. Default: $VIBE_TALK_CONFIG, else
+                           the prompts discovery candidates ($XDG_CONFIG_HOME or
+                           ~/.config, vibe-talk then vibe-talk-slack, app.toml /
+                           vibe-talk.toml / config.toml, then ./vibe-talk.toml),
+                           with a *-overlay.toml beside the file found
+    --config-overlay PATH  a TOML file laid over the configuration. Repeatable;
+                           VIBE_TALK_CONFIG_OVERLAY is applied after the flags
+    --server URL           server address (default: the configuration's bind,
+                           loopback for a wildcard bind)
+    --token-file PATH      READ token file (default: the configuration's)
+    --help                 print this message and exit
+
+EXAMPLE:
+    VT=\"${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}\"; \"$VT\" file --file-id=F0123456789 --channel-id=C0123456789 --output-path=\"${TMPDIR:-/tmp}/agentctl-slack-files/\"
+";
+
 /// `vibe-talk file --channel ID --file-id ID --output-path DIR` (`#1697`):
 /// one shared file through the server's cached endpoint, never Slack directly.
 /// Server and READ token are found exactly as `search-server` finds them.
@@ -607,7 +643,7 @@ pub async fn run_file(args: impl IntoIterator<Item = String>) -> anyhow::Result<
                 .unwrap_or_else(|| args.next().context("a flag needs its value"))
         };
         match flag.as_str() {
-            "--help" | "-h" => return Ok("vibe-talk file --channel ID --file-id ID --output-path DIR [--config PATH] [--server URL] [--token-file PATH]\n".to_owned()),
+            "--help" | "-h" => return Ok(FILE_USAGE.to_owned()),
             "--channel" | "--channel-id" => channel = Some(value(&mut args)?),
             "--file-id" => file_id = Some(value(&mut args)?),
             "--output-path" => output = Some(PathBuf::from(value(&mut args)?)),
@@ -622,10 +658,14 @@ pub async fn run_file(args: impl IntoIterator<Item = String>) -> anyhow::Result<
     let file_id = file_id.context("--file-id is required")?;
     let output = output.context("--output-path is required")?;
     let config = if options.server.is_none() || options.token_file.is_none() {
-        Some(
-            Config::discover(options.config.clone(), options.overlays.clone())
-                .context("file reads the server's configuration for its read token and address")?,
-        )
+        Some({
+            // The prompts candidates, not only ./vibe-talk.toml, so the
+            // printed command works from any directory (`#1697` R4).
+            let (path, overlays) =
+                crate::prompts::locate_config(options.config.clone(), options.overlays.clone())?;
+            Config::discover(Some(path), overlays)
+                .context("file reads the server's configuration for its read token and address")?
+        })
     } else {
         None
     };

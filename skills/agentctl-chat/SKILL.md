@@ -167,8 +167,8 @@ message has files, a further note names each file ID with the exact command to
 download it, for example:
 
 ```text
-[agentctl] This message has 1 attached file: F0123456789. To view it, download to a temporary path with:
-vibe-talk file --file-id=F0123456789 --channel-id=C0123456789 --output-path=/tmp/agentctl-slack-files/
+[agentctl] This message has 1 attached file: F0123456789. To view it, download through vibe-talk to a temporary path with:
+VT="${VIBE_TALK_BIN:-$HOME/.local/lib/vibe-talk-slack/current/vibe-talk}"; "$VT" file --file-id=F0123456789 --channel-id=C0123456789 --output-path="${TMPDIR:-/tmp}/agentctl-slack-files/"
 ```
 
 Run the command as printed and look at the file it reports saving, typically

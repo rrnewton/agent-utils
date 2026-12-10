@@ -215,6 +215,8 @@ impl Outcome {
             ChatError::Shape(_) => Self::Shape,
             ChatError::Refused(_) => Self::Refused,
             ChatError::CursorExpired(_) => Self::CursorExpired,
+            ChatError::FileNotShared => Self::NotFound,
+            ChatError::FileTooLarge => Self::Refused,
             ChatError::Provider { source, .. } => Self::of(source),
         }
     }
