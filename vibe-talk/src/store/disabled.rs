@@ -16,8 +16,8 @@ use async_trait::async_trait;
 use super::{
     Bookmark, BookmarkAnchor, BookmarkChange, CachedSummary, ChannelAlias, ConversationId,
     ConversationSummary, PinChange, PinSnapshot, Pins, ReadMark, StateStore, StoreError,
-    SummaryKey, ThreadPinChange, ThreadPins, TranscriptCursor, TranscriptPage, Turn,
-    UpstreamClearAttempt, UpstreamClearMode, UpstreamClearSetting,
+    SummaryKey, ThreadPinChange, ThreadPins, ToolJournalEntry, TranscriptCursor, TranscriptPage,
+    Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearSetting,
 };
 use super::{HistoryMode, HistoryModeSetting, LabelGroups};
 use crate::model::{ChannelId, MessageId};
@@ -73,6 +73,18 @@ impl StateStore for DisabledStore {
     }
 
     async fn forget_all_conversations(&self) -> Result<u64, StoreError> {
+        refuse()
+    }
+
+    async fn append_tool_journal(
+        &self,
+        _: &ConversationId,
+        _: &ToolJournalEntry,
+    ) -> Result<(), StoreError> {
+        refuse()
+    }
+
+    async fn tool_journal(&self, _: &ConversationId) -> Result<Vec<ToolJournalEntry>, StoreError> {
         refuse()
     }
 

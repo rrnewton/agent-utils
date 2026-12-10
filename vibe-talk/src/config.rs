@@ -1293,6 +1293,9 @@ pub struct StorageConfig {
 pub const DEFAULT_REPLAY_MAX_CHARS: usize = 6000;
 /// Default ceiling on a replayed transcript, in turns.
 pub const DEFAULT_REPLAY_MAX_TURNS: usize = 40;
+/// Default ceiling on journalled tool results in one profile recap, in characters, apart from
+/// the transcript budget. `voice-full-context-restore`; a guess like the transcript's.
+pub const DEFAULT_REPLAY_TOOL_MAX_CHARS: usize = 24_000;
 
 /// Reconstructing continuity across a hang-up. See [`crate::replay`].
 #[derive(Debug)]
@@ -1317,6 +1320,13 @@ pub struct ReplayConfig {
     /// the page says per call whether the bridge took it. Off by default: a switch drawn live over
     /// a bridge that fetches nothing would do nothing on every call. Only the config file sets it.
     pub bridge_fetches_profile: bool,
+    /// Whether tool results a relayed call was handed are journalled and restored in its profile
+    /// recap. `voice-full-context-restore`. Off by default, separately from `enabled`: this keeps
+    /// channel text nobody said aloud at rest and re-sends it, so it is its own decision. Only the
+    /// config file sets it.
+    pub tool_results: bool,
+    /// Ceiling on those results in one recap, in characters; see [`DEFAULT_REPLAY_TOOL_MAX_CHARS`].
+    pub tool_max_chars: usize,
 }
 
 impl Default for ReplayConfig {
@@ -1329,6 +1339,8 @@ impl Default for ReplayConfig {
             },
             transport: crate::replay::Transport::ContextualUpdate,
             bridge_fetches_profile: false,
+            tool_results: false,
+            tool_max_chars: DEFAULT_REPLAY_TOOL_MAX_CHARS,
         }
     }
 }
@@ -2145,6 +2157,8 @@ struct FileReplay {
     max_turns: Option<usize>,
     transport: Option<String>,
     bridge_fetches_profile: Option<bool>,
+    tool_results: Option<bool>,
+    tool_max_chars: Option<usize>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -3563,6 +3577,18 @@ fn replay_config(
         bridge_fetches_profile: file
             .bridge_fetches_profile
             .unwrap_or(defaults.bridge_fetches_profile),
+        tool_results: file.tool_results.unwrap_or(defaults.tool_results),
+        tool_max_chars: match file.tool_max_chars {
+            Some(0) => {
+                return Err(ConfigError::Invalid {
+                    field: "replay.tool_max_chars".to_owned(),
+                    detail: "must be at least 1. Zero is not 'no limit'. Use \
+                             replay.tool_results = false."
+                        .to_owned(),
+                })
+            }
+            other => other.unwrap_or(defaults.tool_max_chars),
+        },
     })
 }
 
@@ -7071,6 +7097,11 @@ provider = "slack"
         // prior conversation content to a vendor, so an upgrade must not start doing that.
         let cfg = Config::from_toml_and_env(FULL, &env(&[])).expect("valid config");
         assert!(!cfg.replay.enabled);
+        assert!(
+            !cfg.replay.tool_results,
+            "tool results are their own opt-in"
+        );
+        assert_eq!(cfg.replay.tool_max_chars, DEFAULT_REPLAY_TOOL_MAX_CHARS);
         assert_eq!(cfg.replay.policy.max_chars, DEFAULT_REPLAY_MAX_CHARS);
         assert_eq!(cfg.replay.policy.max_turns, DEFAULT_REPLAY_MAX_TURNS);
         assert_eq!(
@@ -7079,9 +7110,13 @@ provider = "slack"
             "the transport that does not depend on a dashboard setting is the default"
         );
 
-        let text = format!("{FULL}\n[replay]\nenabled = true\nmax_turns = 5\n");
+        let text = format!(
+            "{FULL}\n[replay]\nenabled = true\nmax_turns = 5\ntool_results = true\ntool_max_chars = 900\n"
+        );
         let cfg = Config::from_toml_and_env(&text, &env(&[])).expect("valid config");
         assert!(cfg.replay.enabled);
+        assert!(cfg.replay.tool_results);
+        assert_eq!(cfg.replay.tool_max_chars, 900);
         assert_eq!(cfg.replay.policy.max_turns, 5);
 
         let cfg = Config::from_toml_and_env(&text, &env(&[(ENV_REPLAY_ENABLED, "0")]))

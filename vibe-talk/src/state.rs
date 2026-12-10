@@ -104,6 +104,9 @@ pub struct AppState {
     /// Single-use tickets that open the voice-socket relay for a browser page. `#553
     /// voice-ws-relay-auth`; see [`crate::voice_tickets`].
     pub voice_tickets: Arc<crate::voice_tickets::VoiceTickets>,
+    /// Live tool-journal grants, by hash. `voice-full-context-restore`; see
+    /// [`crate::tool_journal`]. In memory: a restart leaves calls unattributed.
+    pub tool_journal: Arc<crate::tool_journal::ToolJournalGrants>,
     /// Messages fetched in the last thirty seconds, so preparing them for speech does not fetch
     /// them again, and the provider warm-up that preparation starts without waiting for it.
     /// `#191 read-aloud-first-lag`; see [`crate::read_ahead`].

@@ -352,6 +352,9 @@ mod upstream_profile;
 #[path = "upstream_url.rs"]
 mod upstream_url;
 
+#[path = "tool_journal.rs"]
+mod tool_journal;
+
 #[path = "voice_agent.rs"]
 mod voice_agent;
 

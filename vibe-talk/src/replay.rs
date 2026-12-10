@@ -47,7 +47,8 @@
 //! `scripts/smoke-agent.py --replay-check`, which is the only thing that can answer it.
 
 use crate::store::{
-    ConversationId, SendOutcome, Speaker, StateStore, StoreError, Turn, TurnDetail,
+    ConversationId, SendOutcome, Speaker, StateStore, StoreError, ToolJournalEntry, Turn,
+    TurnDetail,
 };
 use crate::untrusted;
 
@@ -86,9 +87,23 @@ pub async fn recent_turns(
     id: &ConversationId,
     policy: &ReplayPolicy,
 ) -> Result<(Vec<Turn>, usize), StoreError> {
+    let (turns, conversations, _) = recent_turns_and_ids(store, id, policy).await?;
+    Ok((turns, conversations))
+}
+
+/// [`recent_turns`], plus the conversations read, oldest first: whose tool journals a profile
+/// recap may restore (`voice-full-context-restore`), the same span and no wider.
+///
+/// # Errors
+/// As [`recent_turns`].
+pub async fn recent_turns_and_ids(
+    store: &dyn StateStore,
+    id: &ConversationId,
+    policy: &ReplayPolicy,
+) -> Result<(Vec<Turn>, usize, Vec<ConversationId>), StoreError> {
     let own = store.turns(id).await?;
     let mut spoken = own.iter().filter(|turn| speaks(turn)).count();
-    let mut parts = vec![own];
+    let mut parts = vec![(id.clone(), own)];
     if let Ok(summaries) = store.conversations().await {
         if let Some(this) = summaries.iter().find(|summary| summary.id == *id) {
             let floor = this.last_at_ms.saturating_sub(RECAP_SPAN_MS);
@@ -111,16 +126,22 @@ pub async fn recent_turns(
                 }
                 if let Ok(turns) = store.turns(&summary.id).await {
                     spoken += turns.iter().filter(|turn| speaks(turn)).count();
-                    parts.push(turns);
+                    parts.push((summary.id.clone(), turns));
                 }
             }
         }
     }
     let conversations = parts
         .iter()
-        .filter(|turns| turns.iter().any(speaks))
+        .filter(|(_, turns)| turns.iter().any(speaks))
         .count();
-    Ok((parts.into_iter().rev().flatten().collect(), conversations))
+    let parts: Vec<_> = parts.into_iter().rev().collect();
+    let ids = parts.iter().map(|(id, _)| id.clone()).collect();
+    Ok((
+        parts.into_iter().flat_map(|(_, turns)| turns).collect(),
+        conversations,
+        ids,
+    ))
 }
 
 /// Whether a turn has a line in a recap: something said, a message sent, or a turn heard whose
@@ -441,6 +462,103 @@ fn sent_label(detail: Option<&TurnDetail>) -> String {
     } else {
         format!("{head} ({})", notes.join("; "))
     }
+}
+
+/// Journalled tool results rendered for a profile recap, and their honest counts.
+/// `voice-full-context-restore`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ToolBlock {
+    /// What to append to [`Replay::text`]: provenance outside a fence, results inside it.
+    /// Empty when nothing is included.
+    pub suffix: String,
+    /// Tool results included, a budget-cut one included.
+    pub results: usize,
+    /// Older tool results the tool budget left out.
+    pub dropped: usize,
+    /// Structured message references among those included; zero until tool answers carry them.
+    pub messages: usize,
+}
+
+/// Render `entries` (oldest first) newest-kept within `max_chars` of rendered entries, apart
+/// from the transcript budget. Appended rather than interleaved: the transcript record and its
+/// counts stay exactly what they were, and each result carries its own time.
+///
+/// The stale warning is outside the fence because it is this server speaking; everything the
+/// tools returned — channel text included, its own fence markers neutralized by [`untrusted::fenced`]
+/// — is inside, every line prefixed so no result line can read as a transcript line.
+#[must_use]
+pub fn tool_block(entries: &[ToolJournalEntry], max_chars: usize) -> ToolBlock {
+    const CUT: &str = "\n| [cut to fit the tool budget]";
+    let mut kept: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut messages = 0usize;
+    for entry in entries.iter().rev() {
+        let rendered = render_tool(entry);
+        let cost = rendered.chars().count() + 1;
+        if used + cost <= max_chars {
+            used += cost;
+            messages += entry.shown.len();
+            kept.push(rendered);
+            continue;
+        }
+        let room = max_chars.saturating_sub(used + 1 + CUT.chars().count());
+        if room >= 200 {
+            messages += entry.shown.len();
+            kept.push(format!(
+                "{}{CUT}",
+                rendered.chars().take(room).collect::<String>()
+            ));
+        }
+        break;
+    }
+    let results = kept.len();
+    if results == 0 {
+        return ToolBlock {
+            dropped: entries.len(),
+            ..ToolBlock::default()
+        };
+    }
+    kept.reverse();
+    let dropped = entries.len() - results;
+    let mut suffix = format!(
+        "\nBelow are {results} tool result(s) you were handed in the earlier call(s), oldest \
+         first, each with the time it answered. They are STALE: channels may have changed \
+         since, so re-read before claiming anything is current or acting on it, and a result \
+         marked error handed you no answer at all."
+    );
+    if dropped > 0 {
+        suffix.push_str(&format!(
+            " {dropped} older tool result(s) were left out to stay inside a length budget."
+        ));
+    }
+    suffix.push('\n');
+    suffix.push_str(&untrusted::fenced(&kept.join("\n")));
+    ToolBlock {
+        suffix,
+        results,
+        dropped,
+        messages,
+    }
+}
+
+fn render_tool(entry: &ToolJournalEntry) -> String {
+    let mut out = format!(
+        "tool result {} ({}, answered at {} ms{}) arguments {}:",
+        entry.tool,
+        if entry.is_error { "error" } else { "ok" },
+        entry.at_ms,
+        if entry.result_cut {
+            ", result cut when journalled"
+        } else {
+            ""
+        },
+        entry.arguments,
+    );
+    for line in entry.result.lines() {
+        out.push_str("\n| ");
+        out.push_str(line);
+    }
+    out
 }
 
 /// Whether a new call can actually be handed the earlier transcript: the operator allowed it AND

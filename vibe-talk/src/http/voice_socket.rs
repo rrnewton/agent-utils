@@ -73,12 +73,25 @@ pub fn open_relays() -> usize {
 }
 
 /// Who opened the socket.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum RelayCaller {
-    /// A page, on a ticket its voice-session call minted.
-    Page,
+    /// A page, on a ticket its voice-session call minted, with that ticket's tool-journal
+    /// capability when the operator opted in. Never printed: see `Debug` below.
+    Page(Option<String>),
     /// A server, on the voice-only token.
     Server,
+}
+
+impl std::fmt::Debug for RelayCaller {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Page(journal) => f
+                .debug_tuple("Page")
+                .field(&journal.as_ref().map(|_| "[journal grant]"))
+                .finish(),
+            Self::Server => f.write_str("Server"),
+        }
+    }
 }
 
 impl axum::extract::FromRequestParts<AppState> for RelayCaller {
@@ -91,10 +104,9 @@ impl axum::extract::FromRequestParts<AppState> for RelayCaller {
         // A ticket, when one is sent, decides on its own: a dead one is refused even beside a
         // valid header, so a caller cannot learn which of the two it got wrong.
         if let Some(ticket) = ticket_in(parts.uri.query()) {
-            return if state.voice_tickets.redeem(&ticket) {
-                Ok(Self::Page)
-            } else {
-                Err(AuthError::Unauthenticated.into())
+            return match state.voice_tickets.redeem_record(&ticket) {
+                Some(record) => Ok(Self::Page(record.journal)),
+                None => Err(AuthError::Unauthenticated.into()),
             };
         }
         let header = parts
@@ -130,7 +142,7 @@ pub const MODE_PARAMETER: &str = "mode";
 /// `tools[]` or `tools ` as `tools`; any name that folds to one starting with `tools` is dropped
 /// from the configured query too.
 #[must_use]
-pub fn upstream_for(upstream: &str, query: Option<&str>, caller: RelayCaller) -> String {
+pub fn upstream_for(upstream: &str, query: Option<&str>, caller: &RelayCaller) -> String {
     let (base, own_query) = match upstream.split_once('?') {
         Some((base, own)) => (base, own),
         None => (upstream, ""),
@@ -141,16 +153,29 @@ pub fn upstream_for(upstream: &str, query: Option<&str>, caller: RelayCaller) ->
             .collect()
     };
     let forwarded: Vec<(String, String)> = match caller {
-        RelayCaller::Page => {
-            let kept: Vec<_> = pairs(query.unwrap_or(""))
-                .into_iter()
-                .filter(|(name, _)| name != TICKET_PARAMETER)
-                .collect();
-            if kept.is_empty() {
-                pairs(own_query)
+        RelayCaller::Page(journal) => {
+            // The page never names its own journal: any `journal` it sent (or the configured
+            // query held) is stripped, and only the ticket record's capability is appended.
+            // `voice-full-context-restore`.
+            let strip = |pairs: Vec<(String, String)>| {
+                pairs
+                    .into_iter()
+                    .filter(|(name, _)| name != TICKET_PARAMETER && !names_journal(name))
+                    .collect::<Vec<_>>()
+            };
+            let kept = strip(pairs(query.unwrap_or("")));
+            let mut kept = if kept.is_empty() {
+                strip(pairs(own_query))
             } else {
                 kept
+            };
+            if let Some(capability) = journal {
+                kept.push((
+                    crate::tool_journal::PARAMETER.to_owned(),
+                    capability.clone(),
+                ));
             }
+            kept
         }
         RelayCaller::Server => {
             let mode = pairs(query.unwrap_or(""))
@@ -158,7 +183,7 @@ pub fn upstream_for(upstream: &str, query: Option<&str>, caller: RelayCaller) ->
                 .find(|(name, _)| name == MODE_PARAMETER);
             let mut kept: Vec<_> = pairs(own_query)
                 .into_iter()
-                .filter(|(name, _)| !names_tools(name))
+                .filter(|(name, _)| !names_tools(name) && !names_journal(name))
                 .filter(|(name, _)| mode.is_none() || name != MODE_PARAMETER)
                 .collect();
             kept.extend(mode);
@@ -177,12 +202,20 @@ pub fn upstream_for(upstream: &str, query: Option<&str>, caller: RelayCaller) ->
 /// Whether a parameter name could be read as `tools` by a lenient parser: case, brackets, dots,
 /// spaces and any other non-alphanumerics aside.
 fn names_tools(name: &str) -> bool {
-    let folded: String = name
-        .chars()
+    folded(name).starts_with(TOOLS_PARAMETER)
+}
+
+/// As [`names_tools`], for the journal capability: a page spelling it `Journal` or
+/// `journal[]` must not reach a lenient bridge parser beside the relay's own.
+fn names_journal(name: &str) -> bool {
+    folded(name).starts_with(crate::tool_journal::PARAMETER)
+}
+
+fn folded(name: &str) -> String {
+    name.chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
-        .collect();
-    folded.starts_with(TOOLS_PARAMETER)
+        .collect()
 }
 
 /// The page's socket URL for a session, with a fresh ticket: this route, carrying
@@ -194,7 +227,7 @@ pub fn page_url(websocket_url: Option<&str>, ticket: &str) -> String {
         .map_or("", |(_, query)| query);
     let mut query = url::form_urlencoded::Serializer::new(String::new());
     for (name, value) in url::form_urlencoded::parse(own_query.as_bytes()) {
-        if name != TICKET_PARAMETER {
+        if name != TICKET_PARAMETER && !names_journal(&name) {
             query.append_pair(&name, &value);
         }
     }
@@ -243,7 +276,7 @@ pub async fn relay(
             "this server is relaying as many voice sockets as it allows; try again shortly",
         ));
     };
-    let target = upstream_for(upstream, request.uri().query(), caller);
+    let target = upstream_for(upstream, request.uri().query(), &caller);
     let bridge = match tokio::time::timeout(
         DIAL_TIMEOUT,
         tokio_tungstenite::connect_async_with_config(target, Some(frame_limits()), false),
@@ -252,7 +285,12 @@ pub async fn relay(
     {
         Ok(Ok((bridge, _))) => bridge,
         Ok(Err(error)) => {
-            tracing::warn!(error = %error, "voice relay: the bridge refused the connection");
+            // The error may echo the dialed URL, journal capability and all.
+            let mut error = error.to_string();
+            if let RelayCaller::Page(Some(capability)) = &caller {
+                error = error.replace(capability.as_str(), "[journal grant]");
+            }
+            tracing::warn!(%error, "voice relay: the bridge refused the connection");
             return Err(unreachable_bridge());
         }
         Err(_) => {
@@ -489,7 +527,7 @@ mod tests {
             upstream_for(
                 "ws://127.0.0.1:9000/ws?mode=default",
                 Some("mode=voice&tools=chat&ticket=abc"),
-                RelayCaller::Page
+                &RelayCaller::Page(None)
             ),
             "ws://127.0.0.1:9000/ws?mode=voice&tools=chat"
         );
@@ -508,7 +546,7 @@ mod tests {
             "mode=voice&other=1",
         ] {
             assert_eq!(
-                upstream_for("ws://127.0.0.1:9000/ws", Some(query), RelayCaller::Server),
+                upstream_for("ws://127.0.0.1:9000/ws", Some(query), &RelayCaller::Server),
                 "ws://127.0.0.1:9000/ws?mode=voice",
                 "{query}"
             );
@@ -517,7 +555,7 @@ mod tests {
             upstream_for(
                 "ws://127.0.0.1:9000/ws?mode=voice&tools=chat&TOOLS[]=x&lang=en",
                 None,
-                RelayCaller::Server
+                &RelayCaller::Server
             ),
             "ws://127.0.0.1:9000/ws?mode=voice&lang=en",
             "nor from the configured query"
@@ -526,7 +564,7 @@ mod tests {
             upstream_for(
                 "ws://127.0.0.1:9000/ws?mode=default&lang=en",
                 Some("mode=voice&lang=xx"),
-                RelayCaller::Server
+                &RelayCaller::Server
             ),
             "ws://127.0.0.1:9000/ws?lang=en&mode=voice",
             "only its mode replaces the configured one"
@@ -539,12 +577,12 @@ mod tests {
             upstream_for(
                 "ws://127.0.0.1:9000/ws?mode=voice",
                 Some("ticket=abc"),
-                RelayCaller::Page
+                &RelayCaller::Page(None)
             ),
             "ws://127.0.0.1:9000/ws?mode=voice"
         );
         assert_eq!(
-            upstream_for("ws://127.0.0.1:9000/ws", None, RelayCaller::Page),
+            upstream_for("ws://127.0.0.1:9000/ws", None, &RelayCaller::Page(None)),
             "ws://127.0.0.1:9000/ws"
         );
     }

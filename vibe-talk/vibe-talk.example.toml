@@ -900,3 +900,13 @@ enabled = false
 # that lists replay is sent the replay frame instead. This server cannot learn it from the bridge,
 # so it is your word; only the file sets it.
 # bridge_fetches_profile = false
+
+# Tool results in that profile recap (voice-full-context-restore). Off by default, separately
+# from enabled: on, the results a relayed call's tools handed the model -- channel text nobody
+# said aloud included, bounded per conversation, posted text and quoted user requests never kept
+# -- are journalled in the store and restored, marked stale, in the next call's profile recap.
+# It needs the relay (conversation.relay_upstream) and a bridge that returns the relay's journal
+# capability on its MCP calls; without one, tools simply run unattributed. The replay frame and
+# hosted routes do not carry tool results. Only the file sets these.
+# tool_results = false
+# tool_max_chars = 24000

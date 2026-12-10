@@ -201,6 +201,12 @@ pub struct Served {
     pub lines: usize,
     /// How many older lines did not fit.
     pub dropped: usize,
+    /// Tool results restored with it. `voice-full-context-restore`; zero when off or none.
+    pub tool_results: usize,
+    /// Older tool results the tool budget left out.
+    pub tool_dropped: usize,
+    /// Structured message references among them; zero until tool answers carry them.
+    pub tool_messages: usize,
 }
 
 /// How many earlier recaps' outcomes are kept for the page's question, after a newer one replaced
@@ -260,6 +266,19 @@ impl VoiceRecaps {
         reason: RecapReason,
         now: Instant,
     ) -> Option<u64> {
+        self.arm_with_tools(replay, &crate::replay::ToolBlock::default(), reason, now)
+    }
+
+    /// [`Self::arm`], with journalled tool results appended to the record.
+    /// `voice-full-context-restore`. Still nothing when the transcript holds no line: tool
+    /// results alone are not a conversation to resume.
+    pub fn arm_with_tools(
+        &self,
+        replay: &crate::replay::Replay,
+        tools: &crate::replay::ToolBlock,
+        reason: RecapReason,
+        now: Instant,
+    ) -> Option<u64> {
         if replay.included == 0 || replay.text.is_empty() {
             return None;
         }
@@ -284,10 +303,13 @@ impl VoiceRecaps {
             record: Some(Served {
                 id,
                 reason,
-                text: replay.text.clone(),
+                text: format!("{}{}", replay.text, tools.suffix),
                 words: replay.words,
                 lines: replay.included,
                 dropped: replay.dropped,
+                tool_results: tools.results,
+                tool_dropped: tools.dropped,
+                tool_messages: tools.messages,
             }),
         });
         tracing::info!(

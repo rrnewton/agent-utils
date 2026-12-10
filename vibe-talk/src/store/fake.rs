@@ -30,8 +30,9 @@ use super::{
     now_ms, Bookmark, BookmarkAnchor, BookmarkChange, CachedSummary, ChannelAlias, ConversationId,
     ConversationSummary, Pin, PinChange, PinSnapshot, Pins, ReadMark, RecordedTurn, Retention,
     StateStore, StoreError, SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins,
-    TranscriptCursor, TranscriptPage, Turn, UpstreamClearAttempt, UpstreamClearMode,
-    UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE, MAX_TURN_CHARS,
+    ToolJournalEntry, TranscriptCursor, TranscriptPage, Turn, UpstreamClearAttempt,
+    UpstreamClearMode, UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE,
+    MAX_TURN_CHARS,
 };
 use super::{HistoryMode, HistoryModeSetting, LabelGroup, LabelGroups};
 use crate::model::{ChannelId, MessageId};
@@ -55,6 +56,8 @@ struct FakeSummary {
 #[derive(Debug, Default)]
 struct State {
     conversations: BTreeMap<String, Vec<Turn>>,
+    /// Journalled tool results by conversation. `voice-full-context-restore`.
+    tool_journal: BTreeMap<String, Vec<ToolJournalEntry>>,
     marks: BTreeMap<String, (MessageId, u64, i64)>,
     /// Channel to its read-mark epoch; absent is `0`, as a missing row is in the real store.
     /// `#458 replication-c9-lattice-fixes`.
@@ -388,9 +391,20 @@ impl StateStore for FakeStore {
 
         if self.retention.retain_days > 0 {
             let cutoff = now_ms() - i64::from(self.retention.retain_days) * 86_400_000;
-            state
-                .conversations
-                .retain(|_, turns| turns.last().is_some_and(|t| t.at_ms >= cutoff));
+            // A journal-only conversation is as old as its newest result, as the real
+            // store's row is.
+            let journalled: std::collections::BTreeMap<String, i64> = state
+                .tool_journal
+                .iter()
+                .filter_map(|(id, entries)| entries.last().map(|entry| (id.clone(), entry.at_ms)))
+                .collect();
+            state.conversations.retain(|id, turns| {
+                turns
+                    .last()
+                    .map(|t| t.at_ms)
+                    .or_else(|| journalled.get(id).copied())
+                    .is_some_and(|at| at >= cutoff)
+            });
         }
         while state.conversations.len() > usize::from(self.retention.max_conversations) {
             let oldest = state
@@ -405,6 +419,10 @@ impl StateStore for FakeStore {
                 None => break,
             }
         }
+        // A pruned conversation takes its journal, as the real store's cascade does.
+        let kept: std::collections::BTreeSet<String> =
+            state.conversations.keys().cloned().collect();
+        state.tool_journal.retain(|id, _| kept.contains(id));
         Ok(at_ms)
     }
 
@@ -515,6 +533,7 @@ impl StateStore for FakeStore {
     async fn forget_conversation(&self, conversation: &ConversationId) -> Result<(), StoreError> {
         let mut state = self.lock();
         armed(&mut state)?;
+        state.tool_journal.remove(conversation.as_str());
         state
             .conversations
             .remove(conversation.as_str())
@@ -527,7 +546,46 @@ impl StateStore for FakeStore {
         armed(&mut state)?;
         let removed = state.conversations.len() as u64;
         state.conversations.clear();
+        state.tool_journal.clear();
         Ok(removed)
+    }
+
+    async fn append_tool_journal(
+        &self,
+        conversation: &ConversationId,
+        entry: &ToolJournalEntry,
+    ) -> Result<(), StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        state
+            .conversations
+            .entry(conversation.as_str().to_owned())
+            .or_default();
+        let held = state
+            .tool_journal
+            .entry(conversation.as_str().to_owned())
+            .or_default();
+        held.push(entry.clone().bounded());
+        while held.len() > super::MAX_TOOL_JOURNAL_ENTRIES
+            || held.iter().map(ToolJournalEntry::bytes).sum::<usize>()
+                > super::MAX_TOOL_JOURNAL_BYTES
+        {
+            held.remove(0);
+        }
+        Ok(())
+    }
+
+    async fn tool_journal(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<Vec<ToolJournalEntry>, StoreError> {
+        let mut state = self.lock();
+        armed(&mut state)?;
+        Ok(state
+            .tool_journal
+            .get(conversation.as_str())
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn read_mark(&self, channel: &ChannelId) -> Result<Option<ReadMark>, StoreError> {
@@ -2134,6 +2192,7 @@ impl StateStore for FakeStore {
         state.upstream_clear.clear();
         state.history_modes.clear();
         state.conversations.clear();
+        state.tool_journal.clear();
         state.marks.clear();
         state.read_epochs.clear();
         state.post_keys.clear();

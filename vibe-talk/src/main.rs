@@ -964,6 +964,8 @@ async fn main() -> anyhow::Result<()> {
         headings: Arc::new(vibe_talk::heading::HeadingTags::new()),
         speech_tickets: Arc::new(vibe_talk::speech_tickets::SpeechTickets::new()),
         voice_tickets: Arc::new(vibe_talk::voice_tickets::VoiceTickets::new()),
+
+        tool_journal: Arc::new(vibe_talk::tool_journal::ToolJournalGrants::new()),
         read_ahead: Arc::new(vibe_talk::read_ahead::ReadAhead::new()),
         landed: Arc::new(vibe_talk::cache_first::Landed::new()),
         refresh_schedule: Arc::new(vibe_talk::cache_first::RefreshSchedule::new()),

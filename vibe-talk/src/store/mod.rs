@@ -183,6 +183,61 @@ impl std::fmt::Display for ConversationId {
     }
 }
 
+/// Most tool results kept for one conversation. `voice-full-context-restore`.
+pub const MAX_TOOL_JOURNAL_ENTRIES: usize = 64;
+/// Most bytes of tool journal kept for one conversation.
+pub const MAX_TOOL_JOURNAL_BYTES: usize = 512 * 1024;
+/// Most bytes of one journalled tool result; a longer one is cut and says so.
+pub const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
+
+/// One MCP tool result a voice call was handed, kept only when the operator opted in
+/// (`replay.tool_results`). `voice-full-context-restore`.
+///
+/// `arguments` is the allowlisted JSON [`crate::tool_journal`] built, never the caller's object:
+/// no posted text, no quoted user request, no opaque document handle. `shown` is empty until tool
+/// answers carry structured message references; counts are never re-parsed from `result`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolJournalEntry {
+    /// The known MCP tool's name.
+    pub tool: String,
+    /// Allowlisted arguments, as one JSON object.
+    pub arguments: String,
+    /// The model-facing result text, pairing codes redacted, at most [`MAX_TOOL_RESULT_BYTES`].
+    pub result: String,
+    /// Whether MCP marked it an error (a refusal or the read deadline included).
+    pub is_error: bool,
+    /// When the tool answered, server time.
+    pub at_ms: i64,
+    /// Whether `result` was cut to the byte ceiling.
+    pub result_cut: bool,
+    /// Structured message references shown; empty in this version (see above).
+    pub shown: Vec<String>,
+}
+
+impl ToolJournalEntry {
+    /// This entry held to [`MAX_TOOL_RESULT_BYTES`], at a character boundary, the cut recorded.
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        if self.result.len() > MAX_TOOL_RESULT_BYTES {
+            let mut end = MAX_TOOL_RESULT_BYTES;
+            while !self.result.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.result.truncate(end);
+            self.result_cut = true;
+        }
+        self
+    }
+    /// Bytes charged against [`MAX_TOOL_JOURNAL_BYTES`].
+    #[must_use]
+    pub fn bytes(&self) -> usize {
+        self.tool.len()
+            + self.arguments.len()
+            + self.result.len()
+            + self.shown.iter().map(String::len).sum::<usize>()
+    }
+}
+
 /// Who said one turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2132,6 +2187,28 @@ pub trait StateStore: Send + Sync {
     /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on
     /// failure.
     async fn forget_all_conversations(&self) -> Result<u64, StoreError>;
+
+    /// Journal one tool result for a conversation, creating its row if no turn has been filed
+    /// yet (a tool can answer before the page's first turn lands), then shedding oldest entries
+    /// past [`MAX_TOOL_JOURNAL_ENTRIES`] or [`MAX_TOOL_JOURNAL_BYTES`]. `voice-full-context-restore`.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on failure.
+    async fn append_tool_journal(
+        &self,
+        conversation: &ConversationId,
+        entry: &ToolJournalEntry,
+    ) -> Result<(), StoreError>;
+
+    /// One conversation's journalled tool results, oldest first; empty when it has none or is
+    /// not stored, so a recap never fails over an absent journal.
+    ///
+    /// # Errors
+    /// [`StoreError::Unavailable`] when no store is configured; [`StoreError::Backend`] on failure.
+    async fn tool_journal(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<Vec<ToolJournalEntry>, StoreError>;
 
     /// This server's own read mark for one channel, if it has one.
     ///

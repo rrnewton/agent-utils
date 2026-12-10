@@ -26,10 +26,25 @@ pub const TICKET_TTL: Duration = Duration::from_secs(300);
 /// opened leaves one behind until it expires, so this bounds a burst, not a steady state.
 pub const MAX_TICKETS: usize = 64;
 
-/// The unredeemed tickets and when each was minted.
-#[derive(Debug, Default)]
+/// One ticket record: when minted, and the call's tool-journal capability when the operator
+/// opted in. `voice-full-context-restore`: the one place that plaintext is held, so the page
+/// never sees it; `Debug` is withheld so a log line cannot print it.
+pub struct Ticket {
+    minted: Instant,
+    /// The journal capability to append upstream, if any.
+    pub journal: Option<String>,
+}
+
+/// The unredeemed tickets and their records.
+#[derive(Default)]
 pub struct VoiceTickets {
-    held: Mutex<HashMap<String, Instant>>,
+    held: Mutex<HashMap<String, Ticket>>,
+}
+
+impl std::fmt::Debug for VoiceTickets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VoiceTickets").finish_non_exhaustive()
+    }
 }
 
 impl VoiceTickets {
@@ -45,21 +60,36 @@ impl VoiceTickets {
         self.mint_at(Instant::now())
     }
 
+    /// Mint a ticket carrying a tool-journal capability in its record.
+    pub fn mint_with_journal(&self, journal: Option<String>) -> String {
+        self.mint_record_at(Instant::now(), journal)
+    }
+
     fn mint_at(&self, now: Instant) -> String {
+        self.mint_record_at(now, None)
+    }
+
+    fn mint_record_at(&self, now: Instant, journal: Option<String>) -> String {
         let ticket = fresh_ticket();
         if let Ok(mut held) = self.held.lock() {
-            held.retain(|_, minted| now.saturating_duration_since(*minted) < TICKET_TTL);
+            held.retain(|_, ticket| now.saturating_duration_since(ticket.minted) < TICKET_TTL);
             while held.len() >= MAX_TICKETS {
                 let Some(oldest) = held
                     .iter()
-                    .min_by_key(|(_, minted)| **minted)
+                    .min_by_key(|(_, ticket)| ticket.minted)
                     .map(|(key, _)| key.clone())
                 else {
                     break;
                 };
                 held.remove(&oldest);
             }
-            held.insert(ticket.clone(), now);
+            held.insert(
+                ticket.clone(),
+                Ticket {
+                    minted: now,
+                    journal,
+                },
+            );
         }
         ticket
     }
@@ -71,12 +101,21 @@ impl VoiceTickets {
         self.redeem_at(ticket, Instant::now())
     }
 
+    /// Redeem and answer the record, journal capability included.
+    #[must_use]
+    pub fn redeem_record(&self, ticket: &str) -> Option<Ticket> {
+        let now = Instant::now();
+        let mut held = self.held.lock().ok()?;
+        held.remove(ticket)
+            .filter(|record| now.saturating_duration_since(record.minted) < TICKET_TTL)
+    }
+
     fn redeem_at(&self, ticket: &str, now: Instant) -> bool {
         let Ok(mut held) = self.held.lock() else {
             return false;
         };
         held.remove(ticket)
-            .is_some_and(|minted| now.saturating_duration_since(minted) < TICKET_TTL)
+            .is_some_and(|record| now.saturating_duration_since(record.minted) < TICKET_TTL)
     }
 
     /// How many unredeemed tickets are held. For tests; not a stable API.

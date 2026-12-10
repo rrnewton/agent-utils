@@ -120,7 +120,41 @@ pub async fn post(State(state): State<AppState>, headers: HeaderMap, body: Bytes
         return encode(&headers, StatusCode::BAD_REQUEST, &response);
     };
 
-    match protocol::dispatch(&state, scope, &value).await {
+    let outcome = protocol::dispatch(&state, scope, &value).await;
+    // `voice-full-context-restore`. After the tool answered, and never in its way: only a
+    // write-scope call carrying a live grant is attributed, and a journal failure is logged
+    // by counts and dropped. An invalid or absent grant runs unattributed, as today.
+    if scope >= Scope::Write && state.config.replay.enabled && state.config.replay.tool_results {
+        if let Outcome::Reply(response) = &outcome {
+            if let Some(conversation) = headers
+                .get(crate::tool_journal::HEADER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|capability| state.tool_journal.resolve(capability))
+            {
+                let manifest = crate::mcp::tool_manifest(
+                    &state.config.channels,
+                    crate::send_approval::Approval::Ask,
+                );
+                if let Some(entry) =
+                    crate::tool_journal::entry_for(&value, response.result.as_ref(), |name| {
+                        manifest
+                            .iter()
+                            .any(|tool| tool.name == name && tool.mcp_exposed)
+                    })
+                {
+                    if let Err(error) = state.store.append_tool_journal(&conversation, &entry).await
+                    {
+                        tracing::warn!(
+                            tool = %entry.tool,
+                            code = error.code(),
+                            "tool result was not journalled"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    match outcome {
         Outcome::Reply(response) => encode(&headers, StatusCode::OK, &response),
         // A notification has no response body at all; 202 is what the spec asks for.
         Outcome::Accepted => StatusCode::ACCEPTED.into_response(),

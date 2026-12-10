@@ -141,6 +141,7 @@ pub mod threads;
 pub mod timeline_forward;
 pub mod timeline_served;
 pub mod tool_cli;
+pub mod tool_journal;
 pub mod transcripts;
 pub mod unknown_terms_log;
 pub mod untrusted;

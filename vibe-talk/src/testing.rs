@@ -406,6 +406,8 @@ fn state_pieces_with(
         headings: Arc::new(crate::heading::HeadingTags::new()),
         speech_tickets: Arc::new(crate::speech_tickets::SpeechTickets::new()),
         voice_tickets: Arc::new(crate::voice_tickets::VoiceTickets::new()),
+
+        tool_journal: Arc::new(crate::tool_journal::ToolJournalGrants::new()),
         read_ahead: Arc::new(crate::read_ahead::ReadAhead::new()),
         landed: Arc::new(crate::cache_first::Landed::new()),
         refresh_schedule: Arc::new(crate::cache_first::RefreshSchedule::new()),

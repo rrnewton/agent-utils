@@ -1898,9 +1898,22 @@ pub async fn voice_session(
     // `#553 voice-ws-relay-auth`. A relayed bridge is opened through this server, on a ticket that
     // stands in for the bearer token a browser cannot put on a WebSocket.
     if session.protocol == "vibe-talk-v1" && state.config.conversation.relay_upstream.is_some() {
+        // `voice-full-context-restore`. Opted in, one grant bound to the id minted above —
+        // a reconnect is a new session with a new id, so its tools journal under the call
+        // that asked, and the recap it was armed from already read the earlier one. The
+        // plaintext goes only into the ticket record, never this answer.
+        let journal = (state.config.replay.enabled && state.config.replay.tool_results)
+            .then(|| {
+                session
+                    .conversation_id
+                    .as_deref()
+                    .and_then(|id| ConversationId::parse(id).ok())
+                    .map(|id| state.tool_journal.mint(id))
+            })
+            .flatten();
         session.websocket_url = super::voice_socket::page_url(
             state.config.conversation.websocket_url.as_deref(),
-            &state.voice_tickets.mint(),
+            &state.voice_tickets.mint_with_journal(journal),
         );
     }
     let warming = crate::recent::warm(&state);
@@ -2050,9 +2063,22 @@ pub async fn arm_voice_recap(
              that has not said it takes the replay frame",
         ));
     }
-    let (turns, conversations) =
-        crate::replay::recent_turns(state.store.as_ref(), &id, &state.config.replay.policy).await?;
+    let (turns, conversations, ids) =
+        crate::replay::recent_turns_and_ids(state.store.as_ref(), &id, &state.config.replay.policy)
+            .await?;
     let built = crate::replay::build(&turns, &state.config.replay.policy);
+    // `voice-full-context-restore`, profile route only. A journal that cannot be read
+    // restores the transcript alone rather than failing the call's recap.
+    let tools = if state.config.replay.tool_results && built.included > 0 {
+        let mut entries = Vec::new();
+        for id in &ids {
+            entries.extend(state.store.tool_journal(id).await.unwrap_or_default());
+        }
+        entries.sort_by_key(|entry| entry.at_ms);
+        crate::replay::tool_block(&entries, state.config.replay.tool_max_chars)
+    } else {
+        crate::replay::ToolBlock::default()
+    };
     // A session this server is opening itself (its hello, read-aloud) is owed the next fetch; armed
     // after it has started, the call's own fetch is the one that finds the recap. Bounded: a bridge
     // slow to start one of those delays a call's start by this much at most.
@@ -2063,9 +2089,10 @@ pub async fn arm_voice_recap(
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    let armed = state
-        .voice_recap
-        .arm(&built, request.reason, std::time::Instant::now());
+    let armed =
+        state
+            .voice_recap
+            .arm_with_tools(&built, &tools, request.reason, std::time::Instant::now());
     Ok(no_store(Json(ArmRecapResponse {
         id: armed,
         armed: armed.is_some(),
@@ -8104,6 +8131,7 @@ pub async fn forget_conversation(
     // Its sends, still in the post gate's memory, are part of what was forgotten. `#270
     // voice-transcript-markers`.
     state.post_gate.forget_sends_claimed_into(id.as_str());
+    state.tool_journal.forget(&id);
     // `#512 voice-recap-private-stack`. A recap waiting for the bridge may be a copy of it.
     state.voice_recap.forget();
     Ok(no_store(Json(serde_json::json!({ "forgotten": 1 }))))
@@ -8119,6 +8147,7 @@ pub async fn forget_conversations(
     _scope: WriteScope,
 ) -> Result<Response, ApiError> {
     let forgotten = state.store.forget_all_conversations().await?;
+    state.tool_journal.forget_all();
     state.post_gate.forget_sends();
     // `#511 voice-explicit-send-only`. What the user said lately is part of that record too.
     state.send_intent.forget();
@@ -8166,6 +8195,7 @@ pub const PURGED: &[&str] = &[
     "thread_class",
     // `#1840 vibe-talk-draft-sync-across-devices`.
     "composer_drafts",
+    "tool_journal",
     "message_cache",
 ];
 
@@ -8231,6 +8261,7 @@ pub async fn purge_storage(
     // the store.
     state.reply_pointers.forget();
     state.store.purge_everything().await?;
+    state.tool_journal.forget_all();
     let forgotten = clearing.forget_all();
     drop(changing);
     // `#602 history-settings-and-limits`. Every channel back to the server's history mode, and

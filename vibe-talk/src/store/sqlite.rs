@@ -37,9 +37,9 @@ use super::{
     now_ms, Bookmark, BookmarkAnchor, BookmarkChange, BookmarkPlace, CachedSummary, ChannelAlias,
     ConversationId, ConversationSummary, HistoryMode, HistoryModeSetting, Pin, PinChange,
     PinSnapshot, Pins, ReadMark, RecordedTurn, Retention, Speaker, StateStore, StoreError,
-    SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins, TranscriptCursor, TranscriptPage,
-    Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearResult, UpstreamClearSetting,
-    MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE, MAX_TURN_CHARS,
+    SummaryKey, ThreadPinChange, ThreadPinRecord, ThreadPins, ToolJournalEntry, TranscriptCursor,
+    TranscriptPage, Turn, UpstreamClearAttempt, UpstreamClearMode, UpstreamClearResult,
+    UpstreamClearSetting, MAX_PINS_PER_CHANNEL, MAX_TRANSCRIPT_PAGE, MAX_TURN_CHARS,
 };
 use crate::model::{ChannelId, MessageId, UserId};
 use crate::voice_agent::{EditedPrompt, OwnerPrompt};
@@ -643,6 +643,25 @@ impl SqliteStore {
         // `#2859`: a draft's mention picks ride in their own column, added the same additive
         // way: a rolled-back binary selects its named columns and never reads this one.
         ensure_composer_draft_mentions(&connection)?;
+        // `voice-full-context-restore`: journalled tool results, additive and outside the
+        // ladder for the thread_class reason above. The foreign key is the point: forgetting,
+        // pruning or purging a conversation cannot leave channel text behind here.
+        connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS tool_journal (
+                    conversation_id TEXT    NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+                    seq             INTEGER NOT NULL,
+                    tool            TEXT    NOT NULL,
+                    arguments       TEXT    NOT NULL,
+                    result          TEXT    NOT NULL,
+                    is_error        INTEGER NOT NULL CHECK (is_error IN (0, 1)),
+                    at_ms           INTEGER NOT NULL,
+                    result_cut      INTEGER NOT NULL CHECK (result_cut IN (0, 1)),
+                    shown           TEXT    NOT NULL,
+                    PRIMARY KEY (conversation_id, seq)
+                ) STRICT;",
+            )
+            .map_err(backend)?;
         // The held copy starts as the document stands, so the first read never waits
         // either (`#2066`); a file whose settings cannot be read is not opened at all.
         let held = read_client_settings(&connection)?;
@@ -1984,6 +2003,119 @@ impl StateStore for SqliteStore {
                 .execute("DELETE FROM conversations", [])
                 .map_err(backend)?;
             Ok(removed as u64)
+        })
+        .await
+    }
+
+    async fn append_tool_journal(
+        &self,
+        conversation: &ConversationId,
+        entry: &ToolJournalEntry,
+    ) -> Result<(), StoreError> {
+        let id = conversation.as_str().to_owned();
+        let entry = entry.clone().bounded();
+        self.with_connection(move |connection| {
+            let transaction = connection.transaction().map_err(backend)?;
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO conversations (id, started_at_ms, last_at_ms, preview)
+                     VALUES (?1, ?2, ?2, '')",
+                    rusqlite::params![&id, entry.at_ms],
+                )
+                .map_err(backend)?;
+            transaction
+                .execute(
+                    "INSERT INTO tool_journal
+                        (conversation_id, seq, tool, arguments, result, is_error, at_ms,
+                         result_cut, shown)
+                     VALUES (?1,
+                        (SELECT IFNULL(MAX(seq), 0) + 1 FROM tool_journal
+                          WHERE conversation_id = ?1),
+                        ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        &id,
+                        &entry.tool,
+                        &entry.arguments,
+                        &entry.result,
+                        i64::from(entry.is_error),
+                        entry.at_ms,
+                        i64::from(entry.result_cut),
+                        serde_json::to_string(&entry.shown).unwrap_or_else(|_| "[]".to_owned())
+                    ],
+                )
+                .map_err(backend)?;
+            // Shed oldest past either ceiling, in the same transaction. Bytes as
+            // `ToolJournalEntry::bytes` charges them, shown's JSON punctuation aside.
+            loop {
+                let (count, bytes): (i64, i64) = transaction
+                    .query_row(
+                        "SELECT COUNT(*), IFNULL(SUM(LENGTH(CAST(tool AS BLOB))
+                            + LENGTH(CAST(arguments AS BLOB)) + LENGTH(CAST(result AS BLOB))
+                            + LENGTH(CAST(shown AS BLOB))), 0)
+                         FROM tool_journal WHERE conversation_id = ?1",
+                        [&id],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(backend)?;
+                if usize::try_from(count).unwrap_or(usize::MAX) <= super::MAX_TOOL_JOURNAL_ENTRIES
+                    && usize::try_from(bytes).unwrap_or(usize::MAX) <= super::MAX_TOOL_JOURNAL_BYTES
+                {
+                    break;
+                }
+                transaction
+                    .execute(
+                        "DELETE FROM tool_journal WHERE conversation_id = ?1 AND seq =
+                            (SELECT MIN(seq) FROM tool_journal WHERE conversation_id = ?1)",
+                        [&id],
+                    )
+                    .map_err(backend)?;
+            }
+            transaction.commit().map_err(backend)?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn tool_journal(
+        &self,
+        conversation: &ConversationId,
+    ) -> Result<Vec<ToolJournalEntry>, StoreError> {
+        let id = conversation.as_str().to_owned();
+        self.with_connection(move |connection| {
+            let mut statement = connection
+                .prepare(
+                    "SELECT tool, arguments, result, is_error, at_ms, result_cut, shown
+                     FROM tool_journal WHERE conversation_id = ?1 ORDER BY seq",
+                )
+                .map_err(backend)?;
+            let rows = statement
+                .query_map([&id], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                    ))
+                })
+                .map_err(backend)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (tool, arguments, result, is_error, at_ms, result_cut, shown) =
+                    row.map_err(backend)?;
+                out.push(ToolJournalEntry {
+                    tool,
+                    arguments,
+                    result,
+                    is_error: is_error != 0,
+                    at_ms,
+                    result_cut: result_cut != 0,
+                    shown: serde_json::from_str(&shown).unwrap_or_default(),
+                });
+            }
+            Ok(out)
         })
         .await
     }
@@ -4346,6 +4478,10 @@ impl StateStore for SqliteStore {
             // Every channel back to the server's history mode.
             transaction
                 .execute("DELETE FROM history_modes", [])
+                .map_err(backend)?;
+            // Named rather than left to the cascade, so the purge's answer can name it.
+            transaction
+                .execute("DELETE FROM tool_journal", [])
                 .map_err(backend)?;
             transaction
                 .execute("DELETE FROM conversations", [])
@@ -9371,6 +9507,70 @@ mod tests {
             .await
             .expect("colour");
         assert_eq!(given[0].hue, crate::thread_hues::FIRST_HUE);
+    }
+
+    #[tokio::test]
+    async fn a_tool_journal_is_capped_cascades_and_purges() {
+        // `voice-full-context-restore`.
+        let dir = TempDir::new("sqlite-tool-journal");
+        let store = store(&dir, Retention::default());
+        let entry = |n: i64, result: String| ToolJournalEntry {
+            tool: "read_page".to_owned(),
+            arguments: "{}".to_owned(),
+            result,
+            is_error: false,
+            at_ms: n,
+            result_cut: false,
+            shown: Vec::new(),
+        };
+        // Before any turn: the conversation row is made, not the result dropped.
+        store
+            .append_tool_journal(&id("conv"), &entry(0, "x".repeat(40_000)))
+            .await
+            .expect("journal");
+        let held = store.tool_journal(&id("conv")).await.expect("read");
+        assert_eq!(held[0].result.len(), super::super::MAX_TOOL_RESULT_BYTES);
+        assert!(held[0].result_cut);
+        for n in 1..80 {
+            store
+                .append_tool_journal(&id("conv"), &entry(n, "y".repeat(20_000)))
+                .await
+                .expect("journal");
+        }
+        let held = store.tool_journal(&id("conv")).await.expect("read");
+        assert!(held.len() <= super::super::MAX_TOOL_JOURNAL_ENTRIES);
+        assert!(
+            held.iter().map(ToolJournalEntry::bytes).sum::<usize>()
+                <= super::super::MAX_TOOL_JOURNAL_BYTES,
+            "{} entries over the byte ceiling",
+            held.len()
+        );
+        assert_eq!(held.last().expect("newest").at_ms, 79, "oldest shed first");
+        store
+            .forget_conversation(&id("conv"))
+            .await
+            .expect("forget");
+        assert!(store
+            .tool_journal(&id("conv"))
+            .await
+            .expect("read")
+            .is_empty());
+        store
+            .append_tool_journal(&id("conv2"), &entry(1, "kept".to_owned()))
+            .await
+            .expect("journal");
+        store.purge_everything().await.expect("purge");
+        assert!(store
+            .tool_journal(&id("conv2"))
+            .await
+            .expect("read")
+            .is_empty());
+        let disabled = crate::store::disabled::DisabledStore;
+        assert!(disabled.tool_journal(&id("conv")).await.is_err());
+        assert!(disabled
+            .append_tool_journal(&id("conv"), &entry(1, "x".to_owned()))
+            .await
+            .is_err());
     }
 
     #[tokio::test]

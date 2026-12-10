@@ -436,14 +436,42 @@ pub fn recap_greeting(recap: &crate::voice_recap::Served) -> String {
         counted(recap.lines, "line", "lines"),
         counted(recap.words, "word", "words")
     );
-    match recap.reason {
-        crate::voice_recap::RecapReason::Reconnect => format!(
-            "Session was disconnected; context restored: {restored}{dropped}. \
-             Tool results were not restored."
-        ),
-        crate::voice_recap::RecapReason::Resume => {
-            format!("Context restored: {restored}{dropped}. Tool results were not restored.")
+    // `voice-full-context-restore`: results actually served are counted; none keeps the
+    // earlier wording exactly, whether the journal was off, empty or over budget.
+    let tools = if recap.tool_results == 0 {
+        " Tool results were not restored.".to_owned()
+    } else {
+        let mut tools = format!(
+            ", {}",
+            counted(recap.tool_results, "tool result", "tool results")
+        );
+        if recap.tool_messages > 0 {
+            tools.push_str(&format!(
+                ", {}",
+                counted(recap.tool_messages, "message", "messages")
+            ));
         }
+        if recap.tool_dropped > 0 {
+            tools.push_str(&format!(
+                ", {} older {} dropped",
+                recap.tool_dropped,
+                if recap.tool_dropped == 1 {
+                    "tool result"
+                } else {
+                    "tool results"
+                }
+            ));
+        }
+        tools
+    };
+    let head = match recap.reason {
+        crate::voice_recap::RecapReason::Reconnect => "Session was disconnected; context restored",
+        crate::voice_recap::RecapReason::Resume => "Context restored",
+    };
+    if recap.tool_results == 0 {
+        format!("{head}: {restored}{dropped}.{tools}")
+    } else {
+        format!("{head}: {restored}{dropped}{tools}.")
     }
 }
 
@@ -1320,6 +1348,9 @@ mod tests {
             words,
             lines,
             dropped,
+            tool_results: 0,
+            tool_dropped: 0,
+            tool_messages: 0,
         };
         assert_eq!(
             recap_greeting(&served(Reconnect, 12, 340, 3)),
