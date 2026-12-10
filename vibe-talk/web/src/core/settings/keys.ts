@@ -68,6 +68,8 @@ export const SYNCED_SETTING_KEYS: readonly string[] = [
   "vibe-talk.voice.identities",
   // `#1265 documents-star-hide`. Per-document starred/hidden state, as JSON by document key.
   "vibe-talk.voice.doc-states",
+  // `#2714 vibe-talk-glossary-hide-terms`. Hidden glossary display terms, as a JSON array.
+  "vibe-talk.voice.glossary-hidden",
   // `#2720 vibe-talk-summaries-banner-dismiss`. The dismissed summaries-health failure's
   // identity (class and kind), so the banner stays down for that failure on every device.
   "vibe-talk.voice.summarizer-banner-dismissed",

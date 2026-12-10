@@ -22,6 +22,7 @@ const SETTINGS_FOLDS: readonly string[] = Object.freeze([
   "mark-read",
   "auto-read",
   "message-links",
+  "glossary-hidden",
   "dismissed",
   "labels",
   "settings-channels",

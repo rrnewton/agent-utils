@@ -8037,6 +8037,34 @@ def _act_glossary_term_popup(driver: Driver) -> None:
     _glossary_tap_term(driver, "jitter")
 
 
+def _act_glossary_hidden(driver: Driver) -> None:
+    """`#2714`: Hide jitter in its popup; unlinked at once, listed in Settings."""
+    _glossary_channel(driver)
+    _glossary_tap_term(driver, "jitter")
+    assert bool(driver.js("window.__visible('glossary-popover-hide')")), "no Hide"
+    driver.page.click("#glossary-popover-hide", force=True)
+    driver.page.wait_for_function(
+        "() => !window.__visible('glossary-popover') "
+        "&& !document.querySelector('#discord-log .glossary-term[data-glossary-term=\"jitter\"]')",
+        timeout=10_000,
+    )
+    driver.click("open-settings")
+    driver.page.wait_for_function("() => window.__visible('close-settings')", timeout=5_000)
+    _unfold(driver, "glossary-hidden-list")
+    driver.js("(() => { document.getElementById('glossary-hidden-group').scrollIntoView({block: 'start'}); return true; })()")
+    driver.settle(300)
+
+
+def _after_glossary_hidden(driver: Driver) -> None:
+    """Unhide jitter and prove it links again, leaving later scenes clean."""
+    driver.page.locator("#glossary-hidden-list button").first.click(force=True)
+    driver.click("close-settings")
+    driver.page.wait_for_function(
+        "() => document.querySelector('#discord-log .glossary-term[data-glossary-term=\"jitter\"]') !== null",
+        timeout=10_000,
+    )
+
+
 def _act_glossary_open(driver: Driver) -> None:
     """`#2233`: the glossary opened from a defined term's popup: full screen, at that term."""
     _glossary_channel(driver)
@@ -13235,6 +13263,18 @@ SCENES: tuple[Scene, ...] = (
         expect=(
             ("the banner is back", "window.__visible('summarizer-health-banner')"),
             ("the marker gave way to it", "!window.__visible('summarizer-health-marker')"),
+        ),
+    ),
+    Scene(
+        name="160-glossary-hidden-settings",
+        profiles=MATRIX_PROFILES,
+        what="#2714 jitter hidden from its popup: unlinked in messages, listed in Settings with Unhide",
+        act=_act_glossary_hidden,
+        after=_after_glossary_hidden,
+        expect=(
+            ("Settings lists jitter", "document.getElementById('glossary-hidden-list').textContent.includes('jitter')"),
+            ("with an Unhide touch target", "(() => { const b = document.querySelector('#glossary-hidden-list button'); return !!b && b.textContent === 'Unhide' && b.getBoundingClientRect().height >= 48; })()"),
+            ("jitter is not linked", "!document.querySelector('#discord-log .glossary-term[data-glossary-term=\"jitter\"]')"),
         ),
     ),
     Scene(

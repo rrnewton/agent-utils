@@ -44,6 +44,7 @@ export interface SettingsSyncViewDependencies {
     readonly THREADS_UNPACK_LAST_K_KEY: string;
     readonly THREAD_CARD_STATES_KEY: string;
     readonly DOC_STATES_KEY: string;
+    readonly GLOSSARY_HIDDEN_KEY: string;
     readonly SUMMARIZER_BANNER_DISMISSED_KEY: string;
     readonly THREADS_MAIN_KEY: string;
     readonly THREAD_ORDER_KEY: string;
@@ -80,6 +81,7 @@ export interface SettingsSyncViewDependencies {
   threadCardStates(): void;
   /** `#1265 documents-star-hide`. Another device starred or hid a document. */
   docStates(): void;
+  glossaryHidden(): void;
   /** `#2720 vibe-talk-summaries-banner-dismiss`. Another device dismissed or un-dismissed the standing summaries failure. */
   healthBanner(): void;
   threadsMain(): void;
@@ -202,6 +204,9 @@ export function mountSettingsSyncView(deps: SettingsSyncViewDependencies) {
           deps.docStates();
           break;
         }
+        case deps.keys.GLOSSARY_HIDDEN_KEY:
+          deps.glossaryHidden();
+          break;
         case deps.keys.SUMMARIZER_BANNER_DISMISSED_KEY:
           deps.healthBanner();
           break;

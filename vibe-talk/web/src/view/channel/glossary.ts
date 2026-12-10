@@ -16,6 +16,9 @@ import type { GlossaryTerm } from "./glossarypanel.ts";
 
 export type { GlossaryTerm } from "./glossarypanel.ts";
 
+/** `#2714`: the synced hidden-display-terms key (server `SYNCED_KEYS` too). */
+export const GLOSSARY_HIDDEN_KEY = "vibe-talk.voice.glossary-hidden";
+
 /** What the glossary view asks of the page. */
 export interface GlossaryDependencies {
   byId<K extends keyof ElementById>(id: K): ElementById[K];
@@ -32,6 +35,8 @@ export interface GlossaryDependencies {
   jumpToMessage(ref: MessageLinkRef): void;
   /** `#2233`. The back gesture's entries follow what is open. */
   scheduleBackSync?(): void;
+  /** `#2714`: device storage; the settings sync mirrors the synced key. */
+  storage?(): { getItem(key: string): string | null; setItem(key: string, value: string): void };
 }
 
 /** The glossary view's commands. */
@@ -42,6 +47,8 @@ export interface GlossaryView {
   panelOpen(): boolean;
   /** `#2233`. Close the full-screen glossary (Back's `menu:glossary`); whether it was open. */
   closePanel(): boolean;
+  /** `#2714`: another device hid/unhid a term (settings live frame). */
+  applyHiddenTerms(): void;
   /** Take down the listeners this mount added. */
   unmount(): void;
 }
@@ -65,6 +72,68 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
   let popoverOpener: HTMLElement | null = null;
   /** The message the popover's source line names, where it names one (`#2273`). */
   let popoverSource: MessageLinkRef | null = null;
+  let hiddenList: string[] = [];
+  const hiddenNorms = () => new Set(hiddenList.map(normalize));
+  function readHidden(): string[] {
+    try {
+      const parsed: unknown = JSON.parse(deps.storage?.().getItem(GLOSSARY_HIDDEN_KEY) ?? "[]");
+      if (!Array.isArray(parsed)) return [];
+      const seen = new Set<string>();
+      return parsed.filter((one): one is string => {
+        if (typeof one !== "string" || !normalize(one) || seen.has(normalize(one))) return false;
+        seen.add(normalize(one));
+        return true;
+      });
+    } catch { return []; }
+  }
+  function renderHiddenSettings(): void {
+    const list = deps.byId("glossary-hidden-list");
+    deps.byId("glossary-hidden-state").textContent = hiddenList.length
+      ? "These words are not underlined in messages. Their definitions stay in the glossary."
+      : "No hidden glossary words.";
+    list.replaceChildren(...hiddenList.map((term) => {
+      const row = document.createElement("li");
+      row.className = "glossary-hidden-row";
+      const word = document.createElement("span");
+      word.className = "glossary-hidden-word";
+      word.textContent = term;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "secondary";
+      button.textContent = "Unhide";
+      button.setAttribute("aria-label", `Unhide ${term}`);
+      button.addEventListener("click", () => unhideTerm(term));
+      row.append(word, button);
+      return row;
+    }));
+  }
+  function applyHiddenToLists(): void {
+    const hidden = hiddenNorms();
+    for (const id of ["discord-log", "pinned-log"]) {
+      const root = document.getElementById(id);
+      if (!root) continue;
+      for (const button of Array.from(root.querySelectorAll(".glossary-term"))) {
+        if (hidden.has(normalize(button.getAttribute("data-glossary-term") || button.textContent || ""))) {
+          button.replaceWith(document.createTextNode(button.textContent || ""));
+        }
+      }
+      linkTermsIn(root);
+    }
+    renderHiddenSettings();
+    panel.refresh();
+  }
+  function writeHidden(next: string[]): boolean {
+    const value = JSON.stringify(next);
+    // The server's per-value limit, in bytes: refused whole, never truncated.
+    if (new TextEncoder().encode(value).length > 64 * 1024) return false;
+    try { deps.storage?.().setItem(GLOSSARY_HIDDEN_KEY, value); } catch { return false; }
+    hiddenList = next;
+    applyHiddenToLists();
+    return true;
+  }
+  function unhideTerm(term: string): void {
+    writeHidden(hiddenList.filter((one) => normalize(one) !== normalize(term)));
+  }
 
   const wtf = () => deps.byId("selection-chip-wtf");
   const popover = () => deps.byId("glossary-popover");
@@ -101,6 +170,8 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     known = false,
   ): void {
     popoverTerm = known ? term : null;
+    setHiddenIfChanged(deps.byId("glossary-popover-hide"), !known || hiddenNorms().has(normalize(term)));
+    deps.byId("glossary-popover-state").textContent = "";
     deps.byId("glossary-popover-term").textContent = term;
     deps.byId("glossary-popover-body").textContent = savedNote
       ? `${body} Saved to the glossary.`
@@ -276,11 +347,13 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     });
     const nodes: Text[] = [];
     for (let node = walker.nextNode(); node; node = walker.nextNode()) nodes.push(node as Text);
+    const hidden = hiddenNorms();
     for (const node of nodes) {
       const text = node.textContent || "";
       const lower = text.toLowerCase();
       let best: { at: number; entry: GlossaryTerm } | null = null;
       for (const entry of terms) {
+        if (hidden.has(normalize(entry.term))) continue;
         const at = lower.indexOf(normalize(entry.term));
         if (at >= 0 && (!best || at < best.at || (at === best.at && entry.term.length > best.entry.term.length))) {
           best = { at, entry };
@@ -337,6 +410,8 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     openDocument: (key) => deps.openDocument(key),
     jumpToMessage: (ref) => deps.jumpToMessage(ref),
     scheduleBackSync: () => deps.scheduleBackSync?.(),
+    hiddenNorms,
+    unhide: unhideTerm,
   });
 
   // Terms load lazily on first selection, never at page load: a page that
@@ -374,6 +449,13 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
     event.preventDefault();
     event.stopPropagation();
     void pressWtf();
+  });
+  listen<MouseEvent>(deps.byId("glossary-popover-hide"), "click", () => {
+    const term = popoverTerm;
+    if (!term) return;
+    if (hiddenNorms().has(normalize(term)) || writeHidden([...hiddenList, term])) closePopover();
+    else deps.byId("glossary-popover-state").textContent =
+      `Couldn't hide “${term}”: the hidden list is too large for the server to keep. Nothing was removed.`;
   });
   listen<MouseEvent>(deps.byId("glossary-popover-close"), "click", () => closePopover());
   // `#2233`. The Glossary button: the popover gives way to the full-screen glossary, at the term the
@@ -484,8 +566,11 @@ export function createGlossaryView(deps: GlossaryDependencies): GlossaryView {
       : null;
   if (observer && log) observer.observe(log, { childList: true, subtree: true });
 
+  hiddenList = readHidden();
+  renderHiddenSettings();
   return {
     refreshTerms,
+    applyHiddenTerms() { hiddenList = readHidden(); applyHiddenToLists(); },
     panelOpen: () => panel.isOpen(),
     closePanel: () => panel.close(),
     unmount() {

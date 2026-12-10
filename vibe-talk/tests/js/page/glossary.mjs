@@ -421,3 +421,52 @@ test("`#2233 vibe-talk-glossary-popup`: a source jump taken with Discuss open be
   await untilDeepLink(page, () => rowWithId(page, "1000000000000000002")?.getAttribute("data-landed") === "true");
   assert.equal(page.el("discuss-panel").hidden, false, "the source jump closed Discuss");
 });
+
+test("`#2714 vibe-talk-glossary-hide-terms`: Hide unwraps the term, persists it, Settings and Glossary list it with Unhide", async () => {
+  const page = await glossaryPage(PHONE);
+  const button = await tapDefinedTerm(page, "deploy");
+  assert.equal(page.el("glossary-popover-hide").hidden, false, "a known term carries no Hide");
+  await page.el("glossary-popover-hide").click();
+  await page.settle();
+  assert.equal(page.el("glossary-popover").hidden, true, "hiding left the popover up");
+  assert.equal(button.parentNode, null, "the hidden term is still a button in message text");
+  assert.deepStrictEqual(JSON.parse(page.storage.get("vibe-talk.voice.glossary-hidden")), ["deploy"]);
+  const rows = page.el("glossary-hidden-list").descendants();
+  assert.ok(rows.some((n) => n.textContent === "deploy"), "Settings does not list the hidden word");
+  const settingsUnhide = rows.find((n) => n.tagName === "button" && n.textContent === "Unhide");
+  assert.ok(settingsUnhide, "Settings carries no Unhide");
+  // The full glossary still lists it, marked, with its own Unhide; search finds it.
+  await pressWtf(page);
+  await openGlossary(page);
+  assert.ok(shownTerms(page).includes("deploy"));
+  assert.ok(page.el("glossary-panel-list").descendants().some((n) => n.textContent === "Hidden"), "no Hidden badge");
+  await page.el("glossary-panel-search").setValue("deploy");
+  assert.deepStrictEqual(shownTerms(page), ["deploy", "42 rule"]);
+  await page.el("glossary-panel-close").click();
+  await settingsUnhide.click();
+  await page.settle();
+  assert.deepStrictEqual(JSON.parse(page.storage.get("vibe-talk.voice.glossary-hidden")), []);
+  assert.match(page.el("glossary-hidden-state").textContent, /No hidden/);
+});
+
+test("`#2714 vibe-talk-glossary-hide-terms`: a hide past the synced-value limit is refused by name, nothing truncated", async () => {
+  const page = await glossaryPage(PHONE, { arrange: (p) => {
+    p.storage.set("vibe-talk.voice.glossary-hidden", JSON.stringify(["x".repeat(64 * 1024 - 10)]));
+  } });
+  const before = page.storage.get("vibe-talk.voice.glossary-hidden");
+  const button = await tapDefinedTerm(page, "deploy");
+  await page.el("glossary-popover-hide").click();
+  await page.settle();
+  assert.equal(page.el("glossary-popover").hidden, false, "a refused hide closed the popover");
+  assert.match(page.el("glossary-popover-state").textContent, /deploy.*too large|too large.*deploy/i);
+  assert.equal(page.storage.get("vibe-talk.voice.glossary-hidden"), before, "the list was truncated or rewritten");
+  assert.ok(button.parentNode, "the refused term was unlinked anyway");
+});
+
+test("`#2714 vibe-talk-glossary-hide-terms`: a kept hidden list is back on reload, in Settings and the Glossary", async () => {
+  const page = await glossaryPage(PHONE, { arrange: (p) => p.storage.set("vibe-talk.voice.glossary-hidden", '["Deploy"]') });
+  assert.ok(page.el("glossary-hidden-list").descendants().some((n) => n.textContent === "Deploy"));
+  await pressWtf(page);
+  await openGlossary(page);
+  assert.ok(page.el("glossary-panel-list").descendants().some((n) => n.textContent === "Hidden"));
+});

@@ -52,6 +52,8 @@ export interface GlossaryPanelDependencies {
   jumpToMessage(ref: MessageLinkRef): void;
   /** The back gesture's entries follow what is open. */
   scheduleBackSync?(): void;
+  hiddenNorms?(): Set<string>;
+  unhide?(term: string): void;
 }
 
 /** The glossary popup's commands. */
@@ -61,6 +63,8 @@ export interface GlossaryPanel {
   /** Close it, giving the focus back when `refocus` (the default); whether it was open. */
   close(refocus?: boolean): boolean;
   isOpen(): boolean;
+  /** `#2714`: redraw an open glossary after a hide/unhide. */
+  refresh(): void;
   unmount(): void;
 }
 
@@ -248,6 +252,14 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
       const badge = element("span", "glossary-entry-badge", origin);
       badge.setAttribute("data-origin", entry.origin);
       head.append(document.createTextNode(" "), badge);
+    }
+    if (deps.hiddenNorms?.().has(norm)) {
+      const badge = element("span", "glossary-entry-badge", "Hidden");
+      const button = element("button", "secondary glossary-entry-unhide", "Unhide");
+      button.setAttribute("type", "button");
+      button.setAttribute("aria-label", `Unhide ${entry.term}`);
+      button.addEventListener("click", () => deps.unhide?.(entry.term));
+      head.append(document.createTextNode(" "), badge, document.createTextNode(" "), button);
     }
     row.append(head);
     row.append(element("p", "glossary-entry-definition", String(entry.definition ?? "")));
@@ -473,5 +485,5 @@ export function createGlossaryPanel(deps: GlossaryPanelDependencies): GlossaryPa
     }
   });
 
-  return { open, close, isOpen, unmount };
+  return { open, close, isOpen, refresh() { if (isOpen()) render(); }, unmount };
 }

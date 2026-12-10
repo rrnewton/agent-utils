@@ -135,6 +135,8 @@ pub const SYNCED_KEYS: &[&str] = &[
     // Per-document starred/hidden state (`#1265 documents-star-hide`): a JSON map
     // by canonical document key, kept per item as the thread-card states are.
     "vibe-talk.voice.doc-states",
+    // Hidden glossary display terms (`#2714`): a JSON array, display-only.
+    "vibe-talk.voice.glossary-hidden",
     // The dismissed summaries-health failure's identity (class and kind), so the
     // banner stays down for that one failure on every device
     // (`#2720 vibe-talk-summaries-banner-dismiss`).

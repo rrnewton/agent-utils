@@ -160,7 +160,7 @@ import {staleWords} from "../present/rows/index.ts";
 import {tokenFingerprint} from "../core/channels/index.ts";
 import {createDocumentsView, createViewSelector, DOC_STATES_KEY} from "../view/documents/index.ts";
 import {createDiscussView} from "../view/catchup/index.ts";
-import {createGlossaryView} from "../view/channel/index.ts";
+import {createGlossaryView, GLOSSARY_HIDDEN_KEY} from "../view/channel/index.ts";
 import {createTimelineView} from "../view/channel/index.ts";
 import {COLLAPSE_OVER_CHARS, FOLD_LESS, FOLD_MORE, createFolding} from "../view/channel/index.ts";
 import {createChannelRows} from "../view/channel/index.ts";
@@ -1694,6 +1694,7 @@ const glossaryView = createGlossaryView({
   // `#2233 vibe-talk-glossary-popup`: a glossary source tap jumps as a Discuss citation does.
   jumpToMessage: (ref) => { void shellNavigation.jumpToMessageLink(ref); },
   scheduleBackSync: () => shellNavigation.scheduleBackSync(),
+  storage: () => deviceStorageOnUse(),
 });
 
 /**
@@ -9494,6 +9495,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
       get THREADS_UNPACK_LAST_K_KEY() { return THREADS_UNPACK_LAST_K_KEY; },
       get THREAD_CARD_STATES_KEY() { return THREAD_CARD_STATES_KEY; },
       get DOC_STATES_KEY() { return DOC_STATES_KEY; },
+      get GLOSSARY_HIDDEN_KEY() { return GLOSSARY_HIDDEN_KEY; },
       get SUMMARIZER_BANNER_DISMISSED_KEY() { return SUMMARIZER_BANNER_DISMISSED_KEY; },
       get THREADS_MAIN_KEY() { return THREADS_MAIN_KEY; },
       get THREAD_ORDER_KEY() { return THREAD_ORDER_KEY; },
@@ -9593,6 +9595,7 @@ const settingsSyncGlue = createSettingsSyncGlue({
     docStates: () => {
       documentsView.reloadDocStates();
     },
+    glossaryHidden: () => glossaryView.applyHiddenTerms(),
     healthBanner: () => {
       healthBanner.refresh();
     },

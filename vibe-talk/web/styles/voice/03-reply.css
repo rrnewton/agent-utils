@@ -541,6 +541,14 @@
   outline-offset: 1px;
 }
 
+/* `#2714`: Hide, quiet at the foot, a full touch target (R9). */
+.glossary-popover-actions { margin: 0.4rem 0 0; text-align: right; }
+.glossary-popover-hide { min-width: 3rem; min-height: 3rem; }
+.glossary-hidden-list { margin: 0; padding: 0; list-style: none; }
+.glossary-hidden-row { display: flex; align-items: center; gap: 0.6rem; padding: 0.2rem 0; }
+.glossary-hidden-word { flex: 1; overflow-wrap: anywhere; }
+.glossary-hidden-row button, .glossary-entry-unhide { min-height: 3rem; }
+
 .glossary-popover-close {
   position: absolute;
   top: 0.3rem;

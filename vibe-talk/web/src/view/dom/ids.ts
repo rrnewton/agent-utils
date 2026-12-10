@@ -284,6 +284,8 @@ export interface ElementById {
   "fold-debug-body": HTMLDivElement;
   "fold-dismissed": HTMLButtonElement;
   "fold-dismissed-body": HTMLDivElement;
+  "fold-glossary-hidden": HTMLButtonElement;
+  "fold-glossary-hidden-body": HTMLDivElement;
   "fold-help": HTMLButtonElement;
   "fold-hidden-channels": HTMLButtonElement;
   "fold-hidden-channels-body": HTMLDivElement;
@@ -316,6 +318,9 @@ export interface ElementById {
   "forget-dismissed-sends": HTMLButtonElement;
   "forget-token": HTMLButtonElement;
   "frame-body": HTMLElement;
+  "glossary-hidden-group": HTMLElement;
+  "glossary-hidden-list": HTMLUListElement;
+  "glossary-hidden-state": HTMLParagraphElement;
   "glossary-panel": HTMLDivElement;
   "glossary-panel-close": HTMLButtonElement;
   "glossary-panel-count": HTMLSpanElement;
@@ -327,9 +332,11 @@ export interface ElementById {
   "glossary-popover": HTMLDivElement;
   "glossary-popover-body": HTMLParagraphElement;
   "glossary-popover-close": HTMLButtonElement;
+  "glossary-popover-hide": HTMLButtonElement;
   "glossary-popover-link": HTMLAnchorElement;
   "glossary-popover-open": HTMLButtonElement;
   "glossary-popover-source": HTMLParagraphElement;
+  "glossary-popover-state": HTMLParagraphElement;
   "glossary-popover-term": HTMLParagraphElement;
   "goto-message": HTMLDivElement;
   "goto-message-close": HTMLButtonElement;

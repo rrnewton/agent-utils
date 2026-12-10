@@ -2664,6 +2664,16 @@
                   </div>
                   </section>
 
+                  <section class="settings-group" id="glossary-hidden-group">
+                    <div class="group-head">
+                      <h3 title="Glossary words you hid: no longer underlined in messages, on every device."><button class="fold-toggle" id="fold-glossary-hidden" type="button" aria-expanded="false" aria-controls="fold-glossary-hidden-body">Hidden glossary words</button></h3>
+                    </div>
+                    <div class="fold-body" id="fold-glossary-hidden-body" hidden="until-found">
+                      <p id="glossary-hidden-state" class="hint" aria-live="polite"></p>
+                      <ul id="glossary-hidden-list" class="glossary-hidden-list" aria-label="Hidden glossary words"></ul>
+                    </div>
+                  </section>
+
                   <section class="settings-group" id="dismissed-group">
                     <div class="group-head">
                       <h3 title="Messages you dismissed from the outbox unsent, kept on this device for a week in case you want one back."><button class="fold-toggle" id="fold-dismissed" type="button" aria-expanded="false" aria-controls="fold-dismissed-body">Recently dismissed</button></h3>
@@ -4712,6 +4722,8 @@ writable = true</pre>
       <p id="glossary-popover-term" class="glossary-popover-term"></p>
       <p id="glossary-popover-body" class="glossary-popover-body" aria-live="polite"></p>
       <p id="glossary-popover-source" class="glossary-popover-source" hidden>Source: <a id="glossary-popover-link" href="#">source</a></p>
+      <p class="glossary-popover-actions"><button id="glossary-popover-hide" class="secondary glossary-popover-hide" type="button" title="Stop underlining this term in messages" hidden>Hide</button></p>
+      <p id="glossary-popover-state" class="hint" aria-live="polite"></p>
       <!-- `#2233 vibe-talk-glossary-popup`: Glossary, in the top corner beside the X (no row of its own,
            so the popover is no taller than before): the whole glossary, full screen, at this term. -->
       <button id="glossary-popover-open" class="glossary-popover-open" type="button" title="Open the glossary" aria-haspopup="dialog" aria-controls="glossary-panel"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20" /><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z" /></svg>Glossary</button>
