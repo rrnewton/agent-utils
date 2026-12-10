@@ -346,7 +346,8 @@ fn scope_of(
                 .is_some_and(|began| {
                     now_ms.saturating_sub(began) < crate::cache::REVALIDATE_WITHIN_MS
                 });
-            let whole = complete && horizon.is_some_and(|h| !h.at_age_limit);
+            let whole =
+                !searched.stale_serve && complete && horizon.is_some_and(|h| !h.at_age_limit);
             SearchScope {
                 channel: channel.clone(),
                 state: "searched",
@@ -369,6 +370,7 @@ fn scope_of(
                 stale: count(outcome.stale),
                 dropped_ms: outcome.dropped_ms,
                 resume_below_ms: outcome.resume_below_ms,
+                stale_serve: searched.stale_serve,
             }
         }
     }

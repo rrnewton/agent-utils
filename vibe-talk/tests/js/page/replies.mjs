@@ -2043,6 +2043,27 @@ test("`#277 send-order`: a reply that cannot be placed at all holds its channel 
   assert.deepEqual(postedWhere(page), [["a note written after it", null]], "a Dismiss did not let the note go");
 });
 
+test("`#2843`: a dated reply-placing answer without the message posts nothing and says the channel is still being read", async () => {
+  const { page, standard } = await unplacedArrival({ id: "207", content: "an aside on the main channel" });
+  const down = errorResponse(502, "chat_error", "history read timed out");
+  // Only the reply's placing read answers, and from the copy: dated, and the
+  // copy does not hold the message answered yet.
+  page.timeline = async (path, options) => {
+    if (!String(path).includes("reason=reply-place")) return down(path, options);
+    const answer = JSON.parse(await (await standard(path, options)).text());
+    return json(200, { ...answer, refresh_failed: "from the copy",
+      messages: (answer.messages || []).filter((m) => String(m.id) !== "207") });
+  };
+  distinctReplies(page);
+  await replyQuietly(page, "207", "an answer while the copy catches up");
+  assert.equal(page.repliesPosted.length, 0, "a reply was posted where a dated answer could not place it");
+  const [reply] = outgoingRows(page);
+  assert.equal(reply.getAttribute("data-send-state"), "failed");
+  assert.match(reply.text(), /still being read[^.]*try again/);
+  assert.ok(!/not among the channel's newest messages/.test(reply.text()),
+    "a dated answer was said to prove the message is not among the newest");
+});
+
 test("`#277 send-order`: after a reload a note still waits behind a reply that could not be placed, and goes once Retry has sent it", async () => {
   const { page } = await unplacedArrival({ id: "207", content: "an aside on the main channel" });
   await replyQuietly(page, "207", "an answer to the aside");

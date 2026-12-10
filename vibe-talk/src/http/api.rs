@@ -3294,7 +3294,23 @@ pub async fn timeline(
                 after: query.after,
                 limit,
             };
-            let answer = ops::timeline(&state, caller, &channel_id, &request).await?;
+            // `#3204 vibe-talk-no-copy-dated-answer` (provisional): an
+            // untagged or unknown-word HTTP timeline read is page-shaped,
+            // so the server assigns it `page-untagged` here alone —
+            // copy or pending at once, truthfully attributed upstream,
+            // the access line keeping what arrived. Internal untagged
+            // reads (recap, tools) never pass this handler and stay
+            // in-band.
+            let answer = if matches!(
+                crate::read_reason::ReadReason::current(),
+                crate::read_reason::ReadReason::Untagged | crate::read_reason::ReadReason::Other
+            ) {
+                crate::read_reason::ReadReason::PageUntagged
+                    .scope(ops::timeline(&state, caller, &channel_id, &request))
+                    .await?
+            } else {
+                ops::timeline(&state, caller, &channel_id, &request).await?
+            };
             (limit, request, answer, None)
         }
     };
@@ -8270,6 +8286,10 @@ pub async fn set_message_cache(
     } else {
         lifecycle.switch_off(&state.message_cache).await?
     };
+    // An erase (or a pending one honoured) must not leave a landed page
+    // handing erased rows back, nor a spent schedule delaying the refill.
+    state.landed.clear();
+    state.refresh_schedule.clear();
     Ok(no_store(Json(status)))
 }
 
@@ -8285,6 +8305,8 @@ pub async fn erase_message_cache(
 ) -> Result<Response, ApiError> {
     let lifecycle = message_cache_lifecycle(&state)?;
     let status = lifecycle.erase_now(&state.message_cache).await?;
+    state.landed.clear();
+    state.refresh_schedule.clear();
     Ok(no_store(Json(status)))
 }
 

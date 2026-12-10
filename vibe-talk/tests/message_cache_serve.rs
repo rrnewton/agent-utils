@@ -106,6 +106,73 @@ async fn settled_event(state: &AppState) {
     }
 }
 
+/// A decoupled fill finished (`#3204`): its behind reads ended and
+/// the writer caught up, and neither a landed page nor a spent refresh
+/// schedule is left behind, as an in-band fill left neither.
+async fn filled(state: &AppState) {
+    tokio::time::timeout(WAIT, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    settled(state).await;
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+}
+
+/// A plain newest ask, for [`in_band`].
+fn ask(view: TimelineView, limit: u16) -> vibe_talk::threads::TimelineRequest {
+    vibe_talk::threads::TimelineRequest {
+        view,
+        limit,
+        ..Default::default()
+    }
+}
+
+/// An internal untagged timeline read, straight through `ops`: the
+/// in-band path recap and the tools keep (`#3204` decoupled only the
+/// HTTP handler, which assigns `page-untagged`). Serve-rule tests use
+/// it so "never served" still means the provider was waited for, not
+/// merely that a dated page claimed no proof. The page as JSON, in
+/// the timeline's own field names.
+async fn in_band(
+    state: &AppState,
+    channel: &str,
+    request: vibe_talk::threads::TimelineRequest,
+) -> Value {
+    let (_, page) =
+        vibe_talk::ops::timeline(state, vibe_talk::auth::Scope::Write, channel, &request)
+            .await
+            .expect("the internal read answered");
+    serde_json::to_value(page).expect("a timeline page is JSON")
+}
+
+/// One HTTP step back taken to its landed page: an unproven step
+/// answers pending at once (empty, its own cursor, more below, dated
+/// words — asserted here, so no caller can paper over a false end),
+/// its walk ends by event, and the re-read takes what landed. A step
+/// the copy proves answers its rows directly and is returned as is.
+async fn step_landed(state: &AppState, uri: &str, cursor: &str) -> Value {
+    let mut ended = state.live.subscribe_older();
+    let first = ok(state, uri, WRITE_TOKEN).await;
+    if first["older_pending"] != true {
+        return first;
+    }
+    assert!(texts(&first).is_empty(), "pending carries no rows: {first}");
+    assert_eq!(first["has_more"], true, "{first}");
+    assert_eq!(first["next_before"], cursor, "its own cursor: {first}");
+    assert!(first["refresh_failed"].is_string(), "dated: {first}");
+    assert!(
+        first.get("settled_below_ms").is_none(),
+        "pending proves nothing: {first}"
+    );
+    let event = older_event_for(&mut ended, cursor).await;
+    assert!(event.ok, "the walk landed: {event:?}");
+    ok(state, uri, WRITE_TOKEN).await
+}
+
 async fn settled(state: &AppState) {
     assert!(
         state.message_cache.shadow_settled(WAIT).await,
@@ -182,7 +249,7 @@ impl Deployment {
             WRITE_TOKEN,
         )
         .await;
-        settled(&self.state).await;
+        filled(&self.state).await;
     }
 
     /// Fill the read channel's `main` from a write-token timeline read of its newest `limit`
@@ -195,7 +262,7 @@ impl Deployment {
             WRITE_TOKEN,
         )
         .await;
-        settled(&self.state).await;
+        filled(&self.state).await;
     }
 
     /// Fill the read channel's `main` from a write-token window read.
@@ -423,7 +490,14 @@ async fn a_channel_in_doubt_is_not_served() {
     cache.mark_suspect(&ChanKey::new(LEGACY, READ_CHANNEL));
 
     let held = d.chat.hold_next_timeline();
-    let mut request = d.spawn_timeline(5);
+    // Internal and untagged: HTTP answers this doubt dated at once
+    // (`a_suspect_stretch_answers_dated_with_its_doubt_named`), so the
+    // serve rule itself is held to the in-band path.
+    let state = d.state.clone();
+    let mut request =
+        tokio::spawn(
+            async move { in_band(&state, READ_CHANNEL, ask(TimelineView::Main, 5)).await },
+        );
     assert!(
         tokio::time::timeout(AT_ONCE, &mut request).await.is_err(),
         "a channel in doubt waits for the provider, as today"
@@ -709,9 +783,11 @@ async fn a_fresh_window_is_served_and_checked_against_upstream() {
 }
 
 #[tokio::test]
-async fn with_no_cache_open_a_reload_waits_for_the_provider() {
-    // No copy open (the Locked/pre-open state): a reload behind a
-    // provider that has not answered is still waiting a second later.
+async fn with_no_cache_open_a_reload_is_dated_empty_and_the_read_behind_lands_it() {
+    // No copy open (the Locked/pre-open state), `#3204`: a reload
+    // answers dated and empty at once, naming the unavailable copy —
+    // never a wait on the provider, never a settled claim — and the
+    // one read behind it lands the provider page for the next read.
     let d = deployment("cache-serve-off").await;
     d.fill_timeline().await;
     d.clock.advance(2 * HOUR);
@@ -723,19 +799,35 @@ async fn with_no_cache_open_a_reload_waits_for_the_provider() {
         .expect("close the copy");
 
     let held = d.chat.hold_next_timeline();
-    let began = std::time::Instant::now();
-    let mut request = d.spawn_timeline(5);
-    assert!(
-        tokio::time::timeout(AT_ONCE, &mut request).await.is_err(),
-        "with no cache open, nothing answers until the provider does"
+    let body = tokio::time::timeout(WAIT, d.spawn_timeline(5))
+        .await
+        .expect("answered while the provider was held")
+        .expect("the request ran");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(
+        body["refresh_failed"],
+        "This server's saved messages are unavailable right now; this view is being read.",
+        "{body}"
     );
-    eprintln!(
-        "cache-serve measurement: reload with no cache open still unanswered after {} ms \
-         (provider held)",
-        began.elapsed().as_millis()
-    );
-    held.release.send(()).expect("the read is waiting");
-    let body = request.await.expect("the request ran");
+    assert_eq!(body["has_more"], true, "unknown, never the end: {body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert!(body.get("settled_below_ms").is_none(), "{body}");
+    held.entered
+        .await
+        .expect("the read behind it reached the provider");
+    held.release.send(()).expect("the read is still out");
+    landed(
+        &d.state,
+        &newest_key(READ_CHANNEL, TimelineView::Main, 5),
+        None,
+    )
+    .await;
+    let body = ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=5"),
+        WRITE_TOKEN,
+    )
+    .await;
     assert_eq!(
         texts(&body),
         [
@@ -744,25 +836,13 @@ async fn with_no_cache_open_a_reload_waits_for_the_provider() {
             "message 9",
             "message 10",
             "message 11"
-        ]
+        ],
+        "the landed provider page, no copy needed: {body}"
     );
+    assert!(body.get("refresh_failed").is_none(), "{body}");
     settled(&d.state).await;
-    let timeline = counts(&d.state, "timeline_fallback");
-    assert_eq!(timeline.served, 0);
-    // `#502 cache-serve-coverage`: the reader waited for upstream, held past a second (the other
-    // read timed upstream is the fill's); the cache would have had its answer far sooner, and
-    // says how soon.
-    // With no cache open there is no evaluation to time: the reload
-    // counts off, and only the fill's upstream read is timed.
-    assert_eq!(timeline.misses.off, 1, "{timeline:?}");
-    let latency = timeline.latency;
-    assert_eq!(
-        (latency.cache.n, latency.upstream.n, latency.would.n),
-        (0, 1, 0),
-        "{latency:?}"
-    );
+    assert_eq!(counts(&d.state, "timeline_fallback").served, 0);
 }
-
 #[tokio::test]
 async fn a_read_token_reload_is_served_like_a_write_one() {
     // Serving is scope-blind (`#2846`): the read token's reload is
@@ -831,6 +911,24 @@ impl Deployment {
                 ),
             ),
             WRITE_TOKEN,
+        )
+        .await;
+        settled(&self.state).await;
+        body
+    }
+
+    /// [`Self::step_back`] taken through pending to its landed page.
+    async fn step_landed(&self, limit: u16, cursor: &str) -> Value {
+        let body = step_landed(
+            &self.state,
+            &path(
+                READ_CHANNEL,
+                &format!(
+                    "/timeline?view=main&limit={limit}&before={}",
+                    url_encode(cursor)
+                ),
+            ),
+            cursor,
         )
         .await;
         settled(&self.state).await;
@@ -936,16 +1034,27 @@ async fn back_to_back_reloads_are_each_served_and_a_step_back_still_reaches_olde
         .as_str()
         .expect("a forward cursor")
         .to_owned();
-    let delta = ok(
+    // Decoupled (`#3204`): the catch-up answers the held copy dated
+    // at once, and the delta its read behind lands is the next read
+    // from the same cursor.
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    let poll = path(
+        READ_CHANNEL,
+        &format!("/timeline?view=main&limit=5&after={}", url_encode(&after)),
+    );
+    let dated = ok(&d.state, &poll, WRITE_TOKEN).await;
+    assert_eq!(texts(&dated).len(), 5, "{dated}");
+    assert!(dated["refresh_failed"].is_string(), "{dated}");
+    assert!(dated.get("settled_below_ms").is_none(), "{dated}");
+    landed(
         &d.state,
-        &path(
-            READ_CHANNEL,
-            &format!("/timeline?view=main&limit=5&after={}", url_encode(&after)),
-        ),
-        WRITE_TOKEN,
+        &RefreshKey::timeline_forward(ChannelId(READ_CHANNEL.to_owned()), TimelineView::Main, None),
+        Some(&after),
     )
     .await;
+    let delta = ok(&d.state, &poll, WRITE_TOKEN).await;
     assert!(delta["delta"].is_object(), "a delta answer: {delta}");
+    assert!(delta.get("refresh_failed").is_none(), "{delta}");
     settled(&d.state).await;
 
     // After those serves, the first one's cursor still steps back. `#650 cache-first-older-reads`:
@@ -1009,7 +1118,7 @@ async fn a_step_back_from_a_served_page_walks_past_what_arrived_since() {
         d.fake
             .seed_at(&read, "Ada", &format!("message {n}"), T0 + n * MINUTE);
     }
-    let older = d.step_back(5, &cursor).await;
+    let older = d.step_landed(5, &cursor).await;
     assert_eq!(
         texts(&older),
         ["message 4", "message 5", "message 6"],
@@ -1020,7 +1129,7 @@ async fn a_step_back_from_a_served_page_walks_past_what_arrived_since() {
         .as_str()
         .expect("the provider's own backward cursor")
         .to_owned();
-    let below = d.step_back(5, &next).await;
+    let below = d.step_landed(5, &next).await;
     assert_eq!(
         texts(&below),
         ["message 0", "message 1", "message 2", "message 3"],
@@ -1045,13 +1154,13 @@ async fn a_walk_that_spends_its_pages_resumes_and_never_hands_back_a_newer_messa
         d.fake
             .seed_at(&read, "Ada", &format!("message {n}"), T0 + n * MINUTE);
     }
-    let first = d.step_back(5, &cursor).await;
+    let first = d.step_landed(5, &cursor).await;
     assert!(texts(&first).is_empty(), "nothing below yet: {first}");
     assert_eq!(first["has_more"], true, "{first}");
     let resumed = served_cursor(&first);
     assert_ne!(resumed, cursor, "it goes on from where the walk stopped");
 
-    let older = d.step_back(5, &resumed).await;
+    let older = d.step_landed(5, &resumed).await;
     assert_eq!(
         texts(&older),
         [
@@ -1072,7 +1181,7 @@ async fn a_walk_that_spends_its_pages_resumes_and_never_hands_back_a_newer_messa
         "{older}"
     );
     assert_eq!(
-        texts(&d.step_back(5, &next).await),
+        texts(&d.step_landed(5, &next).await),
         ["message 0", "message 1"]
     );
 }
@@ -1211,14 +1320,12 @@ async fn a_flat_page_off_a_bridge_is_never_served() {
 
     let held = d.chat.hold_next_timeline();
     let state = d.state.clone();
-    let mut request = tokio::spawn(async move {
-        ok(
-            &state,
-            &path(READ_CHANNEL, "/timeline?view=flat&limit=5"),
-            WRITE_TOKEN,
-        )
-        .await
-    });
+    // Internal: HTTP Flat answers the held copy dated (`#3204`); never
+    // proven-served is the in-band serve rule's claim.
+    let mut request =
+        tokio::spawn(
+            async move { in_band(&state, READ_CHANNEL, ask(TimelineView::Flat, 5)).await },
+        );
     assert!(
         tokio::time::timeout(AT_ONCE, &mut request).await.is_err(),
         "a Flat page here waits for the provider"
@@ -1251,7 +1358,7 @@ async fn a_provider_whose_account_is_unchecked_is_not_served() {
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     clock.advance(2 * HOUR);
 
     // The provider stops answering which account it is, and the check starts over.
@@ -1271,13 +1378,10 @@ async fn a_provider_whose_account_is_unchecked_is_not_served() {
 
     let held = chat.hold_next_timeline();
     let request_state = state.clone();
+    // Internal: HTTP answers the unverified gate dated at once; the
+    // serve rule is held to the in-band path.
     let mut request = tokio::spawn(async move {
-        ok(
-            &request_state,
-            &path(READ_CHANNEL, "/timeline?view=main&limit=5"),
-            WRITE_TOKEN,
-        )
-        .await
+        in_band(&request_state, READ_CHANNEL, ask(TimelineView::Main, 5)).await
     });
     assert!(
         tokio::time::timeout(AT_ONCE, &mut request).await.is_err(),
@@ -1345,7 +1449,7 @@ writable = true
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     (state, fake, clock, dir)
 }
 
@@ -1419,23 +1523,31 @@ async fn a_slack_window_is_never_served_and_a_slack_main_page_is() {
     // cache-first-older-reads`: the copy proves nothing between the fill's settled stretch and
     // this page, so the step is the provider's.)
     let cursor = served_cursor(&body);
-    let older = ok(
+    let older = step_landed(
         &state,
         &path(
             SLACK_CH,
             &format!("/timeline?view=main&limit=2&before={}", url_encode(&cursor)),
         ),
-        WRITE_TOKEN,
+        &cursor,
     )
     .await;
     assert_eq!(texts(&older), ["message 2", "message 3"], "{older}");
     assert_eq!(older["has_more"], true, "{older}");
-    assert!(
-        older["next_before"]
-            .as_str()
-            .is_some_and(|next| !next.starts_with(vibe_talk::timeline_served::PREFIX)),
-        "Slack's own cursor for the next step: {older}"
-    );
+    // The walk behind the pending step re-lists, as an `older` step's
+    // does, so the landed page carries this server's cursor — and it
+    // walks on to the start, nothing skipped or repeated.
+    let next = served_cursor(&older);
+    let oldest = step_landed(
+        &state,
+        &path(
+            SLACK_CH,
+            &format!("/timeline?view=main&limit=2&before={}", url_encode(&next)),
+        ),
+        &next,
+    )
+    .await;
+    assert_eq!(texts(&oldest), ["message 0", "message 1"], "{oldest}");
 }
 
 // --- `#605 server-side-search`: the server's own copy, searched ---------------------------------
@@ -1969,7 +2081,7 @@ async fn a_thread_scope_search_asks_from_the_newest_and_never_reads_upstream() {
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     for root in [&one, &two] {
         ok(
             &state,
@@ -1980,7 +2092,7 @@ async fn a_thread_scope_search_asks_from_the_newest_and_never_reads_upstream() {
             WRITE_TOKEN,
         )
         .await;
-        settled(&state).await;
+        filled(&state).await;
     }
 
     let upstream = || {
@@ -2020,7 +2132,8 @@ async fn a_thread_scope_search_asks_from_the_newest_and_never_reads_upstream() {
         "a thread-scope search called the chat service"
     );
     // NEGATIVE CONTROL: the counter does count — with no copy open, a
-    // timeline read reaches the chat service and moves it.
+    // timeline read is dated empty (`#3204`) and the read behind it
+    // reaches the chat service and moves it.
     state
         .message_cache
         .cache()
@@ -2029,13 +2142,15 @@ async fn a_thread_scope_search_asks_from_the_newest_and_never_reads_upstream() {
         .expect("close the copy");
     state.read_ahead.clear();
     clock.advance(SECOND);
+    state.refresh_schedule.age(Duration::from_secs(3600));
+    state.landed.age(Duration::from_secs(3600));
     ok(
         &state,
         &path(SLACK_CH, "/timeline?view=main&limit=50"),
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     assert!(
         upstream() > before,
         "the upstream counter missed a real read"
@@ -2059,13 +2174,24 @@ fn rate_limited() -> ChatError {
 
 /// The forward cursor a newest read of the read channel's Main hands back.
 async fn forward_cursor(d: &Deployment) -> String {
-    let body = ok(
+    // Cold and decoupled (`#3204`): the first read is the dated miss,
+    // the read behind it lands the provider page, and the next read
+    // takes it. Neither its landed page nor its schedule slot is left
+    // behind, as an in-band fill left neither.
+    let newest = path(READ_CHANNEL, "/timeline?view=main&limit=50");
+    ok(&d.state, &newest, WRITE_TOKEN).await;
+    landed(
         &d.state,
-        &path(READ_CHANNEL, "/timeline?view=main&limit=50"),
-        WRITE_TOKEN,
+        &newest_key(READ_CHANNEL, TimelineView::Main, 50),
+        None,
     )
     .await;
-    settled(&d.state).await;
+    let body = ok(&d.state, &newest, WRITE_TOKEN).await;
+    assert!(
+        body.get("refresh_failed").is_none(),
+        "the provider page that filled the copy: {body}"
+    );
+    filled(&d.state).await;
     body["next_after"]
         .as_str()
         .expect("a newest page hands back a forward cursor")
@@ -2080,8 +2206,9 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
     d.chat.fail_timelines(Some(rate_limited()));
     let reads = d.chat.timeline_reads();
 
-    // A catch-up read, which the cache never serves: it used to be a 502. Untagged, so not one
-    // of the page's reads the cache answers first (`#622 cache-first-reads`).
+    // A catch-up read, which the cache never proven-serves: it used to be a 502. Untagged
+    // HTTP is page-shaped now (`#3204`), so the held copy answers dated at once and the
+    // failing read runs behind it.
     let capture = vibe_talk::testing::LogCapture::start();
     let body = ok(
         &d.state,
@@ -2090,6 +2217,11 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
             &format!("/timeline?view=main&limit=50&after={after}"),
         ),
         WRITE_TOKEN,
+    )
+    .await;
+    quiet(
+        &d.state,
+        &RefreshKey::timeline_forward(ChannelId(READ_CHANNEL.to_owned()), TimelineView::Main, None),
     )
     .await;
     assert_eq!(d.chat.timeline_reads(), reads + 1, "one read went upstream");
@@ -2122,8 +2254,12 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
     settled(&d.state).await;
     let text = capture.text();
     assert!(
-        text.contains("timeline_stand_in"),
-        "the stand-in is logged: {text}"
+        text.contains("served_from=\"cache-first\""),
+        "the dated answer is logged as the copy's: {text}"
+    );
+    assert!(
+        text.contains("the read behind a page answered from the message cache failed"),
+        "and its failing read behind is logged: {text}"
     );
     assert!(
         !text.contains("server error"),
@@ -2132,10 +2268,13 @@ async fn a_read_the_provider_fails_is_answered_from_the_cache_and_says_it_could_
 }
 
 #[tokio::test]
-async fn a_read_the_cache_cannot_answer_fails_and_the_log_says_why() {
+async fn a_read_no_copy_can_answer_is_dated_empty_and_the_log_says_the_read_behind_failed() {
     let d = deployment("stand-in-off").await;
     let after = forward_cursor(&d).await;
-    // No cache open: nothing can stand in, so the failure is the answer, said at WARN.
+    // No cache open and the provider failing (`#3204`): not a 502 the
+    // reader waits for, but a dated empty incomplete delta naming the
+    // unavailable copy; the failure behind it is logged, once, with
+    // no server-error line for the request it did not fail.
     d.state
         .message_cache
         .cache()
@@ -2153,107 +2292,123 @@ async fn a_read_the_cache_cannot_answer_fails_and_the_log_says_why() {
         WRITE_TOKEN,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert_eq!(body["error"], "chat_error", "{body}");
-    let text = capture.text();
-    let line = text
-        .lines()
-        .find(|line| line.contains("server error"))
-        .unwrap_or_else(|| panic!("one server-error line: {text}"));
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "{body}");
     assert_eq!(
-        text.matches("server error").count(),
-        1,
-        "once per request: {text}"
+        body["refresh_failed"],
+        "This server's saved messages are unavailable right now; this view is being read.",
+        "{body}"
     );
-    for wanted in [
-        "WARN",
-        "status=502",
-        "read_reason=\"side\"",
-        "error=\"chat_error\"",
-        "conversations.history",
-        "upstream_operation=\"fetch_timeline\"",
-        "upstream_outcome=\"rate_limited\"",
-    ] {
-        assert!(line.contains(wanted), "{wanted} in: {line}");
-    }
+    assert_eq!(body["delta"]["complete"], false, "{body}");
+    assert_eq!(body["has_more"], true, "{body}");
+    assert!(body.get("settled_below_ms").is_none(), "{body}");
+    quiet(
+        &d.state,
+        &RefreshKey::timeline_forward(ChannelId(READ_CHANNEL.to_owned()), TimelineView::Main, None),
+    )
+    .await;
+    let text = capture.text();
+    assert!(
+        text.contains("the read behind a page answered from the message cache failed"),
+        "the behind failure is logged: {text}"
+    );
+    assert!(
+        !text.contains("server error"),
+        "no 5xx was answered: {text}"
+    );
 }
-
 #[tokio::test]
 async fn an_access_answer_is_never_hidden_behind_the_cache() {
     let d = deployment("stand-in-forbidden").await;
     let after = forward_cursor(&d).await;
+    d.clock.advance(2 * HOUR);
     d.chat.fail_timelines(Some(ChatError::Status {
         status: 403,
         body: "conversations.history answered not_in_channel".to_owned(),
     }));
-    let (status, body) = call(
+    let poll = path(
+        READ_CHANNEL,
+        &format!("/timeline?view=main&limit=50&after={after}"),
+    );
+    // Decoupled (`#3204`): the held copy answers dated first, claiming
+    // no proof — and the access answer the read behind it meets is
+    // kept, so the very next read is that refusal, never hidden.
+    let body = ok(&d.state, &poll, WRITE_TOKEN).await;
+    assert_eq!(texts(&body).len(), 12, "{body}");
+    assert!(body["refresh_failed"].is_string(), "{body}");
+    assert!(body.get("settled_below_ms").is_none(), "{body}");
+    landed(
         &d.state,
-        &path(
-            READ_CHANNEL,
-            &format!("/timeline?view=main&limit=50&after={after}"),
-        ),
-        WRITE_TOKEN,
+        &RefreshKey::timeline_forward(ChannelId(READ_CHANNEL.to_owned()), TimelineView::Main, None),
+        Some(&after),
     )
     .await;
+    let (status, body) = call(&d.state, &poll, WRITE_TOKEN).await;
     assert_ne!(status, StatusCode::OK, "{body}");
     assert!(body.get("refresh_failed").is_none(), "{body}");
 }
-
 #[tokio::test]
-async fn a_slow_provider_is_answered_from_the_cache_one_read_at_a_time_and_its_read_runs_on() {
+async fn a_slow_provider_is_answered_from_the_cache_at_once_one_read_at_a_time_and_its_read_runs_on(
+) {
     let d = deployment("stand-in-slow").await;
     let after = forward_cursor(&d).await;
     d.clock.advance(2 * HOUR);
     let reads = d.chat.timeline_reads();
 
-    // Two catch-up reads of one view at once behind a provider that does not answer: one goes
-    // upstream, the other waits for it, and both are answered from the cache when the wait runs
-    // out. Reads that place live messages, which the cache does not answer first (`#622
-    // cache-first-reads`): they ask the provider what this server does not know.
-    let held = d.chat.hold_next_timeline();
-    let read = |reason: &'static str| {
-        let state = d.state.clone();
-        let after = after.clone();
-        tokio::spawn(async move {
+    // Two placing catch-ups of one view behind a provider that does
+    // not answer (`#2849` residual): both are answered from the held
+    // copy dated while it is still held — the provider is given no
+    // time first — and only one read goes upstream between them.
+    let mut held = d.chat.hold_next_timeline();
+    for reason in ["place", "reply-place"] {
+        let body = tokio::time::timeout(
+            WAIT,
             ok(
-                &state,
+                &d.state,
                 &path(
                     READ_CHANNEL,
                     &format!("/timeline?view=main&limit=50&after={after}&reason={reason}"),
                 ),
                 WRITE_TOKEN,
-            )
-            .await
-        })
-    };
-    let began = std::time::Instant::now();
-    let (first, second) = (read("place"), read("reply-place"));
-    let wait = vibe_talk::ops::stand_in_after(&d.state.config);
-    for request in [first, second] {
-        let body = tokio::time::timeout(wait + Duration::from_secs(5), request)
-            .await
-            .expect("answered once the stand-in wait ran out, not when the provider did")
-            .expect("the request ran");
-        assert!(
-            body["refresh_failed"].is_string(),
-            "answered from the cache: {body}"
-        );
+            ),
+        )
+        .await
+        .expect("answered while the provider was held");
+        assert!(body["refresh_failed"].is_string(), "{body}");
+        assert!(body.get("settled_below_ms").is_none(), "{body}");
         assert_eq!(texts(&body).len(), 12, "{body}");
+        if reason == "place" {
+            (&mut held.entered)
+                .await
+                .expect("the one read behind reached the provider");
+        }
     }
-    assert!(
-        began.elapsed() >= wait,
-        "the provider was given its time first"
-    );
     assert_eq!(
         d.chat.timeline_reads(),
         reads + 1,
         "one read upstream, not one per reader"
     );
 
-    // The read upstream was not abandoned: released, it lands.
-    held.entered.await.expect("the read reached the provider");
-    held.release.send(()).expect("the read is still waiting");
-    settled(&d.state).await;
+    // The read upstream was not abandoned: released, its delta lands
+    // for the next read from the same cursor.
+    held.release.send(()).expect("the read is still out");
+    landed(
+        &d.state,
+        &RefreshKey::timeline_forward(ChannelId(READ_CHANNEL.to_owned()), TimelineView::Main, None),
+        Some(&after),
+    )
+    .await;
+    let body = ok(
+        &d.state,
+        &path(
+            READ_CHANNEL,
+            &format!("/timeline?view=main&limit=50&after={after}&reason=poll"),
+        ),
+        WRITE_TOKEN,
+    )
+    .await;
+    assert!(body["delta"].is_object(), "{body}");
+    assert!(body.get("refresh_failed").is_none(), "{body}");
     assert_eq!(d.chat.timeline_reads(), reads + 1);
 }
 
@@ -2368,7 +2523,7 @@ writable = true
         )
         .await;
     }
-    settled(&state).await;
+    filled(&state).await;
     (state, fake, clock, dir)
 }
 
@@ -2427,7 +2582,7 @@ writable = true
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     (state, fake, clock, dir, channel, root_ts)
 }
 
@@ -2782,7 +2937,16 @@ async fn a_supported_place_read_answers_at_once_and_is_corrected_by_event() {
         WRITE_TOKEN,
     )
     .await;
+    // Untagged HTTP is decoupled now (`#3204`): wait for its behind
+    // read, and spend the landed page it kept.
+    quiet(
+        &d.state,
+        &RefreshKey::timeline(read.clone(), TimelineView::Thread, Some("place-a"), 50),
+    )
+    .await;
     settled(&d.state).await;
+    d.state.landed.age(Duration::from_secs(3600));
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
     // A live reply arrives in A by feed write; upstream's A does not
     // list it (it belongs to B).
     let misplaced = offer_thread_reply(
@@ -2885,6 +3049,11 @@ async fn a_supported_place_read_answers_at_once_and_is_corrected_by_event() {
         WRITE_TOKEN,
     )
     .await;
+    quiet(
+        &d.state,
+        &RefreshKey::timeline(read.clone(), TimelineView::Thread, Some("place-b"), 50),
+    )
+    .await;
     settled(&d.state).await;
     let body = ok(
         &d.state,
@@ -2901,20 +3070,20 @@ async fn a_supported_place_read_answers_at_once_and_is_corrected_by_event() {
     );
 }
 
-/// `#2849`: a warm-unsupported place read (rows held, no record) keeps
-/// today's upstream path; a cold one answers the dated miss at once.
+/// `#2849` residual: a place read whose thread root is unheld answers
+/// the held replies dated at once (the support gate is gone), with the
+/// correction behind; a cold one answers the dated miss at once.
 #[tokio::test]
-async fn an_unsupported_place_read_keeps_its_shape() {
+async fn a_place_read_with_its_root_unheld_answers_dated_at_once() {
     let d = deployment("cache-place-unsupported").await;
     let read = ChannelId(READ_CHANNEL.to_owned());
-    // Warm-unsupported: the thread was opened (record + rows held), then
-    // its root was deleted upstream; the Main listing tombstones the
-    // root row (the record survives it), so the copy no longer supports
-    // placing into the thread — it cannot render it with its root.
+    // A lone held reply, no root row and no record the old support
+    // predicate could stand on. Upstream holds the thread too, so the
+    // correction behind the answer has somewhere to go.
     let root = d.fake.seed_thread_at(
         &read,
         "Ada",
-        "doomed root",
+        "unheld root",
         "place-ghost",
         true,
         None,
@@ -2929,42 +3098,19 @@ async fn an_unsupported_place_read_keeps_its_shape() {
         Some(&root),
         Some(T0 + 21 * MINUTE),
     );
-    ok(
-        &d.state,
-        &path(
-            READ_CHANNEL,
-            "/timeline?view=thread&thread_id=place-ghost&limit=50",
-        ),
-        WRITE_TOKEN,
-    )
-    .await;
-    settled(&d.state).await;
-    assert!(
-        d.state
-            .message_cache
-            .thread_record(&read, "place-ghost")
-            .await
-            .is_some(),
-        "record held while the root lives"
+    offer_thread_reply(
+        &d,
+        "place-ghost",
+        &root,
+        T0 + 21 * MINUTE,
+        "ghost reply",
+        true,
     );
-    d.fake.delete(&root);
-    d.clock.advance(HOUR);
-    ok(
-        &d.state,
-        &path(READ_CHANNEL, "/timeline?view=main&limit=50&reason=enter"),
-        WRITE_TOKEN,
-    )
-    .await;
     settled(&d.state).await;
-    assert!(
-        d.state
-            .message_cache
-            .thread_record(&read, "place-ghost")
-            .await
-            .is_some(),
-        "the record survives its root; support fails on the missing root row"
-    );
 
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    d.state.landed.age(Duration::from_secs(3600));
+    let capture = vibe_talk::testing::LogCapture::start();
     let held = d.chat.hold_next_timeline();
     let (answer_tx, mut answer_rx) = tokio::sync::oneshot::channel();
     let state = d.state.clone();
@@ -2981,22 +3127,30 @@ async fn an_unsupported_place_read_keeps_its_shape() {
             .await,
         );
     });
-    held.entered
+    let body = tokio::time::timeout(WAIT, &mut answer_rx)
         .await
-        .expect("the unsupported place read went upstream");
-    assert!(
-        answer_rx.try_recv().is_err(),
-        "warm-unsupported waits upstream, as today"
-    );
-    held.release.send(()).expect("the read is still out");
-    let body = tokio::time::timeout(AT_ONCE, answer_rx)
-        .await
-        .expect("the upstream answer came")
+        .expect("the place read answered while upstream was held")
         .expect("the request ran");
     assert!(
         texts(&body).contains(&"ghost reply".to_owned()),
-        "the provider's own answer places it: {body}"
+        "the held replies, root or no root: {body}"
     );
+    let why = body["refresh_failed"].as_str().expect("dated words");
+    assert!(
+        !why.contains("did not answer in time") && !why.contains("still answering"),
+        "cache-first, not the fallback stand-in: {body}"
+    );
+    assert!(
+        capture.text().contains(
+            "read_reason=\"reply-place\" read_view=\"thread\" read_cursor=\"newest\" served_from=\"cache-first\""
+        ),
+        "the access line names the cache-first answer: {}",
+        capture.text()
+    );
+    held.entered
+        .await
+        .expect("the correction read behind the answer reached upstream");
+    held.release.send(()).expect("the read is still out");
 
     // Cold: a thread nothing holds answers the dated miss at once.
     let held = d.chat.hold_next_timeline();
@@ -3188,50 +3342,69 @@ async fn a_side_read_under_a_rate_limited_history_is_answered_from_the_cache_at_
 }
 
 #[tokio::test]
-async fn a_side_read_the_cache_cannot_answer_fails_fast_under_a_rate_limit() {
-    // No thread in the channel: nothing to put a thread list together from.
+async fn a_side_read_the_cache_cannot_answer_is_dated_empty_under_a_rate_limit() {
+    // No thread in the channel: nothing to put a thread list together
+    // from, and Slack limiting. `#3200`: not a fast 502 but the dated
+    // being-read list at once — empty because this server holds no
+    // list yet, said so, with no settled claim.
     let (state, fake, _clock, _dir) = slack_deployment("side-nothing-held").await;
     rate_limit(&fake, "conversations.history");
-    let began = std::time::Instant::now();
-    let (status, body) = call(
-        &state,
-        &path(SLACK_CH, "/timeline?view=threads&limit=50&reason=side"),
-        WRITE_TOKEN,
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert!(
-        began.elapsed() < AT_ONCE * 5,
-        "failed at the first rate limit: {:?}",
-        began.elapsed()
-    );
-}
-
-#[tokio::test]
-async fn a_side_read_the_cache_cannot_answer_fails_once_the_wait_has_passed() {
-    // All's counts read of a provider whose All the cache never puts together, behind a provider
-    // that does not answer: it fails when the stand-in wait runs out, not when the provider
-    // answers, and its read runs on.
-    let d = deployment("side-slow-nothing").await;
-    let held = d.chat.hold_next_timeline();
-    let wait = vibe_talk::ops::stand_in_after(&d.state.config);
-    let began = std::time::Instant::now();
-    let (status, body) = tokio::time::timeout(
-        wait + Duration::from_secs(5),
-        call(
-            &d.state,
-            &path(READ_CHANNEL, "/timeline?view=flat&limit=50&reason=counts"),
+    let body = tokio::time::timeout(
+        WAIT,
+        ok(
+            &state,
+            &path(SLACK_CH, "/timeline?view=threads&limit=50&reason=side"),
             WRITE_TOKEN,
         ),
     )
     .await
-    .expect("answered once the wait ran out");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
-    assert!(began.elapsed() >= wait, "the provider was given its time");
-    held.entered.await.expect("the read reached the provider");
-    held.release.send(()).expect("the read is still waiting");
+    .expect("dated at once, not after Slack's budget");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(body["threads"], serde_json::json!([]), "{body}");
+    assert_eq!(
+        body["refresh_failed"], "This server holds nothing of this view yet; it is being read.",
+        "{body}"
+    );
+    assert_eq!(body["notice"], "Older threads are being read.", "{body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert!(body.get("settled_below_ms").is_none(), "{body}");
+    quiet(&state, &newest_key(SLACK_CH, TimelineView::Threads, 50)).await;
 }
-
+#[tokio::test]
+async fn a_counts_read_the_cache_cannot_answer_is_dated_empty_and_its_read_lands_behind() {
+    // All's counts read of a view the cache holds nothing of, behind a
+    // provider that does not answer (`#3200`): dated and empty at
+    // once — `refresh_failed` says the counts are unknown, never zero
+    // — and its one read behind lands the provider page.
+    let d = deployment("side-slow-nothing").await;
+    let held = d.chat.hold_next_timeline();
+    let counts = path(READ_CHANNEL, "/timeline?view=flat&limit=50&reason=counts");
+    let body = tokio::time::timeout(WAIT, ok(&d.state, &counts, WRITE_TOKEN))
+        .await
+        .expect("answered while the provider was held, no wait given it");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(
+        body["refresh_failed"], "This server holds nothing of this view yet; it is being read.",
+        "{body}"
+    );
+    assert_eq!(body["has_more"], true, "unknown, never the end: {body}");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert!(body.get("settled_below_ms").is_none(), "{body}");
+    held.entered
+        .await
+        .expect("the read behind reached the provider");
+    assert_eq!(d.chat.timeline_reads(), 1, "one read upstream");
+    held.release.send(()).expect("the read is still out");
+    landed(
+        &d.state,
+        &newest_key(READ_CHANNEL, TimelineView::Flat, 50),
+        None,
+    )
+    .await;
+    let body = ok(&d.state, &counts, WRITE_TOKEN).await;
+    assert_eq!(texts(&body).len(), 12, "the landed page: {body}");
+    assert!(body.get("refresh_failed").is_none(), "{body}");
+}
 #[tokio::test]
 async fn a_live_fed_channel_s_side_thread_list_spends_no_slack_call_between_upstream_reads() {
     let (state, fake, clock, _dir) = slack_threads_deployment("side-live-fed", true).await;
@@ -3781,7 +3954,7 @@ writable = true
         )
         .await;
     }
-    settled(&state).await;
+    filled(&state).await;
     (state, fake, clock, dir)
 }
 
@@ -4148,9 +4321,14 @@ async fn placing_a_live_message_while_slack_is_limiting_is_answered_from_the_cac
     // vt-behind-reads`), so the counts read below reads behind and meets the rate limit.
     clock.advance(vibe_talk::ops::LISTED_FRESH.as_millis() as i64 + SECOND);
     let all = path(SLACK_CH, "/timeline?view=flat&limit=50&reason=place");
-    // Slack answering: placement reads it first, as ever, and is answered by it.
+    // Slack answering: placement is still answered from the held copy
+    // dated at once (`#2849` residual), its correction behind it.
     let body = ok(&state, &all, WRITE_TOKEN).await;
-    assert!(body.get("refresh_failed").is_none(), "{body}");
+    assert!(body["refresh_failed"].is_string(), "{body}");
+    quiet(&state, &newest_key(SLACK_CH, TimelineView::Flat, 50)).await;
+    settled(&state).await;
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
 
     // Slack starts refusing reads, and has just refused one.
     rate_limit(&fake, "conversations.history");
@@ -4172,12 +4350,10 @@ async fn placing_a_live_message_while_slack_is_limiting_is_answered_from_the_cac
         "All from the cache, replies included: {body}"
     );
     assert!(body["refresh_failed"].is_string(), "{body}");
-    // Stood in for at once: as limited, or as failed when the read behind gave up at the first
-    // rate limit before the answer was put together.
     assert!(
         capture
             .text()
-            .contains("read_reason=\"place\" read_view=\"flat\" read_cursor=\"newest\" served_from=\"stand-in\""),
+            .contains("read_reason=\"place\" read_view=\"flat\" read_cursor=\"newest\" served_from=\"cache-first\""),
         "{}",
         capture.text()
     );
@@ -4822,15 +4998,15 @@ async fn slack_s_all_steps_back_from_the_servers_copy_without_waiting_on_slack()
 
 #[tokio::test]
 async fn a_step_back_the_copy_cannot_prove_still_reads_the_provider() {
-    // The copy holds only the newest five, so nothing below them is proven: the step walks the
-    // provider as before, and its answer carries the provider's own cursor.
+    // The copy holds only the newest five, so nothing below them is proven: the step answers
+    // pending, walks the provider behind it, and the landed page carries the provider's own cursor.
     let d = deployment("older-unproven").await;
     d.fill_newest(5).await;
     d.clock.advance(2 * HOUR);
     let body = d.served_reload(5).await;
     let cursor = served_cursor(&body);
     let capture = vibe_talk::testing::LogCapture::start();
-    let older = d.step_back(5, &cursor).await;
+    let older = d.step_landed(5, &cursor).await;
     assert_eq!(
         texts(&older),
         [
@@ -4848,7 +5024,11 @@ async fn a_step_back_the_copy_cannot_prove_still_reads_the_provider() {
             .is_some_and(|next| !next.starts_with(vibe_talk::timeline_served::PREFIX)),
         "{older}"
     );
-    assert_eq!(served_from(&capture, READ_CHANNEL), ["upstream"]);
+    // Pending first, then the provider walk landed: never the copy.
+    assert_eq!(
+        served_from(&capture, READ_CHANNEL),
+        ["cache-older-pending", "landed"]
+    );
 }
 
 #[tokio::test]
@@ -4894,7 +5074,7 @@ async fn a_step_back_the_copy_cannot_prove_answers_its_covered_rows_at_once() {
     let mut cursor = served_cursor(&partial);
     let mut rest: Vec<String> = Vec::new();
     loop {
-        let step = d.step_back(3, &cursor).await;
+        let step = d.step_landed(3, &cursor).await;
         rest.extend(texts(&step));
         if step["has_more"] == false {
             break;
@@ -4949,9 +5129,13 @@ async fn a_step_back_over_a_drop_the_writer_has_not_recorded_reads_the_provider(
         .expect("a cache")
         .mark_suspect(&ChanKey::new(LEGACY.to_owned(), READ_CHANNEL));
     let capture = vibe_talk::testing::LogCapture::start();
-    let older = d.step_back(5, &cursor).await;
+    let older = d.step_landed(5, &cursor).await;
     assert_eq!(texts(&older).len(), 5, "{older}");
-    assert_eq!(served_from(&capture, READ_CHANNEL), ["upstream"]);
+    assert_eq!(
+        served_from(&capture, READ_CHANNEL),
+        ["cache-older-pending", "landed"],
+        "pending, then the provider walk: the suspect copy answered nothing"
+    );
 }
 
 /// The instant an answer says it is complete up to (`as_of`), in Unix milliseconds.
@@ -5132,7 +5316,18 @@ async fn a_thread_listed_whole_since_its_count_is_complete_whatever_the_count_sa
         state.rate_limit_many.clear();
     });
     clock.advance(MINUTE);
-    ok(&state, &thread(""), WRITE_TOKEN).await;
+    // The whole listing itself, internal and in-band: HTTP would
+    // answer the held thread dated and read behind it (`#3204`), and
+    // this test is about what a listing that has landed proves.
+    in_band(
+        &state,
+        SLACK_CH,
+        vibe_talk::threads::TimelineRequest {
+            thread_id: Some(root.clone()),
+            ..ask(TimelineView::Thread, 50)
+        },
+    )
+    .await;
     settled_event(&state).await;
     rate_limit(&fake, "conversations.replies");
     // Past what the serve rule trusts, so the answer is the cache's first, with its read behind.
@@ -6140,7 +6335,7 @@ rewalk_recent_hours = 168
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     (state, fake, clock, dir)
 }
 
@@ -6569,15 +6764,27 @@ writable = true
         WRITE_TOKEN,
     )
     .await;
-    let thread = ok(
+    filled(&state).await;
+    // Decoupled fill (`#3204`): the thread read answers its held root
+    // dated, the read behind lands the provider page, and that landed
+    // page is the fill this fixture hands back.
+    let thread_path = path(
+        SLACK_CH,
+        &format!("/timeline?view=thread&thread_id={root}&limit=50"),
+    );
+    ok(&state, &thread_path, WRITE_TOKEN).await;
+    landed(
         &state,
-        &path(
-            SLACK_CH,
-            &format!("/timeline?view=thread&thread_id={root}&limit=50"),
+        &RefreshKey::timeline(
+            ChannelId(SLACK_CH.to_owned()),
+            TimelineView::Thread,
+            Some(&root),
+            50,
         ),
-        WRITE_TOKEN,
+        None,
     )
     .await;
+    let thread = ok(&state, &thread_path, WRITE_TOKEN).await;
     let replies: Vec<String> = thread["messages"]
         .as_array()
         .expect("the thread's messages")
@@ -6586,7 +6793,7 @@ writable = true
         .map(|message| message["id"].as_str().expect("an id").to_owned())
         .collect();
     assert_eq!(replies.len(), 4, "the fill read the four replies: {thread}");
-    settled(&state).await;
+    filled(&state).await;
     (state, fake, dir, root, replies)
 }
 
@@ -6786,6 +6993,7 @@ async fn a_channels_layout_is_the_timelines_messages_with_their_flags_from_the_c
         .collect();
     assert!(dismissed.contains(&oldest.as_str()), "{timeline}");
 
+    filled(&state).await;
     let before = slack_calls(&fake);
     let main = tokio::time::timeout(
         WAIT,

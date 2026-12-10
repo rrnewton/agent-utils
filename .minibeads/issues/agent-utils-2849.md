@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-10T12:00:00-05:00
 ---
 
 # Description
@@ -31,3 +31,7 @@ From the #2843 audit, V5, paths P7, P11-P12. Lower severity than the Discord All
 ## Implementation
 
 Arm 1: the three SlackThread early-Nones (stale_timeline, thread_layout_rows, held_below) are removed; the narrowed channel answers dated from its Main scope (the query already resolved Main), layout declining to the empty layout without a held record. Arm 2: Place/ReplyPlace are cache-first eligible; placement support is caller-computed (held record whose root row is among the held rows — a reply-derived stub or a record whose root was deleted does not support) and passed into the pure answers() predicate; the behind read keeps its Place reason with hurry = placing_under_limits at spawn. Warm-unsupported falls through to the upstream path, cold/gated answers the dated miss/gate shape. Tests: narrowed stale/suspect/layout-decline/step-back, supported place with two-step Delete-then-place correction, warm-unsupported upstream shape, cold miss, gated place.
+
+## Residual (2026-12-10 re-audit) and implementation
+
+The support predicate could never support the real client calls: both place and reply-place read Flat, which has no thread root, and a thread whose root was unheld fell through to the fallback wait. A narrowed channel's Flat also had no stale answer. The support gate is deleted: held rows answer dated at once on every shape (a narrowed channel's Flat from its Main scope), cold/gated answers the dated miss, and a placing read always wants a correction behind it — a fresh listing does not suppress it, and a busy claim or a schedule not due arms the existing bounded retry instead of dropping it. On the client, a dated placing answer marks no uncarried unplaced id answered (carried rows still place), and a dated reply-place whose target is absent posts nothing and says the channel is still being read, rather than definitively not among the newest.

@@ -74,6 +74,22 @@ async fn settled(state: &AppState) {
     }
 }
 
+/// A decoupled fill finished (`#3204`, as `message_cache_serve`'s
+/// `filled`): its behind reads ended and the writer caught up, and
+/// neither a landed page nor a spent refresh schedule is left behind.
+async fn filled(state: &AppState) {
+    tokio::time::timeout(GUARD, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    settled(state).await;
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+}
+
 /// The page's exact label write: `PUT`/`DELETE` with `{"name": ...}` (`web/src/view/channel/labelpicker.ts`).
 fn label_uri(message: &str) -> String {
     format!("/api/v1/channels/{CH}/message-labels/{message}")
@@ -245,20 +261,17 @@ writable = true
     let router = ChatRouter::from_config(&state.config).expect("providers build");
     state.replace_providers(Arc::new(router));
     let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
-    let main = ok(
-        &state,
-        "GET",
-        &format!("/api/v1/channels/{CH}/timeline?view=main&limit=50"),
-        None,
-    )
-    .await;
-    let thread = ok(
-        &state,
-        "GET",
-        &format!("/api/v1/channels/{CH}/timeline?view=thread&thread_id={root}&limit=50"),
-        None,
-    )
-    .await;
+    // Untagged timeline reads answer the held copy (here a dated empty
+    // page) at once and read behind it (`#3204`): start both fills,
+    // let them land, then take the ids from the copy.
+    let main_uri = format!("/api/v1/channels/{CH}/timeline?view=main&limit=50");
+    let thread_uri =
+        format!("/api/v1/channels/{CH}/timeline?view=thread&thread_id={root}&limit=50");
+    ok(&state, "GET", &main_uri, None).await;
+    ok(&state, "GET", &thread_uri, None).await;
+    filled(&state).await;
+    let main = ok(&state, "GET", &main_uri, None).await;
+    let thread = ok(&state, "GET", &thread_uri, None).await;
     let mut ids = std::collections::HashMap::new();
     for body in [&main, &thread] {
         for message in body["messages"].as_array().expect("messages") {
@@ -269,7 +282,7 @@ writable = true
         }
     }
     let _ = reply;
-    settled(&state).await;
+    filled(&state).await;
     Deployment {
         state,
         fake,

@@ -222,6 +222,7 @@ export function createServerSearchCopy(deps: ServerSearchDependencies): ServerSe
   }
 
   const repliesWalks = deps.factories.createRepliesWalk({
+    clock: deps.clock(),
     now: () => Date.now(),
     pages: deps.searchOlderPages,
     budgetMs: deps.searchOlderMs,

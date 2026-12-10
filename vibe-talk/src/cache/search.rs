@@ -357,6 +357,10 @@ pub struct ChannelSearch {
     /// The full-history walk's record for the channel, when one exists (`#595
     /// cache-full-history`): whether it reached the channel's beginning, or is still under way.
     pub frontier: Option<super::Frontier>,
+    /// Searched while the provider's account was still being re-proved,
+    /// under the timeline's fingerprint stale-serve predicate (`#3204`):
+    /// the answer must say so and never claim the whole history.
+    pub stale_serve: bool,
 }
 
 /// Why the server's copy of a channel was not searched. Each is said to the reader, by its code.

@@ -4294,6 +4294,75 @@ test("`#624 voice-page-modularity`: removals and the placing wait, from the modu
   assert.equal(owner.removedUpstream("other"), false, "a message nobody removed was said removed upstream");
 });
 
+test("`#2843`: a dated placing answer places what it carries and answers for nothing it lacks, folded or not", () => {
+  const { createPlacing } = CHANNEL_VIEW;
+  const make = () => {
+    const canon = { channel: "c1", scope: null,
+      messages: [{ id: "a", timestamp: "2026-10-01T00:00:01Z" }, { id: "b", timestamp: "2026-10-01T00:00:02Z" }],
+      threads: [], views: new Map(), dismissed: new Set(), hasThreads: true,
+      unplaced: new Set(["a", "b"]), unplacedSince: new Map([["a", 1], ["b", 1]]),
+      unplacedAnswered: new Set(), removed: new Map(), complete: null, replyGaps: new Map(),
+      passedOver: new Set(), settledByDone: new Map() };
+    const owner = createPlacing({
+      channelStore: () => ({ current: () => canon }), providerFacts: { threading: () => true },
+      unplacedArrivals: () => ({ count: () => 2 }),
+      placingReadInFlight: () => ({ busy: () => false, begin: () => {}, end: () => {} }),
+      readOrder: () => ({ asked: () => 7 }),
+      readHolds: () => ({ channelWaits: () => false }),
+      liveEvents: () => ({ seen: () => 0, news: () => 0, removals: () => 0 }),
+      abandonedReads: () => ({ holdKey: () => "k", abandon: () => null }),
+      channelReads: () => ({ busy: () => false }),
+      copyLedger: () => ({ copyOlderThan: () => false, buildCopyOn: () => {}, orderCopy: () => {} }),
+      timelineReader: () => ({ readTimeline: async () => ({}) }),
+      columns: () => ({ main: null, side: null }), jumpNewestWanted: () => ({ discord: false }),
+      timelineReconcileMs: 1, readTimeoutMs: () => 1, hiddenNow: () => false,
+      eachColumn: () => {}, el: () => ({ children: [] }),
+      foldTimelineDelta: () => true,
+      // The real fold's part in this: a carried row leaves `unplaced` (held in
+      // tests/js/core/channels.test.mjs); a page with rows covers All.
+      foldTimelinePage: (payload) => {
+        for (const m of payload.messages || []) canon.unplaced.delete(String(m.id));
+        if ((payload.messages || []).length) canon.views.set("flat", {});
+      },
+      hiddenEmpty: () => false, hidingRead: () => false, inColumn: (_c, fn) => fn(),
+      isCursorRefusal: () => false, noteArchived: () => {}, projectView: () => null,
+      readFilterKeeps: () => () => true, renderCachedTimeline: () => {},
+      renderChannelNavigation: () => {}, renderScrollTools: () => {}, saveChannelScope: () => {},
+      selectedChannelId: () => "c1", selection: () => ({ view: "main", threadId: null }),
+      sentNumberOf: () => 0, settleAfterRead: () => {}, syncUnreadReplies: () => {},
+      timelineRows: () => ({ messages: [] }), viewKey: (view) => view,
+      within: async (_ms, fn) => fn(), channelReadPosition: () => ({}), catchUpFromAll: () => {},
+    });
+    const read = { key: "k", channel: "c1", canon, sent: null, seen: 2, sentAt: 0, live: 0, news: 0,
+      number: 7, held: new Map(canon.messages.map((m) => [m.id, m])), removals: 0 };
+    return { canon, owner, read };
+  };
+  const dated = { refresh_failed: "from the copy",
+    messages: [{ id: "a", timestamp: "2026-10-01T00:00:01Z", thread: { id: "t", is_root: false } }] };
+  // Folded: the carried reply places; the one the copy lacks is still to ask for.
+  const folded = make();
+  assert.equal(folded.owner.landPlacingRead({ ...dated }, folded.read), true);
+  assert.deepStrictEqual([...folded.canon.unplaced], ["b"]);
+  assert.deepStrictEqual([...folded.canon.unplacedAnswered], [],
+    "a dated folded placing answer marked an uncarried message answered");
+  // Not folded (`placeFromAnswer`): the same, and the carried copy takes its record.
+  const loose = make();
+  loose.owner.placeFromAnswer({ ...dated }, loose.read);
+  assert.deepStrictEqual([...loose.canon.unplaced], ["b"]);
+  assert.equal(loose.canon.messages.find((m) => m.id === "a").thread.id, "t",
+    "a dated unfolded answer did not place the row it carried");
+  assert.deepStrictEqual([...loose.canon.unplacedAnswered], [],
+    "a dated unfolded placing answer marked an uncarried message answered");
+  // Negative control: a fresh answer does answer for what it lacks.
+  loose.owner.placeFromAnswer({ messages: [] }, loose.read);
+  assert.deepStrictEqual([...loose.canon.unplacedAnswered], ["b"]);
+  // A dated empty folded answer over an uncovered All neither crashes on the
+  // cover it did not make nor answers for anything.
+  const empty = make();
+  assert.equal(empty.owner.landPlacingRead({ refresh_failed: "being read", messages: [] }, empty.read), true);
+  assert.deepStrictEqual([...empty.canon.unplacedAnswered], []);
+});
+
 test("`#1144 scrollback-typing-jump`: the scroll trace wraps, rings and restores, from the module alone", () => {
   const { createScrollTrace, SCROLL_TRACE_MAX_ENTRIES } = CHANNEL_VIEW;
   // A stand-in Element.prototype: scrollTop kept per node, the three methods moving it.

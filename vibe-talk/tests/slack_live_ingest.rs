@@ -1330,6 +1330,16 @@ mod measure {
             BackfillStep::Busy
         );
         assert_eq!(reader.await.expect("joined"), StatusCode::OK);
+        // The untagged timeline answered at once (`#3204`), so the
+        // provider read it started runs behind the answer: wait for
+        // that read, not the response, to end.
+        tokio::time::timeout(WAIT, async {
+            while state.message_cache.any_refresh_running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the behind read finished");
         // Just after it, still busy: the provider has not been idle for the margin yet.
         assert_eq!(
             backfill.step(&state, LIMIT, Duration::from_secs(2)).await,

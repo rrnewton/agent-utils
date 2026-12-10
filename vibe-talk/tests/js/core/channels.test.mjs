@@ -561,6 +561,58 @@ test("`#624 voice-page-modularity`: a page folded into a store, from the module 
   assert.deepStrictEqual(seen.map(([what]) => what), ["fold", "read", "gaps"], "a scope that did not change asked for columns");
 });
 
+test("`#2843`: a dated empty page or delta clears no known envelope and makes no empty cover, and a dated page with rows still covers first", () => {
+  const { emptyCanon, foldPageIn, foldDeltaIn, createCopyOrder, createRemovals } = CHANNELS;
+  const pageDeps = (seen = []) => ({
+    ledger: createCopyOrder(), removals: createRemovals(), numberOf: () => 3,
+    foldOf: () => ({ takes: () => true, answers: () => true }),
+    scopeChanged: () => seen.push("scope"), staleAsOf: () => null,
+    foldReadState: () => {}, noteReplyGaps: () => {},
+  });
+  const canon = emptyCanon("c");
+  canon.scope = "t";
+  canon.hasThreads = true;
+  canon.threadContainer = true;
+  canon.complete = true;
+  canon.messages = [{ id: "1", timestamp: "2026-10-01T00:00:01Z" }];
+  const seen = [];
+  // A gated, cold or copy-less answer: dated, empty, and saying nothing of the
+  // envelope. Its false and absent fields are unknown, not facts.
+  foldPageIn(canon, { messages: [], threads: [], thread: null, has_more: true, has_threads: false,
+    thread_container: false, refresh_failed: "being read" }, false, "flat", null, "flat", null, pageDeps(seen));
+  assert.deepStrictEqual([canon.scope, canon.hasThreads, canon.threadContainer], ["t", true, true],
+    "a dated empty page cleared known envelope facts");
+  assert.deepStrictEqual(seen, [], "a dated empty page said the scope changed");
+  assert.equal(canon.views.has("flat"), false, "a dated empty page poisoned the view with an empty cover");
+  assert.deepStrictEqual(canon.messages.map((m) => m.id), ["1"], "a dated empty page took held rows out");
+
+  // The forward twin: an empty, incomplete dated delta at the same cursor.
+  canon.views.set("main", { floor: null, more: false, notice: "kept", top: null, dense: null, at: 0,
+    live: true, cursor: null, newest: "cur" });
+  assert.equal(foldDeltaIn(canon, { messages: [], threads: [], thread: null, notice: "", has_threads: false,
+    thread_container: false, refresh_failed: "being read", next_after: "cur",
+    delta: { deleted: [], removed_threads: [], complete: false, more: false } }, "cur", "main", "main", {
+    ledger: createCopyOrder(), removals: createRemovals(), numberOf: () => 4, readsSent: () => 4,
+    forgetArchived: () => {}, foldReadState: () => false, noteReplyGaps: () => {},
+    markUnchanged: () => {}, staleAsOf: () => null,
+  }), true);
+  assert.deepStrictEqual([canon.scope, canon.hasThreads, canon.threadContainer, canon.complete,
+    canon.views.get("main").notice, canon.views.get("main").newest], ["t", true, true, true, "kept", "cur"],
+  "a dated empty delta cleared known envelope, completeness, notice or cursor");
+
+  // Rows a dated copy does hold are useful: they make the first cover, place
+  // what they carry, and their positive envelope facts are taken.
+  const fresh = emptyCanon("c");
+  fresh.unplaced.add("2");
+  fresh.unplaced.add("3");
+  foldPageIn(fresh, { messages: [{ id: "2", timestamp: "2026-10-01T00:00:02Z" }], threads: [], thread: null,
+    has_more: true, has_threads: true, thread_container: true, refresh_failed: "from the copy" },
+  false, "flat", null, "flat", null, pageDeps());
+  assert.equal(fresh.views.has("flat"), true, "a dated page with rows made no first cover");
+  assert.deepStrictEqual([fresh.hasThreads, fresh.threadContainer], [true, true]);
+  assert.deepStrictEqual([...fresh.unplaced], ["3"], "a dated page did not place the row it carried, or placed one it lacked");
+});
+
 test("`#1985 vibe-talk-windowed-all-view-fixes`: a flat page's own thread summaries are held at once, so its chips paint on first render", () => {
   const { emptyCanon, foldPageIn, createCopyOrder, createRemovals } = CHANNELS;
   const canon = emptyCanon("c");

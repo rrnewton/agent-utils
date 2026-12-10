@@ -10,7 +10,7 @@ import { ALICE, CHANNEL, CODER, CSS, FakeElement, HOLD_MS, HTML, HTML_CODE, LINK
   authorChannel, authorState, backlog, beforeOf, boxesOf, brokenModule, builtSince, cardRow, channelSummaryText,
   chooseAuthor, chooseReadMode, collapsedRows, cssBlock, cssBlockIn, cssRules, deliver, enterVoice, excerptOf, foldButton,
   gate, headOf, hitsIn, inTwoColumns, json, lineText, longMessage, marksPending, message,
-  messageCacheStatus, messageRows, newPage, nodeWithinFixture, openerOf, pagedThreads, pickThread,
+  messageCacheStatus, messageRows, newPage, nodeWithinFixture, openerOf, pagedThreads, passTime, pickThread,
   press, reReadChannel, reloadPage, repliesPage, replyHint, rowWithId, ruledRows, said,
   savedUiState, search, searchDay, searchHistory, searchMoment, showDiscord, showPinned, shownIds,
   signIn, sourceConstant, sseMessage, startTalking, startTalkingNamed, state, statusText, storedPin,
@@ -1694,6 +1694,65 @@ test("`#262 search-load-older`: a page that fails ends the walk, said where ever
     "Press the button again to retry\\.$"));
 });
 
+test("`#2843`: a pending older step spends none of a search walk's pages, and the walk goes on when the event lands it", async () => {
+  const { page } = await searchPage({ pages: 10 });
+  await search(page, "engine");
+  await page.settle();
+  const serve = page.channelPage;
+  const attempts = [];
+  let pending = true;
+  page.channelPage = async (path, options) => {
+    const before = /[?&]before=([^&]+)/.exec(String(path));
+    if (before) {
+      attempts.push(decodeURIComponent(before[1]));
+      if (pending) {
+        return json(200, { channel: CHANNEL, messages: [], has_more: true,
+          next_before: decodeURIComponent(before[1]), refresh_failed: "cache-first", older_pending: true });
+      }
+    }
+    return serve(path, options);
+  };
+  void page.el("load-older").click();
+  await page.settle();
+  assert.equal(attempts.length, 1, "a pending step was re-asked at once, spending pages at one cursor");
+  assert.equal(page.el("search-older-note").hidden, true, "a pending walk ended with a note");
+  // The server's walk ends; its event retakes the step, and the search walk
+  // that was waiting on it reads its whole budget of landed pages.
+  pending = false;
+  await deliver(page, page.stream(),
+    `event: older\ndata: ${JSON.stringify({ channel_id: CHANNEL.id, view: "main", before: attempts[0], ok: true })}\n\n`);
+  await page.settle();
+  await passTime(page, 1000);
+  await settleWalk(page);
+  assert.equal(searchReads(page).length, SEARCH_OLDER_PAGES,
+    "the pending answer spent one of the walk's pages");
+  assert.equal(attempts.length, SEARCH_OLDER_PAGES + 1, "the walk asked for other than its pages and the one pending step");
+  assert.match(page.el("search-older-note").textContent, /^None of the 20 older messages fetched/);
+});
+
+test("`#2843`: a backed-off older step fails a search walk at once, never ends it as done", async () => {
+  const { page } = await searchPage({ pages: 10 });
+  await search(page, "engine");
+  await page.settle();
+  const serve = page.channelPage;
+  let attempts = 0;
+  page.channelPage = async (path, options) => {
+    const before = /[?&]before=([^&]+)/.exec(String(path));
+    if (before) {
+      attempts += 1;
+      return json(200, { channel: CHANNEL, messages: [], has_more: true,
+        next_before: decodeURIComponent(before[1]), refresh_failed: "cache-first" });
+    }
+    return serve(path, options);
+  };
+  await page.el("load-older").click();
+  await settleWalk(page);
+  assert.equal(attempts, 1, "a backed-off step was re-asked through the walk's budget");
+  assert.equal(page.el("status").textContent, "Could not search further back — try again.");
+  assert.match(page.el("search-older-note").textContent,
+    /^Could not fetch older messages from Discord: .*backing off\. Nothing older was searched\. Press the button again to retry\.$/);
+});
+
 test("`#262 search-load-older`: a finger on the glass holds the walk's next page until it lifts", async () => {
   const { page } = await searchPage({ pages: 10 });
   await search(page, "engine");
@@ -3346,6 +3405,22 @@ test("`#605 server-side-search`: the line never says the server searched further
   await searchServer(page, "otter");
   await expandServer(page);
   assert.match(page.el("search-scope").textContent, / · server: back to .+ \(complete\) · /);
+});
+
+test("`#2962`: a search of a saved copy whose account is still being checked claims neither whole nor fresh", async () => {
+  const page = await serverSearchPage();
+  page.serverSearch = async () => searchAnswer([], [searchedScope({ whole: true, expanding: false, stale_serve: true })]);
+  await searchServer(page, "kestrel");
+  await expandServer(page);
+  const line = page.el("search-scope").textContent;
+  assert.match(line, /saved copy; the account is still being checked/);
+  assert.ok(!/\(complete\)/.test(line), `a stale-serve search claimed completeness: ${line}`);
+  // NEGATIVE CONTROL: the same scope checked says complete and nothing of checking.
+  page.serverSearch = async () => searchAnswer([], [searchedScope({ whole: true, expanding: false })]);
+  await searchServer(page, "heron");
+  await expandServer(page);
+  assert.match(page.el("search-scope").textContent, /\(complete\)/);
+  assert.ok(!/still being checked/.test(page.el("search-scope").textContent));
 });
 
 test("`#608 server-side-search`: a look that fails keeps watching and says so, and Stop then Search further back starts one watch, not two", async () => {

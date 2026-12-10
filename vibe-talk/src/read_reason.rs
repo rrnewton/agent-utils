@@ -188,6 +188,14 @@ pub enum ReadReason {
     /// from the kept listing, so the next search is warm. Background work in Slack's
     /// shared budget. `#2949 vibe-talk-channel-add-slow-slack-timeout`.
     DirectoryRefresh,
+    /// The server, for an HTTP timeline read that arrived untagged or
+    /// with a word the page does not send (`#3204
+    /// vibe-talk-no-copy-dated-answer`, provisional): page-shaped, so it
+    /// is answered from the copy or pending at once like a page read,
+    /// under its own name so the upstream profile does not call it an
+    /// enter or an older step the page took. Assigned only by the HTTP
+    /// timeline handler; internal untagged reads keep their in-band path.
+    PageUntagged,
     /// A reason was given, but it is not one the page sends.
     Other,
     /// No reason was given at all.
@@ -195,7 +203,7 @@ pub enum ReadReason {
 }
 
 /// Every reason, in declaration order. For tests and documentation.
-pub const ALL: [ReadReason; 37] = [
+pub const ALL: [ReadReason; 38] = [
     ReadReason::Enter,
     ReadReason::Poll,
     ReadReason::Live,
@@ -231,6 +239,7 @@ pub const ALL: [ReadReason; 37] = [
     ReadReason::AddCheck,
     ReadReason::Directory,
     ReadReason::DirectoryRefresh,
+    ReadReason::PageUntagged,
     ReadReason::Other,
     ReadReason::Untagged,
 ];
@@ -275,6 +284,7 @@ impl ReadReason {
             Self::AddCheck => "add-check",
             Self::Directory => "directory",
             Self::DirectoryRefresh => "directory-refresh",
+            Self::PageUntagged => "page-untagged",
             Self::Other => "other",
             Self::Untagged => "untagged",
         }

@@ -1201,8 +1201,12 @@ function applyTimelinePage(payload: TimelineResponse, older = false, saved = fal
   const incoming = selection().view === "threads" ? payload.threads || [] : payload.messages || [];
   // Into the channel's store, and this view back out of it: what the reader sees is the store's
   // projection, so a row another view corrected or the stream delivered is here too.
+  const heldRows = selection().view === "threads" ? timelineRows().threads : timelineRows().messages;
   if (!saved && !delta) span("page-fold", () => foldTimelinePage(payload, older, selection().view, selection().threadId, held));
-  const merged = (rows || span("page-project", () => projectView()) || []) as Message[];
+  // `#2843`: a dated empty page makes no cover, so an uncovered view projects
+  // nothing; the rows already drawn are what the reader has, and stand.
+  const datedEmpty = !saved && !delta && refreshFailed(payload) && incoming.length === 0;
+  const merged = (rows || span("page-project", () => projectView()) || (datedEmpty ? heldRows : [])) as Message[];
   if (selection().view === "threads") timelineRows().threads = merged as unknown as ThreadSummary[];
   else timelineRows().messages = merged;
   // Retain the oldest cursor when a refresh retained the history already walked back to.
@@ -1223,7 +1227,9 @@ function applyTimelinePage(payload: TimelineResponse, older = false, saved = fal
   }
   const cover = channelStore.current().views.get(viewKey());
   if (cover && !saved && !delta) cover.cursor = olderPages().cursor;
-  threadPresence.note(payload.has_threads, selection().view === "thread");
+  if (!refreshFailed(payload) || payload.has_threads === true || selection().view === "thread") {
+    threadPresence.note(payload.has_threads, selection().view === "thread");
+  }
   if (payload.thread) selection().thread = payload.thread;
   noteArchived(payload, !delta && !older && merged.length <= incoming.length);
   const keeps = readFilterKeeps();
@@ -1487,7 +1493,7 @@ async function loadTimeline(options?: TimelineReadOptions): Promise<void> {
         landed.push(payload);
         // `#308 live-reply-in-main`. All's changes, to the last of them, say where every message
         // they carry is, and that one they do not carry is not new in All.
-        if (view === "flat" && !payload.delta.more) answerUnplaced(canon, seenArrivals);
+        if (view === "flat" && !payload.delta.more && !refreshFailed(payload)) answerUnplaced(canon, seenArrivals);
         if (!current) {
           // Read for a view the reader has since left, or overtaken by a read queued behind it:
           // the store has it, so that view is current from its next showing.
@@ -1636,7 +1642,9 @@ function foldLateTimelinePage(payload: TimelineResponse, read: TimelineFoldRead)
     return;
   }
   foldTimelinePage(payload, false, read.view, read.thread, read.held || null);
-  (channelStore.current().views.get(viewKey(read.view, read.thread)) as { landedHidden: boolean }).landedHidden = true;
+  // A dated empty answer made no cover (`#2843`), so there may be none to mark.
+  const lateCover = channelStore.current().views.get(viewKey(read.view, read.thread));
+  if (lateCover) lateCover.landedHidden = true;
   if (read.context === channelContextKey()) {
     // Back on the view it was read for: that view is current now, not only on its next showing.
     // `#221 read-modes`. The read behind held rows that another read overtook — a live message, the
@@ -1805,11 +1813,14 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
         const brought = olderPages().walkEndedOk === true;
         olderPages().walkEndedAt = null;
         olderPages().walkEndedOk = false;
-        olderPages().pendingAt = null;
+        // `#2843`: brought rows are still pending until the retake below, so a
+        // search walk waiting on this step sees one pending step, not a page.
+        olderPages().pendingAt = brought ? sent : null;
         olderPages().failedAt = brought ? null : sent;
         if (brought) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().cursor !== sent || olderPages().pendingAt !== null) return;
+            if (olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
+            olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), 0);
         }
@@ -2056,11 +2067,14 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
         const brought = olderPages().walkEndedOk === true;
         olderPages().walkEndedAt = null;
         olderPages().walkEndedOk = false;
-        olderPages().pendingAt = null;
+        // `#2843`: brought rows are still pending until the retake below, so a
+        // search walk waiting on this step sees one pending step, not a page.
+        olderPages().pendingAt = brought ? sent : null;
         olderPages().failedAt = brought ? null : sent;
         if (brought) {
           deps.clock.setTimeout(() => inColumn(steps.column, () => {
-            if (olderPages().cursor !== sent || olderPages().pendingAt !== null) return;
+            if (olderPages().cursor !== sent || olderPages().pendingAt !== sent) return;
+            olderPages().pendingAt = null;
             guardQuietly(loadOlder)();
           }), 0);
         }
@@ -3402,7 +3416,13 @@ function readRunsSuspended() {
     }
     refuseRemoved();
     const found = messages.find((message) => String(message.id) === id);
-    if (!found) throw new Error("it is not among the channel's newest messages");
+    if (!found) {
+      // `#2843`: a dated answer's copy may not hold it yet, so its absence
+      // proves nothing. Nothing is posted either way; only the words differ.
+      throw new Error(refreshFailed(payload)
+        ? "the channel is still being read, so try again in a moment"
+        : "it is not among the channel's newest messages");
+    }
     return answeredThread(found);
   }
 

@@ -1957,6 +1957,7 @@
           "resume_below_ms": 1758801600000,
           "searched_back_to_ms": 1758801600000,
           "stale": 0,
+          "stale_serve": true,
           "state": "searched",
           "stuck_reason": "no_progress",
           "top_level_only": true,

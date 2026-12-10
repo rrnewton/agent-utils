@@ -37,9 +37,10 @@
 //! and cover are). A failure the cache may not hide (an expired cursor, an access answer) is kept
 //! the same way and is that next read's answer, so the page learns of it as it did before.
 //!
-//! Slack goes first only for what the cache holds nothing of, with the fallback as before; and
-//! for the reads that exist to ask the provider what this server does not know: placing a live
-//! message's thread (`place`, `reply-place`). One server read is answered cache-first by
+//! A placing read (`place`, `reply-place`) is answered from held rows
+//! dated as any other page read is (`#2849` residual: the thread-root
+//! support gate that sent Flat upstream for good is gone), and always
+//! wants the correction read behind it. One server read is answered cache-first by
 //! design: a Discuss catch-up (`discuss`, `#1316 catchup-side-agent`), which reports this
 //! server's copy and must never wait on upstream rate limits.
 //!
@@ -408,6 +409,12 @@ impl RefreshSchedule {
         }
     }
 
+    /// Forget every view's schedule: an erased copy refills on its next
+    /// read, not when a pre-erase slot comes due (`#3204`).
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<RefreshKey, Slot>> {
         self.slots.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -423,10 +430,10 @@ pub const LANDED_KEPT: Duration = Duration::from_secs(15);
 /// newest page a step back reads for its cursor (`older`, `search`) and All's counts read
 /// (`counts`, `#650 cache-first-older-reads`: the page counts a counts read done only when it is
 /// not the server's copy, so it asks once more soon after one, and takes what landed behind it),
-/// and the reads placing a live message (`place`, `reply-place`, `#2849
-/// slackthread-place-cache-first`: answered from held rows when the copy supports the placement —
-/// [`answers`] decides support — with the provider read behind the answer correcting it by live
-/// event). Not a step back itself (`before`), which `crate::ops` answers from the file when it
+/// and the reads placing a live message (`place`, `reply-place`, `#2849`
+/// residual: held rows dated at once, root or no root, with the provider
+/// read behind the answer correcting it by live event), and an HTTP
+/// timeline read that arrived untagged (`page-untagged`, `#3204`). Not a step back itself (`before`), which `crate::ops` answers from the file when it
 /// can; not the server's own reads (naming, a tool, the live poller), which keep their own rules
 /// — except a Discuss catch-up (`discuss`), answered from this server's copy by design. "Older
 /// threads…" (`threads`) only when the cache's answer knows the way back ([`answers`]).
@@ -453,6 +460,7 @@ pub fn eligible(request: &TimelineRequest) -> bool {
                 | R::Discuss
                 | R::Place
                 | R::ReplyPlace
+                | R::PageUntagged
         )
 }
 
@@ -463,19 +471,7 @@ pub fn eligible(request: &TimelineRequest) -> bool {
 /// older threads and their way back by live event, so the page folds them with no further
 /// request and the missing cursor is what the event supplies.
 #[must_use]
-pub fn answers(
-    request: &TimelineRequest,
-    next_before: Option<&str>,
-    being_read: bool,
-    placement_supported: bool,
-) -> bool {
-    if matches!(
-        ReadReason::current(),
-        ReadReason::Place | ReadReason::ReplyPlace
-    ) && !placement_supported
-    {
-        return false;
-    }
+pub fn answers(request: &TimelineRequest, next_before: Option<&str>, being_read: bool) -> bool {
     !(request.view == TimelineView::Threads
         && ReadReason::current() == ReadReason::Threads
         && next_before.is_none()
@@ -621,6 +617,10 @@ struct Kept {
     after: Option<String>,
     answer: LandedAnswer,
     kept_for: Duration,
+    /// Kept past [`LANDED_KEPT`] for a no-copy episode (`#3204`): only a
+    /// miss answer may take it, so a copy that has since filled is never
+    /// passed over for the older landed page.
+    miss_only: bool,
 }
 
 impl Landed {
@@ -652,6 +652,19 @@ impl Landed {
         self.keep_for(key, after, generation, answer, LANDED_KEPT);
     }
 
+    /// [`Self::keep_for`] for a no-copy episode: the page survives to the
+    /// next ordinary poll, but only a miss may take it ([`Self::take_miss`]).
+    pub fn keep_for_miss(
+        &self,
+        key: RefreshKey,
+        after: Option<String>,
+        generation: u64,
+        answer: LandedAnswer,
+        kept_for: Duration,
+    ) {
+        self.keep_inner(key, after, generation, answer, kept_for, true);
+    }
+
     /// [`Self::keep`], answering the next read for `kept_for` rather than [`LANDED_KEPT`]: an
     /// older step's walk that outlasted its request ([`OLDER_KEPT`]), which the page takes when
     /// the stream says it landed, however long the page took to hear it. `#2264
@@ -663,6 +676,18 @@ impl Landed {
         generation: u64,
         answer: LandedAnswer,
         kept_for: Duration,
+    ) {
+        self.keep_inner(key, after, generation, answer, kept_for, false);
+    }
+
+    fn keep_inner(
+        &self,
+        key: RefreshKey,
+        after: Option<String>,
+        generation: u64,
+        answer: LandedAnswer,
+        kept_for: Duration,
+        miss_only: bool,
     ) {
         let mut inner = self.inner();
         if inner.generation != generation {
@@ -678,6 +703,7 @@ impl Landed {
                 after,
                 answer,
                 kept_for,
+                miss_only,
             },
         );
         drop(inner);
@@ -694,9 +720,27 @@ impl Landed {
     /// [`LANDED_KEPT`]: once. Another reader, a tab of its own, reads for itself.
     #[must_use]
     pub fn take(&self, key: &RefreshKey, after: Option<&str>) -> Option<LandedAnswer> {
+        self.take_where(key, after, false)
+    }
+
+    /// [`Self::take`] for a miss answer, which may also take a page kept
+    /// for a no-copy episode ([`Self::keep_for_miss`]).
+    #[must_use]
+    pub fn take_miss(&self, key: &RefreshKey, after: Option<&str>) -> Option<LandedAnswer> {
+        self.take_where(key, after, true)
+    }
+
+    fn take_where(
+        &self,
+        key: &RefreshKey,
+        after: Option<&str>,
+        miss: bool,
+    ) -> Option<LandedAnswer> {
         let mut inner = self.inner();
         let fits = inner.reads.get(key).is_some_and(|kept| {
-            kept.at.elapsed() < kept.kept_for && kept.after.as_deref() == after
+            (miss || !kept.miss_only)
+                && kept.at.elapsed() < kept.kept_for
+                && kept.after.as_deref() == after
         });
         if fits {
             inner.reads.remove(key).map(|kept| kept.answer)

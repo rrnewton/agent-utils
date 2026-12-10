@@ -7,7 +7,7 @@ labels:
 - vibe-talk
 - cache
 created_at: 2026-12-06T12:30:00-05:00
-updated_at: 2026-12-06T12:30:00-05:00
+updated_at: 2026-12-10T12:00:00-05:00
 ---
 
 # Description
@@ -31,3 +31,7 @@ From the #2843 audit, V6, paths P19-P20. Mildest violation; sequenced after the 
 ## Implementation
 
 older_step no longer waits: the OLDER_WAIT timeout and the walk's oneshot are deleted. Every walk end is delivered unconditionally — Page kept under OLDER_KEPT for the walk's own cursor, one publish_older_ends over [own] ∪ waiting, claim released — so a walk completing before anything could drop a receiver still lands its page and event. The first step answers Pending at once like every repeat (source word cache-older-pending). Server reads keep their in-band provider walk (Relisted arm retained there). Tests: healthy-walk discriminator (Pending first on a healthy provider, one own-cursor event, kept re-read, one walk; red on main), jump per-step, held-walk order kept; two existing tests updated to the pending→event→re-read shape.
+
+## Residual (2026-12-10 re-audit) and implementation
+
+Only the literal older reason got the pending machinery; a search walk's older steps walked the provider inline, unbounded at the route. Reason=search (and an untagged HTTP timeline step) now shares the one walk, landed page, backoff and older event exactly; the server's own tool, Discuss and internal walks stay in-band. On the client, a pending search step burns no page budget and does not end the walk as done in either the column walk or the cards/replies walk: it resumes by the older event or recheck where that plumbing exists and by a bounded injected-clock recheck where it does not, and a backed-off step is failed, not done.

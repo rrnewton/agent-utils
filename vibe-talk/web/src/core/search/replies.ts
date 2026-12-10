@@ -5,7 +5,12 @@
 // something takes it over — and how it ended. Reading and folding a page, drawing the control and saying what
 // was found are the page's; why the cards offer it at all is told where the legacy script opens the section.
 
-import type { CancelSignal, Cancellation } from "../../ports/index.ts";
+import type { CancelSignal, Cancellation, ClockPort } from "../../ports/index.ts";
+
+/** `#2843`: how often a pending older step is asked again. A repeat begins no walk upstream while the server's one walk runs, and this walk hears no `older` event, so a bounded recheck is its way back. */
+export const REPLIES_PENDING_RECHECK_MS = 1000;
+/** `#2843`: rechecks of one pending step before the walk says so and fails, rather than waiting for good. */
+export const REPLIES_PENDING_RECHECKS = 120;
 
 /** A cards' walk under way, as the page draws it and the walk keeps it. */
 export interface RepliesWalkState {
@@ -38,14 +43,21 @@ export interface RepliesWalkState {
 /** A page of All, as far as the walk reads it. */
 export interface RepliesPage {
   readonly messages?: readonly unknown[];
+  readonly threads?: readonly unknown[];
   readonly has_more?: unknown;
   readonly next_before?: string | null;
+  /** `#2843`: the server's one walk of the view is fetching this step's rows. */
+  readonly older_pending?: unknown;
+  /** `#2843`: answered from the server's copy; with no `older_pending`, a failed walk backing off. */
+  readonly refresh_failed?: unknown;
 }
 
 /** What the walk asks of the page. */
 export interface RepliesWalkDependencies {
   /** Now, in milliseconds. */
   now(): number;
+  /** The page's clock, for rechecking a pending older step (`#2843`). */
+  readonly clock: ClockPort;
   /** At most this many older pages a walk reads (`SEARCH_OLDER_PAGES`). */
   readonly pages: number;
   /** Within this long, in milliseconds (`SEARCH_OLDER_MS`). */
@@ -181,13 +193,16 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
       try {
         if (others.length > 0) await Promise.all(others.map((one) => one.catch(() => {})));
         let last = 0;
+        // `#2843`: time spent waiting on the server's walk is not the reader's
+        // fetching budget, any more than a pending answer is one of its pages.
+        let pendingMs = 0;
         while (walk.pages < deps.pages) {
           if (!holds(walk) || walk.stopping) break;
           if (deps.allLoaded()) {
             reason = "start";
             break;
           }
-          if (walk.pages > 0 && deps.now() - walk.started + last > deps.budgetMs) {
+          if (walk.pages > 0 && deps.now() - walk.started - pendingMs + last > deps.budgetMs) {
             reason = "budget";
             break;
           }
@@ -197,14 +212,39 @@ export function createRepliesWalk(deps: RepliesWalkDependencies): RepliesWalk {
             break;
           }
           walk.cursorRead = walk.cursorRead || owed;
-          if (!owed) walk.pages += 1;
           deps.render();
           const held = owed ? deps.heldNow() : null;
-          const began = deps.now();
-          const page = await deps.read(walk.channel, owed ? null : String(walk.cursor),
-            walk.controller ? walk.controller.signal : undefined);
-          if (!owed) last = deps.now() - began;
-          if (!holds(walk)) break;
+          const cursor = walk.cursor;
+          let page: RepliesPage | null = null;
+          for (let rechecks = 0; page === null; rechecks += 1) {
+            const began = deps.now();
+            const answer = await deps.read(walk.channel, owed ? null : String(cursor),
+              walk.controller ? walk.controller.signal : undefined);
+            if (!owed) last = deps.now() - began;
+            if (!holds(walk)) break;
+            // `#2843`: an empty step at the same cursor is no page. Pending:
+            // the server's walk is fetching it, so ask again on the clock,
+            // bounded, spending neither a page nor the fetching budget.
+            // Dated without pending: that walk failed and backs the view
+            // off, which fails this walk rather than ending it as done.
+            const empty = !owed && answer.has_more === true && answer.next_before === cursor &&
+              (answer.messages || []).length === 0 && (answer.threads || []).length === 0;
+            if (empty && walk.stopping) break;
+            if (empty && answer.older_pending === true) {
+              if (rechecks >= REPLIES_PENDING_RECHECKS) throw new Error("the older messages are still being read");
+              const waiting = deps.now();
+              await new Promise<void>((resolve) => { deps.clock.setTimeout(resolve, REPLIES_PENDING_RECHECK_MS); });
+              pendingMs += deps.now() - waiting;
+              if (!holds(walk) || walk.stopping) break;
+              continue;
+            }
+            if (empty && typeof answer.refresh_failed === "string") {
+              throw new Error("the server's walk back failed and it is backing off");
+            }
+            page = answer;
+          }
+          if (page === null) break;
+          if (!owed) walk.pages += 1;
           deps.fold(page, owed, held, walk);
           note(page);
           walk.cursor = page.has_more === true ? page.next_before || null : null;

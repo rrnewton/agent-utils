@@ -602,18 +602,23 @@ export function foldDeltaIn(
   for (const summary of [...(payload.threads || []), payload.thread]) {
     if (summary && summary.root) canon.unplaced.delete(String(summary.root.id));
   }
+  // `#2843`: a dated delta's absent or false envelope is unknown, not a fact:
+  // a gated or copy-less empty delta must not hide thread UI or clear a scope
+  // the store already knows. What it positively says is still taken.
+  const failed = refreshFailed(payload);
   if (view !== "thread") {
-    canon.scope = payload.thread ? String(payload.thread.id) : null;
-    canon.hasThreads = payload.has_threads === true;
+    if (!failed || payload.thread) canon.scope = payload.thread ? String(payload.thread.id) : null;
+    if (!failed || payload.has_threads === true) canon.hasThreads = payload.has_threads === true;
   }
   // `#2858`: stamped at serve time on every view, a thread's included, so it is taken from
-  // every answer rather than lost by entering a thread. Absent is false.
-  canon.threadContainer = payload.thread_container === true;
+  // every answer rather than lost by entering a thread. Absent is false, a dated answer's aside.
+  if (!failed || payload.thread_container === true) canon.threadContainer = payload.thread_container === true;
   deps.noteReplyGaps(before);
   // `#2812`: the answer's newest pins strike held root-pinned cards it does not re-serve.
   const struck = applyNewestPins(canon, payload.newest_pins || []);
+  const notice = failed && !payload.notice ? cover.notice || "" : payload.notice || "";
   if (!gone.size && !fresh.length && !readChanged && !(payload.threads || []).length && !removed.size && !struck &&
-      (payload.notice || "") === (cover.notice || "") && deltaSideState(canon, payload.thread) === sideBefore) {
+      notice === (cover.notice || "") && deltaSideState(canon, payload.thread) === sideBefore) {
     deps.markUnchanged();
   }
   const asOf = deps.staleAsOf();
@@ -624,13 +629,14 @@ export function foldDeltaIn(
   const top = Math.max(Number.isFinite(cover.top) ? (cover.top as number) : -Infinity, ...carried);
   canon.views.set(key, {
     ...cover,
-    notice: payload.notice || "",
-    at: asOf === null ? Date.now() : asOf,
+    notice,
+    at: asOf === null ? (failed ? cover.at : Date.now()) : asOf,
     live: true,
-    newest: payload.next_after || null,
+    newest: payload.next_after || (failed ? cover.newest : null),
     top: Number.isFinite(top) ? top : cover.top ?? null,
   });
-  canon.complete = delta.complete === true;
+  // `#2843`: an empty incomplete dated delta says nothing of completeness either.
+  if (!failed) canon.complete = delta.complete === true;
   return true;
 }
 
@@ -682,18 +688,22 @@ export function foldPageIn(
   payload.messages = cleanPage.messages;
   payload.threads = (payload.threads || []).filter((summary) => !isTranscriptSummary(summary));
   if (payload.thread && isTranscriptSummary(payload.thread)) payload.thread = null;
+  // `#611 timeline-read-failures`. A page the server answered from its own copy, the chat service
+  // having failed or kept it waiting, adds and updates rows and answers for nothing it lacks: the
+  // copy may have gaps and may lag. Nor does it move a view already covered, its forward cursor or
+  // its last full read, so the next read reads as if this one had failed. `#2843`: its absent or
+  // false envelope is unknown too, so a gated, cold or copy-less empty answer clears no scope,
+  // thread presence or container the store knows; what it positively says is taken.
+  const failed = refreshFailed(payload);
   // Outside the thread view a page names a thread only when the channel IS that one thread.
   const scopeWas = canon.scope;
-  if (view !== "thread") canon.scope = payload.thread ? String(payload.thread.id) : null;
+  if (view !== "thread" && (!failed || payload.thread)) {
+    canon.scope = payload.thread ? String(payload.thread.id) : null;
+  }
   // A channel that is one thread has no other thread to show beside it. `#229 desktop-two-column`.
   if (canon.scope !== scopeWas) deps.scopeChanged();
   const before = view === "threads" ? new Map<string, Message>() : heldCopies(canon, payload.messages || []);
   const fold = deps.foldOf(held);
-  // `#611 timeline-read-failures`. A page the server answered from its own copy, the chat service
-  // having failed or kept it waiting, adds and updates rows and answers for nothing it lacks: the
-  // copy may have gaps and may lag. Nor does it move a view already covered, its forward cursor or
-  // its last full read, so the next read reads as if this one had failed.
-  const failed = refreshFailed(payload);
   const covered = canon.views.has(key);
   const taken = view === "threads" ? [] : (payload.messages || []).filter(fold.takes);
   if (view === "threads") {
@@ -714,19 +724,22 @@ export function foldPageIn(
   // what lets a root's Thread chip paint its slug and count on first render,
   // instead of waiting for a later threads read to bring the same summaries.
   for (const summary of payload.threads || []) upsertThreadSummary(canon, summary);
-  if (view !== "thread") canon.hasThreads = payload.has_threads === true;
-  // `#2858`: as a delta's, from every view. Absent is false.
-  canon.threadContainer = payload.thread_container === true;
+  if (view !== "thread" && (!failed || payload.has_threads === true)) canon.hasThreads = payload.has_threads === true;
+  // `#2858`: as a delta's, from every view. Absent is false, a dated answer's aside (`#2843`).
+  if (!failed || payload.thread_container === true) canon.threadContainer = payload.thread_container === true;
   // A step back from the copy still lowers the view's floor to what it brought, or its rows are held
   // and never drawn: the projection shows the view down to its floor. It answers for no absence all
   // the same (above). `#2264 vibe-talk-all-view-older-load-stuck`: every step back of Slack's All the
   // server answers from its copy says `refresh_failed` (All is put together as its stand-in is), and
   // the rows of each such step were taken into the store and left off the screen.
-  if (!failed || !covered || older) {
-    coverViewOf(canon, key, view, view === "threads" ? payload.threads || [] : payload.messages || [], older, hasMore,
-      payload.notice || "");
+  const rows = view === "threads" ? payload.threads || [] : payload.messages || [];
+  // `#2843`: a dated page with no rows makes no cover. An empty cover would mark
+  // the view covered, so the dated rows that land behind it could never establish
+  // one; rows a dated copy does hold still make the first cover.
+  if ((!failed || !covered || older) && !(failed && rows.length === 0)) {
+    coverViewOf(canon, key, view, rows, older, hasMore, payload.notice || "");
   }
-  if (!older) {
+  if (!older && canon.views.has(key)) {
     const cover = canon.views.get(key) as ViewCover;
     if (!failed) {
       cover.newest = payload.next_after || null;

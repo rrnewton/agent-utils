@@ -162,7 +162,7 @@
 //! refused.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -209,6 +209,9 @@ pub struct Sink {
     /// What opens, switches and erases the cache file behind the sink, once the server has
     /// started it ([`super::lifecycle::start`]). Never in a test that installs a cache itself.
     lifecycle: OnceLock<Arc<Lifecycle>>,
+    /// A cache was installed at least once: with the lifecycle, what
+    /// says a copy is expected here at all ([`Sink::copy_expected`]).
+    ever_installed: AtomicBool,
 }
 
 impl Default for Sink {
@@ -219,6 +222,7 @@ impl Default for Sink {
                 ..State::default()
             }),
             lifecycle: OnceLock::new(),
+            ever_installed: AtomicBool::new(false),
         }
     }
 }
@@ -1420,6 +1424,17 @@ pub enum GateReason {
     AccessDoubt,
     /// An erase of the scope, its channel or its provider is pending.
     ErasePending,
+    /// No copy is open: closed, uninstalled, or failed to open (`#3204
+    /// vibe-talk-no-copy-dated-answer`, provisional).
+    NoCopy,
+    /// A copy is nominally open but its read failed or found it off.
+    CopyFailed,
+    /// The channel has no route in the copy (the router may or may not
+    /// still hold a client for it; the caller decides behind reads).
+    Unrouted,
+    /// The copy cannot put this thread list together (a bridge's, or a
+    /// channel narrowed to one thread): upstream behind can.
+    UnsupportedList,
 }
 
 impl GateReason {
@@ -1447,7 +1462,27 @@ impl GateReason {
                 "The saved messages are being erased; this view will fill again as \
                  they are read."
             }
+            Self::NoCopy | Self::CopyFailed => {
+                "This server's saved messages are unavailable right now; this view is \
+                 being read."
+            }
+            Self::Unrouted => {
+                "This channel has no route to this server's saved messages right now."
+            }
+            Self::UnsupportedList => {
+                "This server's copy cannot put this thread list together; it is being read."
+            }
         }
+    }
+
+    /// Whether no copy answer stands behind this one, so what lands
+    /// behind it must survive to the next ordinary poll (`#3204`).
+    #[must_use]
+    pub const fn no_copy(self) -> bool {
+        matches!(
+            self,
+            Self::NoCopy | Self::CopyFailed | Self::Unrouted | Self::UnsupportedList
+        )
     }
 }
 
@@ -2283,6 +2318,16 @@ impl Sink {
         self.cache().is_some_and(|cache| cache.is_open())
     }
 
+    /// Whether a copy subsystem stands behind this sink at all: the
+    /// server started its lifecycle (production always does), or a cache
+    /// was installed. A sink with neither is a test or tool state that
+    /// never had a copy, not a copy that failed (`#3204`), so its reads
+    /// keep the in-band path rather than a dated unavailable answer.
+    #[must_use]
+    pub fn copy_expected(&self) -> bool {
+        self.lifecycle.get().is_some() || self.ever_installed.load(Ordering::SeqCst)
+    }
+
     /// Since when every change `route`'s channel's live feed offered has reached the file, for
     /// the shadow's facts — now judged per provider (`#384 cache-serve`, requirement (g) of
     /// `#297 cache-coverage-races`). A polled channel's feed vouches for nothing, as before. Any
@@ -2316,6 +2361,14 @@ impl Sink {
     #[must_use]
     pub fn refresh_running(&self, key: &RefreshKey) -> bool {
         lock(&self.state.refreshing).contains(key)
+    }
+
+    /// Whether any claimed read is running now. For tests waiting for
+    /// behind reads as a condition.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn any_refresh_running(&self) -> bool {
+        !lock(&self.state.refreshing).is_empty()
     }
 
     /// Remember a thread list read upstream in full, of the view `key` names
@@ -2454,6 +2507,7 @@ impl Sink {
     /// Every provider is unverified against the new cache, and once the sink is armed, each is
     /// asked which account it is: see the module documentation.
     pub fn install(&self, cache: Arc<MessageCache>) {
+        self.ever_installed.store(true, Ordering::SeqCst);
         let state = &self.state;
         if let (Some(summaries), Ok(runtime)) =
             (state.summaries.get(), tokio::runtime::Handle::try_current())
@@ -2934,7 +2988,11 @@ impl Sink {
         ask: &super::search::SearchAsk<'_>,
     ) -> Result<super::search::ChannelSearch, super::search::SearchRefusal> {
         use super::search::{ChannelSearch, SearchRefusal, SearchRequest, SearchView};
-        let gate = |sink: &Self| -> Result<(Arc<MessageCache>, Route), SearchRefusal> {
+        // Search alone takes the stale door beside the timeline
+        // (`#3204`, reversing `#2962`'s exclusion for search only):
+        // the same fingerprint predicate, labelled on the answer.
+        // Fills, mentions and labels keep the strict gate.
+        let gate = |sink: &Self| -> Result<(Arc<MessageCache>, Route, bool), SearchRefusal> {
             let cache = sink
                 .cache()
                 .filter(|cache| cache.is_open())
@@ -2947,13 +3005,16 @@ impl Sink {
                 .cloned()
                 .ok_or(SearchRefusal::NotRouted)?;
             match sink.verification(&route.key) {
-                Verification::Verified => Ok((cache, route)),
+                Verification::Verified => Ok((cache, route, false)),
                 Verification::Suspended => Err(SearchRefusal::Suspended),
                 Verification::Mismatched => Err(SearchRefusal::AccountMismatch),
+                Verification::Unverified if sink.may_serve_stale(&route.key) => {
+                    Ok((cache, route, true))
+                }
                 Verification::Unverified => Err(SearchRefusal::Unverified),
             }
         };
-        let (cache, route) = gate(self)?;
+        let (cache, route, stale_serve) = gate(self)?;
         let view = if route.shape == Shape::Bridge {
             SearchView::Flat
         } else {
@@ -2983,6 +3044,7 @@ impl Sink {
             outcome,
             view,
             frontier,
+            stale_serve,
         })
     }
 
@@ -3201,6 +3263,10 @@ impl Sink {
         // slackthread-place-cache-first`): the query below resolves Main.
         let slack_flat = shape == Shape::Slack && *view == TimelineView::Flat;
         let discord_flat = shape == Shape::DiscordNative && *view == TimelineView::Flat;
+        // A narrowed channel's Flat is its Main scope exactly, no
+        // synthesis (`#2849` residual): stale-only, so proven serve
+        // keeps the scope `shadow::timeline_scope` gives it.
+        let narrowed_flat = shape == Shape::SlackThread && *view == TimelineView::Flat;
         let flat_synthesis = slack_flat || discord_flat;
         let asked = *asked;
         // One more than the page: the row that says whether the file holds more below it (`#650
@@ -3210,7 +3276,7 @@ impl Sink {
                 scope,
                 limit: asked.saturating_add(1),
             },
-            None if flat_synthesis => shadow::Query::Newest {
+            None if flat_synthesis || narrowed_flat => shadow::Query::Newest {
                 scope: Scope::Main,
                 limit: asked.saturating_add(1),
             },
@@ -3340,8 +3406,14 @@ impl Sink {
     /// what it holds ([`GateReason`]). Either way the answer is at once:
     /// a doubt about identity or access is named on the page, never
     /// waited out upstream, and never masked as a merely empty page.
-    /// `None` keeps today's path: the channel unrouted, no cache open,
-    /// or a shape whose pages the cache does not answer at all.
+    /// `#3204 vibe-talk-no-copy-dated-answer` (provisional): no copy
+    /// open, a failed copy read, an unrouted channel and a thread list
+    /// the copy cannot put together are classified here too, each named
+    /// — never a blanket empty on `None`. `None` keeps the caller's
+    /// path only where this sink cannot honestly date an answer: no
+    /// copy subsystem expected, whole rows the stale answer must hand
+    /// back, an unsupported query shape (a thread with no id), or a
+    /// route that changed under the read.
     /// `#2848 cache-miss-at-once`, `#2847 held-gates-dated-answer`.
     pub async fn miss_timeline(&self, channel: &ChannelId, ask: &Ask) -> Option<MissAnswer> {
         let Ask::Timeline {
@@ -3351,25 +3423,23 @@ impl Sink {
             return None;
         };
         let asked = *asked;
-        let route = {
+        if !self.copy_expected() {
+            return None;
+        }
+        let Some(route) = ({
             let routes = self.state.routes();
             routes
                 .fills
                 .get(channel)
                 .map(|route| (route.key.clone(), route.shape, route.recent_via_flat))
-        }?;
+        }) else {
+            return Some(MissAnswer::Gated(GateReason::Unrouted));
+        };
         let (key, shape, recent_via_flat) = route;
-        // A thread list the cache does not put together (a bridge's) keeps
-        // today's path: its list is read upstream, gate or no gate.
-        if *view == TimelineView::Threads && !matches!(shape, Shape::Slack | Shape::DiscordNative) {
-            return None;
-        }
-        let cache = self.cache()?;
-        // No copy open (Locked, closed, failed): there is nothing a gate
-        // withholds, so today's path decides (`Read::Off`).
-        if !cache.is_open() {
-            return None;
-        }
+        let Some(cache) = self.cache().filter(|cache| cache.is_open()) else {
+            // Locked, closed, uninstalled or failed to open.
+            return Some(MissAnswer::Gated(GateReason::NoCopy));
+        };
         let chan = ChanKey::new(key.clone(), channel.as_str());
         let gate_of = |verification: Verification| match verification {
             Verification::Verified => None,
@@ -3382,6 +3452,9 @@ impl Sink {
             // checked while this was being decided keeps today's path and
             // is served from the copy by the read's next step.
             return gate_of(self.verification(&key)).map(MissAnswer::Gated);
+        }
+        if *view == TimelineView::Threads && !matches!(shape, Shape::Slack | Shape::DiscordNative) {
+            return Some(MissAnswer::Gated(GateReason::UnsupportedList));
         }
         let lifecycle_erasing = self
             .lifecycle
@@ -3406,7 +3479,9 @@ impl Sink {
                     Read::Served(list) => list,
                     Read::Blocked => return Some(MissAnswer::Gated(erasing())),
                     Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
-                    Read::Off | Read::Failed(_) => return None,
+                    Read::Off | Read::Failed(_) => {
+                        return Some(MissAnswer::Gated(GateReason::CopyFailed))
+                    }
                 };
                 // A miss only where the stale list itself would be empty: every record
                 // it could list is one whose root is a partial text.
@@ -3452,7 +3527,9 @@ impl Sink {
                     Read::Served(view) => view,
                     Read::Blocked => return Some(MissAnswer::Gated(erasing())),
                     Read::Moved => return Some(MissAnswer::Gated(GateReason::ErasePending)),
-                    Read::Off | Read::Failed(_) => return None,
+                    Read::Off | Read::Failed(_) => {
+                        return Some(MissAnswer::Gated(GateReason::CopyFailed))
+                    }
                 };
                 // A miss only where a stale answer would hand back nothing: no rows, or
                 // every row a text no read has proven whole. Rows held whole that a stale
@@ -3554,8 +3631,7 @@ impl Sink {
     }
 
     /// The held record of one thread, when the copy holds one under a
-    /// verified route (`#2849 slackthread-place-cache-first`): placement
-    /// support for a Place read is decided on it. `None` for an unrouted
+    /// verified route (`#2849 slackthread-place-cache-first`). `None` for an unrouted
     /// or unchecked channel, a blocked scope, or no held record.
     pub async fn thread_record(&self, channel: &ChannelId, thread: &str) -> Option<ThreadRecord> {
         if thread.is_empty() || !self.cache_open() {
@@ -4424,7 +4500,8 @@ impl Sink {
     /// vibe-talk-restart-reprove-serve-stale`): the fingerprint matched when this
     /// round began, the file generation and the provider's epoch have not moved
     /// since, a verification task of this round is running, and the provider is
-    /// neither suspended nor mismatched. Fills and search never take this door.
+    /// neither suspended nor mismatched. Fills never take this door; search
+    /// does, labelled (`#3204`).
     #[must_use]
     pub fn may_serve_stale(&self, provider_key: &str) -> bool {
         self.state.may_serve_stale(provider_key)
@@ -5246,6 +5323,29 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(20);
 
+    fn search_held(
+        sink: &Sink,
+        channel: &ChannelId,
+    ) -> Result<super::super::search::ChannelSearch, super::super::search::SearchRefusal> {
+        let query = crate::search_query::parse("held");
+        let day_start = |_: crate::search_query::Day| i64::MIN;
+        let pinned_ids = std::collections::HashSet::new();
+        let manual_labels = std::collections::HashMap::new();
+        sink.search(
+            channel,
+            &super::super::search::SearchAsk {
+                query: &query,
+                from_ms: i64::MIN,
+                below_ms: i64::MAX,
+                limit: 5,
+                budget: 100,
+                day_start_ms: &day_start,
+                pinned_ids: &pinned_ids,
+                manual_labels: &manual_labels,
+            },
+        )
+    }
+
     #[tokio::test]
     async fn nothing_reaches_the_cache_until_the_sink_is_armed() {
         let dir = crate::testing::TempDir::new("sink-armed");
@@ -5524,7 +5624,7 @@ mod tests {
     /// `#2962 vibe-talk-restart-reprove-serve-stale`: a verified start with rows,
     /// then a restart whose identity asks keep failing: the fingerprint recorded at
     /// the first verification lets the new sink serve dated answers while
-    /// re-proving runs, search stays refused, fills stay deletions-only, and the
+    /// re-proving runs, search serves labelled (`#3204`), fills stay deletions-only, and the
     /// report names the stale serve. Once identity answers, verification lands and
     /// the stale serve ends.
     #[tokio::test]
@@ -5581,13 +5681,13 @@ mod tests {
             .expect("dated rows during re-proving");
         assert_eq!(stale.messages.len(), 3, "the held rows were not served");
         assert!(stale.checked_ms.is_some(), "the stale answer was not dated");
-        // Search stays gated until Verified.
+        // Search serves under the same stale predicate, labelled.
         let query = crate::search_query::parse("held");
         let day_start = |_: crate::search_query::Day| i64::MIN;
         let pinned_ids = std::collections::HashSet::new();
         let manual_labels = std::collections::HashMap::new();
-        assert_eq!(
-            sink.search(
+        let searched = sink
+            .search(
                 &channel,
                 &super::super::search::SearchAsk {
                     query: &query,
@@ -5598,11 +5698,11 @@ mod tests {
                     day_start_ms: &day_start,
                     pinned_ids: &pinned_ids,
                     manual_labels: &manual_labels,
-                }
+                },
             )
-            .expect_err("search refused"),
-            super::super::search::SearchRefusal::Unverified
-        );
+            .expect("search serves while re-proving");
+        assert_eq!(searched.outcome.hits.len(), 3, "{searched:?}");
+        assert!(searched.stale_serve, "the stale serve was not labelled");
         // Fills stay deletions-only, and a deletion still lands.
         let fill = sink
             .begin_foreground(Caller::Write, &channel)
@@ -5765,6 +5865,11 @@ mod tests {
             1,
             "the mismatch erased rows"
         );
+        assert_eq!(
+            search_held(&sink, &channel).expect_err("search refused"),
+            super::super::search::SearchRefusal::AccountMismatch,
+            "the stale door opened for a mismatch"
+        );
     }
 
     /// `#2962 vibe-talk-restart-reprove-serve-stale`: a refused credential clears
@@ -5790,6 +5895,15 @@ mod tests {
         assert_eq!(
             state.message_cache.verification(key),
             Verification::Suspended
+        );
+        assert_eq!(
+            search_held(
+                &state.message_cache,
+                &ChannelId(crate::testing::READ_CHANNEL.to_owned())
+            )
+            .expect_err("search refused"),
+            super::super::search::SearchRefusal::Suspended,
+            "the stale door opened for a suspended provider"
         );
         assert!(cache.quiesce_blocking(crate::cache::fixtures::QUIESCE_BACKSTOP));
         assert_eq!(

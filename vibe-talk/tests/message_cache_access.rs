@@ -449,16 +449,77 @@ async fn call(state: &AppState, method: &str, uri: &str, token: &str) -> (Status
     )
 }
 
-/// Read a channel's newest main page with the write token, which fills the cache.
+/// Behind reads ended and the writer caught up, and neither a landed
+/// page nor a spent refresh schedule is left, as an in-band fill left
+/// neither (`#3204`).
+async fn behind_done(state: &AppState) {
+    tokio::time::timeout(WAIT, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    if let Some(cache) = state.message_cache.cache() {
+        assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
+    }
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+}
+
+/// An internal untagged timeline read, straight through `ops`: the
+/// in-band path recap and the tools keep (`#3204` decoupled only the
+/// HTTP handler, which assigns `page-untagged` and answers a refusal
+/// or a doubted copy dated at once). Access tests use it so a refused
+/// read still fails and a successful one still proves the provider
+/// was read; the HTTP dated answers are asserted by name at the end
+/// of this file. Any refresh behind a served page is waited for.
+async fn in_band(
+    state: &AppState,
+    caller: vibe_talk::auth::Scope,
+    channel: &str,
+    request: TimelineRequest,
+) -> Result<Value, vibe_talk::ops::OpError> {
+    let answer = vibe_talk::ops::timeline(state, caller, channel, &request).await;
+    behind_done(state).await;
+    answer.map(|(_, page)| serde_json::to_value(page).expect("a timeline page is JSON"))
+}
+
+fn ask(view: TimelineView, limit: u16) -> TimelineRequest {
+    TimelineRequest {
+        view,
+        limit,
+        ..Default::default()
+    }
+}
+
+/// Read a channel's newest main page in band with write scope, which
+/// fills the cache: `OK`, or `BAD_GATEWAY` when the read itself
+/// failed, the status the untagged HTTP read gave a provider failure.
 async fn read_main(state: &AppState, channel: &str) -> StatusCode {
-    call(
+    match in_band(
         state,
-        "GET",
-        &format!("/api/v1/channels/{channel}/timeline?view=main&limit=50"),
-        WRITE_TOKEN,
+        vibe_talk::auth::Scope::Write,
+        channel,
+        ask(TimelineView::Main, 50),
     )
     .await
-    .0
+    {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+/// [`read_main`] for one thread, at the route's default limit.
+async fn read_thread(state: &AppState, channel: &str, root: &str) -> StatusCode {
+    let request = TimelineRequest {
+        thread_id: Some(root.to_owned()),
+        ..ask(TimelineView::Thread, state.effective_limit(None))
+    };
+    match in_band(state, vibe_talk::auth::Scope::Write, channel, request).await {
+        Ok(_) => StatusCode::OK,
+        Err(_) => StatusCode::BAD_GATEWAY,
+    }
 }
 
 // ---- §6.2: whose account the rows were read as ------------------------------------------------
@@ -1102,14 +1163,17 @@ async fn a_slack_refusal_with_no_slack_code_changes_nothing(status: u16, body: &
             (status, body.to_owned()),
         );
     });
-    let (answered, _) = call(
+    // Internal and read-scope: untagged HTTP answers the copy dated
+    // (`#3204`), so only the in-band read proves this refusal reached
+    // the server as a failed read.
+    assert!(in_band(
         &state,
-        "GET",
-        &format!("/api/v1/channels/{SLACK_CH}/timeline?view=main&limit=50"),
-        READ_TOKEN,
+        vibe_talk::auth::Scope::Read,
+        SLACK_CH,
+        ask(TimelineView::Main, 50),
     )
-    .await;
-    assert_ne!(answered, StatusCode::OK);
+    .await
+    .is_err());
     assert!(
         state.providers.access().suspects().is_empty(),
         "a Slack {status} with no Slack code put the channel in doubt"
@@ -1292,13 +1356,9 @@ async fn thread_not_found_doubts_only_that_thread_and_confirming_it_erases_only_
         .set_dialect(FIRST, Dialect::Slack);
     let cache = d.cache();
     let thread = CacheScope::Thread(root.as_str().to_owned());
-    let thread_uri = format!(
-        "/api/v1/channels/{READ_CHANNEL}/timeline?view=thread&thread_id={}",
-        root.as_str()
-    );
     // The thread first, so its replies' home is the thread.
     assert_eq!(
-        call(&d.state, "GET", &thread_uri, WRITE_TOKEN).await.0,
+        read_thread(&d.state, READ_CHANNEL, root.as_str()).await,
         StatusCode::OK
     );
     assert_eq!(read_main(&d.state, READ_CHANNEL).await, StatusCode::OK);
@@ -1324,7 +1384,7 @@ async fn thread_not_found_doubts_only_that_thread_and_confirming_it_erases_only_
         slack_failure(404, "conversations.replies", "thread_not_found"),
     );
     assert_ne!(
-        call(&d.state, "GET", &thread_uri, WRITE_TOKEN).await.0,
+        read_thread(&d.state, READ_CHANNEL, root.as_str()).await,
         StatusCode::OK
     );
     assert!(
@@ -1510,16 +1570,18 @@ fn push(d: &Deployment, event: &str, kind: LiveKind, message: &MessageId, conten
     ));
 }
 
-/// Read the read-only channel's newest Main page with the write token: its forward cursor.
+/// Read the read-only channel's newest Main page in band with write
+/// scope (HTTP would answer a doubted copy dated, cursor and all):
+/// its forward cursor.
 async fn newest_cursor(state: &AppState) -> String {
-    let (status, page) = call(
+    let page = in_band(
         state,
-        "GET",
-        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50"),
-        WRITE_TOKEN,
+        vibe_talk::auth::Scope::Write,
+        READ_CHANNEL,
+        ask(TimelineView::Main, 50),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    .await
+    .expect("the internal read answered");
     page["next_after"]
         .as_str()
         .expect("a forward cursor")
@@ -1536,14 +1598,17 @@ async fn delta_deleting(d: &Deployment, cursor: &str, gone: &MessageId) {
         deleted: vec![gone.clone()],
         removed_threads: Vec::new(),
     });
-    let (status, page) = call(
+    let page = in_band(
         &d.state,
-        "GET",
-        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50&after={cursor}"),
-        WRITE_TOKEN,
+        vibe_talk::auth::Scope::Write,
+        READ_CHANNEL,
+        TimelineRequest {
+            after: Some(cursor.to_owned()),
+            ..ask(TimelineView::Main, 50)
+        },
     )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{page}");
+    .await
+    .expect("the internal delta answered");
     assert!(page["delta"].is_object(), "{page}");
 }
 
@@ -1726,14 +1791,14 @@ async fn a_deletion_left_out_while_the_account_was_unchecked_is_never_vouched_fo
     assert!(d.state.message_cache.identities_verified(WAIT).await);
 
     clock.advance(MINUTE);
-    let (status, _) = call(
+    in_band(
         &d.state,
-        "GET",
-        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=2"),
-        WRITE_TOKEN,
+        vibe_talk::auth::Scope::Write,
+        READ_CHANNEL,
+        ask(TimelineView::Main, 2),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    .await
+    .expect("the short page read");
     assert!(
         text_of(&cache, &ids[3]).is_some(),
         "the short page did not reach it"
@@ -1768,10 +1833,6 @@ async fn a_threads_listing_never_vouches_for_a_main_message_whose_edit_was_left_
     let clock = ManualClock::at(T0 + HOUR);
     let ids = seeded(READ_CHANNEL);
     let root = ids[5].clone();
-    let thread = format!(
-        "/api/v1/channels/{READ_CHANNEL}/timeline?view=thread&thread_id={}",
-        root.as_str()
-    );
     let threaded = || {
         let d = upstream(10, "UA1", "UB1");
         for n in [7, 9] {
@@ -1784,7 +1845,7 @@ async fn a_threads_listing_never_vouches_for_a_main_message_whose_edit_was_left_
         let state = testing::with_message_cache(d.state.clone(), dir.path(), clock.clone()).await;
         let d = Deployment { state, ..d };
         assert_eq!(
-            call(&d.state, "GET", &thread, WRITE_TOKEN).await.0,
+            read_thread(&d.state, READ_CHANNEL, root.as_str()).await,
             StatusCode::OK
         );
         assert_eq!(read_main(&d.state, READ_CHANNEL).await, StatusCode::OK);
@@ -1805,7 +1866,7 @@ async fn a_threads_listing_never_vouches_for_a_main_message_whose_edit_was_left_
     // A write-scope read of the thread, begun after the edit was left out, lands.
     clock.advance(MINUTE);
     assert_eq!(
-        call(&d.state, "GET", &thread, WRITE_TOKEN).await.0,
+        read_thread(&d.state, READ_CHANNEL, root.as_str()).await,
         StatusCode::OK
     );
     assert_eq!(text_of(&cache, &ids[2]).as_deref(), Some("a message"));

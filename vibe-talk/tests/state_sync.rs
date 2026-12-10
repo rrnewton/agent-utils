@@ -183,7 +183,12 @@ impl Deployment {
             WRITE_TOKEN,
         )
         .await;
-        settled(&self.state).await;
+        // Untagged HTTP is decoupled (`#3204`): the fill is the behind
+        // read, waited for as a condition; its landed page and schedule
+        // slot are then aged away, as an in-band fill left neither.
+        claim_free(&self.state, READ_CHANNEL, TimelineView::Main, 50).await;
+        self.state.landed.age(Duration::from_secs(3600));
+        self.state.refresh_schedule.age(Duration::from_secs(3600));
     }
 
     /// Fill the read channel's `main` from a write-token window read.
@@ -200,7 +205,7 @@ impl Deployment {
     /// Fill one thread from a write-token thread read; returns the provider page that
     /// filled it, so a test can tell a seeding miss from a cache miss.
     async fn fill_thread(&self, root: &MessageId) -> Value {
-        let body = ok(
+        ok(
             &self.state,
             &path(
                 READ_CHANNEL,
@@ -209,8 +214,27 @@ impl Deployment {
             WRITE_TOKEN,
         )
         .await;
-        settled(&self.state).await;
-        body
+        claim_key_free(
+            &self.state,
+            RefreshKey::timeline(
+                ChannelId(READ_CHANNEL.to_owned()),
+                TimelineView::Thread,
+                Some(root.as_str()),
+                50,
+            ),
+        )
+        .await;
+        // The landed page the behind read kept: the provider page that
+        // filled the thread.
+        ok(
+            &self.state,
+            &path(
+                READ_CHANNEL,
+                &format!("/timeline?view=thread&thread_id={root}&limit=50"),
+            ),
+            WRITE_TOKEN,
+        )
+        .await
     }
 }
 
@@ -302,15 +326,21 @@ async fn timeline_newest_thread_and_delta_answer_while_the_provider_is_held() {
         "thread reply",
         &root,
     );
-    // A provider newest read primes the cache and hands back the forward cursor a poll
-    // continues from (as `message_cache_serve`'s `forward_cursor`); serving is still off.
+    // The behind read of a decoupled newest read primes the cache; its
+    // landed page hands back the forward cursor a poll continues from.
+    ok(
+        &d.state,
+        &path(READ_CHANNEL, "/timeline?view=main&limit=50"),
+        WRITE_TOKEN,
+    )
+    .await;
+    claim_free(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
     let first = ok(
         &d.state,
         &path(READ_CHANNEL, "/timeline?view=main&limit=50"),
         WRITE_TOKEN,
     )
     .await;
-    settled(&d.state).await;
     let after = first["next_after"]
         .as_str()
         .expect("a forward cursor")
@@ -337,10 +367,7 @@ async fn timeline_newest_thread_and_delta_answer_while_the_provider_is_held() {
     expected.extend((0..12).map(|n| format!("message {n}")));
     assert_eq!(texts(&body), expected, "{body}");
 
-    // Catch-up from the provider page's cursor, as a poll continues: also at once. (A
-    // forward read from a stand-in page's own cursor has no landed read to take and still
-    // waits out its deadline: CONDITIONS, S1. Observed while writing this file; named
-    // there until S1 asserts it at once.)
+    // Catch-up from the provider page's cursor, as a poll continues: also at once.
     let delta = ok_while_held(
         &d,
         &path(
@@ -356,7 +383,7 @@ async fn timeline_newest_thread_and_delta_answer_while_the_provider_is_held() {
     assert_eq!(texts(&delta).len(), 13, "{delta}");
 
     // The page's own thread-pane read carries its reason (`side`); untagged, this same
-    // request is not a page read the cache answers first and waits instead.
+    // request is page-shaped too now (`#3204`).
     let thread = ok_while_held(
         &d,
         &path(
@@ -1442,14 +1469,19 @@ async fn replies_an_all_read_left_out_as_owed_arrive_without_another_page_read()
     let (d, owed) = owed_deployment("state-sync-owed").await;
     let read = ChannelId(READ_CHANNEL.to_owned());
     let root = d.ids[5].clone();
-    // Prime All from the provider (serving still off), root alone in its thread.
+    // Prime All from the provider, root alone in its thread. Untagged
+    // HTTP is decoupled (`#3204`): wait for the read behind the dated
+    // miss, and leave neither its landed page nor its schedule slot,
+    // or the poll below takes the landed page and reads nothing.
     ok(
         &d.state,
         &path(READ_CHANNEL, "/timeline?view=flat&limit=50"),
         WRITE_TOKEN,
     )
     .await;
-    settled(&d.state).await;
+    claim_free(&d.state, READ_CHANNEL, TimelineView::Flat, 50).await;
+    d.state.landed.age(Duration::from_secs(3600));
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
     d.clock.advance(2 * HOUR);
 
     let late = d.fake.seed_reply(&read, "Ada", "owed reply", &root);
@@ -2189,31 +2221,6 @@ fn classification() -> Vec<Entry> {
 /// conditions; naming them here is what keeps that priming honest.
 const CONDITIONS: &[(&str, &str, &str)] = &[
     (
-        "timeline with serving off or a read-scope caller",
-        "provider-first, no stand-in timer",
-        "S1",
-    ),
-    (
-        "place and reply-place timeline reads",
-        "10s default (0 under recent limit pressure), then unbounded if nothing held",
-        "S1",
-    ),
-    (
-        "threads list without a way back in cache",
-        "provider-first, as cold",
-        "S1",
-    ),
-    (
-        "forward (after) read whose cursor no landed read matches",
-        "stand-in wait 10s default, then held rows without delta proof",
-        "S1",
-    ),
-    (
-        "older step, reason older, first step of a walk",
-        "joins its spawned walk for 1.5s, then answers pending",
-        "S1",
-    ),
-    (
         "recent window refresh failure",
         "next catch-up re-reads; rate-limit backoff 30s",
         "S3",
@@ -2222,11 +2229,6 @@ const CONDITIONS: &[(&str, &str, &str)] = &[
         "catch-up preview in thread scope (step fill)",
         "one provider timeline page per poll",
         "S4",
-    ),
-    (
-        "side and counts timeline reads, cold",
-        "fails fast at the 10s default instead of awaiting further",
-        "JUSTIFY",
     ),
     (
         "refused-class provider errors (access, cursor, refusal)",
@@ -2429,6 +2431,9 @@ fn every_condition_has_a_bound_and_a_step() {
             .any(|(name, _, _)| name.starts_with("cold view")),
         "the cold-view condition is fixed, not listed"
     );
+    // The timeline conditions (place, threads, forward, older, side and
+    // counts, serving-off) were removed by fixing them through `#3204`;
+    // the held cases here and in `cache_miss_at_once` are their proof.
     // S2 removed the behind-failure and flat-owed conditions by fixing them; the
     // retry cases above are their proof now, not entries here. S1's cold step
     // (`#2848`) did the same for the cold view: the cold test above is its proof.

@@ -254,6 +254,10 @@ export const SEARCH_OLDER_MS = 15000;
 export const SEARCH_OLDER_HITS = 3;
 /** How soon a second tap on the step-back control stops the walk, in milliseconds. */
 export const SEARCH_OLDER_TAP_MS = 500;
+/** `#2843`: how often a search walk looks to see whether the pending step it waits on has landed. The `older` event or the step's own recheck retakes it; this only notices. */
+export const SEARCH_PENDING_POLL_MS = 100;
+/** `#2843`: how long one pending step may hold a search walk before it says so and fails. */
+export const SEARCH_PENDING_WAIT_MS = 120000;
 
 /** One bucket's definition: its chip, its defaults, and where its hits come from (`#1797`). */
 export interface SearchBucketDef {
@@ -683,6 +687,8 @@ function searchOlder() {
         steps.resume();
       }
       let last = 0;
+      // `#2843`: waiting on the server's walk is not the reader's fetching budget.
+      let pendingMs = 0;
       while (walk.pages < SEARCH_OLDER_PAGES) {
         if (!searchWalkHolds(walk, column) || walk.stopping) break;
         if (olderPages().moreAbove !== true) {
@@ -694,7 +700,7 @@ function searchOlder() {
           if (walk.pages === 0 && !walk.cursorRead) reason = "nowhere";
           break;
         }
-        if (walk.pages > 0 && Date.now() - walk.started + last > SEARCH_OLDER_MS) {
+        if (walk.pages > 0 && Date.now() - walk.started - pendingMs + last > SEARCH_OLDER_MS) {
           reason = "budget";
           break;
         }
@@ -711,19 +717,66 @@ function searchOlder() {
         const owed = olderPages().step === null && !olderPages().cursor && walkCursorOwed();
         if (owed && walk.cursorRead) break;
         walk.cursorRead = walk.cursorRead || owed;
-        if (!owed) walk.pages += 1;
         renderOlderControl();
-        const began = Date.now();
-        const step = loadOlder(walk.controller ? walk.controller.signal : undefined);
-        steps.pause();
-        try {
-          await step;
-        } finally {
-          steps.resume();
+        const cursor = olderPages().cursor;
+        // `#2843`: a step the server answers pending (its one walk fetching
+        // the rows, `loadOlder` recording `pendingAt`) is no page and spends
+        // none of the budget. The walk waits where it is — the `older` event
+        // or the step's own recheck retakes it — and counts the page only
+        // once it lands. A backed-off step (`failedAt`) fails the walk
+        // rather than ending it as done. Bounded, and Stop or a change of
+        // search ends the wait.
+        let landed = false;
+        let waitingSince: number | null = null;
+        while (!landed) {
+          const began = Date.now();
+          const step = loadOlder(walk.controller ? walk.controller.signal : undefined);
+          steps.pause();
+          try {
+            await step;
+          } finally {
+            steps.resume();
+          }
+          if (!owed) last = Date.now() - began;
+          // A step Stop aborted ends quietly, and brought nothing.
+          if (walk.controller && walk.controller.signal.aborted) break;
+          if (!searchWalkHolds(walk, column) || walk.stopping) break;
+          if (owed || cursor === null) {
+            landed = true;
+            break;
+          }
+          if (olderPages().failedAt === cursor && olderPages().cursor === cursor) {
+            throw new Error("the server's walk back failed and it is backing off");
+          }
+          if (olderPages().pendingAt !== cursor) {
+            landed = true;
+            break;
+          }
+          waitingSince = waitingSince === null ? Date.now() : waitingSince;
+          while (olderPages().pendingAt === cursor ||
+              (olderPages().inFlight && olderPages().cursor === cursor && olderPages().failedAt !== cursor)) {
+            if (Date.now() - waitingSince > SEARCH_PENDING_WAIT_MS) {
+              throw new Error("the older messages are still being read");
+            }
+            steps.pause();
+            await new Promise((resolve) => setTimeout(resolve, SEARCH_PENDING_POLL_MS));
+            steps.resume();
+            if (!searchWalkHolds(walk, column) || walk.stopping) break;
+          }
+          pendingMs += Date.now() - waitingSince;
+          waitingSince = Date.now();
+          if (!searchWalkHolds(walk, column) || walk.stopping) break;
+          if (olderPages().failedAt === cursor && olderPages().cursor === cursor) {
+            throw new Error("the server's walk back failed and it is backing off");
+          }
+          // Landed behind the event or recheck: the cursor moved, or history
+          // ended. Still at the same cursor with nothing in flight, the
+          // retake brought no answer, so this walk asks the step itself.
+          landed = olderPages().cursor !== cursor || olderPages().moreAbove !== true;
         }
-        if (!owed) last = Date.now() - began;
-        // A step Stop aborted ends quietly, and brought nothing.
-        if (!(walk.controller && walk.controller.signal.aborted)) walk.read += 1;
+        if (!landed) break;
+        if (!owed) walk.pages += 1;
+        walk.read += 1;
         if (!searchWalkHolds(walk, column) || walk.stopping) break;
         countSearchWalk(walk);
         // `#2503`: the far cards' seams stand against what the list holds now (`placeHitsForWalk`).
@@ -899,7 +952,9 @@ function serverAnsweredWholeHistory(): boolean {
   if (key === "" || key !== now.key || now.loading || now.failed !== "" || now.resume !== null) return false;
   const channel = String(selectedChannelId() || "");
   const scope = now.scopes.find((one) => String(one.channel.id) === channel);
-  return scope !== undefined && scope.state === "searched" && scope.whole === true &&
+  // `#2962`: a saved copy searched while its account is still being checked
+  // may be whole as saved, but it is not the channel's whole history now.
+  return scope !== undefined && scope.state === "searched" && scope.whole === true && scope.stale_serve !== true &&
     (scope.resume_below_ms === undefined || scope.resume_below_ms === null);
 }
 
@@ -1050,7 +1105,9 @@ function serverScopeWords() {
   const searched = scopes.filter((scope) => scope.state === "searched");
   const more = serverSearch.resume !== null;
   if (serverSearchOwner.allChannels()) {
-    const whole = searched.filter((scope) => scope.whole).length;
+    const whole = searched.filter((scope) => scope.whole && scope.stale_serve !== true).length;
+    const stale = searched.some((scope) => scope.stale_serve === true)
+      ? " (saved copy; the account is still being checked)" : "";
     // Every channel searched reaches back at least as far as the NEWEST of their reaches, and only
     // when each one says how far it reached.
     const backs = searched.map((scope) => scope.searched_back_to_ms);
@@ -1058,13 +1115,16 @@ function serverScopeWords() {
     const back = all ? `, all back to ${searchMomentWords(Math.max(.../** @type {number[]} */ (backs)))}` : "";
     const left = scopes.length - searched.length;
     return `server: ${searched.length} of ${scopes.length} channel${scopes.length === 1 ? "" : "s"}` +
-      `${back}${more ? " so far" : ""}${whole > 0 ? `, ${whole} whole` : ""}${left > 0 ? `, ${left} not searched` : ""}`;
+      `${back}${more ? " so far" : ""}${whole > 0 ? `, ${whole} whole` : ""}${left > 0 ? `, ${left} not searched` : ""}${stale}`;
   }
   const scope = scopes[0] as SearchScope;
   if (scope.state !== "searched") {
     return `server: not searched (${SERVER_SEARCH_REASONS[scope.reason || ""] || "it could not answer"})`;
   }
-  const state = scope.whole ? " (complete)" : scope.expanding ? " (still expanding)" : "";
+  // `#2962`: never "(complete)" for a copy whose account is still being
+  // checked after a restart: the results are the saved copy's, said as such.
+  const state = scope.stale_serve === true ? " (saved copy; the account is still being checked)"
+    : scope.whole ? " (complete)" : scope.expanding ? " (still expanding)" : "";
   if (typeof scope.searched_back_to_ms === "number") {
     return `server: back to ${searchMomentWords(scope.searched_back_to_ms)}${more ? " so far" : ""}${state}`;
   }

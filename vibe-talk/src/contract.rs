@@ -804,6 +804,13 @@ pub struct SearchScope {
     /// Where this channel's search stopped on its budget, when it did.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_below_ms: Option<i64>,
+    /// Searched from the saved copy while the provider's account was
+    /// still being re-proved after a restart, under the timeline's
+    /// fingerprint stale-serve predicate (`#3204`): the copy may be
+    /// behind, and `whole` is never claimed with it. Absent when false
+    /// and from an older server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stale_serve: bool,
 }
 
 impl SearchScope {
@@ -828,6 +835,7 @@ impl SearchScope {
             stale: 0,
             dropped_ms: None,
             resume_below_ms: None,
+            stale_serve: false,
         }
     }
 }

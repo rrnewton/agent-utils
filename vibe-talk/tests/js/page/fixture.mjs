@@ -6665,6 +6665,23 @@ const TUNING_BANDS = {
     "how long after a walk starts a tap on its control is still the tap that started it, not Stop. " +
     "Under a fifth of a second a double tap stops the walk it started; past a second a reader who " +
     "meant Stop finds it ignored"],
+  // `#2843`: a search step the server answers pending.
+  SEARCH_PENDING_POLL_MS: [25, 1000,
+    "how often a search walk looks to see whether its pending step landed behind the event or " +
+    "recheck. Under a frame or two it spins the page for nothing; past a second the rows stand " +
+    "drawn while the walk still says it is fetching them"],
+  SEARCH_PENDING_WAIT_MS: [30000, 300000,
+    "how long one pending step may hold a search walk. Under half a minute it gives up before " +
+    "the step's own attached-stream recheck; past five minutes a walk nobody can see finish " +
+    "holds the control instead of saying the rows are still being read"],
+  REPLIES_PENDING_RECHECK_MS: [250, 5000,
+    "how often the cards' walk asks a pending step again, hearing no event. Under a quarter " +
+    "second it asks faster than a walk upstream can answer; past five seconds fetched rows " +
+    "wait on the timer rather than on the chat service"],
+  REPLIES_PENDING_RECHECKS: [12, 600,
+    "rechecks of one pending cards step before the walk fails saying so. A handful outwaits " +
+    "no slow provider; past hundreds, with the recheck above, the walk waits for good in all " +
+    "but name"],
   REPLY_LANDED_MS: [800, 5000,
     "how long the row a jump lands on stays lit. Under most of a second the light is gone before " +
     "the eye has followed the scroll; past a few seconds it is still lit after the reader has moved " +

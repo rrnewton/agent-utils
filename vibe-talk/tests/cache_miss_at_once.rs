@@ -241,8 +241,27 @@ impl Deployment {
 /// A cold copy: the fake holds two threads and a plain message; the cache holds
 /// nothing. `verified` false leaves the account unchecked.
 async fn deployment(tag: &str, verified: bool) -> Deployment {
+    deployment_shape(tag, verified, false).await
+}
+
+async fn deployment_shape(tag: &str, verified: bool, bridge: bool) -> Deployment {
     let dir = TempDir::new(tag);
-    let (mut state, fake, _voice) = testing::state_from_toml(&testing::config_toml());
+    // The longest fallback the config allows: a held provider cannot
+    // answer through it inside the 20s hang backstop, so an answer
+    // received before release proves it did not wait the fallback out.
+    let text = format!(
+        "{}\n[message_cache]\ntimeline_fallback_ms = 60000\n",
+        testing::config_toml()
+    );
+    let text = if bridge {
+        text.replace(
+            "[discord]",
+            "[discord]\nthread_api = \"bridge\"\napi_base = \"http://127.0.0.1:9/api\"",
+        )
+    } else {
+        text
+    };
+    let (mut state, fake, _voice) = testing::state_from_toml(&text);
     let root_a = root(at(1), "root a", Some(2));
     let root_b = root(at(2), "root b", Some(1));
     let root_c = root(at(6), "root c", Some(1));
@@ -622,33 +641,32 @@ async fn threads_being_read_answers_at_once_and_the_event_folds_the_list() {
 }
 
 #[tokio::test]
-async fn a_counts_miss_keeps_its_fail_fast_error() {
+async fn a_counts_miss_answers_dated_empty_at_once() {
+    // #3200 vibe-talk-side-cold-pending (provisional): counts shares
+    // Side's miss branch; `refresh_failed` says the empty page is
+    // unknown counts, never zero.
     let d = deployment("miss-counts", true).await;
-    // Held upstream, so the counts deadline passes with the read still running: the
-    // fail-fast error is the contract, not a race against a prompt answer.
     let held = d.chat.hold_next_timeline();
-    let (status, body) = tokio::time::timeout(
-        WAIT,
-        call(
-            &d.state,
-            "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=counts",
-        ),
-    )
-    .await
-    .expect("the counts read answered");
-    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let answer = d.spawn_call(
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=counts".to_owned(),
+    );
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the counts miss answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "{body}");
     assert!(
-        body["detail"]
-            .as_str()
-            .is_some_and(|detail| detail.contains("did not answer within")),
-        "the fail-fast error, not an empty page: {body}"
+        body["refresh_failed"].is_string(),
+        "unknown, not zero: {body}"
     );
-    assert_eq!(
-        d.reads(TimelineView::Flat),
-        1,
-        "one upstream read was started"
-    );
-    held.release.send(()).expect("the upstream read is waiting");
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert_eq!(body["has_more"], true, "{body}");
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
+    assert_eq!(d.reads(TimelineView::Flat), 1, "one behind read");
+    let _ = held.release.send(());
 }
 
 #[tokio::test]
@@ -779,6 +797,276 @@ async fn a_failed_behind_read_retries_on_the_schedule_without_a_poll() {
         .await
         .expect("the retry was kept for the next read");
     assert_eq!(d.reads(TimelineView::Flat), 2, "one failed read, one retry");
+}
+
+/// Fill Flat through its miss and behind read, spend the landed page,
+/// and leave the claim free.
+async fn warm_flat(d: &Deployment) {
+    let kept = d.state.landed.kept_notified();
+    tokio::pin!(kept);
+    let body = ok(
+        &d.state,
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=enter",
+    )
+    .await;
+    assert!(texts(&body).is_empty(), "cold miss first: {body}");
+    tokio::time::timeout(WAIT, &mut kept)
+        .await
+        .expect("the behind read landed");
+    d.writer_caught_up();
+    d.claim_free(RefreshKey::timeline(chan(), TimelineView::Flat, None, 50))
+        .await;
+    let landed = ok(
+        &d.state,
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=poll",
+    )
+    .await;
+    assert!(texts(&landed).contains(&"a two".to_owned()), "{landed}");
+}
+
+#[tokio::test]
+async fn a_warm_flat_place_answers_held_rows_dated_at_once() {
+    // #2849 residual: Flat has no thread root to support placement
+    // with, so the old support gate sent every warm place upstream.
+    let d = deployment("dec-flat-place", true).await;
+    warm_flat(&d).await;
+    d.state.refresh_schedule.age(Duration::from_secs(3600));
+    let baseline = d.reads(TimelineView::Flat);
+    let held = d.chat.hold_next_timeline();
+    let answer = d.spawn_call(
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=place".to_owned(),
+    );
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the place read answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        texts(&body).contains(&"a two".to_owned()),
+        "held rows: {body}"
+    );
+    let why = body["refresh_failed"].as_str().expect("dated words");
+    assert!(
+        !why.contains("did not answer in time") && !why.contains("still answering"),
+        "cache-first, not the fallback stand-in: {body}"
+    );
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert_eq!(body["settled_below_ms"], Value::Null, "{body}");
+    held.entered.await.expect("one correction read behind");
+    assert_eq!(d.reads(TimelineView::Flat), baseline + 1);
+    let _ = held.release.send(());
+}
+
+#[tokio::test]
+async fn a_cold_side_list_answers_dated_empty_and_the_event_fills_it() {
+    let d = deployment("dec-side-cold", true).await;
+    let mut threads = d.state.live.subscribe_threads();
+    let held = d.chat.hold_next_timeline();
+    let answer = d.spawn_call(
+        "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=side".to_owned(),
+    );
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the side miss answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(thread_ids(&body).is_empty(), "{body}");
+    assert!(body["refresh_failed"].is_string(), "{body}");
+    assert_eq!(
+        body["notice"].as_str(),
+        Some("Older threads are being read."),
+        "{body}"
+    );
+    held.entered
+        .await
+        .expect("the behind read reached upstream");
+    assert_eq!(d.reads(TimelineView::Threads), 1);
+    let _ = held.release.send(());
+    let event = tokio::time::timeout(WAIT, threads.recv())
+        .await
+        .expect("the threads event arrived")
+        .expect("the event is readable");
+    assert_eq!(event.threads.len(), 2, "{event:?}");
+}
+
+#[tokio::test]
+async fn a_search_older_step_is_pending_one_walk_then_lands_by_event() {
+    // #2850 residual: reason=search shares the older one-walk machinery.
+    let d = deployment("dec-search-older", true).await;
+    let mut ended = d.state.live.subscribe_older();
+    let cursor = MessageId::at_time_ms(at(10)).0;
+    let uri = format!(
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=2&reason=search&before={cursor}"
+    );
+    let held = d.chat.hold_next_timeline();
+    let answer = d.spawn_call(uri.clone());
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the search step answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "{body}");
+    assert_eq!(body["older_pending"], true, "{body}");
+    assert_eq!(
+        body["next_before"].as_str(),
+        Some(cursor.as_str()),
+        "{body}"
+    );
+    held.entered.await.expect("the one walk reached upstream");
+    let again = ok(&d.state, &uri).await;
+    assert_eq!(again["older_pending"], true, "{again}");
+    assert_eq!(d.reads(TimelineView::Flat), 1, "one walk only");
+    let _ = held.release.send(());
+    let event = tokio::time::timeout(WAIT, ended.recv())
+        .await
+        .expect("the older event arrived")
+        .expect("the event is readable");
+    assert_eq!(event.before, cursor);
+    assert!(event.ok, "{event:?}");
+    let landed = ok(&d.state, &uri).await;
+    assert!(!texts(&landed).is_empty(), "the landed step: {landed}");
+    assert_eq!(d.reads(TimelineView::Flat), 1, "no second walk");
+}
+
+#[tokio::test]
+async fn no_copy_timeline_answers_dated_empty_and_keeps_its_landed_page() {
+    // #3204 vibe-talk-no-copy-dated-answer (provisional).
+    let d = deployment("dec-no-copy", true).await;
+    d.state.message_cache.uninstall();
+    let kept = d.state.landed.kept_notified();
+    tokio::pin!(kept);
+    let held = d.chat.hold_next_timeline();
+    let answer = d.spawn_call(
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=enter".to_owned(),
+    );
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the no-copy read answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "{body}");
+    let why = body["refresh_failed"]
+        .as_str()
+        .expect("the failure is named");
+    assert!(why.contains("saved messages are unavailable"), "{body}");
+    assert_eq!(body["has_more"], true, "{body}");
+    held.entered.await.expect("one behind read");
+    assert_eq!(d.reads(TimelineView::Flat), 1);
+    let _ = held.release.send(());
+    tokio::time::timeout(WAIT, &mut kept)
+        .await
+        .expect("the behind read was kept");
+    // Past the ordinary 15s landed window, inside the no-copy one: the
+    // next ordinary poll (45s cadence) must still find the rows.
+    d.state.landed.age(Duration::from_secs(60));
+    let next = ok(
+        &d.state,
+        "/api/v1/channels/1111111111/timeline?view=flat&limit=50&reason=poll",
+    )
+    .await;
+    assert!(texts(&next).contains(&"a two".to_owned()), "{next}");
+}
+
+#[tokio::test]
+async fn a_bridge_thread_list_answers_being_read_and_lands_by_event() {
+    let d = deployment_shape("dec-bridge-threads", true, true).await;
+    let mut threads = d.state.live.subscribe_threads();
+    let held = d.chat.hold_next_timeline();
+    let answer = d.spawn_call(
+        "/api/v1/channels/1111111111/timeline?view=threads&limit=2&reason=side".to_owned(),
+    );
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the bridge list answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(thread_ids(&body).is_empty(), "{body}");
+    assert!(body["refresh_failed"].is_string(), "{body}");
+    assert_eq!(
+        body["notice"].as_str(),
+        Some("Older threads are being read."),
+        "{body}"
+    );
+    held.entered.await.expect("one behind list read");
+    assert_eq!(d.reads(TimelineView::Threads), 1);
+    let _ = held.release.send(());
+    let event = tokio::time::timeout(WAIT, threads.recv())
+        .await
+        .expect("the threads event arrived")
+        .expect("the event is readable");
+    assert_eq!(event.threads.len(), 2, "{event:?}");
+}
+
+#[tokio::test]
+async fn no_copy_page_newest_answers_dated_and_the_next_page_gets_rows() {
+    let d = deployment("dec-no-copy-page", true).await;
+    d.state.message_cache.uninstall();
+    let kept = d.state.landed.kept_notified();
+    tokio::pin!(kept);
+    let held = d.chat.hold_next_fetch();
+    let answer = d.spawn_call("/api/v1/channels/1111111111/page?limit=5".to_owned());
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the no-copy page answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "{body}");
+    let why = body["refresh_failed"]
+        .as_str()
+        .expect("the failure is named");
+    assert!(why.contains("saved messages are unavailable"), "{body}");
+    held.entered.await.expect("one behind page read");
+    let _ = held.release.send(());
+    tokio::time::timeout(WAIT, &mut kept)
+        .await
+        .expect("the behind page was kept, not discarded");
+    d.state.landed.age(Duration::from_secs(60));
+    let next = ok(&d.state, "/api/v1/channels/1111111111/page?limit=5").await;
+    assert!(!texts(&next).is_empty(), "the landed page: {next}");
+}
+
+#[tokio::test]
+async fn an_untagged_http_timeline_read_is_decoupled() {
+    let d = deployment("dec-untagged", true).await;
+    let held = d.chat.hold_next_timeline();
+    let answer = d.spawn_call("/api/v1/channels/1111111111/timeline?view=flat&limit=50".to_owned());
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the untagged read answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(texts(&body).is_empty(), "dated miss, not upstream: {body}");
+    assert!(body["refresh_failed"].is_string(), "{body}");
+    held.entered.await.expect("one behind read");
+    assert_eq!(d.reads(TimelineView::Flat), 1);
+    let _ = held.release.send(());
+}
+
+#[tokio::test]
+async fn an_unrouted_page_step_is_pending_at_the_same_cursor() {
+    let d = deployment("dec-unrouted-step", true).await;
+    // No copy route for the channel; the router still holds its client.
+    d.state
+        .message_cache
+        .set_routes(&[], &d.state.providers, &d.state.config);
+    let cursor = MessageId::at_time_ms(at(10)).0;
+    let held = d.chat.hold_next_fetch();
+    let answer = d.spawn_call(format!(
+        "/api/v1/channels/1111111111/page?limit=2&before={cursor}"
+    ));
+    let (status, body) = tokio::time::timeout(WAIT, answer)
+        .await
+        .expect("the unrouted step answered while upstream was held")
+        .expect("the request ran");
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["older_pending"], true, "{body}");
+    assert_eq!(
+        body["next_before"].as_str(),
+        Some(cursor.as_str()),
+        "{body}"
+    );
+    held.entered.await.expect("the one walk reached upstream");
+    let _ = held.release.send(());
 }
 
 /// Percent-encode a cursor for a query string.

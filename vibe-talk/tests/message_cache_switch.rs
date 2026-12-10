@@ -178,6 +178,24 @@ async fn filled_server(dir: &Path, count: i64) -> (AppState, Arc<ManualClock>) {
     (state, clock)
 }
 
+/// A decoupled fill finished (`#3204`): its behind reads ended and
+/// the writer caught up, and neither a landed page nor a spent
+/// refresh schedule is left, as an in-band fill left neither.
+async fn filled(state: &AppState) {
+    tokio::time::timeout(WAIT, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    if let Some(cache) = state.message_cache.cache() {
+        assert!(cache.quiesce_blocking(WAIT), "the writer caught up");
+    }
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+}
+
 async fn send(
     state: &AppState,
     method: &str,
@@ -494,17 +512,12 @@ async fn an_erased_copy_refills_from_the_next_read_at_once() {
     assert!(state.message_cache.identities_verified(WAIT).await);
     let cache = state.message_cache.cache().expect("open");
     let uri = format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50");
-    // Fill through a real read, then erase.
+    // Fill through a real read (untagged HTTP, so behind its dated
+    // answer, `#3204`), then erase.
     let (status, _body) = send(&state, "GET", &uri, WRITE_TOKEN, None).await;
     assert_eq!(status, StatusCode::OK);
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while held(&cache) == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the first fill never landed"
-        );
-        tokio::task::yield_now().await;
-    }
+    filled(&state).await;
+    assert_eq!(held(&cache), 3, "the first fill landed");
     let (status, _body) = erase(&state).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(held(&cache), 0);
@@ -512,19 +525,20 @@ async fn an_erased_copy_refills_from_the_next_read_at_once() {
         state.message_cache.identities_verified(WAIT).await,
         "the fresh file's accounts are checked again"
     );
-    // The cold copy answers dated-empty at once (`#2848`) unless the
-    // provider answers first; either way the read refills the copy,
-    // and the next read serves from it.
+    // The cold copy answers dated-empty at once (`#2848`, `#3204`);
+    // the read behind it refills the copy, and the next read serves
+    // from it.
     let (status, body) = send(&state, "GET", &uri, WRITE_TOKEN, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let deadline = tokio::time::Instant::now() + WAIT;
-    while held(&cache) == 0 {
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "the behind fill never landed"
-        );
-        tokio::task::yield_now().await;
-    }
+    assert_eq!(body["messages"].as_array().map(Vec::len), Some(0), "{body}");
+    assert_eq!(
+        body["refresh_failed"], "This server holds nothing of this view yet; it is being read.",
+        "{body}"
+    );
+    assert!(body["as_of"].is_string(), "dated: {body}");
+    assert_eq!(body["has_more"], true, "unknown, never the end: {body}");
+    filled(&state).await;
+    assert_eq!(held(&cache), 3, "the behind fill landed");
     let (status, body) = send(&state, "GET", &uri, WRITE_TOKEN, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(

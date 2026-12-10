@@ -143,7 +143,8 @@ async fn deployment(tag: &str) -> Deployment {
 }
 
 impl Deployment {
-    /// A provider read of Main's newest `limit`, with serving off: what fills the copy.
+    /// A decoupled read of Main's newest `limit`: its behind read fills
+    /// the copy, waited for as a condition (`#3204`).
     async fn read_main(&self, limit: u16) {
         ok(
             &self.state,
@@ -151,7 +152,16 @@ impl Deployment {
             WRITE_TOKEN,
         )
         .await;
+        tokio::time::timeout(WAIT, async {
+            while self.state.message_cache.any_refresh_running() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the behind read finished");
         settled(&self.state).await;
+        self.state.landed.age(Duration::from_secs(3600));
+        self.state.refresh_schedule.age(Duration::from_secs(3600));
     }
 
     /// The whole channel in the copy, from its start (its newest page holds it all), read again

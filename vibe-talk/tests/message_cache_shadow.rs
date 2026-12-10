@@ -86,6 +86,22 @@ async fn settled(state: &AppState) {
     }
 }
 
+/// A decoupled fill finished (`#3204`): its behind reads ended and
+/// the writer caught up, and neither a landed page nor a spent
+/// refresh schedule is left, as an in-band fill left neither.
+async fn filled(state: &AppState) {
+    tokio::time::timeout(WAIT, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    settled(state).await;
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+}
+
 /// What the shadow has counted for `consumer`.
 fn counts(state: &AppState, consumer: &str) -> ConsumerCounts {
     state
@@ -413,7 +429,9 @@ async fn with_no_cache_open_an_ask_is_counted_off_and_without_a_lifecycle_nothin
         READ_TOKEN,
     )
     .await;
-    settled(&state).await;
+    // Untagged HTTP timeline answers dated and reads behind (`#3204`);
+    // wait for that read so the counts are not a race with it.
+    filled(&state).await;
     let messages = counts(&state, "messages");
     assert_eq!(
         (messages.asked, messages.misses.off),
@@ -550,14 +568,15 @@ writable = true
     let state = testing::with_message_cache(state, dir.path(), clock.clone()).await;
 
     // A write-token Main page: Slack proves the channel's start, so its oldest messages are
-    // covered, revalidated as of the read.
+    // covered, revalidated as of the read. Untagged HTTP is decoupled
+    // (`#3204`), so the fill is the behind read, waited for.
     ok(
         &state,
         &path(SLACK_CH, "/timeline?view=main&limit=50"),
         WRITE_TOKEN,
     )
     .await;
-    settled(&state).await;
+    filled(&state).await;
     let id = vibe_talk::slack::ids::message_id_from_ts(&slack_fake::ts(60, 0)).expect("an id");
     let by_id = path(SLACK_CH, &format!("/messages/{}", id.as_str()));
 

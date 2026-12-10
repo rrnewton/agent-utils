@@ -106,16 +106,51 @@ async fn call(
     )
 }
 
-async fn timeline(state: &AppState, query: &str) -> Value {
+async fn timeline_channel(state: &AppState, channel: &str, query: &str) -> Value {
     let (status, body) = call(
         state,
         "GET",
-        &format!("/api/v1/channels/{TEAM}/timeline?{query}"),
+        &format!("/api/v1/channels/{channel}/timeline?{query}"),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     body
+}
+
+/// A decoupled fill finished (`#3204`, as `message_cache_serve`'s
+/// `filled`): its behind reads ended and the writer caught up, and
+/// neither a landed page nor a spent refresh schedule is left behind.
+async fn filled(state: &AppState) {
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    settled(state).await;
+    state.landed.age(std::time::Duration::from_secs(3600));
+    state
+        .refresh_schedule
+        .age(std::time::Duration::from_secs(3600));
+}
+
+/// One untagged HTTP timeline read taken to the copy its behind read
+/// lands (`#3204`): the handler answers the held copy (or a dated
+/// empty page) at once, so a binding assertion first lets that read
+/// finish, with the schedule aged so it really runs, then re-reads.
+/// The route stays the subject — binding and `newest_pins` are its
+/// facts pass, which an internal in-band read never runs.
+async fn timeline(state: &AppState, query: &str) -> Value {
+    landed_channel(state, TEAM, query).await
+}
+
+async fn landed_channel(state: &AppState, channel: &str, query: &str) -> Value {
+    filled(state).await;
+    timeline_channel(state, channel, query).await;
+    filled(state).await;
+    timeline_channel(state, channel, query).await
 }
 
 async fn settled(state: &AppState) {
@@ -225,6 +260,14 @@ async fn a_newer_root_only_in_the_cache_still_supersedes() {
     });
 
     let body = timeline(&d.state, "view=threads&limit=50").await;
+    assert!(
+        body["threads"]
+            .as_array()
+            .expect("threads")
+            .iter()
+            .all(|summary| summary["id"] != json!(ts(300, 0))),
+        "the answer itself carries the newer summary, so the scan is not what superseded: {body}"
+    );
     let older = summary_of(&body, &ts(100, 0));
     assert_eq!(older["binding"]["state"], json!("superseded"), "{older}");
     assert_eq!(older["binding"]["superseded_by"], json!(ts(300, 0)));
@@ -467,6 +510,10 @@ async fn binding_costs_no_provider_reads() {
     }
     let plain = deployment(plain_state, "binding-calls-plain").await;
     timeline(&plain.state, "view=threads&limit=50").await;
+    // Both sides' behind reads finished, so the counters are whole:
+    // a refresh still in flight on one side is not a call difference.
+    filled(&bound.state).await;
+    filled(&plain.state).await;
     for method in ["conversations.history", "conversations.replies"] {
         assert_eq!(
             bound.fake.calls(method),
@@ -557,7 +604,10 @@ async fn with_no_cache_the_answer_pins_alone_supersede() {
     state.replace_providers(Arc::new(
         ChatRouter::from_config(&state.config).expect("providers"),
     ));
-    let body = timeline(&state, "view=threads&limit=50").await;
+    // No copy subsystem is expected here, so this read keeps the
+    // in-band path (`miss_timeline` dates nothing): the raw route,
+    // not `timeline`'s landed re-read.
+    let body = timeline_channel(&state, TEAM, "view=threads&limit=50").await;
     assert_eq!(
         summary_of(&body, &ts(100, 0))["binding"]["state"],
         json!("superseded")
@@ -798,17 +848,7 @@ async fn discord_two_rounds_of_pins_supersede_across_reads() {
     };
     let threads = |state: &AppState| {
         let state = state.clone();
-        async move {
-            let (status, body) = call(
-                &state,
-                "GET",
-                &format!("/api/v1/channels/{channel}/timeline?view=threads&limit=50"),
-                None,
-            )
-            .await;
-            assert_eq!(status, StatusCode::OK, "{body}");
-            body
-        }
+        async move { landed_channel(&state, channel, "view=threads&limit=50").await }
     };
 
     let (older1, newer1) = pin_round("!@fake-agent first pin", "!@fake-agent second pin").await;

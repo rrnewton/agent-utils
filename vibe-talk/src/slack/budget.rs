@@ -258,7 +258,10 @@ impl Priority {
             ReadReason::Backfill | ReadReason::Shadow => Self::Crawl,
             ReadReason::Naming | ReadReason::SummaryWindow => Self::Background,
             // `#2264`: the older walk behind a step back yields to live work.
-            ReadReason::Poll | ReadReason::Side | ReadReason::OlderWalk => Self::Page,
+            ReadReason::Poll
+            | ReadReason::Side
+            | ReadReason::OlderWalk
+            | ReadReason::PageUntagged => Self::Page,
             ReadReason::Relist
             | ReadReason::Probe
             | ReadReason::ReplyMark

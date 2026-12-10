@@ -1787,6 +1787,7 @@ fn samples() -> Value {
                         stuck_reason: Some("no_progress"),
                         partial: 1,
                         resume_below_ms: Some(1_758_801_600_000),
+                        stale_serve: true,
                         ..SearchScope::empty(channel())
                     },
                     SearchScope {

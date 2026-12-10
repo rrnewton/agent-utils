@@ -3174,6 +3174,14 @@ declare namespace VibeTalk {
      */
     stale: number;
     /**
+     * Searched from the saved copy while the provider's account was
+     * still being re-proved after a restart, under the timeline's
+     * fingerprint stale-serve predicate (`#3204`): the copy may be
+     * behind, and `whole` is never claimed with it. Absent when false
+     * and from an older server.
+     */
+    stale_serve?: boolean;
+    /**
      * `searched`, or `not_searched`, when `reason` says why.
      */
     state: string;

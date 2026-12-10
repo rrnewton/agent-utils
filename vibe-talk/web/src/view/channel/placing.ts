@@ -3,7 +3,7 @@
 // Words, order and timing are as they were in the script. The arrival count and the placing
 // read's flight record are core/sync owners made in the script and handed in.
 
-import { answerUnplaced, createRemovals, heldAsSent, heldNow, newerPage, placeFromPageIn, timeOf, unplacedToAsk } from "../../core/channels/index.ts";
+import { answerUnplaced, createRemovals, heldAsSent, heldNow, newerPage, placeFromPageIn, refreshFailed, timeOf, unplacedToAsk } from "../../core/channels/index.ts";
 import type { ChannelCanon, CopyOrder, Removals } from "../../core/channels/index.ts";
 import { DISCORD_PAGE_LIMIT } from "../../core/channels/index.ts";
 import type { Message } from "../../contract/index.ts";
@@ -103,6 +103,8 @@ export function createPlacing(deps: PlacingDependencies): Placing {
   // next read of the channel ends, the poll's at the latest. A read of All that lands — this one, or the
   // reader's own — answers for every unplaced message that arrived before it was sent, carried or not:
   // one it does not carry has nothing there to place it by, and asking again would bring the same answer.
+  // A dated answer (`#2843`) is the exception: it places what it carries and answers for nothing it
+  // lacks, since the copy behind it may not hold the message yet.
   //
   // AN ANSWER OF ALL THAT IS NOT FOLDED STILL PLACES WHAT IT CARRIES (`placeFromAnswer`). A newest page
   // of All is not folded over one sent after it, nor once the stream has delivered anything since it was
@@ -318,13 +320,18 @@ export function createPlacing(deps: PlacingDependencies): Placing {
       placeFromAnswer(payload, read);
       return delta || quiet;
     }
-    answerUnplaced(canon, read.seen);
+    // `#2843`: a dated answer places what it carries (the fold took those out of
+    // `unplaced`) and answers for nothing it lacks, as an ordinary read of All
+    // already had it: the copy may not hold the message yet.
+    if (!refreshFailed(payload)) answerUnplaced(canon, read.seen);
     if (deps.inColumn(deps.columns().main, () => deps.selection().view === "flat")) {
       // On All: what the page says is read is what All's rows show, as for All's own read.
       deps.noteArchived(payload, false);
     } else {
       // Behind another view: All is as current as this read from its next showing.
-      canon.views.get(deps.viewKey("flat"))!.landedHidden = true;
+      // A dated empty answer made no cover (`#2843`), so there may be none to mark.
+      const cover = canon.views.get(deps.viewKey("flat"));
+      if (cover) cover.landedHidden = true;
     }
     followPlacement();
     deps.eachColumn(deps.catchUpFromAll);
@@ -344,7 +351,8 @@ export function createPlacing(deps: PlacingDependencies): Placing {
     const { canon, channel } = read;
     if (deps.channelStore().current() !== canon || canon.channel !== channel || String(deps.selectedChannelId()) !== channel) return;
     const placed = placeFromPage(payload, canon, read.number, read.held);
-    if (!(read.sent && payload.delta && payload.delta.more)) answerUnplaced(canon, read.seen);
+    // Nor a dated one (`#2843`, as in `landPlacingRead`): what it lacks is still to ask for.
+    if (!(read.sent && payload.delta && payload.delta.more) && !refreshFailed(payload)) answerUnplaced(canon, read.seen);
     if (placed) followPlacement();
   }
 

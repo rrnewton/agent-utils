@@ -198,7 +198,7 @@ test("`#624 voice-page-modularity`: the cards' walk reads All back within its bo
   const said = [];
   let renders = 0;
   const walks = createRepliesWalk({
-    now: () => now, pages: 3, budgetMs: 15000, hits: 2, tapMs: 500,
+    clock: testClock(), now: () => now, pages: 3, budgetMs: 15000, hits: 2, tapMs: 500,
     offered: () => offered,
     endOthers: () => [],
     cursor: () => null,
@@ -262,6 +262,59 @@ test("`#624 voice-page-modularity`: the cards' walk reads All back within its bo
   await assert.rejects(walks.search(), /refused/);
   assert.deepStrictEqual(said, ["failed"]);
   assert.match(walks.noteFor(() => "k1"), /^failed:/);
+});
+
+test("`#2843`: the cards' walk rechecks a pending older step without spending a page, and a backed-off step fails it", async () => {
+  const { createRepliesWalk } = SEARCH;
+  const pending = (cursor) => ({ messages: [], threads: [], has_more: true, next_before: cursor,
+    refresh_failed: "cache-first", older_pending: true });
+  const make = (queue) => {
+    const clock = testClock();
+    const reads = [];
+    const walks = createRepliesWalk({
+      clock, now: () => 0, pages: 2, budgetMs: 15000, hits: 99, tapMs: 500,
+      offered: () => true, endOthers: () => [], cursor: () => "c1", key: () => "k1",
+      canon: () => "store", channel: () => "C1", cardsFound: () => [], controller: () => null,
+      matcher: () => () => false, threadOf: (message) => message.thread,
+      isRoot: () => false, allLoaded: () => false, holds: () => true, heldNow: () => null,
+      read: async (_channel, before) => { reads.push(before); return queue.shift(); },
+      fold: () => {}, render: () => {}, failed: () => {},
+      ending: (walk, reason) => `${reason}: ${walk.read} read, ${walk.pages} pages`,
+    });
+    return { clock, reads, walks };
+  };
+  const settle = async () => { await new Promise((r) => setImmediate(r)); await new Promise((r) => setImmediate(r)); };
+  // Two pending answers at one cursor, then its page and one more: the whole
+  // two-page budget is still there for pages that land.
+  const going = make([pending("c1"), pending("c1"),
+    { messages: [{ thread: "T1", text: "x" }], has_more: true, next_before: "c2" },
+    { messages: [{ thread: "T2", text: "y" }], has_more: true, next_before: "c3" }]);
+  const walk = going.walks.search();
+  await settle();
+  assert.deepStrictEqual(going.reads, ["c1"], "a pending step was re-asked at once");
+  assert.equal(going.clock.timers.size, 1, "a pending step armed no recheck");
+  going.clock.fire();
+  await settle();
+  assert.deepStrictEqual(going.reads, ["c1", "c1"]);
+  going.clock.fire();
+  await walk;
+  assert.deepStrictEqual(going.reads, ["c1", "c1", "c1", "c2"],
+    "pending answers spent the walk's page budget");
+  assert.equal(going.walks.noteFor(() => "k1"), "done: 2 read, 2 pages");
+  // Backed off (dated, same cursor, no pending): failed, never done, one ask.
+  const backed = make([{ messages: [], threads: [], has_more: true, next_before: "c1", refresh_failed: "cache-first" }]);
+  await assert.rejects(backed.walks.search(), /backing off/);
+  assert.deepStrictEqual(backed.reads, ["c1"]);
+  assert.equal(backed.walks.noteFor(() => "k1"), "failed: 0 read, 0 pages");
+  // Stop while a recheck is armed: the timer wakes it only to end it.
+  const stopped = make([pending("c1"), pending("c1")]);
+  const stopping = stopped.walks.search();
+  await settle();
+  stopped.walks.stop();
+  stopped.clock.fire();
+  await stopping;
+  assert.deepStrictEqual(stopped.reads, ["c1"], "a stopped walk re-asked its pending step");
+  assert.match(stopped.walks.noteFor(() => "k1"), /^stopped:/);
 });
 
 test("`#624 voice-page-modularity`: opened runs are held per view and among the cards, and forgotten as the searches change", () => {

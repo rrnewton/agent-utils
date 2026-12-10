@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use tower::ServiceExt as _;
 use vibe_talk::chat::{ChatClient, ChatError, ChatIdentity};
 use vibe_talk::model::{ChannelId, Message, MessageId, Reaction, UserId};
+use vibe_talk::state::AppState;
 use vibe_talk::testing::{self, READ_CHANNEL, READ_TOKEN, WRITE_CHANNEL, WRITE_TOKEN};
 use vibe_talk::threads::{
     MessageThread, ThreadSummary, TimelineDelta, TimelinePage, TimelineRequest, TimelineView,
@@ -256,10 +257,16 @@ impl ChatClient for ThreadBackend {
 }
 
 fn harness() -> (axum::Router, Arc<ThreadBackend>) {
+    let (_, app, backend) = harness_with_state();
+    (app, backend)
+}
+
+fn harness_with_state() -> (AppState, axum::Router, Arc<ThreadBackend>) {
     let (mut state, _) = testing::state();
     let backend = Arc::new(ThreadBackend::default());
     state.replace_chat(backend.clone());
-    (vibe_talk::http::router(state), backend)
+    let app = vibe_talk::http::router(state.clone());
+    (state, app, backend)
 }
 
 async fn call(
@@ -284,6 +291,48 @@ async fn call(
         status,
         serde_json::from_slice(&bytes).unwrap_or(Value::Null),
     )
+}
+
+/// One untagged HTTP step back taken to its landed page (`#3204`): with
+/// nothing in a copy to prove it, the step answers pending at once —
+/// empty, its own cursor, more below, dated words, nothing proven,
+/// asserted here so no caller can paper over a false end — its walk
+/// ends by event, and the re-read takes what landed.
+async fn step_landed(state: &AppState, app: &axum::Router, path: &str, cursor: &str) -> Value {
+    let mut ended = state.live.subscribe_older();
+    let (status, first) = call(app, "GET", path, Some(READ_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["older_pending"], true, "{first}");
+    assert_eq!(
+        first["messages"],
+        json!([]),
+        "pending carries no rows: {first}"
+    );
+    assert_eq!(first["has_more"], true, "{first}");
+    assert_eq!(first["next_before"], cursor, "its own cursor: {first}");
+    assert!(first["refresh_failed"].is_string(), "dated: {first}");
+    assert!(first["as_of"].is_string(), "dated: {first}");
+    assert!(
+        first.get("settled_below_ms").is_none(),
+        "pending proves nothing: {first}"
+    );
+    let event = loop {
+        let event = tokio::time::timeout(std::time::Duration::from_secs(20), ended.recv())
+            .await
+            .expect("a walk said it ended")
+            .expect("an older event");
+        if event.before == cursor {
+            break event;
+        }
+    };
+    assert!(event.ok, "the walk landed: {event:?}");
+    let (status, landed) = call(app, "GET", path, Some(READ_TOKEN), None).await;
+    assert_eq!(status, StatusCode::OK, "{landed}");
+    assert!(
+        landed.get("older_pending").is_none(),
+        "the re-read took what landed, not another pending: {landed}"
+    );
+    landed
 }
 
 #[tokio::test]
@@ -311,10 +360,12 @@ async fn timeline_authorizes_parent_before_asking_for_any_thread() {
 
 #[tokio::test]
 async fn timeline_passes_opaque_context_and_stamps_message_and_root_times() {
-    let (app, backend) = harness();
+    let (state, app, backend) = harness_with_state();
     let path=format!("/api/v1/channels/{WRITE_CHANNEL}/timeline?view=thread&thread_id=opaque%2Fthread-A&before=opaque%20cursor%2F%2B%3D&limit=999");
-    let (status, body) = call(&app, "GET", &path, Some(READ_TOKEN), None).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
+    // Untagged over HTTP, so the step is pending at once and this is
+    // the page its walk landed (`#3204`); the opaque context and the
+    // clamped limit are what that walk was asked with, below.
+    let body = step_landed(&state, &app, &path, "opaque cursor/+=").await;
     assert_eq!(body["next_before"], "opaque cursor/+=");
     assert_eq!(body["thread"]["id"], THREAD);
     assert_eq!(body["thread"]["reply_count"], 2);
@@ -327,6 +378,7 @@ async fn timeline_passes_opaque_context_and_stamps_message_and_root_times() {
         .unwrap()
         .is_empty());
     let reads = backend.reads.lock().unwrap();
+    assert_eq!(reads.len(), 1, "one walk; the re-read took what it landed");
     assert_eq!(reads[0].1.thread_id.as_deref(), Some(THREAD));
     assert_eq!(reads[0].1.before.as_deref(), Some("opaque cursor/+="));
     assert_eq!(reads[0].1.limit, 50);
@@ -758,10 +810,16 @@ impl ChatClient for Journal {
 }
 
 fn journal(native: bool) -> (axum::Router, Arc<Journal>) {
+    let (_, app, backend) = journal_with_state(native);
+    (app, backend)
+}
+
+fn journal_with_state(native: bool) -> (AppState, axum::Router, Arc<Journal>) {
     let (mut state, _) = testing::state();
     let backend = Arc::new(Journal::new(native));
     state.replace_chat(backend.clone());
-    (vibe_talk::http::router(state), backend)
+    let app = vibe_talk::http::router(state.clone());
+    (state, app, backend)
 }
 
 fn timeline_path(query: &str) -> String {
@@ -981,7 +1039,7 @@ async fn a_cursor_the_backend_cannot_continue_answers_410_cursor_expired() {
 
 #[tokio::test]
 async fn a_step_back_carries_no_forward_cursor_and_a_delta_reports_only_its_own_dismissals() {
-    let (app, backend) = journal(true);
+    let (state, app, backend) = journal_with_state(true);
     for (id, minute) in [("1", 0), ("2", 1), ("3", 2)] {
         backend.seed(id, minute);
     }
@@ -995,12 +1053,12 @@ async fn a_step_back_carries_no_forward_cursor_and_a_delta_reports_only_its_own_
     .await;
     assert_eq!(newest["next_before"], "older");
     let cursor = next_after(&newest);
-    let (_, older) = call(
+    // Pending at once untagged (`#3204`), then the landed step.
+    let older = step_landed(
+        &state,
         &app,
-        "GET",
         &timeline_path("view=main&limit=2&before=older"),
-        Some(READ_TOKEN),
-        None,
+        "older",
     )
     .await;
     assert_eq!(ids(&older), ["1"]);
@@ -1053,7 +1111,7 @@ async fn mark(app: &axum::Router, act: &str, ids: &[&str]) {
 async fn main_says_which_messages_are_done_from_its_oldest_row_up_and_nothing_else_does() {
     // Main shows a thread's root and none of its replies, so its rows' own `dismissed` cannot tell
     // a page that a reply it holds from All was marked Done, or put back, on another device.
-    let (app, backend) = journal(true);
+    let (state, app, backend) = journal_with_state(true);
     for (id, minute) in [("2", 0), ("3", 1), ("4", 2)] {
         backend.seed(id, minute);
     }
@@ -1115,14 +1173,16 @@ async fn main_says_which_messages_are_done_from_its_oldest_row_up_and_nothing_el
     .await;
     assert_eq!(newest["reply_dismissals"]["from"], "3");
     let cursor = next_after(&newest);
-    let (_, older) = call(
+    // The landed step, not its pending page (`#3204`): an empty page
+    // carrying no list would prove nothing about a step back's rows.
+    let older = step_landed(
+        &state,
         &app,
-        "GET",
         &timeline_path("view=main&limit=2&before=older"),
-        Some(READ_TOKEN),
-        None,
+        "older",
     )
     .await;
+    assert_eq!(ids(&older), ["2"], "{older}");
     assert!(
         older.get("reply_dismissals").is_none(),
         "a step back carried it: {older}"

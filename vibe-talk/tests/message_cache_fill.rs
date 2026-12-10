@@ -540,10 +540,84 @@ fn tombstoned(cache: &MessageCache, chan: &ChanKey, message: &MessageId) -> bool
     cache.tombstoned(chan, message).served().expect("a read")
 }
 
+/// One HTTP read. An untagged timeline read answers the copy or
+/// pending at once and fills behind it (`#3204`), so its behind
+/// reads are waited for ([`filled`]) before the dated body is handed
+/// back; a reason-tagged read is left exactly as it answered, for
+/// the tests that hold its provider read. A test measuring the
+/// provider page itself reads in band ([`in_band`]) instead.
 async fn get(state: &AppState, uri: &str) -> Value {
     let (status, body) = call(state, "GET", uri).await;
     assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+    if uri.contains("/timeline?") && !uri.contains("reason=") {
+        filled(state).await;
+    }
     body
+}
+
+/// Behind reads ended and the writer caught up.
+async fn behind_done(state: &AppState) {
+    tokio::time::timeout(WAIT, async {
+        while state.message_cache.any_refresh_running() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the behind reads finished");
+    settled(state).await;
+}
+
+/// A decoupled fill finished (`#3204`): [`behind_done`], and neither
+/// a landed page nor a spent refresh schedule is left, as an
+/// in-band fill left neither.
+async fn filled(state: &AppState) {
+    behind_done(state).await;
+    state.landed.age(Duration::from_secs(3600));
+    state.refresh_schedule.age(Duration::from_secs(3600));
+}
+
+use vibe_talk::threads::{TimelineRequest, TimelineView};
+
+/// A plain newest ask, for [`in_band`].
+fn ask(view: TimelineView, limit: u16) -> TimelineRequest {
+    TimelineRequest {
+        view,
+        limit,
+        ..Default::default()
+    }
+}
+
+/// An internal untagged timeline read, straight through `ops`: the
+/// in-band path recap and the tools keep (`#3204` decoupled only the
+/// HTTP handler, which assigns `page-untagged`). Fill-semantics
+/// tests use it where the provider page itself, a step back's rows
+/// only, a delta, or a read of a doubted copy is what is measured —
+/// none of which a dated HTTP answer proves. Any refresh behind a
+/// served page is waited for, but nothing is aged: an owed page's
+/// retry schedule is part of what the read left. The page as JSON,
+/// in the timeline's own field names.
+async fn in_band(
+    state: &AppState,
+    caller: vibe_talk::auth::Scope,
+    channel: &str,
+    request: TimelineRequest,
+) -> Value {
+    let (_, page) = vibe_talk::ops::timeline(state, caller, channel, &request)
+        .await
+        .expect("the internal read answered");
+    behind_done(state).await;
+    serde_json::to_value(page).expect("a timeline page is JSON")
+}
+
+/// [`in_band`] with write scope, a newest page.
+async fn timeline(state: &AppState, channel: &str, view: TimelineView, limit: u16) -> Value {
+    in_band(
+        state,
+        vibe_talk::auth::Scope::Write,
+        channel,
+        ask(view, limit),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1112,26 +1186,37 @@ async fn a_long_slack_thread_whose_read_narrows_never_claims_its_start_nor_erase
         let fake = slack_fake::Fake::start(fixture, 4).await;
         let dir = TempDir::new("cache-fill-slack-long-thread");
         let clock = ManualClock::at(slack_ms(3_600));
-        let (channel, uri, scope) = if narrowed {
-            let channel = format!("{SLACK_CH}~{root_ts}");
-            let uri = format!("/api/v1/channels/{channel}/timeline?view=main&limit=50");
-            (channel, uri, CacheScope::Main)
+        let (channel, request, scope) = if narrowed {
+            (
+                format!("{SLACK_CH}~{root_ts}"),
+                ask(TimelineView::Main, 50),
+                CacheScope::Main,
+            )
         } else {
-            let uri = format!(
-                "/api/v1/channels/{SLACK_CH}/timeline?view=thread&thread_id={root_ts}&limit=50"
-            );
             (
                 SLACK_CH.to_owned(),
-                uri,
+                TimelineRequest {
+                    thread_id: Some(root_ts.clone()),
+                    ..ask(TimelineView::Thread, 50)
+                },
                 CacheScope::Thread(root_ts.clone()),
             )
         };
         let state = slack_deployment_of(&fake, &dir, &clock, &channel).await;
         let cache = state.message_cache.cache().expect("installed");
         let chan = ChanKey::new(SLACK, &channel);
+        // In band: the provider page the client narrowed is measured.
+        let read = || {
+            in_band(
+                &state,
+                vibe_talk::auth::Scope::Write,
+                &channel,
+                request.clone(),
+            )
+        };
 
         // Read whole, inside the window: the root and its thirty replies.
-        let first = get(&state, &uri).await;
+        let first = read().await;
         assert_eq!(first["messages"].as_array().expect("messages").len(), 31);
         assert_eq!(held(&cache), 31);
 
@@ -1148,7 +1233,7 @@ async fn a_long_slack_thread_whose_read_narrows_never_claims_its_start_nor_erase
             }
         });
         clock.advance(15 * MINUTE);
-        let second = get(&state, &uri).await;
+        let second = read().await;
         let returned = second["messages"].as_array().expect("messages").len();
         // What the client does with a thread longer than its window: one page, gap-free from the
         // newest end, shorter than asked, saying there is no more.
@@ -1222,13 +1307,9 @@ async fn a_bounded_slack_flat_page_never_tombstones_a_reply_nor_claims_a_thread(
         assert!(holds(&cache, &slack_chan(), &slack_id(reply)));
     }
 
-    // Later, the bounded Flat page.
+    // Later, the bounded Flat page, in band: its own notice is measured.
     clock.advance(15 * MINUTE);
-    let flat = get(
-        &state,
-        &format!("/api/v1/channels/{SLACK_CH}/timeline?view=flat&limit=50"),
-    )
-    .await;
+    let flat = timeline(&state, SLACK_CH, TimelineView::Flat, 50).await;
     assert!(
         flat["notice"].is_string(),
         "Flat said it was bounded: {flat}"
@@ -1305,8 +1386,8 @@ async fn all_takes_a_thread_the_cache_holds_whole_from_there_and_never_offers_it
     let seen_by_thread_read = observed(&cache);
 
     clock.advance(5 * MINUTE);
-    let all_uri = format!("/api/v1/channels/{SLACK_CH}/timeline?view=flat&limit=50");
-    let all = || get(&state, &all_uri);
+    // In band: which threads an All read itself reads, and its page.
+    let all = || timeline(&state, SLACK_CH, TimelineView::Flat, 50);
     let asked_since = |before: usize| -> Vec<String> {
         fake.requests("conversations.replies")[before..]
             .iter()
@@ -1377,13 +1458,13 @@ async fn all_takes_a_thread_the_cache_holds_whole_from_there_and_never_offers_it
     // A read-scope caller is answered from the cache too (`#2846`):
     // every thread is held whole by now, so none is read upstream.
     let before = fake.requests("conversations.replies").len();
-    let status = call_as(
+    in_band(
         &state,
-        &format!("/api/v1/channels/{SLACK_CH}/timeline?view=flat&limit=50"),
-        testing::READ_TOKEN,
+        vibe_talk::auth::Scope::Read,
+        SLACK_CH,
+        ask(TimelineView::Flat, 50),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     let asked: Vec<String> = fake.requests("conversations.replies")[before..]
         .iter()
         .filter_map(|params| params.get("ts").cloned())
@@ -1403,11 +1484,7 @@ async fn all_takes_a_thread_the_cache_holds_whole_from_there_and_never_offers_it
         async move {
             assert!(cache.quiesce_blocking(WAIT));
             let before = observed(&cache);
-            let page = get(
-                &state,
-                &format!("/api/v1/channels/{SLACK_CH}/timeline?view=flat&limit=50"),
-            )
-            .await;
+            let page = timeline(&state, SLACK_CH, TimelineView::Flat, 50).await;
             let copy = page["messages"]
                 .as_array()
                 .expect("messages")
@@ -1505,10 +1582,23 @@ async fn an_empty_page_claims_nothing_and_a_walk_from_since_claims_its_span() {
 async fn a_before_page_gives_rows_only_and_a_delta_never_claims_but_a_complete_one_deletes() {
     let clock = ManualClock::at(T0 + HOUR);
     let d = deployment(true, 5, &clock).await;
-    let flat =
-        |extra: &str| format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=flat&limit=50{extra}");
+    // In band: an HTTP step back answers pending and its walk
+    // re-lists (`#3204`), and an HTTP catch-up answers the copy
+    // dated; rows-only and delta fill are the internal read's.
+    let flat = |request: TimelineRequest| {
+        in_band(
+            &d.state,
+            vibe_talk::auth::Scope::Write,
+            READ_CHANNEL,
+            request,
+        )
+    };
 
-    let before = get(&d.state, &flat(&format!("&before={}", d.ids[3].as_str()))).await;
+    let before = flat(TimelineRequest {
+        before: Some(d.ids[3].as_str().to_owned()),
+        ..ask(TimelineView::Flat, 50)
+    })
+    .await;
     assert_eq!(before["messages"].as_array().expect("messages").len(), 3);
     assert_eq!(held(&d.cache), 3, "the rows of a step back are kept");
     assert!(
@@ -1517,7 +1607,7 @@ async fn a_before_page_gives_rows_only_and_a_delta_never_claims_but_a_complete_o
     );
 
     clock.advance(MINUTE);
-    let newest = get(&d.state, &flat("")).await;
+    let newest = flat(ask(TimelineView::Flat, 50)).await;
     let cursor = newest["next_after"]
         .as_str()
         .expect("a forward cursor")
@@ -1538,7 +1628,11 @@ async fn a_before_page_gives_rows_only_and_a_delta_never_claims_but_a_complete_o
         removed_threads: Vec::new(),
     });
     clock.advance(MINUTE);
-    let delta = get(&d.state, &flat(&format!("&after={cursor}"))).await;
+    let delta = flat(TimelineRequest {
+        after: Some(cursor),
+        ..ask(TimelineView::Flat, 50)
+    })
+    .await;
     assert!(delta["delta"].is_object(), "{delta}");
     assert!(holds(&d.cache, &read_chan(), &written));
     assert!(
@@ -1676,6 +1770,8 @@ async fn an_unarmed_cache_is_filled_by_nothing() {
     ] {
         get(&state, &uri).await;
     }
+    // The page's behind read too, or nothing below is judged on it.
+    filled(&state).await;
     assert!(cache.quiesce_blocking(WAIT));
     // Each read was left out, and nothing reached the writer at all (`#1533
     // vibe-talk-record-completeness`): before arming this is the startup window, whose
@@ -1862,10 +1958,13 @@ async fn a_deletion_pushed_while_a_read_is_in_flight_is_not_undone_by_that_read(
     assert!(holds(&d.cache, &read_chan(), &gone));
 
     // A read begins, and takes the channel as it stands, the message still in it...
+    // In band: untagged HTTP would answer the copy at once and read
+    // behind it, so the page that carried the message is this read's.
     clock.advance(MINUTE);
     let HeldRead { entered, release } = d.chat.hold_next_timeline();
     let reader = d.state.clone();
-    let read = tokio::spawn(async move { get(&reader, &flat_page()).await });
+    let read =
+        tokio::spawn(async move { timeline(&reader, READ_CHANNEL, TimelineView::Flat, 50).await });
     entered.await.expect("the read reached the provider");
     // ...and while it is on its way back, the deletion is pushed.
     clock.advance(MINUTE);
@@ -1918,7 +2017,7 @@ async fn a_stale_bridge_snapshot_does_not_revert_a_later_push() {
     clock.advance(MINUTE);
     d.chat
         .set_as_of(Some(vibe_talk::clock::iso_from_ms(pushed_at - 5 * MINUTE)));
-    let page = get(&d.state, &flat_page()).await;
+    let page = timeline(&d.state, READ_CHANNEL, TimelineView::Flat, 50).await;
     assert_eq!(page["messages"].as_array().expect("messages").len(), 5);
     assert_eq!(
         cached(&d.cache, &read_chan(), &edited).message.content,
@@ -2309,11 +2408,10 @@ async fn a_pollers_publish_never_undoes_an_edit_or_a_deletion_learned_while_its_
             assert!(tombstoned(&d.cache, &read_chan(), &fresh));
         } else {
             d.fake.edit(&fresh, "typo fixed");
-            get(
-                &d.state,
-                &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50"),
-            )
-            .await;
+            // In band: a decoupled HTTP read's behind page publishes
+            // what it brought by live event, and the hub would then
+            // not count the walk's publish below as news at all.
+            timeline(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
             assert_eq!(
                 cached(&d.cache, &read_chan(), &fresh).message.content,
                 "typo fixed"
@@ -2819,13 +2917,11 @@ async fn a_pollers_publish_never_inserts_a_message_a_later_listing_proved_gone()
     entered.await.expect("the walk took its page");
 
     // While the walk's page is on its way back, the message is deleted and a read lists without it.
+    // In band: a decoupled HTTP read's behind page publishes what it
+    // brought, and the walk's publish below would no longer be news.
     clock.advance(MINUTE);
     d.fake.delete(&doomed);
-    get(
-        &d.state,
-        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=50"),
-    )
-    .await;
+    timeline(&d.state, READ_CHANNEL, TimelineView::Main, 50).await;
     assert!(!holds(&d.cache, &read_chan(), &doomed));
     assert!(
         proven(&d.cache, T0 + 5 * MINUTE),
@@ -2861,14 +2957,16 @@ async fn a_pollers_publish_never_inserts_a_message_a_later_listing_proved_gone()
 }
 
 /// The newest page of the read channel's `main`, and what the shadow counts of it, at read scope.
+/// In band: untagged HTTP answers the copy dated (`#3204`), so the
+/// shadow's comparison with upstream is the internal read's.
 async fn fallback_of(state: &AppState) -> vibe_talk::cache::shadow::ConsumerCounts {
-    let status = call_as(
+    in_band(
         state,
-        &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=10"),
-        testing::READ_TOKEN,
+        vibe_talk::auth::Scope::Read,
+        READ_CHANNEL,
+        ask(TimelineView::Main, 10),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     shadow_of(state, "timeline_fallback").await
 }
 
@@ -3528,16 +3626,7 @@ async fn an_open_page_or_a_count_never_serves_an_unvouched_row_above_a_settled_h
     // newest page is judged, for the same barrier reason as above.
     settled(&d.state).await;
     clock.advance(1);
-    assert_eq!(
-        call_as(
-            &d.state,
-            &format!("/api/v1/channels/{READ_CHANNEL}/timeline?view=main&limit=10"),
-            testing::READ_TOKEN,
-        )
-        .await,
-        StatusCode::OK
-    );
-    let fallback = shadow_of(&d.state, "timeline_fallback").await;
+    let fallback = fallback_of(&d.state).await;
     for (consumer, counted) in [("page", page), ("count", count)] {
         assert_eq!(
             (counted.would_serve, counted.extra_rows),
@@ -4187,7 +4276,8 @@ async fn a_slack_flat_page_from_flat_memory_never_reverts_an_edit_a_lookup_learn
     .expect("looked up");
     assert_eq!(looked.content, "the reply as edited");
     clock.advance(MINUTE);
-    let page = get(&state, &flat).await;
+    // In band: the page Flat's memory answered is measured.
+    let page = timeline(&state, SLACK_CH, TimelineView::Flat, 20).await;
     let upstream_text = page["messages"]
         .as_array()
         .expect("messages")

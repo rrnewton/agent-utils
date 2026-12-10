@@ -1215,7 +1215,11 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         deps.foldTimelinePage(payload, false, "threads", null);
         if (!deps.refreshFailed(payload) || (payload as { next_before?: string }).next_before) noteNewestThreadPage(channel, payload as { has_more?: boolean; next_before?: string });
       }
-      noteThreadListLanded(channel);
+      // `#2843`: a dated list landed nothing new, so it stamps neither the
+      // landed time nor the minute's throttle: with the stream detached the
+      // next ask must not wait out a throttle the copy's answer earned.
+      if (deps.refreshFailed(payload)) threadDirectoryReadAt.delete(channel);
+      else noteThreadListLanded(channel);
       deps.saveChannelScope();
       renderThreadSelect();
       renderThreadHeading();
