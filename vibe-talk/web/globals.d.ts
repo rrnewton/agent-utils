@@ -34,8 +34,10 @@ interface HTMLLIElement {
   linkText?: string;
   /** `#228 reply-visible`. A channel row's Reply button, whose label says how many replies it has. */
   replyButton?: HTMLButtonElement;
-  /** `#228 reply-visible`. A reply's arrow, on its row, for the pass that asks which arrows meet the row above. */
-  replyArrowButton?: HTMLButtonElement;
+  /** `#228 reply-visible`. A reply's arrow, on its row, for the pass that asks which arrows meet the row above; null once settled as arrowless (`#1976 vibe-talk-client-perf`, `replyArrowOf`). */
+  replyArrowButton?: HTMLButtonElement | null;
+  /** `#1976 vibe-talk-client-perf`. A row's thread-replies chip, or null where it was dressed without one (`threadRepliesChipOf`). */
+  threadRepliesChip?: HTMLButtonElement | null;
   /** `#228 reply-visible`. The circle on the row's lower-left corner, while it has one: the way down to a reply. */
   replyMarker?: HTMLButtonElement | null;
   /** `#193 compose-draft-loss`. A channel row's Draft, shown while a reply to it is saved unsent. */

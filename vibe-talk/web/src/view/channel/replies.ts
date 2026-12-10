@@ -3,6 +3,55 @@
 // arrows' reach written only where they change, where a gathered reply's stack hangs, a gutter piece put
 // or taken, and whether Reply can say "Quote" without moving its header line.
 
+import { childByClass, nodeWithin } from "../dom/index.ts";
+
+/**
+ * A row remembering the reply parts built on it: its arrow (`replyArrow`) and its
+ * thread-replies chip (`addThreadDecoration`), each `null` once the row is settled
+ * as standing without one. Undefined is a row not yet settled.
+ */
+type ReplyPartRow = HTMLElement & {
+  replyArrowButton?: HTMLElement | null;
+  threadRepliesChip?: HTMLElement | null;
+};
+
+/**
+ * `#1976 vibe-talk-client-perf`. The arrow in `row`'s gutter, or null, from the
+ * reference its builder left on the row rather than a walk of the row. A search's
+ * full pass asks this of every mounted row twice (`renderReplyLinks`, then
+ * `measureReplyArrows`), and `childByClass` remembers only what it FOUND, so every
+ * row with no arrow — most of them — was walked whole, class by class, on every
+ * pass. The remembered null is the point. A row no builder dressed (one a test or
+ * a hand made) is walked once, and only where `data-reply-to` says an arrow could
+ * stand — the frame writes that before any arrow is made — and what the walk
+ * settles, found or not, is remembered the same way. A reference no longer in the
+ * row is stale and settled again, so a part taken away is never dressed off-page.
+ */
+function replyArrowOf(row: Element): HTMLElement | null {
+  const host = row as ReplyPartRow;
+  const held = host.replyArrowButton;
+  if (held !== undefined && (held === null || nodeWithin(row, held))) return held;
+  const found = row.getAttribute("data-reply-to") ? childByClass(row, "reply-jump") : null;
+  host.replyArrowButton = found;
+  return found;
+}
+
+/**
+ * `#1976 vibe-talk-client-perf`. The thread-replies chip on `row`, or null, as
+ * `replyArrowOf` reads the arrow: `addThreadDecoration` leaves the chip or a null
+ * on every row it dresses, which is every message row built, and it is the chip's
+ * one maker, so the null stands. A row it never dressed is walked once and the
+ * answer remembered; a chip no longer in the row is settled again.
+ */
+function threadRepliesChipOf(row: Element): HTMLElement | null {
+  const host = row as ReplyPartRow;
+  const held = host.threadRepliesChip;
+  if (held !== undefined && (held === null || nodeWithin(row, held))) return held;
+  const found = childByClass(row, "thread-replies");
+  host.threadRepliesChip = found;
+  return found;
+}
+
 /** Lift `row`'s circle up its side, or put it back on the corner, where that differs. `#228`. */
 function setMarkerLift(row: Element, lift: boolean): void {
   if (lift !== row.hasAttribute("data-reply-lift")) {
@@ -32,9 +81,28 @@ function stackUnder(row: Element): string {
   return who === "me" || who === "coder" ? who : "third";
 }
 
-/** Put `make()` at the head of `row` when `wanted` and it is not there, and take it away when not. */
+/**
+ * Put `make()` at the head of `row` when `wanted` and it is not there, and take it away when not.
+ *
+ * `#1976 vibe-talk-client-perf`: matched on the whole class attribute, in a plain
+ * loop over the row's own children. Both pieces this is asked for are made wearing
+ * that one class and no other (`bridgePiece`, `ungatherButton`), and a search's
+ * full pass asks after both on every mounted row, so spreading the children and
+ * splitting every class attribute was allocation for a question one comparison
+ * answers. Exact is also the truer match: an unpacked block's pack triangle wears
+ * `reply-ungather unpack-pack` for the X's drawing, and it is not the gathering's
+ * X for this to take away.
+ */
 function gutterPiece(row: Element, name: string, wanted: boolean, make: (row: Element) => Node): void {
-  const held = [...row.children].find((child) => String(child.className).split(/\s+/).includes(name));
+  let held: Element | null = null;
+  const kids = row.children;
+  for (let at = 0; at < kids.length; at += 1) {
+    const kid = kids[at] as Element;
+    if (String(kid.className || "") === name) {
+      held = kid;
+      break;
+    }
+  }
   if (wanted && !held) row.replaceChildren(make(row), ...row.children);
   else if (!wanted && held) row.removeChild(held);
 }
@@ -91,4 +159,4 @@ function quoteLabelFits(button: HTMLElement & { quoteWidth?: string }, plain: st
   return before.length === after.length && before.every((value, at) => Math.abs(value - (after[at] as number)) <= 0.5);
 }
 
-export { fromGatheredThread, gutterPiece, headerLayout, quoteLabelFits, setArrowReach, setMarkerLift, stackUnder };
+export { fromGatheredThread, gutterPiece, headerLayout, quoteLabelFits, replyArrowOf, setArrowReach, setMarkerLift, stackUnder, threadRepliesChipOf };

@@ -6,9 +6,9 @@
 // everything the walk reads are handed in; the words are the page's.
 
 import { inTimeOrder, threadOf } from "../../core/channels/index.ts";
-import { childByClass } from "../dom/index.ts";
+import { setAttributeIfChanged } from "../dom/index.ts";
 import { idsOf, rowShown } from "./rows.ts";
-import { fromGatheredThread, gutterPiece, stackUnder } from "./replies.ts";
+import { fromGatheredThread, gutterPiece, replyArrowOf, stackUnder, threadRepliesChipOf } from "./replies.ts";
 import { REPLY_LANDING_GAP_PX } from "./replyarrows.ts";
 
 import type { Message } from "../../contract/index.ts";
@@ -632,45 +632,54 @@ export function createReplyGathering(deps: GatheringDependencies): Gathering {
     const rootId = deps.selection().view === "thread" ? deps.openThreadRootId() : null;
     const rootChild = rootId !== null && deps.rootInward(deps.openThreadChoice())
       ? rows.find((row) => deps.isOpenThreadRoot(row, rootId as string)) || null : null;
+    const rootHue = rootChild ? deps.threadHue(String(deps.selection().threadId)) : "";
+    // `#1976 vibe-talk-client-perf`. This pass runs whole on a search's deferred
+    // full pass, over every mounted row, and nearly every row comes out as it went
+    // in: the stack is asked by map rather than scanned per row, the arrow and the
+    // chip by the references their builders left (`replyArrowOf`), and every write
+    // below is made only where the value differs — the browser counts a write of
+    // the same value as a change (`setAttributeIfChanged`), and an unguarded pass
+    // restyled the list it had just decided to leave alone.
+    const stackAt = new Map(stack.map((row, at) => [row, at]));
     let above = null;
     for (const row of rows) {
-      const at = stack.indexOf(row);
+      const at = stackAt.get(row) ?? -1;
       const child = row === rootChild;
       const place = at < 0 ? (child ? "only" : row === parentRow && stack.length > 0 ? "parent" : "")
         : stack.length === 1 ? "only" : at === 0 ? "first" : at === stack.length - 1 ? "last" : "middle";
-      if (place) row.setAttribute("data-coalesce", place);
-      else row.removeAttribute("data-coalesce");
+      if (place) setAttributeIfChanged(row, "data-coalesce", place);
+      else if (row.hasAttribute("data-coalesce")) row.removeAttribute("data-coalesce");
       if (child) {
-        row.setAttribute("data-root-child", "");
-        (row as HTMLElement).style.setProperty("--thread-hue", deps.threadHue(String(deps.selection().threadId)));
+        setAttributeIfChanged(row, "data-root-child", "");
+        if (row.style.getPropertyValue("--thread-hue") !== rootHue) row.style.setProperty("--thread-hue", rootHue);
       } else if (row.hasAttribute("data-root-child")) row.removeAttribute("data-root-child");
       // No stack inset and no bridge for the child here: in a thread its rows stay one width, level
       // with the card, with the link's lane beside them (`#385 thread-line-overlap`); the hue edge
       // (web/voice.css) is what joins it to the card. Unpacked blocks indent theirs (`unpackBlock`).
-      if (at >= 0) row.setAttribute("data-stack-under", under);
-      else row.removeAttribute("data-stack-under");
+      if (at >= 0) setAttributeIfChanged(row, "data-stack-under", under);
+      else if (row.hasAttribute("data-stack-under")) row.removeAttribute("data-stack-under");
       gutterPiece(row, "reply-bridge", at >= 0, bridgePiece);
       gutterPiece(row, "reply-ungather", at === 0, ungatherButton);
-      const arrow = childByClass(row, "reply-jump");
+      const arrow = replyArrowOf(row);
       if (arrow) {
         // Not to the line of a collapsed run of read messages, which stands for messages it does not
         // draw: the message answered is behind it. `#221 read-modes`.
         const adjacent = above !== null && above.getAttribute("data-read-run") !== "head" &&
           idsOf(above).includes(String(row.getAttribute("data-reply-to") || ""));
-        arrow.setAttribute("data-reply-style", adjacent ? "adjacent" : "disconnected");
+        setAttributeIfChanged(arrow, "data-reply-style", adjacent ? "adjacent" : "disconnected");
         if (!adjacent) {
-          arrow.removeAttribute("data-reply-reach");
-          arrow.style.removeProperty("--reply-shift");
-          arrow.style.removeProperty("--reply-run");
+          if (arrow.hasAttribute("data-reply-reach")) arrow.removeAttribute("data-reply-reach");
+          if (arrow.style.getPropertyValue("--reply-shift") !== "") arrow.style.removeProperty("--reply-shift");
+          if (arrow.style.getPropertyValue("--reply-run") !== "") arrow.style.removeProperty("--reply-run");
         }
       }
-      const chip = childByClass(row, "thread-replies");
+      const chip = threadRepliesChipOf(row);
       if (chip) {
         // Pressed while its replies are gathered, even when none of them is drawn just now — Hide read
         // may be leaving them all out — because a tap on it then puts the gathering away.
         const pressed = row === parentRow;
-        chip.setAttribute("aria-pressed", pressed ? "true" : "false");
-        chip.setAttribute("title", pressed ? UNGATHER_NAME : "Gather this message's replies under it");
+        setAttributeIfChanged(chip, "aria-pressed", pressed ? "true" : "false");
+        setAttributeIfChanged(chip, "title", pressed ? UNGATHER_NAME : "Gather this message's replies under it");
       }
       if (rowShown(row)) above = row;
     }

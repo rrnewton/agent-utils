@@ -2916,6 +2916,9 @@ test("`#2277 vibe-talk-key-scroll-freezes-11-26`: every var() of a geometry prop
   const css = manifest.parts.map((part) => readFileSync(join(styles, part), "utf8")).join("\n").replace(/\/\*[\s\S]*?\*\//g, " ");
   const readers = new Map(Object.entries(GEOMETRY_CONSUMERS).map(([name, { live, held }]) => [name, new Set([...live, ...held])]));
   readers.set("--chips-foot", new Set(CHIPS_FOOT_CONSUMERS));
+  // `#1976 vibe-talk-client-perf`: the search head's room likewise, set by the sheet
+  // itself on the scroller and the thread column, its only readers.
+  readers.set("--bucket-head", new Set(["scroll-area", "side-column"]));
   // Registered, not inherited: written on its readers alone, a change restyles those few elements.
   for (const name of readers.keys()) {
     assert.match(css, new RegExp(`@property ${name} \\{[^}]*inherits:\\s*false`), `${name} is not registered as not inherited`);

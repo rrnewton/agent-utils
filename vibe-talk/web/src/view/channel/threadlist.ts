@@ -1555,6 +1555,10 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
     // Every row's build passes through here: note the view it is built for, so a redraw for
     // another view builds it again rather than keep what this view put on it (`patchRows`).
     noteRowBuilt(row, deps.selection().view);
+    // `#1976 vibe-talk-client-perf`: settled as chipless until the chip below is
+    // made, so a full pass over the list reads the reference (`threadRepliesChipOf`)
+    // instead of walking every row that has no chip to find.
+    (row as { threadRepliesChip?: HTMLElement | null }).threadRepliesChip = null;
     const id = threadOf(message as never);
     if (!deps.threading() || !id || (deps.selection().view === "thread" && !everyThread) || id === deps.currentCanon().scope) return;
     const badge = document.createElement("button");
@@ -1594,6 +1598,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
       gather.textContent = deps.threadCount(count, exact);
       gather.addEventListener("click", deps.inThisColumn(() => deps.guardQuietly(() => deps.toggleGathered(String(message.id), row))()));
       replyRowOf(row, ["thread-replies", "thread-unread", "thread-unread-preview"]).append(gather);
+      (row as { threadRepliesChip?: HTMLElement | null }).threadRepliesChip = gather;
     }
   }
 

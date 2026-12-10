@@ -15,6 +15,13 @@
 @property --read-steer-clearance { syntax: "*"; inherits: false; }
 @property --read-steer-height { syntax: "*"; inherits: false; }
 @property --keyboard-inset { syntax: "*"; inherits: false; }
+/* `#1976 vibe-talk-client-perf`. The search head's reserved room (`--bucket-head`,
+   09-to-do-view.css) is not inherited either, for the same reason: it stood on
+   #screen-main, so a search standing or settling restyled every element of every
+   list under it, though only #scroll-area's and #side-column's own rules read it.
+   Its values stand on those two now. A browser without `@property` inherits it
+   from them as before, which only gives the old restyle back. */
+@property --bucket-head { syntax: "*"; inherits: false; }
 
 /* `#245 done-feedback`. Where the floating chips stand: half a rem above the foot of the list, or just
    above the channel's message box wherever it reaches down into the strip they float in, so the box and

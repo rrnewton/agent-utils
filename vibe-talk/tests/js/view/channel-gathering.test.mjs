@@ -130,3 +130,82 @@ test("still to do is not done, not noise and not hidden away", () => {
   state.hidden.add("m1");
   assert.equal(starts.stillToDo(message(), new Set()), false, "a hidden empty message is not to do");
 });
+
+test("`#1976 vibe-talk-client-perf`: a row's arrow and chip are read by reference, never walked for again", () => {
+  const { replyArrowOf, threadRepliesChipOf, gutterPiece, idsOf } = CHANNEL;
+  const node = (className, children = [], attrs = {}) => {
+    const made = {
+      className, children, attrs, parentNode: null,
+      getAttribute: (name) => (name in attrs ? attrs[name] : null),
+      removeChild(kid) { this.children = this.children.filter((held) => held !== kid); kid.parentNode = null; },
+      replaceChildren(...kids) { this.children = kids; for (const kid of kids) kid.parentNode = this; },
+    };
+    for (const child of children) child.parentNode = made;
+    return made;
+  };
+  // A row no walk may touch: any read of its children is the pass this removes.
+  const unwalkable = (row) => Object.defineProperty(row, "children", {
+    configurable: true,
+    get() { throw new Error("the row was walked"); },
+  });
+
+  const arrow = node("reply-jump");
+  const chip = node("thread-replies");
+  const dressed = node("discord-message", [arrow, node("thread-reply-row", [chip])], { "data-reply-to": "m0" });
+  dressed.replyArrowButton = arrow;
+  dressed.threadRepliesChip = chip;
+  unwalkable(dressed);
+  assert.equal(replyArrowOf(dressed), arrow, "the builder's arrow, with no walk");
+  assert.equal(threadRepliesChipOf(dressed), chip, "the builder's chip, with no walk");
+
+  const plain = node("discord-message");
+  plain.replyArrowButton = null;
+  plain.threadRepliesChip = null;
+  unwalkable(plain);
+  assert.equal(replyArrowOf(plain), null, "a settled null is not walked for again");
+  assert.equal(threadRepliesChipOf(plain), null, "nor a settled chipless row");
+
+  const unanswered = node("discord-message");
+  unwalkable(unanswered);
+  assert.equal(replyArrowOf(unanswered), null, "no data-reply-to, no arrow could stand, no walk");
+  assert.equal(unanswered.replyArrowButton, null, "and that is remembered");
+
+  // A row no builder dressed is walked once, and the answer remembered.
+  const manualArrow = node("reply-jump");
+  const manualChip = node("thread-replies");
+  const manual = node("discord-message", [node("meta"), manualArrow, node("thread-reply-row", [manualChip])],
+    { "data-reply-to": "m0" });
+  assert.equal(replyArrowOf(manual), manualArrow);
+  assert.equal(threadRepliesChipOf(manual), manualChip);
+  unwalkable(manual);
+  assert.equal(replyArrowOf(manual), manualArrow, "the walk's answer stands");
+  assert.equal(threadRepliesChipOf(manual), manualChip);
+
+  // A reference taken out of the row is stale: settled again, never dressed off-page.
+  const standingArrow = node("reply-jump");
+  const standingChip = node("thread-replies");
+  const stale = node("discord-message", [standingArrow, standingChip], { "data-reply-to": "m0" });
+  stale.replyArrowButton = node("reply-jump");
+  stale.threadRepliesChip = node("thread-replies");
+  assert.equal(replyArrowOf(stale), standingArrow, "a detached arrow gives way to the one standing");
+  assert.equal(threadRepliesChipOf(stale), standingChip, "and a detached chip likewise");
+
+  // The gutter's pieces wear one class exactly; the pack triangle is not the X.
+  const pack = node("reply-ungather unpack-pack");
+  const bridge = node("reply-bridge");
+  const gutter = node("discord-message", [pack, bridge]);
+  gutterPiece(gutter, "reply-ungather", false, () => node("reply-ungather"));
+  assert.deepEqual(gutter.children, [pack, bridge], "the pack triangle was not taken for the X");
+  gutterPiece(gutter, "reply-bridge", false, () => node("reply-bridge"));
+  assert.deepEqual(gutter.children, [pack], "the bridge itself goes");
+  gutterPiece(gutter, "reply-bridge", true, () => bridge);
+  assert.deepEqual(gutter.children, [bridge, pack], "and stands again at the head");
+
+  // The ids are the attribute's, split once per string it stands under.
+  const grouped = node("discord-message", [], { "data-ids": "m1 m2" });
+  assert.deepEqual(idsOf(grouped), ["m1", "m2"]);
+  assert.equal(idsOf(grouped), idsOf(grouped), "the same split, not a new one per ask");
+  grouped.attrs["data-ids"] = "m3";
+  assert.deepEqual(idsOf(grouped), ["m3"], "a regrouped row asks under its new attribute");
+  assert.deepEqual(idsOf(null), []);
+});

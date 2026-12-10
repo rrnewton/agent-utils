@@ -1670,8 +1670,14 @@ li[data-labels-below] > .meta > .label-chips {
    #scroll-area, so they stay visible however far the results scroll, on
    phone and desktop, keyboard open or closed. The row's stable head room
    (`--bucket-head`) is reserved whenever a search is typed, so counts
-   landing move nothing (`#243`). */
-#screen-main {
+   landing move nothing (`#243`). `#1976 vibe-talk-client-perf`: the room
+   stands on the two elements whose own rules read it — the list's scroller
+   (its head padding and scroll padding, below) and the thread list's column
+   (20-desktop-regime.css, which keeps its `0px` fallback) — and is registered
+   not inherited (02-body.css), so the reservation standing or settling
+   restyles those two, not every row under #screen-main. The scroller's rules
+   read it with no fallback, so the nought here is load-bearing. */
+#screen-main :is(#scroll-area, #side-column) {
   --bucket-head: 0px;
 }
 
@@ -1680,7 +1686,7 @@ li[data-labels-below] > .meta > .label-chips {
    pending), never on chip visibility: retiring the chips for a refined
    query must not drop the reserved head and shift the list under the
    reader (`#1899`: counts landing move nothing). */
-#screen-main[data-searching][data-bucket-head] {
+#screen-main[data-searching][data-bucket-head] :is(#scroll-area, #side-column) {
   /* Chip row (2.5rem) + its panel padding and edge (0.7rem) + the gap
      below it (0.35rem). */
   --bucket-head: 3.7rem;
@@ -1690,7 +1696,7 @@ li[data-labels-below] > .meta > .label-chips {
    room carries both rows, so the first result never stands under the
    panel however the chips fall. */
 @media (max-width: 480px) {
-  #screen-main[data-searching][data-bucket-head] {
+  #screen-main[data-searching][data-bucket-head] :is(#scroll-area, #side-column) {
     --bucket-head: calc(3.7rem + 2.9rem);
   }
 }

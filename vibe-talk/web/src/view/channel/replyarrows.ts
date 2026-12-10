@@ -6,9 +6,8 @@
 // records, the list and everything the jump walks are handed in; the words are the page's.
 
 import { DISCORD_PAGE_LIMIT } from "../../core/channels/index.ts";
-import { childByClass } from "../dom/index.ts";
 import { idsOf, rowShown } from "./rows.ts";
-import { setArrowReach, setMarkerLift } from "./replies.ts";
+import { replyArrowOf, setArrowReach, setMarkerLift } from "./replies.ts";
 import { PULL_WAIT_MS } from "./pull.ts";
 import { expandLandedRow } from "./fold.ts";
 
@@ -23,7 +22,7 @@ export interface ReplyJumpTicket {
 
 /** A row of the list, with the arrow this owner puts on a reply's row. */
 export interface ReplyArrowRow extends HTMLElement {
-  replyArrowButton?: HTMLElement;
+  replyArrowButton?: HTMLElement | null;
 }
 
 /** A column's own record of its reply arrows and jumps (`freshReplyArrows`). */
@@ -933,7 +932,9 @@ export function createReplyArrows(deps: ReplyArrowsDependencies): ReplyArrows {
     const pairs = [];
     let above = null;
     for (const row of list.children) {
-      const arrow = childByClass(row, "reply-jump");
+      // `#1976 vibe-talk-client-perf`: the builder's reference, never a walk of a
+      // row with no arrow to find (`replyArrowOf`).
+      const arrow = replyArrowOf(row);
       if (arrow && above && arrow.getAttribute("data-reply-style") === "adjacent") pairs.push({ row, arrow, above });
       if (rowShown(row)) above = row;
     }

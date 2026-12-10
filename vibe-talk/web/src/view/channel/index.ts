@@ -42,7 +42,7 @@ export type { CardUnit } from "./cardtext.ts";
 export { QUOTE_EDGE_NODES, drawnWordsBetween, quotableRow, replyRowOf, rowQuotedBy } from "./quotes.ts";
 export { LINK_ROW_INSET_PX, drawLinkPath, laneOrder, linkAt, linkedRootThread, pointerOn, rowLinkY } from "./links.ts";
 export type { DrawnLink } from "./links.ts";
-export { fromGatheredThread, gutterPiece, headerLayout, quoteLabelFits, setArrowReach, setMarkerLift, stackUnder } from "./replies.ts";
+export { fromGatheredThread, gutterPiece, headerLayout, quoteLabelFits, replyArrowOf, setArrowReach, setMarkerLift, stackUnder, threadRepliesChipOf } from "./replies.ts";
 export { cardGapGroups, cardGapTally, cardRootOf, cardRunIds, fillCardText, markCardLayout, rowSeen, threadCardId } from "./cards.ts";
 export type { CardGapGroup, CardRow } from "./cards.ts";
 export { createSeamLines } from "./seams.ts";

@@ -28,11 +28,29 @@ const rowMessages = (row: Element | null | undefined): Message[] => (row && (row
  * derivation in `renderChannelRows` follows and because it keeps the grouping visible in the
  * document rather than only in a property a debugger has to be told about. `discordNode` writes
  * both from the same array, so they cannot disagree.
+ *
+ * `#1976 vibe-talk-client-perf`: the split is remembered by the attribute's own
+ * string, so the attribute stays the truth — a row regrouped under another
+ * `data-ids` simply asks under another key — while a full pass asking every
+ * mounted row, several times over, stops splitting and filtering the same words
+ * on every ask. The remembered array is shared between asks, so callers read it
+ * and never write it (audited where this landed: no caller pushes, splices or
+ * sorts what it is handed; one that wants its own copies it). The memory is let
+ * go whole past a size no list mounts, rather than grown by every channel a long
+ * session visits.
  */
-const idsOf = (row: Element | null | undefined): string[] =>
-  String((row && row.getAttribute("data-ids")) || "")
-    .split(" ")
-    .filter(Boolean);
+const idsSplit = new Map<string, string[]>();
+
+const idsOf = (row: Element | null | undefined): string[] => {
+  const words = String((row && row.getAttribute("data-ids")) || "");
+  let ids = idsSplit.get(words);
+  if (ids === undefined) {
+    if (idsSplit.size >= 32768) idsSplit.clear();
+    ids = words.split(" ").filter(Boolean);
+    idsSplit.set(words, ids);
+  }
+  return ids;
+};
 
 /** The time a row was sent, in milliseconds, from its first message; NaN when it cannot be read. */
 const rowSentMs = (row: Element): number => Date.parse(String((rowMessages(row)[0] || ({} as Partial<Message>)).timestamp || ""));

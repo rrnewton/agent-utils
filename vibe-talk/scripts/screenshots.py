@@ -6679,12 +6679,14 @@ SEARCH_FIRST_ROW_JS = """(() => {
   return null;
 })()"""
 
+# `#1976 vibe-talk-client-perf`: `--bucket-head` stands on the scroller that reads
+# it, not on #screen-main, so that is where it is measured.
 SEARCH_HEAD_JS = """(() => {
   const main = document.getElementById('screen-main');
   const sep = document.getElementById('search-screen-sep');
   const box = sep.getClientRects().length ? sep.getBoundingClientRect() : null;
   return { bucket_head: main.hasAttribute('data-bucket-head'),
-           bucket_head_css: getComputedStyle(main).getPropertyValue('--bucket-head').trim(),
+           bucket_head_css: getComputedStyle(document.getElementById('scroll-area')).getPropertyValue('--bucket-head').trim(),
            chips_down: document.getElementById('search-bucket-row').hidden,
            signpost_box: box ? { top: Math.round(box.top * 10) / 10, height: Math.round(box.height * 10) / 10 } : null,
            search_count: window.__text('search-count'),
@@ -12624,7 +12626,7 @@ SCENES: tuple[Scene, ...] = (
             ("no chip stands and the head is released",
              "document.getElementById('search-bucket-row').hidden"
              " && !document.getElementById('screen-main').hasAttribute('data-bucket-head')"
-             " && getComputedStyle(document.getElementById('screen-main')).getPropertyValue('--bucket-head').trim() === '0px'"),
+             " && getComputedStyle(document.getElementById('scroll-area')).getPropertyValue('--bucket-head').trim() === '0px'"),
             ("the server answered through the real route",
              "/Server search details|No more hits/.test(document.getElementById('server-line').textContent)"),
             ("the On this screen signpost shows",
