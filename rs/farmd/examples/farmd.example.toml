@@ -1,0 +1,69 @@
+# Example farmd configuration (schema v1, see HANDOFF_PLAN.md section 3.2).
+# All values below are placeholders; real deployments keep their pool, box,
+# and project files in their own repository and pass them to `farmd bootstrap`.
+schema_version = 1
+
+[pool]
+host = "farm.example.net"
+collector_port = 9618
+trust_domain = "farm.example.net"
+uid_domain = "farm.example.net"
+identity_template = "farm-{box}@farm.example.net"
+execute_image = "registry.example.net/farmd-execute@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+token_file = "~/.local/state/farmd/token"   # mode 600; never committed
+token_ttl_days = 30
+enrollment = "ssh"                          # "ssh" today; "request" once phase 7 exists
+
+[box]
+name = "linux-box-1"
+projects = ["consumer-a"]                   # strict allow-list; "any" is rejected
+cpus = 4
+mem_mb = 8192
+disk_gb = 50
+gpu_allowed = false
+scratch_dir = "~/.local/state/farmd/scratch"
+
+[governor]
+log_only = true                             # decide and log, change nothing initially
+kill_mode = "dryrun"                        # "live" only after audit + per-job isolation (phase 3)
+listen = "127.0.0.1:47811"
+poll_ms = 200
+idle_threshold_s = 300
+helper_expected = false                     # true where a desktop-presence signal must exist
+helper_stale_s = 10
+desktop_cpu_pct = 50
+gaming_cpu_pct = 10
+gpu_demand_pct = 25
+gpu_demand_mb = 3072
+cpu_demand_pct = 25
+free_ram_min_mb = 4096
+restore_after_s = 30
+vacate_grace_s = 3
+memory_max = "25%"
+memory_high_pct = 80                        # swap is always 0 and is not configurable
+ci_slice = "farm-ci.slice"                  # optional: where this box's CI runners live
+ci_idle_procs = 3
+report_tz = "UTC"
+
+[[busy_hooks]]
+name = "local-queue"
+cmd = "/path/to/consumer/hooks/busy-check.sh"  # exit 0 + reason on stdout = busy
+interval_ms = 1000
+timeout_ms = 500
+
+[benchmark]
+reference_score = 0                         # set once from reference host; 0 = uncalibrated
+min_multiplier = 1.0                        # a fast box never shrinks a timeout
+max_multiplier = 10.0                       # slower than this: flag box, refuse registration
+ad_attr = "FarmSpeedMultiplier"
+
+[projects.consumer-a]
+quota_share = 0.75
+submit_owner = "consumer_a"
+env_aliases = { FARMD_SPEED_MULTIPLIER = "CONSUMER_SPEED_MULTIPLIER" }
+
+[projects.consumer-a.jobs.backfill-worker]
+class = "backfill"
+script = "jobs/backfill-worker.sh"
+max_retries = 5
+mounts = ["/path/to/repo:/farm/repo:ro", "/path/to/out:/farm/out"]

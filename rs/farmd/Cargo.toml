@@ -1,0 +1,14 @@
+[package]
+name = "farm"
+version = "0.1.0"
+edition = "2021"
+description = "Generic per-box farm governor: local use first, backfill second"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+
+[profile.release]
+opt-level = 2
+
+# Standalone crate for the initial hand-off commit; Phase 0 adopts it into rs/Cargo.toml.
+[workspace]

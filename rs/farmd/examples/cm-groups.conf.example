@@ -1,0 +1,21 @@
+# Example server fragment for multi-project fair share:
+# /etc/condor/config.d/60-farm-groups.conf on the central manager.
+# Replace consumer_a / consumer_b and shares with your projects.
+GROUP_NAMES = group_consumer_a, group_consumer_b
+GROUP_QUOTA_DYNAMIC_group_consumer_a = 0.75
+GROUP_QUOTA_DYNAMIC_group_consumer_b = 0.25
+GROUP_ACCEPT_SURPLUS = True
+# The submit point stamps project and group from the submitting Unix user, overwriting the job's own.
+JOB_TRANSFORM_NAMES = $(JOB_TRANSFORM_NAMES) FarmConsumerA FarmConsumerB
+JOB_TRANSFORM_FarmConsumerA @=end
+   REQUIREMENTS Owner == "consumer_a"
+   SET FarmProject "consumer-a"
+   SET AcctGroup "group_consumer_a"
+   SET AccountingGroup "group_consumer_a.consumer_a"
+@end
+JOB_TRANSFORM_FarmConsumerB @=end
+   REQUIREMENTS Owner == "consumer_b"
+   SET FarmProject "consumer-b"
+   SET AcctGroup "group_consumer_b"
+   SET AccountingGroup "group_consumer_b.consumer_b"
+@end

@@ -1,0 +1,60 @@
+# farm execute node, user-level (no root), outbound only. @FARM_HOME@ is filled by the installer.
+# The worker token lives in ~/.condor/tokens.d and is never committed or logged.
+RELEASE_DIR = @FARM_HOME@/.local/share/farm/condor
+LOCAL_DIR = @FARM_HOME@/.local/state/farm/condor
+LOG = $(LOCAL_DIR)/log
+SPOOL = $(LOCAL_DIR)/spool
+EXECUTE = $(LOCAL_DIR)/execute
+LOCK = $(LOCAL_DIR)/lock
+RUN = $(LOCAL_DIR)/run
+CONDOR_HOST = @CONDOR_HOST@
+COLLECTOR_HOST = $(CONDOR_HOST):9618
+TRUST_DOMAIN = @TRUST_DOMAIN@
+UID_DOMAIN = @UID_DOMAIN@
+DAEMON_LIST = MASTER, STARTD
+# Behind NAT: register with the connection broker; never needs an inbound port.
+CCB_ADDRESS = $(COLLECTOR_HOST)
+PRIVATE_NETWORK_NAME = @BOX@
+USE_SHARED_PORT = False
+SEC_DEFAULT_AUTHENTICATION_METHODS = FS, IDTOKENS
+SEC_CLIENT_AUTHENTICATION_METHODS = FS, IDTOKENS
+SEC_DEFAULT_ENCRYPTION = REQUIRED
+SEC_DEFAULT_INTEGRITY = REQUIRED
+# Only the farm governor (farmd) caps and kills; HTCondor does not manage cgroups here.
+BASE_CGROUP =
+CGROUP_MEMORY_LIMIT_POLICY = none
+# One static slot to start.
+NUM_SLOTS = 1
+NUM_SLOTS_TYPE_1 = 1
+SLOT_TYPE_1 = cpus=@CPUS@, memory=@MEM_MB@
+SLOT_TYPE_1_PARTITIONABLE = False
+# This box's project allow-list (written by `farm join --projects`).
+FarmProjects = "@PROJECTS@"
+FarmBox = "@BOX@"
+STARTD_ATTRS = $(STARTD_ATTRS) FarmProjects FarmBox
+START = TARGET.FarmProject isnt undefined && stringListMember(TARGET.FarmProject, MY.FarmProjects)
+SUSPEND = False
+KILL = False
+WANT_SUSPEND = False
+WANT_VACATE = False
+# Governor seam: farmd's decision, re-read every 2 s. No new job unless backfill is
+# allowed; a running job is evicted at once (no retirement, no vacate grace) when it
+# is not. farmd's own kill of farm-htc jobs is the backstop (TODO).
+STARTD_CRON_JOBLIST = $(STARTD_CRON_JOBLIST) FARMLEVEL
+STARTD_CRON_FARMLEVEL_EXECUTABLE = @FARM_HOME@/.local/share/farm/farm-level-probe.sh
+STARTD_CRON_FARMLEVEL_PERIOD = 1s
+STARTD_CRON_FARMLEVEL_MODE = Periodic
+START = ($(START)) && (MY.FarmBackfillAllowed =?= true)
+# DRY-RUN (owner, December 7, 2026): HTCondor never evicts. When farmd says no, the slot only
+# refuses NEW jobs (START); farmd logs "WOULD kill htc" for a running one. Eviction returns only
+# with kill_mode = live, and then only for jobs HTCondor itself started.
+PREEMPT = False
+WANT_VACATE = False
+MAXJOBRETIREMENTTIME = 0
+MACHINEMAXVACATETIME = 0
+# Every job runs in farm-htc.service/jobs (see htc-job-wrapper.sh); farmd kills that cgroup as the backstop.
+USER_JOB_WRAPPER = @FARM_HOME@/.local/share/farm/htc-job-wrapper.sh
+# Re-evaluate the slot policy every second (default 5 s) so eviction follows farmd quickly.
+POLLING_INTERVAL = 1
+# Send the slot ad every 10 s (default 300 s) so the server sees farmd decisions quickly.
+UPDATE_INTERVAL = 10

@@ -1,0 +1,20 @@
+# Example farm central manager + submit point config (replace farm.example.net with your pool host).
+# No secrets here: the IDTOKENS signing key lives only in /etc/condor/passwords.d/POOL on the server.
+use ROLE : CentralManager
+use ROLE : Submit
+CONDOR_HOST = farm.example.net
+COLLECTOR_HOST = $(CONDOR_HOST):9618
+TRUST_DOMAIN = farm.example.net
+UID_DOMAIN = farm.example.net
+# One public port (shared port 9618); the collector is also the connection broker
+# (CCB) for execute boxes behind NAT, which only dial out.
+USE_SHARED_PORT = True
+# Only token-authenticated farm workers may advertise a slot.
+ALLOW_ADVERTISE_STARTD = farm-*@farm.example.net
+# Small central manager: 2 cores, 4 GB.
+NEGOTIATOR_INTERVAL = 10
+SCHEDD_INTERVAL = 30
+# IDTOKENS for remote connections, FS for local admin; nothing else.
+SEC_DEFAULT_AUTHENTICATION_METHODS = FS, IDTOKENS
+SEC_CLIENT_AUTHENTICATION_METHODS = FS, IDTOKENS
+ALLOW_ADVERTISE_MASTER = $(ALLOW_ADVERTISE_MASTER) farm-*@farm.example.net
