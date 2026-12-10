@@ -25,6 +25,8 @@ Side and counts take the same miss branch as every page read: dated empty or pen
 - Load-invariant tests: cold Side and counts with the provider held answer dated before release, exactly one behind read, and the thread-list event fills the list after release.
 - Client tests: a dated empty page or delta preserves known envelope facts and cover.
 
-# Implementation
+# Notes
+
+## Implementation
 
 Implemented as designed, uncommitted at the time of writing: the fails-fast skip around the miss branch is removed (fail-fast still paces the behind read and any residual no-answer path), and the client fold treats dated absent or false envelope facts as unknown.

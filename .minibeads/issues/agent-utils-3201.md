@@ -25,6 +25,8 @@ Found by the #2843 decoupling re-audit (R4). Kept directory pages existed (#2963
 - Load-invariant tests: gated Slack listing and naming, a gap after a kept prefix and an exact cursor a changed chain no longer reaches, a gated bridge cold/stale/denied, any-age retention, the router not skipping a pending provider, and the real route held in state_sync.
 - Client tests: pending fills with identical URLs, prefix replaced, no auto-continue burn, timers stop on close/new search/reset, the limit offers Try again for the stored request, dated-complete unpolled.
 
-# Implementation
+# Notes
+
+## Implementation
 
 Implemented as designed, uncommitted at the time of writing.

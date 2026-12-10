@@ -27,6 +27,8 @@ Residuals, named: the page is asked before the oldest held row's own id, as the 
 - Load-invariant tests with the provider held: a truncated thread answers its held 99 pending before release, a repeat starts no second read, released pages grow it durably to 198 then the whole 211, a failure blocks with no new read, and an empty copy is pending at once.
 - Client tests: one timed retry at a time on the named schedule, the bound usable at once, an edited bound and the record kept, and the cap stopping with honest words.
 
-# Implementation
+# Notes
+
+## Implementation
 
 Implemented as designed, uncommitted at the time of writing.

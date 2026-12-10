@@ -25,6 +25,8 @@ The landed poll is deleted. A newest, unclassified, dated page answers 200 at on
 - Load-invariant tests with the provider held and a 60s fallback: a cold day is pending before release then reads its chunks, an ordinary thread is 404 once its page lands, a held before step is 404 at once, and dated held ordinary rows are pending with every row cleared.
 - Client tests: the interval retry while not following, the landed cursor adopted and the target reached, the cap, and a 404 shown once.
 
-# Implementation
+# Notes
+
+## Implementation
 
 Implemented as designed, uncommitted at the time of writing.

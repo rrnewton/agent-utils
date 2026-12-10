@@ -24,6 +24,8 @@ The sink classifies instead of declining: no copy, a failed copy read, an unrout
 
 - Load-invariant tests with the provider held: no-copy timeline and page newest (the landed page still found past the ordinary landed window), a bridge thread list by event, an untagged HTTP read, and search served labelled while re-proving with suspended and mismatched still refused.
 
-# Implementation
+# Notes
+
+## Implementation
 
 Implemented as designed, uncommitted at the time of writing. A sink with no copy subsystem expected at all (no lifecycle started and no cache ever installed, a test or tool state) keeps the in-band path rather than claiming a copy failed.
