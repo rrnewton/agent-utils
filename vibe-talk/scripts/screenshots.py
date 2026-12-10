@@ -970,8 +970,10 @@ STUB_JS = r"""
   };
 
   // Put one message on the live stream, exactly as src/live.rs frames one. `replyTo`, when given,
-  // is the id of the message it answers (`#228 reply-visible`).
-  window.__channelSays = (id, author, content, selfPosted, replyTo, authorId, replayed) => {
+  // is the id of the message it answers (`#228 reply-visible`). `contentHtml`, when given, is the
+  // rendered body live.rs fills before framing (`content_html`): without it the page rightly draws
+  // the bare text, so a scene about drawn hyperlinks must carry it, as the real stream does.
+  window.__channelSays = (id, author, content, selfPosted, replyTo, authorId, replayed, contentHtml) => {
     if (!__liveController) return false;
     const message = {
       id: String(id),
@@ -983,6 +985,7 @@ STUB_JS = r"""
       spoken_time: "07:04:00 PDT",
       reply_to: replyTo ? String(replyTo) : null,
       content,
+      content_html: contentHtml || "",
     };
     const frame =
       "id: " +
@@ -2950,24 +2953,43 @@ def _act_search_close(driver: Driver) -> None:
     driver.settle(300)
 
 
+def _server_anchor(href: str, label: str) -> str:
+    """A link as the server renders one into `content_html`: label, address in the title."""
+    return (f'<a href="{href}" title="{href}" target="_blank" rel="noopener noreferrer nofollow">'
+            f"{label}</a>")
+
+
 def _act_links_filter(driver: Driver) -> None:
-    """`#211 link-filter`: the Links filter on over the channel, each row's links one per line.
+    """`#211 link-filter`: Links on over the channel, whole messages and its menu under the button.
 
-    The seeded backlog holds no links, so one message with two arrives on the stream first, in the
-    two forms whose drawing only a browser can judge: a Markdown link, which shows its NAME, and a
-    bare address longer than a phone is wide, which is cut short on screen with its href whole.
-    Then the bar opens and Links is turned on by a real click, beside Pinned and the glass.
-
-    `#212 link-filter`: the message names a GitHub pull request too, so the kinds of link that come
-    up under Links have something to count — and, in `38-link-kinds-off`, something to hide.
+    The seeded backlog holds no links, so one linked message arrives on the stream first: a
+    Markdown link showing its NAME, a GitHub pull request, and a bare address longer than a phone
+    is wide, carrying the rendered body the real stream fills (the pull request under its short
+    label, `src/link_labels.rs`; the long address, on no labelled host, whole). A linkless
+    message from another author stands beside it as the control Links must hide. A real click on
+    Links keeps the linked message WHOLE (the kinds never gate this) and pops the menu open under
+    the button, "URLs only" unchecked and "Include link text" disabled under it. The pull
+    request gives `38-link-kinds-off` something to count and hide once URLs only is on.
     """
     _act_open_channel(driver)
     driver.js(
+        "window.__channelSays('9990000000000000210', 'ada', "
+        "'no address in this one, just words about the shard', false, null, '2000000000000000100')"
+    )
+    long_url = ("https://example.com/logs/nightly-integration-shard-nightly-integration-shard-"
+                "nightly-integration-shard/summary.html")
+    text = ("the change is [the diff](https://example.com/diff/42), reviewed in "
+            f"https://github.com/example/project/pull/42, and the full log is at {long_url}")
+    html = (f"<p>the change is {_server_anchor('https://example.com/diff/42', 'the diff')}, "
+            "reviewed in "
+            f"{_server_anchor('https://github.com/example/project/pull/42', 'project#42')}, "
+            f"and the full log is at {_server_anchor(long_url, long_url)}</p>\n")
+    driver.js(
         "window.__channelSays('9990000000000000211', 'claude-integ', "
-        "'the change is [the diff](https://example.com/diff/42), reviewed in "
-        "https://github.com/example/project/pull/42, and the full log is at "
-        "https://example.com/logs/nightly-integration-shard-nightly-integration-shard-"
-        "nightly-integration-shard/summary.html')"
+        + json.dumps(text)
+        + ", false, null, null, false, "
+        + json.dumps(html)
+        + ")"
     )
     driver.page.wait_for_function(
         "() => document.querySelector('#discord-log > li[data-id=\"9990000000000000211\"]') !== null",
@@ -2977,7 +2999,9 @@ def _act_links_filter(driver: Driver) -> None:
     driver.page.wait_for_function("() => window.__visible('links-filter')", timeout=5_000)
     driver.click("links-filter")
     driver.page.wait_for_function(
-        "() => document.querySelector('#discord-log > li[data-links-view=\"true\"]') !== null",
+        "() => { const row = document.querySelector('#discord-log > li[data-id=\"9990000000000000211\"]'); "
+        "return window.__visible('link-kinds') && row && !row.classList.contains('search-hidden') "
+        "&& !row.hasAttribute('data-links-view') && row.querySelector(':scope > .body') !== null; }",
         timeout=5_000,
     )
     driver.settle(300)
@@ -2987,9 +3011,9 @@ def _act_link_search_intern(driver: Driver) -> None:
     """`#1895 vibe-talk-link-search-semantics`: the owner's message shape, Links on, "intern" typed.
 
     A Slack `<url|label>` nested in a markdown `[label](url)` arrives on the
-    stream, then search opens, URL is tapped with nothing typed (the listing),
-    and "intern" — inside the longer word in both the address and the label —
-    keeps just that row, its links drawn.
+    stream, then search opens, Links is tapped with nothing typed, and "intern"
+    — inside the longer word in both the address and the label — keeps just that
+    row, whole: URLs only was never checked, so no raw link list replaces it.
     """
     _act_open_channel(driver)
     text = (
@@ -2998,9 +3022,18 @@ def _act_link_search_intern(driver: Driver) -> None:
         "…/ipfsmf-test-site-loader.html#…]"
         "(<https://interncache-all.example.test/manifold/flat/ipfsmf-test-site-loader.html#bafy>)"
     )
+    # The rendered body the real stream fills: the markdown link drawn under its label.
+    html = ("<p>Thanks. Give it a minute, then reload: "
+            + _server_anchor(
+                "https://interncache-all.example.test/manifold/flat/"
+                "ipfsmf-test-site-loader.html#bafy",
+                "interncache-all.example.test/manifold/…/ipfsmf-test-site-loader.html#…")
+            + "</p>\n")
     driver.js(
         "window.__channelSays('9990000000000000212', 'claude-integ', "
         + json.dumps(text)
+        + ", false, null, null, false, "
+        + json.dumps(html)
         + ")"
     )
     driver.page.wait_for_function(
@@ -3011,17 +3044,19 @@ def _act_link_search_intern(driver: Driver) -> None:
     driver.page.wait_for_function("() => window.__visible('links-filter')", timeout=5_000)
     driver.click("links-filter")
     driver.page.wait_for_function(
-        "() => document.querySelector('#discord-log > li[data-id=\"9990000000000000212\"]')"
-        ".getAttribute('data-links-view') === 'true'",
+        "() => { const row = document.querySelector('#discord-log > li[data-id=\"9990000000000000212\"]'); "
+        "return row && !row.classList.contains('search-hidden') && !row.hasAttribute('data-links-view'); }",
         timeout=5_000,
     )
     driver.page.fill("#search-field", "intern")
     driver.page.wait_for_function(
         "() => { const row = document.querySelector('#discord-log > li[data-id=\"9990000000000000212\"]'); "
         "return row && !row.classList.contains('search-hidden') "
-        "&& row.querySelector('.row-links > a') !== null; }",
+        "&& row.querySelector(':scope > .body a[href*=\"interncache\"]') !== null; }",
         timeout=5_000,
     )
+    # Not the "Searching the server…" moment, as 35 waits (`#2324`).
+    driver.page.wait_for_function(f"() => {SERVER_SEARCH_SETTLED_JS}", timeout=20_000)
     # The kept Discuss panel covers the list on a phone; this state is about
     # the row, so the panel closes and the row is brought into view.
     driver.js(
@@ -3034,15 +3069,47 @@ def _act_link_search_intern(driver: Driver) -> None:
 
 
 def _act_link_kinds_off(driver: Driver) -> None:
-    """`#212 link-filter`: the Links view with PRs turned off under the Links button.
+    """`#212 link-filter`: URLs only checked in the Links menu, then PRs turned off.
 
-    `37-links-filter`'s state, then a real click on PRs: the pull request leaves the row and the
-    design's own links stay, and the button reads as off.
+    `37-links-filter`'s state, then "URLs only" first — only then do the kind chips stand and the
+    row become its raw addresses — and a real click on PRs: the pull request leaves the row, the
+    other addresses stay, and the chip reads as off.
     """
     _act_links_filter(driver)
+    driver.click("links-urls-only")
+    driver.page.wait_for_function(
+        "() => document.getElementById('links-urls-only').checked "
+        "&& window.__visible('link-kind-chips') "
+        "&& document.querySelector('#discord-log > li[data-id=\"9990000000000000211\"]')"
+        ".getAttribute('data-links-view') === 'true'",
+        timeout=5_000,
+    )
     driver.click("link-kind-pr")
     driver.page.wait_for_function(
         "() => document.getElementById('link-kind-pr').getAttribute('aria-pressed') === 'false'",
+        timeout=5_000,
+    )
+    driver.settle(300)
+
+
+def _act_search_dates_one_bound(driver: Driver) -> None:
+    """The Dates panel with Between given only its last day, explained before it is used.
+
+    Search opens, the calendar button opens the panel, and only the last-day box is filled
+    (2026-11-10, inside the harness's fixed November): filling it chooses Between itself. The
+    panel is photographed BEFORE "Use dates", so the picture is the choice and its preview —
+    the last day is inclusive, so the token and the sentence both name the day after it.
+    """
+    _act_open_channel(driver)
+    driver.click("search-toggle")
+    driver.page.wait_for_function("() => window.__visible('search-dates')", timeout=5_000)
+    driver.click("search-dates")
+    driver.page.wait_for_function("() => window.__visible('search-dates-panel')", timeout=5_000)
+    driver.page.fill("#search-dates-to", "2026-11-10")
+    driver.page.wait_for_function(
+        "() => document.getElementById('search-dates-between-mode').checked "
+        "&& window.__text('search-dates-preview') === "
+        "'All messages before 2026-11-11 \u00b7 Searches before:2026-11-11'",
         timeout=5_000,
     )
     driver.settle(300)
@@ -9953,67 +10020,79 @@ SCENES: tuple[Scene, ...] = (
     ),
     Scene(
         name="37-links-filter",
-        what="the Links filter on over the channel: only the rows with links, each its links alone",
+        what="the Links filter on over the channel: whole linked messages, its menu open under the button",
         act=_act_links_filter,
+        # The menu is the subject: settle_ui's status dismissal is an outside pointerdown and
+        # would put it away before the shutter.
+        keep_transient=True,
         expect=(
             ("the Discord pane is up", "window.__visible('pane-discord')"),
             (
-                # The toggle the owner asked for, where he asked for it: on, and immediately beside
-                # Pinned, which is immediately beside the glass, all on the one bar.
-                "Links reads as on, immediately left of Pinned, which is left of the glass",
+                "Links reads as on and expanded, immediately left of Labels, which is left of the glass",
                 "(() => { const l = document.getElementById('links-filter'); "
                 "const a = l.getBoundingClientRect(); "
                 "const p = document.getElementById('labels-button').getBoundingClientRect(); "
                 "const g = document.getElementById('search-toggle').getBoundingClientRect(); "
-                "return l.getAttribute('aria-pressed') === 'true' && a.width >= 44 "
+                "return l.getAttribute('aria-pressed') === 'true' "
+                "&& l.getAttribute('aria-expanded') === 'true' && a.width >= 44 "
                 "&& a.right <= p.left + 1 && p.left - a.right < 20 && p.right <= g.left + 1 "
                 "&& Math.abs((a.top + a.bottom) / 2 - (g.top + g.bottom) / 2) < 2; })()",
             ),
             (
-                # THE rendering claim. The page suite asserts the attribute and the rule that hides
-                # the text by it; whether the text is really gone from the pixels, past the fold's
-                # own display and the summary's, is a layout fact only a browser sees.
-                "only rows with links are drawn, and each draws its links instead of its text",
+                # THE rendering claim: Links alone strips nothing -- every drawn row keeps its
+                # body and no raw link list stands anywhere -- and it does filter: the seeded
+                # linkless control is hidden. Not "every drawn body holds an anchor": in Main a
+                # root may stand for a linked reply, its own body holding none, by design.
+                "drawn rows are whole with no link list anywhere, and the linkless control is hidden",
                 "(() => { const rows = [...document.querySelectorAll('#discord-log > li[data-id]')]"
                 ".filter((r) => r.offsetParent !== null); "
-                "return rows.length > 0 && rows.every((r) => r.getAttribute('data-links-view') === "
-                "'true' && r.querySelector(':scope > .body').offsetParent === null "
-                "&& r.querySelector('.row-links > a') !== null); })()",
+                "const seeded = document.querySelector('#discord-log > li[data-id=\"9990000000000000211\"]'); "
+                "const plain = document.querySelector('#discord-log > li[data-id=\"9990000000000000210\"]'); "
+                "return rows.length > 0 && rows.includes(seeded) "
+                "&& document.querySelector('[data-links-view], .row-links') === null "
+                "&& rows.every((r) => !r.hasAttribute('data-links-view') "
+                "&& r.querySelector('.row-links') === null "
+                "&& Boolean(r.querySelector(':scope > .body')) "
+                "&& r.querySelector(':scope > .body').offsetParent !== null) "
+                "&& Boolean(plain) && plain.offsetParent === null; })()",
             ),
             (
-                "the Markdown link shows its name, and opens in a new tab",
-                "[...document.querySelectorAll('.row-links > a')].some((a) => "
-                "a.textContent === 'the diff' && a.getAttribute('href') === "
-                "'https://example.com/diff/42' && a.target === '_blank')",
+                "the seeded message keeps its words round the Markdown link's name",
+                "(() => { const row = document.querySelector('#discord-log > li[data-id=\"9990000000000000211\"]'); "
+                "const a = [...row.querySelectorAll(':scope > .body a')]"
+                ".find((n) => n.textContent === 'the diff'); "
+                "return Boolean(a) && a.getAttribute('href') === 'https://example.com/diff/42' "
+                "&& row.textContent.includes('the change is') "
+                "&& row.textContent.includes('reviewed in') "
+                "&& row.textContent.includes('the full log is at'); })()",
             ),
             (
-                "the long address is cut short on screen, inside the screen, with its href whole",
-                "(() => { const a = [...document.querySelectorAll('.row-links > a')]"
+                "the long bare address stays inside the screen, with its href whole",
+                "(() => { const a = [...document.querySelectorAll('#discord-log > li[data-id=\"9990000000000000211\"] .body a')]"
                 ".find((n) => n.href.endsWith('/summary.html')); "
-                "return Boolean(a) && a.scrollWidth > a.clientWidth "
-                "&& a.getBoundingClientRect().right <= document.documentElement.clientWidth; })()",
+                "return Boolean(a) && a.getBoundingClientRect().left >= 0 "
+                "&& a.getBoundingClientRect().right <= document.documentElement.clientWidth + 1; })()",
             ),
             (
-                # `#212 link-filter`. The owner: "3 buttons to pop up under the link icon I just
-                # clicked ... named PRs Commits Actions and be toggled on by default" — and then
-                # `#266 link-filter-kinds`, "add Issues and Files and Other". The layout half only a
-                # browser has: below the bar, spanning the Links icon's middle, inside the screen and
-                # no wider than the bar, each a whole 44px target; the pull request counted, and the
-                # two documents beside it counted as Other. `#620 link-url-chip`: URL before them,
-                # off, a 44px target too.
-                "URL, then PRs, Commits, Actions, Issues, Files and Other hang under Links, the kinds all on and URL off, inside the screen, 44px each",
+                # The popover only a browser can place: under the bar, spanning Links' middle,
+                # inside the screen, its two checkboxes whole and stacked, the child disabled
+                # until URLs only, no kind chips and no old URL chip standing in this mode.
+                "the Links menu hangs under the button: URLs only unchecked, Include link text disabled, no chips",
                 "(() => { const row = document.getElementById('link-kinds'); "
                 "const r = row.getBoundingClientRect(); "
                 "const l = document.getElementById('links-filter').getBoundingClientRect(); "
                 "const bar = document.getElementById('search-float').getBoundingClientRect(); "
                 "const mid = (l.left + l.right) / 2; "
-                "const chips = [...row.querySelectorAll('button')]; "
-                "return window.__visible('link-kinds') "
-                "&& chips.map((c) => c.firstChild.textContent).join(' ') === 'URL PRs Commits Actions Issues Files Other' "
-                "&& chips.every((c, i) => c.getAttribute('aria-pressed') === (i === 0 ? 'false' : 'true') "
-                "&& c.getBoundingClientRect().width >= 44 && c.getBoundingClientRect().height >= 44) "
-                "&& window.__text('link-kind-pr-count') === '1' "
-                "&& window.__text('link-kind-other-count') === '2' "
+                "const urls = document.getElementById('links-urls-only'); "
+                "const text = document.getElementById('links-include-text'); "
+                "const u = urls.closest('label').getBoundingClientRect(); "
+                "const t = text.closest('label').getBoundingClientRect(); "
+                "return window.__visible('link-kinds') && document.getElementById('link-raw') === null "
+                "&& !urls.checked && !urls.disabled && !text.checked && text.disabled "
+                "&& urls.closest('label').textContent.trim() === 'URLs only' "
+                "&& text.closest('label').textContent.trim() === 'Include link text' "
+                "&& !window.__visible('link-kind-chips') "
+                "&& u.height >= 40 && t.height >= 40 && t.top >= u.bottom - 1 && t.left > u.left "
                 "&& r.top >= bar.bottom - 1 && r.left <= mid && r.right >= mid "
                 "&& r.width <= bar.width + 1 "
                 "&& r.left >= 0 && r.right <= document.documentElement.clientWidth; })()",
@@ -10022,13 +10101,25 @@ SCENES: tuple[Scene, ...] = (
     ),
     Scene(
         name="38-link-kinds-off",
-        what="the Links view with PRs turned off under the Links button: the pull request gone from its row",
+        what="URLs only checked in the Links menu with PRs turned off: raw addresses, the pull request gone",
         act=_act_link_kinds_off,
+        keep_transient=True,
         expect=(
             ("the Discord pane is up", "window.__visible('pane-discord')"),
             (
-                # Off says so by more than colour: struck through, on the panel at rest, beside the
-                # five that are still on.
+                "URLs only is checked, Include link text is enabled and unchecked, and the six kinds stand",
+                "(() => { const urls = document.getElementById('links-urls-only'); "
+                "const text = document.getElementById('links-include-text'); "
+                "const chips = [...document.querySelectorAll('#link-kind-chips button')]; "
+                "return window.__visible('link-kinds') && urls.checked && !text.checked && !text.disabled "
+                "&& window.__visible('link-kind-chips') "
+                "&& chips.map((c) => c.firstChild.textContent).join(' ') === 'PRs Commits Actions Issues Files Other' "
+                "&& chips.every((c) => c.getBoundingClientRect().height >= 44) "
+                "&& window.__text('link-kind-pr-count') === '1' "
+                "&& window.__text('link-kind-other-count') === '2'; })()",
+            ),
+            (
+                # Off says so by more than colour: struck through, beside the five that are still on.
                 "PRs reads as off and is struck through; the other five kinds are still on",
                 "(() => { const pr = document.getElementById('link-kind-pr'); "
                 "return pr.getAttribute('aria-pressed') === 'false' "
@@ -10038,15 +10129,25 @@ SCENES: tuple[Scene, ...] = (
                 "document.getElementById(id).getAttribute('aria-pressed') === 'true'); })()",
             ),
             (
-                # THE filtering claim: the row keeps its other links, and the pull request is not
-                # drawn anywhere on the list.
-                "the row keeps its other links and the pull request is drawn nowhere",
+                # THE filtering claim: the row is its raw addresses now, keeps the other two whole,
+                # and the pull request is not drawn anywhere on the list.
+                "the row is the other raw addresses and the pull request is drawn nowhere",
                 "(() => { const row = document.querySelector('#discord-log > li[data-id=\"9990000000000000211\"]'); "
-                "const hrefs = [...row.querySelectorAll('.row-links > a')].map((a) => a.getAttribute('href')); "
-                "return row.offsetParent !== null && hrefs.includes('https://example.com/diff/42') "
+                "const links = [...row.querySelectorAll('.row-links > a')]; "
+                "const hrefs = links.map((a) => a.getAttribute('href')); "
+                "return row.offsetParent !== null && row.getAttribute('data-links-view') === 'true' "
+                "&& links.every((a) => a.textContent === a.getAttribute('href')) "
+                "&& hrefs.includes('https://example.com/diff/42') "
                 "&& hrefs.some((h) => h.endsWith('/summary.html')) "
                 "&& ![...document.querySelectorAll('.row-links > a')].some((a) => "
                 "a.getAttribute('href').includes('/pull/') && a.offsetParent !== null); })()",
+            ),
+            (
+                "the menu is inside the screen, under the bar",
+                "(() => { const r = document.getElementById('link-kinds').getBoundingClientRect(); "
+                "const bar = document.getElementById('search-float').getBoundingClientRect(); "
+                "return r.top >= bar.bottom - 1 && r.left >= 0 "
+                "&& r.right <= document.documentElement.clientWidth && r.width <= bar.width + 1; })()",
             ),
             (
                 "the choice is kept on this device",
@@ -12025,17 +12126,19 @@ SCENES: tuple[Scene, ...] = (
     ),
     Scene(
         name="80-link-search-intern",
-        what="Links on and 'intern' typed: the nested Slack-in-markdown link's row stands, links drawn",
+        what="Links on and 'intern' typed: the nested Slack-in-markdown link's row stands whole",
         act=_act_link_search_intern,
         profiles=MATRIX_PROFILES,
         expect=(
             ("the Discord pane is up", "window.__visible('pane-discord')"),
             (
-                "the owner's row stands under Links and 'intern', its links drawn",
+                "the owner's row stands whole under Links and 'intern', no raw list in its place",
                 "(() => { const row = document.querySelector('#discord-log > li[data-id=\"9990000000000000212\"]'); "
                 "return Boolean(row) && !row.classList.contains('search-hidden') "
-                "&& row.getAttribute('data-links-view') === 'true' "
-                "&& [...row.querySelectorAll('.row-links > a')].some((a) => "
+                "&& !row.hasAttribute('data-links-view') && row.querySelector('.row-links') === null "
+                "&& row.querySelector(':scope > .body').offsetParent !== null "
+                "&& row.textContent.includes('Give it a minute') "
+                "&& [...row.querySelectorAll(':scope > .body a')].some((a) => "
                 "a.getAttribute('href').includes('interncache-all.example.test')); })()",
             ),
             ("no error banner is up", "!window.__visible('error-wrap')"),
@@ -13301,6 +13404,47 @@ SCENES: tuple[Scene, ...] = (
         ),
     ),
     Scene(
+        name="162-search-dates-one-bound",
+        what="the Dates panel: Any time, Last and Between only, Between's lone last day explained",
+        act=_act_search_dates_one_bound,
+        profiles=MATRIX_PROFILES,
+        keep_transient=True,
+        expect=(
+            ("the Discord pane is up", "window.__visible('pane-discord')"),
+            (
+                "three choices only -- Any time, Last, Between -- and Between is the chosen one",
+                "(() => { const modes = [...document.querySelectorAll('#search-dates-panel input[name=\"search-dates-mode\"]')]; "
+                "return modes.map((m) => m.value).join(' ') === 'any last between' "
+                "&& document.getElementById('search-dates-between-mode').checked "
+                "&& document.getElementById('search-dates').getAttribute('aria-expanded') === 'true'; })()",
+            ),
+            (
+                "only the last day is filled, and nothing has been written into the search yet",
+                "document.getElementById('search-dates-from').value === '' "
+                "&& document.getElementById('search-dates-to').value === '2026-11-10' "
+                "&& document.getElementById('search-field').value === ''",
+            ),
+            (
+                # The inclusive last day in words: the sentence names the token's own date, the
+                # day after the box, never "before 2026-11-10" over a before:2026-11-11 token.
+                "the preview explains the one bound before it searches it",
+                "window.__text('search-dates-preview') === "
+                "'All messages before 2026-11-11 \u00b7 Searches before:2026-11-11' "
+                "&& !window.__visible('search-dates-error')",
+            ),
+            (
+                "the panel hangs under the bar, whole inside the screen, its actions on it",
+                "(() => { const r = document.getElementById('search-dates-panel').getBoundingClientRect(); "
+                "const bar = document.getElementById('search-float').getBoundingClientRect(); "
+                "return window.__visible('search-dates-panel') && r.top >= bar.bottom - 1 "
+                "&& r.left >= 0 && r.right <= document.documentElement.clientWidth "
+                "&& r.bottom <= document.documentElement.clientHeight "
+                "&& window.__visible('search-dates-use') && window.__visible('search-dates-clear'); })()",
+            ),
+            ("no error banner is up", "!window.__visible('error-wrap')"),
+        ),
+    ),
+    Scene(
         name=SUMMARY_FAILED_STATE,
         what="summary mode when the summariser fails: the row says so quietly and keeps the message",
         act=_act_summary_failed,
@@ -14069,19 +14213,23 @@ def check_state_controls() -> list[str]:
         #   `getBoundingClientRect` — field, count and glass fit one row on a 375px phone. That is
         #     the only part of this feature no page suite can reach.
         "35-message-search": ("search-hidden", "mac runner", "getBoundingClientRect"),
-        # `#211 link-filter`. Pinned to THREE things, each separately deletable and each satisfied
-        # on its own by a filter that does not work:
-        #   `data-links-view` — every row on screen is showing its links and not its text. Pinned
-        #     to the toggle alone it would be green with the stylesheet rule deleted, which is a
-        #     list that says "links only" over the messages' whole text.
-        #   `the diff`        — a Markdown link shows its NAME, the owner's second request.
-        #   `scrollWidth`     — a long address is cut short inside the screen rather than run
-        #     off it, which no page suite can measure.
-        "37-links-filter": ("data-links-view", "the diff", "scrollWidth", "link-kinds"),
-        # `#212 link-filter`. Pinned to the button reading OFF and drawn so (`line-through`), to
-        # the pull request being drawn nowhere while the row keeps its other links (`/pull/`) —
-        # either alone is satisfied by a button that changes nothing — and to the choice being kept.
-        "38-link-kinds-off": ("line-through", "/pull/", "hidden-link-kinds"),
+        # `#211 link-filter`. Pinned to the whole message (`!r.hasAttribute('data-links-view')`
+        # with its body up: pinned to the toggle alone it would be green over the old raw listing),
+        # to the Markdown NAME among its words (`the diff`), and to the menu's own geometry and
+        # dependent checkbox (`links-include-text`, `getBoundingClientRect`), which no page suite
+        # can measure.
+        "37-links-filter": ("!r.hasAttribute('data-links-view')", "the diff", "links-include-text",
+                            "getBoundingClientRect", "link-kinds"),
+        # `#212 link-filter`. URLs only first (`links-urls-only`): pinned to PRs reading OFF and
+        # drawn so (`line-through`), to the pull request being drawn nowhere while the row keeps
+        # its other raw addresses (`/pull/`) — either alone is satisfied by a chip that changes
+        # nothing — and to the choice being kept.
+        "38-link-kinds-off": ("links-urls-only", "line-through", "/pull/", "hidden-link-kinds"),
+        # The Dates panel's one bound, in the token's own date (`All messages before 2026-11-11`
+        # over a box reading 2026-11-10), with three modes only (`any last between`) and the
+        # panel measured inside the screen.
+        "162-search-dates-one-bound": ("any last between", "All messages before 2026-11-11",
+                                       "search-dates-to", "getBoundingClientRect"),
         # `#49 cached-summaries`, the other half. Pinned to THREE independent things, because each
         # is separately deletable and each on its own is satisfiable by a defect:
         #   `textTransform`   — the label is really drawn quietly (`#564 message-summary-toggle`:

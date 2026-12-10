@@ -24,7 +24,7 @@ import { ACKNOWLEDGED, BASE_CSS, CHANNEL, CODER, COLLAPSE_OVER_CHARS, CSS, CSS_C
   discordSplitPost, shownIds, signIn, sourceConstant, splitPost, sseMessage, startTalking, statusText, storedPin,
   summaryText, tagged, tallChannel, tapArrow, tapKind, test, textOfRow, threadBadge, threadData,
   tokenValues, turnSummariesOn, twoColumnServer, twoColumns, typeAndPause, typingPaused, unreadSaid,
-  wavHeader, withLiveChannel } from "./fixture.mjs";
+  wavHeader, withLiveChannel, urlsOnly, includeLinkText } from "./fixture.mjs";
 
 // --- clearing the view ----------------------------------------------------------------------------
 
@@ -1533,8 +1533,16 @@ test("the Links view lists the links a rendered row draws, by the names it draws
       `<a href="https://example.com/raw" ${LINK_ATTRS}>https://example.com/raw</a></p>\n`,
   })]);
   await showLinks(page);
+  // Links alone keeps the whole row; the listing is URLs only's, raw addresses until link text
+  // is included, and then a name the row drew stands before its address. The refused one is in
+  // neither: it was never drawn as a link.
+  assert.deepStrictEqual(linkPairs(rows[0]), [], "Links alone stripped the rendered row to a list");
+  await urlsOnly(page);
   assert.deepStrictEqual(linkPairs(rows[0]),
-    [["the doc", "https://example.com/doc"], ["https://example.com/raw", "https://example.com/raw"]]);
+    [["https://example.com/doc", "https://example.com/doc"], ["https://example.com/raw", "https://example.com/raw"]]);
+  await includeLinkText(page);
+  assert.deepStrictEqual(linkPairs(rows[0]),
+    [["the doc — https://example.com/doc", "https://example.com/doc"], ["https://example.com/raw", "https://example.com/raw"]]);
 });
 
 test("a GitHub address the server drew with a short label is listed by that label, and its kind is still its address's", async () => {
@@ -1557,7 +1565,12 @@ test("a GitHub address the server drew with a short label is listed by that labe
   assert.equal(link.getAttribute("href"), pull, "the label moved the link");
   assert.equal(link.getAttribute("title"), pull, "a pointer resting on the label is not told the address");
   await showLinks(page);
-  assert.deepStrictEqual(linkPairs(rows[0]), [["widgets#12", pull], [doc, doc]]);
+  // The kinds and the listing are URLs only's: the raw address first, the server's label before
+  // it once link text is included.
+  await urlsOnly(page);
+  assert.deepStrictEqual(linkPairs(rows[0]), [[pull, pull], [doc, doc]]);
+  await includeLinkText(page);
+  assert.deepStrictEqual(linkPairs(rows[0]), [[`widgets#12 — ${pull}`, pull], [doc, doc]]);
   await tapKind(page, "pr");
   assert.deepStrictEqual(linkPairs(rows[0]), [[doc, doc]], "the PRs toggle read the label rather than the address");
 });
@@ -4385,6 +4398,11 @@ test("under the Links filter a row's reactions go with its text", async () => {
     message({ id: "100", content: "the design doc: https://docs.example.com/design", reactions: ACKNOWLEDGED }),
   ]);
   await showLinks(page);
+  // Links alone shows the whole message, reactions and all; URLs only takes the text, and the
+  // strip goes with it (the stylesheet above), the strip itself left in the row.
+  assert.equal(rows[0].getAttribute("data-links-view"), null, "Links alone stripped the row");
+  assert.ok(reactionStripOf(rows[0]), "Links alone took the reactions");
+  await urlsOnly(page);
   assert.equal(rows[0].getAttribute("data-links-view"), "true", "the row is not showing its links");
   assert.ok(reactionStripOf(rows[0]), "the strip was taken out of the row rather than hidden with the text");
 });

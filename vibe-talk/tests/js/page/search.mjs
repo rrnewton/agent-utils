@@ -667,20 +667,52 @@ test("`#249 search-highlight`: hits in code, in a link's words, a link's address
   const head = headOf(rows[3]);
   assert.deepStrictEqual(head.children.map((piece) => [piece.className, piece.text(), hitsIn({ children: [piece] }).length]),
     [["rh-tag", "engine-bot", 1], ["rh-title", "Engine check", 1], ["rh-time", "@9:05 AM ET", 0]]);
-  // Under Links, the links drawn in place of the text.
+  // Links alone keeps the whole message that holds a hyperlink, its marks and outline as they
+  // stood, and opens the menu with the kinds (and link text) waiting on URLs only.
   await page.el("links-filter").click();
   await page.settle();
+  assert.deepStrictEqual(rows.filter((li) => !li.hasClass("search-hidden")).map((li) => li.getAttribute("data-id")), ["2"],
+    "Links did not keep just the message holding a hyperlink");
+  assert.equal(rows[1].children.some((node) => node.className === "row-links"), false,
+    "Links alone stripped the message to a link list");
+  assert.ok(rowWords(rows[1]).includes("see the engine docs and this"), "Links alone did not show the whole message");
+  assert.deepStrictEqual(hitsIn(rows[1]), ["engine"], "Links alone lost the hit in a link's words");
+  assert.deepStrictEqual(anchors.map((a) => a.hasClass("search-hit-link")), [false, true],
+    "Links alone lost the outline of the link found by its address");
+  assert.deepStrictEqual(
+    [page.el("link-kinds").hidden, page.el("links-urls-only").checked,
+      page.el("links-include-text").disabled, page.el("link-kind-chips").hidden],
+    [false, false, true, true], "Links did not open its menu with the kinds waiting on URLs only");
+  // URLs only draws the addresses in place of the text: the address holding the word now says
+  // it, so it is marked there rather than outlined for a word nowhere on screen.
+  await page.el("links-urls-only").setChecked(true);
+  await page.settle();
+  assert.deepStrictEqual([page.el("links-include-text").disabled, page.el("link-kind-chips").hidden], [false, false],
+    "URLs only did not free link text and stand the kinds");
   const list = rows[1].children.find((node) => node.className === "row-links");
+  assert.ok(list, "URLs only drew no link list");
+  assert.deepStrictEqual(list.children.map((node) => node.text()),
+    ["https://example.com/manual", "https://example.com/engine"], "URLs only listed more than the addresses");
   assert.deepStrictEqual(list.descendants().filter((node) => node.tagName === "mark").map((node) => node.text()), ["engine"],
-    "a hit in the Links view's list is not marked");
-  assert.ok(list.children[1].hasClass("search-hit-link"), "the Links view does not outline the link found by its address");
+    "a hit in the URLs-only list is not marked");
+  assert.deepStrictEqual(list.children.map((node) => node.hasClass("search-hit-link")), [false, false],
+    "an address drawn whole was outlined as though its word were nowhere on screen");
+  // Including link text draws each name beside its address, and both hits are marked.
+  await page.el("links-include-text").setChecked(true);
+  await page.settle();
+  const named = rows[1].children.find((node) => node.className === "row-links");
+  assert.deepStrictEqual(named.children.map((node) => node.text()),
+    ["the engine docs — https://example.com/manual", "this — https://example.com/engine"],
+    "Include link text did not draw the names beside the addresses");
+  assert.deepStrictEqual(named.descendants().filter((node) => node.tagName === "mark").map((node) => node.text()),
+    ["engine", "engine"], "a hit in a name or an address is not marked once link text is included");
   await page.el("search-toggle").click();
   await page.settle();
   assert.equal(author.getAttribute("data-search-hit"), null, "the author stayed lit after the search");
   assert.deepStrictEqual(anchors.map((a) => a.hasClass("search-hit-link")), [false, false]);
 });
 
-test("`#1895 vibe-talk-link-search-semantics`: under Links the query reads link addresses and names, and Links alone lists the links", async () => {
+test("`#1895 vibe-talk-link-search-semantics`: Links keeps whole messages holding a hyperlink, and URLs only reads addresses, then names when included", async () => {
   const page = newPage();
   await signIn(page);
   // The owner's shape: a Slack `<url|label>` nested in a markdown `[label](url)`, its address and
@@ -695,17 +727,62 @@ test("`#1895 vibe-talk-link-search-semantics`: under Links the query reads link 
     message({ id: "3", content: "no links in this one" }),
   ]);
   const shown = () => rows.filter((li) => !li.hasClass("search-hidden")).map((li) => li.getAttribute("data-id"));
+  const listOf = (li) => li.children.find((node) => node.className === "row-links");
+  const ask = async (query) => { await page.el("search-field").setValue(query); await page.settle(); };
   await search(page, "");
   await page.el("links-filter").click();
   await page.settle();
-  assert.deepStrictEqual(shown(), ["1", "2"], "Links with no query did not list just the messages holding a link");
-  assert.ok(rows[0].children.some((node) => node.className === "row-links"), "the listed row drew no link list");
-  await page.el("search-field").setValue("INTERN");
-  await page.settle();
+  // The click itself: whole messages with any hyperlink, the menu open over them, no list drawn
+  // and the kinds not standing yet.
+  assert.deepStrictEqual(shown(), ["1", "2"], "Links with no query did not keep just the messages holding a hyperlink");
+  assert.deepStrictEqual(rows.map((li) => Boolean(listOf(li))), [false, false, false],
+    "Links alone stripped a message to a link list");
+  assert.ok(rowWords(rows[0]).includes("Thanks. Give it a minute, then reload:"), "Links alone did not show the whole message");
+  assert.ok(rowWords(rows[1]).includes("before Friday"), "Links alone did not show the words around a link");
+  assert.deepStrictEqual(
+    [page.el("link-kinds").hidden, page.el("links-urls-only").checked,
+      page.el("links-include-text").disabled, page.el("link-kind-chips").hidden],
+    [false, false, true, true], "Links did not open its menu with the kinds waiting on URLs only");
+  // The query still reads the whole message the hyperlink is in: its address, a word held only
+  // in a link's name, and plain words around the link alike.
+  await ask("INTERN");
   assert.deepStrictEqual(shown(), ["1"], "Links did not find the word inside the nested link's address");
-  await page.el("search-field").setValue("quarterly");
-  await page.settle();
+  await ask("quarterly");
   assert.deepStrictEqual(shown(), ["2"], "Links did not find a word held only in a link's name");
+  await ask("Friday");
+  assert.deepStrictEqual(shown(), ["2"], "Links did not find a plain word of a message holding a hyperlink");
+  await ask("links in this");
+  assert.deepStrictEqual(shown(), [], "a message with no hyperlink matched under Links");
+  // URLs only: word and phrase leaves read the addresses alone, the list stands in place of the
+  // text, and an operator composes with the address rather than a link term rescuing the row.
+  await ask("Friday");
+  await page.el("links-urls-only").setChecked(true);
+  await page.settle();
+  assert.deepStrictEqual(shown(), [], "URLs only still read the words around a link");
+  assert.deepStrictEqual([page.el("links-include-text").disabled, page.el("link-kind-chips").hidden], [false, false],
+    "URLs only did not free link text and stand the kinds");
+  await ask("INTERN");
+  assert.deepStrictEqual(shown(), ["1"], "URLs only did not find the word inside the nested link's address");
+  assert.ok(listOf(rows[0]), "the URLs-only row drew no link list");
+  assert.ok(listOf(rows[0]).children.every((node) => node.text() === node.getAttribute("href")),
+    "URLs only listed more than the addresses");
+  assert.ok(listOf(rows[0]).text().includes("interncache-all.example.test"), "the URLs-only list left the address out");
+  await ask("intern -interncache");
+  assert.deepStrictEqual(shown(), [], "a negated word was bypassed by a link-term rescue");
+  await ask("quarterly");
+  assert.deepStrictEqual(shown(), [], "URLs only read a word held only in a link's name");
+  await ask("\"quarterly plan\"");
+  assert.deepStrictEqual(shown(), [], "URLs only read a phrase held only in a link's name");
+  // Including link text reads the names beside the addresses — still not the words around them.
+  await page.el("links-include-text").setChecked(true);
+  await page.settle();
+  assert.deepStrictEqual(shown(), ["2"], "Include link text did not find the phrase in a link's name");
+  assert.ok(listOf(rows[1]), "the row found by its link's name drew no link list");
+  assert.ok(listOf(rows[1]).text().includes("https://example.test/x"), "the list with link text left the address out");
+  await ask("Friday");
+  assert.deepStrictEqual(shown(), [], "Include link text read the words around a link");
+  await ask("quarterly");
+  assert.deepStrictEqual(shown(), ["2"], "Include link text did not find a word held only in a link's name");
   await page.el("links-filter").click();
   await page.settle();
   assert.deepStrictEqual(shown(), ["2"], "with Links off the name's word is no longer found");
@@ -732,10 +809,29 @@ test("`#1895 vibe-talk-link-search-semantics`: cards are chosen by their threads
   await page.settle();
   assert.deepStrictEqual(shownCards(), ["spaces/A/threads/another"],
     "Links with no query did not narrow the cards to the thread holding a link");
+  assert.equal(page.el("link-kinds").hidden, false, "Links did not open its menu over the cards");
   await page.el("search-field").setValue("intern");
   await page.settle();
   assert.deepStrictEqual(shownCards(), ["spaces/A/threads/another"],
     "Links did not find the card whose reply's link holds the word");
+  // By default the query reads the whole message the hyperlink is in, reply and all: "answer"
+  // is in both replies, but only one reply holds a hyperlink.
+  await page.el("search-field").setValue("answer");
+  await page.settle();
+  assert.deepStrictEqual(shownCards(), ["spaces/A/threads/another"],
+    "Links did not find the card by a plain word of the reply holding the hyperlink, alone");
+  // URLs only scopes the cards the same way: the plain word goes, the address stays, and a
+  // negated word is not rescued by the link term.
+  await page.el("links-urls-only").setChecked(true);
+  await page.settle();
+  assert.deepStrictEqual(shownCards(), [], "URLs only still chose a card by the words around a link");
+  await page.el("search-field").setValue("intern");
+  await page.settle();
+  assert.deepStrictEqual(shownCards(), ["spaces/A/threads/another"],
+    "URLs only did not find the card whose reply's address holds the word");
+  await page.el("search-field").setValue("intern -interncache");
+  await page.settle();
+  assert.deepStrictEqual(shownCards(), [], "a negated word was bypassed by a link-term rescue over the cards");
   await page.el("search-field").setValue("quarterly");
   await page.settle();
   assert.deepStrictEqual(shownCards(), [], "a word in no thread's link left a card standing");
@@ -818,7 +914,7 @@ test("`#249 search-highlight`: a folded message whose hit is past its fold says 
   assert.match(excerptOf(rows[2]).text(), /\+2 more$/, `the line does not say how many more: ${excerptOf(rows[2]).text()}`);
   // A message too short to fold has no line.
   assert.equal(excerptOf(rows[3]), undefined);
-  // Under Links the row shows its links, and the line goes with its text; cleared, it goes.
+  // Under URLs only the row shows its links, and the line goes with its text; cleared, it goes.
   assert.match(cssBlock('.messages li[data-links-view="true"] > .search-excerpt'), /display:\s*none !important/);
   await page.el("search-field").setValue("");
   assert.equal(excerptOf(rows[0]), undefined, "the line outlived the search");
@@ -3804,11 +3900,24 @@ test("`#2425`: the calendar stands on the open bar over the channel, the hint sh
   assert.match(HTML_CODE, /<button id="search-dates"[^>]*aria-haspopup="dialog"[^>]*aria-controls="search-dates-panel"/);
   assert.match(HTML_CODE, /id="search-field"[^>]*aria-label="[^"]*after: and before: take a date[^"]*"[^>]*aria-describedby="search-date-hint"/);
   assert.match(HTML_CODE, /<div id="search-dates-panel" role="dialog"/);
+  // Any time / Last / Between only: Since and Before are Between with one bound, so their rows
+  // (and ids) are gone. On main this reads ["any", "last", "since", "before", "between"].
+  assert.deepStrictEqual(
+    [...HTML_CODE.matchAll(/name="search-dates-mode" value="([^"]+)"/g)].map((match) => match[1]),
+    ["any", "last", "between"], "the Dates panel still offers a Since or Before row");
+  assert.doesNotMatch(HTML_CODE, /id="search-dates-(since|before)/);
+  assert.match(HTML_CODE, /id="search-dates-from"[^>]*aria-label="Between, first day \(optional\)"/);
+  assert.match(HTML_CODE, /id="search-dates-to"[^>]*aria-label="Between, last day \(optional\)"/);
 
   await openDates(page);
   assert.equal(datesOpen(page), true, "the calendar opened no panel");
   assert.equal(button.getAttribute("aria-expanded"), "true");
   assert.equal(page.el("search-dates-any").checked, true, "with no date standing the panel says Any time");
+  // Both bounds empty is still refused, with its words.
+  await page.el("search-dates-from").setValue("");
+  assert.equal(page.el("search-dates-between-mode").checked, true);
+  assert.equal(page.el("search-dates-error").textContent, "Choose a first or last day");
+  assert.equal(page.el("search-dates-preview").textContent, "");
   await page.el("search-dates-k7").click();
   assert.equal(page.el("search-dates-last").checked, true, "a K chip did not choose Last");
   assert.equal(page.el("search-dates-k7").getAttribute("aria-pressed"), "true");
@@ -3831,8 +3940,13 @@ test("`#2425`: the calendar stands on the open bar over the channel, the hint sh
 
   // Clear takes the date out and the calendar goes quiet again.
   await openDates(page);
-  assert.equal(page.el("search-dates-since-mode").checked, true, "reopening blanked the standing date");
-  assert.equal(page.el("search-dates-since").value, "2026-08-12");
+  // A lone absolute after:F pre-fills Between's first day (last empty), and the preview says
+  // what one bound means.
+  assert.equal(page.el("search-dates-between-mode").checked, true, "reopening blanked the standing date");
+  assert.equal(page.el("search-dates-from").value, "2026-08-12");
+  assert.equal(page.el("search-dates-to").value, "");
+  assert.equal(page.el("search-dates-preview").textContent,
+    "All messages from 2026-08-12 (on or after) · Searches after:2026-08-12");
   await page.el("search-dates-clear").click();
   await page.settle();
   assert.equal(page.el("search-field").value, "");
@@ -3959,9 +4073,14 @@ test("`#2425`: the panel replaces only the dates it owns, keeps every other word
   // The latest plain after: is the one that holds; the OR'd, negated and quoted ones are not the calendar's.
   assert.equal(button.getAttribute("aria-label"), "Dates: since Aug 10, 2026");
   await openDates(page);
-  assert.equal(page.el("search-dates-since").value, "2026-08-10", "the panel did not pre-fill the standing date");
+  assert.equal(page.el("search-dates-between-mode").checked, true, "a lone absolute after: did not pre-fill Between");
+  assert.equal(page.el("search-dates-from").value, "2026-08-10", "the panel did not pre-fill the standing date");
+  assert.equal(page.el("search-dates-to").value, "");
   await page.el("search-dates-from").setValue("2026-08-11");
   assert.equal(page.el("search-dates-between-mode").checked, true, "a Between box did not choose Between");
+  assert.equal(page.el("search-dates-preview").textContent,
+    "All messages from 2026-08-11 (on or after) · Searches after:2026-08-11",
+    "a lone first day is not explained in the preview");
   await page.el("search-dates-to").setValue("2026-08-15");
   assert.equal(page.el("search-dates-preview").textContent, "Searches after:2026-08-11 before:2026-08-16");
   await useDates(page);
@@ -3976,15 +4095,31 @@ test("`#2425`: the panel replaces only the dates it owns, keeps every other word
   assert.equal(page.el("search-dates-from").value, "2026-08-11", "reopening blanked the range");
   assert.equal(page.el("search-dates-to").value, "2026-08-15");
   await page.el("search-dates-from").setValue("");
+  // The last day (15th) is inclusive and the token is before:16th, so the words name the 16th.
+  assert.equal(page.el("search-dates-preview").textContent,
+    "All messages before 2026-08-16 · Searches before:2026-08-16",
+    "a lone last day is not explained with the token's date");
   await useDates(page);
   assert.equal(page.el("search-field").value,
     "deploy \"after:2026-08-02\" x OR after:2026-08-05 -before:2026-07-01 before:2026-08-16");
   assert.equal(button.getAttribute("aria-label"), "Dates: before Aug 16, 2026");
 
+  // A lone before:B pre-fills Between's inclusive last day B-1 (not B), and using the panel
+  // unchanged writes before:B back exactly: no day gained or lost by reopening.
+  await openDates(page);
+  assert.equal(page.el("search-dates-between-mode").checked, true, "a lone before: did not pre-fill Between");
+  assert.equal(page.el("search-dates-from").value, "");
+  assert.equal(page.el("search-dates-to").value, "2026-08-15", "before:2026-08-16 pre-filled a last day other than the 15th");
+  assert.equal(page.el("search-dates-preview").textContent, "All messages before 2026-08-16 · Searches before:2026-08-16");
+  await useDates(page);
+  assert.equal(page.el("search-field").value,
+    "deploy \"after:2026-08-02\" x OR after:2026-08-05 -before:2026-07-01 before:2026-08-16",
+    "reopening and using a lone before: unchanged moved it by a day");
+
   // A day that is not one is refused in the panel, with its words; the text is untouched.
   await openDates(page);
-  await page.el("search-dates-since").setValue("2026-02-30");
-  assert.equal(page.el("search-dates-since-mode").checked, true);
+  await page.el("search-dates-from").setValue("2026-02-30");
+  assert.equal(page.el("search-dates-between-mode").checked, true);
   await useDates(page);
   assert.equal(datesOpen(page), true, "an impossible date closed the panel");
   assert.equal(page.el("search-dates-error").hidden, false);
@@ -4000,6 +4135,15 @@ test("`#2425`: the panel replaces only the dates it owns, keeps every other word
   await page.el("search-dates-panel").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
   assert.equal(datesOpen(page), false, "Escape left the panel open");
   assert.equal(FakeElement.focused, page.el("search-field"), "Escape did not return the reader to the field");
+  // The B-1 pre-fill crosses a month: before the 1st, the inclusive last day is the month before.
+  await search(page, "deploy before:2026-09-01");
+  await page.settle();
+  await openDates(page);
+  assert.equal(page.el("search-dates-between-mode").checked, true);
+  assert.equal(page.el("search-dates-from").value, "");
+  assert.equal(page.el("search-dates-to").value, "2026-08-31");
+  assert.equal(page.el("search-dates-preview").textContent, "All messages before 2026-09-01 · Searches before:2026-09-01");
+  await page.el("search-dates-panel").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
 });
 
 test("`#2425`: typed after:7d and before:7d filter the loaded rows by the reader's today, and the hint says a typed relative day moves with today", async () => {
@@ -4025,6 +4169,13 @@ test("`#2425`: typed after:7d and before:7d filter the loaded rows by the reader
   await search(page, "kestrel before:7d");
   await page.settle();
   assert.deepStrictEqual(matchedIds(page), ["901"], "before:7d kept a recent row");
+  // A lone before: (relative too; today is the 19th, so B is the 12th) is Between ending B-1.
+  await openDates(page);
+  assert.equal(page.el("search-dates-between-mode").checked, true, "a typed before:7d did not pre-fill Between");
+  assert.equal(page.el("search-dates-from").value, "");
+  assert.equal(page.el("search-dates-to").value, "2026-08-11");
+  assert.equal(page.el("search-dates-preview").textContent, "All messages before 2026-08-12 · Searches before:2026-08-12");
+  await page.el("search-dates-panel").dispatch("keydown", { key: "Escape", preventDefault: () => {} });
   // A value that is no date stays a word, as the language says: nothing matches it here.
   await search(page, "kestrel after:7w");
   await page.settle();

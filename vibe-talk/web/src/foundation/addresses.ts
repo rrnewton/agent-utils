@@ -262,6 +262,25 @@ function linksIn(text: unknown): Array<{ href: string; name: string }> {
   return links;
 }
 
+/**
+ * The one list of a message's links, from every reading of it (the anchors its rendering drew and
+ * the links its text holds as written): one entry an address, in first-seen order. A name that is
+ * not the address itself beats the address, and among names the fuller wins, so a shortened drawn
+ * label never loses the written words and a bare address never discards a label.
+ */
+function mergeLinks(...lists: ReadonlyArray<ReadonlyArray<{ href: unknown; name?: unknown }>>): Array<{ href: string; name: string }> {
+  const byAddress = new Map<string, { href: string; name: string }>();
+  for (const link of lists.flat()) {
+    const href = String(link.href || "");
+    if (!href) continue;
+    const name = String(link.name || "") || href;
+    const kept = byAddress.get(href);
+    if (!kept) byAddress.set(href, { href, name });
+    else if (name !== href && (kept.name === href || name.length > kept.name.length)) kept.name = name;
+  }
+  return [...byAddress.values()];
+}
+
 export {
   ANGLE_LINK,
   BARE_ADDRESS,
@@ -275,6 +294,7 @@ export {
   angleLinkAt,
   bareLinkAt,
   linksIn,
+  mergeLinks,
   markdownLinkAt,
   trimAddress,
   unwrappedLabel,

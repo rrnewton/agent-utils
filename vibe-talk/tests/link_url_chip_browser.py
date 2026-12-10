@@ -1,27 +1,26 @@
 #!/usr/bin/env python3
-"""Turn the Links view's URL chip on and off in real Chromium, at a 393x852 phone and a 1280x800 desk.
+"""Walk the Links menu's checkboxes in real Chromium, at a 393x852 phone and a 1280x800 desk.
 
-`#620 link-url-chip`. The owner, in the Links view with Files on, every link reading the same
-"REPO:README.md": "When we're in URL search mode I would like to have a little chip named URL
-alongside the other filters for files and so on. When I click that it switches back to raw URLs
-instead of the render hyperlink and that would at least let me see where these files live." In the
-same screenshot the first "… unmatched messages …" line showed through between the pills of the chip
-row. The fake-DOM suite (tests/js/voice_page.test.mjs) pins the rules; this lays them out for real.
+The filename keeps `#620 link-url-chip`'s name (its DAG entry points here); the chip itself is
+gone. Links now keeps the WHOLE messages that hold a hyperlink and pops a menu under its button:
+"URLs only", and under it the dependent "Include link text". Only URLs only narrows the rows to
+their raw addresses and stands the kind chips; its query reads the addresses alone, or the
+addresses and display names with link text included -- never the words round them. The fake-DOM
+suite pins the rules; this lays them out for real.
 
 It serves the checked-out page and the small fake API of tests/bookmark_browser.py from one loopback
 origin, over a channel of twenty messages, six with a link: three READMEs as the server labels them
-by their folders ("vibe-talk/README.md", the repository's own "widgets/README.md",
-"nested/README.md"), one source file, and two documents on another host, one with an address longer
-than a phone is wide. At each size:
+by their folders, one source file, and two documents on another host -- one displayed as "the
+primer", a name in no address, one with an address longer than a phone is wide. At each size:
 
-  sign in and open the channel -> the search glass, Links: URL first in the row of chips, off and not
-  struck through, the six kinds after it; each link written as its label -> the list scrolled so that
-  the first unmatched line stands under the row: nothing of it, or of any row, drawn between or
-  around the pills -> URL pressed: each link written as its whole address, wrapped inside the list at
-  its slashes, the longest on more than one line and none wider than the list -> the page reloaded:
-  URL still on -> "deep" typed, a word only in an address: that message's link alone, as its
-  address; URL pressed again: the same link, as its label, and the device's choice forgotten. No
-  horizontal overflow and no page error at any step.
+  Links -> the six messages whole, the menu under the button, URLs only unchecked, Include link
+  text disabled, no chips, nothing drawn through the opaque menu scrolled over a seam -> an outside
+  press puts the menu away with Links still on, Links brings it back, Escape puts it away, Links
+  brings it back -> URLs only: raw addresses wrapped inside the list, the six kinds standing ->
+  reloaded: whole messages again, the checkbox not kept -> URLs only again, "primer" typed finds
+  nothing, Include link text finds its one link as name and address, a body-only word still finds
+  nothing, "deep" finds the nested address -> both boxes unchecked: that message whole again.
+  No horizontal overflow and no page error at any step.
 
 Pass --web-root DIR to run it against another copy of the page, and --screenshots DIR to keep a PNG of
 each stage. VIBE_TALK_TEST_PORT picks the loopback port (default: any free one).
@@ -54,19 +53,19 @@ REPO = "https://github.com/example/widgets"
 LONG = ("https://docs.example.com/handbook/operations/release-engineering/runbooks/2026/"
         "canary-promotion-and-rollback-procedure.html")
 # (address, the label the server draws it with, the words around it) for the six messages with a
-# link; every other message has none. The labels are src/link_labels.rs's for these addresses.
+# link; every other message has none. The file labels are src/link_labels.rs's; "the primer"
+# is a display name in no address and no message's words, for Include link text.
 LINKS: tuple[tuple[str, str, str], ...] = (
     (f"{REPO}/blob/main/vibe-talk/README.md", "vibe-talk/README.md", "The page's notes are in"),
     (f"{REPO}/blob/main/README.md", "widgets/README.md", "Start from"),
     (f"{REPO}/blob/main/tools/deep/nested/README.md", "nested/README.md", "The nested tool says how, in"),
     (f"{REPO}/blob/main/src/render.rs#L10", "widgets:render.rs#L10", "The renderer starts at"),
-    ("https://docs.example.com/guide", "the guide", "Background:"),
+    ("https://docs.example.com/guide", "the primer", "Background:"),
     (LONG, "the canary runbook", "Before promoting, read"),
 )
 # Where each linked message stands among the twenty: the rest are plain words between them, so the
 # Links view leaves a counted line in every gap.
 LINKED_AT = (3, 6, 9, 12, 15, 18)
-STORAGE_KEY = "vibe-talk.voice.link-raw-urls"
 
 
 def anchor(href: str, label: str) -> str:
@@ -123,14 +122,56 @@ class ShownLink(TypedDict):
     raw: bool
 
 
+class Choice(TypedDict):
+    """One menu checkbox and its label."""
+
+    checked: bool
+    disabled: bool
+    box: Box | None
+    label: Box | None
+    words: str
+
+
+class Chip(TypedDict):
+    """One kind chip, drawn or not."""
+
+    id: str
+    text: str
+    pressed: str | None
+    struck: bool
+    box: Box | None
+
+
+class WholeRow(TypedDict):
+    """One drawn message row and the hyperlinks in its body."""
+
+    text: str
+    linksView: bool  # noqa: N815 - the probe's name
+    body: bool
+    hrefs: list[str]
+
+
 class LinksState(TypedDict):
     """What `STATE_JS` answers."""
 
+    hidden: bool
+    row: Box | None
+    buttons: list[Chip]
     links: list[ShownLink]
+    bodies: list[WholeRow]
+    bar: Box | None
+    button: Box | None
+    pressed: str | None
+    expanded: str | None
+    urls: Choice
+    include: Choice
+    chipsHidden: bool  # noqa: N815 - the probe's name
+    rawGone: bool  # noqa: N815 - the probe's name
+    background: str
     overflow: float
 
 
-# The chip row, its buttons, and every shown link: its text, its href and its box, and the list's.
+# The menu, its checkboxes and chips, the whole rows, and every raw link shown.
 STATE_JS = """() => {
   const box = (node) => {
     if (!node || !node.getClientRects().length) return null;
@@ -138,9 +179,17 @@ STATE_JS = """() => {
     return {top: r.top, bottom: r.bottom, left: r.left, right: r.right, height: r.height};
   };
   const row = document.getElementById('link-kinds');
-  const buttons = [...row.querySelectorAll('button')].map((b) => ({
+  const buttons = [...row.querySelectorAll('#link-kind-chips button')].map((b) => ({
     id: b.id, text: b.firstChild ? b.firstChild.textContent : '', pressed: b.getAttribute('aria-pressed'),
     struck: getComputedStyle(b).textDecorationLine.includes('line-through'), box: box(b)}));
+  const choice = (id) => { const n = document.getElementById(id);
+    return {checked: n.checked, disabled: n.disabled, box: box(n), label: box(n.closest('label')),
+            words: n.closest('label').textContent.trim()}; };
+  const bodies = [...document.querySelectorAll('#discord-log > li[data-id]:not(.search-hidden)')]
+    .filter((li) => li.getClientRects().length)
+    .map((li) => ({text: li.textContent, linksView: li.hasAttribute('data-links-view'),
+      body: Boolean(li.querySelector(':scope > .body')?.getClientRects().length),
+      hrefs: [...li.querySelectorAll(':scope > .body a')].map((a) => a.getAttribute('href'))}));
   const links = [...document.querySelectorAll('#discord-log > li:not(.search-hidden) .row-link')]
     .filter((a) => a.getClientRects().length)
     .map((a) => {
@@ -167,23 +216,31 @@ STATE_JS = """() => {
       return {text: a.textContent, href: a.getAttribute('href'), box: box(a), row: box(a.closest('li')), lines: textLines, split,
               scrollWidth: a.scrollWidth, clientWidth: a.clientWidth, raw: a.parentNode.hasAttribute('data-raw')};
     });
+  const linksButton = document.getElementById('links-filter');
   return {
-    hidden: row.hidden, row: box(row), buttons, links,
+    hidden: row.hidden, row: box(row), buttons, links, bodies,
+    bar: box(document.getElementById('search-float')), button: box(linksButton),
+    pressed: linksButton.getAttribute('aria-pressed'), expanded: linksButton.getAttribute('aria-expanded'),
+    urls: choice('links-urls-only'), include: choice('links-include-text'),
+    chipsHidden: document.getElementById('link-kind-chips').hidden,
+    rawGone: document.getElementById('link-raw') === null,
+    background: getComputedStyle(row).backgroundColor,
     overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    stored: localStorage.getItem('%s'),
   };
-}""" % STORAGE_KEY
-
-# Where the chip row is against the list's visible top edge, which clips every row: a list whose top
-# is above the row's foot has rows drawn under the row, where they show between and around its pills
-# (each button is a 44px target, clear around the pill drawn inside it, so no hit test sees this).
-UNDER_ROW_JS = """() => {
-  const row = document.getElementById('link-kinds').getBoundingClientRect();
-  const area = document.getElementById('scroll-area').getBoundingClientRect();
-  return {rowBottom: row.bottom, listTop: area.top, scrolled: document.getElementById('scroll-area').scrollTop};
 }"""
 
-# Scroll the list so that the first shown unmatched line stands under the chip row.
+# The menu is a popover over the list, so what matters scrolled under it is that it is opaque and
+# takes the press itself: no row showing through it, no tap passing to one it covers.
+UNDER_ROW_JS = """() => {
+  const row = document.getElementById('link-kinds');
+  const r = row.getBoundingClientRect();
+  const hit = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+  return {scrolled: document.getElementById('scroll-area').scrollTop,
+          background: getComputedStyle(row).backgroundColor,
+          hitInside: Boolean(hit && row.contains(hit))};
+}"""
+
+# Scroll the list so that the first shown unmatched line stands under the menu.
 SCROLL_GAP_UNDER_ROW_JS = """() => {
   const area = document.getElementById('scroll-area');
   const row = document.getElementById('link-kinds').getBoundingClientRect();
@@ -239,38 +296,65 @@ def open_links(page: Page, label: str, touch: bool) -> None:
     if page.evaluate("() => document.getElementById('search-toggle').getAttribute('aria-pressed') !== 'true'"):
         press(page, "#search-toggle", touch)
     page.wait_for_selector("#links-filter", state="visible", timeout=10_000)
-    if page.evaluate("() => document.getElementById('links-filter').getAttribute('aria-pressed') !== 'true'"):
+    # Off, a press turns Links on and opens the menu; on with it put away, the same press reopens it.
+    if page.evaluate("() => document.getElementById('link-kinds').hidden"):
         press(page, "#links-filter", touch)
-    until(page, "() => !document.getElementById('link-kinds').hidden",
-          f"{label}: Links came on without its row of chips")
-    until(page, "() => document.querySelectorAll('#link-kinds button').length === 7 "
-                "&& [...document.querySelectorAll('#discord-log > li:not(.search-hidden) .row-link')]"
-                ".filter((a) => a.getClientRects().length).length > 0",
-          f"{label}: the chips and links are not drawn")
+    until(page, "() => !document.getElementById('link-kinds').hidden "
+                "&& document.getElementById('links-filter').getAttribute('aria-pressed') === 'true' "
+                "&& [...document.querySelectorAll('#discord-log > li[data-id]:not(.search-hidden)')]"
+                ".filter((li) => li.getClientRects().length).length === 6",
+          f"{label}: Links came on without its menu and the six linked messages")
     settled(page)
 
 
-def links_written(state: LinksState, label: str, raw: bool, stage: str) -> None:
-    """Every link shown is written as its address (`raw`) or as its label, and fits the list."""
-    want = {href: (href if raw else name) for href, name, _ in LINKS}
+def whole_messages(state: LinksState, label: str, stage: str, want: tuple[tuple[str, str, str], ...] = LINKS) -> None:
+    """The wanted messages whole -- body up, words and display name in it, no raw link list."""
+    check(not state["links"], f"{label} {stage}: a raw link list stands in a whole message's place")
+    check(len(state["bodies"]) == len(want),
+          f"{label} {stage}: {len(state['bodies'])} rows stand, not {len(want)}")
+    for href, name, words in want:
+        row = next((b for b in state["bodies"] if href in b["hrefs"]), None)
+        check(row is not None and row["body"] and not row["linksView"]
+              and words in row["text"] and name in row["text"],
+              f"{label} {stage}: {href} does not stand whole with its words: {row}")
+    check(state["overflow"] <= 0, f"{label} {stage}: the page is {state['overflow']}px wider than the window")
+
+
+def links_written(state: LinksState, label: str, stage: str) -> None:
+    """Every raw link shown is written as its whole address, and fits the list."""
+    want = {href for href, _name, _words in LINKS}
     shown = state["links"]
     check(len(shown) > 0, f"{label} {stage}: no link is shown")
     for link in shown:
         check(link["href"] in want, f"{label} {stage}: a link to an address the channel never held: {link}")
-        if link["href"] not in want:
-            continue
-        check(link["text"] == want[link["href"]],
-              f"{label} {stage}: {link['href']} is written {link['text']!r}, not {want[link['href']]!r}")
-        check(link["raw"] == raw, f"{label} {stage}: the list's data-raw is {link['raw']}, URL is {raw}")
+        check(link["text"] == link["href"],
+              f"{label} {stage}: {link['href']} is written {link['text']!r}, not as its address")
+        check(link["raw"], f"{label} {stage}: the list carries no data-raw under URLs only")
         box, row = link["box"], link["row"]
         if box is not None and row is not None:
             check(box["left"] >= row["left"] - 1 and box["right"] <= row["right"] + 1,
                   f"{label} {stage}: {link['href']} runs out of its row: {box} vs {row}")
-        if raw:
-            check(link["scrollWidth"] <= link["clientWidth"] + 1,
-                  f"{label} {stage}: {link['href']} is cut off rather than wrapped")
-            check(not link["split"], f"{label} {stage}: {link['href']} breaks inside {link['split']}")
+        check(link["scrollWidth"] <= link["clientWidth"] + 1,
+              f"{label} {stage}: {link['href']} is cut off rather than wrapped")
+        check(not link["split"], f"{label} {stage}: {link['href']} breaks inside {link['split']}")
     check(state["overflow"] <= 0, f"{label} {stage}: the page is {state['overflow']}px wider than the window")
+
+
+def menu_sane(state: LinksState, label: str, width: int, stage: str) -> None:
+    """The menu under the bar, spanning Links' middle, whole inside the screen."""
+    row, bar, button = state["row"], state["bar"], state["button"]
+    check(row is not None and bar is not None and button is not None, f"{label} {stage}: no menu boxes")
+    if row is None or bar is None or button is None:
+        return
+    mid = (button["left"] + button["right"]) / 2
+    check(row["top"] >= bar["bottom"] - 1 and row["left"] <= mid <= row["right"]
+          and row["left"] >= 0 and row["right"] <= width,
+          f"{label} {stage}: the menu is not under Links inside the screen: {row} vs {button} / {bar}")
+
+
+def shown_links_js(count: int) -> str:
+    return ("() => [...document.querySelectorAll('#discord-log > li:not(.search-hidden) .row-link')]"
+            f".filter((a) => a.getClientRects().length).length === {count}")
 
 
 def walk(page: Page, label: str, touch: bool, shots: Path | None, width: int) -> str:
@@ -278,73 +362,113 @@ def walk(page: Page, label: str, touch: bool, shots: Path | None, width: int) ->
     open_links(page, label, touch)
 
     state = page.evaluate(STATE_JS)
-    buttons = state["buttons"]
-    check([b["text"] for b in buttons] == ["URL", "PRs", "Commits", "Actions", "Issues", "Files", "Other"],
-          f"{label}: the chips are not URL and then the six kinds: {[b['text'] for b in buttons]}")
-    url = buttons[0]
-    check(url["id"] == "link-raw" and url["pressed"] == "false", f"{label}: URL is not first and off: {url}")
-    check(not url["struck"], f"{label}: URL off is struck through, as a hidden kind is")
-    check(url["box"] is not None and url["box"]["left"] >= 0 and url["box"]["right"] <= width,
-          f"{label}: URL is not wholly on the screen: {url['box']}")
-    check(state["stored"] is None, f"{label}: a choice was kept before any was made: {state['stored']!r}")
-    links_written(state, label, False, "labels")
-    shot(page, shots, f"{label}-link-url-chip-labels")
+    check(state["rawGone"] and state["pressed"] == "true" and state["expanded"] == "true",
+          f"{label}: Links is not on and expanded with the old URL chip gone: {state['pressed']}/{state['expanded']}")
+    check(state["urls"]["words"] == "URLs only" and not state["urls"]["checked"]
+          and not state["urls"]["disabled"], f"{label}: URLs only is not standing unchecked: {state['urls']}")
+    check(state["include"]["words"] == "Include link text" and not state["include"]["checked"]
+          and state["include"]["disabled"], f"{label}: Include link text is not the disabled child: {state['include']}")
+    urls_label, child_label = state["urls"]["label"], state["include"]["label"]
+    check(urls_label is not None and child_label is not None
+          and child_label["top"] >= urls_label["bottom"] - 1
+          and child_label["left"] > urls_label["left"],
+          f"{label}: the child does not stand indented under URLs only")
+    check(state["chipsHidden"] and all(b["box"] is None for b in state["buttons"]),
+          f"{label}: kind chips stand before URLs only")
+    menu_sane(state, label, width, "whole")
+    whole_messages(state, label, "whole")
+    shot(page, shots, f"{label}-links-menu-whole")
 
-    # `#620`: the row's band is the row's own; nothing scrolled under it shows between the pills.
+    # A popover over the list: scrolled over a seam it is opaque and takes the press itself.
     placed = page.evaluate(SCROLL_GAP_UNDER_ROW_JS)
     settled(page)
-    check(placed is not None, f"{label}: no unmatched line to scroll under the row")
+    check(placed is not None, f"{label}: no unmatched line to scroll under the menu")
     under = page.evaluate(UNDER_ROW_JS)
-    check(under["scrolled"] > 0, f"{label}: the list did not scroll under the row: {under}")
-    check(under["listTop"] >= under["rowBottom"] - 0.5,
-          f"{label}: the list starts above the chip row's foot, so rows show through it: {under}")
-    shot(page, shots, f"{label}-link-url-chip-row-over-gap")
+    check(under["scrolled"] > 0 and under["hitInside"]
+          and under["background"] not in ("transparent", "rgba(0, 0, 0, 0)"),
+          f"{label}: rows show or tap through the menu: {under}")
     page.evaluate("() => { document.getElementById('scroll-area').scrollTop = 0; }")
     settled(page)
 
-    press(page, "#link-raw", touch)
-    until(page, "() => document.getElementById('link-raw').getAttribute('aria-pressed') === 'true'",
-          f"{label}: pressing URL did not turn it on")
+    # Outside pointerdown puts the menu away, Links stays on; Links on-and-closed reopens it
+    # rather than turning the filter off. Escape from inside does the same, focus on Links.
+    press(page, "#search-field", touch)
+    until(page, "() => document.getElementById('link-kinds').hidden "
+                "&& document.getElementById('links-filter').getAttribute('aria-pressed') === 'true' "
+                "&& document.getElementById('links-filter').getAttribute('aria-expanded') === 'false'",
+          f"{label}: an outside press did not put only the menu away")
+    press(page, "#links-filter", touch)
+    until(page, "() => !document.getElementById('link-kinds').hidden "
+                "&& document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
+          f"{label}: Links on with the menu closed did not reopen it")
+    page.focus("#links-urls-only")
+    page.keyboard.press("Escape")
+    until(page, "() => document.getElementById('link-kinds').hidden "
+                "&& document.getElementById('links-filter').getAttribute('aria-pressed') === 'true' "
+                "&& document.activeElement === document.getElementById('links-filter')",
+          f"{label}: Escape did not put the menu away onto Links")
+    press(page, "#links-filter", touch)
+    until(page, "() => !document.getElementById('link-kinds').hidden",
+          f"{label}: the menu did not come back after Escape")
+
+    press(page, "#links-urls-only", touch)
+    until(page, "() => document.getElementById('links-urls-only').checked "
+                "&& !document.getElementById('links-include-text').disabled "
+                "&& !document.getElementById('link-kind-chips').hidden",
+          f"{label}: URLs only did not enable its child and stand the chips")
     until(page, "() => { const ls = [...document.querySelectorAll('#discord-log > li:not(.search-hidden) .row-link')]"
                 ".filter((a) => a.getClientRects().length); "
-                "return ls.length > 0 && ls.every((a) => a.textContent === a.getAttribute('href')); }",
-          f"{label}: URL on did not write every link as its address")
+                "return ls.length === 6 && ls.every((a) => a.textContent === a.getAttribute('href')); }",
+          f"{label}: URLs only did not write every link as its address")
     state = page.evaluate(STATE_JS)
-    links_written(state, label, True, "addresses")
-    check(state["stored"] == "on", f"{label}: URL on was not kept: {state['stored']!r}")
+    check([b["text"] for b in state["buttons"]] == ["PRs", "Commits", "Actions", "Issues", "Files", "Other"]
+          and all(b["pressed"] == "true" and not b["struck"] for b in state["buttons"]),
+          f"{label}: the six kinds are not standing on: {state['buttons']}")
+    menu_sane(state, label, width, "urls only")
+    links_written(state, label, "addresses")
     longest = next((link for link in state["links"] if link["href"] == LONG), None)
     check(longest is not None and (not touch or longest["lines"] > 1),
           f"{label}: the long address is not wrapped onto more lines on the phone: {longest}")
-    shot(page, shots, f"{label}-link-url-chip-addresses")
+    shot(page, shots, f"{label}-links-menu-urls-only")
 
+    # The checkbox is this search's, not the device's: a reload starts whole again.
     page.reload(wait_until="load")
     open_links(page, label, touch)
     state = page.evaluate(STATE_JS)
-    check(state["buttons"][0]["pressed"] == "true", f"{label}: URL did not outlast a reload")
-    links_written(state, label, True, "after the reload")
+    check(not state["urls"]["checked"] and state["include"]["disabled"] and state["chipsHidden"],
+          f"{label}: URLs only outlasted a reload")
+    whole_messages(state, label, "after the reload")
 
-    # A word only an address holds ("deep", in no label and no message's words) still finds its message,
-    # and URL only changes how it is written.
+    # Query words under URLs only read addresses alone: "primer" is only a display name.
+    press(page, "#links-urls-only", touch)
+    until(page, shown_links_js(6), f"{label}: URLs only again did not list the six addresses")
+    page.fill("#search-field", "primer")
+    until(page, shown_links_js(0), f"{label}: a display-name word matched under URLs only alone")
+    press(page, "#links-include-text", touch)
+    until(page, shown_links_js(1), f"{label}: Include link text did not find the primer")
+    state = page.evaluate(STATE_JS)
+    check(state["include"]["checked"]
+          and [link["text"] for link in state["links"]] == [f"the primer \u2014 {LINKS[4][0]}"],
+          f"{label}: link text included shows {[link['text'] for link in state['links']]}")
+    shot(page, shots, f"{label}-links-menu-include-text")
+    # ...and never the words round the link, even with its text included.
+    page.fill("#search-field", "Background")
+    until(page, shown_links_js(0), f"{label}: a body-only word matched under URLs only")
     page.fill("#search-field", "deep")
-    until(page, "() => [...document.querySelectorAll('#discord-log > li:not(.search-hidden) .row-link')]"
-                ".filter((a) => a.getClientRects().length).length === 1",
-          f"{label}: 'deep' did not leave the one message whose address holds it")
+    until(page, shown_links_js(1), f"{label}: 'deep' did not leave the one address holding it")
     state = page.evaluate(STATE_JS)
-    check([link["text"] for link in state["links"]] == [LINKS[2][0]],
-          f"{label}: the search under URL shows {[link['text'] for link in state['links']]}")
-    shot(page, shots, f"{label}-link-url-chip-searched")
-    press(page, "#link-raw", touch)
-    until(page, "() => document.getElementById('link-raw').getAttribute('aria-pressed') === 'false'",
-          f"{label}: pressing URL again did not turn it off")
-    until(page, "() => { const ls = [...document.querySelectorAll('#discord-log > li:not(.search-hidden) .row-link')]"
-                ".filter((a) => a.getClientRects().length); "
-                "return ls.length === 1 && ls[0].textContent !== ls[0].getAttribute('href'); }",
-          f"{label}: URL off did not write the link as its label again")
+    check([link["text"] for link in state["links"]] == [f"{LINKS[2][1]} \u2014 {LINKS[2][0]}"],
+          f"{label}: the searched address shows {[link['text'] for link in state['links']]}")
+
+    press(page, "#links-include-text", touch)
+    press(page, "#links-urls-only", touch)
+    until(page, "() => !document.getElementById('links-urls-only').checked "
+                "&& document.getElementById('links-include-text').disabled "
+                "&& !document.querySelector('#discord-log .row-link')",
+          f"{label}: unchecking URLs only did not bring the whole message back")
     state = page.evaluate(STATE_JS)
-    check([link["text"] for link in state["links"]] == [LINKS[2][1]],
-          f"{label}: URL off under the search shows {[link['text'] for link in state['links']]}")
-    check(state["stored"] is None, f"{label}: URL off was not forgotten: {state['stored']!r}")
-    return f"{len(LINKS)} links, labels and addresses, kept over a reload, nothing under the row"
+    whole_messages(state, label, "whole again", (LINKS[2],))
+    return f"{len(LINKS)} whole messages, menu put away and back, raw and link-text search"
 
 
 def launch(playwright: Playwright, browser: str | None, profile: str, width: int, height: int,
@@ -383,7 +507,7 @@ def main() -> int:
             api = LinkApi()
             server, thread, url = serve(api, web_root)
             try:
-                with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-link-url-chip-") as profile:
+                with tempfile.TemporaryDirectory(prefix="vibe-talk-chrome-links-menu-") as profile:
                     context = launch(playwright, args.browser_executable, profile, width, height, touch)
                     page = context.pages[0]
                     errors: list[str] = []

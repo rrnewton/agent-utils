@@ -33,6 +33,10 @@ export interface FilterChipsDependencies {
   /** Whether links are shown as their addresses, and showing them so or by name. */
   linksRaw(): boolean;
   setLinksRaw(raw: boolean): void;
+  linksMenuOpen?(): boolean;
+  setLinksMenuOpen?(open: boolean): void;
+  setLinksUrlsOnly?(on: boolean): void;
+  setLinksIncludeText?(on: boolean): void;
   /** Run `change`, the reader's message kept where it is on the screen (`#243 filter-keeps-selection`). */
   keepingFilterPlace(change: () => void): void;
   /** Run `change`, Hide read stepping aside or coming back as the search's terms come and go (`#262`). */
@@ -108,9 +112,34 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
   // `#1895`: the cards are filtered by the same act, at once — Links with no
   // query is the link listing, and it must not wait for a keystroke.
   listen(el("links-filter"), "click", () => {
-    deps.setLinksOnly(!deps.linksOnly());
+    // Off: filter to whole messages with a hyperlink and pop the menu open.
+    // On with the menu put away: bring the menu back. On with it open: off.
+    if (deps.linksOnly() && deps.linksMenuOpen && !deps.linksMenuOpen()) deps.setLinksMenuOpen?.(true);
+    else deps.setLinksOnly(!deps.linksOnly());
     if (deps.sideColumnUp()) deps.refilterSideCards();
   });
+  for (const [id, set] of [["links-urls-only", deps.setLinksUrlsOnly], ["links-include-text", deps.setLinksIncludeText]] as const) {
+    listen(el(id), "change", () => {
+      set?.((el(id) as HTMLInputElement).checked);
+      if (deps.sideColumnUp()) deps.refilterSideCards();
+    });
+  }
+  listen<KeyboardEvent>(el("link-kinds"), "keydown", (event) => {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation?.();
+      deps.setLinksMenuOpen?.(false);
+      el("links-filter").focus();
+    }
+  });
+  if (typeof document !== "undefined") {
+    listen(document, "pointerdown", (event: PointerEvent) => {
+      if (!deps.linksMenuOpen?.()) return;
+      const target = event.target as Node | null;
+      const within = (root: HTMLElement): boolean => Boolean(target && typeof root.contains === "function" && root.contains(target));
+      if (!within(el("link-kinds")) && !within(el("links-filter"))) deps.setLinksMenuOpen?.(false);
+    }, { capture: true });
+  }
   // `#251 author-filter`. Everyone, Mine, Theirs, in turn.
   listen(el("author-filter"), "click", () => deps.cycleAuthorFilter());
   // `#212 link-filter`. And each kind of link under it, a toggle of its own.
@@ -118,7 +147,6 @@ export function mountFilterChips(deps: FilterChipsDependencies): FilterChips {
     listen(el(chip), "click", () => deps.setLinkKindShown(kind, deps.linkKindHidden(kind)));
   }
   // `#620 link-url-chip`. URL, first in that row: addresses or names.
-  listen(el("link-raw"), "click", () => deps.setLinksRaw(!deps.linksRaw()));
   // `#266 link-filter-kinds`. The row of six scrolls sideways on a phone, and a browser scrolls it to a
   // button taking the focus only when none of that button shows: one cut off at the row's end stayed cut
   // off under Tab. So the button the focus reaches is brought wholly into the row, by Tab or by a tap.

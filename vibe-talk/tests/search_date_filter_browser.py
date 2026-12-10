@@ -31,7 +31,9 @@ phone (360x800, light) where the author filter hangs under the bar (a shrunken `
   the loaded floor ("Before ...: outside your dates", disabled);
   typed "kestrel after:7d" -> the same rows, and the calendar names "last 7 days" (its title:
   moving with today);
-  the panel's Clear -> "kestrel" again, the old results back; the hint opens the panel; Between
+  the panel's Clear -> "kestrel" again, the old results back; the hint opens the panel (Any time /
+  Last / Between only; one Between bound alone is explained, "All messages before 2026-11-16" for
+  a lone inclusive 15th, "All messages from 2026-11-10 (on or after)" for a lone 10th); Between
   Nov 10 - Nov 15 -> "after:2026-11-10 before:2026-11-16", one hit, the calendar named "Nov 10 – Nov 15, 2026";
   reopened, pre-filled; a range the wrong way round refused in the panel; 3 days said as
   "after:2026-11-24" before it is written. The hint takes no room, so it moves nothing.
@@ -566,6 +568,10 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
     walk.check(inside(boxes["panel"], boxes["width"], boxes["height"]), f"the Dates panel leaves the viewport: {boxes['panel']}")
     walk.check(bool(page.evaluate("() => document.getElementById('search-dates-any').checked")),
                "with no date standing the panel does not say Any time")
+    # Any time / Last / Between only: Since and Before are Between with one bound.
+    walk.check(page.evaluate("() => [...document.querySelectorAll('input[name=search-dates-mode]')]"
+                             ".map((r) => r.value)") == ["any", "last", "between"],
+               "the Dates panel still offers a Since or Before row")
     walk.shot("3-panel")
     walk.press("#search-dates-k7")
     walk.until("() => document.getElementById('search-dates-preview').textContent === 'Searches after:2026-11-20'",
@@ -631,7 +637,17 @@ def walk_through(walk: Walk, keyboard: bool) -> None:
     else:
         walk.press("#search-dates")
     walk.until("() => !document.getElementById('search-dates-panel').hidden", "a tap on the hint did not open the panel")
+    # One bound at a time first: the preview explains it. The last day is inclusive, so a lone
+    # 15th reads "before" the token's 16th; a lone first day reads from it, on or after.
+    page.fill("#search-dates-to", "2026-11-15")
+    walk.until("() => document.getElementById('search-dates-preview').textContent === "
+               "'All messages before 2026-11-16 · Searches before:2026-11-16'",
+               "a lone last day is not explained with the token's date")
+    page.fill("#search-dates-to", "")
     page.fill("#search-dates-from", "2026-11-10")
+    walk.until("() => document.getElementById('search-dates-preview').textContent === "
+               "'All messages from 2026-11-10 (on or after) · Searches after:2026-11-10'",
+               "a lone first day is not explained in the preview")
     page.fill("#search-dates-to", "2026-11-15")
     walk.until("() => document.getElementById('search-dates-preview').textContent === "
                "'Searches after:2026-11-10 before:2026-11-16'", "the panel does not say what Between will write")

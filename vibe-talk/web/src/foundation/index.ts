@@ -42,6 +42,7 @@ export {
   angleLinkAt,
   bareLinkAt,
   linksIn,
+  mergeLinks,
   markdownLinkAt,
   trimAddress,
   unwrappedLabel,

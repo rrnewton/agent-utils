@@ -58,7 +58,7 @@ export interface OlderWalksDependencies {
   channelStore: ChannelStore;
   providerFacts: { threading(): boolean };
   readModes: { hiding(): boolean; mode(): string };
-  searchField: { open(): boolean; query(): string; links(): boolean };
+  searchField: { open(): boolean; query(): string; links(): boolean; linksUrlsOnly?(): boolean; linksIncludeText?(): boolean };
   searchIdentity(query: string): string;
   searchTyped(query: string): boolean;
   filterKey(): string;
@@ -378,6 +378,7 @@ export function mountOlderWalks(deps: OlderWalksDependencies): OlderWalks {
   void disposed;
 
 const searchKey = () => JSON.stringify([filterKey(), searchField.open() ? searchIdentity(searchField.query()) : null, searchField.open() && searchField.links(),
+  searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false,
   [...linkKinds.hidden()], authorChoosing(), readModes.mode()]);
 
 /**
@@ -1581,7 +1582,7 @@ function cardFilterKey(): string {
   const author = authorChoosing();
   // Who "me" is decides Mine and Theirs (review F2): a choice in Settings, or our own account learned, judges again.
   const who = author !== "everyone" && deps.identityRevision ? deps.identityRevision() : 0;
-  return JSON.stringify([searchField.open() && searchField.links(), [...linkKinds.hidden()], author, who]);
+  return JSON.stringify([searchField.open() && searchField.links(), searchField.linksUrlsOnly?.() || false, searchField.linksIncludeText?.() || false, [...linkKinds.hidden()], author, who]);
 }
 
 /** `#2426` R4: the hit each placed card stands for, so the reader's acts can fold it (no read). */

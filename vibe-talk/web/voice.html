@@ -404,12 +404,12 @@
               <!--
                 `#211 link-filter`. The Links filter, immediately beside Pinned and only while the bar
                 is open, as the owner asked: "another little icon next to it with a hyperlink symbol".
-                On, the list keeps only the messages that hold a link, and each of those shows its
-                links and nothing else, one per line, each opening in a new tab. Over the call view as
+                On, the list keeps the whole messages that hold any hyperlink, composing with the
+                other filters, and a little menu pops open under it. Over the call view as
                 well as the channel, because it filters what the search filters: the messages loaded
                 in the view on screen. It goes with the bar exactly as Pinned does.
               -->
-              <button id="links-filter" class="icon-button" type="button" aria-pressed="false" aria-label="Show only links" title="Show only links" hidden>
+              <button id="links-filter" class="icon-button" type="button" aria-pressed="false" aria-haspopup="true" aria-expanded="false" aria-controls="link-kinds" aria-label="Show only messages with links" title="Show only messages with links" hidden>
                 <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
                   <path d="M10.5 13.5a4.2 4.2 0 0 0 5.9 0l3.1-3.1a4.2 4.2 0 0 0-5.9-5.9l-1.4 1.4" />
                   <path d="M13.5 10.5a4.2 4.2 0 0 0-5.9 0l-3.1 3.1a4.2 4.2 0 0 0 5.9 5.9l1.4-1.4" />
@@ -480,19 +480,23 @@
                 the bar's line: it is out of that line altogether, and web/voice.css hangs it under
                 Links from here.
 
-                `#620 link-url-chip`. URL, first: "it switches back to raw URLs instead of the render
-                hyperlink and that would at least let me see where these files live." It changes how
-                the links are written, not which are shown, so it stands apart from the kinds, at the
-                end a phone never cuts off.
+                The menu (`#211 link-filter`, redesigned): Links first keeps whole messages, so
+                the kinds may never gate that. "URLs only" narrows the search and the rows to the
+                URLs themselves, and only then do the kind toggles stand; "Include link text"
+                under it searches the display name as well as the raw URL. The old URL chip is
+                the checkbox now.
               -->
-              <div id="link-kinds" role="group" aria-label="Kinds of link to show" hidden>
-                <button id="link-raw" class="link-kind" type="button" aria-pressed="false" title="Write each link as its full address">URL</button>
+              <div id="link-kinds" role="group" aria-label="Link filter options" hidden>
+                <label class="links-option"><input id="links-urls-only" type="checkbox" />URLs only</label>
+                <label class="links-option links-option-child"><input id="links-include-text" type="checkbox" disabled />Include link text</label>
+                <div id="link-kind-chips" role="group" aria-label="Kinds of link to show" hidden>
                 <button id="link-kind-pr" class="link-kind" type="button" aria-pressed="true" title="Show links to pull requests">PRs<span id="link-kind-pr-count" class="link-kind-count"></span></button>
                 <button id="link-kind-commit" class="link-kind" type="button" aria-pressed="true" title="Show links to commits and comparisons">Commits<span id="link-kind-commit-count" class="link-kind-count"></span></button>
                 <button id="link-kind-action" class="link-kind" type="button" aria-pressed="true" title="Show links to Actions runs and checks">Actions<span id="link-kind-action-count" class="link-kind-count"></span></button>
                 <button id="link-kind-issue" class="link-kind" type="button" aria-pressed="true" title="Show links to issues">Issues<span id="link-kind-issue-count" class="link-kind-count"></span></button>
                 <button id="link-kind-file" class="link-kind" type="button" aria-pressed="true" title="Show links to files and folders of code">Files<span id="link-kind-file-count" class="link-kind-count"></span></button>
                 <button id="link-kind-other" class="link-kind" type="button" aria-pressed="true" title="Show links to everything else: documents, pages and other sites">Other<span id="link-kind-other-count" class="link-kind-count"></span></button>
+                </div>
               </div>
               <div id="labels-panel" hidden>
                 <label class="labels-panel-filter-label" for="labels-filter-input">Filter labels</label>
@@ -502,9 +506,10 @@
               </div>
               <!--
                 `#2425 vibe-talk-search-date-filter`. The Dates panel, in the Labels panel's shape:
-                hung under the bar over the list, full width on a phone. Last K days, Since,
-                Before and Between (either end may stay empty). It says the tokens it will write
-                before it writes them; Use dates writes them into the field (replacing the ones it
+                hung under the bar over the list, full width on a phone. Any time, Last K days
+                and Between only (either bound may stay empty, so one bound alone is the old
+                Since or Before; the preview line explains it, "All messages before ..."). It says
+                the tokens it will write before it writes them; Use dates writes them into the field (replacing the ones it
                 owns, keeping every other word) and runs the search at once, as typing would.
               -->
               <div id="search-dates-panel" role="dialog" aria-labelledby="search-dates-title" hidden>
@@ -523,19 +528,11 @@
                     </span>
                   </div>
                   <div class="search-dates-choice">
-                    <label for="search-dates-since"><input id="search-dates-since-mode" type="radio" name="search-dates-mode" value="since" aria-label="Since" />Since</label>
-                    <input id="search-dates-since" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" type="date" aria-label="Since date" />
-                  </div>
-                  <div class="search-dates-choice">
-                    <label for="search-dates-before"><input id="search-dates-before-mode" type="radio" name="search-dates-mode" value="before" aria-label="Before" />Before</label>
-                    <input id="search-dates-before" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" type="date" aria-label="Before date" />
-                  </div>
-                  <div class="search-dates-choice">
                     <label for="search-dates-from"><input id="search-dates-between-mode" type="radio" name="search-dates-mode" value="between" aria-label="Between" />Between</label>
                     <span class="search-dates-range">
-                      <input id="search-dates-from" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" type="date" aria-label="Between, first day" />
+                      <input id="search-dates-from" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" type="date" aria-label="Between, first day (optional)" />
                       <span aria-hidden="true">–</span>
-                      <input id="search-dates-to" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" type="date" aria-label="Between, last day" />
+                      <input id="search-dates-to" autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-form-type="other" type="date" aria-label="Between, last day (optional)" />
                     </span>
                   </div>
                 </div>

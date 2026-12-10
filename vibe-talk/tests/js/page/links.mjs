@@ -954,6 +954,16 @@ test("mark read through here targets the newest part without archiving the row",
   assert.match(page.el("status").textContent, /source chat provider/);
 });
 
+/** Check or uncheck a Links-menu box as a finger does (`setChecked`: the property, then `change`). */
+async function checkLinksBox(page, id, on = true) {
+  await page.el(id).setChecked(on);
+  await page.settle();
+}
+const urlsOnly = (page, on = true) => checkLinksBox(page, "links-urls-only", on);
+const includeLinkText = (page, on = true) => checkLinksBox(page, "links-include-text", on);
+/** Each listed link as [all it says, where it goes]: a raw address is text-node parts, a name its own span. */
+const listedPairs = (li) => linksOf(li).map((a) => [a.text(), a.getAttribute("href")]);
+
 test("the Links filter sits right beside Pinned, only while the bar is open, and says what it does", async () => {
   // Markup: field, count, Links, Pinned, the glass — Links IMMEDIATELY before Pinned.
   assertMarkupContains("search-float", "links-filter");
@@ -972,7 +982,7 @@ test("the Links filter sits right beside Pinned, only while the bar is open, and
     assert.ok(svgOf("links-filter").includes(attribute), `the link icon does not share ${attribute} with the pin`);
   }
   const markup = bar.slice(at("links-filter"), bar.indexOf(">", at("links-filter")));
-  assert.match(markup, /aria-label="Show only links"/);
+  assert.match(markup, /aria-label="Show only messages with links"/);
   assert.match(markup, /aria-pressed="false"/);
   assert.match(markup, /class="icon-button"/);
   assert.match(cssBlock("#links-filter"), /width: var\(--toggle-hit\)/);
@@ -1055,8 +1065,14 @@ test("every form of link is found, named as written or by its address, and only 
   ];
   const rows = await showDiscord(page, messages);
   await showLinks(page);
+  // Whole messages first; the listing (with link text, so a written name still shows) is checked for.
+  assert.equal(unfiltered(page, "discord-log").length, cases.length, "a form of link did not keep its whole message");
+  assert.ok(rows.every((li) => li.getAttribute("data-links-view") === null), "Links stripped a message before URLs only");
+  await urlsOnly(page);
+  await includeLinkText(page);
   for (const [i, [name, , expected]] of cases.entries()) {
-    assert.deepStrictEqual(linkPairs(rows[i]), expected, `${name}: ${cases[i][1]}`);
+    assert.deepStrictEqual(listedPairs(rows[i]),
+      expected.map(([label, href]) => [label === href ? href : `${label} — ${href}`, href]), `${name}: ${cases[i][1]}`);
     for (const anchor of linksOf(rows[i])) {
       assert.equal(anchor.tagName, "a", `${name}: a link that is not a real link`);
       assert.equal(anchor.getAttribute("target"), "_blank", `${name}: a link that does not open a new tab`);
@@ -1099,6 +1115,7 @@ test("reading the links out of a message takes time that grows with its length, 
   const rows = await showDiscord(page, contents.map((content, i) => message({ id: String(9100 + i), content })));
   const started = performance.now();
   await showLinks(page);
+  await urlsOnly(page);
   const took = performance.now() - started;
   // Still read right, at the edge of each: the closers with no partner go, the ones with one stay.
   assert.deepStrictEqual(linkPairs(rows[0]).map(([, href]) => href), ["https://example.com/paren"]);
@@ -1124,7 +1141,7 @@ const rowLinkList = (li) => li.children.find((node) => node.className === "row-l
 const linkRowTexts = (page, id = "discord-log") =>
   unfiltered(page, id).map((li) => li.messages.map((m) => m.content).join(" / "));
 
-test("the Links view shows only the rows that hold a link, each with ONLY its links, one per line", async () => {
+test("Links keeps only the whole rows that hold a link, and URLs only shows each with ONLY its links, one per line", async () => {
   const page = newPage();
   await signIn(page);
   const rows = await showDiscord(page, [
@@ -1139,6 +1156,15 @@ test("the Links view shows only the rows that hold a link, each with ONLY its li
     ["8300000000000000002", "8300000000000000004"], "the rows without a link are still shown");
   assert.equal(page.el("search-count").textContent, "2 of 4 loaded", "the count does not say what the filter left");
   const row = rows[1];
+  // By default nothing is stripped: the whole message, no link list, and the menu popped open.
+  assert.equal(row.getAttribute("data-links-view"), null, "Links stripped the message by default");
+  assert.equal(rowLinkList(row), undefined, "Links drew a link list by default");
+  assert.ok(row.text().includes("Thoughts?"), "the whole message is not there");
+  assert.equal(page.el("link-kinds").hidden, false, "turning Links on did not pop its menu open");
+  assert.equal(page.el("links-urls-only").checked, false);
+  assert.equal(page.el("links-include-text").disabled, true, "Include link text is live without URLs only");
+  assert.equal(page.el("link-kind-chips").hidden, true, "the kinds stand before URLs only");
+  await urlsOnly(page);
   assert.equal(row.getAttribute("data-links-view"), "true", "the row does not say it is showing its links");
   // ONLY the links: the list of them stands right after the text, which the stylesheet hides, and
   // holds the links and nothing else, one element per link.
@@ -1147,9 +1173,9 @@ test("the Links view shows only the rows that hold a link, each with ONLY its li
   const kids = row.children.map((node) => node.className.split(" ")[0]);
   assert.equal(kids[kids.indexOf("body") + 1], "row-links", "the links are not where the text was");
   assert.deepStrictEqual(list.children.map((node) => node.className), ["row-link", "row-link"]);
-  assert.deepStrictEqual(linkPairs(row), [["https://example.com/log/7", "https://example.com/log/7"],
-    ["the diff", "https://example.org/d/7"]]);
-  assert.equal(list.text(), "https://example.com/log/7the diff", "the list holds more than the links");
+  assert.deepStrictEqual(listedPairs(row), [["https://example.com/log/7", "https://example.com/log/7"],
+    ["https://example.org/d/7", "https://example.org/d/7"]], "URLs only did not write the raw addresses");
+  assert.equal(list.text(), "https://example.com/log/7https://example.org/d/7", "the list holds more than the links");
   for (const selector of ['.messages li[data-links-view="true"] > .body', '.messages li[data-links-view="true"] > .summary',
     '.messages li[data-links-view="true"] .fold']) {
     assert.match(cssBlock(selector), /display:\s*none !important/, `${selector} is still drawn beside the links`);
@@ -1166,7 +1192,11 @@ test("the Links view shows only the rows that hold a link, each with ONLY its li
   const meta = row.children.find((node) => node.className === "meta");
   assert.ok(meta && meta.text().includes("ci-bot") && /\d{1,2}:\d{2}/.test(meta.text()), "the row lost its author or its time");
 
-  // Off, every row is back as it was, with no links left in it.
+  // Include link text puts a display name that is not the address before it; a bare address stands alone.
+  await includeLinkText(page);
+  assert.deepStrictEqual(listedPairs(row), [["https://example.com/log/7", "https://example.com/log/7"],
+    ["the diff — https://example.org/d/7", "https://example.org/d/7"]]);
+  // Off (the menu standing open), every row is back as it was, with no links left in it.
   await page.el("links-filter").click();
   await page.settle();
   assert.equal(unfiltered(page, "discord-log").length, 4);
@@ -1186,8 +1216,10 @@ test("a combined row shows the links of every message in it, once each", async (
   ]);
   assert.equal(rows.length, 1, "the fixture did not produce one combined row");
   await showLinks(page);
-  assert.deepStrictEqual(linkPairs(rows[0]), [["https://example.com/one", "https://example.com/one"],
-    ["two", "https://example.com/two"]], "a combined row did not show both halves' links, once each");
+  await urlsOnly(page);
+  await includeLinkText(page);
+  assert.deepStrictEqual(listedPairs(rows[0]), [["https://example.com/one", "https://example.com/one"],
+    ["two — https://example.com/two", "https://example.com/two"]], "a combined row did not show both halves' links, once each");
   // `#262 search-load-older`. Counted in messages: the one row holds two.
   assert.equal(page.el("search-count").textContent, "2 of 2 loaded");
 });
@@ -1227,7 +1259,9 @@ test("Links is ANDed with the search text and with Pinned, and the count speaks 
   assert.deepStrictEqual(linkRowTexts(page, "pinned-log"), ["an old pinned link https://example.com/pinned"],
     "Pinned and Links are not both required");
   assert.equal(page.el("search-count").textContent, "1 of 2 pinned");
-  assert.deepStrictEqual(linkPairs(unfiltered(page, "pinned-log")[0]),
+  assert.equal(rowLinkList(unfiltered(page, "pinned-log")[0]), undefined, "a pinned message was stripped by default");
+  await urlsOnly(page);
+  assert.deepStrictEqual(listedPairs(unfiltered(page, "pinned-log")[0]),
     [["https://example.com/pinned", "https://example.com/pinned"]]);
   // ...and when none of the pins holds one, it says that, not that there are no pins.
   await tapPin(page, page.el("pinned-log").children.find((li) => li.getAttribute("data-id") === messages[3].id));
@@ -1253,12 +1287,14 @@ test("an empty Links view says why, in words that say the list is only what is l
   assert.equal(page.el("search-count").textContent, "0 of 3 loaded");
   assert.equal(page.el("search-empty").hidden, false, "a blank list and no word about why");
   assert.equal(page.el("search-empty").textContent, "No links in the messages loaded so far.");
-  // A link arriving in a re-read is drawn as a link, and the sentence goes.
+  // A message with a link arriving in a re-read is kept whole, and the sentence goes.
   page.messages = [...backlog(3), message({ id: "8600000000000000001", content: "new: https://example.com/new" })];
   await reReadChannel(page);
   await page.settle();
   assert.deepStrictEqual(linkRowTexts(page), ["new: https://example.com/new"], "a redrawn list came back unfiltered");
-  assert.deepStrictEqual(linkPairs(unfiltered(page, "discord-log")[0]), [["https://example.com/new", "https://example.com/new"]]);
+  assert.equal(rowLinkList(unfiltered(page, "discord-log")[0]), undefined, "the arriving message was stripped by default");
+  await urlsOnly(page);
+  assert.deepStrictEqual(listedPairs(unfiltered(page, "discord-log")[0]), [["https://example.com/new", "https://example.com/new"]]);
   assert.equal(page.el("search-empty").hidden, true, "the empty sentence stayed over a link");
 
   // Over a list that was empty to begin with, the pane says why in its own words, as it does for a search.
@@ -1278,15 +1314,19 @@ test("over the call view Links reads the turns, and a turn arriving under it arr
   assistantSays(page, "nothing to click in this one");
   await page.settle();
   await showLinks(page);
-  assert.deepStrictEqual(unfiltered(page, "transcript").map((li) => linkPairs(li)),
+  assert.equal(unfiltered(page, "transcript").length, 1, "a turn with no link is shown");
+  assert.equal(rowLinkList(unfiltered(page, "transcript")[0]), undefined, "a turn was stripped by default");
+  await urlsOnly(page);
+  await includeLinkText(page);
+  assert.deepStrictEqual(unfiltered(page, "transcript").map((li) => listedPairs(li)),
     [[["https://example.com/runbook", "https://example.com/runbook"]]]);
   assert.equal(page.el("search-count").textContent, "1 of 2 loaded");
   assistantSays(page, "and the dashboard: [dashboard](https://example.org/dash)");
   assistantSays(page, "still nothing to click");
   await page.settle();
-  assert.deepStrictEqual(unfiltered(page, "transcript").map((li) => linkPairs(li)), [
+  assert.deepStrictEqual(unfiltered(page, "transcript").map((li) => listedPairs(li)), [
     [["https://example.com/runbook", "https://example.com/runbook"]],
-    [["dashboard", "https://example.org/dash"]],
+    [["dashboard — https://example.org/dash", "https://example.org/dash"]],
   ], "a turn arrived unfiltered, or without its link drawn");
 });
 
@@ -1299,6 +1339,7 @@ test("a tap on a link opens it and does nothing else: no fold, no read aloud, no
     message({ id: "8700000000000000002", content: "short, with https://example.com/short" }),
   ]);
   await showLinks(page);
+  await urlsOnly(page);
   const li = rows[0];
   const anchor = linksOf(li)[0];
   assert.ok(anchor, "the fixture drew no link to tap");
@@ -1327,7 +1368,7 @@ test("a tap on a link opens it and does nothing else: no fold, no read aloud, no
   assert.deepEqual(readAloudMessages(page), ["8700000000000000001"], "the row itself can no longer be read aloud");
 });
 
-test("under Links a tap on the row folds nothing, and the fold chips and summaries stand aside", async () => {
+test("under URLs only a tap on the row folds nothing, and the fold chips and summaries stand aside", async () => {
   const page = newPage();
   await signIn(page);
   const rows = await showDiscord(page, [
@@ -1335,6 +1376,7 @@ test("under Links a tap on the row folds nothing, and the fold chips and summari
   ]);
   assert.equal(page.el("expand-all").hidden, false, "the fixture has nothing to expand");
   await showLinks(page);
+  await urlsOnly(page);
   assert.equal(page.el("expand-all").hidden, true, "Expand all offers to open text that is not on screen");
   assert.equal(page.el("collapse-all").hidden, true);
   const li = rows[0];
@@ -1496,7 +1538,7 @@ test("a link's kind is read from its address alone, and every address is of exac
   assert.equal(unclaimed("https://example.com/docs/design.html"), null, "the test cannot see a link left out of every kind");
 });
 
-test("PRs, Commits, Actions, Issues, Files and Other come up under Links, all on, only while it is on, and go with it", async () => {
+test("the Links menu pops open with its checkboxes, and PRs, Commits, Actions, Issues, Files and Other stand under URLs only, all on, and go with it", async () => {
   // Markup: a group of six toggles in the bar, after the glass, so it stands between none of the
   // filters on the bar's line; web/voice.css hangs it under Links.
   assertMarkupContains("search-float", "link-kinds");
@@ -1505,12 +1547,17 @@ test("PRs, Commits, Actions, Issues, Files and Other come up under Links, all on
   assert.ok(at("search-toggle") < at("link-kinds"), "the kinds stand between the filters on the bar");
   const group = bar.slice(at("link-kinds"), bar.indexOf("</div>", at("link-kinds")));
   assert.match(group, /role="group"/);
-  // Other is of every host, so the group is not only GitHub's. `#266 link-filter-kinds`.
-  assert.match(group, /aria-label="Kinds of link to show"/);
-  assert.match(group, /hidden>/, "the kinds are served on screen");
-  // `#620 link-url-chip`: URL before them, which is no kind (its own test, below).
-  const [url, ...buttons] = [...group.matchAll(/<button ([^>]*)>([^<]*)</g)];
-  assert.equal(url[2], "URL");
+  assert.match(group, /aria-label="Link filter options"/);
+  assert.match(group, /hidden>/, "the menu is served on screen");
+  // The checkboxes first, the dependent one disabled, then the kinds in their own (hidden) row;
+  // Other is of every host, so that row is not only GitHub's. The old URL chip is gone.
+  assert.ok(!HTML_CODE.includes('id="link-raw"'), "the old URL chip is still served");
+  assert.match(group, /<input id="links-urls-only" type="checkbox" \/>URLs only/);
+  assert.match(group, /<input id="links-include-text" type="checkbox" disabled \/>Include link text/);
+  assert.ok(group.indexOf('id="links-urls-only"') < group.indexOf('id="links-include-text"') &&
+    group.indexOf('id="links-include-text"') < group.indexOf('id="link-kind-chips"'), "the menu is not checkboxes, then kinds");
+  assert.match(group, /id="link-kind-chips" role="group" aria-label="Kinds of link to show" hidden/);
+  const buttons = [...group.matchAll(/<button ([^>]*)>([^<]*)</g)];
   assert.deepStrictEqual(buttons.map((b) => b[2]), ["PRs", "Commits", "Actions", "Issues", "Files", "Other"],
     "the kinds are not named as the owner named them, in his order");
   assert.deepStrictEqual(buttons.map((b) => /id="([^"]+)"/.exec(b[1])[1]), KIND_CHIPS);
@@ -1534,10 +1581,14 @@ test("PRs, Commits, Actions, Issues, Files and Other come up under Links, all on
   // `#266 link-filter-kinds`. Six are wider than a phone: never wider than the bar, the row scrolls
   // sideways inside it, no button squeezed narrower than its words, and with no scrollbar to make it
   // taller than the room the list leaves it. A focus ring is drawn inside the button the row clips.
-  assert.match(row, /max-width: 100%/, "the kinds can be wider than the bar, and so than a phone");
-  assert.match(row, /overflow-x: auto/, "the kinds wider than the bar cannot be scrolled to");
-  assert.match(row, /scrollbar-width: none/);
-  assert.match(cssBlock("#link-kinds::-webkit-scrollbar"), /display: none/);
+  assert.match(row, /max-width: 100%/, "the menu can be wider than the bar, and so than a phone");
+  assert.match(row, /flex-direction: column/, "the menu does not stack its checkboxes over the kinds");
+  const chips = cssBlock("#link-kind-chips");
+  assert.match(chips, /max-width: 100%/, "the kinds can be wider than the bar, and so than a phone");
+  assert.match(chips, /overflow-x: auto/, "the kinds wider than the bar cannot be scrolled to");
+  assert.match(chips, /scrollbar-width: none/);
+  assert.match(cssBlock("#link-kind-chips::-webkit-scrollbar"), /display: none/);
+  assert.match(cssBlock("#link-kind-chips[hidden]"), /display: none/, "hidden kinds are drawn anyway");
   assert.match(kind, /flex: 0 0 auto/, "a kind can be squeezed narrower than its words");
   assert.match(cssBlock(".link-kind:focus-visible"), /outline-offset: -2px/, "the focus ring is drawn where the row clips it");
   assert.match(cssBlock("#labels-button[hidden] ~ #link-kinds"),
@@ -1568,10 +1619,16 @@ test("PRs, Commits, Actions, Issues, Files and Other come up under Links, all on
   assert.equal(kinds.hidden, true, "the kinds are up before Links is on");
   await page.el("links-filter").click();
   await page.settle();
-  assert.equal(kinds.hidden, false, "Links came on without its kinds");
-  assert.equal(room(), true, "the list made no room for the kinds");
+  assert.equal(kinds.hidden, false, "Links came on without its menu");
+  assert.equal(room(), true, "the list made no room for the menu");
+  assert.equal(page.el("links-filter").getAttribute("aria-expanded"), "true");
+  assert.equal(page.el("link-kind-chips").hidden, true, "the kinds gate whole messages before URLs only");
+  assert.equal(page.el("links-include-text").disabled, true);
+  await urlsOnly(page);
+  assert.equal(page.el("link-kind-chips").hidden, false, "URLs only did not bring the kinds up");
+  assert.equal(page.el("links-include-text").disabled, false);
   assert.deepStrictEqual(kindsPressed(page), ALL_ON, "with nothing kept, a kind starts off");
-  // Off with Links.
+  // Off with Links (the menu standing open).
   await page.el("links-filter").click();
   await page.settle();
   assert.equal(kinds.hidden, true, "the kinds outlived Links");
@@ -1580,7 +1637,10 @@ test("PRs, Commits, Actions, Issues, Files and Other come up under Links, all on
   await page.el("links-filter").click();
   await page.el("view-switch").click();
   await page.settle();
-  assert.equal(kinds.hidden, false, "the kinds are not over the call view, where Links is");
+  assert.equal(kinds.hidden, false, "the menu is not over the call view, where Links is");
+  assert.equal(page.el("links-urls-only").checked, false, "turning Links on again kept URLs only");
+  await urlsOnly(page);
+  assert.equal(page.el("link-kind-chips").hidden, false, "the kinds are not over the call view");
   await page.el("view-switch").click();
   await page.settle();
   // Off with the bar, by the glass and by Escape.
@@ -1616,6 +1676,8 @@ test("a kind turned off takes its links out of each row, and a row with none lef
     await signIn(page);
     await showDiscord(page, contents.map((content, i) => message({ id: `86000000000000000${i}`, content })));
     await showLinks(page);
+    await urlsOnly(page);
+    await includeLinkText(page);
     return page;
   };
   const page = await run(SCRIPT);
@@ -1640,7 +1702,7 @@ test("a kind turned off takes its links out of each row, and a row with none lef
     "860000000000000004": ["https://example.com/notes/pr-41"],
   }, "PRs off did not take the pull requests, and only them, out of their rows");
   const named = unfiltered(page, "discord-log").find((li) => li.getAttribute("data-id") === "860000000000000004");
-  assert.deepStrictEqual(linkPairs(named), [["PR 41", "https://example.com/notes/pr-41"]],
+  assert.deepStrictEqual(listedPairs(named), [["PR 41 — https://example.com/notes/pr-41", "https://example.com/notes/pr-41"]],
     "a link was hidden for its NAME, or lost it");
   assert.equal(page.el("search-count").textContent, "5 of 6 loaded", "a row with links left went");
   // The number on a button is what it holds whether it is on or off, so a reader can see what
@@ -1707,6 +1769,7 @@ test("Issues, Files and Other take every link the first three do not: the six nu
     await signIn(page);
     await showDiscord(page, contents.map((content, i) => message({ id: `86100000000000000${i}`, content })));
     await showLinks(page);
+    await urlsOnly(page);
     return page;
   };
   const sorted = (list) => [...list].sort();
@@ -1765,6 +1828,7 @@ test("Issues, Files and Other take every link the first three do not: the six nu
     message({ id: "8610000000000000102", content: "the design https://example.com/docs/design.html" }),
   ]);
   await showLinks(sparse);
+  await urlsOnly(sparse);
   assert.deepStrictEqual(kindsCounted(sparse), ["1", "", "", "", "", "1"]);
   const before = shownHrefs(sparse);
   await tapKind(sparse, "file");
@@ -1801,11 +1865,13 @@ test("with every link of a hidden kind, the list says which kinds hid them and h
   ];
   await showDiscord(page, loaded);
   await showLinks(page);
+  await urlsOnly(page);
   await tapKind(page, "pr");
   assert.equal(page.el("search-count").textContent, "1 of 4 loaded");
   assert.equal(page.el("search-empty").hidden, true);
-  // Text that matches only rows whose links are hidden: the search found them, the kinds hid them.
-  await page.el("search-field").setValue("lunch");
+  // A URL term that matches only a row whose link is hidden ("lunch", in the body alone, matches
+  // nothing under URLs only): the search found it, the kinds hid it.
+  await page.el("search-field").setValue("pull/43");
   assert.equal(page.el("search-count").textContent, "0 of 4 loaded");
   assert.equal(page.el("search-empty").hidden, false, "a blank list and no word about why");
   assert.equal(page.el("search-empty").textContent, "None of the loaded messages with a link match that search once PRs are hidden.");
@@ -1842,6 +1908,7 @@ test("with every link of a hidden kind, the list says which kinds hid them and h
   await signIn(bare);
   await showDiscord(bare, backlog(2));
   await showLinks(bare);
+  await urlsOnly(bare);
   await tapKind(bare, "pr");
   assert.equal(bare.el("search-empty").textContent, "No links in the messages loaded so far.");
   // A message's links past what a button prints say so with a plus.
@@ -1849,6 +1916,7 @@ test("with every link of a hidden kind, the list says which kinds hid them and h
   await signIn(busy);
   await showDiscord(busy, [message({ content: Array.from({ length: 120 }, (_unused, n) => `${REPO}/pull/${n + 1}`).join(" ") })]);
   await showLinks(busy);
+  await urlsOnly(busy);
   assert.deepStrictEqual(kindsCounted(busy), [`${sourceConstant("LINK_KIND_COUNT_MAX")}+`, "", "", "", "", ""]);
 });
 
@@ -1867,9 +1935,11 @@ test("the kinds are ANDed with the text and with Pinned, and over Pinned the emp
   await signIn(page);
   await showDiscord(page, messages);
   await showLinks(page);
+  await urlsOnly(page);
   await tapKind(page, "action");
-  // Text AND Links AND the kinds: the deploy messages, less the one whose link is a run.
-  await page.el("search-field").setValue("deploy");
+  // Text AND Links AND the kinds, the words read in the URLs: every row holding a github address,
+  // less the ones whose only link is a run (the deploy run and the pinned run).
+  await page.el("search-field").setValue("github");
   assert.deepStrictEqual(shownHrefs(page), { "8800000000000000201": ["https://example.com/deploy", `${REPO}/pull/41`] });
   assert.equal(page.el("search-count").textContent, "1 of 4 loaded");
   await page.el("search-field").setValue("");
@@ -1888,7 +1958,7 @@ test("the kinds are ANDed with the text and with Pinned, and over Pinned the emp
   assert.equal(page.el("search-empty").hidden, false);
   assert.equal(page.el("search-empty").textContent,
     "None of this channel's pinned messages has a link left once Actions are hidden — turn them back on under the Links button.");
-  await page.el("search-field").setValue("pinned");
+  await page.el("search-field").setValue("runs");
   assert.equal(page.el("search-empty").textContent,
     "None of this channel's pinned messages has a link left once Actions are hidden — turn them back on under the Links button.");
   await tapKind(page, "action");
@@ -1903,6 +1973,7 @@ test("the kinds turned off are kept on this device, and with nothing kept every 
   const channel = () => contents.map((content, i) => message({ id: `890000000000000000${i}`, content }));
   await showDiscord(page, channel());
   await showLinks(page);
+  await urlsOnly(page);
   assert.equal(page.storage.has(HIDDEN_KINDS_KEY), false, "a choice was kept that nobody made");
   await tapKind(page, "pr");
   await tapKind(page, "commit");
@@ -1917,6 +1988,8 @@ test("the kinds turned off are kept on this device, and with nothing kept every 
   assert.equal(again.el("link-kinds").hidden, true, "the kinds came back without Links");
   await showLinks(again);
   assert.deepStrictEqual(kindsPressed(again), ["false", "true", "true", "true", "true", "true"], "PRs came back on by itself");
+  assert.equal(unfiltered(again, "discord-log").length, 3, "a kept hidden kind gated a whole message by default");
+  await urlsOnly(again);
   assert.deepStrictEqual(Object.keys(shownHrefs(again)), ["8900000000000000001", "8900000000000000002"],
     "the kept choice did not hide the pull request");
 
@@ -1936,6 +2009,7 @@ test("the kinds turned off are kept on this device, and with nothing kept every 
     await signIn(kept);
     await reopenedChannel(kept);
     await showLinks(kept);
+    await urlsOnly(kept);
     assert.deepStrictEqual(kindsPressed(kept), pressed, `a device holding ${held} reads as ${kindsPressed(kept)}`);
   }
 
@@ -1945,6 +2019,7 @@ test("the kinds turned off are kept on this device, and with nothing kept every 
   await signIn(forgetful);
   await showDiscord(forgetful, [message({ content: `${REPO}/pull/41` })]);
   await showLinks(forgetful);
+  await urlsOnly(forgetful);
   await tapKind(forgetful, "pr");
   assert.equal(forgetful.storage.has(HIDDEN_KINDS_KEY), false, "the test cannot tell a kept choice from none");
 });
@@ -1954,19 +2029,15 @@ test("the kinds turned off are kept on this device, and with nothing kept every 
 // filters for files and so on. When I click that it switches back to raw URLs instead of the render
 // hyperlink and that would at least let me see where these files live." And: "the URL button is a
 // proper filter composed with a type search term in the search bar" — the text still finds a message
-// by the address in it, whichever way its links are written.
+// by the address in it, whichever way its links are written. Redesigned (`#211 link-filter`): Links
+// first keeps whole messages, and that chip is the menu's URLs only checkbox, kept on no device.
 
 const LINK_RAW_KEY_NAME = "vibe-talk.voice.link-raw-urls";
 /** The README the server labels by its folder, as src/link_labels.rs does. */
 const README = `${REPO}/blob/main/vibe-talk/README.md`;
 
-/**
- * What a link says. Under URL its text is the address in parts with a place to break between them,
- * which this fake DOM keeps as children; otherwise its own text.
- */
-const linkSays = (a) => (a.children.length > 0
-  ? a.children.filter((node) => node.tagName === "#text").map((node) => node.textContent).join("")
-  : a.textContent);
+/** What a listed link says, its address parts (and any name span) together. */
+const linkSays = (a) => a.text();
 const linkWords = (page) => unfiltered(page, "discord-log").flatMap((li) => linksOf(li).map(linkSays));
 
 /** A channel with a labelled README, a named document, a bare address and a message with none. */
@@ -1979,36 +2050,35 @@ const urlChannel = () => [
 ];
 const LABELS = ["vibe-talk/README.md", "the guide", `${REPO}/pull/41`];
 const ADDRESSES = [README, "https://docs.example.com/guide", `${REPO}/pull/41`];
+const NAMED = [`vibe-talk/README.md — ${README}`, "the guide — https://docs.example.com/guide", `${REPO}/pull/41`];
 
-test("URL writes each link under Links as its whole address and back as its name, and is no kind", async () => {
-  // First in the row, before the kinds; off, and never struck through, because off hides nothing.
+test("URLs only lists each link as its whole address, Include link text names it too, and neither is kept or a kind", async () => {
+  // No URL chip: two checkboxes in the menu, the second dependent on the first.
+  assert.ok(!HTML_CODE.includes('id="link-raw"'), "the old URL chip came back");
   const group = HTML_CODE.slice(HTML_CODE.indexOf('id="link-kinds"'));
-  const first = /<button ([^>]*)>([^<]*)</.exec(group);
-  assert.equal(first[2], "URL", "URL is not the first chip under Links");
-  assert.match(first[1], /id="link-raw"/);
-  assert.match(first[1], /type="button"/);
-  assert.match(first[1], /aria-pressed="false"/, "URL is served on");
-  assert.match(first[1], /title="Write each link as its full address"/);
-  assert.match(cssBlock('#link-raw[aria-pressed="false"]'), /text-decoration: none/, "URL off is struck through, as a hidden kind is");
-  // An address is wrapped, never cut short: the reader pressed URL to see all of it.
-  const raw = cssBlock(".row-links[data-raw] .row-link");
-  assert.match(raw, /white-space: normal/, "an address under URL is kept on one line and cut short");
-  assert.match(raw, /overflow-wrap: anywhere/, "a part of an address too long for a line runs off the side");
+  assert.match(group, /<input id="links-urls-only" type="checkbox" \/>URLs only/);
+  assert.match(group, /<input id="links-include-text" type="checkbox" disabled \/>Include link text/);
+  // An address is wrapped, never cut short: URLs only is checked to see all of it.
+  const rawCss = cssBlock(".row-links[data-raw] .row-link");
+  assert.match(rawCss, /white-space: normal/, "an address under URLs only is kept on one line and cut short");
+  assert.match(rawCss, /overflow-wrap: anywhere/, "a part of an address too long for a line runs off the side");
 
   const page = newPage();
   await signIn(page);
   await showDiscord(page, urlChannel());
   await showLinks(page);
-  const chip = page.el("link-raw");
-  assert.equal(chip.getAttribute("aria-pressed"), "false");
-  assert.deepStrictEqual(linkWords(page), LABELS, "off, the links are not written as their names");
-  assert.equal(page.storage.has(LINK_RAW_KEY_NAME), false, "a choice was kept that nobody made");
+  assert.equal(page.el("links-urls-only").checked, false, "URLs only starts checked");
+  assert.equal(page.el("links-include-text").checked, false);
+  assert.equal(page.el("links-include-text").disabled, true);
+  assert.equal(page.el("link-kind-chips").hidden, true, "the kinds stand before URLs only");
+  assert.equal(unfiltered(page, "discord-log").length, 3);
+  assert.deepStrictEqual(linkWords(page), [], "whole messages grew a link list by default");
 
-  await chip.click();
-  await page.settle();
-  assert.equal(chip.getAttribute("aria-pressed"), "true");
-  assert.deepStrictEqual(linkWords(page), ADDRESSES, "on, the links are not written as their addresses");
-  // Still links, to the same places, the address in the title; the same rows, nothing filtered.
+  await urlsOnly(page);
+  assert.equal(page.el("links-urls-only").checked, true);
+  assert.equal(page.el("links-include-text").disabled, false, "Include link text stayed disabled under URLs only");
+  assert.equal(page.el("link-kind-chips").hidden, false);
+  assert.deepStrictEqual(linkWords(page), ADDRESSES, "URLs only does not write the raw addresses");
   assert.deepStrictEqual(unfiltered(page, "discord-log").flatMap((li) => linksOf(li).map((a) => [a.getAttribute("href"), a.getAttribute("title")])),
     ADDRESSES.map((href) => [href, href]));
   // Broken after its slashes, and only between parts of the address, so it wraps where a reader looks.
@@ -2017,69 +2087,195 @@ test("URL writes each link under Links as its whole address and back as its name
   assert.deepStrictEqual(parts, ["https:/", "/", "github.com/", "example/", "project/", "blob/", "main/", "vibe-talk/", "README.md"]);
   assert.ok(readme.children.every((node, i) => (i % 2 === 0 ? node.tagName === "#text" : node.tagName === "wbr")),
     "the address is not its parts with a break between each");
-  assert.equal(page.storage.get(LINK_RAW_KEY_NAME), "on", "the choice was not kept");
 
-  // The kinds still choose which: Files off takes the README away, written either way.
+  // The kinds still choose which: Files off takes the README away.
   await tapKind(page, "file");
   assert.deepStrictEqual(linkWords(page), ADDRESSES.slice(1));
   await tapKind(page, "file");
-
-  // The text finds a message by a word only its address holds — "blob" is in no label and no other
-  // message — and URL only says how its link is written.
+  // The words are read in the URLs: "blob" is in one address and in no body or label.
   await search(page, "blob");
   await page.settle();
-  assert.deepStrictEqual(linkWords(page), [README], "the text did not find the README by its address under URL");
-  await chip.click();
-  await page.settle();
-  assert.deepStrictEqual(linkWords(page), ["vibe-talk/README.md"], "URL off under the text changed which links are shown");
-  assert.equal(page.storage.has(LINK_RAW_KEY_NAME), false, "URL off was not forgotten");
-  await chip.click();
+  assert.deepStrictEqual(linkWords(page), [README], "the text did not find the README by its address");
+  await page.el("search-field").setValue("");
   await page.settle();
 
-  // A reload: Links on again finds URL still on.
-  const again = reloadWith(page.storage, urlChannel());
+  // Include link text: each display name that is not the address, then the address; off again, bare.
+  await includeLinkText(page);
+  assert.deepStrictEqual(linkWords(page), NAMED, "Include link text did not name the links");
+  await includeLinkText(page, false);
+  assert.deepStrictEqual(linkWords(page), ADDRESSES);
+  await includeLinkText(page);
+  // URLs only off: the whole messages, the kinds and the dependent box standing down.
+  await urlsOnly(page, false);
+  assert.deepStrictEqual(linkWords(page), [], "unchecking URLs only kept the listing");
+  assert.equal(page.el("link-kind-chips").hidden, true);
+  assert.equal(page.el("links-include-text").disabled, true);
+  assert.equal(unfiltered(page, "discord-log").length, 3);
+
+  // Nothing is kept: each turn-on resets both boxes, and a reload holding even the old URL
+  // chip's "on" still opens on whole messages.
+  await urlsOnly(page);
+  await page.el("links-filter").click();
+  await page.settle();
+  await page.el("links-filter").click();
+  await page.settle();
+  assert.equal(page.el("links-urls-only").checked, false, "a turn-on kept URLs only");
+  assert.equal(page.el("links-include-text").checked, false, "a turn-on kept Include link text");
+  assert.deepStrictEqual(linkWords(page), []);
+  const store = new Map(page.storage);
+  store.set(LINK_RAW_KEY_NAME, "on");
+  const again = reloadWith(store, urlChannel());
   await signIn(again);
   await reopenedChannel(again);
   await showLinks(again);
-  assert.equal(again.el("link-raw").getAttribute("aria-pressed"), "true", "URL did not outlast a reload");
+  assert.equal(again.el("links-urls-only").checked, false, "the old URL choice checked URLs only");
+  assert.deepStrictEqual(linkWords(again), [], "a reload stripped the messages");
+  await urlsOnly(again);
   assert.deepStrictEqual(linkWords(again), ADDRESSES);
-  // Only the word the page writes turns it on: anything else a device holds reads as off.
-  for (const held of ["true", "1", "ON", ""]) {
-    const store = new Map(page.storage);
-    store.set(LINK_RAW_KEY_NAME, held);
-    const kept = reloadWith(store, urlChannel());
-    await signIn(kept);
-    await reopenedChannel(kept);
-    await showLinks(kept);
-    assert.deepStrictEqual(linkWords(kept), LABELS, `a device holding ${JSON.stringify(held)} writes addresses`);
-  }
-  // Kept with the owner's other settings, so every device writes them the same way.
-  assert.ok(SETTINGS.SYNCED_SETTING_KEYS.includes(page.pure("LINK_RAW_KEY")), "URL is not one of the synced settings");
-  assert.equal(page.pure("LINK_RAW_KEY"), LINK_RAW_KEY_NAME);
 
   // THE CONTROL: with the address never written, this sees the names stay.
   const blind = newPage(new Map(), await brokenModule([{ file: "src/view/channel/rowlinks.ts",
-    find: "      if (raw) rawAddressInto(anchor, link.href);\n      else anchor.textContent = link.name;",
-    replace: "      anchor.textContent = link.name;" }]));
+    find: '      if (mode === "names") anchor.textContent = link.name;',
+    replace: "      if (true) anchor.textContent = link.name;" }]));
   await signIn(blind);
   await showDiscord(blind, urlChannel());
   await showLinks(blind);
-  await blind.el("link-raw").click();
-  await blind.settle();
+  await urlsOnly(blind);
   assert.deepStrictEqual(linkWords(blind), LABELS, "the test cannot tell an address from a name");
 });
 
-test("URL turned on by another device rewrites the links under Links here", async () => {
+test("a rendered body with no anchor still holds its raw Slack and code links, whole, whatever kinds are kept hidden", async () => {
+  // Regression: anchors alone were read from a rendered body, so a written address the rendering
+  // left as text (in code here) was invisible to Links, and a kept hidden kind gated the rest.
+  const blob = `${REPO}/blob/main/docs/guide.md`;
+  const page = newPage(new Map([[HIDDEN_KINDS_KEY, '["other"]']]));
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "8920000000000000001", author: "alice", content: "angle words <https://example.com/angle> after",
+      content_html: "<p>angle words <code>&lt;https://example.com/angle&gt;</code> after</p>\n" }),
+    message({ id: "8920000000000000002", author: "bob", content: "labelled <https://example.org/plan|the plan> after",
+      content_html: "<p>labelled <code>&lt;https://example.org/plan|the plan&gt;</code> after</p>\n" }),
+    message({ id: "8920000000000000003", author: "carol", content: `the file ${blob} after`,
+      content_html: `<p>the file <code>${blob}</code> after</p>\n` }),
+    message({ id: "8920000000000000004", author: "dave", content: "rendered only after",
+      content_html: '<p>rendered <a href="https://example.net/rendered" target="_blank" rel="noopener noreferrer nofollow">only</a> after</p>\n' }),
+    message({ id: "8920000000000000005", author: "erin", content: "nothing to open", content_html: "<p>nothing to open</p>\n" }),
+  ]);
+  await showLinks(page);
+  const rows = unfiltered(page, "discord-log");
+  assert.deepStrictEqual(rows.map((li) => li.getAttribute("data-id")),
+    ["8920000000000000001", "8920000000000000002", "8920000000000000003", "8920000000000000004"],
+    "a raw link in a rendered body, or a kept hidden kind, lost a whole message");
+  for (const li of rows) {
+    assert.equal(li.getAttribute("data-links-view"), null, "a message was stripped by default");
+    assert.equal(rowLinkList(li), undefined);
+    assert.ok(li.text().includes("after"), "the whole message is not there");
+  }
+  assert.equal(page.el("search-count").textContent, "4 of 5 loaded");
+  // Only under URLs only do the kept kinds apply: Other hidden leaves the file alone.
+  await urlsOnly(page);
+  assert.deepStrictEqual(shownHrefs(page), { "8920000000000000003": [blob] },
+    "hidden kinds did not apply under URLs only");
+  await tapKind(page, "other");
+  assert.deepStrictEqual(shownHrefs(page), {
+    "8920000000000000001": ["https://example.com/angle"],
+    "8920000000000000002": ["https://example.org/plan"],
+    "8920000000000000003": [blob],
+    "8920000000000000004": ["https://example.net/rendered"],
+  }, "the union of rendered anchors and written links is not listed");
+});
+
+test("URLs only reads words and phrases in the hrefs, link text only when included, and dates compose per message", async () => {
   const page = newPage();
   await signIn(page);
-  await showDiscord(page, urlChannel());
+  await showDiscord(page, [
+    message({ id: "8930000000000000001", author: "alice", timestamp: "2026-08-10T12:00:00.000Z",
+      content: "quokka notes [zebra guide](https://example.com/kestrel-old)" }),
+    message({ id: "8930000000000000002", author: "bob", timestamp: "2026-08-19T12:00:00.000Z",
+      content: "quokka notes [zebra guide](https://example.com/kestrel-new)" }),
+    message({ id: "8930000000000000003", author: "carol", timestamp: "2026-08-19T13:00:00.000Z",
+      content: "quokka notes with no link" }),
+  ]);
+  const ids = () => unfiltered(page, "discord-log").map((li) => li.getAttribute("data-id"));
+  const type = async (query) => { await page.el("search-field").setValue(query); await page.settle(); };
   await showLinks(page);
-  assert.deepStrictEqual(linkWords(page), LABELS);
-  page.storage.set(LINK_RAW_KEY_NAME, "on");
-  page.pure("applySyncedSetting")(LINK_RAW_KEY_NAME);
+  await type("quokka");
+  assert.deepStrictEqual(ids(), ["8930000000000000001", "8930000000000000002"], "the body is not searched by default");
+  // A link term never rescues a message past its date, in either mode.
+  await type("kestrel after:2026-08-15");
+  assert.deepStrictEqual(ids(), ["8930000000000000002"], "an old linked message bypassed after:");
+  await type("quokka");
+  await urlsOnly(page);
+  assert.deepStrictEqual(ids(), [], "a term only in the body passed under URLs only");
+  await type("kestrel");
+  assert.deepStrictEqual(ids(), ["8930000000000000001", "8930000000000000002"], "a term in the href failed");
+  assert.deepStrictEqual(linkWords(page), ["https://example.com/kestrel-old", "https://example.com/kestrel-new"]);
+  await type("zebra");
+  assert.deepStrictEqual(ids(), [], "a label term passed before Include link text");
+  await includeLinkText(page);
+  assert.deepStrictEqual(ids(), ["8930000000000000001", "8930000000000000002"], "a label term failed with link text");
+  assert.deepStrictEqual(linkWords(page),
+    ["zebra guide — https://example.com/kestrel-old", "zebra guide — https://example.com/kestrel-new"]);
+  await type('"zebra guide"');
+  assert.deepStrictEqual(ids(), ["8930000000000000001", "8930000000000000002"], "a label phrase failed with link text");
+  await includeLinkText(page, false);
+  assert.deepStrictEqual(ids(), [], "a label phrase passed on the hrefs alone");
+  await type("kestrel after:2026-08-15");
+  assert.deepStrictEqual(ids(), ["8930000000000000002"], "URLs only let an old message past after:");
+});
+
+test("the Links menu: Escape and an outside press close it alone, Links reopens it, and Links with it open turns the filter off", async () => {
+  const page = newPage();
+  await signIn(page);
+  await showDiscord(page, [
+    message({ id: "8940000000000000001", content: "see https://example.com/menu" }),
+    message({ id: "8940000000000000002", content: "nothing to open" }),
+  ]);
+  await showLinks(page);
+  const menu = page.el("link-kinds");
+  const filter = page.el("links-filter");
+  assert.equal(menu.hidden, false, "turning Links on did not pop the menu open");
+  assert.equal(filter.getAttribute("aria-expanded"), "true");
+  assert.equal(page.el("links-include-text").disabled, true);
+  await urlsOnly(page);
+  await includeLinkText(page);
+  // Escape in the menu puts the menu away, the filter and its boxes standing.
+  await menu.dispatch("keydown", { key: "Escape", preventDefault() {}, stopPropagation() {} });
   await page.settle();
-  assert.equal(page.el("link-raw").getAttribute("aria-pressed"), "true", "the chip does not say what another device chose");
-  assert.deepStrictEqual(linkWords(page), ADDRESSES, "the links were not rewritten for another device's choice");
+  assert.equal(menu.hidden, true, "Escape did not close the menu");
+  assert.equal(filter.getAttribute("aria-pressed"), "true", "Escape turned Links off");
+  assert.equal(filter.getAttribute("aria-expanded"), "false");
+  assert.deepStrictEqual(linkWords(page), ["https://example.com/menu"], "Escape dropped URLs only");
+  // Links while on with the menu closed reopens it, and does not turn the filter off.
+  await filter.click();
+  await page.settle();
+  assert.equal(menu.hidden, false, "Links did not reopen its menu");
+  assert.equal(filter.getAttribute("aria-pressed"), "true");
+  assert.equal(page.el("links-urls-only").checked, true, "reopening reset URLs only");
+  assert.equal(page.el("links-include-text").checked, true);
+  // A press outside closes the menu alone too.
+  await page.documentEvent("pointerdown", { target: page.el("discord-log"), pointerId: 1, pointerType: "mouse", button: 0 });
+  await page.settle();
+  assert.equal(menu.hidden, true, "an outside press did not close the menu");
+  assert.equal(filter.getAttribute("aria-pressed"), "true", "an outside press turned Links off");
+  assert.equal(unfiltered(page, "discord-log").length, 1);
+  // Reopened, then Links with it open turns the filter off; the next turn-on resets the boxes.
+  await filter.click();
+  await page.settle();
+  assert.equal(menu.hidden, false);
+  await filter.click();
+  await page.settle();
+  assert.equal(filter.getAttribute("aria-pressed"), "false", "Links with its menu open stayed on");
+  assert.equal(menu.hidden, true);
+  assert.equal(unfiltered(page, "discord-log").length, 2);
+  await filter.click();
+  await page.settle();
+  assert.equal(menu.hidden, false);
+  assert.equal(page.el("links-urls-only").checked, false, "a turn-on kept URLs only");
+  assert.equal(page.el("links-include-text").checked, false);
+  assert.equal(page.el("links-include-text").disabled, true);
+  assert.equal(page.el("link-kind-chips").hidden, true);
+  assert.deepStrictEqual(linkWords(page), [], "a turn-on stripped the message");
 });
 
 test("a kind turned off or on keeps a reader at the newest line there, and asks the server for nothing", async () => {
@@ -2091,6 +2287,7 @@ test("a kind turned off or on keeps a reader at the newest line there, and asks 
   await showDiscord(page, Array.from({ length: 30 }, (_unused, i) =>
     message({ id: String(i + 1), content: `note ${i}: ${i % 2 ? `${REPO}/pull/${i}` : `https://example.com/${i}`}` })));
   await showLinks(page);
+  await urlsOnly(page);
   assert.ok(area.scrollHeight > 3 * area.clientHeight, "the fixture is not tall enough to leave a reader short of its foot");
   assert.ok(atBottomOf(area), "Links did not put the reader at the newest link");
   const reads = page.pageReads;
@@ -2119,6 +2316,7 @@ test("a list the filters empty is shown from its head, where it says why, and fi
     await showDiscord(page, Array.from({ length: 30 }, (_unused, i) =>
       message({ id: String(i + 1), content: `note ${i}: ${REPO}/pull/${i + 1}` })));
     await showLinks(page);
+    await urlsOnly(page);
     // The composer below every list keeps it overflowing a phone with all its rows gone, which is the
     // whole reason the sentence needs the reader taken to it. A tall line under the box stands in for
     // it here, where a filtered-out row takes no room and a short list could not be scrolled at all.
@@ -2154,7 +2352,7 @@ test("a list the filters empty is shown from its head, where it says why, and fi
   await page.el("search-field").setValue("no such words");
   assert.equal(sentence.textContent, "None of the loaded messages with a link match that search.");
   assert.equal(area.scrollTop, 0, "text that matches nothing left the reader short of the sentence");
-  await page.el("search-field").setValue("note");
+  await page.el("search-field").setValue("pull");
   assert.equal(sentence.hidden, true);
   assert.ok(atBottomOf(area), "text that matches again left the reader at the oldest match");
 

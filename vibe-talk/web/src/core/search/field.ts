@@ -31,6 +31,14 @@ export interface SearchField {
   /** Whether the Links filter is on. Only while the search bar is open: closing it turns this off. */
   links(): boolean;
   setLinks(on: boolean): void;
+  /** Under Links, whether the search is narrowed to the URLs themselves (`#211 link-filter`):
+   * rows list their URLs and word/phrase leaves match addresses alone. Off each time Links
+   * turns on, so a click first shows whole messages. */
+  linksUrlsOnly(): boolean;
+  setLinksUrlsOnly(on: boolean): void;
+  /** Under URLs only, whether link text (the display name) is searched beside the raw URL. */
+  linksIncludeText(): boolean;
+  setLinksIncludeText(on: boolean): void;
   /**
    * The text whose hits are drawn (`#249 search-highlight`): the query once the typing pauses.
    *
@@ -55,6 +63,8 @@ export function createSearchField(deps: SearchFieldDependencies): SearchField {
   let searchOpen = false;
   let searchQuery = "";
   let linksOnly = false;
+  let linksUrls = false;
+  let linksText = false;
   let markedQuery = "";
   /** The marking a keystroke put off, or null. */
   let searchMarkTimer: TimerHandle | null = null;
@@ -79,7 +89,19 @@ export function createSearchField(deps: SearchFieldDependencies): SearchField {
     },
     links: () => linksOnly,
     setLinks(on) {
+      if (on && !linksOnly) {
+        linksUrls = false;
+        linksText = false;
+      }
       linksOnly = on;
+    },
+    linksUrlsOnly: () => linksUrls,
+    setLinksUrlsOnly(on) {
+      linksUrls = on;
+    },
+    linksIncludeText: () => linksText,
+    setLinksIncludeText(on) {
+      linksText = on;
     },
     marked: () => markedQuery,
     setMarked(text) {

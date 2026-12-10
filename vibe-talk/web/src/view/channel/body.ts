@@ -5,7 +5,7 @@
 // except the per-message text cache, which holds text only, never nodes.
 
 import type { Message } from "../../contract/index.ts";
-import { HTTP_ADDRESS, linksIn } from "../../foundation/index.ts";
+import { HTTP_ADDRESS, linksIn, mergeLinks } from "../../foundation/index.ts";
 import { RESTATED_CLASS } from "./fold.ts";
 import { headingOf } from "../../present/rows/index.ts";
 import type { MessageHeading } from "../../present/rows/index.ts";
@@ -43,6 +43,7 @@ export interface MessageBodies {
 export function createMessageBodies(deps: MessageBodyDependencies): MessageBodies {
   const wireMessageLinks = deps.wireMessageLinks;
   const textByMessage = new WeakMap<Message, string>();
+  const linksByMessage = new WeakMap<Message, { href: string; name: string }[]>();
 
 /**
  * Text as plain paragraphs: each run of lines that are not blank is a paragraph, and the lines in
@@ -177,13 +178,21 @@ function messageText(message: Message): string {
 }
 
 /**
- * The links one message draws. A rendered body's links are its anchors — what the reader can tap,
- * exactly — and a body drawn from text has none drawn, so its links are read from the text as the
- * voice transcript's are.
+ * The one list of a message's links (`#211 link-filter`): the anchors its rendering drew TOGETHER
+ * WITH the links its text holds as written (Slack `<url>` and `<url|label>`, Markdown `[x](y)`,
+ * bare addresses), merged by address (`mergeLinks`). Anchors alone lost every written address the
+ * rendering left as text — in code, or refused by it — while search matching read the raw text
+ * too, so a message could match by a link the Links filter then hid it for lacking. Every
+ * consumer (the filter, the URL list, counts, cards, `has:link`) reads this list.
  */
 
 function messageLinks(message: Message): { href: string; name: string }[] {
-  return renderedHtmlOf(message) !== "" ? anchorsIn(messageBody(message)) : linksIn(rawTextOf(message));
+  let held = linksByMessage.get(message);
+  if (!held) {
+    held = mergeLinks(renderedHtmlOf(message) !== "" ? anchorsIn(messageBody(message)) : [], linksIn(rawTextOf(message)));
+    linksByMessage.set(message, held);
+  }
+  return held;
 }
 
 /** Draw a row's messages into its body, one `.md` box each, in order. */

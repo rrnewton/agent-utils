@@ -176,6 +176,10 @@ a.search-hit-link {
 
 /* One link per line, each the width of the row and tall enough to be a target on its own: these
    are the things the reader came here to tap, several to a row, one above another. */
+.row-link-name {
+  font-weight: 600;
+}
+
 .row-links {
   display: flex;
   flex-direction: column;

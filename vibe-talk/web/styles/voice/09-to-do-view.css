@@ -1944,15 +1944,59 @@ li[data-labels-below] > .meta > .label-chips {
   top: calc(100% + 1px + var(--kinds-gap));
   right: var(--links-mid);
   display: flex;
+  flex-direction: column;
+  max-width: 100%;
+  background: var(--panel);
+  border: 1px solid var(--edge);
+  border-radius: 0.6rem;
+  box-shadow: 0 4px 18px color-mix(in srgb, var(--shadow) 35%, transparent);
+  padding: 0.25rem 0.5rem;
+  z-index: 30;
+  transform: translateX(min(50%, var(--links-mid)));
+}
+
+/* The Links menu's two checkboxes, at the bar's target height; the child
+   stands under the choice it belongs to. */
+.links-option {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: var(--toggle-hit);
+  padding: 0 0.5rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.links-option-child {
+  margin-left: 1.75rem;
+}
+
+.links-option input[type="checkbox"] {
+  flex: 0 0 auto;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin: 0;
+  padding: 0;
+}
+
+.links-option:has(input:disabled) {
+  color: var(--muted);
+}
+
+#link-kind-chips {
+  display: flex;
   max-width: 100%;
   overflow-x: auto;
   overflow-y: hidden;
   overscroll-behavior-x: contain;
   scrollbar-width: none;
-  transform: translateX(min(50%, var(--links-mid)));
 }
 
-#link-kinds::-webkit-scrollbar {
+#link-kind-chips[hidden] {
+  display: none;
+}
+
+#link-kind-chips::-webkit-scrollbar {
   display: none;
 }
 
@@ -2026,16 +2070,6 @@ li[data-labels-below] > .meta > .label-chips {
 
 .link-kind[aria-pressed="false"] {
   text-decoration: line-through;
-}
-
-/* `#620 link-url-chip`. URL is no kind: off hides nothing, so it is never struck through, and a little
-   room after it sets it apart from the kinds it stands before. */
-#link-raw[aria-pressed="false"] {
-  text-decoration: none;
-}
-
-#link-raw {
-  margin-right: 6px;
 }
 
 /* `#266 link-filter-kinds`. The row clips what spills past it, now that it scrolls, and a focus ring

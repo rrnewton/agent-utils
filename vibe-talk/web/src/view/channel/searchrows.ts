@@ -7,7 +7,7 @@
 
 import type { ScrollCause } from "./scrollkeep.ts";
 import type { Message } from "../../contract/index.ts";
-import { linksIn } from "../../foundation/index.ts";
+import { linksIn, mergeLinks } from "../../foundation/index.ts";
 import { searchScopeWords } from "../../present/notices/index.ts";
 import { LINK_KINDS, seamPlan } from "../../present/rows/index.ts";
 import { dayClock, dayKeyOf, messageTimeLabel } from "../../present/time/index.ts";
@@ -36,6 +36,8 @@ export interface SearchFieldLike {
   query(): string;
   marked(): string;
   links(): boolean;
+  linksUrlsOnly?(): boolean;
+  linksIncludeText?(): boolean;
   markSoon(): void;
   markNow(): void;
 }
@@ -154,6 +156,7 @@ export interface SearchRowsDependencies {
   cardIsMine?(row: Element): boolean;
   takeDownRowLinks(row: Element): number;
   heldLinks(row: Element): Array<{ kind: string }>;
+  linksOf?(row: Element): Array<{ kind: string }>;
   hiddenKindNames(tally: Map<string, number>): string;
   renderLinkKindCounts(counts: Map<string, number>): void;
   drawCardGaps(list: HTMLElement): void;
@@ -318,40 +321,38 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   function messageMatchLinks(message: Message): Array<{ href: string; name: string }> {
     let held = matchLinksByMessage.get(message);
     if (!held) {
-      const byAddress = new Map<string, { href: string; name: string }>();
-      const add = (href: unknown, name: unknown): void => {
-        const address = String(href || "");
-        if (!address) return;
-        const words = String(name || "") || address;
-        const kept = byAddress.get(address);
-        // The fuller name is kept: a drawn name may be the written one cut
-        // short, and the cut words are exactly what a search may ask for.
-        if (!kept) byAddress.set(address, { href: address, name: words });
-        else if (words.length > kept.name.length) kept.name = words;
-      };
-      for (const link of deps.messageLinks(message)) add(link.href, link.name);
-      for (const link of linksIn(deps.rawTextOf(message))) add(link.href, link.name);
-      held = [...byAddress.values()];
+      held = mergeLinks(deps.messageLinks(message), linksIn(deps.rawTextOf(message)));
       matchLinksByMessage.set(message, held);
     }
     return held;
   }
 
-  const linkTextByMessage = new WeakMap<object, string>();
+  const linksOn = (): boolean => searchField.open() && searchField.links();
+  const urlsOnly = (): boolean => linksOn() && Boolean(searchField.linksUrlsOnly?.());
+  const includeLinkText = (): boolean => Boolean(searchField.linksIncludeText?.());
 
-  /** A message's link addresses and names, folded as one text (`#1895`). */
-  function messageLinkText(message: Message): string {
-    let text = linkTextByMessage.get(message);
+  const linkTextByMessage = new WeakMap<object, Map<string, string>>();
+
+  /** Links as one folded text: addresses alone, or addresses and display names. */
+  function foldedLinks(links: ReadonlyArray<{ href: string; name: string }>, withText: boolean): string {
+    return deps.language.searchFold(links.map((link) => withText ? `${link.href}\n${link.name}` : link.href).join("\n"));
+  }
+
+  function messageLinkText(message: Message, withText = true): string {
+    let texts = linkTextByMessage.get(message);
+    if (!texts) { texts = new Map(); linkTextByMessage.set(message, texts); }
+    const key = withText ? "text" : "urls";
+    let text = texts.get(key);
     if (text === undefined) {
-      text = deps.language.searchFold(messageMatchLinks(message).map((link) => `${link.href}\n${link.name}`).join("\n"));
-      linkTextByMessage.set(message, text);
+      text = foldedLinks(messageMatchLinks(message), withText);
+      texts.set(key, text);
     }
     return text;
   }
 
-  /** Whether every term is a folded substring of a message's link addresses or names (`#1895`). */
+  /** Whether every term is in a message's links, in the standing mode (`#1895`, `#211`). */
   const messageLinkMatch = (message: Message, terms: readonly string[]): boolean =>
-    terms.length > 0 && terms.every((term) => messageLinkText(message).includes(term));
+    terms.length > 0 && terms.every((term) => messageLinkText(message, !urlsOnly() || includeLinkText()).includes(term));
 
   function messageSubject(message: Message): unknown {
     let subject = subjectByMessage.get(message);
@@ -376,16 +377,35 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   }
 
   const messageMatches = (node: unknown, message: unknown): boolean => {
+    const one = message as Message;
+    // `#211 link-filter`: under Links the query and the hyperlink must be in the SAME
+    // message, so dates, labels, authors and operators compose with the link instead of
+    // a link-term rescue bypassing them. URLs only narrows word/phrase leaves to the
+    // addresses (and the display names, when included); every other leaf reads the
+    // message as it always did, because the same tree runs over a cloned subject.
+    if (linksOn() && messageMatchLinks(one).length === 0) return false;
     // `#1853`: `pinned` is read fresh (see `isPinnedId`), never from the cache.
-    const base = messageSubject(message as Message) as { pinned?: boolean };
-    const subject = { ...base, pinned: deps.isPinnedId ? deps.isPinnedId((message as Message).id) : false };
+    const base = messageSubject(one) as { pinned?: boolean; text: string };
+    const subject = {
+      ...base,
+      ...(urlsOnly() ? { text: messageLinkText(one, includeLinkText()) } : {}),
+      pinned: deps.isPinnedId ? deps.isPinnedId(one.id) : false,
+    };
     return deps.language.searchQueryMatches(node, subject as never, searchDayStart as never);
   };
 
   function rowMatches(row: Element, node: unknown, text: string | null): boolean {
     const messages = rowMessages(row);
     if (messages.length > 0) return messages.some((message) => messageMatches(node, message));
-    return text !== null && deps.language.searchQueryMatches(node, deps.language.searchSubject({ text }), searchDayStart as never);
+    if (text === null) return false;
+    if (!linksOn()) return deps.language.searchQueryMatches(node, deps.language.searchSubject({ text }), searchDayStart as never);
+    const written = (row as SearchRow).linkText;
+    const links = typeof written === "string" ? linksIn(written) : [];
+    if (links.length === 0) return false;
+    const subject = urlsOnly()
+      ? { ...(deps.language.searchSubject({ links: links.map((link) => link.href) }) as object), text: foldedLinks(links, includeLinkText()) }
+      : deps.language.searchSubject({ text, links: links.flatMap((link) => [link.href, link.name]) });
+    return deps.language.searchQueryMatches(node, subject as never, searchDayStart as never);
   }
 
   function threadsWithHits(node: unknown): Set<string> {
@@ -434,7 +454,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     if (messages.length > 0) return messages.some((message) => messageLinkMatch(message, terms));
     const text = (row as SearchRow).linkText;
     if (typeof text !== "string") return false;
-    const folded = deps.language.searchFold(linksIn(text).map((link) => `${link.href}\n${link.name}`).join("\n"));
+    const folded = foldedLinks(linksIn(text), !urlsOnly() || includeLinkText());
     return terms.every((term) => folded.includes(term));
   }
 
@@ -679,7 +699,6 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
   interface PageFilters {
     links: boolean;
     author: string;
-    linkThreadHits: Set<string> | null;
     linkThreads: Set<string> | null;
   }
 
@@ -691,13 +710,12 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
    * growth never gives way to a row the filter hides (liaison 1206).
    */
   function passesPageFilters(row: Element, id: string, shown: number, filters: PageFilters, mine?: boolean): boolean {
-    const { links, author, linkThreadHits, linkThreads } = filters;
-    // `#1895`: a card, and a root heading a thread, hold no link list of
-    // their own; under Links they stand when their thread holds the link.
-    const threadLinkHit = id === "thread-list"
-      ? (linkThreadHits !== null && linkThreadHits.has(String(row.getAttribute("data-context-id")))) ||
-        (linkThreads !== null && linkThreads.has(String(row.getAttribute("data-context-id"))))
-      : id === "discord-log" && linkThreadHits !== null && rowHeadsHitThread(row, linkThreadHits);
+    const { links, author, linkThreads } = filters;
+    // A thread card stands for its thread, and a root in Main for its thread's
+    // replies; in a thread or flat list every message answers for itself.
+    const threadLinkHit = linkThreads !== null && (id === "thread-list"
+      ? linkThreads.has(String(row.getAttribute("data-context-id")))
+      : id === "discord-log" && deps.selectionView() === "main" && rowHeadsHitThread(row, linkThreads));
     return (!links || shown > 0 || threadLinkHit) && deps.authorPasses(row, author, mine);
   }
 
@@ -714,14 +732,17 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     if (!links && author === "everyone") return null;
     if ((links && !deps.shownLinkCount) || (author !== "everyone" && !deps.cardIsMine)) return null;
     const parsed = searchParsed(searchField.query());
-    const typed = parsed.node !== null;
-    const filters: PageFilters = {
-      links, author,
-      linkThreadHits: links && typed ? threadsWithLinkHits(parsed.terms) : null,
-      linkThreads: links && !typed ? threadsWithLinks() : null,
+    const filters: PageFilters = { links, author, linkThreads: null };
+    const matchNode = parsed.node !== null ? deps.expandLabelQuery(parsed.node) : null;
+    return (row: Element) => {
+      // A far hit answers for itself: any link in the default mode (hidden kinds
+      // never gate it); under URLs only a link of a kind still shown, and the
+      // typed query again over the URLs, since the server matched whole text.
+      if (links && urlsOnly() && matchNode !== null && !rowMatches(row, matchNode, row.getAttribute("data-search"))) return false;
+      const shown = !links ? 0 : urlsOnly() ? deps.shownLinkCount!(row) : rowHasLink(row) ? 1 : 0;
+      return passesPageFilters(row, "discord-log", shown, filters,
+        author !== "everyone" ? deps.cardIsMine!(row) : undefined);
     };
-    return (row: Element) => passesPageFilters(row, "discord-log", links ? deps.shownLinkCount!(row) : 0, filters,
-      author !== "everyone" ? deps.cardIsMine!(row) : undefined);
   }
 
   function applySearch(): void {
@@ -757,11 +778,9 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
     const links = searchField.open() && searchField.links();
     // `#1895`: under Links, the query against the links themselves, and the
     // threads holding a link, so cards and roots are judged by their threads.
-    const termsForLinks = links ? searchParsed(searchField.query()).terms : [];
-    const linkThreadHits = links && typed ? threadsWithLinkHits(termsForLinks) : null;
-    const linkThreads = links && !typed ? threadsWithLinks() : null;
+    const linkThreads = links ? threadsWithLinks() : null;
     const author = deps.authorChoosing();
-    const filters: PageFilters = { links, author, linkThreadHits, linkThreads };
+    const filters: PageFilters = { links, author, linkThreads };
     if (deps.gatheredParent() !== null && (typed || links || deps.pinsOnly() || author !== "everyone")) deps.putRepliesBack();
     const scope = searchScope();
     let matched = 0;
@@ -800,18 +819,18 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
           continue;
         }
         const text = row.getAttribute("data-search");
-        const shown = links && text !== null ? deps.showRowLinks(row) : deps.takeDownRowLinks(row);
+        // Whole messages by default: nothing is stripped, and any hyperlink
+        // counts. Only URLs only draws the list, where hidden kinds apply.
+        const drawn = links && urlsOnly() && text !== null ? deps.showRowLinks(row) : deps.takeDownRowLinks(row);
+        const shown = links && text !== null ? (urlsOnly() ? drawn : rowHasLink(row) ? 1 : 0) : drawn;
         // `#2200`: judged once, here, and only while a search is typed (the
         // pass's old short-circuit): a second `rowMatches` per row per pass
         // re-renders bodies (the rendered-body test counts template parses).
         const direct = typed && text !== null && rowMatches(row, matchNode, text);
         const said = !typed || (text !== null && (direct ||
-          (links && rowLinkMatch(row, termsForLinks)) || (replyHits !== null &&
+          (replyHits !== null &&
           (id === "thread-list" ? replyHits.has(String(row.getAttribute("data-context-id")))
             : id === "discord-log" && rowHeadsHitThread(row, replyHits))) ||
-          (linkThreadHits !== null &&
-            (id === "thread-list" ? linkThreadHits.has(String(row.getAttribute("data-context-id")))
-              : id === "discord-log" && rowHeadsHitThread(row, linkThreadHits))) ||
           (wholeThreads !== null && wholeThreads.size > 0 &&
             (id === "thread-list" ? wholeThreads.has(String(row.getAttribute("data-context-id")))
               : rowInHitThread(row, wholeThreads)))));
@@ -833,7 +852,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
         if (counts && text !== null && !row.hasAttribute("data-absorbed") && !row.hasAttribute("data-server-hit")) {
           const weight = Math.max(1, idsOf(row).length);
           loaded += weight;
-          const held = links ? deps.heldLinks(row) : [];
+          const held = links ? (deps.linksOf ? deps.linksOf(row) : deps.heldLinks(row)) : [];
           if (held.length > 0) tally.linked += 1;
           if (shown > 0) tally.kept += 1;
           if (said && held.length > 0) tally.saidLinked += 1;
@@ -1059,7 +1078,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
       if (author !== "everyone" && tally === null) return deps.authorEmptySentence(author, searching, true);
       if (!searching) return "";
       if (tally === null) return "None of this channel's pinned messages match that search.";
-      return tally.saidLinked > 0
+      return tally.saidLinked > 0 && deps.hiddenKindNames(tally.matching)
         ? "None of this channel's pinned messages with a link match that search once " +
           `${deps.hiddenKindNames(tally.matching)} are hidden.`
         : "None of this channel's pinned messages with a link match that search.";
@@ -1083,7 +1102,7 @@ export function createSearchRows(deps: SearchRowsDependencies): SearchRows {
       return author === "mine" ? "None of your messages loaded so far has a link." :
         "None of the messages from anyone else loaded so far has a link.";
     }
-    return tally.saidLinked > 0
+    return tally.saidLinked > 0 && deps.hiddenKindNames(tally.matching)
       ? `None of the loaded messages with a link match that search once ${deps.hiddenKindNames(tally.matching)} are hidden.`
       : "None of the loaded messages with a link match that search.";
   }

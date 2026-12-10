@@ -130,13 +130,10 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
     // search and tapping URL, before typing a word.
     const linkTerms = deps.linkTerms();
     const links = linkTerms !== null;
-    const linkThreads = links ? (typed ? deps.threadsWithLinkHits(linkTerms) : deps.threadsWithLinks()) : null;
-    const linkGate = (row: HTMLElement, textHit: boolean): boolean => {
-      if (!links) return textHit;
-      if (!deps.rowHasLink(row)) return false;
-      if (!typed) return true;
-      return textHit || deps.rowLinkMatch(row, linkTerms as string[]);
-    };
+    const linkThreads = links ? deps.threadsWithLinks() : null;
+    // The matcher itself already requires the link in the matched message
+    // (and scopes words to URLs in that mode); no term rescue bypasses dates.
+    const linkGate = (row: HTMLElement, textHit: boolean): boolean => textHit && (!links || deps.rowHasLink(row));
     const allRows = [...deps.leftById("side-cards").children] as HTMLElement[];
     const rows = allRows.filter((row) => row.hasAttribute("data-card"));
     const replyHits = typed ? deps.threadsWithHits(node) : null;
@@ -158,7 +155,7 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       const inReplies = !own && replyHits !== null && replyHits.has(String(row.getAttribute("data-id")));
       // `#1895`: under Links the card is chosen by its thread's links alone.
       const linkHit = linkThreads !== null && linkThreads.has(String(row.getAttribute("data-id")));
-      const said = links ? (linkHit || revealed) : (own || inReplies || revealed);
+      const said = links ? ((linkHit && (own || inReplies)) || revealed) : (own || inReplies || revealed);
       if (row.hidden === kept) row.hidden = !kept;
       setClassWord(row, "search-hidden", !said);
       deps.markReplyMatch(row, inReplies);
@@ -166,7 +163,7 @@ export function createCardRuns(deps: CardRunsDependencies): CardRuns {
       // words, whatever its replies matched.
       deps.markSearchHits(row, own || inReplies || linkHit ? marking : []);
       if (fresh) unread += 1;
-      if (kept && (links ? linkHit : (own || inReplies))) shown += 1;
+      if (kept && (links ? linkHit && (own || inReplies) : (own || inReplies))) shown += 1;
       cardShown.set(String(row.getAttribute("data-id")), kept && said);
     }
     // `#419 threads-view-main-messages`. Main's messages among the cards: the read mode chose them as they

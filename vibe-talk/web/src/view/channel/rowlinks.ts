@@ -25,7 +25,7 @@ type LinkRow = HTMLElement & {
   messages?: Message[];
   linkText?: string;
   linkView?: {
-    key: string; links: RowLink[]; hidden: ReadonlySet<string> | null; raw: boolean | null;
+    key: string; links: RowLink[]; hidden: ReadonlySet<string> | null; mode: string | null;
     count: number; node: HTMLElement | null;
   } | null;
 };
@@ -48,6 +48,10 @@ export interface RowLinksDependencies {
   searchOpen(): boolean;
   linksOn(): boolean;
   setLinks(on: boolean): void;
+  linksUrlsOnly?(): boolean;
+  setLinksUrlsOnly?(on: boolean): void;
+  linksIncludeText?(): boolean;
+  setLinksIncludeText?(on: boolean): void;
   view(): string;
   currentChannelId(): string | null;
   selectionView(): string;
@@ -69,6 +73,12 @@ export interface RowLinks {
   shownLinkCount(row: Element): number;
   takeDownRowLinks(row: Element): number;
   heldLinks(row: Element): RowLink[];
+  /** Every link a row holds, kinds and all, drawn or not (`#211 link-filter`). */
+  linksOf(row: Element): RowLink[];
+  linksMenuOpen(): boolean;
+  setLinksMenuOpen(open: boolean): void;
+  setLinksUrlsOnly(on: boolean): void;
+  setLinksIncludeText(on: boolean): void;
   showingLinks(row: Element): boolean;
   filterPlace(): string;
   setLinksOnly(on: boolean): void;
@@ -111,15 +121,25 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     return [...byAddress.values()];
   }
 
-  function linkList(links: RowLink[], raw: boolean): HTMLElement {
+  // `mode` is "urls" (the raw addresses), "urls-text" (each display name that is not the
+  // address, then the address), or the older name/raw listing a direct caller still gets.
+  function linkList(links: RowLink[], mode: string): HTMLElement {
     const list = document.createElement("div");
     list.className = "row-links";
-    if (raw) list.setAttribute("data-raw", "");
+    if (mode !== "names") list.setAttribute("data-raw", "");
     for (const link of links) {
       const anchor = document.createElement("a");
       anchor.className = "row-link";
-      if (raw) rawAddressInto(anchor, link.href);
-      else anchor.textContent = link.name;
+      if (mode === "names") anchor.textContent = link.name;
+      else {
+        if (mode === "urls-text" && link.name !== link.href) {
+          const words = document.createElement("span");
+          words.className = "row-link-name";
+          words.textContent = link.name;
+          anchor.append(words, document.createTextNode(" — "));
+        }
+        rawAddressInto(anchor, link.href);
+      }
       anchor.setAttribute("href", link.href);
       anchor.setAttribute("target", "_blank");
       anchor.setAttribute("rel", "noopener noreferrer");
@@ -153,16 +173,17 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     let drawn = linkRow.linkView;
     if (!drawn || drawn.key !== key) {
       if (drawn && drawn.node && drawn.node.parentNode === linkRow) linkRow.removeChild(drawn.node);
-      drawn = { key, links: rowLinks(linkRow), hidden: null, raw: null, count: 0, node: null };
+      drawn = { key, links: rowLinks(linkRow), hidden: null, mode: null, count: 0, node: null };
       linkRow.linkView = drawn;
     }
-    if (drawn.hidden !== linkKinds.hidden() || drawn.raw !== linkKinds.raw()) {
+    const mode = deps.linksUrlsOnly?.() ? (deps.linksIncludeText?.() ? "urls-text" : "urls") : linkKinds.raw() ? "raw" : "names";
+    if (drawn.hidden !== linkKinds.hidden() || drawn.mode !== mode) {
       if (drawn.node && drawn.node.parentNode === linkRow) linkRow.removeChild(drawn.node);
       const shown = drawn.links.filter((link) => !linkKinds.hidden().has(link.kind));
       drawn.hidden = linkKinds.hidden();
-      drawn.raw = linkKinds.raw();
+      drawn.mode = mode;
       drawn.count = shown.length;
-      drawn.node = shown.length > 0 ? linkList(shown, linkKinds.raw()) : null;
+      drawn.node = shown.length > 0 ? linkList(shown, mode) : null;
     }
     if (drawn.node && drawn.node.parentNode !== linkRow) placeAfterBody(linkRow, drawn.node);
     if (drawn.count > 0) linkRow.setAttribute("data-links-view", "true");
@@ -198,12 +219,17 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
 
   const showingLinks = (row: Element): boolean => row.getAttribute("data-links-view") === "true";
   const heldLinks = (row: Element): RowLink[] => ((row as LinkRow).linkView ? (row as LinkRow).linkView?.links as RowLink[] : []);
+  const linksOf = (row: Element): RowLink[] => (row as LinkRow).linkView?.key === rowLinkKey(row as LinkRow)
+    ? (row as LinkRow).linkView!.links : rowLinks(row as LinkRow);
+  /** Whether the Links menu stands open: opened by turning Links on, put away on its own. */
+  let menuOpen = false;
 
   const filterPlace = (): string =>
     [deps.view(), deps.currentChannelId(), deps.selectionView(), deps.selectionThreadId() || ""].join("\u0000");
 
   function setLinksOnly(on: boolean): void {
     if (on === deps.linksOn()) return;
+    menuOpen = on;
     deps.keepingFilterPlace(() => deps.liftingHideRead(() => {
       deps.setLinks(on);
       el("links-filter").setAttribute("aria-pressed", on ? "true" : "false");
@@ -250,6 +276,28 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     });
   }
 
+  function setLinksMenuOpen(open: boolean): void {
+    menuOpen = open && deps.linksOn();
+    renderLinkKinds();
+  }
+
+  function redrawLinks(change: () => void): void {
+    deps.keepingFilterPlace(() => {
+      change();
+      renderLinkKinds();
+      deps.renderScrollTools();
+      deps.inOtherColumn(deps.renderScrollTools);
+    });
+  }
+
+  function setLinksUrlsOnly(on: boolean): void {
+    redrawLinks(() => deps.setLinksUrlsOnly?.(on));
+  }
+
+  function setLinksIncludeText(on: boolean): void {
+    redrawLinks(() => deps.setLinksIncludeText?.(on));
+  }
+
   function setLinksRaw(on: boolean): void {
     deps.keepingFilterPlace(() => {
       linkKinds.setRaw(on);
@@ -283,15 +331,22 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
   }
 
   function renderLinkKinds(): void {
-    const up = deps.linksOn() && !el("links-filter").hidden;
+    const up = deps.linksOn() && menuOpen && !el("links-filter").hidden;
     el("link-kinds").hidden = !up;
+    el("links-filter").setAttribute("aria-expanded", up ? "true" : "false");
     if (up) el("screen-main").setAttribute("data-link-kinds", "");
     else el("screen-main").removeAttribute("data-link-kinds");
+    const urlsOnly = Boolean(deps.linksUrlsOnly?.());
+    const urls = el("links-urls-only") as HTMLInputElement;
+    const text = el("links-include-text") as HTMLInputElement;
+    urls.checked = urlsOnly;
+    text.checked = Boolean(deps.linksIncludeText?.());
+    text.disabled = !urlsOnly;
+    el("link-kind-chips").hidden = !urlsOnly;
     placeLinkKinds();
     for (const { kind, chip } of LINK_KINDS) {
       el(chip).setAttribute("aria-pressed", linkKinds.hidden().has(kind) ? "false" : "true");
     }
-    el("link-raw").setAttribute("aria-pressed", linkKinds.raw() ? "true" : "false");
   }
 
   function renderLinkKindCounts(kinds: Map<string, number>): void {
@@ -316,5 +371,6 @@ export function createRowLinks(deps: RowLinksDependencies): RowLinks {
     authorFilters, showRowLinks, shownLinkCount, takeDownRowLinks, heldLinks, showingLinks, filterPlace,
     setLinksOnly, authorChoosing, setAuthorFilter, cycleAuthorFilter, authorEmptySentence,
     setLinkKindShown, setLinksRaw, renderLinkKinds, renderLinkKindCounts, hiddenKindNames,
+    linksOf, linksMenuOpen: () => menuOpen, setLinksMenuOpen, setLinksUrlsOnly, setLinksIncludeText,
   };
 }

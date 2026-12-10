@@ -28,7 +28,7 @@ import { PAGE_CODE, SETTINGS, ACKNOWLEDGED, ALICE, BOTTOM_SLACK_PX, BOUND_NOTICE
   startTalking, statusText, storedPin, tagged, tallChannel, tapArrow, tapBookmarkClear, tapKind,
   tapPin, tapRow, test, threadBadge, threadButton, threadData, threadPage, threadedService,
   throughHere, timelineAnswer, turnTodoOn, twoColumnServer, twoColumns, unfiltered, unreadChip,
-  unreadSaid, viewOf, wordsIn, yOf, youSay, togglePinned, pickLabel, FakeElement } from "./fixture.mjs";
+  unreadSaid, viewOf, wordsIn, yOf, youSay, togglePinned, pickLabel, FakeElement, urlsOnly, openLinksMenu, turnLinksOff } from "./fixture.mjs";
 
 const MESSAGE_EPOCH = Date.parse("2026-08-19T04:31:00.000Z");
 
@@ -4362,19 +4362,19 @@ test("`#243 filter-keeps-selection`: Links on and off keeps the selected message
   await signIn(page);
   await showDiscord(page, placeChannel());
   await showLinks(page);
-  // Under Links: a message with a link, selected, and Links turned off.
+  // Under Links, whole messages by default: a message with a link, selected, and Links turned
+  // off. Choosing the row was a press outside the Links menu and put it away, so turning Links
+  // off reopens the menu first (`turnLinksOff`); Links pressed with the menu away does no more.
   parkAt(page, "21", 170);
   await clickRow(page, "21");
   let y = yOf(page, "21");
-  await page.el("links-filter").click();
-  await page.settle();
+  await turnLinksOff(page);
   keptAt(page, "21", y, "turning Links off");
   assert.deepStrictEqual(litIds(page), ["21"]);
   await page.el("links-filter").click();
   await page.settle();
   keptAt(page, "21", y, "turning Links on");
-  await page.el("links-filter").click();
-  await page.settle();
+  await turnLinksOff(page);
   // THE HIDDEN ANCHOR. Message 20 has no link: under Links the next message shown, 21, stands where it
   // stood, and the status line says why. A tap chose it, so the selection stays with it, to come back.
   parkAt(page, "20", 140);
@@ -4384,8 +4384,7 @@ test("`#243 filter-keeps-selection`: Links on and off keeps the selected message
   await page.settle();
   keptAt(page, "21", y, "turning Links on over a message without a link");
   assert.equal(statusText(page), "Filtered out — the nearest is here.");
-  await page.el("links-filter").click();
-  await page.settle();
+  await turnLinksOff(page);
   keptAt(page, "20", y, "turning Links on and off without a scroll");
   await press(page, page.el("scroll-area"), "ArrowDown");
   assert.equal(selectedId(page), "21", "the selection did not stay with the message Links hid");
@@ -4421,10 +4420,16 @@ test("`#243 filter-keeps-selection`: PRs, Commits and Actions keep the selected 
   await signIn(page);
   await showDiscord(page, placeChannel());
   await showLinks(page);
-  // A document's link stays through every kind turned off and on.
+  // The kinds are URLs only's, so that box is checked while the menu the turn-on opened stands.
+  await urlsOnly(page);
+  assert.equal(page.el("link-kind-chips").hidden, false, "URLs only did not stand the kinds");
+  // A document's link stays through every kind turned off and on. Choosing the row put the menu
+  // away, so it is reopened — without moving the row — before a kind can be tapped.
   parkAt(page, "27", 190);
   await clickRow(page, "27");
   const y = yOf(page, "27");
+  await openLinksMenu(page);
+  keptAt(page, "27", y, "reopening the Links menu");
   for (const [kind, why] of [["pr", "PRs off"], ["commit", "Commits off"], ["action", "Actions off"],
     ["pr", "PRs on"], ["commit", "Commits on"], ["action", "Actions on"]]) {
     await tapKind(page, kind);
@@ -4436,6 +4441,8 @@ test("`#243 filter-keeps-selection`: PRs, Commits and Actions keep the selected 
   parkAt(page, "24", 150);
   await tapRow(page, "24");
   const at = yOf(page, "24");
+  await openLinksMenu(page);
+  keptAt(page, "24", at, "reopening the Links menu over the pull request");
   await tapKind(page, "pr");
   assert.equal(placeRow(page, "24").hasClass("search-hidden"), true, "the fixture's pull request is still shown");
   assert.equal(statusText(page), "Filtered out — the nearest is here.");

@@ -453,6 +453,7 @@ export interface ElementById {
   "labels-state": HTMLParagraphElement;
   "link-kind-action": HTMLButtonElement;
   "link-kind-action-count": HTMLSpanElement;
+  "link-kind-chips": HTMLDivElement;
   "link-kind-commit": HTMLButtonElement;
   "link-kind-commit-count": HTMLSpanElement;
   "link-kind-file": HTMLButtonElement;
@@ -464,8 +465,9 @@ export interface ElementById {
   "link-kind-pr": HTMLButtonElement;
   "link-kind-pr-count": HTMLSpanElement;
   "link-kinds": HTMLDivElement;
-  "link-raw": HTMLButtonElement;
   "links-filter": HTMLButtonElement;
+  "links-include-text": HTMLInputElement;
+  "links-urls-only": HTMLInputElement;
   "live-state": HTMLParagraphElement;
   "load-older": HTMLButtonElement;
   "load-older-turns": HTMLButtonElement;
@@ -664,8 +666,6 @@ export interface ElementById {
   "search-date-hint": HTMLParagraphElement;
   "search-dates": HTMLButtonElement;
   "search-dates-any": HTMLInputElement;
-  "search-dates-before": HTMLInputElement;
-  "search-dates-before-mode": HTMLInputElement;
   "search-dates-between-mode": HTMLInputElement;
   "search-dates-clear": HTMLButtonElement;
   "search-dates-days": HTMLInputElement;
@@ -677,8 +677,6 @@ export interface ElementById {
   "search-dates-last": HTMLInputElement;
   "search-dates-panel": HTMLDivElement;
   "search-dates-preview": HTMLParagraphElement;
-  "search-dates-since": HTMLInputElement;
-  "search-dates-since-mode": HTMLInputElement;
   "search-dates-title": HTMLParagraphElement;
   "search-dates-to": HTMLInputElement;
   "search-dates-use": HTMLButtonElement;

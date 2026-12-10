@@ -207,8 +207,11 @@ export function datesWords(standing: StandingDates, today: DatesDay, withYear = 
   return null;
 }
 
-/** The panel's choice, read from its controls. */
-type Mode = "any" | "last" | "since" | "before" | "between";
+/**
+ * The panel's choice, read from its controls. There are no Since or Before rows: Between with
+ * only one bound set is each of those, and the preview line says so in words.
+ */
+type Mode = "any" | "last" | "between";
 
 /** Mount the calendar button, its panel and the hint. */
 export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
@@ -218,8 +221,6 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
   const MODE_IDS: Record<Mode, string> = {
     any: "search-dates-any",
     last: "search-dates-last",
-    since: "search-dates-since-mode",
-    before: "search-dates-before-mode",
     between: "search-dates-between-mode",
   };
 
@@ -288,52 +289,49 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
     return day ? { day, error: null } : { day: null, error: `${raw} isn't a date` };
   }
 
-  /** The tokens the panel's choice writes, or the reason it cannot. */
-  function choice(): { tokens: string[]; error: string | null } {
+  /**
+   * The tokens the panel's choice writes, or the reason it cannot. `note` explains a Between
+   * with only one bound, in the token's own date: the last day is inclusive, so a lone last day
+   * `to` writes `before:to+1` and reads "All messages before <to+1>", never "before <to>".
+   */
+  function choice(): { tokens: string[]; error: string | null; note: string | null } {
     const today = deps.today();
     switch (mode()) {
       case "any":
-        return { tokens: [], error: null };
+        return { tokens: [], error: null, note: null };
       case "last": {
         const raw = input("search-dates-days").value.trim();
-        if (!/^[0-9]{1,5}$/.test(raw)) return { tokens: [], error: "Days must be a whole number" };
-        return { tokens: [`after:${dayText(daysBefore(today, Number(raw)))}`], error: null };
-      }
-      case "since": {
-        const { day, error } = boxDay("search-dates-since");
-        if (error) return { tokens: [], error };
-        return day ? { tokens: [`after:${dayText(day)}`], error: null } : { tokens: [], error: "Choose a date" };
-      }
-      case "before": {
-        const { day, error } = boxDay("search-dates-before");
-        if (error) return { tokens: [], error };
-        return day ? { tokens: [`before:${dayText(day)}`], error: null } : { tokens: [], error: "Choose a date" };
+        if (!/^[0-9]{1,5}$/.test(raw)) return { tokens: [], error: "Days must be a whole number", note: null };
+        return { tokens: [`after:${dayText(daysBefore(today, Number(raw)))}`], error: null, note: null };
       }
       case "between": {
         const from = boxDay("search-dates-from");
         const to = boxDay("search-dates-to");
         const error = from.error ?? to.error;
-        if (error) return { tokens: [], error };
-        if (!from.day && !to.day) return { tokens: [], error: "Choose a first or last day" };
-        if (from.day && to.day && order(from.day) > order(to.day)) return { tokens: [], error: "The first day is after the last" };
+        if (error) return { tokens: [], error, note: null };
+        if (!from.day && !to.day) return { tokens: [], error: "Choose a first or last day", note: null };
+        if (from.day && to.day && order(from.day) > order(to.day)) return { tokens: [], error: "The first day is after the last", note: null };
         // Between names its last day inclusively; before: names the first day left out.
         const tokens: string[] = [];
         if (from.day) tokens.push(`after:${dayText(from.day)}`);
         if (to.day) tokens.push(`before:${dayText(daysBefore(to.day, -1))}`);
-        return { tokens, error: null };
+        const note = from.day && !to.day
+          ? `All messages from ${dayText(from.day)} (on or after)`
+          : to.day && !from.day ? `All messages before ${dayText(daysBefore(to.day, -1))}` : null;
+        return { tokens, error: null, note };
       }
     }
   }
 
   /** Say what Use dates will write, or why it cannot; mark the K chip that matches. */
   function preview(): void {
-    const { tokens, error } = choice();
+    const { tokens, error, note } = choice();
     const errorLine = el("search-dates-error");
     errorLine.hidden = error === null;
     errorLine.textContent = error ?? "";
     el("search-dates-preview").textContent = error !== null
       ? ""
-      : tokens.length > 0 ? `Searches ${tokens.join(" ")}` : "Searches any time";
+      : tokens.length > 0 ? `${note === null ? "" : `${note} · `}Searches ${tokens.join(" ")}` : "Searches any time";
     const days = input("search-dates-days").value.trim();
     for (const k of ["7", "30", "90"]) {
       el(`search-dates-k${k}`).setAttribute("aria-pressed", String(mode() === "last" && days === k));
@@ -345,20 +343,17 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
     const today = deps.today();
     const standing = standingNow();
     const { after, before } = standing;
-    for (const id of ["search-dates-since", "search-dates-before", "search-dates-from", "search-dates-to"]) input(id).value = "";
-    if (after && before) {
-      setMode("between");
-      input("search-dates-from").value = dayText(after);
-      input("search-dates-to").value = dayText(daysBefore(before, 1));
-    } else if (after && relative(standing.afterValue)) {
+    for (const id of ["search-dates-from", "search-dates-to"]) input(id).value = "";
+    if (after && !before && relative(standing.afterValue)) {
       setMode("last");
       input("search-dates-days").value = String(daysBetween(after, today));
-    } else if (after) {
-      setMode("since");
-      input("search-dates-since").value = dayText(after);
-    } else if (before) {
-      setMode("before");
-      input("search-dates-before").value = dayText(before);
+    } else if (after || before) {
+      // One bound or both, Between is the row: a lone absolute `after:F` is its first day, and a
+      // lone `before:B` its inclusive last day B-1 (before: names the first day left out), so
+      // reopening and using the panel unchanged writes the standing tokens back exactly.
+      setMode("between");
+      if (after) input("search-dates-from").value = dayText(after);
+      if (before) input("search-dates-to").value = dayText(daysBefore(before, 1));
     } else {
       setMode("any");
     }
@@ -419,8 +414,6 @@ export function createSearchDates(deps: SearchDatesDependencies): SearchDates {
   // A date box or the number of days chooses its own row as it is used.
   const ROW_OF: Array<[string, Mode]> = [
     ["search-dates-days", "last"],
-    ["search-dates-since", "since"],
-    ["search-dates-before", "before"],
     ["search-dates-from", "between"],
     ["search-dates-to", "between"],
   ];

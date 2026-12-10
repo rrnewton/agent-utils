@@ -9735,14 +9735,45 @@ async function showPinned(page) {
 }
 
 const linksOf = (li) => li.descendants().filter((node) => node.className === "row-link");
-/** Each link a row shows, as [what it says, where it goes]. */
-const linkPairs = (li) => linksOf(li).map((a) => [a.textContent, a.getAttribute("href")]);
+/** Each link a row shows, as [what it says, where it goes]: `text()`, for a name is its own span. */
+const linkPairs = (li) => linksOf(li).map((a) => [a.text(), a.getAttribute("href")]);
 
-/** Open the search bar if it is shut, and turn the Links filter on. */
+/** Open the search bar if it is shut, and turn the Links filter on: whole messages, its menu open. */
 async function showLinks(page) {
   if (page.el("search-field").hidden) await page.el("search-toggle").click();
   await page.el("links-filter").click();
   await page.settle();
+}
+
+/** Check or uncheck a Links-menu box as a finger does (`setChecked`: the property, then `change`). */
+async function checkLinksBox(page, id, on = true) {
+  await page.el(id).setChecked(on);
+  await page.settle();
+}
+const urlsOnly = (page, on = true) => checkLinksBox(page, "links-urls-only", on);
+const includeLinkText = (page, on = true) => checkLinksBox(page, "links-include-text", on);
+
+/**
+ * Stand the Links menu open again, the filter still on. A press on a row is a press outside the
+ * menu and puts it away alone, and Links pressed then only reopens it — so a test that has chosen
+ * a row and means to reach the kinds, or to turn Links off, comes through here first.
+ */
+async function openLinksMenu(page) {
+  assert.equal(page.el("links-filter").getAttribute("aria-pressed"), "true", "Links is not on");
+  if (page.el("link-kinds").hidden) {
+    await page.el("links-filter").click();
+    await page.settle();
+  }
+  assert.equal(page.el("link-kinds").hidden, false, "Links did not reopen its menu");
+  assert.equal(page.el("links-filter").getAttribute("aria-pressed"), "true", "reopening turned Links off");
+}
+
+/** Turn Links off as a reader does: its menu open first, for Links with the menu away reopens it. */
+async function turnLinksOff(page) {
+  await openLinksMenu(page);
+  await page.el("links-filter").click();
+  await page.settle();
+  assert.equal(page.el("links-filter").getAttribute("aria-pressed"), "false", "Links with its menu open stayed on");
 }
 
 // --- the kinds of link under Links ----------------------------------------------------------------
@@ -11526,6 +11557,7 @@ export { ACKNOWLEDGED, ALIAS_NOTICE, ALICE, BASE_CSS, BIG, BIG_ROOT, BOTTOM_SLAC
   serviceOf, servicesPage, session_lines, setReadNew, settingsChannel, settingsFoldState,
   settingsGroup, settingsHeading, settingsHeadings, settingsOptions, settingsSection,
   enterChannel, enterDocs, enterVoice, settleRedraftWait, settleSend, settleSpokenYes, pickLabel, showDiscord, showLinks, showPinned, togglePinned, shownIds,
+  urlsOnly, includeLinkText, openLinksMenu, turnLinksOff,
   sideAtFoot, sideIds, sideRow, signIn, sourceCalls, sourceConstant, sourceString, sourceStringTable, speakRelay,
   discordSplitPost, speech, splitPost, spokenDraft, sseDelete, sseMessage, sseUpdate, stackPlaces, startChatting,
   startNeutralCall, startOf, startTalking, startTalkingNamed, startV1Call, state, statusText,
