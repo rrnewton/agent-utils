@@ -138,8 +138,12 @@ const rowNewestMs = (row: Element): number => {
   return Date.parse(String((held[held.length - 1] || ({} as Partial<Message>)).timestamp || ""));
 };
 
-/** Whether the reader can see `row` in the list: not hidden, and not filtered out by the search. */
-const rowShown = (row: Element): boolean => !(row as HTMLElement).hidden && !String(row.className).split(/\s+/).includes("search-hidden");
+/**
+ * Whether the reader can see `row` in the list: not hidden, and not filtered out by the search.
+ * `#1976`: matched in place, not split — whole-list passes ask this of every
+ * mounted row several times a press, and the split allocated a word list per ask.
+ */
+const rowShown = (row: Element): boolean => !(row as HTMLElement).hidden && !/(^|\s)search-hidden(\s|$)/.test(String(row.className));
 
 /** The row on screen standing for `row`: itself, or the line of the collapsed run it is hidden in. */
 function shownRowFor<T extends Element>(row: T | null | undefined): T | null | undefined {

@@ -200,6 +200,10 @@ test("`#1976 vibe-talk-client-perf`: a row's arrow and chip are read by referenc
   assert.deepEqual(gutter.children, [pack], "the bridge itself goes");
   gutterPiece(gutter, "reply-bridge", true, () => bridge);
   assert.deepEqual(gutter.children, [bridge, pack], "and stands again at the head");
+  // `#1976`: settled pieces, the standing bridge and the absent X alike, are not walked for again.
+  unwalkable(gutter);
+  gutterPiece(gutter, "reply-bridge", true, () => node("reply-bridge"));
+  gutterPiece(gutter, "reply-ungather", false, () => node("reply-ungather"));
 
   // The ids are the attribute's, split once per string it stands under.
   const grouped = node("discord-message", [], { "data-ids": "m1 m2" });

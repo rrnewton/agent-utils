@@ -178,6 +178,7 @@ export interface KeyboardCompositionDependencies<
   /** Run `act` once a user-caused shrink's hold has settled (`#2091`): frame-based, no clock. */
   afterShrinkSettles?(act: () => void): void;
   renderScrollTools(): void;
+  holdingScrollTools?(act: () => void): void;
   rowMessages(row: HTMLElement): Message[];
   isOpenThreadRoot(row: HTMLElement): boolean;
   viewKey(...args: string[]): string;
@@ -611,6 +612,7 @@ export function createKeyboardComposition<
     setFolded: (entry, folded) => deps.setFolded(entry, folded),
     preservingCollapse: (area, row, head, foot, act) => deps.preservingCollapse(area, row, head, foot, act),
     renderScrollTools: () => deps.renderScrollTools(),
+    holdingScrollTools: deps.holdingScrollTools ? (act) => deps.holdingScrollTools!(act) : undefined,
     rowForAct: (target) => rowForAct(target),
     paneRows: (pane) => paneRows(pane),
     shownRowFor: (row) => deps.shownRowFor(row),

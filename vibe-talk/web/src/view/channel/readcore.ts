@@ -937,7 +937,17 @@ function projectView(view: string = selection().view, thread: string | null = se
 function holdingMessage(mutate: () => void): void {
   const area = el("scroll-area");
   const mark = captureScroll();
-  const position = channelReadPosition(area);
+  // `#1976 vibe-talk-client-perf`: the position's anchor is the mark's, when
+  // the mark holds a row of the list on screen. Both captures prefer the
+  // jump's landed row, then a filter's held row, then the first drawn row
+  // past the edge, in that order and with nothing between them, so asking
+  // again only re-ran the anchor's binary search and re-read its top (~12
+  // rect reads of every e). A mark holding anything else — a search walk's
+  // chip, a row of another list, nothing — is not the position's answer,
+  // and the position is captured whole, as before.
+  const known = screens.view() === "discord" && mark.anchor && mark.anchor.parentNode === visibleList()
+    ? { row: mark.anchor, top: mark.top } : null;
+  const position = channelReadPosition(area, known);
   mutate();
   if (mark.pinned || (mark.anchor && mark.anchor.parentNode)) {
     restoreScroll(mark);
@@ -2912,19 +2922,20 @@ function landedReadPosition(area: HTMLElement, keepPosition: boolean, sentAtNewe
  * (`heldRowAfter`). The lists of messages are in the order sent, and hold their reader by the row alone.
  */
 
-function channelReadPosition(area: HTMLElement): { wasAtNewest: boolean; previousTop: number; anchorId: string | null; anchorTop: number; around: { marks: { id: string; top: number }[]; near: ReturnType<typeof rowNeighbours> } | null } {
+function channelReadPosition(area: HTMLElement, known: { row: Element; top: number } | null = null): { wasAtNewest: boolean; previousTop: number; anchorId: string | null; anchorTop: number; around: { marks: { id: string; top: number }[]; near: ReturnType<typeof rowNeighbours> } | null } {
   // A message a filter change holds in place is the one kept, and the newest line is not followed.
   // `#243 filter-keeps-selection`. A jump's landed row ahead of it: the reader's latest explicit
   // place, as `captureScroll` prefers it (`#1224 mention-jump-in-view`) — a read landing that
   // rebuilds every row re-finds it by id in `heldRowAfter`, where holding the first row on
   // screen instead would let changed rows between the two move the landed row off its place.
-  const anchor = screens.view() === "discord" ? (jumpAnchorRow ? jumpAnchorRow() : null) || heldFilterRow() || scrollAnchor(area) : null;
+  const anchor = known ? known.row
+    : screens.view() === "discord" ? (jumpAnchorRow ? jumpAnchorRow() : null) || heldFilterRow() || scrollAnchor(area) : null;
   const anchorIds = anchor ? idsOf(anchor) : [];
   return {
     wasAtNewest: screens.view() === "discord" && followsNewest(area),
     previousTop: area.scrollTop,
     anchorId: anchor ? anchor.getAttribute("data-context-id") || anchorIds[0] || null : null,
-    anchorTop: anchor ? anchor.getBoundingClientRect().top : 0,
+    anchorTop: known ? known.top : anchor ? anchor.getBoundingClientRect().top : 0,
     around: anchor && visibleList() === el("thread-list") ? threadListAround(area) : null,
   };
 }
@@ -2941,8 +2952,25 @@ function threadListAround(area: HTMLElement): { marks: { id: string; top: number
   const top = area.getBoundingClientRect().top;
   const foot = top + (area.clientHeight || 0);
   const cards = /** @type {HTMLElement[]} */ ([...el("thread-list").children]).filter((row) => row.hasAttribute("data-context-id"));
-  const shown = cards.filter((row) => rowShown(row)).map((row) => ({ row, box: row.getBoundingClientRect() }))
-    .filter(({ box }: { box: DOMRect }) => box.bottom > top && box.top < foot);
+  // `#1976 vibe-talk-client-perf`: shown cards stand in list order with
+  // non-decreasing bottoms, so a binary search finds the first reaching
+  // into the band and only the band is measured, as `scrollAnchor` does —
+  // measuring every card was a rect read per thread on every capture here.
+  const standing = cards.filter((row) => rowShown(row));
+  let lo = 0;
+  let hi = standing.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if ((standing[mid] as HTMLElement).getBoundingClientRect().bottom > top) hi = mid;
+    else lo = mid + 1;
+  }
+  const shown: { row: HTMLElement; box: DOMRect }[] = [];
+  for (let at = lo; at < standing.length; at += 1) {
+    const row = standing[at] as HTMLElement;
+    const box = row.getBoundingClientRect();
+    if (box.top >= foot && box.bottom > box.top) break;
+    if (box.bottom > top && box.top < foot) shown.push({ row, box });
+  }
   const whole = ({ box }: { box: DOMRect }) => box.top >= top - 1 && box.bottom <= foot + 1;
   const marks = [...shown.filter(whole), ...shown.filter((one) => !whole(one))]
     .map(({ row, box }) => ({ id: threadCardId(row), top: box.top }));

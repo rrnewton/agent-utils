@@ -2669,7 +2669,7 @@ const doneAct = createDoneAct({
   renderChannelRows: () => renderChannelRows(), renderChannelSeam: (summary) => renderChannelSeam(summary),
   dressDoneRows: (ids) => dressDoneRows(ids),
   renderReadModeControl: () => renderReadModeControl(), renderReplyLinks: () => renderReplyLinks(),
-  renderScrollTools: () => renderScrollTools(), renderSideColumn: () => renderSideColumn(),
+  renderScrollTools: () => renderScrollTools(), holdingScrollTools: (act) => holdingScrollTools(act), renderSideColumn: () => renderSideColumn(),
   retryingWrite: (fn, opts) => retryingWrite(fn, /** @type {any} */ (opts)), rowMessages: (row) => rowMessages(/** @type {any} */ (row)),
   saveChannelScope: () => saveChannelScope(), selectedChannelId: () => selectedChannelId(), selection: () => selection(),
   sendBookmark: (staged, opts) => sendBookmark(staged, opts), settleHeldDone: (held, done) => settleHeldDone(/** @type {any} */ (held), done),
@@ -4169,6 +4169,7 @@ const keyboard = createKeyboardComposition({
     step();
   },
   renderScrollTools: () => renderScrollTools(),
+  holdingScrollTools: (act) => holdingScrollTools(act),
   rowMessages: (row) => rowMessages(/** @type {any} */ (row)),
   isOpenThreadRoot: (row) => isOpenThreadRoot(row, openThreadRootId()),
   viewKey: (kind, id) => viewKey(kind, id),

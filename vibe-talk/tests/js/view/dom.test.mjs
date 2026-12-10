@@ -1699,7 +1699,10 @@ test("`#624 voice-page-modularity`: Shift+E's fold keeps the reader's place, and
       const now = row2.getBoundingClientRect();
       area2.scrollTop += was.bottom <= foot ? now.bottom - was.bottom : (now.top + now.bottom) / 2 - (head + foot) / 2;
     },
-    renderScrollTools: () => log.push("tools"),
+    // `#1976`: the tools' own hold, modelled — a pass asked for inside is owed once at the end.
+    renderScrollTools: () => { if (state.toolsHeld) state.toolsOwed = true; else log.push("tools"); },
+    holdingScrollTools: (act) => { state.toolsHeld = (state.toolsHeld || 0) + 1; try { act(); } finally {
+      state.toolsHeld -= 1; if (!state.toolsHeld && state.toolsOwed) { state.toolsOwed = false; log.push("tools"); } } },
     rowForAct: (...args) => { if (args.length !== 1) log.push(`rowForAct ${args.length} args`); return state.acted; },
     paneRows: () => rows,
     shownRowFor: (row) => rows.find((one) => one.id === row.attributes.shownAs) || null,
@@ -1715,7 +1718,7 @@ test("`#624 voice-page-modularity`: Shift+E's fold keeps the reader's place, and
     foldedOnes: () => folded,
     closeReadRun: (key, ids) => log.push(`close run ${key} ${ids}`),
     isDone: (id) => state.done.has(id),
-    markDone: (ids, row) => log.push(`done ${ids} of ${row.id}`),
+    markDone: (ids, row) => { log.push(`done ${ids} of ${row.id}`); if (state.toolsHeld) state.toolsOwed = true; else log.push("tools"); },
     renderSideColumn: () => log.push("side drawn"),
     applyReadRuns: () => log.push("runs"),
     paneRowFor: (_pane, id, card) => (card === false ? rows.find((one) => one.id === id) || null : null),
@@ -1751,7 +1754,7 @@ test("`#624 voice-page-modularity`: Shift+E's fold keeps the reader's place, and
   state.links = false;
   folds.clear();
   assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "close run main:view 3", "done 3 of 3", "in main", "runs", "tools", "select 2", "say Folded away."],
-    "Shift+O did not fold the message away, mark it Done and step above it");
+    "Shift+O did not fold the message away, mark it Done and step above it, or drew the tools more than once (#1976)");
   assert.deepStrictEqual(folded.get("main:view"), new Set(["3"]));
   state.acted = { pane, row: rows[0], took: true };
   assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "close run main:view 1", "in main", "runs", "tools", "select 1", "say Folded away."],
@@ -1781,7 +1784,7 @@ test("`#624 voice-page-modularity`: Shift+E's fold keeps the reader's place, and
   const unpacked = rowOf("u1", { "data-unpack-thread": "t9" });
   rows = [rowOf("u0"), unpacked];
   state.acted = { pane, row: unpacked, took: true };
-  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "close run thread:t9 u1", "done u1 of u1", "side drawn", "select u0", "say Folded away."], "an unpacked thread's message was not folded in its thread's view");
+  assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "close run thread:t9 u1", "done u1 of u1", "tools", "side drawn", "select u0", "say Folded away."], "an unpacked thread's message was not folded in its thread's view");
   state.unpackRoot = true;
   assert.deepStrictEqual(run(() => keys.foldOneFromKeyboard({})), [true, "say The thread's first message stays."], "an unpacked thread's first message was folded");
   state.acted = { pane, row: rowOf("card", { "data-card": "" }), took: true };

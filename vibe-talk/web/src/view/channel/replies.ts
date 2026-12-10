@@ -13,6 +13,7 @@ import { childByClass, nodeWithin } from "../dom/index.ts";
 type ReplyPartRow = HTMLElement & {
   replyArrowButton?: HTMLElement | null;
   threadRepliesChip?: HTMLElement | null;
+  gutterPieces?: Map<string, Element | null>;
 };
 
 /**
@@ -94,17 +95,36 @@ function stackUnder(row: Element): string {
  * X for this to take away.
  */
 function gutterPiece(row: Element, name: string, wanted: boolean, make: (row: Element) => Node): void {
-  let held: Element | null = null;
-  const kids = row.children;
-  for (let at = 0; at < kids.length; at += 1) {
-    const kid = kids[at] as Element;
-    if (String(kid.className || "") === name) {
-      held = kid;
-      break;
+  // `#1976 vibe-talk-client-perf`: the piece this row was last settled with,
+  // null included, as `replyArrowOf` remembers the arrow. This is the one
+  // maker and taker of both pieces (the pack triangle wears another class
+  // besides), and every tools pass asks after both on every mounted row, so
+  // the child walk was two scans of every row's children per press to
+  // learn what the last pass settled. A piece no longer in the row — its
+  // children replaced wholesale — is stale and settled by the walk again.
+  const host = row as ReplyPartRow;
+  const pieces = host.gutterPieces ?? (host.gutterPieces = new Map());
+  let held = pieces.get(name);
+  if (held === undefined || (held !== null && held.parentNode !== row)) {
+    held = null;
+    const kids = row.children;
+    for (let at = 0; at < kids.length; at += 1) {
+      const kid = kids[at] as Element;
+      if (String(kid.className || "") === name) {
+        held = kid;
+        break;
+      }
     }
+    pieces.set(name, held);
   }
-  if (wanted && !held) row.replaceChildren(make(row), ...row.children);
-  else if (!wanted && held) row.removeChild(held);
+  if (wanted && !held) {
+    const made = make(row) as Element;
+    row.replaceChildren(made, ...row.children);
+    pieces.set(name, made);
+  } else if (!wanted && held) {
+    row.removeChild(held);
+    pieces.set(name, null);
+  }
 }
 
 /**

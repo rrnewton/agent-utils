@@ -31,6 +31,8 @@ export interface FoldKeysDependencies<Pane extends FoldedPane, Entry, Message, C
   preservingCollapse(area: HTMLElement, row: HTMLElement, head: number, foot: number, act: () => void): void;
   /** Draw the chips over the lists' feet again. */
   renderScrollTools(): void;
+  /** `#1976`: coalesce the scroll-tools passes one act asks for into its last. Optional for doubles. */
+  holdingScrollTools?(act: () => void): void;
   /** The row a key acts on from `target`, and whether the key was taken even with no row to act on. */
   rowForAct(target: HTMLElement): { readonly pane: Pane | null; readonly row: HTMLElement | null; readonly took: boolean };
   /** The rows of `pane`'s list. */
@@ -139,15 +141,28 @@ export function createFoldKeys<Pane extends FoldedPane, Entry, Message, Column>(
       for (const id of ids) folded.add(id);
       deps.foldedOnes().set(key, folded);
       deps.closeReadRun(key, ids);
-      if (!ids.every((id) => deps.isDone(id))) deps.markDone(ids, folding);
-      if (unpack !== null) {
-        deps.renderSideColumn();
-      } else {
-        deps.inColumn(deps.paneColumn(pane), () => {
-          deps.applyReadRuns();
-          deps.renderScrollTools();
-        });
-      }
+      // `#1976 vibe-talk-client-perf`: one tools pass for the press, as
+      // `renderDoneChange` holds its own. Marking Done redraws and restores
+      // (tools), the run's own hold can restore through the newest line
+      // (tools again), and the explicit pass ran the whole-list walks a
+      // third time in one task. The Done's synchronous redraw, every anchor
+      // write and the run itself still happen in their order inside; the
+      // tools draw once at the end, before the selection below moves. An
+      // unpacked block redraws the side column instead and is left alone:
+      // its tools are that column's, asked for by its own draw.
+      const act = () => {
+        if (!ids.every((id) => deps.isDone(id))) deps.markDone(ids, folding);
+        if (unpack !== null) {
+          deps.renderSideColumn();
+        } else {
+          deps.inColumn(deps.paneColumn(pane), () => {
+            deps.applyReadRuns();
+            deps.renderScrollTools();
+          });
+        }
+      };
+      if (unpack === null && deps.holdingScrollTools) deps.holdingScrollTools(act);
+      else act();
       // Above the line it folded into, or on the line itself when there is nothing above.
       const landed = deps.paneRowFor(pane, ids[0] as string, false);
       const rows = deps.paneRows(pane);

@@ -669,9 +669,12 @@ export function createFolding(deps: FoldingDependencies): Folding {
     return null;
   }
 
-  function holdUnread(rows: HTMLElement[], pane: FoldPane, target: HTMLElement | null): void {
+  function holdUnread(rows: HTMLElement[], pane: FoldPane, target: HTMLElement | null, key?: string): void {
     unreadHeld = {
-      key: unreadKey(rows, pane),
+      // `#1976`: the key the caller just built to miss the hold, where it has
+      // one — building it walks every row (ids, read state, classes), and
+      // nothing between the miss and the measure writes a row.
+      key: key ?? unreadKey(rows, pane),
       index: target ? rows.indexOf(target) : -1,
       id: target ? target.getAttribute("data-id") || null : null,
     };
@@ -691,12 +694,13 @@ export function createFolding(deps: FoldingDependencies): Folding {
     // A hidden page is laid out for nobody: the held answer stands until it is shown
     // again, when the next pass measures where the reader now is (`#226`).
     if (document.hidden) return heldUnread(rows);
-    if (unreadHeld && unreadHeld.key === unreadKey(rows, pane)) {
+    const key = unreadKey(rows, pane);
+    if (unreadHeld && unreadHeld.key === key) {
       const held = heldUnread(rows);
       if (held || unreadHeld.index < 0) return held;
     }
     const target = measureUnreadAbove(rows, pane);
-    holdUnread(rows, pane, target);
+    holdUnread(rows, pane, target, key);
     return target;
   }
 

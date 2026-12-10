@@ -86,6 +86,8 @@ export interface DoneActDependencies {
   renderReadModeControl(): void;
   renderReplyLinks(): void;
   renderScrollTools(): void;
+  /** `#1976`: coalesce the scroll-tools passes one act asks for into its last. Optional for doubles. */
+  holdingScrollTools?(act: () => void): void;
   renderSideColumn(): void;
   retryingWrite<T>(fn: () => Promise<T>, opts: unknown): Promise<T>;
   rowMessages(row: unknown): unknown[];
@@ -644,12 +646,24 @@ export function createDoneAct(deps: DoneActDependencies): DoneAct {
     // and neighbours are dressed, held exactly as the whole-list pass was held; without them
     // (a caller that cannot name what changed) the full pass stands. A row the window has
     // not mounted is dressed by neither pass and is not mounted here.
-    if (ids && ids.length > 0 && deps.dressDoneRows) {
-      deps.holdingMessage(() => deps.holdingReplyArrows(() => deps.dressDoneRows!(ids)));
-    } else {
-      deps.holdingMessage(() => deps.holdingReplyArrows(deps.renderChannelRows));
-    }
-    deps.renderScrollTools();
+    // `#1976 vibe-talk-client-perf`: one tools pass for the whole act. A reader
+    // pinned to the newest line is restored through `scrollToNewest`, whose
+    // jump-clearing runs the full tools pass (folds, unread key, search,
+    // bookmark, selection — several whole-list walks), and the explicit pass
+    // below then ran it again in the same task; only the search inside it was
+    // memoised. Holding the tools leaves every anchor write where it was —
+    // the restore still scrolls inside — and draws the tools once, from the
+    // rows and place the act settled on, before this returns.
+    const draw = () => {
+      if (ids && ids.length > 0 && deps.dressDoneRows) {
+        deps.holdingMessage(() => deps.holdingReplyArrows(() => deps.dressDoneRows!(ids)));
+      } else {
+        deps.holdingMessage(() => deps.holdingReplyArrows(deps.renderChannelRows));
+      }
+      deps.renderScrollTools();
+    };
+    if (deps.holdingScrollTools) deps.holdingScrollTools(draw);
+    else draw();
   }
 
   /**
