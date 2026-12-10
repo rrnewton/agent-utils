@@ -2521,6 +2521,32 @@ credential for this backend and refuses the HTTP backends' keys by name. One rea
 synthetic text, only when asked: `VIBE_TALK_MUSE_SMOKE_MODEL=<model> cargo test --lib muse_exec --
 --ignored` from `vibe-talk/`.
 
+Under systemd, the unit needs two allowances for the launcher, learned the hard way on a live
+deployment. The launcher's sandbox bind-mount helper is setuid, so `NoNewPrivileges=true` stops
+it; and `PrivateTmp=true` in an unprivileged user manager puts the service in a user namespace,
+where the same helper fails with `Error setting effective UID to root: EINVAL` even with privileges
+allowed. A drop-in beside the unit therefore says:
+
+```ini
+# ~/.config/systemd/user/vibe-talk-slack.service.d/70-muse-harness.conf
+[Service]
+NoNewPrivileges=false
+PrivateTmp=false
+Environment=TMPDIR=%h/.local/state/vibe-talk-slack/tmp
+MemoryHigh=1536M
+MemoryMax=2G
+```
+
+The `TMPDIR` is a 0700 directory of the service's own, created before the first start; each call
+makes a 0700 directory under it, points the harness's own `TMPDIR` there, and removes the lot when
+the call ends, launcher session files included. Memory is sized for the service plus the pool: a
+service peaking near 360 MB and two harness processes at roughly 400 MB each, with headroom, is
+the 2G above; a larger `pool_size` wants proportionally more. Everything else about the unit's
+hardening — umask, core limit, CPU and task quotas — stays as it was. After writing the drop-in,
+reload the user manager and restart the service; the first thread name or summary in the log
+(`the muse harness answered one summariser call`) is the proof, and a harness that cannot start
+shows up there by name and in the summariser health banner rather than failing silently.
+
 ### Every setting
 
 | Setting | Default | Notes |

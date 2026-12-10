@@ -276,6 +276,10 @@ async fn run_once(
         .args(["--model", model])
         .args(ISOLATION_FLAGS)
         .current_dir(&dir.0)
+        // The launcher's own temp files (a `.sessions` file per call) land in
+        // this call's directory and are removed with it, rather than piling up
+        // in the service's TMPDIR for as long as it runs.
+        .env("TMPDIR", &dir.0)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

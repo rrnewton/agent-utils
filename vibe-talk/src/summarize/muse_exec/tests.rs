@@ -17,7 +17,12 @@ model = value("--model") or ""
 prompt = open(value("--prompt-file")).read()
 with open(os.path.join(here, "calls.jsonl"), "a") as log:
     log.write(json.dumps({"argv": args, "model": model, "prompt": prompt,
-                          "cwd": os.getcwd()}) + "\n")
+                          "cwd": os.getcwd(),
+                          "tmpdir": os.environ.get("TMPDIR")}) + "\n")
+if os.environ.get("TMPDIR"):
+    with open(os.path.join(os.environ["TMPDIR"],
+                           f"musecode_launcher_fake_{os.getpid()}.sessions"), "w") as f:
+        f.write("x" * 138)
 def event(payload):
     print(json.dumps({"seq": 1, "payload": payload}), flush=True)
 if model.startswith("bad"):
@@ -314,4 +319,29 @@ async fn live_muse_harness_summarises_synthetic_text() {
         .expect("the live harness answers");
     assert!(!summary.text.trim().is_empty());
     println!("live muse summary: {}", summary.text);
+}
+
+#[tokio::test]
+async fn fifty_calls_leave_no_launcher_session_files_behind() {
+    let fake = Fake::new("muse-exec-tmpdir");
+    let under = MuseExecSummarizer::new(fake.config("small-model"));
+    for _ in 0..50 {
+        summarise(&under).await.expect("summarises");
+    }
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 50);
+    for call in &calls {
+        let tmpdir = call["tmpdir"]
+            .as_str()
+            .expect("the child was given a TMPDIR");
+        assert_eq!(
+            tmpdir,
+            call["cwd"].as_str().expect("cwd"),
+            "the harness temp directory is the call's own directory"
+        );
+        assert!(
+            !std::path::Path::new(tmpdir).exists(),
+            "a call directory outlived its call: {tmpdir}"
+        );
+    }
 }
