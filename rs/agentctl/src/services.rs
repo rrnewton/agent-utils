@@ -3,8 +3,9 @@
 //!
 //! Short commands can run from a source checkout through any launcher, but a chat bridge
 //! (`chat run`), the agent watcher (`watch-agents`), and a headless agent's wrapper
-//! (`run-headless`) load their binary once, restart on a crash, and start helpers (the Slack
-//! plugin, the outbound helper) that must match it. They must run a fixed, compiled binary.
+//! (`run-headless`) load their binary once, restart on a crash, and start helpers (the chat
+//! plugin a bridge configures, the outbound helper) that must match it. They must run a fixed,
+//! compiled binary.
 //! `services build` makes one from a clean `git archive` of a commit, `services list` shows which
 //! binary each service runs, and `services refresh` moves them, one at a time, with a backup,
 //! written rollback commands, a health check, and an automatic rollback.
@@ -83,11 +84,32 @@ fn short(commit: &str) -> &str {
     commit.get(..8).unwrap_or(commit)
 }
 
-/// The outbound helper a bridge's state configures (`config.outbound_command.executable` in
-/// `bridge.json`).
-fn outbound_helper(host: &dyn Host, service: &Service) -> Option<PathBuf> {
+/// A bridge's `bridge.json`, when its state holds a readable one.
+fn bridge_document(host: &dyn Host, service: &Service) -> Option<Value> {
     let bytes = host.read_file(&service.bridge_state.as_ref()?.join("bridge.json"))?;
-    let document: Value = serde_json::from_slice(&bytes).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// The subscription plugin a bridge document configures
+/// (`config.subscription_plugin`): the exact discovered name its bridge
+/// launches, so Slack is never assumed for another bridge.
+fn subscription_plugin(document: &Value) -> Option<String> {
+    document["config"]["subscription_plugin"]
+        .as_str()
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+}
+
+/// The subscription plugin a bridge's state configures, when it can be read.
+fn configured_subscription_plugin(host: &dyn Host, service: &Service) -> Option<String> {
+    bridge_document(host, service)
+        .as_ref()
+        .and_then(subscription_plugin)
+}
+
+/// The outbound helper a bridge document configures
+/// (`config.outbound_command.executable`).
+fn outbound_helper(document: &Value) -> Option<PathBuf> {
     document["config"]["outbound_command"]["executable"]
         .as_str()
         .map(PathBuf::from)
@@ -122,13 +144,20 @@ fn describe(host: &dyn Host, service: &Service, newest: Option<&Snapshot>) -> Va
             || (linked && exe == discover::normalize(&run_binary))
     });
     let plugin_home = service.plugin_home();
+    // The bridge's own configuration names the plugin it launches; a
+    // Discord bridge is compared with the Discord files, and a bridge
+    // whose state cannot be read names no plugin to compare.
+    let bridge = (service.kind == Kind::Bridge)
+        .then(|| bridge_document(host, service))
+        .flatten();
+    let plugin_name = bridge.as_ref().and_then(subscription_plugin);
+    let chat_plugin = plugin_name.as_deref().and_then(snapshot::chat_plugin);
     let plugin = plugin_home
         .as_ref()
-        .map(|home| home.join("plugins/slack/agentctl-slack-plugin"));
+        .zip(chat_plugin)
+        .map(|(home, chat_plugin)| home.join(chat_plugin.home_plugin));
     let plugin_sha = plugin.as_ref().and_then(|path| host.file_sha256(path));
-    let outbound = (service.kind == Kind::Bridge)
-        .then(|| outbound_helper(host, service))
-        .flatten();
+    let outbound = bridge.as_ref().and_then(outbound_helper);
     let outbound_sha = outbound.as_ref().and_then(|path| host.file_sha256(path));
     let newest_view = newest.map(|snapshot| {
         let on_snapshot = if linked {
@@ -148,10 +177,19 @@ fn describe(host: &dyn Host, service: &Service, newest: Option<&Snapshot>) -> Va
             "path": snapshot.path,
             "on_snapshot": on_snapshot,
             "same_commit": commit.as_deref() == Some(snapshot.commit.as_str()),
-            "plugin_matches": (service.kind == Kind::Bridge)
-                .then(|| plugin_sha.is_some() && plugin_sha.as_deref() == snapshot.sha256(snapshot::PLUGIN)),
-            "outbound_matches": (service.kind == Kind::Bridge)
-                .then(|| outbound_sha.is_some() && outbound_sha.as_deref() == snapshot.sha256(snapshot::OUTBOUND)),
+            // A named plugin no snapshot carries does not match; an
+            // unreadable bridge state, and a helper with no snapshot
+            // counterpart, are null rather than a guessed comparison.
+            "plugin_matches": plugin_name.as_ref().map(|_| {
+                chat_plugin.is_some_and(|chat_plugin| {
+                    plugin_sha.is_some()
+                        && plugin_sha.as_deref() == snapshot.sha256(chat_plugin.plugin)
+                })
+            }),
+            "outbound_matches": chat_plugin.map(|chat_plugin| {
+                outbound_sha.is_some()
+                    && outbound_sha.as_deref() == snapshot.sha256(chat_plugin.outbound)
+            }),
         })
     });
     json!({
@@ -169,6 +207,7 @@ fn describe(host: &dyn Host, service: &Service, newest: Option<&Snapshot>) -> Va
         "registry": service.registry,
         "working_directory": service.working_directory,
         "agent": service.agent,
+        "subscription_plugin": plugin_name,
         "plugin_home": plugin_home,
         "plugin_sha256": plugin_sha,
         "outbound_helper": outbound,
@@ -257,7 +296,11 @@ pub fn list(
             let _ = writeln!(text, "  agent     {agent}");
         }
         if let Some(home) = row["plugin_home"].as_str() {
-            let _ = writeln!(text, "  plugins   {home}");
+            let plugin = row["subscription_plugin"]
+                .as_str()
+                .map(|name| format!(" ({name})"))
+                .unwrap_or_default();
+            let _ = writeln!(text, "  plugins   {home}{plugin}");
         }
         if let Some(helper) = row["outbound_helper"].as_str() {
             let _ = writeln!(text, "  outbound  {helper} (set in bridge.json)");
@@ -287,13 +330,14 @@ pub fn list(
             if newest_view["plugin_matches"] == false {
                 let _ = writeln!(
                     text,
-                    "            its Slack plugin differs from the snapshot's"
+                    "            its {} plugin does not match the snapshot's",
+                    row["subscription_plugin"].as_str().unwrap_or("chat")
                 );
             }
             if newest_view["outbound_matches"] == false {
                 let _ = writeln!(
                     text,
-                    "            its outbound helper differs from the snapshot's; refresh leaves it (it is part of the bridge's configuration)"
+                    "            its outbound helper does not match the snapshot's; refresh leaves it (it is part of the bridge's configuration)"
                 );
             }
         }

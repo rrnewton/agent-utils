@@ -5,9 +5,18 @@
 //!   snapshot.json                         what was built, from where, and each file's SHA-256
 //!   bin/agentctl                          the service binary
 //!   bin/agentctl-slack-outbound           the Slack outbound helper
+//!   bin/agentctl-discord-outbound         the Discord outbound helper
 //!   home/plugins/slack/manifest.json      a plugin home for AGENTCTL_HOME
 //!   home/plugins/slack/agentctl-slack-plugin
+//!   home/plugins/discord/manifest.json
+//!   home/plugins/discord/agentctl-discord-plugin
 //! ```
+//!
+//! The Discord files are present when the built revision has that package, so an older
+//! revision still builds the Slack-only snapshot it always did. Discovery is manifest-only;
+//! a bridge launches only the plugin its own configuration names. A complete Slack-only
+//! snapshot of a revision that already carried Discord (an older builder's work) is refused
+//! with its recovery, never reused and never completed in place.
 //!
 //! A snapshot is written once, under a staging name, and renamed into place only after its
 //! binary reports the commit it was built from and its plugin home passes plugin discovery. It is
@@ -47,12 +56,68 @@ pub const HOME: &str = "home";
 pub const PLUGIN: &str = "home/plugins/slack/agentctl-slack-plugin";
 /// The Slack plugin manifest, relative to a snapshot.
 pub const MANIFEST: &str = "home/plugins/slack/manifest.json";
+/// The Discord outbound helper, relative to a snapshot.
+pub const DISCORD_OUTBOUND: &str = "bin/agentctl-discord-outbound";
+/// The Discord plugin executable, relative to a snapshot.
+pub const DISCORD_PLUGIN: &str = "home/plugins/discord/agentctl-discord-plugin";
+/// The Discord plugin manifest, relative to a snapshot.
+pub const DISCORD_MANIFEST: &str = "home/plugins/discord/manifest.json";
 
-/// The binaries a build copies, as (cargo output name, place in the snapshot).
+/// The files of one chat plugin a snapshot can carry.
+#[derive(Clone, Copy)]
+pub(super) struct ChatPlugin {
+    /// The plugin executable, relative to a snapshot.
+    pub(super) plugin: &'static str,
+    /// The plugin executable, relative to a plugin home.
+    pub(super) home_plugin: &'static str,
+    /// The plugin manifest, relative to a snapshot.
+    pub(super) manifest: &'static str,
+    /// The outbound helper, relative to a snapshot.
+    pub(super) outbound: &'static str,
+}
+
+/// The snapshot files of the chat plugin `name` names; `None` for a plugin
+/// no snapshot carries.
+pub(super) fn chat_plugin(name: &str) -> Option<ChatPlugin> {
+    match name {
+        "slack" => Some(ChatPlugin {
+            plugin: PLUGIN,
+            home_plugin: "plugins/slack/agentctl-slack-plugin",
+            manifest: MANIFEST,
+            outbound: OUTBOUND,
+        }),
+        "discord" => Some(ChatPlugin {
+            plugin: DISCORD_PLUGIN,
+            home_plugin: "plugins/discord/agentctl-discord-plugin",
+            manifest: DISCORD_MANIFEST,
+            outbound: DISCORD_OUTBOUND,
+        }),
+        _ => None,
+    }
+}
+
+/// Where the Discord plugin manifest lives in a source revision.
+const DISCORD_MANIFEST_SOURCE: &str = "rs/chat-subscription-discord/manifest.json";
+
+/// The plugin manifests of the revision being installed.
+pub struct PluginManifests<'a> {
+    /// The Slack plugin manifest's bytes.
+    pub slack: &'a [u8],
+    /// The Discord plugin manifest's bytes, absent for a revision without that package.
+    pub discord: Option<&'a [u8]>,
+}
+
+/// The binaries every build copies, as (cargo output name, place in the snapshot).
 const BINARIES: [(&str, &str); 3] = [
     ("agentctl", AGENTCTL),
     ("agentctl-slack-outbound", OUTBOUND),
     ("agentctl-slack-plugin", PLUGIN),
+];
+
+/// The Discord binaries, copied when the built revision has that package.
+const DISCORD_BINARIES: [(&str, &str); 2] = [
+    ("agentctl-discord-outbound", DISCORD_OUTBOUND),
+    ("agentctl-discord-plugin", DISCORD_PLUGIN),
 ];
 
 /// One snapshot on disk.
@@ -283,6 +348,17 @@ pub fn resolve_commit(checkout: &Path, revision: &str) -> Result<String, String>
     Ok(commit.to_ascii_lowercase())
 }
 
+/// Whether a commit's tree carries the Discord plugin manifest, asked of
+/// Git before any archive or build. `ls-tree` prints nothing for a path
+/// the tree does not hold, so an older revision is an answer, not an error.
+fn revision_has_discord(checkout: &Path, commit: &str) -> Result<bool, String> {
+    let entry = git(
+        checkout,
+        &["ls-tree", commit, "--", DISCORD_MANIFEST_SOURCE],
+    )?;
+    Ok(entry.split_whitespace().nth(1) == Some("blob"))
+}
+
 /// Extract `commit` from `checkout` into `destination` with `git archive | tar -x`: the
 /// committed tree only, never the working tree's edits or untracked files.
 fn archive(checkout: &Path, commit: &str, destination: &Path) -> Result<(), String> {
@@ -336,18 +412,46 @@ fn unix_seconds(time: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+/// Refuse an existing snapshot of a revision that carries Discord when
+/// the snapshot does not: an older builder's Slack-only snapshot, or one
+/// whose Discord files or records are gone. It is never completed or
+/// replaced in place, because a running service's binary must not change
+/// under it; the error names the recovery instead.
+fn complete_discord(existing: &Snapshot, revision_has_discord: bool) -> Result<(), String> {
+    if !revision_has_discord {
+        return Ok(());
+    }
+    let discord = chat_plugin("discord").expect("a snapshot chat plugin");
+    let missing: Vec<&str> = [discord.plugin, discord.manifest, discord.outbound]
+        .into_iter()
+        .filter(|relative| {
+            !existing.path.join(relative).is_file()
+                || existing.sha256(relative).is_none_or(str::is_empty)
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "{} already holds a complete snapshot of {} without the Discord files that revision carries (missing or unrecorded: {}); an older builder may have written it before snapshots carried Discord. A snapshot is never changed in place, so it cannot be completed or replaced while a service may run it: move every service off it first, and once no unit, services link, pin, or rollback record needs it (`agentctl services prune` reports what needs each snapshot), remove that directory by hand and run the build again, or build a newer commit",
+        existing.path.display(),
+        existing.commit,
+        missing.join(", ")
+    ))
+}
+
 /// Install compiled binaries into a new snapshot: stage, verify, describe, and rename into place.
-/// `release` holds the cargo outputs; `manifest` is the Slack plugin manifest's bytes.
+/// `release` holds the cargo outputs; `manifests` holds the revision's plugin manifests.
 pub fn install_snapshot(
     host: &dyn Host,
     root: &Path,
     commit: &str,
     release: &Path,
-    manifest: &[u8],
+    manifests: &PluginManifests<'_>,
     source: &Value,
 ) -> Result<Snapshot, String> {
     let _lock = snapshot_lock(root, commit)?;
-    install_snapshot_locked(host, root, commit, release, manifest, source)
+    install_snapshot_locked(host, root, commit, release, manifests, source)
 }
 
 /// [`install_snapshot`] with the per-snapshot lock already held.
@@ -356,7 +460,7 @@ fn install_snapshot_locked(
     root: &Path,
     commit: &str,
     release: &Path,
-    manifest: &[u8],
+    manifests: &PluginManifests<'_>,
     source: &Value,
 ) -> Result<Snapshot, String> {
     let snapshots = snapshots_dir(root);
@@ -367,6 +471,7 @@ fn install_snapshot_locked(
     // leftover is a dead builder's, moved aside rather than blocking.
     if let Some(existing) = read(&destination) {
         if existing.commit == commit {
+            complete_discord(&existing, manifests.discord.is_some())?;
             return Ok(existing);
         }
         return Err(format!(
@@ -385,14 +490,17 @@ fn install_snapshot_locked(
         })?;
     }
     let staging = snapshots.join(format!(".staging-{}-{}", &commit[..12], unique_suffix()));
-    let result = stage(host, &staging, commit, release, manifest, source).and_then(|()| {
+    let result = stage(host, &staging, commit, release, manifests, source).and_then(|()| {
         match fs::rename(&staging, &destination) {
             Ok(()) => Ok(()),
             Err(error) => {
                 // A builder that ignores the lock landed first: its
-                // complete snapshot is still success.
-                if read(&destination).is_some_and(|snapshot| snapshot.commit == commit) {
-                    Ok(())
+                // complete snapshot is still success, when it carries
+                // every plugin this revision does.
+                if let Some(existing) =
+                    read(&destination).filter(|snapshot| snapshot.commit == commit)
+                {
+                    complete_discord(&existing, manifests.discord.is_some())
                 } else {
                     Err(format!(
                         "cannot rename {} to {}: {error}",
@@ -416,19 +524,31 @@ fn stage(
     staging: &Path,
     commit: &str,
     release: &Path,
-    manifest: &[u8],
+    manifests: &PluginManifests<'_>,
     source: &Value,
 ) -> Result<(), String> {
-    for directory in ["bin", "home/plugins/slack"] {
+    let mut directories = vec!["bin", "home/plugins/slack"];
+    let mut binaries = BINARIES.to_vec();
+    let mut manifest_files = vec![(MANIFEST, manifests.slack)];
+    let mut expected = vec!["slack"];
+    if let Some(discord) = manifests.discord {
+        directories.push("home/plugins/discord");
+        binaries.extend(DISCORD_BINARIES);
+        manifest_files.push((DISCORD_MANIFEST, discord));
+        expected.push("discord");
+    }
+    for directory in directories {
         private_dir(&staging.join(directory)).map_err(|error| error.to_string())?;
     }
-    for (name, place) in BINARIES {
+    for (name, place) in &binaries {
         install(&release.join(name), &staging.join(place), 0o500)?;
     }
-    let manifest_path = staging.join(MANIFEST);
-    fs::write(&manifest_path, manifest)
-        .and_then(|()| fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o400)))
-        .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    for (relative, bytes) in &manifest_files {
+        let manifest_path = staging.join(relative);
+        fs::write(&manifest_path, bytes)
+            .and_then(|()| fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o400)))
+            .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
+    }
     let reported = host.binary_commit(&staging.join(AGENTCTL));
     if reported.as_deref() != Some(commit) {
         return Err(format!(
@@ -437,29 +557,47 @@ fn stage(
         ));
     }
     let inventory = crate::plugins::discover_at(staging.join(HOME));
-    if !inventory.refused.is_empty()
-        || !inventory
-            .discovered
+    let missing: Vec<&str> = expected
+        .into_iter()
+        .filter(|name| {
+            !inventory
+                .discovered
+                .iter()
+                .any(|plugin| plugin.name == *name)
+        })
+        .collect();
+    if !inventory.refused.is_empty() || !missing.is_empty() {
+        let mut problems: Vec<String> = inventory
+            .refused
             .iter()
-            .any(|plugin| plugin.name == "slack")
-    {
+            .map(|refusal| format!("{}: {}", refusal.entry, refusal.detail))
+            .collect();
+        if !missing.is_empty() {
+            problems.push(format!("missing {}", missing.join(", ")));
+        }
         return Err(format!(
             "plugin discovery refuses the snapshot's plugin home: {}",
-            inventory
-                .refused
-                .iter()
-                .map(|refusal| format!("{}: {}", refusal.entry, refusal.detail))
-                .collect::<Vec<_>>()
-                .join("; ")
+            problems.join("; ")
         ));
     }
     let mut files = serde_json::Map::new();
-    for relative in [AGENTCTL, OUTBOUND, PLUGIN, MANIFEST] {
+    let recorded = binaries
+        .iter()
+        .map(|(_, place)| *place)
+        .chain(manifest_files.iter().map(|(relative, _)| *relative));
+    for relative in recorded {
         let path = staging.join(relative);
-        let bytes = fs::metadata(&path).map(|metadata| metadata.len()).ok();
+        // A file that cannot be hashed or measured is not recorded with a
+        // null: the snapshot would claim a file nobody can compare.
+        let sha256 = host
+            .file_sha256(&path)
+            .ok_or_else(|| format!("cannot hash staged snapshot file {}", path.display()))?;
+        let bytes = fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .map_err(|error| format!("{}: {error}", path.display()))?;
         files.insert(
             relative.to_owned(),
-            json!({"sha256": host.file_sha256(&path), "bytes": bytes}),
+            json!({"sha256": sha256, "bytes": bytes}),
         );
     }
     let built_at = unix_seconds(host.now());
@@ -481,9 +619,9 @@ fn stage(
 }
 
 /// Build a snapshot of `options.revision`: `git archive` into a fresh directory, then a normal
-/// `cargo build --release --locked` of agentctl and the Slack plugin package with the commit
+/// `cargo build --release --locked` of agentctl and the revision's chat plugin packages with the commit
 /// recorded in the binary. Returns the snapshot and whether it was built now (an existing complete
-/// snapshot of the same commit is reused).
+/// snapshot of the same commit is reused, unless the revision carries Discord and it does not).
 pub fn build(host: &dyn Host, options: &BuildOptions) -> Result<(Snapshot, bool), String> {
     let commit = resolve_commit(&options.checkout, &options.revision)?;
     // #2110: one builder per snapshot at a time, from the completeness
@@ -491,6 +629,10 @@ pub fn build(host: &dyn Host, options: &BuildOptions) -> Result<(Snapshot, bool)
     let _lock = snapshot_lock(&options.root, &commit)?;
     if let Some(existing) = read(&snapshots_dir(&options.root).join(&commit[..12])) {
         if existing.commit == commit {
+            // Before any archive or cargo run: an older builder's
+            // Slack-only snapshot of this commit is not this revision's
+            // snapshot when the revision already carried Discord.
+            complete_discord(&existing, revision_has_discord(&options.checkout, &commit)?)?;
             return Ok((existing, false));
         }
     }
@@ -518,6 +660,20 @@ fn build_in(
 ) -> Result<Snapshot, String> {
     let source = work.join("src");
     archive(&options.checkout, commit, &source)?;
+    // A revision from before the Discord package existed keeps its Slack-only snapshot.
+    let discord_manifest_path = source.join(DISCORD_MANIFEST_SOURCE);
+    let discord_manifest = if discord_manifest_path.is_file() {
+        Some(
+            fs::read(&discord_manifest_path)
+                .map_err(|error| format!("{}: {error}", discord_manifest_path.display()))?,
+        )
+    } else {
+        None
+    };
+    let mut packages = vec!["-p", "agentctl", "-p", "chat-subscription-slack"];
+    if discord_manifest.is_some() {
+        packages.extend(["-p", "chat-subscription-discord"]);
+    }
     let target = work.join("target");
     // Cargo's progress goes to standard error; standard output stays for the JSON report.
     let progress = io::stderr()
@@ -534,7 +690,8 @@ fn build_in(
         .arg(source.join("rs/Cargo.toml"))
         .arg("--target-dir")
         .arg(&target)
-        .args(["-p", "agentctl", "-p", "chat-subscription-slack", "--bins"])
+        .args(&packages)
+        .arg("--bins")
         .stdin(Stdio::null())
         .stdout(Stdio::from(progress))
         .status()
@@ -543,7 +700,7 @@ fn build_in(
         return Err(format!("cargo build failed ({status})"));
     }
     let manifest_path = source.join("rs/chat-subscription-slack/manifest.json");
-    let manifest = fs::read(&manifest_path)
+    let slack_manifest = fs::read(&manifest_path)
         .map_err(|error| format!("{}: {error}", manifest_path.display()))?;
     let cargo_version = Command::new(&options.cargo)
         .arg("--version")
@@ -558,14 +715,17 @@ fn build_in(
         "checkout": options.checkout,
         "revision": options.revision,
         "cargo": cargo_version,
-        "command": "cargo build --release --locked -p agentctl -p chat-subscription-slack --bins",
+        "command": format!("cargo build --release --locked {} --bins", packages.join(" ")),
     });
     install_snapshot_locked(
         host,
         &options.root,
         commit,
         &target.join("release"),
-        &manifest,
+        &PluginManifests {
+            slack: &slack_manifest,
+            discord: discord_manifest.as_deref(),
+        },
         &description,
     )
 }
