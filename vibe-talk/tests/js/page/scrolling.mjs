@@ -1017,6 +1017,45 @@ test("`#2851 page-route-cache-answer`: a plain channel's pending step back says 
   assert.equal(page.el("load-older").textContent, "Older messages");
 });
 
+test("vt-older-empty-no-pending: an empty older answer with has_more and no mark retries by itself", async () => {
+  // Measured in scene 124: pending, then on the retake an empty page at the
+  // same cursor, has_more, no older_pending and no refresh_failed. The reader
+  // at the top stalled until a fresh scroll act. An empty step that says more
+  // exists is pending by definition, whatever marks it carries.
+  const page = newPage();
+  pagedChannel(page, { steps: 3, size: 4 });
+  const serve = page.channelPage;
+  const server = { empty: 2, older: [] };
+  page.channelPage = async (path) => {
+    const before = /[?&]before=([^&]+)/.exec(String(path));
+    if (before) {
+      server.older.push(decodeURIComponent(before[1]));
+      if (server.empty > 0) {
+        server.empty -= 1;
+        return json(200, {
+          channel: CHANNEL, messages: [], has_more: true,
+          next_before: decodeURIComponent(before[1]),
+        });
+      }
+    }
+    return serve(path);
+  };
+  await signIn(page);
+  await showDiscord(page, []);
+  const area = page.el("scroll-area");
+  area.scrollTop = 0;
+  await area.dispatch("scroll");
+  await page.settle();
+  assert.equal(server.older.length, 1, "fixture: one empty step");
+  assert.equal(page.el("discord-log").children.length, 4);
+  // No user action: the bounded retry takes the step again, twice.
+  await passTime(page, 12000);
+  await page.settle();
+  assert.equal(page.el("discord-log").children.length, 8,
+    `older rows never arrived by themselves (${server.older.length} reads)`);
+  assert.equal(page.el("load-older").textContent, "Older messages");
+});
+
 test("`#2851 page-route-cache-answer`: a walk event that beats the pending answer is remembered, not dropped", async () => {
   // A walk the copy serves ends in the same instant it answers the step pending, and
   // its `older` event races that answer on another connection. Delivered first, the

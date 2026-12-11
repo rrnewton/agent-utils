@@ -11,7 +11,7 @@ import { bindingKey, filedThreadSlug, firstLineOf, threadChoice, threadFacts, ti
 import type { ThreadChoice } from "../../present/rows/index.ts";
 import { nodeWithin, replyRowOf } from "../../view/dom/index.ts";
 import { noteRowBuilt } from "./rows.ts";
-import { OLDER_RECHECK_ATTACHED_MS, OLDER_RECHECK_UNATTACHED_MS } from "./readcore.ts";
+import { OLDER_EMPTY_RECHECK_MS, OLDER_RECHECK_ATTACHED_MS, OLDER_RECHECK_UNATTACHED_MS, emptyOlderRetry } from "./readcore.ts";
 import type { ClockPort } from "../../ports/index.ts";
 
 
@@ -1286,7 +1286,7 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
 
   // `#3207`: the column's pending state mirrored, not a second protocol — each
   // cursor fact holds only while it is still the list's cursor.
-  interface ThreadPages { channel: string; cursor: string | null; loading: boolean; failed: boolean; error: string; generation: number; pendingAt: string | null; walkEndedAt: string | null; walkEndedOk: boolean }
+  interface ThreadPages { channel: string; cursor: string | null; loading: boolean; failed: boolean; error: string; generation: number; pendingAt: string | null; walkEndedAt: string | null; walkEndedOk: boolean; emptyAt?: string | null; emptySteps?: number }
   const threadPages: ThreadPages = { channel: "", cursor: null, loading: false, failed: false, error: "", generation: 0, pendingAt: null, walkEndedAt: null, walkEndedOk: false };
 
   function olderThreadsPending(): boolean {
@@ -1341,8 +1341,9 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
         // can retry knowingly. A kept page is consumptive, so a retake may
         // re-pend — that is this same branch again, not corruption.
         if (older.next_before === sent && older.has_more === true &&
-            (older.messages || []).length === 0 && (older.threads || []).length === 0 &&
-            (older.older_pending === true || deps.refreshFailed(older))) {
+            (older.messages || []).length === 0 && (older.threads || []).length === 0) {
+          const unmarked = older.older_pending !== true && !deps.refreshFailed(older);
+          const pending = older.older_pending === true || (unmarked && emptyOlderRetry(pages, sent));
           const retake = (delay: number): void => {
             deps.clock.setTimeout(() => {
               if (stale() || pages.channel !== channel || pages.cursor !== sent || pages.pendingAt !== sent) return;
@@ -1350,16 +1351,16 @@ export function createThreadList(deps: ThreadListDependencies): ThreadList {
               void deps.guardQuietly(loadOlderThreads)();
             }, delay);
           };
-          if (older.older_pending === true && pages.walkEndedAt === sent) {
+          if (pending && pages.walkEndedAt === sent) {
             const brought = pages.walkEndedOk;
             pages.walkEndedAt = null;
             pages.walkEndedOk = false;
             pages.pendingAt = brought ? sent : null;
             if (brought) retake(0);
             else { pages.failed = true; pages.error = "the server's walk back failed and it is backing off"; }
-          } else if (older.older_pending === true) {
+          } else if (pending) {
             pages.pendingAt = sent;
-            retake(deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
+            retake(unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
           } else {
             pages.pendingAt = null;
             pages.failed = true;

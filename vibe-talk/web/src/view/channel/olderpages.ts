@@ -35,6 +35,9 @@ export interface OlderPagesRecord {
    * `around` read below it, whose answer brings the served cursor the walk goes on from.
    */
   aroundSeed?: string | null;
+  /** vt-older-empty-no-pending: unmarked empty steps at one cursor, bounded. */
+  emptyAt?: string | null;
+  emptySteps?: number;
 }
 
 /** What the older pages ask of the page. */

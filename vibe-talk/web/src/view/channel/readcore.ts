@@ -93,6 +93,9 @@ export interface TimelineOlderPages {
   walkEndedOk?: boolean;
   /** `#2426` R2: see `OlderPagesRecord`. */
   aroundSeed?: string | null;
+  /** vt-older-empty-no-pending: unmarked empty steps at one cursor, bounded. */
+  emptyAt?: string | null;
+  emptySteps?: number;
 }
 
 /** The column being worked on's read state (`loadState()`), as far as this view touches it. */
@@ -492,6 +495,23 @@ const LINK_AROUND_EACH_WAY = 10;
  */
 export const OLDER_RECHECK_UNATTACHED_MS = 5000;
 export const OLDER_RECHECK_ATTACHED_MS = 30000;
+/**
+ * vt-older-empty-no-pending: an empty step at the same cursor that says more
+ * exists is pending by definition, whatever marks it carries (measured: the
+ * retake after a pending step answered empty, has_more, no older_pending, no
+ * refresh_failed, and the reader at the top stalled). Unmarked, it is retaken
+ * soon and bounded; a walk that keeps answering nothing becomes the failed
+ * state the reader can retry knowingly, never a loop.
+ */
+export const OLDER_EMPTY_RECHECK_MS = 5000;
+const OLDER_EMPTY_STEPS = 10;
+export function emptyOlderRetry(
+  record: { emptyAt?: string | null; emptySteps?: number }, sent: string,
+): boolean {
+  if (record.emptyAt !== sent) { record.emptyAt = sent; record.emptySteps = 0; }
+  record.emptySteps = (record.emptySteps || 0) + 1;
+  return record.emptySteps <= OLDER_EMPTY_STEPS;
+}
 
 /** How many older pages `pagesBackTo` follows at most. */
 const REPLY_JUMP_PAGES = 5;
@@ -1850,9 +1870,8 @@ async function pagesBackTo(payload: TimelineResponse, placeAt: number, current: 
       // (`older_pending`) or backed off, as a step back reads it: stop, rather than burn
       // the walk's pages on instant repeats, and name the cursor for the caller to record.
       if (last.next_before === sent && last.has_more === true &&
-          (last.messages || []).length === 0 && (last.threads || []).length === 0 &&
-          (last.older_pending === true || refreshFailed(last))) {
-        heldAt = { cursor: sent, pending: last.older_pending === true };
+          (last.messages || []).length === 0 && (last.threads || []).length === 0) {
+        heldAt = { cursor: sent, pending: last.older_pending === true || !refreshFailed(last) };
         break;
       }
       pages.push(last);
@@ -1954,13 +1973,15 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     // and the scroll takes no further step meanwhile (`maybeLoadOlder`): every one used to start
     // another walk upstream, and the control said "Loading older" for good.
     if (sent !== null && payload.next_before === sent && payload.has_more === true &&
-        (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
-        (payload.older_pending === true || refreshFailed(payload))) {
+        (payload.messages || []).length === 0 && (payload.threads || []).length === 0) {
+      const unmarked = payload.older_pending !== true && !refreshFailed(payload);
+      const pending = payload.older_pending === true ||
+        (unmarked && emptyOlderRetry(olderPages(), sent));
       // `#2851`: the walk may already have ended, its event remembered in
       // `walkEndedAt` for arriving before this answer. Consume it now: rows
       // brought means the step is taken again at once (after this step settles,
       // on the next clock turn); a failed walk is the failed state, not pending.
-      if (payload.older_pending === true && olderPages().walkEndedAt === sent) {
+      if (pending && olderPages().walkEndedAt === sent) {
         const brought = olderPages().walkEndedOk === true;
         olderPages().walkEndedAt = null;
         olderPages().walkEndedOk = false;
@@ -1977,14 +1998,14 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
         }
         return;
       }
-      olderPages().pendingAt = payload.older_pending === true ? sent : null;
-      olderPages().failedAt = payload.older_pending === true ? null : sent;
-      if (payload.older_pending === true) {
+      olderPages().pendingAt = pending ? sent : null;
+      olderPages().failedAt = pending ? null : sent;
+      if (pending) {
         deps.clock.setTimeout(() => inColumn(steps.column, () => {
           if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
           olderPages().pendingAt = null;
           guardQuietly(loadOlder)();
-        }), deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
+        }), unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
       }
       return;
     }
@@ -2215,12 +2236,14 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     // (`maybeLoadOlder`). The page route answers step-backs through that same older
     // machinery now, so its pending page takes this branch too; without it the step
     // would re-ask at once and the control would say "Loading older" for good.
-    if (payload.next_before === sent && payload.has_more === true &&
-        (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
-        (payload.older_pending === true || refreshFailed(payload))) {
+    if (sent !== null && payload.next_before === sent && payload.has_more === true &&
+        (payload.messages || []).length === 0 && (payload.threads || []).length === 0) {
+      const unmarked = payload.older_pending !== true && !refreshFailed(payload);
+      const pending = payload.older_pending === true ||
+        (unmarked && emptyOlderRetry(olderPages(), sent));
       // `#2851`: the walk's event may have beaten this answer here too (see
       // `loadOlderTimeline`): consume it the same way.
-      if (payload.older_pending === true && olderPages().walkEndedAt === sent) {
+      if (pending && olderPages().walkEndedAt === sent) {
         const brought = olderPages().walkEndedOk === true;
         olderPages().walkEndedAt = null;
         olderPages().walkEndedOk = false;
@@ -2237,14 +2260,14 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
         }
         return;
       }
-      olderPages().pendingAt = payload.older_pending === true ? sent : null;
-      olderPages().failedAt = payload.older_pending === true ? null : sent;
-      if (payload.older_pending === true) {
+      olderPages().pendingAt = pending ? sent : null;
+      olderPages().failedAt = pending ? null : sent;
+      if (pending) {
         deps.clock.setTimeout(() => inColumn(steps.column, () => {
           if (olderPages().pendingAt !== sent || olderPages().cursor !== sent) return;
           olderPages().pendingAt = null;
           guardQuietly(loadOlder)();
-        }), deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
+        }), unmarked ? OLDER_EMPTY_RECHECK_MS : deps.streamAttached() ? OLDER_RECHECK_ATTACHED_MS : OLDER_RECHECK_UNATTACHED_MS);
       }
       return;
     }
