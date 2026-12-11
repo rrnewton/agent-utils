@@ -27,7 +27,11 @@ The timeline target stands two pages back, and its walk is first answered as
 the server's copy answers a slow step back since `#1886`: six empty pages at
 the same cursor while the background fill runs. A walk that counted those as
 pages would give up before the real page arrives (`#1911`); this one must
-wait them out and still land, fast, visible and marked.
+wait them out and still land, visible and marked. The empties carry no mark,
+so each is pending by definition and retaken only after the page's five-second
+empty-step recheck (`vt-older-empty-no-pending`) — six of them take some
+thirty seconds by design, which is why the landing wait below is the hang
+backstop, never a wall-clock budget (owner rule 346).
 
 Condition waits only (owner rule 346). Pass --screenshots DIR to keep PNGs.
 """
@@ -183,11 +187,11 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
         page.click("#discuss-open")
     else:
         page.click("#action-menu-open")
-        page.wait_for_selector("#discuss-menu-open", state="visible", timeout=20_000)
+        page.wait_for_selector("#discuss-menu-open", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
         page.click("#discuss-menu-open")
-    page.wait_for_selector("#discuss-panel", state="visible", timeout=20_000)
-    page.wait_for_selector("#discuss-answer a", state="attached", timeout=20_000)
-    page.wait_for_selector("#discuss-timeline a", state="attached", timeout=20_000)
+    page.wait_for_selector("#discuss-panel", state="visible", timeout=browser_waits.HANG_BACKSTOP_MS)
+    page.wait_for_selector("#discuss-answer a", state="attached", timeout=browser_waits.HANG_BACKSTOP_MS)
+    page.wait_for_selector("#discuss-timeline a", state="attached", timeout=browser_waits.HANG_BACKSTOP_MS)
 
     stamps = page.evaluate("""() => [...document.querySelectorAll('#discuss-answer a, #discuss-timeline a')]
       .map(a => a.getAttribute('target'))""")
@@ -204,7 +208,7 @@ def walk(page: Page, base: str, label: str, shots: Path | None) -> None:
             f"() => document.querySelector('#discord-log > li[data-id=\"{target}\"]') !== null"
             f" && document.querySelector('#discord-log > li[data-id=\"{target}\"]')"
             ".getAttribute('data-linked') === 'true'",
-            timeout=20_000)
+            timeout=browser_waits.HANG_BACKSTOP_MS)
         landed = page.evaluate(f"""() => {{
           const row = document.querySelector('#discord-log > li[data-id="{target}"]');
           const r = row.getBoundingClientRect();

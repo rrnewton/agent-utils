@@ -71,11 +71,11 @@ the glass's own square and of a field still 140px wide beside the count — whos
 clear of the bar, and which the glass takes away with the bar.
 
 Then, in the dark theme, a reader looks for links (`#211 link-filter`): with the bar open, Links and
-Pinned measure as above, and a real tap on Links leaves only the rows that hold a link, each showing
-its links where its text was, under its author and time — one per line, each a real link opening a
-new tab, at least 44px tall, a Markdown or chat-service link by its name, and an address longer than
-the row cut short on screen with its href whole. A real tap on a link opens a new tab at that address
-without navigating the app, folding the row or opening its details; the glass takes Links away with
+Pinned measure as above, and a real tap on Links keeps the whole messages that hold any hyperlink,
+its menu open over them with URLs only unchecked and no kind chips; URLs only then shows each row's
+raw addresses where its text was, under its author and time — one per line, each a real link opening
+a new tab, at least 44px tall, an address longer than the row wrapped whole inside it. Escape puts
+only the menu away, and a real tap on a link opens a new tab at that address without navigating the app, folding the row or opening its details; the glass takes Links away with
 the bar; and over the call view, which has no pins, Links stands beside the glass on its own.
 
 And where a phone reader's own settings wrap a row's meta line — the page zoomed to a 313px
@@ -90,30 +90,30 @@ under Links measure as below.
 
 Then the kinds of link under Links (`#212 link-filter`, `#266 link-filter-kinds`), in the dark theme
 at 412px, 360px, 360px at 150% type and a 1280px desk, over a channel holding GitHub pull requests,
-commits, runs of Actions, an issue and a file beside documents: a real tap on Links brings up PRs,
+commits, runs of Actions, an issue and a file beside documents: URLs only in the Links menu brings up PRs,
 Commits, Actions, Issues, Files and Other, all on, with how many links of each are in view — numbers
-that add up to every link the Links view shows — in a row below the bar and under the Links icon —
+that add up to every link the Links view shows — in the menu below the bar and under the Links icon —
 centred on it, or right-aligned under the bar's end where centred would run past it — never wider
 than the bar and wholly inside the viewport, scrolling sideways where six are wider than that, with
 the page itself never wider than the screen; each a target at least 44px each way every point of
-which presses it once it is scrolled to, covering neither the field, the glass, the filters, the
-pill nor the first row, its words legible on and off and the two states drawn apart. A real tap on
-PRs takes the pull requests out of the rows that hold them, and a row left with nothing goes;
+which presses it once it is scrolled to, covering neither the field, the glass nor the filters,
+the popover opaque over the list and taking every press inside it, its words legible on and off
+and the two states drawn apart. A real tap on PRs takes the pull requests out of the rows that hold them, and a row left with nothing goes;
 Commits and Actions off as well leave the documents, the issue and the file; Issues and Files turned
 off from the keyboard — the browser scrolling each into view as it takes the focus — leave exactly
 the documents, which are Other. After a reload the five are still off; turned on again every link is
-back; the glass takes the row away; and over the call view, where Links stands beside the glass, the
-row is right-aligned under the bar's end and still inside the screen. With over a hundred links of
+back; the glass takes the menu away; and over the call view, where Links stands beside the glass, the
+menu is aligned under the bar's end and still inside the screen. With over a hundred links of
 each of the six kinds loaded, every button reading "99+", the row stays inside the screen at 313px,
 and at 360px under 130% and 150% type, a real swipe across it brings Other into view, and a real tap
 then turns it off.
 
 And where the filters empty the list (`EMPTY_SIZES`): a phone reader at the channel's newest line
-turns PRs, Commits and Actions off, types text that only a row without a link matches, types text nothing
-matches, or turns Links on over a channel with no link — at 412px under 150% type and on the two
+turns PRs, Commits and Actions off under URLs only, types text that only a row without a link
+matches, types text nothing matches, or turns Links on over a channel with no link — at 412px under 150% type and on the two
 phones with the keyboard up, where the composer below the emptied list still overflows it. The
-sentence saying why is then wholly on the screen, below the bar and the kinds of link, with nothing
-covering a word of it and no jump to the newest message offered; undone, the rows come back with the
+sentence saying why is then, the menu put away with Escape, wholly on the screen below the bar,
+with nothing covering a word of it and no jump to the newest message offered; undone, the rows come back with the
 reader at the newest line.
 
 Then, in a second fresh profile at each size, a channel whose foot holds five replies to messages
@@ -1829,8 +1829,23 @@ FILTER_BAR_JS = """({pinned, fieldMin}) => {""" + FLOAT_HELPERS_JS + f"""
 # `#211 link-filter`. The Links view as it is drawn, the list scrolled to its top: which rows are on
 # screen, and for each the links it shows as [text, href, target, rel]. `problems` is empty when every
 # shown row has a list of links standing where its text was, the text itself not drawn, each link
-# on a line of its own inside the row and at least 44px tall, a link too long for the row cut short
-# with an ellipsis rather than wrapped or run off it, and the open bar covering none of the first row.
+# on a line of its own inside the row and at least 44px tall, a raw address too long for the row
+# wrapped whole inside it rather than cut short or run off it, and the open bar covering none of
+# the first row. (The Links menu is a popover and may stand over the list; `KINDS_JS` judges it.)
+# The Links menu as a tap on Links leaves it: open over whole messages, URLs only unchecked, its
+# dependent Include link text disabled, no kind chips (they gate URLs only alone), no old URL chip,
+# and no link list stripped out of any row. And as checking URLs only leaves it.
+LINKS_WHOLE_JS = ("() => !document.getElementById('link-kinds').hidden"
+                  " && document.getElementById('links-filter').getAttribute('aria-expanded') === 'true'"
+                  " && !document.getElementById('links-urls-only').checked"
+                  " && document.getElementById('links-include-text').disabled"
+                  " && document.getElementById('link-kind-chips').hidden"
+                  " && !document.getElementById('link-raw') && !document.querySelector('.row-links')")
+LINKS_URLS_JS = ("() => !document.getElementById('link-kinds').hidden"
+                 " && document.getElementById('links-urls-only').checked"
+                 " && !document.getElementById('links-include-text').disabled"
+                 " && !document.getElementById('link-kind-chips').hidden")
+
 LINK_VIEW_JS = """() => {""" + FLOAT_HELPERS_JS + """
     const area = document.getElementById('scroll-area');
     area.scrollTop = 0;
@@ -1842,6 +1857,7 @@ LINK_VIEW_JS = """() => {""" + FLOAT_HELPERS_JS + """
         const id = row.getAttribute('data-id'), r = box(row);
         const list = row.querySelector(':scope > .row-links');
         if (!shown(list)) problems.push(`row ${id} shows no links`);
+        if (list && !list.hasAttribute('data-raw')) problems.push(`row ${id} links are not the raw URLs`);
         const text = row.querySelector(':scope > .body');
         if (shown(text)) problems.push(`row ${id} still draws its text beside its links`);
         if (!shown(row.querySelector(':scope > .meta'))) problems.push(`row ${id} lost its author and time`);
@@ -1852,8 +1868,7 @@ LINK_VIEW_JS = """() => {""" + FLOAT_HELPERS_JS + """
             above = l.bottom - 0.5;
             if (l.height < 43.5) problems.push(`row ${id}: "${a.textContent}" is ${l.height.toFixed(1)}px tall`);
             if (l.left < r.left || l.right > r.right + 0.5) problems.push(`row ${id}: "${a.textContent}" runs out of its row`);
-            const style = getComputedStyle(a);
-            if (a.scrollWidth > a.clientWidth + 1 && style.textOverflow !== 'ellipsis') problems.push(`row ${id}: a long link is not ellipsised`);
+            if (a.scrollWidth > a.clientWidth + 1) problems.push(`row ${id}: a raw link runs past its row instead of wrapping`);
             return [a.textContent, a.getAttribute('href'), a.getAttribute('target'), a.getAttribute('rel'),
                     a.scrollWidth > a.clientWidth + 1];
         });
@@ -1862,16 +1877,18 @@ LINK_VIEW_JS = """() => {""" + FLOAT_HELPERS_JS + """
     return {problems, rows: shownRows};
 }"""
 
-# `#212 link-filter`. The kinds of link under Links, as drawn: shown, PRs, Commits, Actions, Issues, Files
-# then Other (`#266 link-filter-kinds`), in a row below the bar and under the Links icon — centred on it,
-# or aligned under the bar's end where centred would run past that end, and only then — wholly
-# inside the viewport and never wider than the bar, scrolling sideways where its buttons are wider than
-# that, and the page never wider than the screen; each, once scrolled to as a swipe or the focus would
-# scroll it, wholly inside the row and the screen, a target at least 44px each way every point of which
-# presses it, meeting neither the field, the glass, the filters nor the bar; the pill not drawn, and the
-# first row of the list, scrolled to its top, clear below them. `pinned` says whether Pinned is on the
-# bar. Answers how the row was placed, whether it scrolls, its buttons' whole width (URL's too) and, for
-# each kind, [its name, its aria-pressed, the number on it].
+# `#212 link-filter`. The Links menu under URLs only, as drawn: that box checked, its dependent
+# Include link text enabled, and PRs, Commits, Actions, Issues, Files then Other
+# (`#266 link-filter-kinds`) in a strip in the menu below the bar and under the Links icon — centred
+# on it, or aligned under the bar's end where centred would run past that end, and only then — wholly
+# inside the viewport and never wider than the bar, the strip scrolling sideways where its buttons are
+# wider than it, and the page never wider than the screen; each kind, once scrolled to as a swipe or
+# the focus would scroll it, wholly inside the strip and the screen, a target at least 44px each way
+# every point of which presses it, meeting neither the field, the glass, the filters nor the bar; the
+# pill not drawn. The menu is a popover over the list, so in place of the old permanent row's clear
+# first row it must be opaque and take every press inside it itself. `pinned` says whether Pinned is
+# on the bar. Answers how the menu was placed, whether the strip scrolls, its buttons' whole width
+# and, for each kind, [its name, its aria-pressed, the number on it].
 KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
     const problems = [];
     const row = document.getElementById('link-kinds');
@@ -1899,20 +1916,25 @@ KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
     if (r.left < -0.5 || r.right > width + 0.5) problems.push(`the kinds run off the screen: ${r.left.toFixed(1)}..${r.right.toFixed(1)} of ${width}`);
     if (r.width > b.width + 0.5) problems.push(`the kinds are ${r.width.toFixed(1)}px wide under a ${b.width.toFixed(1)}px bar`);
     if (document.documentElement.scrollWidth > width + 0.5) problems.push(`the page is ${document.documentElement.scrollWidth}px wide on a ${width}px screen`);
-    const scrolls = row.scrollWidth > row.clientWidth + 1;
-    if (scrolls && !['auto', 'scroll'].includes(getComputedStyle(row).overflowX)) problems.push('the kinds overflow their row with no way to scroll to them');
+    const strip = document.getElementById('link-kind-chips');
+    if (!shown(strip)) problems.push('no kind chips stand under URLs only');
+    if (!document.getElementById('links-urls-only').checked) problems.push('URLs only is not checked');
+    if (document.getElementById('links-include-text').disabled) problems.push('Include link text is disabled under URLs only');
+    if (document.getElementById('link-raw')) problems.push('the old URL chip is back');
+    const stripBox = box(strip);
+    const scrolls = strip.scrollWidth > strip.clientWidth + 1;
+    if (scrolls && !['auto', 'scroll'].includes(getComputedStyle(strip).overflowX)) problems.push('the kinds overflow their strip with no way to scroll to them');
     const others = ['search-field', 'search-toggle', 'links-filter', 'labels-button'].map((id) => document.getElementById(id)).filter(shown);
-    // `#620 link-url-chip`: URL first, which is no kind; placed and pressed as they are, never counted.
-    const chips = [...row.querySelectorAll('button')];
+    const chips = [...strip.querySelectorAll('button')];
     const said = chips.map((chip) => (chip.firstChild ? chip.firstChild.textContent.trim() : ''));
-    if (said.join(' ') !== 'URL PRs Commits Actions Issues Files Other') problems.push(`the kinds read ${said.join(', ')}`);
+    if (said.join(' ') !== 'PRs Commits Actions Issues Files Other') problems.push(`the kinds read ${said.join(', ')}`);
     const span = chips.reduce((sum, chip) => sum + box(chip).width, 0);
-    const kept = row.scrollLeft;
+    const kept = strip.scrollLeft;
     chips.forEach((chip, i) => {
         // Brought into view as a swipe, or the focus, brings it: the row scrolls, and nothing else does.
         chip.scrollIntoView({block: 'nearest', inline: 'nearest'});
         const c = box(chip), label = said[i];
-        if (c.left < r.left - 0.5 || c.right > r.right + 0.5) problems.push(`${label} cannot be scrolled wholly into the row`);
+        if (c.left < stripBox.left - 0.5 || c.right > stripBox.right + 0.5) problems.push(`${label} cannot be scrolled wholly into the strip`);
         if (c.left < -0.5 || c.right > width + 0.5) problems.push(`${label} is off the screen when scrolled to`);
         if (c.width < 43.5 || c.height < 43.5) problems.push(`${label}'s target is ${c.width.toFixed(1)}x${c.height.toFixed(1)}px`);
         if (meets(c, b)) problems.push(`${label} reaches into the bar`);
@@ -1924,12 +1946,17 @@ KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
             }
         }
     });
-    row.scrollLeft = kept;
+    strip.scrollLeft = kept;
     if (Math.abs(box(row).top - r.top) > 0.5 || Math.abs(box(row).left - r.left) > 0.5) problems.push('scrolling the kinds moved the row');
     if (shown(document.getElementById('channel-freshness'))) problems.push('the pill is drawn beside the kinds');
-    document.getElementById('scroll-area').scrollTop = 0;
-    const first = [...document.querySelectorAll('#discord-log > li[data-id], #transcript > li')].find(shown);
-    if (first && box(first).top < r.bottom - 0.5) problems.push(`the kinds cover ${(r.bottom - box(first).top).toFixed(1)}px of the first row`);
+    const ground = getComputedStyle(row).backgroundColor;
+    if (ground === 'transparent' || /rgba\\([^)]*,\\s*0\\)$/.test(ground)) problems.push(`the menu is not opaque: ${ground}`);
+    for (const fx of [0.04, 0.5, 0.96]) {
+        for (const fy of [0.04, 0.5, 0.96]) {
+            const hit = document.elementFromPoint(r.left + r.width * fx, r.top + r.height * fy);
+            if (!hit || !row.contains(hit)) problems.push(`a press at (${fx}, ${fy}) of the menu lands on ${name(hit)}`);
+        }
+    }
     const placement = centred ? 'centred' : (crossesRight ? 'right-aligned' : 'left-aligned');
     const expected = crossesRight ? 'right-aligned' : (crossesLeft ? 'left-aligned' : 'centred');
     return {problems, placement, expected, scrolls, span,
@@ -1941,7 +1968,7 @@ KINDS_JS = """({pinned}) => {""" + FLOAT_HELPERS_JS + """
 # [its left, its right, the row's left, the row's right, the screen's width, how far the row is scrolled].
 KIND_PLACE_JS = """(id) => {
     const c = document.getElementById(id).getBoundingClientRect();
-    const row = document.getElementById('link-kinds'), r = row.getBoundingClientRect();
+    const row = document.getElementById('link-kind-chips'), r = row.getBoundingClientRect();
     return [c.left, c.right, r.left, r.right, document.documentElement.clientWidth, row.scrollLeft];
 }"""
 
@@ -2490,8 +2517,9 @@ def main() -> int:
             links_walk(playwright.chromium, args, label, width, height, mobile)
             print(f"{label} at {width}x{height}: the search glass at least {GLASS_MIN_PX}px across; Links and"
                   " Pinned beside it on its line, each a 44px target clear of the field and the glass, the"
-                  " field at least 140px wide beside a count; Links showing only the rows with links, each"
-                  " link real, on its own line and a 44px target, a long one ellipsised; a real"
+                  " field at least 140px wide beside a count; Links keeping whole linked messages, then"
+                  " URLs only each raw link real, on its own line and a 44px target, a long one wrapped"
+                  " whole; a real"
                   f" {'tap' if mobile else 'click'} on a link opening a new tab without folding its row; Links"
                   " folded away with the bar, and alone beside the glass over the call view")
             browser_version = walk(playwright.chromium, args, label, width, height, mobile)
@@ -2558,9 +2586,9 @@ def main() -> int:
             print(f"{label} at {width}x{height}, root font {root_percent}%: PRs, Commits, Actions, Issues, Files"
                   f" and Other under Links, numbers adding up to every link, {placed} under it over the channel"
                   " and right-aligned under the bar's end over the call, inside the screen, each a 44px target"
-                  " clear of the bar, the pill and the first row, legible on and off; a real tap or Tab and Enter"
+                  " clear of the bar and the pill, the menu opaque and taking its own presses, legible on and off; a real tap or Tab and Enter"
                   " on each took its links out of their rows, and a row with nothing left went, Other keeping the"
-                  " documents; the choice outlived a reload, and the glass took the row away")
+                  " documents; the choice outlived a reload, and the glass took the menu away")
         for label, width, height, root_percent in CROWDED_KINDS_SIZES:
             if args.profile and profile_of(label, width, True) not in args.profile:
                 continue
@@ -2573,7 +2601,7 @@ def main() -> int:
                 continue
             top = empty_walk(playwright.chromium, args, label, width, height, root_percent, mode)
             print(f"{label} at {width}x{height}, root font {root_percent}%: a list emptied ({mode}) from its"
-                  " newest line says why wholly on the screen, below the bar and any kinds of link under it,"
+                  " newest line says why wholly on the screen below the bar, the menu put away,"
                   f" covered by nothing and with no jump offered past it, the list at {top:.0f}px; undone, the"
                   " rows came back at the newest line")
     return 0
@@ -4438,7 +4466,7 @@ def links_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
 
     The glass larger than it was; the open bar holding Links and Pinned beside the glass, each a 44px
     target clear of the field and the glass, with the field still 140px wide; Links showing only the
-    rows with links, each link real and on its own line; a real tap on a link opening a new tab
+    whole messages with links, then URLs only each raw link real and on its own line; a real tap on a link opening a new tab
     without folding its row; and, over the call view, Links beside the glass on its own.
     """
     api = LinkApi()
@@ -4517,13 +4545,26 @@ def links_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
             check(not counted["problems"], f"{label}, the filters beside a count: {counted['problems']}")
             page.fill("#search-field", "")
 
-            # A real tap on Links: only the rows with links, each showing only its links.
+            # A real tap on Links: the whole messages holding any hyperlink, and its menu open;
+            # then URLs only in that menu strips each to its raw addresses.
             folded = page.evaluate("() => document.querySelector('#discord-log > li[data-id=\"200\"]')"
                                    ".getAttribute('data-collapsed')")
             check(folded == "true", f"{label}: the long message did not arrive folded ({folded!r})")
             tap("#links-filter")
             until("() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
                   "a tap on Links did not turn it on")
+            until(LINKS_WHOLE_JS, "Links did not open its menu over whole messages")
+            whole = page.evaluate(
+                "() => [...document.querySelectorAll('#discord-log > li[data-id]')]"
+                ".filter((row) => row.offsetParent)"
+                ".map((row) => [row.getAttribute('data-id'), Boolean(row.querySelector(':scope > .body')?.offsetParent),"
+                " row.querySelector(':scope > .body')?.textContent || ''])")
+            check([row[0] for row in whole] == ["200", "202", "203"] and all(row[1] for row in whole)
+                  and "The build log is at" in whole[0][2] and "Dashboard:" in whole[1][2]
+                  and "Full report:" in whole[2][2],
+                  f"{label}: Links did not keep the whole linked messages: {whole}")
+            browser_waits.click_when_clear(page, "#links-urls-only")
+            until(LINKS_URLS_JS, "URLs only did not enable its child and stand the kinds")
             until("() => document.querySelectorAll('#discord-log > li[data-links-view=\"true\"]').length === 3",
                   "the rows with links did not show their links")
             view = page.evaluate(LINK_VIEW_JS)
@@ -4532,18 +4573,24 @@ def links_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
             rows = {row_id: links for row_id, links in view["rows"]}
             check(sorted(rows) == ["200", "202", "203"], f"{label}: the Links view shows rows {sorted(rows)}")
             check([link[:2] for link in rows["200"]] == [["https://example.com/build/7", "https://example.com/build/7"],
-                                                         ["the diff", "https://example.org/diff/7"]],
+                                                         ["https://example.org/diff/7", "https://example.org/diff/7"]],
                   f"{label}: row 200 shows {rows['200']}")
-            check([link[:2] for link in rows["202"]] == [["the dashboard", "https://example.com/dash"]],
+            check([link[:2] for link in rows["202"]] == [["https://example.com/dash", "https://example.com/dash"]],
                   f"{label}: row 202 shows {rows['202']}")
-            check(rows["203"][0][1] == LONG_ADDRESS and bool(rows["203"][0][4]),
-                  f"{label}: the long address is not whole in its href and cut short on screen: {rows['203']}")
+            check(rows["203"][0][:2] == [LONG_ADDRESS, LONG_ADDRESS] and not rows["203"][0][4],
+                  f"{label}: the long raw address is not whole and wrapped inside its row: {rows['203']}")
             for links in rows.values():
                 for link in links:
                     check(link[2] == "_blank" and link[3] == "noopener noreferrer",
                           f"{label}: {link[0]} does not open in a new tab on its own: {link}")
 
-            # A real tap on a link opens it in a new tab, and the row it is in does not fold.
+            # Escape puts only the popover away, Links still on; a real tap on a link then opens
+            # it in a new tab, and the row it is in does not fold.
+            page.focus("#links-urls-only")
+            page.keyboard.press("Escape")
+            until("() => document.getElementById('link-kinds').hidden"
+                  " && document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
+                  "Escape did not put only the Links menu away")
             anchor = '#discord-log > li[data-id="200"] .row-link[href="https://example.org/diff/7"]'
             x, y = point(anchor)
             hit = page.evaluate(f"() => document.elementFromPoint({x}, {y}) === document.querySelector({json.dumps(anchor)})")
@@ -4653,6 +4700,9 @@ def links_bar_walk(chromium: BrowserType, args: argparse.Namespace, label: str, 
             tap("#links-filter")
             until("() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
                   "a tap on Links did not turn it on")
+            until(LINKS_WHOLE_JS, "Links did not open its menu over whole messages")
+            browser_waits.click_when_clear(page, "#links-urls-only")
+            until(LINKS_URLS_JS, "URLs only did not enable its child and stand the kinds")
             until("() => document.querySelectorAll('#discord-log > li[data-links-view=\"true\"]').length === 3",
                   "the rows with links did not show their links")
             until("() => document.getElementById('search-count').textContent === '3 of 5 loaded'",
@@ -4690,14 +4740,14 @@ def kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
                mobile: bool, root_percent: int) -> str:
     """`#212 link-filter`: the kinds of link under Links, in the dark theme, against a fresh `KindsApi`.
 
-    A real tap on Links brings up the six kinds, all on and numbered — the numbers adding up to every
+    URLs only in the Links menu brings up the six kinds, all on and numbered — the numbers adding up to every
     link the Links view shows (`#266 link-filter-kinds`) — measured by `KINDS_JS`; their words are
     legible on and off and the two states look different. Real taps then turn PRs, Commits and Actions
     off one by one and the Links view loses those links, row by row, a row with none left going; Tab
     and Enter turn Issues and Files off, each scrolled into view as it takes the focus, which leaves
     Other's links and only them; a reload keeps the choice; turned back on, every link returns. The
-    glass takes the row away, and over the call view it is right-aligned under the bar's end. Answers
-    how the row was placed over the channel.
+    glass takes the menu away, and over the call view it is aligned under the bar's end. Answers
+    how the menu was placed over the channel.
     """
     api = KindsApi()
     server = ThreadingHTTPServer(("127.0.0.1", 0), handler_for(api))
@@ -4744,7 +4794,11 @@ def kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
                 tap("#links-filter")
                 until("() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
                       "a tap on Links did not turn it on")
-                until("() => !document.getElementById('link-kinds').hidden", "Links came on without its kinds")
+                # Whole messages first, every time Links comes on -- after a reload too, however
+                # many kinds the device kept hidden: the kinds gate URLs only alone.
+                until(LINKS_WHOLE_JS, "Links did not open its menu over whole messages")
+                browser_waits.click_when_clear(page, "#links-urls-only")
+                until(LINKS_URLS_JS, "URLs only came on without its kinds")
 
             def links_shown() -> dict[str, list[str]]:
                 view = page.evaluate(LINK_VIEW_JS)
@@ -4955,7 +5009,7 @@ def crowded_kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: s
 
             def swipe_kinds_left() -> None:
                 """One finger, landed near the row's right end and drawn most of the way to its left, then lifted."""
-                found = page.evaluate("() => { const r = document.getElementById('link-kinds').getBoundingClientRect();"
+                found = page.evaluate("() => { const r = document.getElementById('link-kind-chips').getBoundingClientRect();"
                                       " return [r.left, r.right, r.top + r.height / 2]; }")
                 start, end, y = float(found[1]) - 12, float(found[0]) + 12, float(found[2])
                 steps = 12
@@ -4983,7 +5037,9 @@ def crowded_kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: s
             tap("#search-toggle")
             until("() => !document.getElementById('links-filter').hidden", "the open bar has no Links filter")
             tap("#links-filter")
-            until("() => !document.getElementById('link-kinds').hidden", "Links came on without its kinds")
+            until(LINKS_WHOLE_JS, "Links did not open its menu over whole messages")
+            browser_waits.click_when_clear(page, "#links-urls-only")
+            until(LINKS_URLS_JS, "URLs only came on without its kinds")
             kinds = page.evaluate(KINDS_JS, {"pinned": True})
             if args.screenshots:
                 page.screenshot(path=str(args.screenshots / f"{label}-kinds-crowded.png"))
@@ -4993,8 +5049,10 @@ def crowded_kinds_walk(chromium: BrowserType, args: argparse.Namespace, label: s
 
             # A swipe, or two, brings Other wholly into view; and a tap on it then turns it off.
             def other_in_view() -> bool:
+                # A touch scroll ends on a whole pixel, the strip's fractional end up to a
+                # pixel past it (0.86px at 130% type): that pixel is the rounding, not a cut.
                 left, right, row_left, row_right, screen, _scrolled = page.evaluate(KIND_PLACE_JS, "link-kind-other")
-                return bool(left >= row_left - 0.5 and right <= row_right + 0.5 and left >= -0.5 and right <= screen + 0.5)
+                return bool(left >= row_left - 0.5 and right <= row_right + 1.5 and left >= -0.5 and right <= screen + 0.5)
 
             check(not other_in_view(), f"{shape}: Other is in view before any swipe")
             for _swipe in range(4):
@@ -5026,7 +5084,7 @@ def empty_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
 
     A phone in the dark theme at one of `EMPTY_SIZES`, the channel opened at its newest line, and the
     list emptied by real taps and typing as `mode` says. The sentence must then be wholly on the screen
-    below the bar and the kinds of link (`EMPTY_SENTENCE_JS`): the composer below every list kept the
+    below the bar, the Links menu put away (`EMPTY_SENTENCE_JS`): the composer below every list kept the
     list overflowing with all its rows gone, so a reader left at the newest line had the sentence under
     the kinds' three buttons — at 412px and 150% type — or, with the keyboard up, above the screen.
     No jump to the newest message is offered past it. Undone the same way, the rows come back with the reader at the newest line again. Answers how far
@@ -5111,10 +5169,21 @@ def empty_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
             if mode != "search":
                 pressed("#links-filter", "true", "a tap on Links did not turn it on")
             if mode == "kinds":
+                until(LINKS_WHOLE_JS, "Links did not open its menu over whole messages")
+                browser_waits.click_when_clear(page, "#links-urls-only")
+                until(LINKS_URLS_JS, "URLs only came on without its kinds")
                 for kind in ("pr", "commit", "action"):
                     pressed(f"#link-kind-{kind}", "false", f"a tap on {kind} did not turn it off")
             elif mode in ("typed", "search"):
                 page.fill("#search-field", "nothing to open" if mode == "typed" else "no such words anywhere")
+            if mode != "search":
+                # The menu is a popover over the list: Escape puts only it away, Links still on,
+                # and the sentence under it is what is then judged wholly on the screen.
+                page.focus("#links-urls-only")
+                page.keyboard.press("Escape")
+                until("() => document.getElementById('link-kinds').hidden"
+                      " && document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
+                      "Escape did not put only the Links menu away")
             sentence = EMPTY_SENTENCES[mode]
             said = (f"new RegExp({json.dumps(sentence)}).test(document.getElementById('search-empty').textContent.trim())"
                     if sentence.startswith("^") else
@@ -5131,11 +5200,17 @@ def empty_walk(chromium: BrowserType, args: argparse.Namespace, label: str, widt
 
             # Undone the way it was done: the rows are back, at the newest line, and the sentence gone.
             if mode == "kinds":
+                # Links on with its menu put away brings the menu back, still on.
+                tap("#links-filter")
+                until(LINKS_URLS_JS + " && document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
+                      "Links on with the menu closed did not reopen it")
                 pressed("#link-kind-pr", "true", "a tap on PRs did not turn it back on")
             elif mode in ("typed", "search"):
                 page.fill("#search-field", "")
             else:
-                pressed("#links-filter", "false", "a tap on Links did not turn it off")
+                tap("#links-filter")
+                until(LINKS_WHOLE_JS, "Links on with the menu closed did not reopen it")
+                pressed("#links-filter", "false", "a tap on Links, menu open, did not turn it off")
             until("() => document.getElementById('search-empty').hidden"
                   " && Boolean(document.querySelector('#discord-log > li[data-id=\"200\"]').offsetParent)",
                   "undoing the filter did not bring the first row back")

@@ -1955,6 +1955,15 @@ li[data-labels-below] > .meta > .label-chips {
   transform: translateX(min(50%, var(--links-mid)));
 }
 
+/* The open menu stands over the floating chips: the bar's own stacking context (its
+   transform) and its anchor's (the chips' own z, earlier in the page than the scroll
+   chips) would otherwise put the menu under them, and at 150% type the jump to the
+   newest message covered the URLs only box. */
+#channel-freshness-anchor:has(#link-kinds:not([hidden])),
+#search-float:has(> #link-kinds:not([hidden])) {
+  z-index: var(--z-menu);
+}
+
 /* The Links menu's two checkboxes, at the bar's target height; the child
    stands under the choice it belongs to. */
 .links-option {
