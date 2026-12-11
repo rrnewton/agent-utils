@@ -1413,10 +1413,12 @@ class Driver:
             for description, expression in scene.expect:
                 try:
                     held = bool(self.js(expression))
-                except Exception as error:  # a broken expression is a failed expectation, loudly
-                    raise Unreachable(
-                        scene.name, description, f"the check itself errored: {error}"
-                    ) from error
+                except Exception as error:
+                    # A redraw can leave the checked node absent for a moment (scene 153's
+                    # sheet); that is an unmet expectation until the deadline, not a broken
+                    # expression at once. The error is still the report if it never holds.
+                    unmet = (description, f"the check itself errored: {error}")
+                    break
                 if not held:
                     unmet = (description, expression)
                     break
