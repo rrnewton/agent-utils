@@ -98,7 +98,9 @@ pub struct ThreadBinding {
     /// The thread that replaced this one, when `ended_reason` is `replaced`
     /// (#2713). Durable so a notice lost between the binding save and its
     /// queueing can be regenerated exactly once at flush time. Older
-    /// readers ignore the key; it is absent on bindings they wrote.
+    /// readers ignore the key and it is absent on bindings they wrote,
+    /// so an older bridge's resave of the bindings file drops this
+    /// source (and the body below) with it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaced_by: Option<String>,
     /// The exact notice body queued for this replacement, stored so
@@ -108,9 +110,9 @@ pub struct ThreadBinding {
     pub replaced_notice_body: Option<String>,
 }
 
-/// Whether `body` is a #2713 replaced-thread notice (the one post kind a
-/// flush must never deliver into a thread whose binding is still active,
-/// and must always deliver last in its thread).
+/// Whether `body` is a #2713 replaced-thread notice (the one post a
+/// flush delivers only for its thread's newest binding, and always
+/// last in its thread).
 pub(crate) fn is_replaced_notice(body: &str) -> bool {
     body.starts_with("This direct session with ")
         && body.contains(" ended because a new thread was started: ")

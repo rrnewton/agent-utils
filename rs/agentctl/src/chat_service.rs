@@ -6914,7 +6914,6 @@ fn end_dead_bindings<A: ManagedApi + ?Sized>(state: &BridgeState, manager: &Mana
             binding.agent_name
         );
         let notice = chat_runtime::BangPost {
-            kind: None,
             operation_id: chat_runtime::relay_receipt_operation_id(
                 &binding.channel_id,
                 &binding.thread_id,
