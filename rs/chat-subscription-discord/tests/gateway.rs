@@ -91,6 +91,29 @@ fn dispatch(socket: &mut Socket, seq: u64, kind: &str, data: &Value) {
     send(socket, &json!({"op": 0, "s": seq, "t": kind, "d": data}));
 }
 
+/// Prove the client has processed every frame through sequence `seq`, by
+/// requesting a heartbeat (op 1) after them. Frames are handled in order and
+/// a heartbeat is only ever sent between frames, so one carrying `seq` can
+/// only go out once the handler for `seq` itself has run, ring included. A
+/// heartbeat carrying an older sequence is skipped, with its ACK sent so it
+/// cannot look unanswered.
+fn processed_through(socket: &mut Socket, seq: u64) {
+    send(socket, &json!({"op": 1, "d": null}));
+    loop {
+        let frame = read_json(socket);
+        assert!(
+            frame.get("closed").is_none(),
+            "connection closed before sequence {seq} was processed"
+        );
+        if frame["op"] == json!(1) {
+            if frame["d"] == json!(seq) {
+                return;
+            }
+            send(socket, &json!({"op": 11}));
+        }
+    }
+}
+
 /// A server that runs `script` once per accepted connection, in order.
 fn server(
     scripts: Vec<Box<dyn FnOnce(Socket, String) + Send>>,
@@ -133,6 +156,7 @@ fn settings(url: &str, dir: &Dir, budget: u32) -> GatewaySettings {
         token: Token::new("test-token".to_owned()).expect("token"),
         bot: Snowflake::from_u64(BOT),
         channels: HashSet::from([Snowflake::from_u64(CHANNEL)]),
+        threads: gateway::known_threads(),
         state_dir: dir.0.clone(),
         identify_budget: budget,
     }
@@ -218,11 +242,10 @@ fn identify_ring_on_subscribed_posts_reconnect_resumes_with_the_session() {
     assert_eq!(identify["op"], json!(2));
     assert_eq!(identify["d"]["token"], json!("test-token"));
     assert_eq!(identify["d"]["intents"], json!(INTENTS));
-    assert_ne!(
-        INTENTS & (1 << 15),
-        0,
-        "asks for the Message Content intent"
-    );
+    // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT. No reaction or DM intent:
+    // the bridge contract has no inbound reaction event to deliver.
+    assert_eq!(INTENTS, 1 | (1 << 9) | (1 << 15));
+    assert_eq!(INTENTS & (1 << 10), 0);
     let heartbeat = seen_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("heartbeat");
@@ -614,5 +637,478 @@ fn an_unacknowledged_heartbeat_drops_the_connection_and_resumes() {
     assert_eq!(resume["op"], json!(6), "a zombie connection resumes");
     assert_eq!(resume["d"]["session_id"], json!("z"));
     drop(handle);
+    server.join().expect("server");
+}
+
+const THREAD_A: u64 = 2_000_000_000_000_000_001;
+const THREAD_B: u64 = 2_000_000_000_000_000_002;
+const THREAD_OTHER: u64 = 2_000_000_000_000_000_003;
+const THREAD_SEEDED: u64 = 2_000_000_000_000_000_004;
+const THREAD_SYNCED: u64 = 2_000_000_000_000_000_005;
+const THREAD_SYNCED_OTHER: u64 = 2_000_000_000_000_000_006;
+
+/// One thread channel object as the gateway sends it.
+fn thread_object(id: u64, parent: u64, archived: bool) -> Value {
+    json!({"id": id.to_string(), "parent_id": parent.to_string(), "type": 11,
+           "thread_metadata": {"archived": archived}})
+}
+
+fn message_create(socket: &mut Socket, seq: u64, channel: u64) {
+    dispatch(
+        socket,
+        seq,
+        "MESSAGE_CREATE",
+        &json!({"channel_id": channel.to_string(), "id": seq.to_string()}),
+    );
+}
+
+#[test]
+fn thread_posts_ring_for_known_threads_and_never_for_other_parents() {
+    let dir = Dir::new("threads");
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let script = Box::new(move |mut socket: Socket, base: String| {
+        hello(&mut socket, 60_000);
+        let _ = read_json(&mut socket);
+        dispatch(
+            &mut socket,
+            1,
+            "READY",
+            &json!({"session_id": "t", "resume_gateway_url": base}),
+        );
+        // Existing thread from GUILD_CREATE, a new one from THREAD_CREATE (which
+        // rings), another parent's thread, and two from THREAD_LIST_SYNC, only
+        // one of them under the subscribed channel.
+        dispatch(
+            &mut socket,
+            2,
+            "GUILD_CREATE",
+            &json!({"id": "7", "threads": [thread_object(THREAD_A, CHANNEL, false)]}),
+        );
+        let mut created = thread_object(THREAD_B, CHANNEL, false);
+        created["newly_created"] = json!(true);
+        dispatch(&mut socket, 3, "THREAD_CREATE", &created);
+        dispatch(
+            &mut socket,
+            4,
+            "THREAD_CREATE",
+            &thread_object(THREAD_OTHER, OTHER_CHANNEL, false),
+        );
+        dispatch(
+            &mut socket,
+            5,
+            "THREAD_LIST_SYNC",
+            &json!({"guild_id": "7", "channel_ids": [CHANNEL.to_string()],
+                    "threads": [thread_object(THREAD_SYNCED, CHANNEL, false),
+                                thread_object(THREAD_SYNCED_OTHER, OTHER_CHANNEL, false)],
+                    "members": []}),
+        );
+        for (seq, channel) in [
+            (6, THREAD_A),
+            (7, THREAD_B),
+            (8, THREAD_SEEDED),
+            (9, THREAD_SYNCED),
+            (10, THREAD_OTHER),
+            (11, THREAD_SYNCED_OTHER),
+            (12, OTHER_CHANNEL),
+        ] {
+            message_create(&mut socket, seq, channel);
+        }
+        // Deleted thread stops ringing.
+        dispatch(
+            &mut socket,
+            13,
+            "THREAD_DELETE",
+            &json!({"id": THREAD_B.to_string(), "parent_id": CHANNEL.to_string(), "type": 11}),
+        );
+        message_create(&mut socket, 14, THREAD_B);
+        // Sentinel: a final post in the subscribed channel itself must ring.
+        // The heartbeat answer after it proves every frame above was handled,
+        // so the exact count below is causal, not a sleep that hopes they were.
+        message_create(&mut socket, 15, CHANNEL);
+        processed_through(&mut socket, 15);
+        done_tx.send(()).expect("done");
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![script]);
+    let (rings, ring) = counter();
+    let config = settings(&url, &dir, 5);
+    // The plugin's REST listing seeds this set on a resumed restart.
+    config
+        .threads
+        .lock()
+        .expect("threads")
+        .insert(Snowflake::from_u64(THREAD_SEEDED));
+    let handle = gateway::start(config, ring).expect("start");
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("every frame processed");
+    assert_eq!(
+        rings.load(Ordering::SeqCst),
+        7,
+        "READY, THREAD_CREATE, the four known-thread posts and the sentinel; \
+         other-parent, other-channel and deleted threads never ring"
+    );
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
+fn an_archived_thread_stops_ringing_until_it_is_unarchived() {
+    let dir = Dir::new("thread-archive");
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let script = Box::new(move |mut socket: Socket, base: String| {
+        hello(&mut socket, 60_000);
+        let _ = read_json(&mut socket);
+        dispatch(
+            &mut socket,
+            1,
+            "READY",
+            &json!({"session_id": "a", "resume_gateway_url": base}),
+        );
+        dispatch(
+            &mut socket,
+            2,
+            "THREAD_CREATE",
+            &thread_object(THREAD_A, CHANNEL, false),
+        );
+        message_create(&mut socket, 3, THREAD_A);
+        // Archiving removes it without ringing, and a post in it stays silent.
+        dispatch(
+            &mut socket,
+            4,
+            "THREAD_UPDATE",
+            &thread_object(THREAD_A, CHANNEL, true),
+        );
+        message_create(&mut socket, 5, THREAD_A);
+        // Unarchiving relearns it and rings (it may hold unseen posts), and its
+        // next post rings again.
+        dispatch(
+            &mut socket,
+            6,
+            "THREAD_UPDATE",
+            &thread_object(THREAD_A, CHANNEL, false),
+        );
+        message_create(&mut socket, 7, THREAD_A);
+        message_create(&mut socket, 8, CHANNEL);
+        processed_through(&mut socket, 8);
+        done_tx.send(()).expect("done");
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![script]);
+    let (rings, ring) = counter();
+    let handle = gateway::start(settings(&url, &dir, 5), ring).expect("start");
+    done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("every frame processed");
+    assert_eq!(
+        rings.load(Ordering::SeqCst),
+        6,
+        "READY, create, first post, unarchive, its post and the sentinel; \
+         neither the archive nor the archived post rings"
+    );
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
+fn an_invalid_session_reidentifies_or_resumes_as_discord_says() {
+    let dir = Dir::new("op9");
+    let (seen_tx, seen_rx) = mpsc::channel::<Value>();
+    let first = {
+        let seen_tx = seen_tx.clone();
+        Box::new(move |mut socket: Socket, base: String| {
+            hello(&mut socket, 5_000);
+            seen_tx.send(read_json(&mut socket)).expect("seen");
+            dispatch(
+                &mut socket,
+                1,
+                "READY",
+                &json!({"session_id": "s9", "resume_gateway_url": base}),
+            );
+            send(&mut socket, &json!({"op": 9, "d": false}));
+            let _ = read_json(&mut socket);
+        }) as Box<dyn FnOnce(Socket, String) + Send>
+    };
+    let second = {
+        let seen_tx = seen_tx.clone();
+        Box::new(move |mut socket: Socket, base: String| {
+            hello(&mut socket, 5_000);
+            seen_tx.send(read_json(&mut socket)).expect("seen");
+            dispatch(
+                &mut socket,
+                2,
+                "READY",
+                &json!({"session_id": "s10", "resume_gateway_url": base}),
+            );
+            send(&mut socket, &json!({"op": 9, "d": true}));
+            let _ = read_json(&mut socket);
+        }) as Box<dyn FnOnce(Socket, String) + Send>
+    };
+    let third = Box::new(move |mut socket: Socket, _base: String| {
+        hello(&mut socket, 5_000);
+        seen_tx.send(read_json(&mut socket)).expect("seen");
+        dispatch(&mut socket, 3, "RESUMED", &json!({}));
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![first, second, third]);
+    let (_, ring) = counter();
+    let handle = gateway::start(settings(&url, &dir, 5), ring).expect("start");
+    let frames: Vec<Value> = (0..3)
+        .map(|_| {
+            seen_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("frame")
+        })
+        .collect();
+    assert_eq!(frames[0]["op"], json!(2));
+    assert_eq!(frames[1]["op"], json!(2), "op 9 false identifies again");
+    assert_eq!(frames[2]["op"], json!(6), "op 9 true resumes");
+    assert_eq!(frames[2]["d"]["session_id"], json!("s10"));
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
+fn an_invalid_session_before_hello_resumes_or_reidentifies_as_discord_says() {
+    let dir = Dir::new("op9-early");
+    let (seen_tx, seen_rx) = mpsc::channel::<Value>();
+    let first = {
+        let seen_tx = seen_tx.clone();
+        Box::new(move |mut socket: Socket, base: String| {
+            hello(&mut socket, 60_000);
+            seen_tx.send(read_json(&mut socket)).expect("seen");
+            dispatch(
+                &mut socket,
+                1,
+                "READY",
+                &json!({"session_id": "s-early", "resume_gateway_url": base}),
+            );
+            send(&mut socket, &json!({"op": 7, "d": null}));
+            let _ = read_json(&mut socket);
+        }) as Box<dyn FnOnce(Socket, String) + Send>
+    };
+    // Op 9 before HELLO, resumable: the saved session must survive it.
+    let second = Box::new(move |mut socket: Socket, _base: String| {
+        send(&mut socket, &json!({"op": 9, "d": true}));
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let third = {
+        let seen_tx = seen_tx.clone();
+        Box::new(move |mut socket: Socket, _base: String| {
+            hello(&mut socket, 60_000);
+            seen_tx.send(read_json(&mut socket)).expect("seen");
+            dispatch(&mut socket, 2, "RESUMED", &json!({}));
+            send(&mut socket, &json!({"op": 7, "d": null}));
+            let _ = read_json(&mut socket);
+        }) as Box<dyn FnOnce(Socket, String) + Send>
+    };
+    // Op 9 before HELLO, not resumable: the session must be forgotten.
+    let fourth = Box::new(move |mut socket: Socket, _base: String| {
+        send(&mut socket, &json!({"op": 9, "d": false}));
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let fifth = Box::new(move |mut socket: Socket, base: String| {
+        hello(&mut socket, 60_000);
+        seen_tx.send(read_json(&mut socket)).expect("seen");
+        dispatch(
+            &mut socket,
+            3,
+            "READY",
+            &json!({"session_id": "s-new", "resume_gateway_url": base}),
+        );
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![first, second, third, fourth, fifth]);
+    let (_, ring) = counter();
+    let handle = gateway::start(settings(&url, &dir, 5), ring).expect("start");
+    let frames: Vec<Value> = (0..3)
+        .map(|_| {
+            seen_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("frame")
+        })
+        .collect();
+    assert_eq!(frames[0]["op"], json!(2));
+    assert_eq!(frames[1]["op"], json!(6), "pre-HELLO op 9 true resumes");
+    assert_eq!(frames[1]["d"]["session_id"], json!("s-early"));
+    assert_eq!(frames[1]["d"]["seq"], json!(1));
+    assert_eq!(
+        frames[2]["op"],
+        json!(2),
+        "pre-HELLO op 9 false identifies again"
+    );
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
+fn a_reconnect_before_hello_is_honoured_at_once() {
+    let dir = Dir::new("op7-early");
+    let first = Box::new(move |mut socket: Socket, _base: String| {
+        send(&mut socket, &json!({"op": 7, "d": null}));
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let second = Box::new(move |mut socket: Socket, base: String| {
+        hello(&mut socket, 5_000);
+        let _ = read_json(&mut socket);
+        dispatch(
+            &mut socket,
+            1,
+            "READY",
+            &json!({"session_id": "e", "resume_gateway_url": base}),
+        );
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![first, second]);
+    let (_, ring) = counter();
+    let handle = gateway::start(settings(&url, &dir, 5), ring).expect("start");
+    wait_for("connected after early op 7", || handle.status().connected());
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
+fn an_authentication_close_stops_the_gateway_as_a_configuration_error() {
+    let dir = Dir::new("auth");
+    let script = Box::new(move |mut socket: Socket, _base: String| {
+        hello(&mut socket, 5_000);
+        let _ = read_json(&mut socket);
+        let _ = socket.close(Some(CloseFrame {
+            code: CloseCode::Library(4004),
+            reason: "Authentication failed.".into(),
+        }));
+        let _ = socket.flush();
+        std::thread::sleep(Duration::from_millis(300));
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![script]);
+    let (_, ring) = counter();
+    let handle = gateway::start(settings(&url, &dir, 5), ring).expect("start");
+    wait_for("fatal", || handle.status().fatal().is_some());
+    let (kind, why) = handle.status().fatal().expect("fatal");
+    assert_eq!(kind, FatalKind::Configuration);
+    assert!(why.contains("4004"), "{why}");
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
+fn the_doorbell_delivers_a_native_thread_post_without_waiting_for_the_sweep() {
+    let dir = Dir::new("plugin-thread");
+    let token_file = dir.0.join("token.env");
+    std::fs::create_dir_all(&dir.0).expect("dir");
+    std::fs::write(&token_file, "DISCORD_BOT_TOKEN=test-token\n").expect("token");
+    let thread = 200_u64;
+    let (ready_tx, ready_rx) = mpsc::channel::<()>();
+    let (post_tx, post_rx) = mpsc::channel::<()>();
+    let script = Box::new(move |mut socket: Socket, base: String| {
+        hello(&mut socket, 60_000);
+        let _ = read_json(&mut socket);
+        dispatch(
+            &mut socket,
+            1,
+            "READY",
+            &json!({"session_id": "s", "resume_gateway_url": base}),
+        );
+        // READY rings too. Its heartbeat answer proves that ring has been set
+        // before the test goes on; nothing else is sent until the thread post.
+        processed_through(&mut socket, 1);
+        ready_tx.send(()).expect("ready");
+        post_rx.recv_timeout(Duration::from_secs(20)).expect("post");
+        dispatch(
+            &mut socket,
+            2,
+            "MESSAGE_CREATE",
+            &json!({"channel_id": thread.to_string(), "id": "3"}),
+        );
+        let _ = read_json(&mut socket);
+    }) as Box<dyn FnOnce(Socket, String) + Send>;
+    let (url, server) = server(vec![script]);
+    let shared = Shared::default();
+    let msg = |id: u64, channel: u64, content: &str| {
+        DiscordMessage::new(
+            Snowflake::from_u64(id),
+            Snowflake::from_u64(channel),
+            Snowflake::from_u64(OWNER),
+            content,
+            None,
+        )
+    };
+    {
+        let mut fake = shared.0.lock().expect("fake");
+        fake.push(msg(1, CHANNEL, "history"));
+        fake.add_channel(Snowflake::from_u64(CHANNEL), Some(Snowflake::from_u64(7)));
+        fake.add_thread(Snowflake::from_u64(thread), Snowflake::from_u64(CHANNEL));
+    }
+    let mut backend = {
+        let shared = shared.clone();
+        DiscordBackend::new(Box::new(move |_config| {
+            Ok(Box::new(shared.clone()) as Box<dyn DiscordRest>)
+        }))
+    };
+    let data = json!({
+        "bot_user_id": BOT.to_string(), "host": "test-host",
+        "listen_channels": [CHANNEL.to_string()],
+        "token_file": token_file.display().to_string(),
+        "poll_seconds": 60, "heartbeat_seconds": 300,
+        "gateway": true, "gateway_url": url, "gateway_state_dir": dir.0.display().to_string(),
+        "sweep_seconds": 600,
+    });
+    let request = SubscribeRequest::new(
+        vec![ChannelId::new(CHANNEL.to_string()).expect("channel")],
+        vec![SenderId::new(OWNER.to_string()).expect("owner")],
+        None,
+    )
+    .expect("request")
+    .with_backend_configuration(
+        BackendConfiguration::new(CONFIG_SCHEMA, data.as_object().cloned().expect("object"))
+            .expect("configuration"),
+    );
+    let mut subscription = ChatSubscription::open(&mut backend, &request).expect("open");
+    let take = |subscription: &mut ChatSubscription| match subscription.next_item().expect("item") {
+        Some(SubscriptionItem::Batch(batch)) => {
+            subscription.commit_durable(&batch).expect("commit");
+            batch.events()[0].clone()
+        }
+        other => panic!("expected a batch, got {other:?}"),
+    };
+    assert_eq!(take(&mut subscription), CommittableEvent::Checkpoint);
+    ready_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("READY processed, its ring set");
+    // One poll first: it lists active threads and seeds the doorbell. The driver
+    // takes any pending ring before it polls, and READY's is provably already set
+    // (above) while the script sends nothing more yet, so this take consumes it
+    // and the poll then schedules the next sweep 600 s out. No READY ring can be
+    // left over to explain the thread post's delivery below.
+    shared
+        .0
+        .lock()
+        .expect("fake")
+        .push(msg(2, CHANNEL, "seed the thread set"));
+    match take(&mut subscription) {
+        CommittableEvent::MessageCreated(created) => {
+            assert_eq!(created.text(), "seed the thread set")
+        }
+        other => panic!("expected the channel post, got {other:?}"),
+    }
+    shared
+        .0
+        .lock()
+        .expect("fake")
+        .push(msg(3, thread, "thread post rung in"));
+    let started = Instant::now();
+    post_tx.send(()).expect("post");
+    match take(&mut subscription) {
+        CommittableEvent::MessageCreated(created) => {
+            assert_eq!(created.text(), "thread post rung in")
+        }
+        other => panic!("expected the thread post, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "thread post waited {:?}, not the doorbell",
+        started.elapsed()
+    );
+    subscription.close().expect("close");
     server.join().expect("server");
 }

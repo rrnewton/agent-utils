@@ -66,14 +66,23 @@ this bot; every admitted post still gets the bridge's acknowledgement reaction.
 ## Gateway doorbell (`"gateway": true`)
 
 With `"gateway": true` the plugin also holds a Discord Gateway connection
-(`src/gateway.rs`), used only as a doorbell: a new or edited post in a
-subscribed channel wakes the REST poll at once, so a post is seen within one
-REST round trip instead of within `poll_seconds`. The posts themselves still
-come from the REST listing after the committed cursor, so ordering, the cursor
-and every admission rule are exactly those of polling mode. While the gateway
-is connected the plugin still sweeps each channel every `sweep_seconds`
-(default 60) to cover a missed event; while it is not connected it polls every
-`poll_seconds` as before.
+(`src/gateway.rs`), used only as a doorbell: a new post in a
+subscribed channel or one of its known native threads wakes the REST poll at
+once, so a post is seen within one REST poll (several calls, not one round
+trip) instead of within `poll_seconds`. A thread is its own channel and a
+message event names no parent, so the plugin shares the thread ids its REST
+listing found, and the gateway adds threads from `GUILD_CREATE`,
+`THREAD_CREATE`, `THREAD_UPDATE` and `THREAD_LIST_SYNC` when their parent is
+subscribed. A complete listing drops ids known before it that are no longer
+active, keeping any learned during it, so the set stays bounded. This is
+push-timed REST, not gateway ingest: an edit to an already-cursored post, a
+delete and an inbound reaction produce no bridge event (the bridge contract
+has none), and direct messages have no gateway intent. See `LIVE_TESTING.md`.
+The posts themselves still come from the REST listing after the committed
+cursor, so ordering, the cursor and every admission rule are exactly those of
+polling mode. While the gateway is connected the plugin still sweeps each
+channel every `sweep_seconds` (default 60) to cover a missed event; while it
+is not connected it polls every `poll_seconds` as before.
 
 | Setting | Default | Meaning |
 |---|---|---|
@@ -252,9 +261,8 @@ by the channels and their active threads. A channel with no guild to learn is
 never listed for threads. Admission, addressing and relay classification are the
 configured channel's, unchanged, in a thread as in the channel; the message
 identifier names the thread it sits in, where its reactions must go. The gateway
-doorbell still rings only for the subscribed channels themselves, so a post inside
-a thread is seen at the next sweep while the gateway is connected, and at the next
-poll otherwise.
+doorbell rings for subscribed channels and their known native threads (above),
+so a thread post is seen within one REST poll while it is connected.
 
 A Discord reply chain is the same bridge thread as the native thread of the same
 root, keyed by that root message, so a conversation that began as a reply chain
@@ -283,7 +291,7 @@ the default `poll_seconds: 5`:
 |---|---|
 | List calls per channel per bot | 12 a minute (0.2 a second) |
 | Discord's global limit per bot | 50 a second |
-| Time until a new post is seen | at most 5 s plus one round trip; 2.5 s on average |
+| Time until a new post is seen | at most 5 s plus one REST poll; 2.5 s on average |
 | Owner to the other host's agent, via the relay | at most two poll intervals plus the bridge's own delivery |
 | Posts per owner request | the reply's chunks, plus one ACK line with `--ack-host` |
 
@@ -303,8 +311,9 @@ figures follow from Discord's published limits
 (<https://discord.com/developers/docs/topics/rate-limits>) and the call counts
 above; no live traffic has measured them yet.
 
-A Gateway (websocket) subscription would cut the latency to one round trip and
-remove polling altogether. It is a later increment; nothing here depends on it.
+The Gateway doorbell above cuts new-post latency to one REST poll while
+connected. It does not remove REST: the sweep still covers missed events, and
+REST after the committed cursor is still the only ingest path.
 
 ## Discord permissions
 
@@ -318,7 +327,11 @@ mention the bot, which includes every relay post from the peer bot.
 
 ## Not yet done
 
-A live two-host end-to-end check, and a gateway
-doorbell that rings for a post inside a native thread (the sweep covers it). Inline code spans (single
-backticks) still count as the owner's own words for addressing; fenced blocks
-and quotes do not.
+A live two-host end-to-end check (`LIVE_TESTING.md` is the checklist; no live
+Discord connection has proven the thread doorbell yet), inbound reactions,
+edits and deletes, and direct-message push. A post followed by archival
+before the next active-thread listing can be lost even while the bridge is
+connected, and so can unseen posts in a thread archived while it is down,
+because only active threads are listed. Inline code spans (single backticks)
+still count as the owner's own words for addressing; fenced blocks and quotes
+do not.

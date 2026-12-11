@@ -1,5 +1,12 @@
-//! The Discord Gateway **doorbell**: a WebSocket connection that only says "a channel you
-//! subscribe to has a new post", so the REST poll runs at once instead of at its next interval.
+//! The Discord Gateway **doorbell**: a WebSocket connection that only says "a channel or
+//! native thread you subscribe to has a new post", so the REST poll runs at once instead of
+//! at its next interval.
+//!
+//! A thread is its own channel, and a message payload names no parent. The plugin therefore
+//! shares the thread ids its REST listing found ([`KnownThreads`]), and this connection adds
+//! threads named by `GUILD_CREATE`, `THREAD_CREATE`, `THREAD_UPDATE` and `THREAD_LIST_SYNC`
+//! when their parent is subscribed. That covers a thread that existed before a resumed
+//! restart (REST seeding) and one created while connected (the thread event).
 //!
 //! The gateway never carries a message into the bridge. Every post still comes from the REST
 //! listing after the committed cursor ([`crate::plugin`]), so exactness, ordering, the cursor and
@@ -63,6 +70,26 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 const PERSIST_EVERY: Duration = Duration::from_secs(30);
 const DAY: u64 = 24 * 60 * 60;
 
+/// Native thread ids whose parent is a subscribed channel, shared between the plugin's
+/// REST listing and the gateway thread. Thread delete and archive events remove ids
+/// here, and a complete REST listing removes ids known before it that are no longer
+/// active (keeping any the gateway learned during it), so the set stays bounded by
+/// the active threads plus at most one listing's concurrent arrivals. A stale id
+/// meanwhile costs at most one extra REST poll.
+pub type KnownThreads = Arc<Mutex<HashSet<Snowflake>>>;
+
+/// A new empty [`KnownThreads`] set.
+#[must_use]
+pub fn known_threads() -> KnownThreads {
+    Arc::new(Mutex::new(HashSet::new()))
+}
+
+fn lock_threads(threads: &KnownThreads) -> std::sync::MutexGuard<'_, HashSet<Snowflake>> {
+    threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What the doorbell needs.
 #[derive(Clone)]
 pub struct GatewaySettings {
@@ -74,6 +101,8 @@ pub struct GatewaySettings {
     pub bot: Snowflake,
     /// Channels whose posts ring the doorbell.
     pub channels: HashSet<Snowflake>,
+    /// Native threads of those channels, shared with the plugin (see [`KnownThreads`]).
+    pub threads: KnownThreads,
     /// Directory for the lock and session files (created 0700 if missing).
     pub state_dir: PathBuf,
     /// Most IDENTIFYs allowed in any 24 hours before the gateway stops for good.
@@ -557,6 +586,35 @@ fn close_verdict(code: u16, reason: &str) -> Ended {
     }
 }
 
+fn snowflake_at(value: &Value, pointer: &str) -> Option<Snowflake> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .and_then(Snowflake::parse)
+}
+
+/// Learn one thread channel object. Returns true when it is a live thread of a
+/// subscribed parent. An archived thread is removed and returns false.
+fn learn_thread(settings: &GatewaySettings, thread: &Value) -> bool {
+    let Some(id) = snowflake_at(thread, "/id") else {
+        return false;
+    };
+    let archived = thread
+        .pointer("/thread_metadata/archived")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if archived {
+        lock_threads(&settings.threads).remove(&id);
+        return false;
+    }
+    if snowflake_at(thread, "/parent_id").is_some_and(|parent| settings.channels.contains(&parent))
+    {
+        lock_threads(&settings.threads).insert(id);
+        return true;
+    }
+    false
+}
+
 #[allow(clippy::too_many_lines)]
 fn connection(
     settings: &GatewaySettings,
@@ -587,6 +645,16 @@ fn connection(
         match socket.read() {
             Ok(Message::Text(text)) => {
                 let frame: Value = serde_json::from_str(text.as_str()).unwrap_or(Value::Null);
+                // Op 7 may arrive before or instead of HELLO (official Gateway docs);
+                // op 9 names whether the session may be resumed.
+                match frame.get("op").and_then(Value::as_u64) {
+                    Some(7) => return Ended::Reconnect { resume: resuming },
+                    Some(9) => {
+                        let resumable = frame.get("d").and_then(Value::as_bool).unwrap_or(false);
+                        return Ended::Reconnect { resume: resumable };
+                    }
+                    _ => {}
+                }
                 if frame.get("op").and_then(Value::as_u64) == Some(10) {
                     let millis = frame
                         .pointer("/d/heartbeat_interval")
@@ -698,12 +766,35 @@ fn connection(
                         ring();
                     }
                     "MESSAGE_CREATE" | "MESSAGE_UPDATE" => {
-                        let channel = frame
-                            .pointer("/d/channel_id")
-                            .and_then(Value::as_str)
-                            .and_then(Snowflake::parse);
-                        if channel.is_some_and(|channel| settings.channels.contains(&channel)) {
+                        // An edit rings too, but REST after the cursor cannot return an
+                        // already-cursored edit: the bridge has no edit event, so this
+                        // only catches a post first seen in its edited form.
+                        let channel = snowflake_at(&frame, "/d/channel_id");
+                        if channel.is_some_and(|channel| {
+                            settings.channels.contains(&channel)
+                                || lock_threads(&settings.threads).contains(&channel)
+                        }) {
                             ring();
+                        }
+                    }
+                    "THREAD_CREATE" | "THREAD_UPDATE" => {
+                        // Ring as well as learn: the opening post may already be in
+                        // REST, and an unarchived thread may hold unseen posts.
+                        if frame.get("d").is_some_and(|d| learn_thread(settings, d)) {
+                            ring();
+                        }
+                    }
+                    "THREAD_DELETE" => {
+                        if let Some(id) = snowflake_at(&frame, "/d/id") {
+                            lock_threads(&settings.threads).remove(&id);
+                        }
+                    }
+                    "GUILD_CREATE" | "THREAD_LIST_SYNC" => {
+                        if let Some(threads) = frame.pointer("/d/threads").and_then(Value::as_array)
+                        {
+                            for thread in threads {
+                                learn_thread(settings, thread);
+                            }
                         }
                     }
                     _ => {}

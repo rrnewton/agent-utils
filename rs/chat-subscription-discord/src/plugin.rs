@@ -37,13 +37,14 @@
 //! fake-provider tests count these); heartbeats make no call. At the default `poll_seconds: 5`
 //! that is 12 calls a minute per channel, 0.2 a second, against Discord's global limit of 50 a
 //! second per bot; each host's bot has its own budget. A new post is seen within
-//! `poll_seconds` (2.5 s on average) plus one REST round trip, so an owner-to-other-host relay
+//! `poll_seconds` (2.5 s on average) plus one REST poll, so an owner-to-other-host relay
 //! hop costs at most two poll intervals. The per-route bucket for listing messages is not
 //! published; the transport reads it from every response and pauses before it empties
 //! ([`crate::transport`]). A 429 delays the next poll by its `retry_after` (never less than
 //! `poll_seconds`); other retryable failures back off 30 s, including during the initial
-//! baseline (heartbeats continue meanwhile). A Gateway subscription would cut the latency to one
-//! round trip; it is a later increment.
+//! baseline (heartbeats continue meanwhile). With `gateway: true` the Gateway doorbell in
+//! [`crate::gateway`] cuts that to one REST poll for subscribed channels and their
+//! known native threads; the sweep then only covers missed events.
 //!
 //! # Native threads and thread roots
 //!
@@ -546,6 +547,7 @@ impl ChatSubscriptionBackend for DiscordBackend {
                 ));
             }
         }
+        let threads = crate::gateway::known_threads();
         let gateway = match &config.gateway {
             None => None,
             Some(options) => {
@@ -560,6 +562,7 @@ impl ChatSubscriptionBackend for DiscordBackend {
                         token,
                         bot: config.policy.own_bot,
                         channels: channels.iter().copied().collect(),
+                        threads: Arc::clone(&threads),
                         state_dir: options.state_dir.clone(),
                         identify_budget: options.identify_budget,
                     },
@@ -582,6 +585,7 @@ impl ChatSubscriptionBackend for DiscordBackend {
             sweep: gateway.as_ref().map_or(Duration::MAX, |(_, sweep)| *sweep),
             gateway: gateway.map(|(handle, _)| handle),
             gateway_fatal_logged: false,
+            threads,
             polled_at: None,
             policy: config.policy,
             listen_channels: config.listen_channels.into_iter().collect(),
@@ -696,11 +700,37 @@ pub fn poll_backoff(error: &RestError, poll: Duration) -> Option<Duration> {
     })
 }
 
+/// Merge one REST active-thread listing into the doorbell's known threads.
+///
+/// Every listed id is added. Only a complete listing removes ids, and only ids
+/// in `before` (the set known before that listing began) that it no longer
+/// lists: a thread the gateway learned while the listing was in flight is not
+/// in `before`, so an already-stale listing cannot drop it. An incomplete
+/// listing removes nothing, because an absent thread may sit in a guild that
+/// did not list. A concurrent thread kept this way leaves on the next complete
+/// listing if it is still absent, so the set stays bounded.
+fn seed_known_threads(
+    threads: &crate::gateway::KnownThreads,
+    before: &HashSet<Snowflake>,
+    listed: &HashSet<Snowflake>,
+    complete: bool,
+) {
+    let mut known = threads
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    known.extend(listed.iter().copied());
+    if complete {
+        known.retain(|id| listed.contains(id) || !before.contains(id));
+    }
+}
+
 struct DiscordDriver {
     rest: Box<dyn DiscordRest>,
     /// The doorbell; dropped (closing its connection resumably) with the driver.
     gateway: Option<crate::gateway::GatewayHandle>,
     gateway_fatal_logged: bool,
+    /// Native thread ids shared with the doorbell, seeded by each REST thread listing.
+    threads: crate::gateway::KnownThreads,
     /// When the last successful poll ran (a failed poll's backoff is in `next_poll`).
     polled_at: Option<Instant>,
     /// Sweep interval while the gateway is connected.
@@ -871,11 +901,22 @@ impl DiscordDriver {
     /// with it, once every guild listed cleanly, so the durable cursor is bounded by
     /// the channels and their active threads. (A thread unarchived later is read again
     /// from its channel's position; the bridge's request and relay ledgers absorb any
-    /// replay, as they absorb a crash's.) A non-retryable thread failure is logged and
-    /// that thread or guild skipped for this poll, never fatal to the channels; a
-    /// retryable one backs the poll off like a channel failure, with what was already
-    /// queued still delivered.
+    /// replay, as they absorb a crash's.) With a gateway, all listed threads seed the
+    /// doorbell before any thread is read (see [`seed_known_threads`]), so a failing
+    /// read cannot leave a later thread unlearned; without one, nothing is seeded. A
+    /// non-retryable thread failure is logged and that thread or guild skipped for this
+    /// poll, never fatal to the channels; a retryable one backs the poll off like a
+    /// channel failure, with what was already queued still delivered.
     fn poll_threads(&mut self) -> Result<(), RestError> {
+        // Known before this listing's first REST call, guild learning included, so a
+        // thread the gateway learns meanwhile survives a complete listing that does
+        // not name it yet. `None` without a gateway: no doorbell, no seeding.
+        let known_before = self.gateway.is_some().then(|| {
+            self.threads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        });
         for channel in self.channels.clone() {
             if self.guilds.contains_key(&channel) {
                 continue;
@@ -917,7 +958,15 @@ impl DiscordDriver {
                         }
                     }
                 }
-                Err(error) if error.retryable => return Err(error),
+                Err(error) if error.retryable => {
+                    // The guilds that did list still seed the doorbell (incomplete,
+                    // so nothing is removed) before the poll backs off.
+                    if let Some(before) = &known_before {
+                        let listed = active.iter().map(|(_, thread)| thread.id).collect();
+                        seed_known_threads(&self.threads, before, &listed, false);
+                    }
+                    return Err(error);
+                }
                 Err(error) => {
                     eprintln!(
                         "agentctl-discord-plugin: active threads of guild {guild} not listed: {error}"
@@ -927,12 +976,20 @@ impl DiscordDriver {
             }
         }
         active.sort_by_key(|(parent, thread)| (*parent, thread.id));
+        let listed: HashSet<Snowflake> = active.iter().map(|(_, thread)| thread.id).collect();
+        // Seed every listed thread before any read or skip: an empty or unchanged
+        // thread's next post must ring, a resumed restart learns existing threads
+        // here, and a retryable read failure below cannot leave a later thread
+        // unlearned until the next sweep.
+        if let Some(before) = &known_before {
+            seed_known_threads(&self.threads, before, &listed, complete);
+        }
         if complete {
             let held: HashSet<Snowflake> = self
                 .channels
                 .iter()
                 .copied()
-                .chain(active.iter().map(|(_, thread)| thread.id))
+                .chain(listed.iter().copied())
                 .collect();
             self.cursor.retain(|physical, _| held.contains(physical));
         }
@@ -1404,5 +1461,23 @@ mod tests {
             "Bound to lane-a. Messages in this thread go to it."
         ));
         assert!(!is_relay_post("ACK lead-host/coordinator: received"));
+    }
+
+    #[test]
+    fn a_complete_thread_listing_drops_only_previously_known_absent_threads() {
+        let ids = |values: &[u64]| values.iter().copied().map(Snowflake::from_u64).collect();
+        let threads = crate::gateway::known_threads();
+        // 1 is stale, 2 stays active; 3 is gateway-learned during the listing.
+        *threads.lock().expect("threads") = ids(&[1, 2, 3]);
+        seed_known_threads(&threads, &ids(&[1, 2]), &ids(&[2, 5]), true);
+        assert_eq!(
+            *threads.lock().expect("threads"),
+            ids(&[2, 3, 5]),
+            "complete: stale pre-listing id out, concurrent and listed ids kept"
+        );
+        // An incomplete listing adds what it saw and removes nothing.
+        *threads.lock().expect("threads") = ids(&[1, 2, 3]);
+        seed_known_threads(&threads, &ids(&[1, 2]), &ids(&[5]), false);
+        assert_eq!(*threads.lock().expect("threads"), ids(&[1, 2, 3, 5]));
     }
 }

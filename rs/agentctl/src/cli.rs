@@ -986,9 +986,9 @@ enum ServicesCommand {
         after_help = "Example: agentctl --registry ~/project/.agentctl services list\n\nThe commit is what the binary prints on --version (a build that names no commit shows none).\nThe running process is checked against the unit's binary, so a service still running a binary\nreplaced on disk, or one whose unit changed without a restart, is called out. A service is on the\nnewest snapshot when it runs that snapshot's bin/agentctl and, for a bridge, its AGENTCTL_HOME is\nthe snapshot's plugin home. --json prints schema agentctl-services-list/v1. Exit status 0."
     )]
     List(ServicesList),
-    /// Build a snapshot: a normal `cargo build --release --locked` of agentctl and the Slack
-    /// plugin package from a clean `git archive` of one commit, installed into ROOT/snapshots/COMMIT12/
-    /// with the Slack plugin home and its manifest. Prints the snapshot as JSON
+    /// Build a snapshot: a normal `cargo build --release --locked` of agentctl and the Slack and Discord
+    /// plugin packages from a clean `git archive` of one commit, installed into ROOT/snapshots/COMMIT12/
+    /// with their plugin home and manifests. A revision predating Discord keeps a Slack-only snapshot. Prints the snapshot as JSON
     #[command(
         after_help = "Examples:\n  agentctl services build --from ~/project/agent-utils\n  agentctl services build --from ~/project/agent-utils --revision origin/main\n\nOnly the committed tree is built: uncommitted edits and untracked files never reach a snapshot.\nThe build runs in a fresh directory under --work-dir with AGENTCTL_SOURCE_COMMIT set, so the\nbinary reports its commit on --version, and no earlier target directory is reused. The snapshot is\nstaged under a dot name, checked (its agentctl must report the commit; plugin discovery must\naccept its plugin home), described in snapshot.json with every file's SHA-256, and renamed into\nplace. A complete snapshot of the same commit is reused (built: false). Snapshots are never\nchanged after they are written. Cargo's progress goes to standard error. Exit status 0 when the\nsnapshot exists; 75 when the build or a check failed (nothing is left in place)."
     )]
@@ -997,7 +997,7 @@ enum ServicesCommand {
     /// restart it on the snapshot's binary with every argument and environment variable kept,
     /// check its health, and roll it back automatically when the check fails. Prints old -> new
     #[command(
-        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl services refresh --dry-run\n  agentctl --registry ~/project/.agentctl services refresh\n  agentctl --registry ~/project/.agentctl services refresh --only chat-bridge --snapshot 1a2b3c4d\n\nOnly the agentctl binary changes, and for a bridge AGENTCTL_HOME, pointed at the snapshot's plugin\nhome so its Slack plugin matches. The outbound helper is part of the bridge's configuration\n(bridge.json) and is left alone; `services list` says when it differs from the snapshot's.\n\nA transient unit (made by systemd-run) is stopped and made again by systemd-run from its own\ndefinition, line for line. First, the same properties start a check unit whose shell only sleeps,\ngiven the planned command as arguments; it must read back as planned, so neither the change nor\nthe rollback can trip on a property systemd-run cannot express. A transient unit with drop-ins is\nrefused. A unit file runs through its services link ROOT/links/UNIT (a symbolic link to the\nsnapshot): the drop-in DROP_IN_DIR/UNIT.d/zz-agentctl-services.conf names the link, never a commit,\nso a move repoints the link and restarts the unit. It reloads (systemctl --user daemon-reload)\nonly when the drop-in must change (the first move to this link form, or a changed command) or\nsystemd reports NeedDaemonReload=yes for the unit: systemd applies a changed drop-in to a loaded\nunit only after a reload. Without --allow-reload (the default) nothing reloads, not even a rollback:\nsuch a unit is skipped unchanged and named (reason needs-daemon-reload: ...), and transient units\nmove as always. The report shows\nper unit form (transient, link, drop-in) and reload (none, daemon-reload). Before an unavoidable\nreload, `services transients --save` and, after it, `--check` show whether a live transient unit\nwas lost.\n\nEach service must pass the same health check before it is touched, or it is left alone. After the\nchange, for 30 seconds or more within --health-timeout counted from the new process's start\n(stopping the old process can take its full stop timeout; that time is added to the window and\nsaid in the report; a watcher or watch daemon gets at least its pass budget (or its interval)\nplus 90 s), the unit must stay active with the same main process running the new binary, then a\nbridge's `chat health` (run with the new binary) must not say DOWN, must see that process, which must\nrun with the snapshot's AGENTCTL_HOME, and its event stream must have delivered something since\nthe restart; a watcher or watch daemon must complete a pass\n(agent-watch.json or health.json checked_at after the restart) or show a daemon\nstarted after the restart with its heartbeat advancing at least twice\n(pass-progress.json in its state directory, written at daemon start;\nphase starting until its first pass begins, then pass); the report's\nhealth detail names the proof applied (health proof completed-pass,\npass-progress or daemon-start-progress); a headless wrapper must answer status on its\ncontrol socket from that process. A headless agent in a turn is waited for (--headless-wait), then\nskipped. Watchers go first, bridges next, headless wrappers last; the first failure stops the run.\n\nBefore changing a unit, ROOT/refreshes/STAMP-COMMIT12/ gets UNIT.before (its `systemctl cat`) and\nthe unit's commands in ROLLBACK.sh; report.json follows. Units that are not active are skipped.\nAn interrupt, hangup or termination signal does not stop a service halfway: the one in hand is\nfinished or rolled back, and the rest are not attempted. A SIGKILL can still leave a service\nstopped: run refresh in a terminal or a pane, not under a tool's timeout.\nExit status: 0 every selected service runs the snapshot and passed; 1 a service was refused or\nfailed and was rolled back (later services untouched); 4 a rollback failed too: run ROLLBACK.sh."
+        after_help = "Examples:\n  agentctl --registry ~/project/.agentctl services refresh --dry-run\n  agentctl --registry ~/project/.agentctl services refresh\n  agentctl --registry ~/project/.agentctl services refresh --only chat-bridge --snapshot 1a2b3c4d\n\nOnly the agentctl binary changes, and for a bridge AGENTCTL_HOME, pointed at the snapshot's plugin\nhome so its chat plugins match. The outbound helper is part of the bridge's configuration\n(bridge.json) and is left alone; `services list` says when it differs from the snapshot's.\n\nA transient unit (made by systemd-run) is stopped and made again by systemd-run from its own\ndefinition, line for line. First, the same properties start a check unit whose shell only sleeps,\ngiven the planned command as arguments; it must read back as planned, so neither the change nor\nthe rollback can trip on a property systemd-run cannot express. A transient unit with drop-ins is\nrefused. A unit file runs through its services link ROOT/links/UNIT (a symbolic link to the\nsnapshot): the drop-in DROP_IN_DIR/UNIT.d/zz-agentctl-services.conf names the link, never a commit,\nso a move repoints the link and restarts the unit. It reloads (systemctl --user daemon-reload)\nonly when the drop-in must change (the first move to this link form, or a changed command) or\nsystemd reports NeedDaemonReload=yes for the unit: systemd applies a changed drop-in to a loaded\nunit only after a reload. Without --allow-reload (the default) nothing reloads, not even a rollback:\nsuch a unit is skipped unchanged and named (reason needs-daemon-reload: ...), and transient units\nmove as always. The report shows\nper unit form (transient, link, drop-in) and reload (none, daemon-reload). Before an unavoidable\nreload, `services transients --save` and, after it, `--check` show whether a live transient unit\nwas lost.\n\nEach service must pass the same health check before it is touched, or it is left alone. After the\nchange, for 30 seconds or more within --health-timeout counted from the new process's start\n(stopping the old process can take its full stop timeout; that time is added to the window and\nsaid in the report; a watcher or watch daemon gets at least its pass budget (or its interval)\nplus 90 s), the unit must stay active with the same main process running the new binary, then a\nbridge's `chat health` (run with the new binary) must not say DOWN, must see that process, which must\nrun with the snapshot's AGENTCTL_HOME, and its event stream must have delivered something since\nthe restart; a watcher or watch daemon must complete a pass\n(agent-watch.json or health.json checked_at after the restart) or show a daemon\nstarted after the restart with its heartbeat advancing at least twice\n(pass-progress.json in its state directory, written at daemon start;\nphase starting until its first pass begins, then pass); the report's\nhealth detail names the proof applied (health proof completed-pass,\npass-progress or daemon-start-progress); a headless wrapper must answer status on its\ncontrol socket from that process. A headless agent in a turn is waited for (--headless-wait), then\nskipped. Watchers go first, bridges next, headless wrappers last; the first failure stops the run.\n\nBefore changing a unit, ROOT/refreshes/STAMP-COMMIT12/ gets UNIT.before (its `systemctl cat`) and\nthe unit's commands in ROLLBACK.sh; report.json follows. Units that are not active are skipped.\nAn interrupt, hangup or termination signal does not stop a service halfway: the one in hand is\nfinished or rolled back, and the rest are not attempted. A SIGKILL can still leave a service\nstopped: run refresh in a terminal or a pane, not under a tool's timeout.\nExit status: 0 every selected service runs the snapshot and passed; 1 a service was refused or\nfailed and was rolled back (later services untouched); 4 a rollback failed too: run ROLLBACK.sh."
     )]
     Refresh(ServicesRefresh),
     /// Delete snapshots nothing needs: keep every snapshot a live unit runs, a refresh rollback record names, a turnover pin protects, and the newest few; list the rest. Changes nothing without --apply
@@ -9511,6 +9511,9 @@ fn capabilities_document(
     selected_backend: &str,
 ) -> serde_json::Value {
     let not_live = crate::plugins::MaturityStatus::discovered(false);
+    // A reference backend's `implemented` says only that its code is known to exist
+    // (Discord's is the separate `rs/chat-subscription-discord` process plugin). Whether
+    // it is installed here is the `plugins` inventory's fact, and runtime facts stay false.
     json!({
         "interactive": {
             "backends": ["herdr"],
@@ -9564,11 +9567,27 @@ fn capabilities_document(
                     ]
                 },
                 {
-                    "name": "discord-gateway",
+                    "name": "discord-rest-poll",
                     "origin": "reference",
-                    "status": crate::plugins::MaturityStatus::discovered(false),
-                    "available": ["request-response-client"],
-                    "missing": ["gateway-subscription", "live-end-to-end-verification"]
+                    "status": crate::plugins::MaturityStatus::discovered(true),
+                    "available": [
+                        "separate-process-plugin",
+                        "rest-cursor-subscription",
+                        "opt-in-wss-v10-gateway-doorbell",
+                        "channel-and-native-thread-rest-wakeup",
+                        "outbound-send",
+                        "outbound-reaction",
+                        "outbound-rejection",
+                        "listen-channels",
+                        "allowlisted-bot-senders"
+                    ],
+                    "missing": [
+                        "inbound-reaction-events",
+                        "inbound-edit-events",
+                        "inbound-delete-events",
+                        "direct-message-gateway-doorbell",
+                        "live-end-to-end-verification"
+                    ]
                 }
             ],
             "plugins": plugins
@@ -12432,6 +12451,40 @@ mod tests {
                 .as_array()
                 .expect("missing capability list")
                 .contains(&json!("rust-provider"))
+        );
+        // The fixture inventory above discovers no Discord plugin. This entry
+        // therefore claims only that the separate plugin's code exists; it
+        // claims no installation, configuration, connection or live check.
+        assert_eq!(
+            document["chat_subscriptions"]["reference_backends"][1],
+            json!({
+                "name": "discord-rest-poll",
+                "origin": "reference",
+                "status": {
+                    "implemented": true,
+                    "configured": false,
+                    "connected": false,
+                    "live_verified": false
+                },
+                "available": [
+                    "separate-process-plugin",
+                    "rest-cursor-subscription",
+                    "opt-in-wss-v10-gateway-doorbell",
+                    "channel-and-native-thread-rest-wakeup",
+                    "outbound-send",
+                    "outbound-reaction",
+                    "outbound-rejection",
+                    "listen-channels",
+                    "allowlisted-bot-senders"
+                ],
+                "missing": [
+                    "inbound-reaction-events",
+                    "inbound-edit-events",
+                    "inbound-delete-events",
+                    "direct-message-gateway-doorbell",
+                    "live-end-to-end-verification"
+                ]
+            })
         );
     }
 
