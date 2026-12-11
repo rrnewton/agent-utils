@@ -6974,8 +6974,11 @@ def _fast_seed(driver: Driver) -> None:
     channel = driver.js("document.getElementById('discord-channel').value")
     # Older than every message the harness seeds itself, so the newest page every other scene reads
     # is unchanged; only a walk back reaches them (a run walking the whole channel should not ride
-    # with these two).
-    start = int(time.time() * 1000) - 400 * 24 * 3600 * 1000
+    # with these two). A FIXED instant before the fake backlog's ids encode (1e18 is a 2022-07-22
+    # snowflake, whatever its timestamps say): "400 days ago" minted ids ABOVE the backlog, so the
+    # enter page already held the newest notes and the walk back was handed the same rows forever
+    # (vt-scene124-red). The harness cache is backfill="full", so no age limit refuses them.
+    start = 1656633600000  # 2022-07-01T00:00:00Z
     for note in range(FAST_NOTES):
         text = f"fastpass note {note} " + ("harbor" if note % 10 == 0 else "filed" if note % 2 else "kestrel")
         body = {"author": "codex-eng" if note % 2 else "claude-integ", "text": text, "at_ms": start + note * 20_000}
@@ -6989,11 +6992,15 @@ def _fast_seed(driver: Driver) -> None:
     _FAST_SEEDED.add(driver.base_url)
 
 
-def _fast_open(driver: Driver) -> str:
-    """The seeded channel loaded past 200 rows by the walk back, the search open, the reader parked."""
-    _act_open_channel(driver)
-    _fast_seed(driver)
-    _act_open_channel(driver)
+def _fast_walk(driver: Driver) -> None:
+    """Walk the seeded channel back past 210 rows, re-acting when a step stalls.
+
+    A step can be answered pending and then, on the recheck, an empty page at
+    the same cursor with has_more and no pending mark (vt-scene124-red,
+    measured): nothing re-triggers while the reader sits at the top, and a
+    fresh scroll act takes the step. So a step that has not grown the list in
+    two seconds is acted again, bounded, rather than waited on for ten.
+    """
     for _ in range(80):
         if int(cast(float, driver.js("document.querySelectorAll('#discord-log > li[data-id]').length"))) > 210:
             break
@@ -7001,9 +7008,27 @@ def _fast_open(driver: Driver) -> str:
             break
         driver.js("(() => { window.__walkFrom = document.querySelectorAll('#discord-log > li').length; "
                   "document.getElementById('scroll-area').scrollTop = 0; return window.__walkFrom; })()")
-        driver.page.wait_for_function(
-            "() => document.querySelectorAll('#discord-log > li').length > window.__walkFrom", timeout=10_000)
+        for _act in range(15):
+            try:
+                driver.page.wait_for_function(
+                    "() => document.querySelectorAll('#discord-log > li').length > window.__walkFrom",
+                    timeout=2_000)
+                break
+            except Exception:
+                driver.js("(() => { const a = document.getElementById('scroll-area'); "
+                          "a.scrollTop = 300; a.scrollTop = 0; return true; })()")
+        else:
+            raise Unreachable("the seeded channel", "a step back grows the list",
+                              "15 acts at the same cursor brought no rows")
         driver.settle(80)
+
+
+def _fast_open(driver: Driver) -> str:
+    """The seeded channel loaded past 200 rows by the walk back, the search open, the reader parked."""
+    _act_open_channel(driver)
+    _fast_seed(driver)
+    _act_open_channel(driver)
+    _fast_walk(driver)
     rows = int(cast(float, driver.js("document.querySelectorAll('#discord-log > li').length")))
     if rows <= 200:
         raise Unreachable("the seeded channel", "over 200 rows loaded, so the fast pass runs", f"{rows} rows")
@@ -7047,16 +7072,7 @@ def _act_long_list_typing(driver: Driver) -> None:
     _act_open_channel(driver)
     _fast_seed(driver)
     _act_open_channel(driver)
-    for _ in range(80):
-        if int(cast(float, driver.js("document.querySelectorAll('#discord-log > li[data-id]').length"))) > 210:
-            break
-        if not bool(driver.js("window.__visible('load-older')")):
-            break
-        driver.js("(() => { window.__walkFrom = document.querySelectorAll('#discord-log > li').length; "
-                  "document.getElementById('scroll-area').scrollTop = 0; return window.__walkFrom; })()")
-        driver.page.wait_for_function(
-            "() => document.querySelectorAll('#discord-log > li').length > window.__walkFrom", timeout=10_000)
-        driver.settle(80)
+    _fast_walk(driver)
     rows = int(cast(float, driver.js("document.querySelectorAll('#discord-log > li[data-id]').length")))
     if rows <= 200:
         raise Unreachable("138-long-list-typing", "over 200 rows loaded", f"{rows} rows")
