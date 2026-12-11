@@ -12119,14 +12119,22 @@ mod tests {
         // these agent-facing surfaces are guarded: the bridge's internal
         // transport code (chat-subscription-slack src/, its cli.rs included)
         // is explicitly exempt, as is the example's write recipe.
-        for guide in [
-            crate::CHAT_USER_GUIDE,
-            crate::CHAT_QUICKSTART,
-            include_str!("../../../skills/agentctl-chat/SKILL.md"),
-            include_str!("../../chat-subscription-slack/examples/slack_format_compare.rs"),
-            include_str!("../../chat-subscription-slack/README.md"),
-            include_str!("chat_service/sender_grants.rs"),
-        ] {
+        // Read at runtime, not include_str!: the packaged crate carries none
+        // of these neighbours, and a compile-time read breaks its smoke build.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let neighbours: Vec<String> = [
+            "../../skills/agentctl-chat/SKILL.md",
+            "../chat-subscription-slack/examples/slack_format_compare.rs",
+            "../chat-subscription-slack/README.md",
+            "src/chat_service/sender_grants.rs",
+        ]
+        .iter()
+        .filter_map(|path| std::fs::read_to_string(root.join(path)).ok())
+        .collect();
+        for guide in [crate::CHAT_USER_GUIDE, crate::CHAT_QUICKSTART]
+            .into_iter()
+            .chain(neighbours.iter().map(String::as_str))
+        {
             for direct in [
                 "slack.user describe",
                 "slack.message list",
