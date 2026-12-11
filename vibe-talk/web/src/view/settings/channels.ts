@@ -4,6 +4,7 @@
 
 import type { ChannelInfo } from "../../contract/index.ts";
 import type { ChannelDirectory as Directory } from "../../core/channels/index.ts";
+import { channelsAlphabetical } from "../../foundation/index.ts";
 import type { ElementById } from "../dom/index.ts";
 import { addChannelForm, addFailureWords, addOutcomeUnknown, allChannelsFacts, emptyServiceWords, serviceFacts, STRAY_SERVICE_FACTS, writeSourceWords } from "../../present/settings/index.ts";
 import type { AddFailure } from "../../present/settings/index.ts";
@@ -93,9 +94,12 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
 
   /** The channels Settings' picker lists: the chosen service's, or every one with one service. */
   function settingsChannels() {
-    if (!servicesInSettings() || settingsService === null) return deps.directory.channels();
-    if (settingsService === NO_SERVICE) return strayChannels();
-    return deps.directory.channels().filter((channel) => channel.provider === settingsService);
+    const channels = !servicesInSettings() || settingsService === null
+      ? deps.directory.channels()
+      : settingsService === NO_SERVICE
+        ? strayChannels()
+        : deps.directory.channels().filter((channel) => channel.provider === settingsService);
+    return channels;
   }
 
   /** The service Settings opens on with none chosen yet: the channel being read's, else the first with channels. */
@@ -602,7 +606,9 @@ export function mountChannelSettings(deps: ChannelSettingsDependencies) {
       option.textContent = deps.pickerName(deps.channelName(channel));
       return option;
     };
-    for (const channel of settingsChannels()) select.append(optionFor(channel));
+    // `#3208`: the same alphabetical order as the bar's picker.
+    for (const channel of channelsAlphabetical(settingsChannels(),
+      (channel) => deps.pickerName(deps.channelName(channel)))) select.append(optionFor(channel));
     const order = settingsChannels();
     const showing = all && (chosen === deps.allChannels || !order.some((channel) => String(channel.id) === String(chosen)))
       ? deps.allChannels

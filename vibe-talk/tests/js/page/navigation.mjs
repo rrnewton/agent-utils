@@ -920,7 +920,7 @@ test("RENAMING A CHANNEL IS NOT A CHANGE OF CHANNEL", async () => {
     other.id,
     "the view must still be reading the channel it was reading"
   );
-  assert.deepStrictEqual(optionText(page, "discord-channel"), ["the team", "build noise"]);
+  assert.deepStrictEqual(optionText(page, "discord-channel"), ["build noise", "the team"]);
   assert.equal(
     page.pageReads,
     readsBefore,
@@ -1728,12 +1728,12 @@ test("channel pickers list a channel without its leading '#', so typing its name
   };
   await signIn(page);
   await showDiscord(page, []);
-  assert.deepStrictEqual(optionText(page, "discord-channel"), ["team-builds", "general", "#"]);
+  assert.deepStrictEqual(optionText(page, "discord-channel"), ["#", "general", "team-builds"]);
   await page.el("open-settings").click();
   await page.settle();
   assert.deepStrictEqual(
     optionText(page, "settings-channel").filter((text) => text !== "All channels"),
-    ["team-builds", "general", "#"]
+    ["#", "general", "team-builds"]
   );
   page.el("settings-channel").value = builds.id;
   await page.el("settings-channel").dispatch("change");
@@ -4377,7 +4377,7 @@ test("`#355 provider-grouped-channels`: no headers while only one service has ch
     const page = newPage();
     arrange(page);
     await signIn(page);
-    assert.deepStrictEqual(pickerShape(page), page.channels.map((channel) => channel.id), `${label}: headers drawn`);
+    assert.deepStrictEqual(pickerShape(page), [...page.channels].sort((a, b) => a.label.localeCompare(b.label)).map((channel) => channel.id), `${label}: headers drawn`);
     assert.equal(String(page.el("discord-channel").value), page.channels[0].id, label);
   }
 });

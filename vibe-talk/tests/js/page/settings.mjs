@@ -2069,7 +2069,7 @@ async function allChannelsPage(modes = {}, arrange = (_page) => {}) {
 test("`#349 channel-settings-all`: the picker opens with All channels where there are two or more, and only there", async () => {
   const page = await allChannelsPage();
   assert.deepStrictEqual(pickerChoices(page),
-    [["*", "All channels"], [CHANNEL.id, "lead team"], [OTHER_CHANNEL.id, "build noise"]]);
+    [["*", "All channels"], [OTHER_CHANNEL.id, "build noise"], [CHANNEL.id, "lead team"]]);
   // `#1815`: Settings opens on All Channels, in the header.
   assert.equal(page.el("settings-channel").value, "*");
   // The reading picker is about one channel, always.
@@ -2087,7 +2087,7 @@ test("`#1815 vibe-talk-settings-density-and-channel-header`: All channels is off
   await signIn(unable);
   await unable.el("open-settings").click();
   await unable.settle();
-  assert.deepStrictEqual(pickerChoices(unable), [["*", "All channels"], [CHANNEL.id, "lead team"], [OTHER_CHANNEL.id, "build noise"]],
+  assert.deepStrictEqual(pickerChoices(unable), [["*", "All channels"], [OTHER_CHANNEL.id, "build noise"], [CHANNEL.id, "lead team"]],
     "All channels is not offered where there are two channels");
   // Providers, none of whose channels can.
   const provider = (key, name) => ({

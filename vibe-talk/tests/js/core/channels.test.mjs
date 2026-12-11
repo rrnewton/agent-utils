@@ -1308,3 +1308,19 @@ test("`#3206`: an edit frame merges onto the held copy, a tail edit is judged by
     delta: { deleted: [], removed_threads: [], complete: true }, next_after: "next" }, "cur", "main", "main", deps), true);
   assert.equal(canon.messages[0].content, "new", "a delta sent before the edit regressed it");
 });
+
+test("`#3208 vt-channel-alpha`: channels alphabetical by shown name, stable on ties", async () => {
+  const { channelsAlphabetical } = await moduleForTests("src/foundation/index.ts");
+  const rows = [
+    { id: "9", name: "Zulu" }, { id: "2", name: "builds10" }, { id: "1", name: "Builds2" },
+    { id: "3", name: "alpha" }, { id: "5", name: "Alpha" }, { id: "4", name: "alpha" },
+    { id: "6", name: "@owner" }, { id: "7", name: "éclair" },
+  ];
+  const sorted = channelsAlphabetical(rows, (r) => r.name);
+  // The rule, not the locale's punctuation place: alpha ties by name then id,
+  // numbers numeric, accents with their letter, and the input untouched.
+  assert.deepStrictEqual(sorted.filter((r) => r.name.toLowerCase() === "alpha").map((r) => r.id), ["5", "3", "4"]);
+  assert.ok(sorted.findIndex((r) => r.id === "1") < sorted.findIndex((r) => r.id === "2"), "builds10 before Builds2");
+  assert.ok(sorted.findIndex((r) => r.id === "7") < sorted.findIndex((r) => r.id === "9"), "éclair not with e");
+  assert.equal(rows[0].id, "9", "the server's order was mutated");
+});

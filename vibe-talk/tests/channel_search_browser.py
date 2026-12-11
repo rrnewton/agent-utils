@@ -61,7 +61,7 @@ class SearchApi(kb.FakeApi):
     directory_reads: int = 0
 
     def client_config(self) -> Json:
-        return {**super().client_config(), "chat_provider_name": "Slack", "channels": [GENERAL, BUILDS],
+        return {**super().client_config(), "chat_provider_name": "Slack", "channels": [BUILDS, GENERAL],  # addition order, not alpha (#3208)
                 "channel_registration_supported": True, "channel_discovery_supported": True}
 
     def directory(self, query: dict[str, list[str]]) -> Json:
@@ -147,10 +147,17 @@ def desk(context: BrowserContext, url: str, shots: Path | None) -> str:
     page = context.pages[0]
     cdp: CDPSession = context.new_cdp_session(page)
     sign_in(page, url)
+    # #3208: alphabetical, though the server lists them in addition order.
     check(picked(page)["options"] == ["general", "team-builds"],
-          f"the picker lists {picked(page)['options']}, not the names without their '#'")
+          f"the picker lists {picked(page)['options']}, not alphabetical names without their '#'")
+    page.keyboard.press("Control+k")
+    page.wait_for_timeout(200)
+    check(picked(page)["focus"] == "discord-channel",
+          f"Ctrl+K did not focus the channel picker: {picked(page)}")
+    check(picked(page)["options"] == ["general", "team-builds"], "Ctrl+K lists another order")
+    page.keyboard.press("Escape")
     found = picked(page)
-    check(found["value"] == GENERAL["id"], f"signed in on {found['value']!r}, not #general")
+    check(found["value"] == BUILDS["id"], f"signed in on {found['value']!r}, not the server's first")
 
     # The picker focused, then the channel's name typed without its '#'.
     page.evaluate("() => document.getElementById('discord-channel').focus()")

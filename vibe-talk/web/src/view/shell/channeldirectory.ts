@@ -4,6 +4,7 @@
 // `createChannelDirectory`, made in the script and handed in; Settings' boxes stay there too.
 
 import type { ChannelInfo, ProviderDescription } from "../../contract/index.ts";
+import { channelsAlphabetical } from "../../foundation/index.ts";
 /** The directory of channels and services, as this owner uses it (core/channels `ChannelDirectory`). */
 export interface DirectoryLike {
   providerName(): string;
@@ -160,12 +161,12 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
     const groups: { provider: string | null; heading: string; channels: ChannelInfo[] }[] = [...deps.directory().providers().keys()].map((key) => ({
       provider: /** @type {string | null} */ (key),
       heading: serviceLabel(key),
-      channels: channels.filter((channel) => channel.provider === key),
+      channels: alphabetical(channels.filter((channel) => channel.provider === key)),
     }));
     const rest = channels.filter(
       (channel) => typeof channel.provider !== "string" || !deps.directory().providers().has(channel.provider)
     );
-    groups.push({ provider: null, heading: UNDESCRIBED_SERVICE, channels: rest });
+    groups.push({ provider: null, heading: UNDESCRIBED_SERVICE, channels: alphabetical(rest) });
     return groups.filter((group) => group.channels.length > 0);
   }
 
@@ -179,8 +180,14 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
    * server's own order. Alt+↑ and Alt+↓ step through this order, and a picker with nothing to keep
    * opens on its first.
    */
+  function alphabetical(channels: ChannelInfo[]): ChannelInfo[] {
+    return channelsAlphabetical(channels, (channel) => pickerName(channelName(channel)));
+  }
+
   function channelsInPickerOrder(): ChannelInfo[] {
-    return channelsGrouped() ? channelGroups().flatMap((group) => group.channels) : deps.directory().channels();
+    return channelsGrouped()
+      ? channelGroups().flatMap((group) => group.channels)
+      : alphabetical(deps.directory().channels());
   }
 
 
@@ -283,8 +290,10 @@ export function createChannelDirectoryView(deps: ChannelDirectoryViewDependencie
         select.append(header);
       }
     } else {
-      for (const channel of deps.directory().channels()) select.append(optionFor(channel));
+      for (const channel of channelsInPickerOrder()) select.append(optionFor(channel));
     }
+    // The list is alphabetical (#3208); which channel a fresh window opens
+    // on is still the server's first, as it always was.
     const order = grouped ? channelsInPickerOrder() : deps.directory().channels();
     const showing = order.some((channel) => String(channel.id) === String(chosen))
         ? chosen

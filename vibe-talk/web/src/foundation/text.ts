@@ -32,3 +32,26 @@ export function spokenSentenceLength(text: string): number {
   return /^[\s.,;:!?…]*$/.test(spoken) ? 0 : spoken.length;
 }
 
+/**
+ * `#3208 vt-channel-alpha`: channels alphabetical by the name the picker
+ * shows (alias first, leading '#' already off), never addition order. The
+ * glossary's rule: case- and accent-insensitive, numbers as numbers
+ * (builds2 before builds10), then the name as written, then id, so two
+ * channels sharing a name never swap between redraws. DMs, group DMs and
+ * thread containers are channels here and sort by that same shown name;
+ * there is no recent or favourite section to keep on top. Service groups
+ * stay in the server's order, alphabetical inside each.
+ */
+export function channelsAlphabetical<T extends { id: unknown }>(
+  channels: readonly T[], nameOf: (channel: T) => string,
+): T[] {
+  return [...channels].sort((a, b) => {
+    const left = nameOf(a);
+    const right = nameOf(b);
+    const order = left.localeCompare(right, undefined, { sensitivity: "base", numeric: true });
+    if (order !== 0) return order;
+    if (left !== right) return left < right ? -1 : 1;
+    return String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0;
+  });
+}
+
