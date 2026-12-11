@@ -1973,7 +1973,11 @@ async function loadOlderTimeline(signal?: CancelSignal, retried = false): Promis
     // and the scroll takes no further step meanwhile (`maybeLoadOlder`): every one used to start
     // another walk upstream, and the control said "Loading older" for good.
     if (sent !== null && payload.next_before === sent && payload.has_more === true &&
-        (payload.messages || []).length === 0 && (payload.threads || []).length === 0) {
+        (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
+        // A search walk (signalled) owns its empty pages (#578: they spend its
+        // budget and it says nothing older came); only a reader's own step
+        // takes an unmarked empty as pending.
+        (payload.older_pending === true || refreshFailed(payload) || !signal)) {
       const unmarked = payload.older_pending !== true && !refreshFailed(payload);
       const pending = payload.older_pending === true ||
         (unmarked && emptyOlderRetry(olderPages(), sent));
@@ -2237,7 +2241,11 @@ async function loadOlderPage(signal?: CancelSignal, retried = false): Promise<vo
     // machinery now, so its pending page takes this branch too; without it the step
     // would re-ask at once and the control would say "Loading older" for good.
     if (sent !== null && payload.next_before === sent && payload.has_more === true &&
-        (payload.messages || []).length === 0 && (payload.threads || []).length === 0) {
+        (payload.messages || []).length === 0 && (payload.threads || []).length === 0 &&
+        // A search walk (signalled) owns its empty pages (#578: they spend its
+        // budget and it says nothing older came); only a reader's own step
+        // takes an unmarked empty as pending.
+        (payload.older_pending === true || refreshFailed(payload) || !signal)) {
       const unmarked = payload.older_pending !== true && !refreshFailed(payload);
       const pending = payload.older_pending === true ||
         (unmarked && emptyOlderRetry(olderPages(), sent));

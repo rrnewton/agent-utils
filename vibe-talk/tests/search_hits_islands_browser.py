@@ -232,12 +232,12 @@ class SearchIslandApi(IslandApi):
             # `#2507`: with `mine`, the owner wrote the hits in MINE_HITS (the author filter's Mine).
             if mine and index in MINE_HITS:
                 self.messages[index].update(author="owner", author_id=fixture.OWNER_ID, author_is_bot=False)
-            if mine and index in (TALL_THEIRS, TALL_MINE):
+            if (mine or linked) and index in (TALL_THEIRS, TALL_MINE):
                 # `#2548`: a line, then a table: what the message says, and the HTML the server renders for it.
                 rows = [(str(n), f"row {n} of the findings") for n in range(1, TABLE_ROWS + 1)]
-                self.messages[index]["content"] = (f"Message {index}. {WORD} a table of findings\n\n| step | what it found |\n"
+                self.messages[index]["content"] = (f"Message {index}. {WORD}{link} a table of findings\n\n| step | what it found |\n"
                                                    "|---|---|\n" + "".join(f"| {a} | {b} |\n" for a, b in rows))
-                self.messages[index]["content_html"] = (f"<p>Message {index}. {WORD} a table of findings</p><table><thead><tr>"
+                self.messages[index]["content_html"] = (f"<p>Message {index}. {WORD}{link} a table of findings</p><table><thead><tr>"
                                                         "<th>step</th><th>what it found</th></tr></thead><tbody>"
                                                         + "".join(f"<tr><td>{a}</td><td>{b}</td></tr>" for a, b in rows)
                                                         + "</tbody></table>")
@@ -2042,6 +2042,11 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                         page.click("#links-filter")
                         browser_waits.wait_until(page, "() => document.getElementById('links-filter').getAttribute('aria-pressed') === 'true'",
                                                  f"{label}: Links did not turn on")
+                        # Its menu floats over the list's head (0796e9a9a7); an
+                        # outside press puts it away, Links staying on.
+                        page.click("#search-field")
+                        browser_waits.wait_until(page, "() => document.getElementById('link-kinds').hidden",
+                                                 f"{label}: the Links menu did not go")
                     else:
                         page.click("#author-filter")
                         browser_waits.wait_until(page, "() => document.getElementById('author-filter').getAttribute('data-author') === 'mine'",
@@ -2061,13 +2066,14 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     # The top-edge case (review 7bb8): a far card across the list's top edge, the reader's top row
                     # and the scroll keeper's anchor, grown by its own seam. The card the filter would hide where
                     # one stands (the review's case; none may stand), else one it passes.
-                    # `#2548` (liaison 1237, `#2538`): on the phone with Mine chosen the bar floats over the list and its
+                    # `#2548` (liaison 1237, `#2538`): on the phone the bar floats over the list and its
+                    # (Links' panel reaches as far since the link filter grew its menu, 0796e9a9a7)
                     # chip panel reaches about 204 px down, so no folded far card (about 125 px) can stand across the list's
                     # top edge with its seam in the reader's view (a seam under the panel is no reader's tap, `#2547`). There
                     # the case takes one of the two tall cards (a table, drawn whole), by the same rule, put in the screen's
                     # middle first.
                     prefer = filtered_out
-                    tall_case = touch and scene == "author"
+                    tall_case = touch
                     if tall_case:
                         standing_now = set(page.evaluate(STANDING_CARDS_JS))
                         tall = [str(api.messages[i]["id"]) for i in (TALL_THEIRS, TALL_MINE) if str(api.messages[i]["id"]) in standing_now]
@@ -2140,8 +2146,12 @@ def walk(chromium: BrowserType, args: argparse.Namespace, label: str, width: int
                     # and the filter off again, the cards and the chip following each, over the filled island
                     # (`#2557 filter-walk-past-far-cards`: no plain older read while far cards stand).
                     if scene == "links":
-                        filter_step(page, label, "#link-kind-other", "aria-pressed", "false", set(), "", "the Other links hidden")
-                        filter_step(page, label, "#link-kind-other", "aria-pressed", "true", cards_now, f"{len(wanted_ids)} ", "the Other links shown again")
+                        # Kind chips gate only URLs-only since 0796e9a9a7 (whole
+                        # messages under Links), so Links itself is the step. On
+                        # with its menu put away a press only reopens it.
+                        if page.evaluate("() => document.getElementById('link-kinds').hidden"):
+                            page.click("#links-filter")
+                            settle(page)
                         filter_step(page, label, "#links-filter", "aria-pressed", "false", (cards_now | set(filtered_out)) - hit_rows,
                                     f"{len(HIT_INDEXES)} ", "Links off")
                     else:

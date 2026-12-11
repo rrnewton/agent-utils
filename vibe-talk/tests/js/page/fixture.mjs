@@ -6532,6 +6532,14 @@ const TUNING_BANDS = {
     "the backstop for an `older` event a reconnect lost: a pending step back asked again although the " +
     "stream is open. Under ten seconds it races the event it backs up; past two minutes a lost event " +
     "leaves the reader on Fetching for longer than any walk takes"],
+  OLDER_EMPTY_RECHECK_MS: [2000, 20000,
+    "how long an unmarked empty step back (vt-older-empty-no-pending) waits before the page asks " +
+    "again. Under two seconds the retry restarts the server's walk before it brings rows (measured " +
+    "at one second: pending and empty alternating for good); past twenty the reader at the top " +
+    "waits on nothing"],
+  OLDER_EMPTY_STEPS: [3, 30,
+    "unmarked empty steps at one cursor before the step is failed. Under three a slow walk is " +
+    "given up on; past thirty a server answering nothing is asked for minutes on end"],
   OLDER_TRIGGER_PX: [8, 300,
     "how close to the top counts as asking for more. At a viewport's worth EVERY scroll fires a " +
     "step — including one at the bottom — so a single flick walks the whole channel; at zero the " +
