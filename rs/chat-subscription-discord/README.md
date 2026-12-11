@@ -59,17 +59,19 @@ this bot; every admitted post still gets the bridge's acknowledgement reaction.
 
 ```json
 "backend_configuration": {"schema": "agentctl.discord.v1", "data": {
-  "bot_user_id": "<BOT_ID>", "host": "newton-fedora",
+  "bot_user_id": "<BOT_ID>", "host": "example-host",
   "listen_channels": ["<CHANNEL_ID>"], "token_file": "<TOKEN_FILE>"}}
 ```
 
 ## Gateway doorbell (`"gateway": true`)
 
 With `"gateway": true` the plugin also holds a Discord Gateway connection
-(`src/gateway.rs`), used only as a doorbell: a new post in a
+(`src/gateway.rs`), used only as a doorbell: a new guild post in a
 subscribed channel or one of its known native threads wakes the REST poll at
-once, so a post is seen within one REST poll (several calls, not one round
-trip) instead of within `poll_seconds`. A thread is its own channel and a
+once, so it is ordinarily seen within one REST poll (several calls, not one
+round trip) instead of within `poll_seconds`. That is timing, not a delivery
+promise: the page limit and the archived-thread cases below can still lose a
+post, connected or not. A thread is its own channel and a
 message event names no parent, so the plugin shares the thread ids its REST
 listing found, and the gateway adds threads from `GUILD_CREATE`,
 `THREAD_CREATE`, `THREAD_UPDATE` and `THREAD_LIST_SYNC` when their parent is
@@ -103,9 +105,10 @@ Guards:
   below).
 - **Restarts RESUME.** The session id, resume URL and sequence number are kept
   in `<state_dir>/gateway-<bot id>.json`, and the connection is closed with a
-  resumable code when the plugin stops, so a restart resumes instead of
-  identifying. Discord allows 1,000 IDENTIFYs per token per day and resets the
-  token of a bot that exceeds it.
+  resumable code when the plugin stops, so a restart asks to resume instead of
+  identifying. Discord may still refuse the session, and then it identifies
+  once, inside the budget. Discord allows 1,000 IDENTIFYs per token per day
+  and resets the token of a bot that exceeds it.
 - **IDENTIFY budget.** Each IDENTIFY is recorded (before it is sent) in the
   same file. When `identify_budget` of them fall within 24 hours the gateway
   stops and the plugin keeps polling over REST.
@@ -115,6 +118,28 @@ Guards:
   `gateway_refused` instead of running on a misconfigured bot.
 - **Zombie connections.** An unacknowledged heartbeat ends the connection,
   which then resumes.
+
+Two limits are built in, not guarded against:
+
+- **No Gateway discovery and no sharding.** The plugin never calls
+  `GET /gateway/bot`. A first connection goes to `gateway_url`, whose default
+  is the hardcoded endpoint in the table above; only a resume uses the URL
+  Discord sent in `READY`. So it never reads Discord's recommended `shards`
+  or its `session_start_limit` (total, remaining, reset time, or concurrency),
+  and `identify_budget` is a count of this plugin's own IDENTIFYs, not
+  Discord's remaining allowance. The IDENTIFY carries no shard key: this is
+  one unsharded connection, and a bot Discord requires to shard is not
+  supported.
+- **Direct messages have no intent.** The intents are `GUILDS`,
+  `GUILD_MESSAGES` and `MESSAGE_CONTENT` only, so no direct message rings the
+  doorbell. An unconfigured direct message is never read. A configured one
+  (its channel id in `channel_ids`, usually also in `listen_channels` so it
+  needs no mention) is read over REST, with no guild and so no native
+  threads. While the gateway is connected that read waits for the
+  `sweep_seconds` sweep, unless an unrelated guild post or a reconnect rings
+  first. Turning the gateway on can therefore make a configured direct
+  message slower than polling mode, where `poll_seconds` applies. See Item 24
+  of `LIVE_TESTING.md`.
 
 ## Replacing a Claude session's Discord channel plugin (cutover)
 
@@ -142,9 +167,10 @@ it only after the plugin is stopped.
 
 ## Configuration
 
-`examples/bridge-newton-fedora.json` is an `agentctl chat init` configuration
-for this host. **It uses two channels.** The bridge treats a relay channel as
-relay-only: anyone but a listed peer bot posting there, the owner included, is
+The one configuration under `examples/` is an `agentctl chat init`
+configuration for a single host. **It uses two channels.** The bridge treats
+a relay channel as relay-only: anyone but a listed peer bot posting there,
+the owner included, is
 refused (with the rejection reaction) and never typed. So the owner talks to
 this host in an owner channel (`<OWNER_CHANNEL_ID>`, listed only in
 `channel_ids`), and the two hosts' bots exchange envelopes in
@@ -207,7 +233,7 @@ it, and Discord attributes a reaction only to the bot that added it. With
 `--ack-host=HOST --ack-bot-user-id=ID` (plus `--ack-alias`, `--ack-bridge-agent`
 and, if the bridge's acknowledgement is not 👀, `--ack-emoji`), the outbound
 helper follows that reaction with one reply line naming the host and agent:
-`ACK newton-fedora/lane-a: received`. The reaction and the line post in the same
+`ACK example-host/lane-a: received`. The reaction and the line post in the same
 place the request sits, inside its native thread when it has one. It re-reads the
 post and applies the same addressing rule to find the agent (`agent=NAME@HOST`,
 else the bridge agent; a reply inside an existing reply chain or native thread
@@ -262,7 +288,20 @@ never listed for threads. Admission, addressing and relay classification are the
 configured channel's, unchanged, in a thread as in the channel; the message
 identifier names the thread it sits in, where its reactions must go. The gateway
 doorbell rings for subscribed channels and their known native threads (above),
-so a thread post is seen within one REST poll while it is connected.
+so a known thread's post is ordinarily seen within one REST poll while it is
+connected.
+
+Archival is the exception, and the doorbell does not close it. Only active
+threads are listed, and an archived thread is never read back. Unseen posts in
+a thread archived while the bridge is down are lost. While it is connected the
+post rings first, so loss there is a race the REST poll may win: the archive
+must beat that poll's read of the thread, and a complete listing must then see
+the thread gone and drop its cursor entry. If the thread is later unarchived it
+is read again from its parent channel's position, so the post is lost for good
+once that position has moved past it, and it is never read at all if the thread
+stays archived. A post in a thread the doorbell does not know yet does not
+even ring.
+Item 20 of `LIVE_TESTING.md` times the downtime case, not that race.
 
 A Discord reply chain is the same bridge thread as the native thread of the same
 root, keyed by that root message, so a conversation that began as a reply chain
@@ -284,8 +323,23 @@ initial baseline backs off like a poll (heartbeats continue meanwhile); only a
 Each poll is one `GET /channels/{id}/messages?after=<cursor>&limit=100` per
 channel, one active-thread listing per guild, and one message read per thread
 whose latest message moved; learning a channel's guild is one channel read at the
-start, and heartbeats make no call (the fake-provider tests count the calls). At
-the default `poll_seconds: 5`:
+start, and heartbeats make no call (the fake-provider tests count the calls).
+
+**One page a poll, and a gap over 100 may be lost for good.** There is no
+continuation inside a poll: a channel and a moved thread each get that one
+100-message page after its held position, and nothing asks for the next
+page until a later poll. What that costs depends on which 100 Discord
+returns, and no live
+run has settled it here. If it is the oldest 100 after the cursor, later polls
+drain the rest in order. If it is the newest 100, the committed cursor moves
+past everything between, and those posts are permanently lost: no backfill
+reads behind the cursor. The gap needs no downtime, only more than 100 unseen
+posts in one channel or one thread between two reads of it, and the doorbell
+does not change the page. Until Item 19 of `LIVE_TESTING.md` sees the IDs,
+treat a gap over 100 as a permanent-loss risk, not as covered. The latency
+figures below are for an ordinary post inside one page.
+
+At the default `poll_seconds: 5`:
 
 | Quantity | Value |
 |---|---|
@@ -311,9 +365,10 @@ figures follow from Discord's published limits
 (<https://discord.com/developers/docs/topics/rate-limits>) and the call counts
 above; no live traffic has measured them yet.
 
-The Gateway doorbell above cuts new-post latency to one REST poll while
-connected. It does not remove REST: the sweep still covers missed events, and
-REST after the committed cursor is still the only ingest path.
+The Gateway doorbell above cuts an ordinary guild post's latency to one REST
+poll while connected, and raises a configured direct message's to the sweep
+(above). It does not remove REST: the sweep still covers a missed event inside
+one page, and REST after the committed cursor is still the only ingest path.
 
 ## Discord permissions
 
@@ -329,9 +384,19 @@ mention the bot, which includes every relay post from the peer bot.
 
 A live two-host end-to-end check (`LIVE_TESTING.md` is the checklist; no live
 Discord connection has proven the thread doorbell yet), inbound reactions,
-edits and deletes, and direct-message push. A post followed by archival
-before the next active-thread listing can be lost even while the bridge is
-connected, and so can unseen posts in a thread archived while it is down,
-because only active threads are listed. Inline code spans (single backticks)
-still count as the owner's own words for addressing; fenced blocks and quotes
-do not.
+edits and deletes, direct-message push, `GET /gateway/bot` discovery and
+sharding, a continuation page for a gap over 100, and archived-thread
+backfill (the limits are spelled out above: one page a poll, a
+configured direct message on the sweep, and archival, where the connected
+case is a race the poll may win).
+
+A real release services snapshot is also unproven by anything in this tree's
+tests: fake builds and plugin fixtures do not prove one. It counts as proven
+only for a named commit, and only with Item 5's evidence for that exact
+commit — a builder built from it, a fresh build answering `"built": true`,
+`snapshot.json` naming it and the Discord files, hashes and sizes that agree
+on disk, and the snapshot's own `agentctl` naming it. A build of another tip,
+or a hand-built live run, is not that evidence.
+
+Inline code spans (single backticks) still count as the owner's own words for
+addressing; fenced blocks and quotes do not.

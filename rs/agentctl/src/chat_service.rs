@@ -5508,8 +5508,10 @@ fn spawn_provider_worker(
     Ok(ServiceWorker { handle, done })
 }
 
-/// Run provider generations until the service stops or a generation ends the worker. After a
-/// generation that may be retried, pass why it ended to `ended_with`, log it and how long the
+/// Run provider generations until the service stops or a generation ends the worker. A fatal
+/// generation passes why it ended to `ended_with` too, so the health record keeps saying the
+/// subscription is down after the worker is gone. After a generation that may be retried,
+/// pass why it ended to `ended_with`, log it and how long the
 /// worker waits, then wait. `generation` runs one generation, `now` reads the clock, `log` writes
 /// one service log line, `ended_with` records the subscription as failing, and `wait` sleeps for
 /// the given time or until the service stops; production passes `provider_generation`,
@@ -5555,6 +5557,7 @@ fn run_provider_worker(
             }
             Err(ProviderGenerationError::Retryable(error)) => error,
             Err(ProviderGenerationError::Fatal(error)) => {
+                ended_with(&error);
                 let _ = notices.send(ProviderNotice::Fatal(error));
                 wake_output(output_wake);
                 break;
@@ -5571,6 +5574,15 @@ fn run_provider_worker(
         ));
         wait(delay);
     }
+}
+
+/// The service error a fatal provider notice ends a loop with. The detail itself names the
+/// kind (an unrecoverable stream gap, a replaced boundary, a non-retryable provider failure),
+/// so this prefix must not name one kind for all of them.
+fn provider_stopped_error(error: String) -> ChatServiceError {
+    ChatServiceError::Generation(format!(
+        "chat provider stopped and will not be restarted: {error}"
+    ))
 }
 
 /// Close the provider worker's notice channel and wake the owner loop, which reads the closed
@@ -5817,6 +5829,7 @@ where
                 return Err(ProviderGenerationError::Reconfigure);
             }
             Err(ChatRuntimeError::UnresolvedGap(detail)) => {
+                let detail = format!("unrecoverable stream gap: {detail}");
                 cancel_provider(cancellation).map_err(|error| {
                     ProviderGenerationError::Fatal(format!(
                         "{detail}; provider cancellation cleanup failed: {error}"
@@ -5888,11 +5901,39 @@ where
 /// would refuse the same way on every reconnect. Anything else is retried.
 fn classify_subscribe_request_failure(error: ChatRuntimeError) -> ProviderGenerationError {
     match error {
-        ChatRuntimeError::UnresolvedGap(detail) => ProviderGenerationError::Fatal(detail),
+        ChatRuntimeError::UnresolvedGap(detail) => {
+            ProviderGenerationError::Fatal(format!("unrecoverable stream gap: {detail}"))
+        }
         error @ ChatRuntimeError::BoundaryMismatch(_) => {
             ProviderGenerationError::Fatal(error.to_string())
         }
         other => ProviderGenerationError::Retryable(other.to_string()),
+    }
+}
+
+/// A backend failure the provider marked non-retryable ends the worker, and anything else is
+/// retried. `BackendFailure::retryable` says whether reconnecting from the durable cursor may
+/// succeed, so a non-retryable one cannot be waited out: each new generation repeats whatever
+/// the provider just refused, which for a gateway that identifies on every start spends a
+/// rate-limited allowance on a configuration error. The flag travels intact from the plugin,
+/// through the protocol's error frame and the process layer, so this honours the provider's
+/// own verdict for every provider: a configuration or protocol refusal stops the bridge
+/// visibly, while transport failures, which providers mark retryable, still reconnect.
+/// Through the plugin process a commit failure reaches here retryable too, because the host
+/// cannot tell whether it applied.
+/// Errors that are not the backend's (local state, a fresh generation's sequence) carry no
+/// such verdict and stay retryable.
+fn retryable_or_fatal(
+    failure: Option<&BackendFailure>,
+    error: &dyn fmt::Display,
+) -> ProviderGenerationError {
+    if failure.is_some_and(|failure| !failure.retryable()) {
+        ProviderGenerationError::Fatal(format!(
+            "non-retryable provider failure: {error}; fix the provider or its configuration, \
+             then restart the bridge"
+        ))
+    } else {
+        ProviderGenerationError::Retryable(error.to_string())
     }
 }
 
@@ -5918,7 +5959,11 @@ fn classify_provider_start_failure(
     if stop.is_stopped() && cancellation_owns_start && cancellation_start_failure {
         ProviderGenerationError::Cancelled
     } else {
-        ProviderGenerationError::Retryable(error.to_string())
+        let failure = match &error {
+            SubscriptionError::Backend(failure) => Some(failure),
+            _ => None,
+        };
+        retryable_or_fatal(failure, &error)
     }
 }
 
@@ -5950,7 +5995,11 @@ fn classify_provider_receive_failure(
     if stop.is_stopped() && cancellation_owns_failure && cancellation_receive_failure {
         ProviderGenerationError::Cancelled
     } else {
-        ProviderGenerationError::Retryable(error.to_string())
+        let failure = match &error {
+            ChatRuntimeError::Subscription(SubscriptionError::Backend(failure)) => Some(failure),
+            _ => None,
+        };
+        retryable_or_fatal(failure, &error)
     }
 }
 
@@ -7686,9 +7735,7 @@ fn owner_loop_pass<A: ManagedApi + ?Sized>(
                         enqueue_direct_keys(&mut direct_keys, keys, overflowed)
                     }
                     ProviderNotice::Fatal(error) => {
-                        return Err(ChatServiceError::Generation(format!(
-                            "chat provider stopped on an unrecoverable stream gap: {error}"
-                        )));
+                        return Err(provider_stopped_error(error));
                     }
                 },
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -8389,9 +8436,7 @@ fn headless_owner_loop_pass<A: ManagedApi + ?Sized>(
                 enqueue_direct_keys(&mut direct_keys, keys, overflowed);
             }
             Ok(ProviderNotice::Fatal(error)) => {
-                return Err(ChatServiceError::Generation(format!(
-                    "chat provider stopped on an unrecoverable stream gap: {error}"
-                )));
+                return Err(provider_stopped_error(error));
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) if stop.is_stopped() => break,
@@ -8973,9 +9018,7 @@ fn take_provider_notices(
         match notice {
             ProviderNotice::Batch(keys) => enqueue_direct_keys(direct_keys, keys, overflowed),
             ProviderNotice::Fatal(error) => {
-                return Err(ChatServiceError::Generation(format!(
-                    "chat provider stopped on an unrecoverable stream gap: {error}"
-                )));
+                return Err(provider_stopped_error(error));
             }
         }
     }
@@ -13981,7 +14024,9 @@ stale_2, stale_3, stale_4, stale_5, stale_6, stale_7, stale_8 and 2 more"
         );
         send_notice(
             &sender,
-            ProviderNotice::Fatal("cursor 7 is older than the retained events".to_owned()),
+            ProviderNotice::Fatal(
+                "unrecoverable stream gap: cursor 7 is older than the retained events".to_owned(),
+            ),
             &output_wake,
             &overflowed,
         );
@@ -13989,8 +14034,8 @@ stale_2, stale_3, stale_4, stale_5, stale_6, stale_7, stale_8 and 2 more"
             .expect_err("a fatal notice");
         assert_eq!(
             error.to_string(),
-            "chat provider stopped on an unrecoverable stream gap: cursor 7 is older than the \
-retained events"
+            "chat provider stopped and will not be restarted: unrecoverable stream gap: cursor 7 \
+is older than the retained events"
         );
         assert_eq!(direct_keys.take(8), ["key-1"]);
         assert!(!stop.is_stopped());
@@ -14822,6 +14867,195 @@ arrive after it; chat provider worker panicked"
         assert!(stop.take_cleanup_errors().is_empty());
         assert!(!overflowed.load(Ordering::SeqCst));
         fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    /// A provider backend that fails every generation the same way, at Start or on receive.
+    struct FailingBackend {
+        failure: BackendFailure,
+        at_start: bool,
+    }
+
+    struct FailingDriver {
+        failure: BackendFailure,
+    }
+
+    impl ChatSubscriptionDriver for FailingDriver {
+        fn cancellation(&self) -> Arc<dyn ChatSubscriptionCancellation> {
+            Arc::new(unused_cancellation())
+        }
+
+        fn next_item(&mut self) -> std::result::Result<Option<SubscriptionItem>, BackendFailure> {
+            Err(self.failure.clone())
+        }
+
+        fn acknowledge(
+            &mut self,
+            _delivery_id: &DeliveryId,
+        ) -> std::result::Result<(), BackendFailure> {
+            Ok(())
+        }
+    }
+
+    impl ChatSubscriptionBackend for FailingBackend {
+        fn cancellation(&self) -> Arc<dyn ChatSubscriptionCancellation> {
+            Arc::new(unused_cancellation())
+        }
+
+        fn capabilities(&self) -> BackendCapabilities {
+            EndingBackend.capabilities()
+        }
+
+        fn subscribe(
+            &mut self,
+            _request: &SubscribeRequest,
+        ) -> std::result::Result<Box<dyn ChatSubscriptionDriver>, BackendFailure> {
+            if self.at_start {
+                Err(self.failure.clone())
+            } else {
+                Ok(Box::new(FailingDriver {
+                    failure: self.failure.clone(),
+                }))
+            }
+        }
+    }
+
+    /// Run the real provider worker over real generations of a [`FailingBackend`], stopping the
+    /// service during the third reconnect wait so a loop that wrongly retries ends and can be
+    /// counted. Returns the generations run, the reconnect waits, what the health record was
+    /// told, and the notices the owner loop would read.
+    fn run_failing_provider(
+        failure: BackendFailure,
+        at_start: bool,
+    ) -> (usize, Vec<Duration>, Vec<String>, Vec<ProviderNotice>) {
+        let (state, _, root) = state_with_request();
+        let timeouts = ProcessPhaseTimeouts::new(
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(1),
+        )
+        .expect("valid process fixture timeouts");
+        let stop = Arc::new(StopState::default());
+        let cancellation: SharedCancellation =
+            Arc::new(Mutex::new(ProviderCancellationRegistry::default()));
+        let output_wake: SharedWake = Arc::new(Mutex::new(None));
+        let overflowed = AtomicBool::new(false);
+        let (notices, receiver) = mpsc::sync_channel(PROVIDER_NOTICE_CAPACITY);
+        let generations = Cell::new(0_usize);
+        let waits = Mutex::new(Vec::new());
+        let ended = Mutex::new(Vec::new());
+        run_provider_worker(
+            || {
+                generations.set(generations.get() + 1);
+                run_provider_generation(
+                    &state,
+                    &stop,
+                    &cancellation,
+                    &notices,
+                    &output_wake,
+                    &overflowed,
+                    timeouts,
+                    || {
+                        Ok((
+                            FailingBackend {
+                                failure: failure.clone(),
+                                at_start,
+                            },
+                            unused_cancellation(),
+                        ))
+                    },
+                    &|_| {},
+                )
+            },
+            Instant::now,
+            &|_| {},
+            &|error| ended.lock().expect("ended").push(error.to_owned()),
+            |delay| {
+                let mut waits = waits.lock().expect("waits");
+                waits.push(delay);
+                if waits.len() == 3 {
+                    stop.stop();
+                }
+            },
+            &stop,
+            &notices,
+            &output_wake,
+        );
+        drop(notices);
+        let notices = receiver.try_iter().collect();
+        fs::remove_dir_all(root).expect("cleanup");
+        (
+            generations.get(),
+            waits.into_inner().expect("waits"),
+            ended.into_inner().expect("ended"),
+            notices,
+        )
+    }
+
+    #[test]
+    fn a_non_retryable_provider_failure_stops_the_worker_instead_of_reconnecting() {
+        // The shape that burned a rate-limited allowance: a gateway refuses the bot's
+        // configuration on receive and marks it non-retryable, and every reconnect repeats
+        // the refused start. One generation, no wait, and a fatal notice for the owner loop.
+        let (generations, waits, ended, notices) = run_failing_provider(
+            BackendFailure::new(
+                "gateway_refused",
+                "the gateway closed with 4014 (disallowed intents)",
+                false,
+            )
+            .expect("backend failure"),
+            false,
+        );
+        assert_eq!(generations, 1, "a refused provider is not started again");
+        assert!(waits.is_empty(), "no reconnect is waited for: {waits:?}");
+        assert_eq!(ended.len(), 1, "the health record is told once: {ended:?}");
+        assert!(
+            ended[0].contains("non-retryable provider failure")
+                && ended[0].contains("gateway_refused")
+                && ended[0].contains("4014"),
+            "{}",
+            ended[0]
+        );
+        assert!(
+            matches!(&notices[..], [ProviderNotice::Fatal(error)] if error == &ended[0]),
+            "{notices:?}"
+        );
+
+        // The same verdict at Start, where a provider refuses its configuration.
+        let (generations, waits, ended, notices) = run_failing_provider(
+            BackendFailure::new("config_invalid", "a channel id is not a snowflake", false)
+                .expect("backend failure"),
+            true,
+        );
+        assert_eq!(generations, 1);
+        assert!(waits.is_empty(), "{waits:?}");
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert!(
+            matches!(&notices[..], [ProviderNotice::Fatal(error)]
+                if error.contains("non-retryable provider failure")
+                    && error.contains("config_invalid")),
+            "{notices:?}"
+        );
+
+        // A transport failure keeps its reconnects: providers mark those retryable, and the
+        // worker runs until the fixture stops it in the third wait.
+        let (generations, waits, ended, notices) = run_failing_provider(
+            BackendFailure::new("stream_closed", "the event stream dropped", true)
+                .expect("backend failure"),
+            false,
+        );
+        assert_eq!(generations, 3, "a retryable failure reconnects");
+        assert_eq!(
+            waits,
+            [
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4)
+            ]
+        );
+        assert_eq!(ended.len(), 3, "{ended:?}");
+        assert!(notices.is_empty(), "{notices:?}");
     }
 
     /// A provider backend that redelivers one batch and then ends: the stream a
@@ -16001,7 +16235,7 @@ esac
         ));
         assert!(matches!(
             classify_subscribe_request_failure(ChatRuntimeError::UnresolvedGap("gap".to_owned())),
-            ProviderGenerationError::Fatal(_)
+            ProviderGenerationError::Fatal(detail) if detail == "unrecoverable stream gap: gap"
         ));
         assert!(matches!(
             classify_subscribe_request_failure(ChatRuntimeError::Invalid("busy".to_owned())),
@@ -22783,7 +23017,9 @@ after {:?} wall and {cpu_used:?} s of loop-thread CPU; the loop thread was in {}
         assert!(sent.is_some(), "no owner loop failure was recorded");
         let error = result.expect_err("the fatal notice ends chat run");
         assert!(
-            error.to_string().contains("unrecoverable stream gap"),
+            error
+                .to_string()
+                .contains("will not be restarted: the saved cursor is gone"),
             "{error}"
         );
         drop(herdr.release);

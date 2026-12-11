@@ -10,9 +10,13 @@
 //!
 //! The gateway never carries a message into the bridge. Every post still comes from the REST
 //! listing after the committed cursor ([`crate::plugin`]), so exactness, ordering, the cursor and
-//! the dedupe rules are the REST path's, unchanged. A dropped or missed gateway event costs only
-//! latency: while the gateway is connected the plugin still sweeps every channel over REST every
-//! `sweep_seconds`, and while it is not connected the plugin polls every `poll_seconds` as before.
+//! the dedupe rules are the REST path's, unchanged. A dropped or missed gateway event usually
+//! costs only latency: while the gateway is connected the plugin still sweeps every channel over
+//! REST every `sweep_seconds`, and while it is not connected it polls every `poll_seconds`.
+//! The exceptions are REST's own: a thread archived before the next listing can lose an unseen
+//! post (only active threads are listed), and one 100-message page per poll may not cover a
+//! larger gap. The endpoint is the configured URL; `GET /gateway/bot`, its session-start limit
+//! and shards are not read.
 //!
 //! Guards, each tested in `tests/gateway.rs`:
 //!
@@ -31,6 +35,11 @@
 //!   subscription rather than run on a misconfigured bot.
 //! * **Zombie connections.** A heartbeat that was not acknowledged before the next one is due
 //!   ends the connection, which then resumes.
+//! * **Paced reconnects.** One delay covers every way a connection can end short of stopping:
+//!   a refused session, a reconnect asked for before HELLO, a rate-limit close and a network
+//!   failure all wait it out, and it doubles each time a connection ends without READY or
+//!   RESUMED. Only a session that actually connected starts it over, so a server that keeps
+//!   refusing is met ever more slowly instead of twice a second.
 
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
@@ -69,6 +78,11 @@ const HELLO_DEADLINE: Duration = Duration::from_secs(30);
 /// How often the sequence number is written back while connected.
 const PERSIST_EVERY: Duration = Duration::from_secs(30);
 const DAY: u64 = 24 * 60 * 60;
+/// First wait before reconnecting: short, so the reconnect Discord asks a healthy session
+/// for (op 7) resumes promptly.
+const RECONNECT_MIN: Duration = Duration::from_millis(500);
+/// Longest wait before reconnecting. The REST poll carries the bridge meanwhile.
+const RECONNECT_MAX: Duration = Duration::from_secs(60);
 
 /// Native thread ids whose parent is a subscribed channel, shared between the plugin's
 /// REST listing and the gateway thread. Thread delete and archive events remove ids
@@ -379,14 +393,45 @@ enum Ended {
     Fatal(FatalKind, String),
     /// The handle was dropped.
     Stopped,
-    /// A network or protocol failure; reconnect (resuming) after a backoff.
+    /// A network or protocol failure; reconnect (resuming) after the same backoff.
     Transient(String),
+}
+
+/// The wait before each reconnect, whichever way the connection ended.
+///
+/// One delay for both endings, because they can alternate: a refused session, then a refused
+/// socket, then a refused session again would keep two separate delays short for ever. It
+/// doubles after each connection that never connected and starts over only after one that
+/// saw READY or RESUMED, so the first reconnect of a healthy session stays prompt while a
+/// run of op 9 refusals, pre-HELLO op 7s or rate-limit closes (4008) before READY
+/// is paced ever more slowly, up to [`RECONNECT_MAX`]. A session that connected and is then
+/// refused at once therefore also starts over; the IDENTIFY budget is the bound on that.
+struct ReconnectBackoff {
+    next: Duration,
+}
+
+impl ReconnectBackoff {
+    fn new() -> Self {
+        Self {
+            next: RECONNECT_MIN,
+        }
+    }
+
+    /// The wait before reconnecting after a connection that did or did not connect.
+    fn wait_after(&mut self, connected: bool) -> Duration {
+        if connected {
+            self.next = RECONNECT_MIN;
+        }
+        let wait = self.next;
+        self.next = (self.next * 2).min(RECONNECT_MAX);
+        wait
+    }
 }
 
 fn run(settings: &GatewaySettings, ring: &Ring, stop: &AtomicBool, status: &GatewayStatus) {
     let path = session_path(&settings.state_dir, settings.bot);
     let mut session = Session::load(&path);
-    let mut backoff = Duration::from_secs(1);
+    let mut backoff = ReconnectBackoff::new();
     while !stop.load(Ordering::SeqCst) {
         if !session.resumable() {
             let now = unix_now();
@@ -408,6 +453,9 @@ fn run(settings: &GatewaySettings, ring: &Ring, stop: &AtomicBool, status: &Gate
             }
         }
         let ended = connection(settings, ring, stop, status, &mut session, &path);
+        // Read before it is cleared: this thread alone sets it, at READY or RESUMED, so it
+        // says exactly whether the connection that just ended ever connected.
+        let connected = status.connected();
         status.connected.store(false, Ordering::SeqCst);
         match ended {
             Ended::Stopped => {
@@ -425,17 +473,25 @@ fn run(settings: &GatewaySettings, ring: &Ring, stop: &AtomicBool, status: &Gate
                     session.forget();
                 }
                 session.save(&path);
-                backoff = Duration::from_secs(1);
-                pause(stop, Duration::from_millis(500));
+                let delay = backoff.wait_after(connected);
+                eprintln!(
+                    "agentctl-discord-plugin: gateway reconnecting in {delay:?} \
+                     ({})",
+                    if connected {
+                        "the session had connected"
+                    } else {
+                        "the session never connected"
+                    }
+                );
+                pause(stop, delay);
             }
             Ended::Transient(why) => {
                 session.save(&path);
+                let delay = backoff.wait_after(connected);
                 eprintln!(
-                    "agentctl-discord-plugin: gateway connection lost ({why}); reconnecting in {} s",
-                    backoff.as_secs()
+                    "agentctl-discord-plugin: gateway connection lost ({why}); reconnecting in {delay:?}"
                 );
-                pause(stop, backoff);
-                backoff = (backoff * 2).min(Duration::from_secs(60));
+                pause(stop, delay);
             }
         }
     }
@@ -626,7 +682,8 @@ fn connection(
 ) -> Ended {
     let resuming = session.resumable();
     let url = match (&session.resume_url, resuming) {
-        (Some(resume), true) => with_query(resume),
+        // The persisted resume URL gets the same scheme guard as the configured one.
+        (Some(resume), true) if check_url(resume).is_ok() => with_query(resume),
         _ => settings.url.clone(),
     };
     let mut socket = match connect(&url) {
@@ -813,5 +870,37 @@ fn connection(
             Some(11) => acknowledged = true,
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_reconnect_delay_grows_until_a_session_connects() {
+        let mut backoff = ReconnectBackoff::new();
+        // However each connection ended, one that never connected doubles the next wait.
+        let waits: Vec<Duration> = (0..9).map(|_| backoff.wait_after(false)).collect();
+        assert_eq!(
+            waits,
+            [
+                Duration::from_millis(500),
+                Duration::from_secs(1),
+                Duration::from_secs(2),
+                Duration::from_secs(4),
+                Duration::from_secs(8),
+                Duration::from_secs(16),
+                Duration::from_secs(32),
+                Duration::from_secs(60),
+                Duration::from_secs(60),
+            ],
+            "the wait grows to its bound and stays there"
+        );
+        // READY or RESUMED is the only thing that starts it over, so that session's own
+        // reconnect is prompt again, and a refusal after it grows from there.
+        assert_eq!(backoff.wait_after(true), Duration::from_millis(500));
+        assert_eq!(backoff.wait_after(false), Duration::from_secs(1));
+        assert_eq!(backoff.wait_after(true), Duration::from_millis(500));
     }
 }

@@ -968,6 +968,75 @@ fn a_reconnect_before_hello_is_honoured_at_once() {
 }
 
 #[test]
+fn repeated_invalid_sessions_are_paced_ever_more_slowly() {
+    let dir = Dir::new("op9-pacing");
+    let (seen_tx, seen_rx) = mpsc::channel::<(Instant, Value)>();
+    // Three sessions refused with op 9 false and no READY, then one that connects. Each
+    // refusal forgets the session, so each reconnect IDENTIFYs again: the run that used to
+    // repeat every 500 ms until the budget was spent.
+    let mut scripts: Vec<Box<dyn FnOnce(Socket, String) + Send>> = (0..3)
+        .map(|_| {
+            let seen_tx = seen_tx.clone();
+            Box::new(move |mut socket: Socket, _base: String| {
+                hello(&mut socket, 60_000);
+                let identify = read_json(&mut socket);
+                seen_tx.send((Instant::now(), identify)).expect("seen");
+                send(&mut socket, &json!({"op": 9, "d": false}));
+                let _ = read_json(&mut socket);
+            }) as Box<dyn FnOnce(Socket, String) + Send>
+        })
+        .collect();
+    scripts.push(Box::new(move |mut socket: Socket, base: String| {
+        hello(&mut socket, 60_000);
+        let identify = read_json(&mut socket);
+        seen_tx.send((Instant::now(), identify)).expect("seen");
+        dispatch(
+            &mut socket,
+            1,
+            "READY",
+            &json!({"session_id": "s-paced", "resume_gateway_url": base}),
+        );
+        let _ = read_json(&mut socket);
+    }));
+    let (url, server) = server(scripts);
+    let (_, ring) = counter();
+    let handle = gateway::start(settings(&url, &dir, 10), ring).expect("start");
+    let seen: Vec<(Instant, Value)> = (0..4)
+        .map(|_| {
+            seen_rx
+                .recv_timeout(Duration::from_secs(15))
+                .expect("identify")
+        })
+        .collect();
+    assert!(
+        seen.iter().all(|(_, frame)| frame["op"] == json!(2)),
+        "every refused session identifies again: {seen:?}"
+    );
+    // Lower bounds only: the client pauses at least the delay after each refusal, so a
+    // loaded host can only stretch a gap, never shrink it under the delay it must show.
+    for (gap, least) in seen
+        .windows(2)
+        .map(|pair| pair[1].0.duration_since(pair[0].0))
+        .zip([
+            Duration::from_millis(500),
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+        ])
+    {
+        assert!(
+            gap >= least,
+            "a reconnect gap of {gap:?} is under {least:?}"
+        );
+    }
+    wait_for("connected after the refusals", || {
+        handle.status().connected()
+    });
+    assert_eq!(handle.status().identifies(), 4);
+    drop(handle);
+    server.join().expect("server");
+}
+
+#[test]
 fn an_authentication_close_stops_the_gateway_as_a_configuration_error() {
     let dir = Dir::new("auth");
     let script = Box::new(move |mut socket: Socket, _base: String| {

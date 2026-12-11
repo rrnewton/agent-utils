@@ -44,7 +44,10 @@
 //! `poll_seconds`); other retryable failures back off 30 s, including during the initial
 //! baseline (heartbeats continue meanwhile). With `gateway: true` the Gateway doorbell in
 //! [`crate::gateway`] cuts that to one REST poll for subscribed channels and their
-//! known native threads; the sweep then only covers missed events.
+//! known native threads; the sweep then only covers missed events. Rings are only a
+//! request to poll: the doorbell rings for unfiltered traffic, so poll starts stay at
+//! least a second apart however often it rings, and a ring never shortens a 429 or
+//! failure backoff. A ring after a quiet spell still polls at once.
 //!
 //! # Native threads and thread roots
 //!
@@ -66,7 +69,9 @@
 //! The cursor (`discord.v1;<channel>=<last message>,...`, one entry per configured channel
 //! and per active thread read) advances only on the bridge's acknowledgement, so a crash
 //! replays at most the one unacknowledged message; the bridge's own request ledger and the
-//! relay's receiving ledger absorb that replay.
+//! relay's receiving ledger absorb that replay. A poll that only baselines or prunes a
+//! thread, queueing no message whose batch could carry the change, checkpoints it at
+//! once; a poll that changes nothing emits nothing.
 //!
 //! Settings arrive in the Start frame's `backend_configuration` (schema `agentctl.discord.v1`):
 //!
@@ -446,6 +451,13 @@ impl DiscordBackend {
         }))
     }
 
+    /// Ring the doorbell as the gateway callback does. Test seam only: production rings
+    /// come from [`crate::gateway`], and no supported API is promised here.
+    #[doc(hidden)]
+    pub fn ring_for_tests(&self) {
+        self.cancel.ring();
+    }
+
     /// The capabilities this backend advertises.
     ///
     /// # Panics
@@ -587,6 +599,9 @@ impl ChatSubscriptionBackend for DiscordBackend {
             gateway_fatal_logged: false,
             threads,
             polled_at: None,
+            poll_started_at: None,
+            backoff_until: None,
+            cursor_dirty: false,
             policy: config.policy,
             listen_channels: config.listen_channels.into_iter().collect(),
             channels,
@@ -688,6 +703,18 @@ pub fn is_relay_post(content: &str) -> bool {
             .any(|line| line.trim_start().starts_with(RELAY_FENCE_OPENER))
 }
 
+/// The least time between two poll starts, however often the doorbell rings.
+///
+/// The doorbell rings unfiltered (every create, update and thread event in a
+/// subscribed channel, whoever wrote it), so without a floor busy traffic is
+/// back-to-back full polls. One second is not `poll_seconds` (2-60): that would
+/// give the doorbell nothing over plain polling. A ring after a quiet spell finds
+/// the last poll long past and still polls at once, a burst coalesces to at most
+/// one poll a second, and a post landing just after a poll started waits under a
+/// second for the next. The transport's bucket pauses and a failure backoff can
+/// each delay a poll further; this only floors the starts.
+const MIN_POLL_SPACING: Duration = Duration::from_secs(1);
+
 /// When to poll again after a failed poll, or `None` when the failure is not retryable.
 #[must_use]
 pub fn poll_backoff(error: &RestError, poll: Duration) -> Option<Duration> {
@@ -731,8 +758,19 @@ struct DiscordDriver {
     gateway_fatal_logged: bool,
     /// Native thread ids shared with the doorbell, seeded by each REST thread listing.
     threads: crate::gateway::KnownThreads,
-    /// When the last successful poll ran (a failed poll's backoff is in `next_poll`).
+    /// When the last successful poll started, for the gateway-drop fallback.
     polled_at: Option<Instant>,
+    /// When the last poll started, successful or not: the [`MIN_POLL_SPACING`] floor.
+    /// The initial baseline is not a poll, so the first poll follows it at once.
+    poll_started_at: Option<Instant>,
+    /// A failed baseline's or poll's backoff deadline, kept apart from `next_poll`
+    /// so a doorbell ring pulling `next_poll` to now cannot shorten it. Cleared by
+    /// the next success.
+    backoff_until: Option<Instant>,
+    /// The in-memory cursor differs from the last emitted batch's: a baseline or
+    /// poll baselined or pruned a thread (or a baseline partly failed) and no batch
+    /// has carried the change yet.
+    cursor_dirty: bool,
     /// Sweep interval while the gateway is connected.
     sweep: Duration,
     baselined: bool,
@@ -792,6 +830,9 @@ impl DiscordDriver {
             vec![event],
         )
         .map_err(invalid)?;
+        // Every batch's cursor is the current cursor, plus its own message when it
+        // has one, so any batch carries a pending baseline or prune with it.
+        self.cursor_dirty = false;
         self.in_flight = Some(InFlight {
             delivery_id,
             cursor,
@@ -808,6 +849,27 @@ impl DiscordDriver {
             Some(gateway) if gateway.status().connected() => self.sweep,
             _ => self.poll,
         }
+    }
+
+    /// When the next baseline or poll may start: the scheduled time, pulled in
+    /// when the gateway drops mid-sweep and floored, whatever scheduled it, by
+    /// [`MIN_POLL_SPACING`] since the last poll start and by any failure backoff.
+    /// A ring only moves `next_poll` to now, so this gate is what a ring cannot
+    /// defeat, and waiting on it (never on `next_poll` alone) is what keeps a
+    /// floored schedule from busy-looping.
+    fn next_poll_deadline(&self, now: Instant) -> Instant {
+        let mut at = self.next_poll.unwrap_or(now);
+        if let Some(polled) = self.polled_at {
+            // The gateway dropping mid-sweep falls back to `poll_seconds` at once.
+            at = at.min(polled + self.interval());
+        }
+        if let Some(started) = self.poll_started_at {
+            at = at.max(started + MIN_POLL_SPACING);
+        }
+        if let Some(backoff) = self.backoff_until {
+            at = at.max(backoff);
+        }
+        at
     }
 
     fn cancelled(&self) -> bool {
@@ -1263,12 +1325,25 @@ impl ChatSubscriptionDriver for DiscordDriver {
             if self.cancelled() {
                 return Err(failure("cancelled", "discord subscription cancelled", true));
             }
-            if !self.baselined && self.next_poll.is_none_or(|at| Instant::now() >= at) {
-                match self.baseline() {
+            // A ring asks for a poll now, in the baseline as after it (an unconsumed
+            // ring would also spin the baseline's wait); `next_poll_deadline` floors
+            // the ask by the poll spacing and any backoff.
+            if self.cancel.rung.swap(false, Ordering::SeqCst) {
+                self.next_poll = Some(Instant::now());
+            }
+            let now = Instant::now();
+            if !self.baselined && now >= self.next_poll_deadline(now) {
+                let before = self.cursor.clone();
+                let baseline = self.baseline();
+                self.cursor_dirty |= self.cursor != before;
+                match baseline {
                     Ok(changed) => {
                         self.baselined = true;
+                        self.backoff_until = None;
                         self.next_poll = Some(Instant::now());
-                        if changed || self.needs_boundary {
+                        // `cursor_dirty` adds an earlier attempt's partial baseline,
+                        // whose own `changed` was lost with its error.
+                        if changed || self.cursor_dirty || self.needs_boundary {
                             self.needs_boundary = false;
                             let cursor = self.cursor.clone();
                             return self.batch(cursor, Classified::checkpoint()).map(Some);
@@ -1281,7 +1356,9 @@ impl ChatSubscriptionDriver for DiscordDriver {
                                 "agentctl-discord-plugin: baseline failed, retrying in {} ms: {error}",
                                 wait.as_millis()
                             );
-                            self.next_poll = Some(Instant::now() + wait);
+                            let until = Instant::now() + wait;
+                            self.backoff_until = Some(until);
+                            self.next_poll = Some(until);
                         }
                         None => return Err(rest_failure(error)),
                     },
@@ -1295,7 +1372,7 @@ impl ChatSubscriptionDriver for DiscordDriver {
                     self.last_item = now;
                     return Ok(Some(SubscriptionItem::Heartbeat(Heartbeat::new(sequence))));
                 }
-                self.wait_until(self.next_poll.unwrap_or(now).min(heartbeat_due));
+                self.wait_until(self.next_poll_deadline(now).min(heartbeat_due));
                 continue;
             }
             if let Some(gateway) = &self.gateway {
@@ -1310,26 +1387,33 @@ impl ChatSubscriptionDriver for DiscordDriver {
                     _ => {}
                 }
             }
-            if self.cancel.rung.swap(false, Ordering::SeqCst) {
-                self.next_poll = Some(Instant::now());
-            }
             if let Some(queued) = self.pending.pop_front() {
                 let mut cursor = self.cursor.clone();
                 cursor.insert(queued.message.channel_id, queued.message.id);
                 let classified = self.classify(&queued);
                 return self.batch(cursor, classified).map(Some);
             }
-            let now = Instant::now();
-            let mut next_poll = self.next_poll.unwrap_or(now);
-            if let Some(at) = self.polled_at {
-                // The gateway dropping mid-sweep falls back to `poll_seconds` at once.
-                next_poll = next_poll.min(at + self.interval());
+            if self.cursor_dirty {
+                // A poll baselined or pruned a thread and queued nothing (or failed
+                // part-way, queueing nothing): no message batch will carry the
+                // change, so checkpoint it now rather than let a restart replay
+                // pre-subscription thread posts or resurrect a pruned entry. An
+                // unchanged poll sets no flag, so sweeps do not checkpoint-spam.
+                let cursor = self.cursor.clone();
+                return self.batch(cursor, Classified::checkpoint()).map(Some);
             }
+            let now = Instant::now();
+            let next_poll = self.next_poll_deadline(now);
             if now >= next_poll {
                 self.polled_at = None;
-                match self.poll_channels() {
+                self.poll_started_at = Some(now);
+                let before = self.cursor.clone();
+                let polled = self.poll_channels();
+                self.cursor_dirty |= self.cursor != before;
+                match polled {
                     Ok(()) => {
                         self.polled_at = Some(now);
+                        self.backoff_until = None;
                         self.next_poll = Some(now + self.interval());
                     }
                     Err(error) => match poll_backoff(&error, self.poll) {
@@ -1338,7 +1422,12 @@ impl ChatSubscriptionDriver for DiscordDriver {
                                 "agentctl-discord-plugin: poll failed, next poll in {} ms: {error}",
                                 wait.as_millis()
                             );
-                            self.next_poll = Some(now + wait);
+                            // From the failure, not the poll start: a 429's
+                            // `retry_after` runs from Discord's answer, which a
+                            // long poll may reach well after it started.
+                            let until = Instant::now() + wait;
+                            self.backoff_until = Some(until);
+                            self.next_poll = Some(until);
                         }
                         None => return Err(rest_failure(error)),
                     },

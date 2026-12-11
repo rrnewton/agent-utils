@@ -46,7 +46,8 @@ For each item, save:
 - a screenshot or a plain list of the reactions and replies you saw;
 - pass, fail, or inconclusive, and why.
 
-`agentctl chat latency --bridge-state DIR --json` gives the bridge record.
+`agentctl --registry "$REGISTRY" chat latency --bridge-state "$BRIDGE_STATE" --json`
+gives the bridge record.
 It includes the provider post time and the admission time.
 Use it for timings.
 A stopwatch is only a check on that record.
@@ -63,6 +64,115 @@ Tell both test agents this rule before you start:
 
 This stops an agent reply from ringing the doorbell during a timing test.
 The bridge acknowledgement still shows that a post was admitted.
+
+### Paths, registry, log, start, and clean stop
+
+These words mean the same thing in every item.
+Set them once, in every terminal you use for the run:
+
+```bash
+TEST_DIR=/absolute/path/to/a-new-private-test-dir
+REGISTRY="$TEST_DIR/.agentctl"
+BRIDGE_STATE="$TEST_DIR/bridge"
+BRIDGE_CONFIG="$TEST_DIR/bridge.json"
+BRIDGE_LOG="$TEST_DIR/bridge.log"
+EVIDENCE="$TEST_DIR/evidence"
+export TEST_DIR REGISTRY BRIDGE_STATE BRIDGE_CONFIG BRIDGE_LOG EVIDENCE
+install -d -m 700 "$TEST_DIR" "$EVIDENCE"
+```
+
+`$REGISTRY` is the one agent registry for this run.
+The two disposable agents are registered there, nowhere else.
+Every `agentctl` command below passes `--registry "$REGISTRY"`.
+Never let a command guess a registry from the current directory.
+`AGENTCTL_HOME` is a different thing: the plugin home.
+Item 5 sets it, for the hand-built route or for a snapshot.
+Do not use the default plugin home, and do not confuse the two paths.
+The token file, Gateway state, outbound ledger, and evidence also live
+under `$TEST_DIR`, unless an item names a distinct path under it.
+
+The bridge log is `$BRIDGE_LOG`.
+It is append-only for the whole run: do not edit or truncate it.
+Some plugin lines carry no time of their own, so mark each boundary:
+
+```bash
+printf '%s operator: ITEM-OR-EVENT\n' "$(date --iso-8601=seconds)" >>"$BRIDGE_LOG"
+```
+
+Write such a marker before each item, start, and stop.
+Read the log from a second terminal, for example with `tail -f`.
+
+Run the bridge in the foreground in one terminal, not under a service
+manager.
+So nothing can restart it in a loop behind your back.
+**Start the bridge** means exactly this, with Item 5's binary and
+`AGENTCTL_HOME` in force:
+
+```bash
+printf '%s operator: start\n' "$(date --iso-8601=seconds)" >>"$BRIDGE_LOG"
+agentctl --registry "$REGISTRY" chat run \
+  --bridge-state "$BRIDGE_STATE" >>"$BRIDGE_LOG" 2>&1
+```
+
+An item with its own state and log names those paths instead.
+After each start, record both process IDs from the second terminal:
+
+```bash
+pgrep -af 'chat run|agentctl-discord-plugin'
+```
+
+The bridge line must name this item's state path.
+The plugin is the `agentctl-discord-plugin` child that start made.
+
+**Stop the bridge cleanly** means all of this:
+
+1. Press Ctrl-C once in its terminal, or send `SIGTERM` to the exact
+   bridge process ID. Do not signal the plugin first.
+2. Wait at most 30 seconds for the shell prompt to return.
+3. Confirm that both recorded process IDs are gone.
+4. Record the exit status and write the stop marker to the log.
+
+Closing the terminal, `SIGKILL`, and a service-manager stop are not a
+clean stop here.
+If either process is still alive after 30 seconds, that is a failure.
+Record it and use the stop conditions below before you kill anything.
+The Gateway lock file stays on disk after a clean stop.
+The lock itself is the open file, so the kernel released it at exit.
+Never delete the lock file to make a start succeed.
+
+### Global stop conditions
+
+These override every item.
+If one occurs, do not start the next item and do not restart to see if
+it happens again.
+Stop the bridge cleanly at once, unless the bridge is already down.
+Keep the log, state, session summary, and process list as they are.
+Record the item as fail or inconclusive, with the measured fact.
+Resume the run only after you can name the cause in the report.
+
+- **IDENTIFY jump.** The count rises by two or more around one start or
+  one reconnect. Or it rises while the bridge runs quietly, with no
+  restart and no network cut. Or the main bot's count for this run
+  reaches 20, well below the local budget of 50.
+  Record session summaries before and after every start, so a jump
+  cannot hide between items. One rise at a start is a result to record,
+  not a stop condition.
+- **Duplicate or reply loop.** One marker is admitted or delivered
+  twice. Or one post gets a second ACK line. Or the bot or an agent
+  makes two posts that no item asked for, or keeps posting at all.
+- **Wrong bot, channel, or agent.** A reaction, ACK line, or reply
+  appears outside the test channels of the item. Or it comes from a bot
+  the item did not name. Or a marker reaches an agent outside
+  `$REGISTRY`, or any agent the item did not name.
+- **Token in a log.** The bot token, a webhook URL, or a Gateway session
+  ID appears in a log, an argument list, a screenshot, or evidence.
+  Do not publish that evidence. Reset the token or delete the webhook
+  first, then find how the copy was made.
+- **Repeated reconnects.** Three or more `gateway connection lost`
+  lines appear in 10 minutes outside the planned cut in Item 15.
+  Or the bridge or plugin exits and returns without you starting it.
+  One lost connection inside a timing window makes that window
+  inconclusive, because a reconnect can ring the doorbell itself.
 
 ### How to prove push, not a poll
 
@@ -174,7 +284,8 @@ Do not turn the intent off on this main test bot.
   Put it in a token file with a text editor.
   Do not type it in a shell command, because shell history and the process
   list can keep it.
-  The file holds one line, `DISCORD_BOT_TOKEN=` and then the token.
+  The file is `$TEST_DIR/token`.
+  It holds one line, `DISCORD_BOT_TOKEN=` and then the token.
   Set the file mode to `0600`.
   Point `token_file` and the outbound `--token-file=` at that file.
 
@@ -191,7 +302,7 @@ Do not turn the intent off on this main test bot.
   So the token is not in any argument list, log line, or error.
 - [ ] **Evidence:** The token file path and mode, from `stat`.
   Do not save the file or its contents.
-  Item 24 checks the logs and process list at the end.
+  Item 25 checks the logs and process list at the end.
 
 ## 4. Check the shared-token and one-Gateway rule
 
@@ -220,58 +331,138 @@ Do not turn the intent off on this main test bot.
 
 ## 5. Build and install the plugin and the outbound helper
 
-- [ ] **Setup:** A clean checkout at the commit under test.
+- [ ] **Setup:** A clean checkout at the tip under test.
+  All work in progress is committed, because a snapshot builds the
+  committed tree only.
+  Pick one route below, hand-built or snapshot, and record which.
   Use a test account or a test machine.
+
+  ```bash
+  CHECKOUT=/absolute/path/to/the/checkout/under/test
+  TIP=$(git -C "$CHECKOUT" rev-parse HEAD)
+  git -C "$CHECKOUT" status --porcelain   # must print nothing
+  export CHECKOUT TIP AGENT_UTILS_CHECKOUT="$CHECKOUT"
+  cd "$CHECKOUT"
+  ```
   `curl` 7.83 or later is preferred, for the rate-limit headers.
   An older `curl` still works, but it reads only the 429 body.
   Both programs use `/usr/bin/curl` unless the configuration says otherwise.
   Check that file, not another `curl` that may be first on `PATH`.
-- [ ] **Action:** Build `agentctl` and this crate from the same commit.
-  Do not use copied examples from another machine.
+- [ ] **Action:** Do not use copied examples from another machine.
   They can hold another person's IDs and paths.
 
+  **Route A, hand-built.** This also makes the builder that Route B needs:
+
   ```bash
-  cargo build --release --locked --manifest-path rs/Cargo.toml \
+  export AGENTCTL_HOME="$TEST_DIR/agentctl-home"
+  AGENTCTL_SOURCE_COMMIT="$TIP" AGENTCTL_SOURCE_DIRTY=0 \
+    cargo build --release --locked --manifest-path rs/Cargo.toml \
     -p agentctl -p chat-subscription-discord
-  install -d -m 700 ~/.agentctl ~/.agentctl/plugins ~/.agentctl/plugins/discord
-  install -d -m 700 /absolute/path/to/test-bin
+  install -d -m 700 "$AGENTCTL_HOME" "$AGENTCTL_HOME/plugins" \
+    "$AGENTCTL_HOME/plugins/discord" "$TEST_DIR/test-bin"
   install -m 700 rs/target/release/agentctl-discord-plugin \
-    ~/.agentctl/plugins/discord/
+    "$AGENTCTL_HOME/plugins/discord/"
   install -m 600 rs/chat-subscription-discord/manifest.json \
-    ~/.agentctl/plugins/discord/
-  install -m 700 rs/target/release/agentctl /absolute/path/to/test-bin/
+    "$AGENTCTL_HOME/plugins/discord/"
+  install -m 700 rs/target/release/agentctl "$TEST_DIR/test-bin/"
   install -m 700 rs/target/release/agentctl-discord-outbound \
-    /absolute/path/to/test-bin/
-  export PATH="/absolute/path/to/test-bin:$PATH"
+    "$TEST_DIR/test-bin/"
+  export PATH="$TEST_DIR/test-bin:$PATH"
+  export OUTBOUND="$TEST_DIR/test-bin/agentctl-discord-outbound"
   command -v agentctl
-  agentctl capabilities
+  agentctl --version
   ```
 
   Copy real files, not symbolic links.
-  If `AGENTCTL_HOME` is set, the plugin directory is under that path instead.
-  Keep the test binary directory first on `PATH` for the whole run.
-  The `command -v` result must name that `agentctl`, not an older copy.
-  Run `agentctl capabilities` with the `AGENTCTL_HOME` the bridge will use.
+  `command -v` must name `$TEST_DIR/test-bin/agentctl`, not an older copy.
+  Its `--version` must name `$TIP` and must not say dirty.
+
+  **Route B, services snapshot.** A real release snapshot is an unproven
+  precondition, not a fact this checklist may assume.
+  Unit tests, fake builds, plugin fixtures, and an older snapshot do
+  not prove one.
+  So run a fresh real build here, or cite a build someone already ran
+  only when its evidence meets every line below for this same `$TIP`.
+  If the tip moved since that build, it no longer counts.
+  With neither, use Route A and report the snapshot as not run.
+
+  The builder must be this work in progress itself.
+  Use the Route A `agentctl`, whose `--version` names `$TIP`, to run
+  the build.
+  An installed or `PATH` `agentctl` is not the builder, however new it
+  looks: it may lack this tip's snapshot logic.
+  Use a new, empty services root, so no snapshot can be reused:
+
+  ```bash
+  install -d -m 700 "$TEST_DIR/services-root"
+  test -z "$(ls -A "$TEST_DIR/services-root")"
+  "$TEST_DIR/test-bin/agentctl" --registry "$REGISTRY" services \
+    --root "$TEST_DIR/services-root" build \
+    --from "$CHECKOUT" --revision "$TIP" \
+    >"$EVIDENCE/snapshot-build.json"
+  cat "$EVIDENCE/snapshot-build.json"
+  ```
+
+  Require all of this, and save it as the snapshot evidence:
+
+  - exit status 0 from the real release build, with its date;
+  - `"built": true` in that JSON, never a reused `"built": false`;
+  - its `commit` is `$TIP`, and its `path` is under the new root;
+  - `snapshot.json` in that path also names `commit` as `$TIP`;
+  - its `files` records `bin/agentctl`, `bin/agentctl-discord-outbound`,
+    `home/plugins/discord/agentctl-discord-plugin`, and that plugin's
+    `manifest.json`, each with a SHA-256 and a size;
+  - `sha256sum` and `stat` on disk agree with every recorded value;
+  - the snapshot's `bin/agentctl --version` names `$TIP`.
+
+  Let `SNAPSHOT` be the `path` from that JSON, not a guessed path.
+  Then run only the snapshot's files for the rest of the run:
+
+  ```bash
+  export SNAPSHOT="<the exact path value from the build JSON>"
+  export AGENTCTL_HOME="$SNAPSHOT/home"
+  export PATH="$SNAPSHOT/bin:$PATH"
+  export OUTBOUND="$SNAPSHOT/bin/agentctl-discord-outbound"
+  command -v agentctl
+  agentctl --version
+  ```
+
+  Item 6 must point `bridge.json` at that same snapshot helper.
+  A refresh would not do it for you, because the outbound helper is
+  part of the bridge configuration.
+  Do not mix snapshot and hand-built files in either route.
+  The Route A builder binary is the one exception, and only as builder.
+
+  **Both routes.** Keep the chosen binary directory first on `PATH`.
+  Keep `AGENTCTL_HOME` and `OUTBOUND` set in every terminal.
+  Run this with the `AGENTCTL_HOME` the bridge will use:
+
+  ```bash
+  agentctl --registry "$REGISTRY" capabilities
+  ```
+
   Require a `discord` entry in `chat_subscriptions.plugins.discovered`.
   A `discord-rest-poll` entry does not count as that plugin.
   It is under `chat_subscriptions.reference_backends`, and it is always there.
   It is there even when no Discord plugin is installed.
-  A services snapshot that ships the Discord plugin is also a valid install.
-  Then use its `bin/agentctl` and `bin/agentctl-discord-outbound`.
-  Set `AGENTCTL_HOME` to that snapshot's `home` directory.
-  Apply the same discovered plugin check.
-  Do not mix snapshot and hand-built files.
-  Make two disposable registered agents.
+  Make two disposable agents, registered in `$REGISTRY` only.
   This checklist calls them `test-coordinator` and `test-worker`.
   Give both the `LIVE360-` reply rule above.
 - [ ] **Exact expected:** `chat_subscriptions.plugins.discovered` holds `discord`.
   That entry names the capability `chat-subscription.discord`.
   It also names the executable `agentctl-discord-plugin`.
   Its manifest and executable are private files that you own.
-  The outbound helper is at the absolute path the configuration will name.
+  The outbound helper is at `$OUTBOUND`, the path Item 6 will name.
+  On Route B, that helper, the plugin, and `agentctl` are all the
+  snapshot's, and `snapshot.json` names `$TIP`.
   Nothing is running yet.
-- [ ] **Evidence:** Commit ID, build command, `/usr/bin/curl --version` first line,
-  and the installed file paths and modes.
+- [ ] **Evidence:** Route, `$TIP`, build command, `agentctl --version`,
+  `/usr/bin/curl --version` first line, and the file paths and modes.
+  On Route B, also the builder's `--version`, the build JSON with
+  `"built": true`, `snapshot.json`, and the hash and size check.
+  On Route A, this run proves no snapshot.
+  Cite the evidence above if a real build of `$TIP` was proven apart
+  from it, and say so plainly if none was.
   Save the discovered `discord` entry, not only the reference entry.
   Save the plugin discovery or configuration error in full if it fails.
 
@@ -325,7 +516,7 @@ Do not turn the intent off on this main test bot.
       }
     },
     "outbound_command": {
-      "executable": "<ABSOLUTE_TEST_BIN>/agentctl-discord-outbound",
+      "executable": "<THE $OUTBOUND VALUE FROM ITEM 5>",
       "arguments": [
         "--channel=<MENTION_CHANNEL_ID>",
         "--channel=<LISTEN_CHANNEL_ID>",
@@ -346,13 +537,20 @@ Do not turn the intent off on this main test bot.
 
   There is no `require_mention` key.
   `listen_channels` is the setting that removes the mention need.
-  Set the configuration file mode to `0600`.
+  `<ABSOLUTE_TEST_DIR>` is `$TEST_DIR`, spelled out.
+  `<ABSOLUTE_TOKEN_FILE>` is `$TEST_DIR/token`, spelled out.
+  The executable is `$OUTBOUND`, spelled out.
+  On Route B that is the snapshot's `bin/agentctl-discord-outbound`.
+  Check it by eye before you continue.
+  A hand-built helper left in `bridge.json` would still run, and the
+  run would prove nothing about the snapshot's helper.
+  Write the file at `$BRIDGE_CONFIG` and set its mode to `0600`.
   Create the bridge state, but do not start the bridge yet:
 
   ```bash
-  agentctl --registry /absolute/path/to/.agentctl chat init \
-    --bridge-state /absolute/path/to/test/bridge \
-    --config /absolute/path/to/test/bridge.json
+  agentctl --registry "$REGISTRY" chat init \
+    --bridge-state "$BRIDGE_STATE" \
+    --config "$BRIDGE_CONFIG"
   ```
 - [ ] **Exact expected:** Configuration succeeds.
   The mention channel is in `channel_ids` only.
@@ -372,14 +570,9 @@ Do not turn the intent off on this main test bot.
   In that thread, mention the bot with `LIVE360-OLD-THREAD`.
   Back in the mention channel, mention the bot with `LIVE360-OLD-MENTION`.
   In the listen channel, post `LIVE360-OLD-LISTEN` with no mention.
-- [ ] **Action:** Start the bridge and keep its log.
-  Use the same start method for every restart in this run.
-  For a terminal run, the command is:
-
-  ```bash
-  agentctl --registry /absolute/path/to/.agentctl chat run \
-    --bridge-state /absolute/path/to/test/bridge
-  ```
+- [ ] **Action:** Start the bridge, as defined above.
+  That is the foreground command, appending to `$BRIDGE_LOG`.
+  Record the bridge and plugin process IDs.
 
   Wait 2 minutes.
   Post nothing in either subscribed channel.
@@ -644,23 +837,107 @@ Do not turn the intent off on this main test bot.
   Leave its **Message Content Intent** off.
   Invite it to the test server with the Item 2 permissions.
   Give it one new private channel, such as `#bridge-4014`.
-  Use a fresh bridge state, token file, outbound ledger, and Gateway state
-  directory.
-  Set `"gateway": true`.
-  Do not change the main test bot.
-- [ ] **Action:** Start this second bridge once.
-  Watch the log and stop it as soon as the refusal appears.
-  Do not let a service manager restart it in a loop.
+  That channel is in no other configuration in this run.
+  The main mention and listen channels are in no part of this one.
+  Do not change the main test bot, its token, or its state.
+  Stop the main bridge cleanly first, and record its session summary.
+  So one bridge at a time uses `$REGISTRY` and its agents.
+
+  Everything else is distinct too.
+  Make `$TEST_DIR/4014/` at mode `0700` first, and keep in it:
+  `bridge.json`, `bridge/` state, `bridge.log`, `token`, `gateway/`,
+  and `outbound/` ledger.
+  The token file is a new `0600` file holding only this bot's token.
+  The registry, binaries, plugin home, and `$OUTBOUND` stay Item 5's.
+  Write `$TEST_DIR/4014/bridge.json` at mode `0600`, spelled out:
+
+  ```json
+  {
+    "subscription_plugin": "discord",
+    "channel_ids": ["<4014_CHANNEL_ID>"],
+    "allowed_senders": ["<YOUR_USER_ID>"],
+    "agent_name": "test-coordinator",
+    "agent_label": "Discord 4014 test",
+    "outbound_enabled": true,
+    "backend_configuration": {
+      "schema": "agentctl.discord.v1",
+      "data": {
+        "bot_user_id": "<THROWAWAY_BOT_USER_ID>",
+        "host": "throwaway-host",
+        "aliases": ["discord-4014"],
+        "local_agents": ["test-coordinator"],
+        "token_file": "<ABSOLUTE_TEST_DIR>/4014/token",
+        "token_key": "DISCORD_BOT_TOKEN",
+        "poll_seconds": 60,
+        "gateway": true,
+        "gateway_state_dir": "<ABSOLUTE_TEST_DIR>/4014/gateway",
+        "sweep_seconds": 600
+      }
+    },
+    "outbound_command": {
+      "executable": "<THE $OUTBOUND VALUE FROM ITEM 5>",
+      "arguments": [
+        "--channel=<4014_CHANNEL_ID>",
+        "--token-file=<ABSOLUTE_TEST_DIR>/4014/token",
+        "--ledger=<ABSOLUTE_TEST_DIR>/4014/outbound",
+        "--timeout-seconds=10",
+        "--ack-host=throwaway-host",
+        "--ack-bot-user-id=<THROWAWAY_BOT_USER_ID>",
+        "--ack-alias=discord-4014",
+        "--ack-bridge-agent=test-coordinator"
+      ],
+      "environment": [],
+      "timeout_millis": 25000,
+      "shutdown_grace_millis": 2000
+    }
+  }
+  ```
+
+  There is no listen, relay, or peer-bot entry.
+  The allowed bot, the webhooks, and the stranger are not senders here.
+  Check by eye that no main channel ID, bot ID, token path, state path,
+  or ledger path appears in the file.
+  Then create only its state:
+
+  ```bash
+  agentctl --registry "$REGISTRY" chat init \
+    --bridge-state "$TEST_DIR/4014/bridge" \
+    --config "$TEST_DIR/4014/bridge.json"
+  ```
+- [ ] **Action:** Start this second bridge once, in the foreground.
+  It uses its own state and log, as the start definition allows:
+
+  ```bash
+  printf '%s operator: item 17 start\n' "$(date --iso-8601=seconds)" \
+    >>"$TEST_DIR/4014/bridge.log"
+  agentctl --registry "$REGISTRY" chat run \
+    --bridge-state "$TEST_DIR/4014/bridge" \
+    >>"$TEST_DIR/4014/bridge.log" 2>&1
+  ```
+
+  Post nothing in `#bridge-4014`.
+  Watch that log from the second terminal.
+  If the bridge does not exit on the refusal, stop it cleanly as soon
+  as the refusal appears.
+  Start it no second time, whatever the result.
+  Then start the main bridge again and wait 2 minutes.
+  Record its session summary, so Item 18 begins with it running.
 - [ ] **Exact expected:** Discord closes the Gateway with code 4014.
   The plugin log says the Gateway stopped as a configuration failure.
   It names 4014 and the Message Content privileged intent.
   The subscription fails with `gateway_refused`.
   The bridge does not settle into quiet REST polling on a wrong setup.
-  The throwaway session summary shows the IDENTIFY that was refused.
+  The throwaway session summary shows one IDENTIFY, the refused one.
+  Two or more is the IDENTIFY-jump stop condition.
+  Nothing is posted, reacted to, or delivered in any channel.
+  The main bridge then runs again on its own state and log.
+  Its session summary follows the usual restart rule.
   After the test, delete the throwaway application and its token file.
-- [ ] **Evidence:** Throwaway application and bot IDs, channel ID, and log.
+- [ ] **Evidence:** Throwaway application, bot, and channel IDs.
+  Save its configuration, with secrets absent, and its whole log.
   Save a screenshot of the intent being off, with no token shown.
-  Save the session summary before you delete the state.
+  Save its session summary before you delete the state.
+  Save the main session summaries from before and after the item.
 
 For Items 18 and 19, bulk posts come from the unlisted listen webhook.
 They have no mention, so each one logs as not admitted.
@@ -717,6 +994,7 @@ This item asks a question that the Discord documents do not settle here.
 With `after=<cursor>` and `limit=100`, does Discord return the oldest 100
 posts after the cursor, or the newest 100?
 The code reads one page of 100 for a channel in each poll.
+There is no continuation loop inside a poll, for a channel or a thread.
 That poll still makes its other REST calls in turn.
 So the answer decides if a large gap loses posts.
 Record the answer exactly.
@@ -797,11 +1075,15 @@ Do not mark this item as a pass before you see the IDs.
   Save stop, post, archive, start, and unarchive times.
   Save the request list that shows the lost marker is absent.
 
-## 21. Edits, deletes, inbound reactions, and direct messages
+## 21. Edits, deletes, inbound reactions, and an unconfigured direct message
 
 These are known unsupported cases.
 The bridge event kinds have no edit, delete, or inbound reaction event.
 The Gateway intents do not ask for guild reactions or direct messages.
+There is no direct-message intent at all, configured or not.
+This item's direct message channel is unconfigured, so REST never
+reads it either.
+Item 24 configures that channel and times what then happens.
 
 - [ ] **Setup:** The main bridge is running and the channels are quiet.
 - [ ] **Action:** Mention the bot with `LIVE360-EDIT-BEFORE`.
@@ -892,11 +1174,35 @@ The Gateway intents do not ask for guild reactions or direct messages.
   Then mention the bot with `LIVE360-CURSOR-2`.
   Wait for its ACK line.
 
-  This crash check is optional, and only for disposable test state.
-  Kill the bridge process with `SIGKILL` after an ACK line.
-  Confirm that its plugin process has also exited.
-  Start it again with the same state and wait 2 minutes.
+  Then run the `SIGKILL` and lock case.
+  It is for this disposable test state only.
   Do not kill a shared service or another person's bridge.
+  Record the bridge and plugin process IDs and the session summary.
+  The lock file is `$TEST_DIR/discord-gateway/gateway-<BOT_USER_ID>.lock`.
+  Send `SIGKILL` to the exact bridge process ID only:
+
+  ```bash
+  kill -KILL <recorded-bridge-pid>
+  ps -o pid,ppid,stat,args -p <recorded-bridge-pid> -p <recorded-plugin-pid>
+  ```
+
+  Run that `ps` at once, after 5 seconds, and after 30 seconds.
+  Post nothing meanwhile.
+  The lock is an `flock` on an open file, not the file's existence.
+  So the file staying on disk says nothing by itself.
+  Never delete it: a new file could be locked beside a live orphan.
+
+  If the plugin is gone within 30 seconds, its lock is released.
+  Start the bridge again with the same state and wait 2 minutes.
+  If the plugin is still alive after 30 seconds, do not start anything.
+  That orphan may still hold the lock and the Gateway connection.
+  Record the sub-case as a failure first.
+  Then send `SIGTERM` to that exact plugin process ID.
+  Wait 30 seconds, and `SIGKILL` that same ID only if it is still there.
+  Confirm both IDs are gone before you start the bridge again.
+  The later duplicate result does not turn the orphan into a pass.
+  If a start still says the lock is held, stop and name the holder.
+  `fuser` on the lock file may name it, when that command exists.
 - [ ] **Exact expected:** The cursor is saved only when the bridge commits.
   Do not expect an entry for every channel and active thread.
   An empty channel or an empty thread can have no entry.
@@ -911,7 +1217,13 @@ The Gateway intents do not ask for guild reactions or direct messages.
   None of the three cursor markers arrives again after the restart.
   No marker gets a second ACK line.
   `LIVE360-CURSOR-2` arrives once.
-  After the optional crash, an uncommitted post may be read again.
+  After `SIGKILL`, the plugin exits within 30 seconds, with no signal
+  from you.
+  The next start takes the lock, with no `gateway_unavailable` line and
+  no lock-held refusal, although the lock file was never removed.
+  An orphan plugin, or a lock refusal with no plugin alive, is a
+  failure for that sub-case.
+  After the crash, an uncommitted post may be read again.
   The bridge request record must still hold it once.
   The agent must not get the same request twice.
   Record the IDENTIFY count.
@@ -920,23 +1232,133 @@ The Gateway intents do not ask for guild reactions or direct messages.
   If the count rises, say so and do not call it a resume.
 - [ ] **Evidence:** Marker IDs and request lists before and after each start.
   Save session summaries and stop, kill, and start times.
+  Save the three `ps` results and the lock file path.
+  State which lock outcome happened, in those terms.
   Save a duplicate list.
   It should be empty.
 
-## 24. Secret scan and final report
+## 24. A configured direct message slows to the sweep
 
-- [ ] **Setup:** The bridge log, bridge state, Gateway state, outbound ledger,
-  and the evidence directory.
+The Gateway intents hold no direct-message intent.
+So a direct message never rings the doorbell.
+Configuring its channel still lets REST read it.
+While the Gateway is connected, that read waits for the slow sweep.
+An unrelated guild post or a reconnect can ring earlier, by accident.
+So this item keeps the guild quiet and times the delay.
+Turning the Gateway on can therefore make a configured direct message
+slower than polling mode, not faster.
+
+- [ ] **Setup:** Stop the main bridge cleanly and record its summary.
+  With Developer Mode on, copy the channel ID of the direct message
+  conversation from Item 21.
+  If the client offers no such ID, mark this item inconclusive.
+  Do not use the bot token in an ad hoc script to find it.
+  Make `$TEST_DIR/dm/` at mode `0700`.
+  Its `bridge.json`, `bridge/` state, `bridge.log`, and `outbound/`
+  ledger are new.
+  The bot, token file, Gateway state, registry, binaries, and
+  `$OUTBOUND` stay the main run's, because it is the same bot.
+  Write `$TEST_DIR/dm/bridge.json` at mode `0600`, spelled out:
+
+  ```json
+  {
+    "subscription_plugin": "discord",
+    "channel_ids": ["<MENTION_CHANNEL_ID>", "<DM_CHANNEL_ID>"],
+    "allowed_senders": ["<YOUR_USER_ID>"],
+    "agent_name": "test-coordinator",
+    "agent_label": "Discord direct message test",
+    "outbound_enabled": true,
+    "backend_configuration": {
+      "schema": "agentctl.discord.v1",
+      "data": {
+        "bot_user_id": "<BOT_USER_ID>",
+        "host": "test-host",
+        "aliases": ["discord-test"],
+        "local_agents": ["test-coordinator", "test-worker"],
+        "listen_channels": ["<DM_CHANNEL_ID>"],
+        "token_file": "<ABSOLUTE_TOKEN_FILE>",
+        "token_key": "DISCORD_BOT_TOKEN",
+        "poll_seconds": 60,
+        "gateway": true,
+        "gateway_state_dir": "<ABSOLUTE_TEST_DIR>/discord-gateway",
+        "sweep_seconds": 120
+      }
+    },
+    "outbound_command": {
+      "executable": "<THE $OUTBOUND VALUE FROM ITEM 5>",
+      "arguments": [
+        "--channel=<MENTION_CHANNEL_ID>",
+        "--channel=<DM_CHANNEL_ID>",
+        "--token-file=<ABSOLUTE_TOKEN_FILE>",
+        "--ledger=<ABSOLUTE_TEST_DIR>/dm/outbound",
+        "--timeout-seconds=10",
+        "--ack-host=test-host",
+        "--ack-bot-user-id=<BOT_USER_ID>",
+        "--ack-alias=discord-test",
+        "--ack-bridge-agent=test-coordinator"
+      ],
+      "environment": [],
+      "timeout_millis": 25000,
+      "shutdown_grace_millis": 2000
+    }
+  }
+  ```
+
+  The direct message channel is the listen channel, so it needs no
+  mention.
+  The mention channel is there only to anchor the timing.
+  The 120-second sweep is a test value, shorter than Item 6's 600.
+  Create the state with `chat init`, as in Item 17.
+  Use `$REGISTRY`, `$TEST_DIR/dm/bridge`, and `$TEST_DIR/dm/bridge.json`.
+- [ ] **Action:** Start this bridge in the foreground, with its own
+  state and `$TEST_DIR/dm/bridge.log`.
+  Mark the log and record both process IDs, as defined above.
+  Wait 30 seconds, with both channels quiet.
+  `LIVE360-DM` from Item 21 must not arrive: a fresh channel starts
+  at its newest message.
+  Then mention the bot in the mention channel, with
+  `LIVE360-DM-WARMUP`.
+  Its ACK line must appear within 10 seconds.
+  If it does not, stop the item as inconclusive.
+  The Gateway may not be connected, so the timing proves nothing.
+  Let `A` be the time that ACK line appeared.
+  At `A + 20 seconds`, send the bot `LIVE360-DM-CONFIGURED`.
+  Post nothing else anywhere, and add no reaction.
+  Record whether the marker is admitted at `A + 80 seconds`.
+  Then wait until `A + 180 seconds`.
+  Stop this bridge cleanly, start the main bridge again, and wait
+  2 minutes for Item 25.
+- [ ] **Exact expected:** The marker is not admitted at `A + 80 seconds`.
+  Disconnected polling every 60 seconds would have read it by then.
+  The sweep admits it once by `A + 180 seconds`.
+  It gets 👀 and no ACK line, because it did not address the bot.
+  No native thread is read for it, because it has no guild.
+  No threaded reply is tested here: this is inbound timing only.
+  Report the measured delay and call it the sweep, not push.
+  An arrival by `A + 80 seconds` after a guild post or a reconnect
+  line is inconclusive, because that ring read every channel.
+  An early arrival with no such ring is a failure of this expectation.
+  Record it as measured; do not invent a direct-message intent.
+  No arrival by `A + 180 seconds` is a failure, unless the log names
+  a rate limit or another cause that makes it inconclusive.
+- [ ] **Evidence:** Direct message channel ID and both marker IDs.
+  Save the configuration with secrets absent, and the whole log.
+  Save the start time, `A`, post time, the `A + 80 seconds` check, and
+  the admission time from the bridge record for `$TEST_DIR/dm/bridge`.
+  Save the session summaries from before and after the item.
+
+## 25. Secret scan and final report
+
+- [ ] **Setup:** The main bridge is running again.
+  All of `$TEST_DIR` is in scope: every log, state, ledger, and the
+  evidence, including Items 17 and 24.
   The token file itself is not evidence.
 - [ ] **Action:** Scan for the token without typing it.
   This script reads the token file itself.
-  The test path must hold the state, ledger, and evidence.
-  Add any of those that live elsewhere as extra paths.
   It prints only matching paths:
 
   ```bash
-  python3 - /absolute/path/to/token-file /absolute/path/to/bridge.log \
-    /absolute/path/to/test <<'PY'
+  python3 - "$TEST_DIR/token" "$TEST_DIR" <<'PY'
   import pathlib, sys
   token_file = pathlib.Path(sys.argv[1])
   lines = token_file.read_text().splitlines()
@@ -963,9 +1385,9 @@ The Gateway intents do not ask for guild reactions or direct messages.
   PY
   ```
 
-  Run it while the bridge is still running.
+  Run it while the main bridge is still running.
   Then check the evidence by eye for webhook URLs and session IDs.
-  Stop the test bridge when the run is done.
+  Stop the main bridge cleanly when the run is done.
 - [ ] **Exact expected:** `token matches: []`.
   No argument list, log, state file, ledger, or evidence file holds the token.
   No evidence file holds a webhook URL or a Gateway session ID.
@@ -977,12 +1399,21 @@ The Gateway intents do not ask for guild reactions or direct messages.
 ### Report form
 
 Copy this table into the test report.
-Use only `pass`, `fail`, `inconclusive`, `known loss`,
+It holds every item, setup included, so no item can go missing.
+Use only `pass`, `fail`, `inconclusive`, `not run`, `known loss`,
 `observed unsupported`, or `fake-tested only`.
+A setup item you could not complete is a result, not a blank.
+Name any global stop condition that fired, in that item's row.
 
 | Item | Result | Measured fact or reason |
 |---|---|---|
-| 7 baseline, no replay | | |
+| 1 dedicated bot application | | application and bot IDs |
+| 2 Message Content and permissions | | permission integer; intents |
+| 3 token file | | path and mode, never the token |
+| 4 shared token, one Gateway | | processes checked; lock file |
+| 5 build and install | | route; tip; snapshot built or not run |
+| 6 mention and listen configuration | | channel IDs; helper path |
+| 7 baseline, no replay | | IDENTIFY count |
 | 8 channel push | | push delay in seconds |
 | 9 existing thread push | | push delay; IDENTIFY count |
 | 10 new thread push | | push delay in seconds |
@@ -992,15 +1423,19 @@ Use only `pass`, `fail`, `inconclusive`, `known loss`,
 | 14 ACK, reactions, outbound | | |
 | 15 network loss and resume | | IDENTIFY count before and after |
 | 16 opcode 9 and token reset | fake-tested only | |
-| 17 close code 4014 | | |
+| 17 close code 4014 | | throwaway IDENTIFY count |
 | 18 gap under 100 | | counts, missing, duplicates |
 | 19 gap over 100 | | oldest or newest; missing ranges |
 | 20 archived while down | known loss | |
-| 21 edit, delete, reaction, DM | observed unsupported | |
+| 21 edit, delete, reaction, unconfigured DM | observed unsupported | |
 | 22 rate limit 429 | | live, or inconclusive |
-| 23 cursor restart | | duplicates |
-| 24 secret scan | | token matches |
+| 23 cursor, SIGKILL, and lock | | duplicates; lock outcome |
+| 24 configured DM sweep | | delay in seconds; early, or not |
+| 25 secret scan | | token matches |
 
 Name the commit, the test date, and the test configuration in the report.
+Name the route from Item 5 too.
+A hand-built run is not snapshot evidence, and a snapshot of another
+tip is not evidence for this one.
 Do not claim live verification for an item you did not run.
 A fake test result is not a live result.

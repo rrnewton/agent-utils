@@ -3,6 +3,7 @@
 //! outbound helper, both against an in-memory Discord. No network, no processes.
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use chat_subscription::{
     BackendConfiguration, ChannelId, ChatSubscription, CommittableEvent, ProviderCursor,
@@ -156,6 +157,35 @@ fn take(subscription: &mut ChatSubscription) -> (CommittableEvent, String) {
         }
         other => panic!("expected a batch, got {other:?}"),
     }
+}
+
+/// [`take`] on a thread, so the test can ring the doorbell and watch REST call
+/// counts while the driver is blocked. Returns the subscription with the batch.
+fn spawn_take(
+    mut subscription: ChatSubscription,
+) -> std::thread::JoinHandle<(ChatSubscription, CommittableEvent, String)> {
+    std::thread::spawn(move || {
+        let (event, cursor) = take(&mut subscription);
+        (subscription, event, cursor)
+    })
+}
+
+/// Wait (boundedly) for a condition on the fake's call counts, never a fixed sleep:
+/// the assertions then read the counts and the clock at the moment it first held.
+fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Ring the doorbell continuously, as unfiltered gateway traffic does, until `ready`.
+fn ring_until(backend: &DiscordBackend, what: &str, mut ready: impl FnMut() -> bool) {
+    wait_for(what, || {
+        backend.ring_for_tests();
+        ready()
+    });
 }
 
 fn created(event: &CommittableEvent) -> (&str, &str, &str, Value) {
@@ -2137,5 +2167,274 @@ fn a_listen_channels_native_thread_needs_no_mention_and_fresh_history_is_not_rep
     let (_, text, thread, _) = created(&event);
     assert_eq!(text, "in the thread, unmentioned");
     assert_eq!(thread, format!("{LISTEN}/threads/200"));
+    subscription.close().expect("close");
+}
+
+// ---- Doorbell pacing and cursor-only checkpoints ----
+
+#[test]
+fn rings_never_shorten_a_polls_rate_limit_backoff() {
+    // A 429 asking 2.5 s, over a 2 s poll interval and the 1 s ring spacing, so
+    // only honouring the backoff itself can keep REST untouched that long. The
+    // 30 s ordinary-failure wait travels the same deadline (`poll_backoff` is
+    // unit-tested for the 30 s); a test need not sit through it.
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.push(message(
+            101,
+            OWNER,
+            false,
+            &format!("<@{OURS}> after"),
+            None,
+        ));
+        fake.fail_next.push_back(RestError::from_status(
+            429,
+            r#"{"retry_after": 2.5, "global": false}"#,
+        ));
+    });
+    let mut backend = make_backend(&shared);
+    let subscription = ChatSubscription::open(
+        &mut backend,
+        &request_with(
+            Some(&format!("discord.v1;{CHANNEL}=100")),
+            &json!({"heartbeat_seconds": 300}),
+        ),
+    )
+    .expect("resume");
+    let started = Instant::now();
+    let taking = spawn_take(subscription);
+    wait_for("the rate-limited poll", || {
+        shared.with(|fake| fake.list_calls) >= 1
+    });
+    ring_until(&backend, "the poll after the backoff", || {
+        shared.with(|fake| fake.list_calls) >= 2
+    });
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(2_500),
+        "continuous rings reached REST after {waited:?}, inside the 2.5 s backoff"
+    );
+    let (mut subscription, event, _) = taking.join().expect("driver thread");
+    assert_eq!(created(&event).1, "after", "and the post still arrives");
+    assert_eq!(
+        shared.with(|fake| fake.list_calls),
+        2,
+        "one retry, not a storm"
+    );
+    subscription.close().expect("close");
+}
+
+#[test]
+fn rings_never_shorten_the_baselines_rate_limit_backoff() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.push(message(100, OWNER, false, "history", None));
+        fake.fail_next.push_back(RestError::from_status(
+            429,
+            r#"{"retry_after": 2.5, "global": false}"#,
+        ));
+    });
+    let mut backend = make_backend(&shared);
+    let subscription = ChatSubscription::open(
+        &mut backend,
+        &request_with(None, &json!({"heartbeat_seconds": 300})),
+    )
+    .expect("open");
+    let started = Instant::now();
+    let taking = spawn_take(subscription);
+    wait_for("the rate-limited baseline", || {
+        shared.with(|fake| fake.list_calls) >= 1
+    });
+    ring_until(&backend, "the baseline retry", || {
+        shared.with(|fake| fake.list_calls) >= 2
+    });
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_millis(2_500),
+        "continuous rings reached REST after {waited:?}, inside the 2.5 s backoff"
+    );
+    let (mut subscription, event, cursor) = taking.join().expect("driver thread");
+    assert_eq!(event, CommittableEvent::Checkpoint);
+    assert_eq!(cursor, format!("discord.v1;{CHANNEL}=100"));
+    assert_eq!(shared.with(|fake| fake.list_calls), 2);
+    subscription.close().expect("close");
+}
+
+#[test]
+fn continuous_rings_start_at_most_one_poll_a_second() {
+    // A 60 s interval, so every poll after the first is the doorbell's doing:
+    // unfiltered traffic ringing every few milliseconds must coalesce into
+    // poll starts at least 1 s apart, and a post rung in along the way arrives.
+    let shared = Shared::default();
+    shared.with(|fake| {
+        fake.push(message(
+            101,
+            OWNER,
+            false,
+            &format!("<@{OURS}> first"),
+            None,
+        ))
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request_with(
+            Some(&format!("discord.v1;{CHANNEL}=100")),
+            &json!({"poll_seconds": 60, "heartbeat_seconds": 300}),
+        ),
+    )
+    .expect("resume");
+    let started = Instant::now();
+    assert_eq!(created(&take(&mut subscription).0).1, "first");
+    let taking = spawn_take(subscription);
+    ring_until(&backend, "a third poll", || {
+        shared.with(|fake| fake.list_calls) >= 3
+    });
+    let polls = shared.with(|fake| fake.list_calls);
+    let waited = started.elapsed();
+    assert!(
+        waited >= Duration::from_secs(u64::try_from(polls - 1).expect("poll count")),
+        "{polls} polls started within {waited:?} of the first, closer than 1 s apart"
+    );
+    shared.with(|fake| {
+        fake.push(message(
+            102,
+            OWNER,
+            false,
+            &format!("<@{OURS}> rung in"),
+            None,
+        ))
+    });
+    backend.ring_for_tests();
+    let (mut subscription, event, _) = taking.join().expect("driver thread");
+    assert_eq!(
+        created(&event).1,
+        "rung in",
+        "one ring is still enough: the spacing delays the poll, never drops it"
+    );
+    subscription.close().expect("close");
+}
+
+/// A fresh channel whose thread holds an addressed pre-subscription post newer
+/// than the channel's own newest (150 over 100), so losing the thread's
+/// baseline would replay it from the channel's position on a restart.
+fn fresh_thread_history(shared: &Shared) {
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.push(message(100, OWNER, false, "history", None));
+        fake.add_thread(Snowflake::from_u64(100), Snowflake::from_u64(CHANNEL));
+        fake.push(thread_message(
+            150,
+            100,
+            OWNER,
+            false,
+            &format!("<@{OURS}> before anyone subscribed"),
+        ));
+    });
+}
+
+#[test]
+fn a_thread_baseline_with_no_messages_is_checkpointed_before_a_restart() {
+    let shared = Shared::default();
+    fresh_thread_history(&shared);
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(&mut backend, &request(None)).expect("open");
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(event, CommittableEvent::Checkpoint, "the channel boundary");
+    assert_eq!(cursor, format!("discord.v1;{CHANNEL}=100"));
+    // The first poll queues nothing and only baselines the thread in memory;
+    // that mutation alone must reach the durable cursor.
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(event, CommittableEvent::Checkpoint);
+    assert_eq!(
+        cursor,
+        format!("discord.v1;100=150,{CHANNEL}=100"),
+        "the thread baseline is checkpointed, not held in memory alone"
+    );
+    assert_eq!(shared.with(|fake| fake.call_count("list-messages 100")), 0);
+    subscription.close().expect("close");
+
+    shared.with(|fake| {
+        fake.push(thread_message(
+            170,
+            100,
+            OWNER,
+            false,
+            &format!("<@{OURS}> after the restart"),
+        ))
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription =
+        ChatSubscription::open(&mut backend, &request(Some(&cursor))).expect("resume");
+    let (event, _) = take(&mut subscription);
+    assert_eq!(
+        created(&event).1,
+        "after the restart",
+        "the pre-subscription thread post is never delivered"
+    );
+    subscription.close().expect("close");
+}
+
+#[test]
+fn a_queued_batch_carries_a_thread_baseline_without_a_checkpoint_of_its_own() {
+    let shared = Shared::default();
+    fresh_thread_history(&shared);
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(&mut backend, &request(None)).expect("open");
+    assert_eq!(take(&mut subscription).0, CommittableEvent::Checkpoint);
+    shared.with(|fake| fake.push(message(160, OWNER, false, &format!("<@{OURS}> new"), None)));
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(
+        created(&event).1,
+        "new",
+        "the message itself, with no checkpoint put before it"
+    );
+    assert_eq!(
+        cursor,
+        format!("discord.v1;100=150,{CHANNEL}=160"),
+        "its cursor already includes the same poll's thread baseline"
+    );
+    subscription.close().expect("close");
+}
+
+#[test]
+fn a_prune_only_poll_is_checkpointed_and_unchanged_polls_are_not() {
+    let shared = Shared::default();
+    shared.with(|fake| {
+        guild_channel(fake);
+        fake.push(message(200, OWNER, false, "start", None));
+        fake.add_thread(Snowflake::from_u64(200), Snowflake::from_u64(CHANNEL));
+        fake.push(thread_message(203, 200, OWNER, false, "held"));
+        fake.archive_thread(Snowflake::from_u64(200));
+    });
+    let mut backend = make_backend(&shared);
+    let mut subscription = ChatSubscription::open(
+        &mut backend,
+        &request(Some(&format!("discord.v1;200=203,{CHANNEL}=200"))),
+    )
+    .expect("resume");
+    // Nothing queues; the complete listing only drops the archived thread.
+    let (event, cursor) = take(&mut subscription);
+    assert_eq!(event, CommittableEvent::Checkpoint);
+    assert_eq!(
+        cursor,
+        format!("discord.v1;{CHANNEL}=200"),
+        "the prune reaches the durable cursor without a message to ride on"
+    );
+    // Later polls change nothing, so the next item is the heartbeat: at least
+    // one unchanged poll runs before it (2 s interval, 5 s heartbeat), and
+    // none of them checkpoints again.
+    let polls = shared.with(|fake| fake.list_calls);
+    assert!(
+        matches!(
+            subscription.next_item().expect("item"),
+            Some(SubscriptionItem::Heartbeat(_))
+        ),
+        "no checkpoint spam on unchanged sweeps"
+    );
+    assert!(
+        shared.with(|fake| fake.list_calls) > polls,
+        "an unchanged poll really ran before the heartbeat"
+    );
     subscription.close().expect("close");
 }

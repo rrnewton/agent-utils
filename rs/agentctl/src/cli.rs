@@ -9586,6 +9586,11 @@ fn capabilities_document(
                         "inbound-edit-events",
                         "inbound-delete-events",
                         "direct-message-gateway-doorbell",
+                        "over-100-message-gap-continuation",
+                        "archived-thread-backfill",
+                        "get-gateway-bot-discovery",
+                        "gateway-session-start-limit",
+                        "gateway-sharding",
                         "live-end-to-end-verification"
                     ]
                 }
@@ -12482,6 +12487,11 @@ mod tests {
                     "inbound-edit-events",
                     "inbound-delete-events",
                     "direct-message-gateway-doorbell",
+                    "over-100-message-gap-continuation",
+                    "archived-thread-backfill",
+                    "get-gateway-bot-discovery",
+                    "gateway-session-start-limit",
+                    "gateway-sharding",
                     "live-end-to-end-verification"
                 ]
             })
