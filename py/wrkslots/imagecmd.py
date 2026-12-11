@@ -2397,11 +2397,11 @@ def slot_view(
         if common not in git_directories:
             git_directories.append(common)
     build_cache_root = cli._slot_build_cache_root(config, slot)
-    kache = False
+    kache_store = None
     if build_cache_root is not None:
         cli._assert_kache_mode(config, slot)
         (build_cache_root / "cargo").mkdir(parents=True, exist_ok=True)
-        kache = config.kache == "opt-in" and cli._kache_daemon_active()
+        kache_store = cli._active_kache_store(config)
     return sandbox.SlotView(
         slot=slot,
         slot_type=slot_type,
@@ -2412,8 +2412,9 @@ def slot_view(
         representation="image" if image is not None else "worktree",
         project_root=config.root,
         build_cache_root=build_cache_root,
-        kache=kache,
+        kache=kache_store is not None,
         kache_wrapper=cli._kache_wrapper(),
+        kache_store=kache_store,
         writable=(build_cache_root,) if build_cache_root is not None else (),
         eden_checkout=eden_checkout,
         eden_backing=eden_backing,

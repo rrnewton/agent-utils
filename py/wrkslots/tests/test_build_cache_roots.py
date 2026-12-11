@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -33,6 +34,22 @@ def _project_with_cache(tmp_path: Path, extra: str = "") -> tuple[Path, Path]:
     return project, base
 
 
+def _opt_in_with_store(tmp_path: Path) -> str:
+    return f'kache: "opt-in"\nkache_store: "{tmp_path / "kache-store"}"\n'
+
+
+def _kache_vars(store: Path, wrapper: str) -> dict[str, str]:
+    return {
+        "RUSTC_WRAPPER": wrapper,
+        "KACHE_RUSTC_PATH_NORMALIZE": "0",
+        "KACHE_CC_PATH_NORMALIZE": "0",
+        "KACHE_BUILD_SCRIPT_CACHE": "0",
+        "KACHE_CACHE_DIR": str(store),
+        "KACHE_CONFIG": str(store / "kache.toml"),
+        "KACHE_RUNTIME_DIR": str(store / "run"),
+    }
+
+
 def test_derivation_and_env(tmp_path: Path) -> None:
     project, base = _project_with_cache(tmp_path)
     config = cli._load_config(str(project), "testhost")
@@ -51,22 +68,92 @@ def test_env_derivation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     config = cli._load_config(str(project), "testhost")
     monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "env-targets"))
     root = cli._slot_build_cache_root(config, "slot01")
-    assert root is not None and str(root).startswith(str(tmp_path / "env-targets"))
+    assert root is not None
+    assert root.parent.parent == tmp_path / "env-targets"
+    assert root.name == "slot01"
+
+
+def test_env_slot_root_is_not_double_nested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A box exports the per-slot root itself; wrkslots inside the box
+    # (clean-caches derives through this same function) must not treat
+    # it as a base and derive <root>/<project>/<slot>.
+    project, _repository, _remote = make_project(tmp_path)
+    config = cli._load_config(str(project), "testhost")
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(tmp_path / "env-targets"))
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(root) + "/")
+    assert cli._slot_build_cache_root(config, "slot01") == root
+    # Another slot named from inside this box derives beside it, not under it.
+    assert cli._slot_build_cache_root(config, "slot02") == root.parent / "slot02"
+    # A different project's slug is still an ordinary base override.
+    other = tmp_path / "env-targets" / "other-12345678" / "slot01"
+    monkeypatch.setenv("WRKSLOTS_BUILD_CACHE_ROOT", str(other))
+    derived = cli._slot_build_cache_root(config, "slot01")
+    assert derived is not None and derived.parent.parent == other
 
 
 def test_kache_opt_in_requires_daemon(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    project, _base = _project_with_cache(tmp_path, extra=_opt_in_with_store(tmp_path))
+    config = cli._load_config(str(project), "testhost")
+    assert config.kache_store == tmp_path / "kache-store"
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    plain = {
+        "CARGO_TARGET_DIR": str(root / "cargo"),
+        "WRKSLOTS_BUILD_CACHE_ROOT": str(root),
+        "WRKSLOTS_BUCK_OUT_ROOT": str(root / "buck-out"),
+    }
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: False)
+    assert cli._slot_build_cache_env(config, "slot01") == plain
+    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
+    assert cli._slot_build_cache_env(config, "slot01") == {
+        **plain,
+        **_kache_vars(tmp_path / "kache-store", cli._kache_wrapper()),
+    }
+    off = dataclasses.replace(config, kache="off")
+    assert cli._slot_build_cache_env(off, "slot01") == plain
+
+
+def test_kache_opt_in_without_store_is_uncached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # No configured store means no wrapper at all, even with the daemon
+    # active: the kache default store is never used silently.
     project, _base = _project_with_cache(tmp_path, extra='kache: "opt-in"\n')
     config = cli._load_config(str(project), "testhost")
-    monkeypatch.setattr(cli, "_kache_daemon_active", lambda: False)
-    assert "RUSTC_WRAPPER" not in cli._slot_build_cache_env(config, "slot01")
+    assert config.kache_store is None
     monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
     env = cli._slot_build_cache_env(config, "slot01")
-    assert env["RUSTC_WRAPPER"] == cli._kache_wrapper()
-    assert env["KACHE_RUSTC_PATH_NORMALIZE"] == "0"
-    assert env["KACHE_CC_PATH_NORMALIZE"] == "0"
-    assert env["KACHE_BUILD_SCRIPT_CACHE"] == "0"
+    assert "RUSTC_WRAPPER" not in env
+    assert not any(key.startswith("KACHE_") for key in env)
+    # The mode marker uses the same full predicate: plain, not kache.
+    cli._assert_kache_mode(config, "slot01")
+    root = cli._slot_build_cache_root(config, "slot01")
+    assert root is not None
+    marker = root / "cargo" / cli.KACHE_MODE_MARKER
+    assert marker.read_text(encoding="utf-8") == "plain\n"
+
+
+def test_kache_store_parsing(tmp_path: Path) -> None:
+    # build_cache_root's parsing exactly: ~ expansion, relative to the
+    # project root, and 'none' for no store.
+    root = tmp_path / "project"
+    assert cli._parse_kache_store({}, root) is None
+    assert cli._parse_kache_store({"kache_store": "none"}, root) is None
+    assert cli._parse_kache_store({"kache_store": "stores/kache"}, root) == (
+        root / "stores" / "kache"
+    )
+    assert cli._parse_kache_store({"kache_store": "~/kache-store"}, root) == (
+        Path.home() / "kache-store"
+    )
+    assert cli._parse_kache_store({"kache_store": "/srv/kache"}, root) == Path("/srv/kache")
+    with pytest.raises(cli.StateError, match=r"configuration\.kache_store must be a string"):
+        cli._parse_kache_store({"kache_store": 3}, root)
 
 
 def test_none_disables_derivation(tmp_path: Path) -> None:
@@ -93,7 +180,7 @@ def test_env_none_disables_derivation(
 def test_kache_mode_change_refuses(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    project, _base = _project_with_cache(tmp_path, extra='kache: "opt-in"\n')
+    project, _base = _project_with_cache(tmp_path, extra=_opt_in_with_store(tmp_path))
     config = cli._load_config(str(project), "testhost")
     monkeypatch.setattr(cli, "_kache_daemon_active", lambda: True)
     cli._assert_kache_mode(config, "slot01")
@@ -159,13 +246,20 @@ def test_child_environment_exports(tmp_path: Path) -> None:
         representation="worktree",
         build_cache_root=tmp_path / "targets" / "slot01",
         kache=True,
+        kache_store=tmp_path / "kache-store",
     )
     env = sandbox.child_environment(view, sandbox.SandboxSettings(), {})
     assert env["CARGO_TARGET_DIR"] == str(tmp_path / "targets" / "slot01" / "cargo")
-    assert env["RUSTC_WRAPPER"] == "kache"
-    assert env["KACHE_RUSTC_PATH_NORMALIZE"] == "0"
-    assert env["KACHE_CC_PATH_NORMALIZE"] == "0"
-    assert env["KACHE_BUILD_SCRIPT_CACHE"] == "0"
+    assert {
+        key: value
+        for key, value in env.items()
+        if key == "RUSTC_WRAPPER" or key.startswith("KACHE_")
+    } == _kache_vars(tmp_path / "kache-store", "kache")
+    # A view claiming kache without a store exports no wrapper either.
+    storeless = dataclasses.replace(view, kache_store=None)
+    env = sandbox.child_environment(storeless, sandbox.SandboxSettings(), {})
+    assert "RUSTC_WRAPPER" not in env
+    assert not any(key.startswith("KACHE_") for key in env)
 
 
 def test_status_reports_root(tmp_path: Path) -> None:

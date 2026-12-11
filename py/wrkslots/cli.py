@@ -654,6 +654,7 @@ OPTIONAL_CONFIG_KEYS = frozenset(
         "repo_cache_globs",
         "build_cache_root",
         "kache",
+        "kache_store",
         "post_provision_hooks",
         "identity",
         "harness_repo",
@@ -808,20 +809,31 @@ CONFIG_KEY_DOCS: dict[str, str] = {
     "build_cache_root": (
         "Root for per-slot build cache roots (#2946 slot-build-cache-roots): each slot "
         "builds under <root>/<project>/<slot>/ (CARGO_TARGET_DIR=<root>/cargo). Absent "
-        "means WRKSLOTS_BUILD_CACHE_ROOT, else ~/agent_scratch/targets when ~/agent_scratch "
-        "exists, else no build cache roots. The value 'none' (or "
-        "WRKSLOTS_BUILD_CACHE_ROOT=none) disables derivation entirely: the rollback "
-        "switch. List the key in ignorable_keys so an older "
+        "means WRKSLOTS_BUILD_CACHE_ROOT (a value that is already a slot root of this "
+        "project, as a box exports, names that root rather than a new base), else "
+        "~/agent_scratch/targets when ~/agent_scratch exists, else no build cache roots. "
+        "The value 'none' (or WRKSLOTS_BUILD_CACHE_ROOT=none) disables derivation "
+        "entirely: the rollback switch. List the key in ignorable_keys so an older "
         "wrkslots ignores it instead of refusing."
     ),
     "kache": (
         "Shared kache compiler cache for slot builds (#2946): 'opt-in' exports "
         "RUSTC_WRAPPER with KACHE_RUSTC_PATH_NORMALIZE=0, KACHE_CC_PATH_NORMALIZE=0 and "
-        "KACHE_BUILD_SCRIPT_CACHE=0 "
-        "while the kache-engine-449 "
-        "daemon unit is active (inactive means uncached builds); absent or 'off' never "
-        "wraps rustc. Toggling kache on a slot requires clean-caches first (cargo does "
-        "not rebuild on wrapper changes). List the key in ignorable_keys."
+        "KACHE_BUILD_SCRIPT_CACHE=0, plus KACHE_CACHE_DIR, KACHE_CONFIG and "
+        "KACHE_RUNTIME_DIR derived from kache_store, while the kache-engine-449 daemon "
+        "unit is active (an inactive daemon, or no kache_store, means uncached builds: "
+        "the default store is never used silently); absent or 'off' never wraps rustc. "
+        "Toggling kache on a slot requires clean-caches first (cargo does not rebuild "
+        "on wrapper changes). List the key in ignorable_keys."
+    ),
+    "kache_store": (
+        "Shared kache store directory (#2946): with kache 'opt-in' and the daemon "
+        "active, slot builds export KACHE_CACHE_DIR=<store>, "
+        "KACHE_CONFIG=<store>/kache.toml and KACHE_RUNTIME_DIR=<store>/run. A leading "
+        "~ and $USER or $HOME are expanded; a relative path is relative to the project "
+        "root. Absent or 'none' means no store, so opt-in builds stay uncached rather "
+        "than using kache's default store. List the key in ignorable_keys so an older "
+        "wrkslots ignores it instead of refusing."
     ),
     "repo_cache_globs": "Per-repository cache globs: repository name to a list of globs.",
     "post_provision_hooks": (
@@ -1791,6 +1803,9 @@ class Config:
     build_cache_root_off: bool = False
     #: Shared kache compiler cache: "off" (absent) or "opt-in" (#2946).
     kache: str = "off"
+    #: Shared kache store directory (#2946); None (absent or "none")
+    #: means opt-in builds stay uncached, never kache's default store.
+    kache_store: Path | None = None
     post_provision_hooks: tuple[str, ...] = ()
     #: Per hook, parallel to ``post_provision_hooks``: the slot types it runs
     #: in, or None for every type (#1122).
@@ -6167,6 +6182,7 @@ def _config_from_raw(
         build_cache_root=_parse_build_cache_root(raw, root)[0],
         build_cache_root_off=_parse_build_cache_root(raw, root)[1],
         kache=_parse_kache(raw),
+        kache_store=_parse_kache_store(raw, root),
         slot_representation=_parse_slot_representation(raw),
         image_settings=_parse_image_settings(raw),
         sandbox_settings=_parse_sandbox_settings(raw),
@@ -6302,6 +6318,15 @@ def _parse_worktrees_image(
     return settings, None
 
 
+def _build_cache_project_slug(config: "Config") -> str:
+    """This project's directory name under a build cache base (#2946):
+    the project root's name plus a short hash of its path, so two
+    checkouts of one project do not share roots."""
+
+    digest = hashlib.sha256(str(config.root).encode()).hexdigest()[:8]
+    return f"{config.root.name}-{digest}"
+
+
 def _build_cache_base(config: "Config") -> Path | None:
     """Base for per-slot build cache roots (#2946): config key, then
     WRKSLOTS_BUILD_CACHE_ROOT, then ~/agent_scratch/targets when the
@@ -6315,7 +6340,19 @@ def _build_cache_base(config: "Config") -> Path | None:
     if env == "none":
         return None
     if env:
-        return Path(env)
+        path = Path(env)
+        # A box exports the per-slot root itself (<base>/<project>/<slot>),
+        # while a host caller sets the documented base. Keeping the one
+        # name and recognising this project's slug as the parent is the
+        # least breakage: renaming the base override would silently drop
+        # every existing WRKSLOTS_BUILD_CACHE_ROOT=<base>, and ignoring
+        # the exported root would lose a non-default base inside the box.
+        # The slug carries a hash of the project path, so a base someone
+        # meant literally does not end in it; the configured key is
+        # always a base and is never reinterpreted this way.
+        if path.parent.name == _build_cache_project_slug(config):
+            return path.parent.parent
+        return path
     scratch = Path.home() / "agent_scratch"
     if scratch.is_dir():
         return scratch / "targets"
@@ -6325,15 +6362,12 @@ def _build_cache_base(config: "Config") -> Path | None:
 def _slot_build_cache_root(config: "Config", slot: str) -> Path | None:
     """One slot's build cache root, derived from the slot name (#2946).
 
-    <base>/<project-slug>/<slot>/; the slug is the project root's name
-    plus a short hash of its path, so two checkouts of one project do
-    not share roots. Nothing is stored in slot state."""
+    <base>/<project-slug>/<slot>/. Nothing is stored in slot state."""
 
     base = _build_cache_base(config)
     if base is None:
         return None
-    digest = hashlib.sha256(str(config.root).encode()).hexdigest()[:8]
-    return base / f"{config.root.name}-{digest}" / slot
+    return base / _build_cache_project_slug(config) / slot
 
 
 def _slot_buck_out_root(config: "Config", slot: str) -> Path | None:
@@ -6372,10 +6406,23 @@ def _kache_wrapper() -> str:
     return shutil.which("kache") or "kache"
 
 
+def _active_kache_store(config: "Config") -> Path | None:
+    """The shared kache store slot builds may use, or None (#2946).
+
+    The full predicate in one place: opted in, a configured store, and
+    the daemon active. Without a store there is no wrapper at all, so
+    a build never falls silently to kache's default store instead of
+    the shared one the daemon serves."""
+
+    if config.kache != "opt-in" or config.kache_store is None:
+        return None
+    return config.kache_store if _kache_daemon_active() else None
+
+
 def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
     """Build cache environment for one slot's builds (#2946): the
     per-slot cargo target root, plus the shared kache wrapper when the
-    project opted in and the daemon is active."""
+    project opted in, a store is configured and the daemon is active."""
 
     root = _slot_build_cache_root(config, slot)
     if root is None:
@@ -6385,11 +6432,15 @@ def _slot_build_cache_env(config: "Config", slot: str) -> dict[str, str]:
         "WRKSLOTS_BUILD_CACHE_ROOT": str(root),
         "WRKSLOTS_BUCK_OUT_ROOT": str(root / "buck-out"),
     }
-    if config.kache == "opt-in" and _kache_daemon_active():
+    store = _active_kache_store(config)
+    if store is not None:
         env["RUSTC_WRAPPER"] = _kache_wrapper()
         env["KACHE_RUSTC_PATH_NORMALIZE"] = "0"
         env["KACHE_CC_PATH_NORMALIZE"] = "0"
         env["KACHE_BUILD_SCRIPT_CACHE"] = "0"
+        env["KACHE_CACHE_DIR"] = str(store)
+        env["KACHE_CONFIG"] = str(store / "kache.toml")
+        env["KACHE_RUNTIME_DIR"] = str(store / "run")
     return env
 
 
@@ -6403,7 +6454,7 @@ def _assert_kache_mode(config: "Config", slot: str) -> None:
     if root is None:
         return
     cargo = root / "cargo"
-    want = "kache" if config.kache == "opt-in" and _kache_daemon_active() else "plain"
+    want = "kache" if _active_kache_store(config) is not None else "plain"
     marker = cargo / KACHE_MODE_MARKER
     try:
         have = marker.read_text(encoding="utf-8").strip() if marker.exists() else None
@@ -6419,21 +6470,38 @@ def _assert_kache_mode(config: "Config", slot: str) -> None:
     marker.write_text(want + "\n", encoding="utf-8")
 
 
-def _parse_build_cache_root(
-    raw: Mapping[str, object], root: Path
+def _parse_cache_path(
+    raw: Mapping[str, object], key: str, root: Path
 ) -> tuple[Path | None, bool]:
-    """(base, off): "none" is the explicit rollback switch (#2946)."""
+    """(path, off) for one #2946 cache path key: ~ and $USER/$HOME
+    expanded, a relative path relative to the project root, and
+    "none" as the explicit off value."""
 
-    value = raw.get("build_cache_root")
+    value = raw.get(key)
     if value is None:
         return None, False
-    text = _as_str(value, "configuration.build_cache_root")
+    text = _as_str(value, f"configuration.{key}")
     if text == "none":
         return None, True
     expanded = Path(
         sandbox.expand_path(text, str(Path.home()), getpass.getuser())
     )
     return (expanded if expanded.is_absolute() else root / expanded), False
+
+
+def _parse_build_cache_root(
+    raw: Mapping[str, object], root: Path
+) -> tuple[Path | None, bool]:
+    """(base, off): "none" is the explicit rollback switch (#2946)."""
+
+    return _parse_cache_path(raw, "build_cache_root", root)
+
+
+def _parse_kache_store(raw: Mapping[str, object], root: Path) -> Path | None:
+    """The shared kache store (#2946), parsed as build_cache_root is;
+    absent or "none" is no store."""
+
+    return _parse_cache_path(raw, "kache_store", root)[0]
 
 
 def _parse_kache(raw: Mapping[str, object]) -> str:

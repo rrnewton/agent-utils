@@ -561,6 +561,9 @@ class SlotView:
     kache: bool = False
     #: The resolved kache wrapper path exported as RUSTC_WRAPPER.
     kache_wrapper: str = "kache"
+    #: The shared kache store the wrapper must use (#2946); None exports
+    #: no wrapper, never kache's default store.
+    kache_store: Path | None = None
     #: A coordinator box (``wrkslots box``) rather than one slot's box: the
     #: registry and slots are writable, and ``slot`` is the box name.
     coordinator: bool = False
@@ -983,11 +986,14 @@ def child_environment(view: SlotView, settings: SandboxSettings, environ: Mappin
     if not view.coordinator and view.build_cache_root is not None:
         environment["CARGO_TARGET_DIR"] = str(view.build_cache_root / "cargo")
         environment["WRKSLOTS_BUILD_CACHE_ROOT"] = str(view.build_cache_root)
-        if view.kache:
+        if view.kache and view.kache_store is not None:
             environment["RUSTC_WRAPPER"] = view.kache_wrapper
             environment["KACHE_RUSTC_PATH_NORMALIZE"] = "0"
             environment["KACHE_CC_PATH_NORMALIZE"] = "0"
             environment["KACHE_BUILD_SCRIPT_CACHE"] = "0"
+            environment["KACHE_CACHE_DIR"] = str(view.kache_store)
+            environment["KACHE_CONFIG"] = str(view.kache_store / "kache.toml")
+            environment["KACHE_RUNTIME_DIR"] = str(view.kache_store / "run")
     for key, value in settings.env:
         environment[key] = _expand_home(value, home)
     return environment
